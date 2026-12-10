@@ -342,10 +342,11 @@ impl World {
     }
 
     pub fn trust(&self, svc: &TokenService) -> TokenTrust {
-        TokenTrust {
-            roots: self.roots.clone(),
-            working_certificates: svc.published_working_certificates().to_vec(),
-        }
+        TokenTrust::new(
+            self.roots.clone(),
+            svc.published_working_certificates().to_vec(),
+            svc.catalog(),
+        )
     }
 
     pub fn authorizer(&self, svc: &TokenService) -> Authorizer {
@@ -354,10 +355,36 @@ impl World {
                 self.resource(),
                 self.issuer.clone(),
                 self.token_service.clone(),
-            )
-            .with_catalog(svc.catalog()),
+            ),
             self.trust(svc),
         )
+    }
+
+    /// A credential for the connector that the agent exchanged itself, with
+    /// no gateway in the exchange: what an agent that reached the Token
+    /// Service directly would hold.
+    pub fn direct_credential(
+        &self,
+        svc: &mut TokenService,
+        agent: &PeerIdentity,
+        scopes: &[&str],
+        now: UnixMillis,
+    ) -> MintedToken {
+        let root = self.root(svc, agent, now);
+        svc.exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws,
+                caller: ExchangeCaller::Direct(agent.clone()),
+                target_backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
+                target_tool: None,
+                requested_scopes: scopes.iter().map(|s| scope(s)).collect(),
+                operation_binding: None,
+            },
+            &self.roots,
+            &RevocationSet::new(),
+            now,
+        )
+        .unwrap()
     }
 
     pub fn connector(&self, svc: &TokenService, backend: Arc<MemoryBackend>) -> Connector {
@@ -368,16 +395,29 @@ impl World {
 /// A backend with one record.
 pub fn backend() -> Arc<MemoryBackend> {
     let backend = MemoryBackend::new();
-    backend.seed(Record {
-        id: RecordId::parse("inv-2026-001").unwrap(),
-        body: "Invoice 2026-001: 1,200.00 EUR, due 2026-12-31".to_owned(),
-        notes: Vec::new(),
-    });
+    backend
+        .seed(Record {
+            id: RecordId::parse("inv-2026-001").unwrap(),
+            body: "Invoice 2026-001: 1,200.00 EUR, due 2026-12-31".to_owned(),
+            notes: Vec::new(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     Arc::new(backend)
 }
 
-/// A legacy-era MCP request to the connector's path.
+/// A legacy-era MCP request to the connector's path, in a session the
+/// client already holds.
 pub fn mcp(body: &str, token: Option<&str>) -> Request<Full<Bytes>> {
+    mcp_in_session(body, token, Some("sess-0001"))
+}
+
+/// A legacy-era MCP request to the connector's path, with the session
+/// header `session` names, or none.
+pub fn mcp_in_session(
+    body: &str,
+    token: Option<&str>,
+    session: Option<&str>,
+) -> Request<Full<Bytes>> {
     let mut request = Request::builder()
         .method(Method::POST)
         .uri(CONNECTOR_RESOURCE)
@@ -385,8 +425,10 @@ pub fn mcp(body: &str, token: Option<&str>) -> Request<Full<Bytes>> {
         .header(
             "mcp-protocol-version",
             HeaderValue::from_static("2025-06-18"),
-        )
-        .header("mcp-session-id", HeaderValue::from_static("sess-0001"));
+        );
+    if let Some(session) = session {
+        request = request.header("mcp-session-id", HeaderValue::from_str(session).unwrap());
+    }
     if let Some(token) = token {
         request = request.header(
             AUTHORIZATION,

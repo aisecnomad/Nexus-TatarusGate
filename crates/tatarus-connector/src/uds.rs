@@ -38,8 +38,10 @@ use zeroize::Zeroizing;
 use crate::backend::{BackendError, BackendFuture, BackendPort, MemoryBackend};
 use crate::record::{Annotation, IdempotencyKey, NoteId, NoteText, Record, RecordId};
 
-/// The largest body either side reads.
-const MAX_BODY_BYTES: usize = 64 * 1024;
+/// The largest body either side reads. A record at every bound
+/// ([`crate::record::MAX_RECORD_BODY_BYTES`], [`crate::record::MAX_NOTES_PER_RECORD`])
+/// serialises inside it.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Why a credential is not acceptable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -230,6 +232,7 @@ fn backend_error(e: BackendError) -> Response<Full<Bytes>> {
     match e {
         BackendError::NotFound => error(StatusCode::NOT_FOUND, "not_found"),
         BackendError::Conflict => error(StatusCode::CONFLICT, "conflict"),
+        BackendError::Full => error(StatusCode::UNPROCESSABLE_ENTITY, "record_full"),
         BackendError::Refused
         | BackendError::Malformed
         | BackendError::Unavailable
@@ -323,6 +326,7 @@ impl UdsBackend {
             StatusCode::OK => serde_json::from_slice(&bytes).map_err(|_| BackendError::Malformed),
             StatusCode::NOT_FOUND => Err(BackendError::NotFound),
             StatusCode::CONFLICT => Err(BackendError::Conflict),
+            StatusCode::UNPROCESSABLE_ENTITY => Err(BackendError::Full),
             StatusCode::UNAUTHORIZED => Err(BackendError::Refused),
             _ => Err(BackendError::Malformed),
         }

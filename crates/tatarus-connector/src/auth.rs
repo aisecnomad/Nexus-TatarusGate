@@ -4,10 +4,19 @@
 //! for one hop. Before it acts it verifies, in this order and without
 //! telling the caller which failed: the token's signature under a published
 //! working certificate, its issuer and type, its audience (this connector),
-//! its presenter (the peer on the connection, by SPIFFE ID and pod instance,
-//! or a registered forwarding gateway), its sender binding (`cnf` equals the
-//! thumbprint of the certificate the peer proved), its lifetime, and the
-//! scope the tool needs. [`OAuthResourceServer`] does that part.
+//! its presenter, its sender binding (`cnf` equals the thumbprint of the
+//! certificate the peer proved), its lifetime, and the scope the tool needs.
+//! [`OAuthResourceServer`] does that part.
+//!
+//! The presenter must be a forwarding gateway named in the entry catalog.
+//! The resource server alone would also accept the agent the token was
+//! minted for, presenting on its own certificate: the Token Service lets an
+//! agent exchange its root for a credential with this connector as audience
+//! without a gateway in between. In Release 1a every call reaches a tool
+//! through the gateway, where the gates run; a credential that arrives any
+//! other way has skipped them and is refused before the token is read. The
+//! gateway set lives in [`TokenTrust`] with the roots and working
+//! certificates, so a reload replaces all three at once.
 //!
 //! On top of it this module spends each credential once. A token's `jti` is
 //! remembered with the digest of the body it was presented with until the
@@ -18,16 +27,17 @@
 //! minted for another audience, another pod or another certificate fails
 //! before the cache is consulted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
 use tatarus_core::{
-    Jti, Reason, Refusal, ScopeName, Sha256Digest, Stage, Subject, Txn, UnixMillis,
+    Jti, Reason, Refusal, ScopeName, Sha256Digest, SpiffeId, Stage, Subject, Txn, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_net::PeerIdentity;
+use tatarus_token_service::entry_file::SignedEntryCatalog;
 use tatarus_token_service::{OAuthResourceServer, ResourceVerifyError};
 use tatarus_trust::TrustRoots;
 
@@ -35,17 +45,38 @@ use tatarus_trust::TrustRoots;
 /// clock skew between the Token Service and this process.
 const REPLAY_GRACE_SECS: i64 = 60;
 
-/// The material a verification needs: the pinned trust roots and the
-/// Token Service's published working certificates.
+/// The material a verification needs: the pinned trust roots, the Token
+/// Service's published working certificates and the forwarding gateways the
+/// entry catalog names.
 ///
-/// Both come from the deployment, not from the caller. They are replaced as
-/// a whole when the Token Service rotates a working key.
+/// All of it comes from the deployment, not from the caller, and is
+/// replaced as a whole: when the Token Service rotates a working key, and
+/// when the catalog adds or removes a gateway.
 #[derive(Debug, Clone)]
 pub struct TokenTrust {
     /// The deployment's trust roots.
     pub roots: TrustRoots,
     /// The working certificates the Token Service has published.
     pub working_certificates: Vec<Envelope>,
+    /// The gateways that may present a credential to this connector.
+    pub forwarding_gateways: BTreeSet<SpiffeId>,
+}
+
+impl TokenTrust {
+    /// Trust in `roots`, `working_certificates` and the forwarding gateways
+    /// `catalog` names.
+    #[must_use]
+    pub fn new(
+        roots: TrustRoots,
+        working_certificates: Vec<Envelope>,
+        catalog: &SignedEntryCatalog,
+    ) -> Self {
+        Self {
+            roots,
+            working_certificates,
+            forwarding_gateways: catalog.forwarding_gateways().clone(),
+        }
+    }
 }
 
 /// What a verified credential says about the call.
@@ -98,11 +129,20 @@ struct ReplayCache {
     /// `jti` to the digest of the body it was presented with and when the
     /// entry may be forgotten.
     seen: BTreeMap<Jti, (Sha256Digest, UnixMillis)>,
+    /// The same entries ordered by when they may be forgotten, so that a
+    /// presentation removes the expired ones and reads nothing else.
+    expiry: BTreeSet<(UnixMillis, Jti)>,
 }
 
 impl ReplayCache {
     fn forget_expired(&mut self, now: UnixMillis) {
-        self.seen.retain(|_, (_, until)| *until > now);
+        while let Some((until, _)) = self.expiry.first()
+            && *until <= now
+        {
+            if let Some((_, jti)) = self.expiry.pop_first() {
+                self.seen.remove(&jti);
+            }
+        }
     }
 
     /// Records the presentation, or says why it is not accepted.
@@ -126,7 +166,25 @@ impl ReplayCache {
             return Err(AuthFailure::Overloaded);
         }
         self.seen.insert(jti.clone(), (body, until));
+        self.expiry.insert((until, jti.clone()));
         Ok(())
+    }
+}
+
+/// One loaded generation of trust: the material and the resource server
+/// configured with its gateway set. Replaced as a unit.
+#[derive(Debug)]
+struct Loaded {
+    trust: TokenTrust,
+    resource: OAuthResourceServer,
+}
+
+impl Loaded {
+    fn new(base: &OAuthResourceServer, trust: TokenTrust) -> Self {
+        let resource = base
+            .clone()
+            .with_forwarding_gateways(trust.forwarding_gateways.iter().cloned());
+        Self { trust, resource }
     }
 }
 
@@ -135,7 +193,7 @@ impl ReplayCache {
 #[derive(Debug)]
 pub struct Authorizer {
     resource: OAuthResourceServer,
-    trust: RwLock<Arc<TokenTrust>>,
+    loaded: RwLock<Arc<Loaded>>,
     replay: Mutex<ReplayCache>,
     replay_capacity: usize,
 }
@@ -147,11 +205,16 @@ impl Authorizer {
     pub const DEFAULT_REPLAY_CAPACITY: usize = 100_000;
 
     /// An authorizer for the resource `resource` describes, trusting `trust`.
+    ///
+    /// The forwarding gateways are those in `trust`; any set configured on
+    /// `resource` is replaced by them, so that a reload of `trust` is the one
+    /// place the set changes.
     #[must_use]
     pub fn new(resource: OAuthResourceServer, trust: TokenTrust) -> Self {
+        let loaded = Loaded::new(&resource, trust);
         Self {
             resource,
-            trust: RwLock::new(Arc::new(trust)),
+            loaded: RwLock::new(Arc::new(loaded)),
             replay: Mutex::new(ReplayCache::default()),
             replay_capacity: Self::DEFAULT_REPLAY_CAPACITY,
         }
@@ -164,20 +227,34 @@ impl Authorizer {
         self
     }
 
-    /// Replaces the trust material, for a working-key rotation. Requests in
-    /// flight finish under the material they started with.
+    /// Replaces the trust material and the gateway set together, for a
+    /// working-key rotation or a catalog change. Requests in flight finish
+    /// under the material they started with; the replay cache is kept, so a
+    /// credential spent before the reload stays spent.
     pub fn replace_trust(&self, trust: TokenTrust) {
+        let loaded = Arc::new(Loaded::new(&self.resource, trust));
         let mut guard = self
-            .trust
+            .loaded
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Arc::new(trust);
+        *guard = loaded;
     }
 
-    /// The resource server.
+    /// The resource server as constructed, before any gateway set.
     #[must_use]
     pub const fn resource(&self) -> &OAuthResourceServer {
         &self.resource
+    }
+
+    /// The gateways currently allowed to present a credential.
+    #[must_use]
+    pub fn forwarding_gateways(&self) -> BTreeSet<SpiffeId> {
+        self.loaded
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trust
+            .forwarding_gateways
+            .clone()
     }
 
     /// Authorises one `tools/call`: the bearer credential in `headers`,
@@ -195,17 +272,27 @@ impl Authorizer {
         now: UnixMillis,
     ) -> Result<Authorized, AuthFailure> {
         let token = bearer(headers).ok_or(AuthFailure::Unauthenticated)?;
-        let trust = self
-            .trust
+        let loaded = self
+            .loaded
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let verified = self
+        // Only a forwarding gateway presents credentials here (see the module
+        // documentation). The agent a credential was minted for is refused on
+        // its own certificate even when the token itself would verify.
+        if !loaded.trust.forwarding_gateways.contains(peer.spiffe_id()) {
+            tracing::debug!(
+                peer = %peer.spiffe_id(),
+                "credential refused: the presenter is not a forwarding gateway"
+            );
+            return Err(AuthFailure::InvalidToken);
+        }
+        let verified = loaded
             .resource
             .verify_mtls_access_token(
                 Some(token),
-                &trust.working_certificates,
-                &trust.roots,
+                &loaded.trust.working_certificates,
+                &loaded.trust.roots,
                 peer,
                 Some(scope),
                 now,
@@ -312,6 +399,32 @@ mod tests {
         );
         let later = until.plus(std::time::Duration::from_secs(1));
         assert_eq!(cache.spend(&jti(3), digest(b"a"), until, later, 2), Ok(()));
+    }
+
+    #[test]
+    fn expiry_removes_exactly_the_entries_that_are_due() {
+        let mut cache = ReplayCache::default();
+        let now = UnixMillis(1_800_000_000_000);
+        let soon = now.plus(std::time::Duration::from_secs(30));
+        let late = now.plus(std::time::Duration::from_secs(120));
+        assert_eq!(cache.spend(&jti(1), digest(b"a"), soon, now, 10), Ok(()));
+        assert_eq!(cache.spend(&jti(2), digest(b"a"), late, now, 10), Ok(()));
+        assert_eq!(cache.spend(&jti(3), digest(b"a"), soon, now, 10), Ok(()));
+        assert_eq!(cache.seen.len(), 3);
+        assert_eq!(cache.expiry.len(), 3);
+        // At `soon` the two entries due then go; the late one stays, and the
+        // index and the map agree.
+        cache.forget_expired(soon);
+        assert_eq!(cache.seen.len(), 1);
+        assert_eq!(cache.expiry.len(), 1);
+        assert!(cache.seen.contains_key(&jti(2)));
+        assert_eq!(
+            cache.spend(&jti(2), digest(b"b"), late, soon, 10),
+            Err(AuthFailure::InvalidToken)
+        );
+        cache.forget_expired(late);
+        assert!(cache.seen.is_empty());
+        assert!(cache.expiry.is_empty());
     }
 
     #[test]

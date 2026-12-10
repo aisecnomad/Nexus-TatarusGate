@@ -11,7 +11,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-use crate::record::{Annotation, IdempotencyKey, Note, NoteId, NoteText, Record, RecordId};
+use crate::record::{
+    Annotation, IdempotencyKey, MAX_NOTES_PER_RECORD, Note, NoteId, NoteText, Record, RecordError,
+    RecordId,
+};
 
 /// Why a backend call did not return what was asked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,6 +26,10 @@ pub enum BackendError {
     /// The earlier write stands; this one is not made.
     #[error("the idempotency key names a different write")]
     Conflict,
+    /// The record holds as many notes as it may. Nothing is written until the
+    /// operator retracts one.
+    #[error("the record holds as many notes as it may")]
+    Full,
     /// The backend refused the connector's own credential. A deployment
     /// fault, never the caller's.
     #[error("the backend refused the connector's credential")]
@@ -100,11 +107,17 @@ impl MemoryBackend {
 
     /// Adds or replaces a record. Its notes are taken as given and are not
     /// journaled: this is the operator loading data, not a write on the path.
-    pub fn seed(&self, record: Record) {
+    ///
+    /// # Errors
+    /// [`RecordError`] when the record is over the bounds a stored record
+    /// keeps, so that no seed can make a record the path cannot read.
+    pub fn seed(&self, record: Record) -> Result<(), RecordError> {
+        record.check_bounds()?;
         let mut state = self.lock();
         let max_note = record.notes.iter().map(|n| n.id.0).max().unwrap_or(0);
         state.next_note = state.next_note.max(max_note.saturating_add(1));
         state.records.insert(record.id.clone(), record);
+        Ok(())
     }
 
     /// The journal, oldest first.
@@ -180,8 +193,14 @@ impl MemoryBackend {
                 replayed: true,
             });
         }
-        if !state.records.contains_key(id) {
-            return Err(BackendError::NotFound);
+        let held = state
+            .records
+            .get(id)
+            .ok_or(BackendError::NotFound)?
+            .notes
+            .len();
+        if held >= MAX_NOTES_PER_RECORD {
+            return Err(BackendError::Full);
         }
         let note_id = NoteId(state.next_note);
         state.next_note = state.next_note.saturating_add(1);
@@ -241,11 +260,13 @@ mod tests {
 
     fn backend() -> MemoryBackend {
         let backend = MemoryBackend::new();
-        backend.seed(Record {
-            id: id("inv-1"),
-            body: "invoice one".to_owned(),
-            notes: Vec::new(),
-        });
+        backend
+            .seed(Record {
+                id: id("inv-1"),
+                body: "invoice one".to_owned(),
+                notes: Vec::new(),
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
         backend
     }
 

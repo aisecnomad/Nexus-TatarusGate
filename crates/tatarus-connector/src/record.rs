@@ -15,6 +15,14 @@ pub const MAX_RECORD_ID_BYTES: usize = 64;
 pub const MAX_NOTE_BYTES: usize = 4 * 1024;
 /// The longest idempotency key.
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+/// The longest record body.
+pub const MAX_RECORD_BODY_BYTES: usize = 8 * 1024;
+/// The most notes a record holds. With the bounds above, a record full of
+/// text that JSON escapes to twice its length still serialises inside the
+/// 64 KiB either side of the backend socket reads, so a record that accepted
+/// every write stays readable (the test
+/// `a_full_record_fits_the_socket_read_limit` pins the arithmetic).
+pub const MAX_NOTES_PER_RECORD: usize = 4;
 
 /// Why a value does not make a record identifier, note or key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -25,6 +33,9 @@ pub enum RecordError {
     /// Over the limit.
     #[error("over the size limit")]
     TooLong,
+    /// More notes than a record holds.
+    #[error("more notes than a record holds")]
+    TooManyNotes,
     /// A character outside the allowed set.
     #[error("a character outside the allowed set")]
     Character,
@@ -184,6 +195,24 @@ pub struct Record {
     pub notes: Vec<Note>,
 }
 
+impl Record {
+    /// Checks the bounds a stored record keeps: the body within
+    /// [`MAX_RECORD_BODY_BYTES`] and at most [`MAX_NOTES_PER_RECORD`] notes.
+    /// The notes' own texts and keys were bounded when they were parsed.
+    ///
+    /// # Errors
+    /// [`RecordError::TooLong`] or [`RecordError::TooManyNotes`].
+    pub fn check_bounds(&self) -> Result<(), RecordError> {
+        if self.body.len() > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::TooLong);
+        }
+        if self.notes.len() > MAX_NOTES_PER_RECORD {
+            return Err(RecordError::TooManyNotes);
+        }
+        Ok(())
+    }
+}
+
 /// What a write returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,6 +229,40 @@ pub struct Annotation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every bound at its limit, with text that JSON escapes to twice its
+    /// length: the serialised record must fit what the socket client reads,
+    /// or a record that accepted every write becomes unreadable.
+    #[test]
+    fn a_full_record_fits_the_socket_read_limit() {
+        let escaped_note = "\"".repeat(MAX_NOTE_BYTES);
+        let record = Record {
+            id: RecordId::parse(&"r".repeat(MAX_RECORD_ID_BYTES)).unwrap_or_else(|e| panic!("{e}")),
+            body: "\"".repeat(MAX_RECORD_BODY_BYTES),
+            notes: (0..MAX_NOTES_PER_RECORD)
+                .map(|n| Note {
+                    id: NoteId(u64::MAX.saturating_sub(n as u64)),
+                    text: NoteText::parse(&escaped_note).unwrap_or_else(|e| panic!("{e}")),
+                    key: IdempotencyKey::parse(&"k".repeat(MAX_IDEMPOTENCY_KEY_BYTES))
+                        .unwrap_or_else(|e| panic!("{e}")),
+                })
+                .collect(),
+        };
+        assert_eq!(record.check_bounds(), Ok(()));
+        let wire = serde_json::to_vec(&record).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            wire.len() <= crate::uds::MAX_BODY_BYTES,
+            "{} bytes exceed the {} byte read limit",
+            wire.len(),
+            crate::uds::MAX_BODY_BYTES
+        );
+        let mut over = record.clone();
+        over.notes.push(over.notes[0].clone());
+        assert_eq!(over.check_bounds(), Err(RecordError::TooManyNotes));
+        let mut long = record;
+        long.body.push('x');
+        assert_eq!(long.check_bounds(), Err(RecordError::TooLong));
+    }
 
     #[test]
     fn identifiers_are_bounded_and_ascii() {

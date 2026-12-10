@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 358 of 3,889 requirements have an entry (318 of 2,757 security-critical): 4 full and 354 partial, over 661 named tests.
+Branch `main`. 358 of 3,889 requirements have an entry (318 of 2,757 security-critical): 4 full and 354 partial, over 663 named tests.
 
 ## By section
 
@@ -1019,13 +1019,15 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** The first-party connector (`tatarus-connector`) is an OAuth resource server pinned to its own resource URI from the entry catalog. A credential the Token Service minted for the connector, exchanged at the forwarding gateway and presented by that gateway, is accepted and the record is read. The agent's own root, whose audience is the agent, is refused by the connector with `invalid_token`, as is a request without any bearer (`unauthenticated`), and nothing reaches the backend.
+**Shows.** The first-party connector (`tatarus-connector`) is an OAuth resource server pinned to its own resource URI from the entry catalog. A credential the Token Service minted for the connector, exchanged at the forwarding gateway and presented by that gateway, is accepted and the record is read. The agent's own root, whose audience is the agent, is refused by the connector with `invalid_token`, as is a request without any bearer (`unauthenticated`), and nothing reaches the backend. A credential the agent exchanged itself, with the connector as audience and its own certificate as `cnf`, is refused on the agent's connection: only a forwarding gateway named in the entry catalog may present a credential, and the gateway set is replaced together with the roots and working certificates on reload, while credentials spent before the reload stay spent.
 
 **Does not show.** A token minted for another backend in the same catalog: the fixture catalog holds one backend. The connector running as the deployed service on a path with Envoy in front: the tests call the handler in process and over a loopback listener.
 
 Tests:
 - `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
 - `tatarus-connector::connector_path::the_read_returns_the_record_to_the_gateway_with_a_read_credential`
+- `tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused`
+- `tatarus-connector::connector_path::a_trust_reload_changes_the_gateway_set_and_keeps_spent_credentials`
 
 ### IDN-049: Enforcement-point mutual TLS plus an audience-bound token proves the call passed a gateway
 
@@ -1445,13 +1447,14 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** At the connector a credential is good for one audience and one key: presented by the agent, or by the gateway's identity in another pod with another certificate, it is refused. The connector also spends each credential once per body: the gateway's one retry with the same bytes is answered with the same note and no second write, and the same credential on other bytes is refused as `invalid_token` with nothing written.
+**Shows.** At the connector a credential is good for one audience and one key: presented by the agent, or by the gateway's identity in another pod with another certificate, it is refused, and so is a credential the agent exchanged for itself without the gateway. The connector also spends each credential once per body: the gateway's one retry with the same bytes is answered with the same note and no second write, and the same credential on other bytes is refused as `invalid_token` with nothing written.
 
 **Does not show.** Exchange by an enforcement point for a namespace not assigned to it: that rule is the Token Service's and is covered under its own tests.
 
 Tests:
 - `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
 - `tatarus-connector::connector_path::the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_write`
+- `tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused`
 
 ### DEL-038: The Token Service refuses any exchange that breaks an exchange rule
 

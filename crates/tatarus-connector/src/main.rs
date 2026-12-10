@@ -7,11 +7,18 @@
 //! the expected user that presents the backend credential. The two run as
 //! different users so that the credential file is readable by the connector
 //! alone, and nothing in the agent's or the proxy's network can reach the
-//! socket.
+//! socket. In that deployment the socket is `0660` under a group both users
+//! are in (`backend --socket-group`); with one user it is `0600`.
 //!
-//! `SIGHUP` makes `serve` reload the trust roots, the entry catalog and the
-//! Token Service's working certificates. A reload that fails keeps the trust
-//! that is in use and says so on stderr.
+//! The credential file must be readable by its owner alone, like a private
+//! key; a file that group or others can read is refused at start.
+//!
+//! The workload identity is re-read from its files every
+//! [`IDENTITY_RELOAD_INTERVAL`] and on `SIGHUP`, so a renewed certificate is
+//! presented without a restart. `SIGHUP` also makes `serve` reload the trust
+//! roots, the entry catalog (and with it the set of gateways that may
+//! present a credential) and the Token Service's working certificates, as
+//! one unit. A reload that fails keeps what is in use and says so on stderr.
 
 #![expect(
     clippy::print_stderr,
@@ -19,8 +26,10 @@
 )]
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,6 +54,9 @@ use zeroize::Zeroizing;
 /// The largest file this service reads: a trust-roots document, an entry
 /// catalog, a working-certificate set or a seed file. Each is a few kilobytes.
 const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// How often the identity files are checked for a renewed certificate.
+const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(about, version)]
@@ -131,6 +143,12 @@ struct BackendArgs {
     /// The user the connector runs as. Defaults to this process's user.
     #[arg(long)]
     connector_uid: Option<u32>,
+    /// A group the connector's user is in. The socket is then `0660` and
+    /// owned by that group, so a connector under another user can open it.
+    /// Required when `--connector-uid` names another user. Without it the
+    /// socket is `0600`.
+    #[arg(long)]
+    socket_group: Option<u32>,
     /// Records to hold at start: a JSON array of `{"id", "body", "notes"}`.
     #[arg(long)]
     seed: Option<PathBuf>,
@@ -153,7 +171,16 @@ struct TrustFiles {
 }
 
 impl TrustFiles {
-    fn load(&self, now: tatarus_core::UnixMillis) -> Result<(TokenTrust, SignedEntryCatalog)> {
+    /// Loads the trust files and checks that the catalog still describes a
+    /// deployment this connector can serve: it names this resource, and at
+    /// least one gateway that could present a credential. The same checks
+    /// run at start and at every reload, so a catalog that would leave the
+    /// connector unreachable is refused and the loaded one stays.
+    fn load(
+        &self,
+        resource: &ResourceUri,
+        now: tatarus_core::UnixMillis,
+    ) -> Result<(TokenTrust, SignedEntryCatalog)> {
         let roots_bytes = read_bounded(&self.trust_roots)?;
         let roots =
             TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
@@ -168,11 +195,16 @@ impl TrustFiles {
             !working_certificates.is_empty(),
             "the working-certificate set is empty: no credential could verify"
         );
+        ensure!(
+            catalog.spiffe_by_uri(resource).is_some(),
+            "the entry catalog has no backend at {resource}"
+        );
+        ensure!(
+            !catalog.forwarding_gateways().is_empty(),
+            "the entry catalog names no forwarding gateway: no credential could reach this connector"
+        );
         Ok((
-            TokenTrust {
-                roots,
-                working_certificates,
-            },
+            TokenTrust::new(roots, working_certificates, &catalog),
             catalog,
         ))
     }
@@ -191,15 +223,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         entry_catalog: args.entry_catalog,
         working_certificates: args.working_certificates,
     };
-    let (trust, catalog) = files.load(clock.now())?;
-    ensure!(
-        catalog.spiffe_by_uri(&resource).is_some(),
-        "the entry catalog has no backend at {resource}"
-    );
-    ensure!(
-        !catalog.forwarding_gateways().is_empty(),
-        "the entry catalog names no forwarding gateway: no credential could reach this connector"
-    );
+    let (trust, _catalog) = files.load(&resource, clock.now())?;
 
     let identity = IdentitySource::from_files(
         IdentityPaths {
@@ -210,8 +234,11 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         clock.clone(),
     )
     .context("workload identity")?;
+    // Without this the identity would be read once and served until it
+    // expired, whatever was renewed on disk.
+    let identity_reloader = identity.spawn_reloader(IDENTITY_RELOAD_INTERVAL);
     let tls = server_config(
-        identity,
+        identity.clone(),
         ServerTlsPolicy {
             allowed_trust_domains: BTreeSet::from([trust_domain]),
             require_pod_uid: true,
@@ -230,8 +257,10 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     let backend = UdsBackend::new(args.backend_socket, backend_policy, credential)
         .with_timeout(Duration::from_millis(args.backend_timeout_ms));
 
+    // The gateways that may present a credential come from `trust`, which a
+    // reload replaces as one unit with the roots and working certificates.
     let authorizer = Authorizer::new(
-        OAuthResourceServer::new(resource, issuer, token_service).with_catalog(&catalog),
+        OAuthResourceServer::new(resource.clone(), issuer, token_service),
         trust,
     )
     .with_replay_capacity(args.replay_capacity);
@@ -267,13 +296,22 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
                 }
             };
             while hangup.recv().await.is_some() {
-                match files.load(clock.now()) {
-                    Ok((trust, _catalog)) => {
+                match files.load(&resource, clock.now()) {
+                    Ok((trust, catalog)) => {
                         connector.authorizer().replace_trust(trust);
-                        eprintln!("tatarus-connector: trust reloaded");
+                        eprintln!(
+                            "tatarus-connector: trust reloaded, {} forwarding gateway(s)",
+                            catalog.forwarding_gateways().len()
+                        );
                     }
                     Err(error) => eprintln!(
                         "tatarus-connector: trust not reloaded, the loaded trust stays in use: {error:#}"
+                    ),
+                }
+                match identity.reload() {
+                    Ok(()) => eprintln!("tatarus-connector: identity reloaded"),
+                    Err(error) => eprintln!(
+                        "tatarus-connector: identity not reloaded, the loaded identity stays in use: {error}"
                     ),
                 }
             }
@@ -283,6 +321,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         report = serve(listener, tls, ServerLimits::default(), handler, terminate()) => report,
         () = reloads => bail!("the reload task ended"),
     };
+    identity_reloader.abort();
     eprintln!(
         "tatarus-connector: stopped, {} connections cut off",
         report.connections_cut_off
@@ -297,18 +336,36 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
         let records: Vec<Record> =
             serde_json::from_slice(&read_bounded(seed)?).context("seed records")?;
         for record in records {
-            store.seed(record);
+            store
+                .seed(record)
+                .map_err(|error| anyhow::anyhow!("seed record: {error}"))?;
         }
     }
+    let own_uid = PeerCredPolicy::current_process()?.uid;
+    let connector_uid = args.connector_uid.unwrap_or(own_uid);
     let policy = PeerCredPolicy {
-        uid: match args.connector_uid {
-            Some(uid) => uid,
-            None => PeerCredPolicy::current_process()?.uid,
-        },
+        uid: connector_uid,
         gid: None,
     };
-    let listener = UdsListener::bind(&args.socket, SocketMode::OwnerOnly)
+    // A connector under another user cannot open a 0600 socket, however the
+    // peer check is set; refusing here is better than a connector that fails
+    // on its first call.
+    ensure!(
+        connector_uid == own_uid || args.socket_group.is_some(),
+        "--connector-uid names another user; pass --socket-group with a group that user is in"
+    );
+    let mode = match args.socket_group {
+        Some(_) => SocketMode::OwnerAndGroup,
+        None => SocketMode::OwnerOnly,
+    };
+    let listener = UdsListener::bind(&args.socket, mode)
         .with_context(|| format!("bind {}", args.socket.display()))?;
+    if let Some(group) = args.socket_group {
+        // The socket was just installed under the directory's bind lock, in
+        // a directory only this user may write, so the path still names it.
+        std::os::unix::fs::chown(&args.socket, None, Some(group))
+            .with_context(|| format!("set the group of {} to {group}", args.socket.display()))?;
+    }
     eprintln!(
         "tatarus-connector: record store on {}",
         args.socket.display()
@@ -346,8 +403,23 @@ async fn terminate() {
     }
 }
 
+/// Reads the backend credential from a file that its owner alone may read.
+///
+/// The permission check uses the metadata of the open handle, so it
+/// describes the file that is then read and not whatever the path names a
+/// moment later. A file that group or others can read has already exposed
+/// the credential to them, so it is refused and the operator is told to
+/// rotate it.
 fn read_credential(path: &Path) -> Result<BackendCredential> {
-    let bytes = Zeroizing::new(read_bounded(path)?);
+    let (file, metadata) = open_regular(path)?;
+    let mode = metadata.mode() & 0o777;
+    ensure!(
+        mode & 0o077 == 0,
+        "{} has mode {mode:03o}; the backend credential must be readable by its owner alone \
+         (chmod 0600), and a credential that others could read must be rotated",
+        path.display()
+    );
+    let bytes = Zeroizing::new(read_rest(file, path)?);
     let text = Zeroizing::new(
         String::from_utf8(bytes.to_vec()).context("the backend credential is not UTF-8")?,
     );
@@ -356,7 +428,17 @@ fn read_credential(path: &Path) -> Result<BackendCredential> {
 
 /// Reads a regular file of at most [`MAX_FILE_BYTES`].
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let metadata = fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+    let (file, _) = open_regular(path)?;
+    read_rest(file, path)
+}
+
+/// Opens `path` and checks, on the handle, that it is a regular file of at
+/// most [`MAX_FILE_BYTES`].
+fn open_regular(path: &Path) -> Result<(File, fs::Metadata)> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("read {}", path.display()))?;
     ensure!(
         metadata.is_file(),
         "{} is not a regular file",
@@ -367,5 +449,20 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
         "{} is larger than {MAX_FILE_BYTES} bytes",
         path.display()
     );
-    fs::read(path).with_context(|| format!("read {}", path.display()))
+    Ok((file, metadata))
+}
+
+/// Reads an opened file to its end, refusing one that grows past
+/// [`MAX_FILE_BYTES`] while it is read.
+fn read_rest(file: File, path: &Path) -> Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut contents)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        u64::try_from(contents.len()).unwrap_or(u64::MAX) <= MAX_FILE_BYTES,
+        "{} is larger than {MAX_FILE_BYTES} bytes",
+        path.display()
+    );
+    Ok(contents)
 }

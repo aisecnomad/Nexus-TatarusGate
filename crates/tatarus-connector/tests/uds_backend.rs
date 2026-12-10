@@ -29,11 +29,13 @@ async fn the_connector_reads_and_writes_through_the_socket_and_the_operator_reve
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("backend.sock");
     let store = Arc::new(MemoryBackend::new());
-    store.seed(Record {
-        id: id("inv-1"),
-        body: "one".to_owned(),
-        notes: Vec::new(),
-    });
+    store
+        .seed(Record {
+            id: id("inv-1"),
+            body: "one".to_owned(),
+            notes: Vec::new(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     let credential = BackendCredential::parse(&"c".repeat(48)).unwrap();
     let listener = UdsListener::bind(&socket, SocketMode::OwnerOnly).unwrap();
     let policy = PeerCredPolicy::current_process().unwrap();

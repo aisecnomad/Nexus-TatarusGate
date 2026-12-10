@@ -15,10 +15,11 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    OTHER_POD, T0, World, annotate, backend, body_json, get_record, mcp, pod, tools_call,
+    OTHER_POD, T0, World, annotate, backend, body_json, get_record, mcp, mcp_in_session, pod,
+    tools_call,
 };
 use http::StatusCode;
-use tatarus_connector::{Connector, MemoryBackend};
+use tatarus_connector::{Connector, MAX_NOTES_PER_RECORD, MemoryBackend, TokenTrust};
 use tatarus_net::PeerIdentity;
 
 struct Path {
@@ -236,6 +237,272 @@ async fn a_credential_is_refused_unless_minted_for_this_connector_and_this_peer(
 
     // Nothing above reached the backend.
     assert!(path.backend.journal().is_empty());
+}
+
+/// The Token Service lets an agent exchange its root for a credential with
+/// this connector as audience and its own certificate as `cnf`, with no
+/// gateway in the exchange. The resource server alone would accept that
+/// credential from the agent: audience, actor, pod and `cnf` all match. The
+/// connector refuses it, because a call that did not come through the
+/// gateway did not pass the gates.
+#[tokio::test]
+async fn an_agent_presenting_its_own_direct_exchanged_credential_is_refused() {
+    let mut path = Path::new().await;
+    let direct = path
+        .world
+        .direct_credential(&mut path.svc, &path.agent, &["records:read"], T0);
+    // The credential is what the agent would hold: minted for this connector.
+    assert_eq!(direct.claims.aud.as_str(), common::CONNECTOR_RESOURCE);
+    let request = get_record(1, "inv-2026-001");
+
+    let from_agent = path
+        .connector
+        .handle(mcp(&request, Some(&direct.compact_jws)), &path.agent)
+        .await;
+    assert_eq!(from_agent.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body_json(from_agent).await["error"]["data"]["reason"],
+        "invalid_token"
+    );
+
+    // The same credential relayed by the gateway fails the sender binding.
+    let from_gateway = path
+        .connector
+        .handle(mcp(&request, Some(&direct.compact_jws)), &path.gateway)
+        .await;
+    assert_eq!(from_gateway.status(), StatusCode::UNAUTHORIZED);
+
+    // The gateway's own exchange of the same root is what the connector
+    // serves.
+    let token = path.credential(&["records:read"]);
+    let served = path
+        .connector
+        .handle(mcp(&request, Some(&token)), &path.gateway)
+        .await;
+    assert_eq!(served.status(), StatusCode::OK);
+}
+
+/// A reload replaces the roots, the working certificates and the gateway
+/// set together, and keeps the replay cache.
+#[tokio::test]
+async fn a_trust_reload_changes_the_gateway_set_and_keeps_spent_credentials() {
+    let mut path = Path::new().await;
+    let token = path.credential(&["records:write"]);
+    let write = annotate(1, "inv-2026-001", "paid", "key-reload");
+    let first = path
+        .connector
+        .handle(mcp(&write, Some(&token)), &path.gateway)
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // A catalog without this gateway: its credentials are refused at once.
+    let mut without = path.world.trust(&path.svc);
+    without.forwarding_gateways.clear();
+    path.connector.authorizer().replace_trust(without);
+    assert!(path.connector.authorizer().forwarding_gateways().is_empty());
+    let fresh = path.credential(&["records:read"]);
+    let refused = path
+        .connector
+        .handle(
+            mcp(&get_record(2, "inv-2026-001"), Some(&fresh)),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    // The gateway restored: served again, and the credential spent before
+    // the reload is still spent on its body alone.
+    let restored: TokenTrust = path.world.trust(&path.svc);
+    path.connector.authorizer().replace_trust(restored);
+    let served = path
+        .connector
+        .handle(
+            mcp(&get_record(3, "inv-2026-001"), Some(&fresh)),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(served.status(), StatusCode::OK);
+    let replay = path
+        .connector
+        .handle(
+            mcp(
+                &annotate(4, "inv-2026-001", "paid twice", "key-reload-2"),
+                Some(&token),
+            ),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(path.backend.journal().len(), 1);
+}
+
+/// A record holds [`MAX_NOTES_PER_RECORD`] notes. The write after that is a
+/// tool error, the record stays readable, and the operator's retraction
+/// makes room again.
+#[tokio::test]
+async fn a_full_record_refuses_the_next_write_and_stays_readable() {
+    let mut path = Path::new().await;
+    for n in 0..MAX_NOTES_PER_RECORD {
+        let token = path.credential(&["records:write"]);
+        let written = path
+            .connector
+            .handle(
+                mcp(
+                    &annotate(1, "inv-2026-001", &format!("note {n}"), &format!("key-{n}")),
+                    Some(&token),
+                ),
+                &path.gateway,
+            )
+            .await;
+        assert_eq!(written.status(), StatusCode::OK);
+    }
+    let token = path.credential(&["records:write"]);
+    let over = path
+        .connector
+        .handle(
+            mcp(
+                &annotate(2, "inv-2026-001", "one more", "key-over"),
+                Some(&token),
+            ),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(over.status(), StatusCode::OK);
+    let over = body_json(over).await;
+    assert_eq!(over["result"]["isError"], true);
+    assert_eq!(over["result"]["structuredContent"]["error"], "record_full");
+
+    let token = path.credential(&["records:read"]);
+    let read = path
+        .connector
+        .handle(
+            mcp(&get_record(3, "inv-2026-001"), Some(&token)),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    let read = body_json(read).await;
+    assert_eq!(
+        read["result"]["structuredContent"]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        MAX_NOTES_PER_RECORD
+    );
+
+    let first = path.backend.journal()[0].note.id;
+    path.backend
+        .retract(
+            &tatarus_connector::RecordId::parse("inv-2026-001").unwrap(),
+            first,
+        )
+        .unwrap();
+    let token = path.credential(&["records:write"]);
+    let again = path
+        .connector
+        .handle(
+            mcp(
+                &annotate(4, "inv-2026-001", "one more", "key-over"),
+                Some(&token),
+            ),
+            &path.gateway,
+        )
+        .await;
+    let again = body_json(again).await;
+    assert_eq!(again["result"]["isError"], false);
+}
+
+/// A client that follows the handshake holds nothing but what `initialize`
+/// returned. The connector issues the session identifier the legacy
+/// transport requires on every later request.
+#[tokio::test]
+async fn a_client_needs_only_what_initialize_returned() {
+    let mut path = Path::new().await;
+    let init = path
+        .connector
+        .handle(
+            mcp_in_session(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"envoy","version":"1"}}}"#,
+                None,
+                None,
+            ),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(init.status(), StatusCode::OK);
+    let session = init
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize returns a session")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(session.len(), 32);
+    assert!(session.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // Another initialize gets another session.
+    let second = path
+        .connector
+        .handle(
+            mcp_in_session(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"envoy","version":"1"}}}"#,
+                None,
+                None,
+            ),
+            &path.gateway,
+        )
+        .await;
+    assert_ne!(second.headers().get("mcp-session-id").unwrap(), &session);
+
+    let notified = path
+        .connector
+        .handle(
+            mcp_in_session(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                None,
+                Some(&session),
+            ),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(notified.status(), StatusCode::ACCEPTED);
+
+    let list = path
+        .connector
+        .handle(
+            mcp_in_session(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                None,
+                Some(&session),
+            ),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(list.status(), StatusCode::OK);
+
+    let token = path.credential(&["records:read"]);
+    let read = path
+        .connector
+        .handle(
+            mcp_in_session(&get_record(3, "inv-2026-001"), Some(&token), Some(&session)),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+
+    // Without a session, a request after initialize is not classified.
+    let sessionless = path
+        .connector
+        .handle(
+            mcp_in_session(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+                None,
+                None,
+            ),
+            &path.gateway,
+        )
+        .await;
+    assert_eq!(sessionless.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

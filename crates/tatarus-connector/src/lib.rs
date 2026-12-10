@@ -48,6 +48,7 @@ pub use auth::{AuthFailure, Authorized, Authorizer, TokenTrust};
 pub use backend::{BackendError, BackendFuture, BackendPort, JournalEntry, MemoryBackend};
 pub use connector::{Connector, ConnectorLimits, MCP_PATH};
 pub use record::{
-    Annotation, IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, MAX_NOTE_BYTES, MAX_RECORD_ID_BYTES,
-    Note, NoteId, NoteText, Record, RecordError, RecordId,
+    Annotation, IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, MAX_NOTE_BYTES, MAX_NOTES_PER_RECORD,
+    MAX_RECORD_BODY_BYTES, MAX_RECORD_ID_BYTES, Note, NoteId, NoteText, Record, RecordError,
+    RecordId,
 };

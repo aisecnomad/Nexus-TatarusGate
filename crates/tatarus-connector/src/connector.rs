@@ -18,8 +18,8 @@ use tatarus_core::{Clock, Reason, Refusal, Stage};
 use tatarus_crypto::sha256;
 use tatarus_mcp::{
     HeaderBindings, HttpReply, Implementation, ImplementationError, Request as McpRequest,
-    RequestId, Revision, ToolsCall, accepted_reply, classify, discover_reply, ping_reply,
-    refusal_reply, result_reply,
+    RequestId, Revision, SESSION_HEADER, ToolsCall, accepted_reply, classify, discover_reply,
+    ping_reply, refusal_reply, result_reply,
 };
 use tatarus_net::{PeerIdentity, read_limited_within, strip_untrusted_headers};
 
@@ -135,31 +135,38 @@ impl Connector {
                 ));
             }
         };
-        reply(self.dispatch(&headers, &body, peer).await)
+        self.dispatch(&headers, &body, peer).await
     }
 
-    async fn dispatch(&self, headers: &HeaderMap, body: &[u8], peer: &PeerIdentity) -> HttpReply {
+    async fn dispatch(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: &PeerIdentity,
+    ) -> Response<Full<Bytes>> {
         let classified = match classify(headers, body) {
             Ok(classified) => classified,
-            Err(rejected) => return rejected.reply(None),
+            Err(rejected) => return reply(rejected.reply(None)),
         };
         let revision = classified.revision();
         match classified.into_request() {
             McpRequest::Initialize(request) => {
                 match self.initialize_result(request.client().requested_version()) {
-                    Ok(result) => result_reply(request.id(), result),
-                    Err(_) => internal_fault(Some(request.id())),
+                    Ok(result) => with_session(reply(result_reply(request.id(), result))),
+                    Err(_) => reply(internal_fault(Some(request.id()))),
                 }
             }
-            McpRequest::Initialized | McpRequest::Cancelled(_) => accepted_reply(),
-            McpRequest::Ping(id) => ping_reply(&id),
-            McpRequest::Discover(request) => discover_reply(request.id(), &self.implementation),
+            McpRequest::Initialized | McpRequest::Cancelled(_) => reply(accepted_reply()),
+            McpRequest::Ping(id) => reply(ping_reply(&id)),
+            McpRequest::Discover(request) => {
+                reply(discover_reply(request.id(), &self.implementation))
+            }
             McpRequest::ToolsList(request) => match tools_list_result() {
-                Ok(result) => result_reply(request.id(), result),
-                Err(_) => internal_fault(Some(request.id())),
+                Ok(result) => reply(result_reply(request.id(), result)),
+                Err(_) => reply(internal_fault(Some(request.id()))),
             },
             McpRequest::ToolsCall(call) => {
-                self.tools_call(headers, body, peer, call, revision).await
+                reply(self.tools_call(headers, body, peer, call, revision).await)
             }
         }
     }
@@ -335,6 +342,7 @@ fn backend_failure(id: &RequestId, error: BackendError) -> HttpReply {
         // The caller's own mistakes are tool errors: it can act on them.
         BackendError::NotFound => tool_error(id, "record_not_found"),
         BackendError::Conflict => tool_error(id, "idempotency_key_conflict"),
+        BackendError::Full => tool_error(id, "record_full"),
         // Everything else is the deployment's. The caller is told to retry,
         // or that the fate of its write is unknown; nothing more.
         BackendError::Refused | BackendError::Malformed | BackendError::Unavailable => {
@@ -362,6 +370,38 @@ fn plain(status: StatusCode) -> Response<Full<Bytes>> {
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// Adds a fresh session identifier to an `initialize` response.
+///
+/// The legacy transport requires a session header on every request after
+/// `initialize`, and the identifier a client sends is the one the server
+/// returned. This connector keeps no session state: every request is
+/// authorised on its own credential, so the identifier is a handle the
+/// client echoes and nothing the connector relies on. It is random so that
+/// no two clients share one and none can be guessed from another; it is not
+/// a secret, and it is not logged.
+///
+/// When the random source fails the response is an outage, not an
+/// `initialize` result without the header: a client that followed that
+/// handshake could never make a second request.
+fn with_session(mut response: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    let Ok(bytes) = tatarus_crypto::random::random_array::<16>() else {
+        tracing::error!("the random source failed; no session could be issued");
+        return reply(refusal_reply(
+            None,
+            &Refusal::new(Reason::DependencyUnavailable, Stage::Dispatch).with_retry_after_secs(1),
+        ));
+    };
+    let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    match HeaderValue::from_str(&text) {
+        Ok(value) => {
+            response.headers_mut().insert(SESSION_HEADER, value);
+            response
+        }
+        // Thirty-two hex digits are always a header value.
+        Err(_) => reply(internal_fault(None)),
+    }
 }
 
 /// An MCP reply as the HTTP response, marked uncacheable.
