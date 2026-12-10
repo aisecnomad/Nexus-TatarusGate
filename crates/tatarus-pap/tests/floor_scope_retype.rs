@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use serde_json::json;
 use tatarus_core::{
     ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
-    Namespace, SpiffeId, Subject, TaintFlags, TaintView, ToolName, TrustDomain, TrustTier,
+    Namespace, RuleId, SpiffeId, Subject, TaintFlags, TaintView, ToolName, TrustDomain, TrustTier,
 };
 use tatarus_pap::ProofError;
 use tatarus_pap::proofs::{PlatformProofInput, TeamInventory, prove_platform_bundle};
@@ -75,8 +75,11 @@ fn prove(candidate: &str) -> Result<PolicyStore, ProofError> {
     prove_against(OLD_FLOOR, candidate)
 }
 
-/// A rule that the validator warns can never apply: no principal is a
-/// `Tatarus::Tool`. It loads, with a warning.
+/// A rule that can never apply: no principal is a `Tatarus::Tool`.
+/// `PlatformFloor::load` refuses a floor that holds one
+/// (`FloorRuleNeverApplies` is an error), so no receiver installs it; the proof
+/// path tolerates it only as the previous floor, and in the candidate only
+/// until the monotonicity proof has run.
 const DEAD_RULE: &str = r#"
 @id("dead-rule")
 forbid (principal is Tatarus::Tool, action, resource)
@@ -86,6 +89,16 @@ when { resource.high_impact };
 /// Runs the platform proofs for `candidate` against `previous`, with two
 /// signers and no exceptions.
 fn prove_against(previous: &str, candidate: &str) -> Result<PolicyStore, ProofError> {
+    prove_against_with_exceptions(previous, candidate, &[])
+}
+
+/// Runs the platform proofs for `candidate` against `previous`, with two
+/// signers declaring `floor_exceptions`.
+fn prove_against_with_exceptions(
+    previous: &str,
+    candidate: &str,
+    floor_exceptions: &[RuleId],
+) -> Result<PolicyStore, ProofError> {
     let trust_domain = TrustDomain::parse("prod.example").unwrap();
     let schema = base_schema().unwrap();
     let teams = vec![(Namespace::parse("finance").unwrap(), TEAM.to_owned())];
@@ -97,7 +110,7 @@ fn prove_against(previous: &str, candidate: &str) -> Result<PolicyStore, ProofEr
         floor_cedar: candidate,
         teams: &teams,
         previous_floor: Some((previous, &schema)),
-        floor_exceptions: &[],
+        floor_exceptions,
         distinct_signer_count: 2,
         inventory: &inventory,
         recorded_corpus: &[],
@@ -190,26 +203,48 @@ fn weakened_rule(result: Result<PolicyStore, ProofError>) -> String {
 }
 
 #[test]
-fn a_floor_that_already_holds_a_rule_that_never_applies_can_be_published_again() {
-    // A candidate rule with a validator warning covers no other rule. It must
-    // still stand for itself, or a floor that holds one could never be
-    // published again without an exception for a rule nobody touched.
+fn a_candidate_that_holds_a_rule_that_never_applies_is_refused_as_every_receiver_refuses_it() {
+    // The bundle verifier and the Engine load the floor with
+    // `PlatformFloor::load`, which refuses a rule that can never apply. The
+    // proof must refuse the same candidate, whatever the previous floor held,
+    // or the PAP signs a floor that no receiver installs while the operator
+    // believes it is in force.
     let floor = format!("{OLD_FLOOR}{DEAD_RULE}");
-    let store = prove_against(&floor, &floor).unwrap();
+    let schema = base_schema().unwrap();
+    let receiver = PlatformFloor::load(&BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(2),
+        schema: &schema,
+        policies: &floor,
+    });
+    assert!(
+        receiver.is_err(),
+        "the premise: a receiver refuses this floor"
+    );
+
+    for candidate in [
+        floor.clone(),
+        format!(
+            "{floor}\n@id(\"no-agentic-high-impact\")\nforbid (principal, action, resource)\nwhen {{ resource.high_impact && resource.agentic }};"
+        ),
+    ] {
+        match prove_against(&floor, &candidate) {
+            Err(ProofError::EngineLoad { .. }) => {}
+            Err(other) => panic!("refused for another reason: {other}"),
+            Ok(_) => panic!("accepted a floor that no receiver loads"),
+        }
+    }
+
+    // The way out is to drop the rule, which is the removal of a floor rule
+    // and needs the two-signer exception that any removal needs
+    // (`a_rule_that_never_applies_stands_for_itself_only`). With it, the floor
+    // every receiver loads is published, and it still denies the call.
+    let exception = [RuleId::parse("platform::dead-rule").unwrap()];
+    let store = prove_against_with_exceptions(&floor, OLD_FLOOR, &exception).unwrap();
     assert!(matches!(
         evaluate(&store, &high_impact_call_with_an_evaluation_key()),
         Decision::Deny(_)
     ));
-
-    // The same when a rule is added in front of it or behind it: where the
-    // rule sits in the text does not change what it is.
-    let added = r#"
-@id("no-agentic-high-impact")
-forbid (principal, action, resource)
-when { resource.high_impact && resource.agentic };
-"#;
-    prove_against(&floor, &format!("{added}{floor}")).unwrap();
-    prove_against(&floor, &format!("{floor}{added}")).unwrap();
 }
 
 #[test]
