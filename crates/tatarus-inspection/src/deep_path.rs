@@ -40,15 +40,26 @@
 //!
 //! # What this module does not do
 //!
-//! It judges actions only. The larger content classifier the specification
-//! gives an uncertain tool result or document (`INS-162`) has no flow here
-//! yet. It does not write taint, mint an approval or send a `503`: it says
-//! which of those the caller must do. It does not sample low-risk traffic
-//! off the request path (`INS-139`).
+//! It does not write taint, mint an approval or send a `503`: it says which
+//! of those the caller must do. It does not sample low-risk traffic off the
+//! request path (`INS-139`).
+//!
+//! # Content with no action
+//!
+//! A tool result or a retrieved document whose fast-path score is uncertain
+//! has no action to judge (`INS-162`). [`DeepPathService::begin_content`]
+//! queues it for the larger content classifier under the uncertain-band
+//! reason, always inline: there is no call to retry, so there is no ticket.
+//! The transport gets an [`Effect::Classify`] with the item's digest and
+//! reports the raw reply with [`DeepPathService::content_verdict`]. The
+//! result can only block the item or raise taint (`INS-163`); see
+//! [`ContentVerdict`] for the readings where `INS-Q18` leaves the classifier's
+//! failure behaviour open.
 
 use std::collections::BTreeMap;
 
-use tatarus_core::{Clock, Sha256Digest, TaintFlags, TicketId, Txn, UnixMillis};
+use serde::Deserialize;
+use tatarus_core::{Clock, Reason, Sha256Digest, TaintFlags, TicketId, Txn, UnixMillis};
 use tatarus_crypto::sha256;
 use thiserror::Error;
 
@@ -110,6 +121,91 @@ pub struct AuditCall {
     pub request_digest: Sha256Digest,
 }
 
+/// A tool result or a retrieved document for the larger content classifier
+/// (`INS-162`).
+///
+/// The service holds the item's digest, never its bytes: the transport keeps
+/// the item and sends it to the classifier when told to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentItem {
+    /// The authenticated tenant of the tree. It is the unit of fairness.
+    pub tenant: String,
+    /// The delegation tree the item arrived in.
+    pub txn: Txn,
+    /// SHA-256 of the item as the fast path scanned it.
+    pub digest: Sha256Digest,
+}
+
+/// What the larger content classifier found in an item (`INS-163`).
+///
+/// No value releases more than the item had: `Clean` leaves the item and the
+/// tree as they were, and the other two only restrict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentVerdict {
+    /// Nothing found. The item is released as it would have been.
+    Clean,
+    /// Something doubtful. The item is released and the tree's taint is
+    /// raised.
+    Suspicious,
+    /// An attack. The item is blocked and the tree's taint is raised.
+    Malicious,
+}
+
+impl ContentVerdict {
+    /// Reads a classifier's raw reply, `{"verdict": "clean"}` with
+    /// `suspicious` or `malicious` as the other values.
+    ///
+    /// Anything else is [`ContentVerdict::Malicious`]. The classifier reads
+    /// content an attacker wrote, so a reply bent out of shape must not be
+    /// worth more to the attacker than the verdict it replaced.
+    #[must_use]
+    pub fn parse_fail_closed(raw_json: &str) -> Self {
+        const MAX_CLASSIFIER_RAW_JSON_BYTES: usize = 1_024;
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            verdict: ContentVerdict,
+        }
+
+        let limits = tatarus_canon::Limits {
+            max_bytes: MAX_CLASSIFIER_RAW_JSON_BYTES,
+            ..tatarus_canon::Limits::DEFAULT
+        };
+        if tatarus_canon::parse(raw_json.as_bytes(), &limits).is_err() {
+            return Self::Malicious;
+        }
+        serde_json::from_str::<Wire>(raw_json).map_or(Self::Malicious, |wire| wire.verdict)
+    }
+
+    /// What happens to the item and its tree.
+    #[must_use]
+    pub const fn outcome(self) -> DeepPathOutcome {
+        const UNTRUSTED: TaintFlags = TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        };
+        match self {
+            Self::Clean => DeepPathOutcome {
+                action: InspectionAction::Pass,
+                reason: None,
+                taint_delta: TaintFlags::CLEAN,
+            },
+            Self::Suspicious => DeepPathOutcome {
+                action: InspectionAction::TaintOnly,
+                reason: None,
+                taint_delta: UNTRUSTED,
+            },
+            Self::Malicious => DeepPathOutcome {
+                action: InspectionAction::Block,
+                reason: Some(Reason::InspectionBlocked),
+                taint_delta: UNTRUSTED,
+            },
+        }
+    }
+}
+
 /// Where a call stands after [`DeepPathService::begin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "the call is answered, waits or is pending"]
@@ -136,8 +232,18 @@ pub enum Effect {
         /// What the auditor is shown.
         view: AuditorView,
     },
-    /// Stop this audit at the auditor. Its reply is no longer wanted and
-    /// would be ignored.
+    /// Send the item with this digest to the larger content classifier.
+    /// Report its reply with [`DeepPathService::content_verdict`] or its
+    /// failure with [`DeepPathService::failed`].
+    Classify {
+        /// The audit.
+        audit: AuditId,
+        /// The item's digest, as given to
+        /// [`DeepPathService::begin_content`].
+        item: Sha256Digest,
+    },
+    /// Stop this audit at the auditor or the classifier. Its reply is no
+    /// longer wanted and would be ignored.
     Stop(AuditId),
     /// Answer the call that waits on this audit.
     Answer {
@@ -227,13 +333,38 @@ enum CallPhase {
     Ticketed(TicketId),
 }
 
+/// What an audit works on.
+#[derive(Debug)]
+enum Work {
+    /// An action, shown to the auditor as this view. A ticket for the call
+    /// is minted only over bytes with this digest.
+    Action {
+        view: AuditorView,
+        request_digest: Sha256Digest,
+    },
+    /// A content item with this digest, for the larger classifier.
+    Content { item: Sha256Digest },
+}
+
+impl Work {
+    /// The effect that starts this work at the transport.
+    fn start(&self, audit: AuditId) -> Effect {
+        match self {
+            Self::Action { view, .. } => Effect::Audit {
+                audit,
+                view: view.clone(),
+            },
+            Self::Content { item } => Effect::Classify { audit, item: *item },
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Held {
     txn: Txn,
     high_impact: bool,
-    view: AuditorView,
+    work: Work,
     view_bytes: usize,
-    request_digest: Sha256Digest,
     phase: CallPhase,
     /// The transport has been told to run this audit and not to stop it.
     running: bool,
@@ -365,11 +496,12 @@ impl DeepPathService {
                 };
             }
         };
+        let work = Work::Action {
+            view,
+            request_digest: call.request_digest,
+        };
         if running {
-            effects.push(Effect::Audit {
-                audit,
-                view: view.clone(),
-            });
+            effects.push(work.start(audit));
         }
         let call_state = if phase == CallPhase::AwaitingTicket {
             CallState::Pending(audit)
@@ -382,9 +514,8 @@ impl DeepPathService {
             Held {
                 txn: call.txn,
                 high_impact,
-                view,
+                work,
                 view_bytes,
-                request_digest: call.request_digest,
                 phase,
                 running,
             },
@@ -395,11 +526,109 @@ impl DeepPathService {
         }
     }
 
+    /// Takes a tool result or a retrieved document whose fast-path score is
+    /// uncertain (`INS-162`).
+    ///
+    /// The item is classified inline or not at all. The answer is a
+    /// [`CallState::Answered`] with the shed outcome (item released, tree
+    /// tainted) when there is no room, or a [`CallState::Waiting`] whose
+    /// [`Effect::Answer`] follows.
+    pub fn begin_content(
+        &mut self,
+        now: UnixMillis,
+        item: ContentItem,
+        approver: ApproverState,
+    ) -> Begun {
+        let submitted = self.capacity.submit(
+            now,
+            &item.tenant,
+            AuditReason::UncertainBand,
+            DeepPathMode::Inline,
+        );
+        let mut effects = Vec::new();
+        self.apply(now, submitted.events, approver, &mut effects);
+        let (audit, running) = match submitted.admission {
+            Admission::Run(audit) => (audit, true),
+            Admission::Wait(audit) => (audit, false),
+            Admission::PendingNow(audit) => {
+                // An inline submission is never pending. If the scheduler
+                // said so, the item has no ticket to wait behind: give the
+                // place back and answer as shed.
+                if let Ok(released) = self.capacity.cancel(now, audit) {
+                    self.apply(now, released.events, approver, &mut effects);
+                }
+                return Begun {
+                    call: CallState::Answered(handle_inline_timeout_or_shed()),
+                    effects,
+                };
+            }
+            Admission::Shed(_) | Admission::Refused(_) => {
+                return Begun {
+                    call: CallState::Answered(handle_inline_timeout_or_shed()),
+                    effects,
+                };
+            }
+        };
+        let work = Work::Content { item: item.digest };
+        if running {
+            effects.push(work.start(audit));
+        }
+        self.held.insert(
+            audit,
+            Held {
+                txn: item.txn,
+                high_impact: false,
+                work,
+                view_bytes: 0,
+                phase: CallPhase::Waiting,
+                running,
+            },
+        );
+        Begun {
+            call: CallState::Waiting(audit),
+            effects,
+        }
+    }
+
+    /// Takes the larger classifier's raw reply for a running content item
+    /// (`INS-163`).
+    ///
+    /// A reply for an audit that is not running, or that is an action audit,
+    /// is ignored.
+    pub fn content_verdict(
+        &mut self,
+        now: UnixMillis,
+        audit: AuditId,
+        raw_reply: &str,
+        approver: ApproverState,
+    ) -> Vec<Effect> {
+        if !self
+            .held
+            .get(&audit)
+            .is_some_and(|held| held.running && matches!(held.work, Work::Content { .. }))
+        {
+            return Vec::new();
+        }
+        let Ok(released) = self.capacity.complete(now, audit) else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        if self.forget(audit).is_some() {
+            effects.push(Effect::Answer {
+                audit,
+                outcome: ContentVerdict::parse_fail_closed(raw_reply).outcome(),
+            });
+        }
+        self.apply(now, released.events, approver, &mut effects);
+        effects
+    }
+
     /// Takes the auditor's raw reply for a running audit.
     ///
     /// A reply for an audit that is not running is ignored: the audit was
     /// shed, timed out, answered already, or lost its slot and will be sent
-    /// again.
+    /// again. So is a reply for a content item: an auditor's `aligned` says
+    /// nothing about content.
     pub fn verdict(
         &mut self,
         now: UnixMillis,
@@ -407,7 +636,11 @@ impl DeepPathService {
         raw_reply: &str,
         approver: ApproverState,
     ) -> Vec<Effect> {
-        if !self.held.get(&audit).is_some_and(|held| held.running) {
+        if !self
+            .held
+            .get(&audit)
+            .is_some_and(|held| held.running && matches!(held.work, Work::Action { .. }))
+        {
             return Vec::new();
         }
         let Ok(released) = self.capacity.complete(now, audit) else {
@@ -522,7 +755,11 @@ impl DeepPathService {
             .get(&audit)
             .filter(|held| held.phase == CallPhase::AwaitingTicket)
             .ok_or(IssueError::NotPending)?;
-        if sha256(&request_bytes) != held.request_digest {
+        let Work::Action { request_digest, .. } = &held.work else {
+            // A content item has no call to retry and so no ticket.
+            return Err(IssueError::NotPending);
+        };
+        if sha256(&request_bytes) != *request_digest {
             return Err(IssueError::OtherRequest);
         }
         let ticket = PendingAuditTicket::mint(
@@ -651,10 +888,7 @@ impl DeepPathService {
                 CapacityEvent::Start(audit) => {
                     if let Some(held) = self.held.get_mut(&audit) {
                         held.running = true;
-                        effects.push(Effect::Audit {
-                            audit,
-                            view: held.view.clone(),
-                        });
+                        effects.push(held.work.start(audit));
                     }
                 }
                 CapacityEvent::Preempted(audit) => {
@@ -677,6 +911,7 @@ impl DeepPathService {
                 CapacityEvent::Pending(audit) => {
                     if let Some(held) = self.held.get_mut(&audit)
                         && held.phase == CallPhase::Waiting
+                        && matches!(held.work, Work::Action { .. })
                     {
                         held.phase = CallPhase::AwaitingTicket;
                         effects.push(Effect::Pending(audit));

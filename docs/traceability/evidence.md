@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 381 of 3,889 requirements have an entry (327 of 2,757 security-critical): 4 full and 377 partial, over 688 named tests.
+Branch `main`. 383 of 3,889 requirements have an entry (329 of 2,757 security-critical): 4 full and 379 partial, over 693 named tests.
 
 ## By section
 
@@ -25,7 +25,7 @@ Branch `main`. 381 of 3,889 requirements have an entry (327 of 2,757 security-cr
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 22 |
-| Inspection | INS | 248 | 0 | 33 |
+| Inspection | INS | 248 | 0 | 35 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
@@ -3000,6 +3000,34 @@ Partial; security-critical; components at level library, primitives.
 Tests:
 - `tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed`
 - `tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs`
+
+### INS-162: An uncertain score on content with no action runs a larger content classifier on the item
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `DeepPathService::begin_content` takes an item with no action and emits one `Classify` effect with the item's digest and no `Audit` effect. An auditor's reply for that item is ignored, and the item has no ticket. The item competes as uncertain-band work: a reserved high-impact audit takes its slot, and it is sent to the classifier again afterwards. Over 256 generated sequences no item is sent to the auditor and no action to the classifier.
+
+**Does not show.** A classifier. The service names the item by digest and the transport is to send it; no transport and no model exist, and no service log. The router does not yet send a tool result or a document here. Which model it is and its deadline are open (INS-Q18); the item is given the inline deadline.
+
+Tests:
+- `tatarus-inspection::deep_path_service::an_uncertain_item_goes_to_the_larger_classifier_whose_result_blocks_it_or_raises_taint`
+- `tatarus-inspection::deep_path_service::an_auditors_reply_and_a_classifiers_reply_cannot_stand_in_for_each_other`
+- `tatarus-inspection::deep_path_service::a_reserved_high_impact_audit_takes_the_slot_of_an_item_being_classified`
+- `tatarus-inspection::deep_path_service::no_call_and_no_ticket_passes_without_an_aligned_verdict_of_its_own_audit`
+
+### INS-163: The larger content classifier can only block the item or raise taint
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Each of the three results maps to: the item released with no taint, the item released with `untrusted_content` raised, or the item blocked with it raised. A reply that is not exactly one of the three, with an extra field, a wrong case, an auditor's verdict, or more than 1,024 bytes, blocks the item. An item with no room, a failed classifier and a passed deadline each release the item with the tree tainted. Over 256 generated sequences a content item passes clean only on its own `clean` reply and is never sent to approval.
+
+**Does not show.** The item's zone, which this service does not hold or change, and the write of the taint. The outcome is a value the caller applies. That a malformed reply blocks and a timeout taints is the code's reading where INS-Q18 leaves the failure behaviour open.
+
+Tests:
+- `tatarus-inspection::deep_path_service::an_uncertain_item_goes_to_the_larger_classifier_whose_result_blocks_it_or_raises_taint`
+- `tatarus-inspection::deep_path_service::a_classifier_reply_bent_out_of_shape_blocks_the_item`
+- `tatarus-inspection::deep_path_service::an_item_the_classifier_cannot_take_or_finish_is_released_with_the_tree_tainted`
+- `tatarus-inspection::deep_path_service::no_call_and_no_ticket_passes_without_an_aligned_verdict_of_its_own_audit`
 
 ### INS-170: Inline mode: on routes that are not high-impact a call waits up to 1,000 ms for a verdict
 

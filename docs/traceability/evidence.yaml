@@ -3886,6 +3886,41 @@ evidence:
     call several model families in one tree (`INS-Q18`).
 
     '
+- requirement: INS-162
+  covers: partial
+  tests:
+  - tatarus-inspection::deep_path_service::an_uncertain_item_goes_to_the_larger_classifier_whose_result_blocks_it_or_raises_taint
+  - tatarus-inspection::deep_path_service::an_auditors_reply_and_a_classifiers_reply_cannot_stand_in_for_each_other
+  - tatarus-inspection::deep_path_service::a_reserved_high_impact_audit_takes_the_slot_of_an_item_being_classified
+  - tatarus-inspection::deep_path_service::no_call_and_no_ticket_passes_without_an_aligned_verdict_of_its_own_audit
+  shows: >-
+    `DeepPathService::begin_content` takes an item with no action and emits one `Classify` effect with
+    the item's digest and no `Audit` effect. An auditor's reply for that item is ignored, and the item
+    has no ticket. The item competes as uncertain-band work: a reserved high-impact audit takes its
+    slot, and it is sent to the classifier again afterwards. Over 256 generated sequences no item is
+    sent to the auditor and no action to the classifier.
+  not_shown: >-
+    A classifier. The service names the item by digest and the transport is to send it; no transport and
+    no model exist, and no service log. The router does not yet send a tool result or a document here.
+    Which model it is and its deadline are open (INS-Q18); the item is given the inline deadline.
+- requirement: INS-163
+  covers: partial
+  tests:
+  - tatarus-inspection::deep_path_service::an_uncertain_item_goes_to_the_larger_classifier_whose_result_blocks_it_or_raises_taint
+  - tatarus-inspection::deep_path_service::a_classifier_reply_bent_out_of_shape_blocks_the_item
+  - tatarus-inspection::deep_path_service::an_item_the_classifier_cannot_take_or_finish_is_released_with_the_tree_tainted
+  - tatarus-inspection::deep_path_service::no_call_and_no_ticket_passes_without_an_aligned_verdict_of_its_own_audit
+  shows: >-
+    Each of the three results maps to: the item released with no taint, the item released with
+    `untrusted_content` raised, or the item blocked with it raised. A reply that is not exactly one of
+    the three, with an extra field, a wrong case, an auditor's verdict, or more than 1,024 bytes, blocks
+    the item. An item with no room, a failed classifier and a passed deadline each release the item with
+    the tree tainted. Over 256 generated sequences a content item passes clean only on its own `clean`
+    reply and is never sent to approval.
+  not_shown: >-
+    The item's zone, which this service does not hold or change, and the write of the taint. The outcome
+    is a value the caller applies. That a malformed reply blocks and a timeout taints is the code's
+    reading where INS-Q18 leaves the failure behaviour open.
 - requirement: INS-170
   covers: partial
   tests:

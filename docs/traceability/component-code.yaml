@@ -141,7 +141,7 @@ components:
       check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules,
       multimodal policy, and the capacity scheduler (reservation by reason, reserved concurrency per tenant,
       weighted sharing, admission control), joined with the ticket store into the inline and hold flows
-      by `DeepPathService`, with the auditor behind a port of values. No auditor model inference service
+      by `DeepPathService`, with the auditor and the larger content classifier behind ports of values. No auditor model inference service
       yet, and no transport calls the service. `HostedPlan` (`MED-189..206`) settles which provider-hosted
       tools leave with a model request and what the response that follows one owes; no model route calls
       it.

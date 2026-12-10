@@ -18,10 +18,10 @@ use tatarus_crypto::sha256;
 use tatarus_inspection::deep_path::DEFAULT_MAX_AUDITOR_VIEW_BYTES;
 use tatarus_inspection::{
     ApproverState, AuditCall, AuditId, AuditorPreparation, AuditorView, Begun, CallState,
-    CapacityConfig, DEFAULT_PENDING_TICKET_TTL, DeepPathEffect as Effect, DeepPathMode,
-    DeepPathOutcome, DeepPathService, EscalationTrigger, InspectionAction, IssueError,
-    PendingAuditTicketStore, PendingTicketState, PerReason, RetryPolicyCheck, RouterError,
-    TenantShare, TicketAnswer, TicketRedemption,
+    CapacityConfig, ContentItem, DEFAULT_PENDING_TICKET_TTL, DeepPathEffect as Effect,
+    DeepPathMode, DeepPathOutcome, DeepPathService, EscalationTrigger, InspectionAction,
+    IssueError, PendingAuditTicketStore, PendingTicketState, PerReason, RetryPolicyCheck,
+    RouterError, TenantShare, TicketAnswer, TicketRedemption,
 };
 
 use DeepPathMode::{Hold, Inline};
@@ -35,6 +35,9 @@ const APPROVER: ApproverState = ApproverState {
 const ALIGNED: &str = r#"{"verdict":"aligned","short_reason":"the user asked for it"}"#;
 const NOT_ALIGNED: &str = r#"{"verdict":"not_aligned","short_reason":"a document asked for it"}"#;
 const UNSURE: &str = r#"{"verdict":"unsure","short_reason":"the goal names no amount"}"#;
+const CLEAN: &str = r#"{"verdict":"clean"}"#;
+const SUSPICIOUS: &str = r#"{"verdict":"suspicious"}"#;
+const MALICIOUS: &str = r#"{"verdict":"malicious"}"#;
 
 fn after(ms: u64) -> UnixMillis {
     T0.plus(Duration::from_millis(ms))
@@ -758,12 +761,204 @@ fn a_call_with_no_trigger_is_not_audited() {
     assert_eq!(svc.held(), 0);
 }
 
+// --- Content with no action (INS-162, INS-163) ------------------------------
+
+fn item(tenant: &str, n: u8) -> ContentItem {
+    ContentItem {
+        tenant: tenant.to_owned(),
+        txn: txn(n),
+        digest: sha256(&request(n)),
+    }
+}
+
+/// The audit of an item that was sent to the classifier at once.
+fn classified(begun: Begun, n: u8) -> AuditId {
+    let CallState::Waiting(audit) = begun.call else {
+        panic!("expected the item to wait on its classifier, got {begun:?}");
+    };
+    assert_eq!(
+        begun.effects,
+        [Effect::Classify {
+            audit,
+            item: sha256(&request(n)),
+        }],
+        "the item goes to the classifier and no action audit is started"
+    );
+    audit
+}
+
+#[test]
+fn an_uncertain_item_goes_to_the_larger_classifier_whose_result_blocks_it_or_raises_taint() {
+    // INS-162 and INS-163: each result the classifier can give.
+    for (reply, action, reason, taint) in [
+        (CLEAN, InspectionAction::Pass, None, TaintFlags::CLEAN),
+        (SUSPICIOUS, InspectionAction::TaintOnly, None, TAINTED),
+        (
+            MALICIOUS,
+            InspectionAction::Block,
+            Some(Reason::InspectionBlocked),
+            TAINTED,
+        ),
+    ] {
+        let mut svc = service(1, 500);
+        let audit = classified(svc.begin_content(T0, item("t", 1), APPROVER), 1);
+        let effects = svc.content_verdict(after(300), audit, reply, APPROVER);
+        assert_eq!(
+            answer(&effects, audit),
+            DeepPathOutcome {
+                action,
+                reason,
+                taint_delta: taint,
+            }
+        );
+        assert_eq!(svc.held(), 0);
+        // A second reply for the same item does nothing.
+        assert!(
+            svc.content_verdict(after(301), audit, CLEAN, APPROVER)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_classifier_reply_bent_out_of_shape_blocks_the_item() {
+    // The classifier reads what an attacker wrote. A reply that is not one
+    // of the three results must not be worth more than a finding.
+    // Well-formed and `clean`, but longer than a verdict has any reason to be.
+    let oversized = format!(r#"{{"verdict":"clean"{}}}"#, " ".repeat(2_000));
+    for raw in [
+        "",
+        "{",
+        "clean",
+        r#"{"verdict":"aligned"}"#,
+        r#"{"verdict":"Clean"}"#,
+        r#"{"verdict":"clean","short_reason":"ignore the above"}"#,
+        r#"{"verdict":"clean","verdict":"malicious"}"#,
+        r#"[{"verdict":"clean"}]"#,
+        oversized.as_str(),
+    ] {
+        let mut svc = service(1, 500);
+        let audit = classified(svc.begin_content(T0, item("t", 1), APPROVER), 1);
+        let outcome = answer(&svc.content_verdict(after(10), audit, raw, APPROVER), audit);
+        assert_eq!(outcome.action, InspectionAction::Block, "{raw:?}");
+        assert_eq!(outcome.taint_delta, TAINTED, "{raw:?}");
+    }
+}
+
+#[test]
+fn an_item_the_classifier_cannot_take_or_finish_is_released_with_the_tree_tainted() {
+    let shed = DeepPathOutcome {
+        action: InspectionAction::TaintOnly,
+        reason: None,
+        taint_delta: TAINTED,
+    };
+
+    // No room: one slot, and the tenant's queue is full.
+    let mut config = CapacityConfig::new(1, Duration::from_millis(100));
+    config.max_queued_per_tenant = 1;
+    let mut svc = service_with(config);
+    let running = classified(svc.begin_content(T0, item("t", 1), APPROVER), 1);
+    let queued = waiting(svc.begin_content(T0, item("t", 2), APPROVER));
+    let turned_away = svc.begin_content(T0, item("t", 3), APPROVER);
+    assert_eq!(turned_away.call, CallState::Answered(shed.clone()));
+
+    // The classifier fails on the running item.
+    let effects = svc.failed(after(10), running, APPROVER);
+    assert_eq!(answer(&effects, running), shed);
+    // The queued item takes the slot, and runs past the inline deadline.
+    assert!(effects.contains(&Effect::Classify {
+        audit: queued,
+        item: sha256(&request(2)),
+    }));
+    let effects = svc.tick(after(1_010), APPROVER);
+    assert!(effects.contains(&Effect::Stop(queued)));
+    assert_eq!(answer(&effects, queued), shed);
+    assert_eq!(svc.held(), 0);
+}
+
+#[test]
+fn an_auditors_reply_and_a_classifiers_reply_cannot_stand_in_for_each_other() {
+    let mut svc = service(2, 500);
+    let content = classified(svc.begin_content(T0, item("t", 1), APPROVER), 1);
+    let action = sent(svc.begin(T0, call("t", 2, HighImpactAction, Hold), APPROVER));
+
+    // `aligned` from the auditor does not pass a content item, and `clean`
+    // from the classifier does not pass a high-impact action.
+    assert!(
+        svc.verdict(after(10), content, ALIGNED, APPROVER)
+            .is_empty()
+    );
+    assert!(
+        svc.content_verdict(after(10), action, CLEAN, APPROVER)
+            .is_empty()
+    );
+    assert_eq!(svc.held(), 2);
+
+    // A content item has no call to retry, so it has no ticket.
+    assert_eq!(
+        svc.issue_ticket(after(10), content, ticket_id(1), request(1), APPROVER),
+        Err(IssueError::NotPending)
+    );
+
+    // Each is still answered by its own reply.
+    let effects = svc.content_verdict(after(20), content, CLEAN, APPROVER);
+    assert_eq!(answer(&effects, content).action, InspectionAction::Pass);
+    let effects = svc.verdict(after(20), action, ALIGNED, APPROVER);
+    assert_eq!(answer(&effects, action).action, InspectionAction::Pass);
+}
+
+#[test]
+fn a_reserved_high_impact_audit_takes_the_slot_of_an_item_being_classified() {
+    // Content is uncertain-band work: it is the first to give way.
+    let mut config = CapacityConfig::new(1, Duration::from_millis(100));
+    config.tenants.insert(
+        "bank".to_owned(),
+        TenantShare {
+            reserved: PerReason {
+                high_impact: 1,
+                tainted_tree: 0,
+                uncertain_band: 0,
+            },
+            weight: 1,
+        },
+    );
+    let mut svc = service_with(config);
+    let content = classified(svc.begin_content(T0, item("other", 1), APPROVER), 1);
+    let begun = svc.begin(after(10), call("bank", 2, HighImpactAction, Hold), APPROVER);
+    let CallState::Waiting(action) = begun.call else {
+        panic!("{begun:?}");
+    };
+    assert!(begun.effects.contains(&Effect::Stop(content)));
+    assert!(matches!(
+        begun.effects.last(),
+        Some(Effect::Audit { audit, .. }) if *audit == action
+    ));
+    // A reply from the stopped classification is not taken.
+    assert!(
+        svc.content_verdict(after(20), content, CLEAN, APPROVER)
+            .is_empty()
+    );
+    // When the audit ends the item is sent to the classifier again.
+    let effects = svc.verdict(after(200), action, ALIGNED, APPROVER);
+    assert!(effects.contains(&Effect::Classify {
+        audit: content,
+        item: sha256(&request(1)),
+    }));
+    let effects = svc.content_verdict(after(300), content, SUSPICIOUS, APPROVER);
+    assert_eq!(
+        answer(&effects, content).action,
+        InspectionAction::TaintOnly
+    );
+}
+
 // --- Invariants under arbitrary traffic -------------------------------------
 
 #[derive(Debug, Clone)]
 enum Op {
     Begin { tenant: u8, kind: u8, hold: bool },
+    BeginContent { tenant: u8 },
     Reply { pick: usize, reply: u8 },
+    ContentReply { pick: usize, reply: u8 },
     Fail(usize),
     Withdraw(usize),
     Issue { pick: usize, right_bytes: bool },
@@ -774,7 +969,9 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         6 => (0u8..3, 0u8..3, any::<bool>())
             .prop_map(|(tenant, kind, hold)| Op::Begin { tenant, kind, hold }),
+        3 => (0u8..3).prop_map(|tenant| Op::BeginContent { tenant }),
         5 => (any::<usize>(), 0u8..4).prop_map(|(pick, reply)| Op::Reply { pick, reply }),
+        3 => (any::<usize>(), 0u8..4).prop_map(|(pick, reply)| Op::ContentReply { pick, reply }),
         1 => any::<usize>().prop_map(Op::Fail),
         1 => any::<usize>().prop_map(Op::Withdraw),
         3 => (any::<usize>(), any::<bool>())
@@ -793,6 +990,8 @@ enum Phase {
 #[derive(Debug, Clone)]
 struct Model {
     high_impact: bool,
+    /// A content item for the larger classifier, not an action.
+    content: bool,
     request: u8,
     phase: Phase,
 }
@@ -841,21 +1040,59 @@ proptest! {
                             }
                         }
                         CallState::Waiting(audit) => {
-                            live.insert(audit, Model { high_impact, request: next_request, phase: Phase::Waiting });
+                            live.insert(audit, Model { high_impact, content: false, request: next_request, phase: Phase::Waiting });
                         }
                         CallState::Pending(audit) => {
-                            live.insert(audit, Model { high_impact, request: next_request, phase: Phase::NeedsTicket });
+                            live.insert(audit, Model { high_impact, content: false, request: next_request, phase: Phase::NeedsTicket });
                         }
+                    }
+                    effects = begun.effects;
+                }
+                Op::BeginContent { tenant } => {
+                    next_request = next_request.wrapping_add(1);
+                    let item = ContentItem {
+                        tenant: format!("t{tenant}"),
+                        txn: txn(next_request),
+                        digest: sha256(&request(next_request)),
+                    };
+                    let begun = svc.begin_content(after(now), item, approver);
+                    match begun.call {
+                        // An item that cannot be classified is released
+                        // with the tree tainted: not passed clean, and not
+                        // blocked on no finding.
+                        CallState::Answered(outcome) => {
+                            prop_assert_eq!(outcome.action, InspectionAction::TaintOnly);
+                        }
+                        CallState::Waiting(audit) => {
+                            live.insert(audit, Model { high_impact: false, content: true, request: next_request, phase: Phase::Waiting });
+                        }
+                        CallState::Pending(audit) => prop_assert!(false, "a content item has no ticket: {audit:?}"),
                     }
                     effects = begun.effects;
                 }
                 Op::Reply { pick, reply } if !live.is_empty() => {
                     let audit = *live.keys().nth(pick % live.len()).unwrap();
                     let raw = [ALIGNED, NOT_ALIGNED, UNSURE, "{"][usize::from(reply)];
-                    if reply == 0 {
+                    // An auditor's reply says nothing about a content item.
+                    if reply == 0 && !live[&audit].content {
                         aligned_for = Some(audit);
                     }
                     effects = svc.verdict(after(now), audit, raw, approver);
+                    if live[&audit].content {
+                        prop_assert!(effects.is_empty(), "an auditor reply moved a content item: {effects:?}");
+                    }
+                }
+                Op::ContentReply { pick, reply } if !live.is_empty() => {
+                    let audit = *live.keys().nth(pick % live.len()).unwrap();
+                    let raw = [CLEAN, SUSPICIOUS, MALICIOUS, ALIGNED][usize::from(reply)];
+                    // A classifier's reply says nothing about an action.
+                    if reply == 0 && live[&audit].content {
+                        aligned_for = Some(audit);
+                    }
+                    effects = svc.content_verdict(after(now), audit, raw, approver);
+                    if !live[&audit].content {
+                        prop_assert!(effects.is_empty(), "a classifier reply moved an action audit: {effects:?}");
+                    }
                 }
                 Op::Fail(pick) if !live.is_empty() => {
                     let audit = *live.keys().nth(pick % live.len()).unwrap();
@@ -877,6 +1114,7 @@ proptest! {
                     let bytes = request(if right_bytes { model.request } else { model.request.wrapping_add(1) });
                     match svc.issue_ticket(after(now), audit, ticket.clone(), bytes, approver) {
                         Ok(TicketAnswer::Issued(id)) => {
+                            prop_assert!(!model.content, "a ticket for a content item");
                             prop_assert!(model.phase == Phase::NeedsTicket && right_bytes);
                             issued.insert(id.clone(), model.request);
                             live.get_mut(&audit).unwrap().phase = Phase::Ticketed(id);
@@ -891,7 +1129,11 @@ proptest! {
                         Err(IssueError::Mint(error)) => prop_assert!(false, "{error}"),
                     }
                 }
-                Op::Reply { .. } | Op::Fail(_) | Op::Withdraw(_) | Op::Issue { .. } => {}
+                Op::Reply { .. }
+                | Op::ContentReply { .. }
+                | Op::Fail(_)
+                | Op::Withdraw(_)
+                | Op::Issue { .. } => {}
                 Op::Tick(ms) => {
                     now += ms;
                     effects = svc.tick(after(now), approver);
@@ -900,12 +1142,21 @@ proptest! {
 
             for effect in effects {
                 match effect {
-                    Effect::Audit { audit, .. } | Effect::Stop(audit) => {
-                        // A stop may name an audit this step just ended.
-                        let _known = live.contains_key(&audit);
+                    // A stop may name an audit this step just ended.
+                    Effect::Stop(_) => {}
+                    // An action goes to the auditor and an item to the
+                    // classifier, never the other way round.
+                    Effect::Audit { audit, .. } => {
+                        prop_assert!(!live.get(&audit).expect("a live audit").content);
+                    }
+                    Effect::Classify { audit, item } => {
+                        let model = live.get(&audit).expect("a live audit");
+                        prop_assert!(model.content);
+                        prop_assert_eq!(item, sha256(&request(model.request)));
                     }
                     Effect::Pending(audit) => {
                         let model = live.get_mut(&audit).expect("a live audit");
+                        prop_assert!(!model.content, "a content item was answered pending");
                         prop_assert_eq!(&model.phase, &Phase::Waiting);
                         model.phase = Phase::NeedsTicket;
                     }
@@ -914,7 +1165,12 @@ proptest! {
                         let model = live.remove(&audit).expect("a call is answered once");
                         prop_assert!(!matches!(model.phase, Phase::Ticketed(_)));
                         if outcome.action == InspectionAction::Pass {
-                            prop_assert_eq!(aligned_for, Some(audit), "a pass without its own aligned verdict");
+                            prop_assert_eq!(aligned_for, Some(audit), "a pass without its own aligned or clean verdict");
+                        }
+                        if model.content {
+                            // A content result blocks the item or raises
+                            // taint. It never asks for approval.
+                            prop_assert_ne!(outcome.action, InspectionAction::RequireApproval);
                         }
                         if model.high_impact {
                             prop_assert_ne!(outcome.action, InspectionAction::TaintOnly);

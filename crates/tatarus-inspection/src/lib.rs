@@ -109,8 +109,8 @@ pub use capacity::{
     Submitted, TenantAuditStats, TenantShare,
 };
 pub use deep_path::{
-    ApproverState, AuditCall, Begun, CallState, DeepPathService, Effect as DeepPathEffect,
-    IssueError, TicketAnswer,
+    ApproverState, AuditCall, Begun, CallState, ContentItem, ContentVerdict, DeepPathService,
+    Effect as DeepPathEffect, IssueError, TicketAnswer,
 };
 pub use domains::{
     BarrierSide, BarrierViolation, ComplianceList, ComplianceListError, ComplianceMatchOutcome,
