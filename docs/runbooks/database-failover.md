@@ -45,10 +45,22 @@ revocation authority's journal does not live in this database.
    export DB_NAME=tatarus
    export PGUSER=postgres                      # may promote, ALTER SYSTEM and reload, and reads every session (pg_read_all_stats)
    export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/tatarus/postgres-ca.pem
-   export PRIMARY_LOST_AT=2026-01-01T00:00:00Z # when the primary was lost: from monitoring, or its last log line
-   echo "$PRIMARY_LOST_AT" > "$EVIDENCE_DIR/primary-lost-at"
-   date -u +%Y-%m-%dT%H:%M:%SZ > "$EVIDENCE_DIR/started-at"
+   export PRIMARY_LOST_AT=                     # set: when the primary was lost, in UTC, like 2026-12-10T09:58:00Z
+   if [ -s "${EVIDENCE_DIR:?}/paged-at" ] \
+     && [[ ${PRIMARY_LOST_AT:?set PRIMARY_LOST_AT} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+     && [ "$(date -u -d "$PRIMARY_LOST_AT" +%s)" -le "$(date -u -d "$(cat "$EVIDENCE_DIR/paged-at")" +%s)" ]; then
+     [ -e "$EVIDENCE_DIR/primary-lost-at" ] || echo "$PRIMARY_LOST_AT" > "$EVIDENCE_DIR/primary-lost-at"
+     [ -e "$EVIDENCE_DIR/started-at" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$EVIDENCE_DIR/started-at"
+     cat "$EVIDENCE_DIR/primary-lost-at"
+   else
+     echo "PRIMARY_LOST_AT must be a UTC time like 2026-12-10T09:58:00Z, no later than the page in $EVIDENCE_DIR/paged-at"
+   fi
    ```
+
+   Take `PRIMARY_LOST_AT` from monitoring, or from the old primary's last
+   log line: the target runs from it, not from the page. It prints the time
+   recorded, which a re-run never changes; if that is not the time you
+   meant, correct it in the incident record, not by overwriting the file.
 
    The role must read every session's state: to any other role, the
    commits that wait for a standby in step 7 and the exit check look like

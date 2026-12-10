@@ -119,8 +119,9 @@ or alert in the paging system, a report, an advisory, or a decision, as when
 the incident commander declares a region lost. Where the target starts at an
 event before anyone was paged, such as the loss of a database primary or a
 key's first failed renewal, `PAGED_AT` is still the page: the runbook
-records the earlier time in its first step and measures from it. A runbook
-sets the variables of its own incident in the step that first needs them.
+records the earlier time as soon as it is known, and measures from it. A
+runbook sets the variables of its own incident in the step that first needs
+them.
 
 `REVOCATION_CHECKPOINT` is a copy of the head that the last incident or
 drill saved and stored away from the authority's host: fetch it from that
