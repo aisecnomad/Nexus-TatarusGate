@@ -12,7 +12,6 @@ categories.workspace = true
 
 [dependencies]
 tatarus-core.workspace = true
-tatarus-crypto.workspace = true
 tatarus-pep.workspace = true
 tatarus-revocation.workspace = true
 serde.workspace = true
@@ -21,6 +20,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tatarus-crypto.workspace = true
 
 [lints]
 workspace = true
