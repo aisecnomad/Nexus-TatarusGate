@@ -42,7 +42,7 @@
 //!    `annotationSemantics` support before publication, and enforce the 15-minute
 //!    rollout freshness window (7.5-minute lag alert, 15-minute `503` high-impact
 //!    and new-delegation restriction).
-//! 5. **Restrict-only External OPA Policy Advisor (`POL-009`, `POL-020`, `POL-023`,
+//! 5. **Restrict-only External Policy Advisor (`POL-009`, `POL-020`, `POL-023`,
 //!    `POL-029..036`, `POL-043`, `POL-044`, `POL-047`, `RMP-048`)**: Runs third,
 //!    never on a Cedar `Deny`, enforces a `5 ms` same-host / `<= 50 ms` remote
 //!    deadline (`503` + `Retry-After` on timeout vs `403` `policy_error` on

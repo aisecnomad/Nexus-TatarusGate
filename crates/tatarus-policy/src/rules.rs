@@ -119,9 +119,9 @@ pub enum RuleError {
     #[error("match.backend is not a valid backend name")]
     InvalidBackend,
     /// A key of `when` is neither `arguments.<name>`,
-    /// `tree.untrusted_content` nor `tree.sensitive_data`.
+    /// `tree.untrusted_content`, `tree.sensitive_data` nor `tree.assumed`.
     #[error(
-        "a key of `when` is not arguments.<name>, tree.untrusted_content or tree.sensitive_data"
+        "a key of `when` is not arguments.<name>, tree.untrusted_content, tree.sensitive_data or tree.assumed"
     )]
     UnknownConditionKey,
     /// An argument name is not an identifier (`[A-Za-z_][A-Za-z0-9_]*`), is
@@ -702,7 +702,7 @@ fn approval(raw: &RawRule) -> Result<Option<Approval>, RuleError> {
 /// Compiles one entry of `when` to a Cedar expression.
 fn condition(key: &str, comparison: &Comparison, restricting: bool) -> Result<String, RuleError> {
     if let Some(flag) = key.strip_prefix("tree.") {
-        if flag != "untrusted_content" && flag != "sensitive_data" {
+        if flag != "untrusted_content" && flag != "sensitive_data" && flag != "assumed" {
             return Err(RuleError::UnknownConditionKey);
         }
         return match (comparison.operator, &comparison.operand) {

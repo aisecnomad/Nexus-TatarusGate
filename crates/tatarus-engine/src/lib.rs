@@ -3,7 +3,7 @@
 //! - **Gate 4**: Strict RFC 8785 canonical JSON parsing, `tatarus-schema`
 //!   argument validation, and exact typed Cedar projection (`RMP-048`).
 //! - **Gate 5**: Platform floor + team Cedar and JSON rules via
-//!   `tatarus-policy` ("One library evaluates"), restrict-only external OPA
+//!   `tatarus-policy` ("One library evaluates"), restrict-only external policy
 //!   advisor port ([`PolicyAdvisorPort`]), fail-closed errors-deny, and
 //!   action-class receipt recording (`RMP-048`, `RMP-050`, `RMP-062`).
 //! - **Identity-Keyed Multi-Tenant Budgets**: Per-identity & per-tenant spend
@@ -15,7 +15,12 @@
 
 pub mod advisor;
 pub mod budget;
+pub mod circuit_breaker;
+pub mod degraded;
 pub mod engine;
+pub mod metrics;
+pub mod route_exemptions;
+pub mod state_verification;
 
 pub use advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
 pub use budget::{
@@ -27,4 +32,10 @@ pub use budget::{
 pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,
     EvaluationOutput, RecordedOutcome, derive_arg_zones,
+};
+pub use metrics::DecisionMetrics;
+pub use route_exemptions::{ExemptionError, RouteExemption, RouteExemptionIndex};
+pub use state_verification::{
+    EngineStateInvariant, EngineStateVerifier, InvariantViolation, OperationPhase, StateTransition,
+    TransitionError,
 };

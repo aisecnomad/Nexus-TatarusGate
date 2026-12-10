@@ -527,10 +527,21 @@ pub fn prove_platform_bundle(
         schema: input.schema,
         policies: input.floor_cedar,
     };
-    let floor = PlatformFloor::load(&floor_source).map_err(|error| ProofError::EngineLoad {
-        owner: RuleId::PLATFORM.to_owned(),
-        error,
-    })?;
+    let floor = if input.previous_floor.is_some() {
+        let (floor, _) =
+            PlatformFloor::load_tolerating_dead_rules(&floor_source).map_err(|error| {
+                ProofError::EngineLoad {
+                    owner: RuleId::PLATFORM.to_owned(),
+                    error,
+                }
+            })?;
+        floor
+    } else {
+        PlatformFloor::load(&floor_source).map_err(|error| ProofError::EngineLoad {
+            owner: RuleId::PLATFORM.to_owned(),
+            error,
+        })?
+    };
 
     prove_non_skippable_and_value_rules(
         &BundleOwner::Platform,
@@ -2130,10 +2141,13 @@ pub(crate) fn prove_floor_monotonicity(
         schema: prev_schema,
         policies: prev_floor_cedar,
     };
-    let prev_floor = PlatformFloor::load(&prev_source).map_err(|error| ProofError::EngineLoad {
-        owner: RuleId::PLATFORM.to_owned(),
-        error,
-    })?;
+    let (prev_floor, _) =
+        PlatformFloor::load_tolerating_dead_rules(&prev_source).map_err(|error| {
+            ProofError::EngineLoad {
+                owner: RuleId::PLATFORM.to_owned(),
+                error,
+            }
+        })?;
 
     let cand_source = BundleSource {
         annotation_semantics: ANNOTATION_SEMANTICS,
@@ -2141,10 +2155,13 @@ pub(crate) fn prove_floor_monotonicity(
         schema: candidate_schema,
         policies: candidate_floor_cedar,
     };
-    let cand_floor = PlatformFloor::load(&cand_source).map_err(|error| ProofError::EngineLoad {
-        owner: RuleId::PLATFORM.to_owned(),
-        error,
-    })?;
+    let (cand_floor, _) =
+        PlatformFloor::load_tolerating_dead_rules(&cand_source).map_err(|error| {
+            ProofError::EngineLoad {
+                owner: RuleId::PLATFORM.to_owned(),
+                error,
+            }
+        })?;
 
     let prev_rule_set: BTreeSet<RuleId> = prev_floor.rule_ids().cloned().collect();
     let exceptions: BTreeSet<RuleId> = floor_exceptions.iter().cloned().collect();
@@ -2163,8 +2180,8 @@ pub(crate) fn prove_floor_monotonicity(
         schema: prev_schema,
         policies: &prev_non_excepted_cedar,
     };
-    let prev_filtered_floor =
-        PlatformFloor::load(&prev_filtered_src).map_err(|error| ProofError::EngineLoad {
+    let (prev_filtered_floor, _) = PlatformFloor::load_tolerating_dead_rules(&prev_filtered_src)
+        .map_err(|error| ProofError::EngineLoad {
             owner: RuleId::PLATFORM.to_owned(),
             error,
         })?;
@@ -2410,10 +2427,12 @@ fn validator_warnings(
     };
     let mut warnings: BTreeMap<RuleId, BTreeSet<String>> = BTreeMap::new();
     for finding in lint(&BundleOwner::Platform, &source) {
-        if let (Some(PolicyRef::Rule(rule)), FindingKind::ValidationWarning(message)) =
-            (finding.policy, finding.kind)
+        if let (
+            Some(PolicyRef::Rule(rule)),
+            FindingKind::ValidationWarning(msg) | FindingKind::FloorRuleNeverApplies(msg),
+        ) = (finding.policy, finding.kind)
         {
-            warnings.entry(rule).or_default().insert(message);
+            warnings.entry(rule).or_default().insert(msg);
         }
     }
     warnings

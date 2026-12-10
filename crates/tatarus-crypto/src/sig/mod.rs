@@ -15,6 +15,7 @@
 //! Identify a signed object by a digest of the bytes that were signed.
 
 mod jwk;
+pub(crate) mod low_s;
 mod public;
 mod signing;
 
@@ -79,6 +80,11 @@ pub enum SignatureError {
     /// The signature does not verify for this message under this key.
     #[error("signature does not verify")]
     Invalid,
+    /// The S component of an ES256 signature exceeds half the curve order.
+    /// The signature is cryptographically valid but may be a second spelling
+    /// forged by an observer; product-issued tokens always have low-S.
+    #[error("ES256 signature has high-S")]
+    HighS,
 }
 
 /// Why a signature could not be made.

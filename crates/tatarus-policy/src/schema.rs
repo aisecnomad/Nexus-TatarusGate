@@ -103,6 +103,7 @@ pub const BASE_SCHEMA: &str = r#"namespace Tatarus {
   type Tree = {
     untrusted_content: Bool,
     sensitive_data: Bool,
+    assumed: Bool,
   };
 
   type CallContext = {
@@ -161,6 +162,7 @@ when {
   context.scope.contains("") &&
   context.tree.untrusted_content &&
   context.tree.sensitive_data &&
+  context.tree.assumed &&
   context.record_in_task_scope &&
   context.mode == "" &&
   context.boundary &&
@@ -905,9 +907,9 @@ mod tests {
         // attribute is removed and relaxed on its own, so that a term deleted
         // from the probe fails here.
         let lines = attribute_lines();
-        // Two entities, the tree type and the context type declare 8 + 5 + 2 +
+        // Two entities, the tree type and the context type declare 8 + 5 + 3 +
         // 13 attributes.
-        assert_eq!(lines.len(), 28, "{lines:?}");
+        assert_eq!(lines.len(), 29, "{lines:?}");
         for line in lines {
             let dropped = BASE_SCHEMA.replacen(&format!("{line}\n"), "", 1);
             assert_ne!(dropped, BASE_SCHEMA, "{line:?}");
@@ -1061,8 +1063,8 @@ mod tests {
             (
                 "an extra attribute of the tree",
                 base_with(
-                    "    sensitive_data: Bool,\n  };",
-                    "    sensitive_data: Bool,\n    secret?: Bool,\n  };",
+                    "    assumed: Bool,\n  };",
+                    "    assumed: Bool,\n    secret?: Bool,\n  };",
                 ),
                 "/Tatarus/commonTypes/Tree/attributes/secret",
             ),

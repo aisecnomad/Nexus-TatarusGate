@@ -359,6 +359,16 @@ pub enum FindingKind {
         "restricting rule can fail to match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
     )]
     FailsOpenOnMissingValue,
+    /// A permit's `unless` clause reads an optional attribute with `has` and
+    /// loses its restriction when the attribute is missing: a request that
+    /// leaves the attribute out is not held back by the clause, so the permit
+    /// is wider than its author intended.  Write the limit as a `when` clause
+    /// whose `else` is `false`:
+    /// `when { if has x then x <= 100 else false }`.
+    #[error(
+        "permit's unless clause loses its restriction when an attribute it tests with `has` is missing; write the limit as a `when` clause with `else false`"
+    )]
+    PermitUnlessFailsOpen,
     /// A `has` test names an attribute that the schema does not declare, so the
     /// test is false for every request. The validator accepts it, and a rule
     /// written the fail-closed way, `if context.input has amout_usd then ...
@@ -390,6 +400,12 @@ pub enum FindingKind {
     /// The validator raised a warning, such as a policy that can never match.
     #[error("validator warning: {0}")]
     ValidationWarning(String),
+    /// A floor rule that can never apply: the validator says the policy is
+    /// impossible.  For a team rule this is a warning for a reviewer's
+    /// attention; for the floor it is an error, because the floor is the
+    /// safety net and a rule that never applies is a hole no team can fill.
+    #[error("floor rule can never apply: {0}")]
+    FloorRuleNeverApplies(String),
     /// Cedar warns that a string or an identifier can mislead a reader: it
     /// holds bidirectional controls, mixes scripts, or looks like another
     /// identifier. Written as escapes the text is plain ASCII, and the
@@ -431,9 +447,11 @@ impl FindingKind {
             | Self::WholeContextUse
             | Self::UnscopedPermit
             | Self::FailsOpenOnMissingValue
+            | Self::PermitUnlessFailsOpen
             | Self::UndeclaredAttribute(_)
             | Self::NotInspectable(_)
             | Self::Validation(_)
+            | Self::FloorRuleNeverApplies(_)
             | Self::MisleadingText(_)
             | Self::Internal(_) => Severity::Error,
             Self::CodeModeRaisedToEntry
@@ -652,6 +670,54 @@ impl PlatformFloor {
     /// [`lint`] reports for the bundle.
     pub fn load(source: &BundleSource<'_>) -> Result<Self, LoadError> {
         load(BundleOwner::Platform, source).map(Self)
+    }
+
+    /// Loads the platform floor, tolerating dead rules that can never match.
+    ///
+    /// Used by the proof path: when re-publishing a floor that already
+    /// contained a dead rule, the proof must still load the candidate so it
+    /// can check monotonicity.
+    pub fn load_tolerating_dead_rules(
+        source: &BundleSource<'_>,
+    ) -> Result<(Self, Vec<Finding>), LoadError> {
+        let analysis = analyze(&BundleOwner::Platform, source);
+        let mut tolerated = Vec::new();
+        let errors: Vec<Finding> = analysis
+            .findings
+            .into_iter()
+            .filter(|f| {
+                if f.severity() == Severity::Error {
+                    if matches!(&f.kind, FindingKind::FloorRuleNeverApplies(_)) {
+                        tolerated.push(f.clone());
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            })
+            .collect();
+        if !errors.is_empty() {
+            return Err(LoadError { findings: errors });
+        }
+        let Some(rules) = analysis.rules else {
+            return Err(LoadError {
+                findings: vec![Finding::bundle(FindingKind::Internal(
+                    "analysis ended without rules and without an error",
+                ))],
+            });
+        };
+        Bundle::assemble(
+            BundleOwner::Platform,
+            source.version,
+            source.schema.clone(),
+            rules,
+        )
+        .map(|b| (Self(b), tolerated))
+        .map_err(|kind| LoadError {
+            findings: vec![Finding::bundle(kind)],
+        })
     }
 
     /// The bundle's version number.
@@ -956,7 +1022,11 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
         findings.push(Finding {
             policy: refs.get(warning.policy_id()).cloned(),
             kind: if says_a_rule_never_applies(warning) {
-                FindingKind::ValidationWarning(message)
+                if matches!(owner, BundleOwner::Platform) {
+                    FindingKind::FloorRuleNeverApplies(message)
+                } else {
+                    FindingKind::ValidationWarning(message)
+                }
             } else {
                 FindingKind::MisleadingText(message)
             },
@@ -1265,6 +1335,17 @@ fn inspect_structure(
     if policy.effect() == CedarEffect::Forbid {
         match conditions.fails_open_on_a_missing_value() {
             Ok(true) => kinds.push(FindingKind::FailsOpenOnMissingValue),
+            Ok(false) => {}
+            Err(fault) => kinds.push(not_analysable(fault)),
+        }
+    }
+
+    // A permit's `unless` clause restricts it.  If leaving an optional
+    // attribute out makes the clause false, the restriction is lifted and
+    // the permit is wider than intended.
+    if policy.effect() == CedarEffect::Permit {
+        match conditions.permit_unless_can_be_bypassed() {
+            Ok(true) => kinds.push(FindingKind::PermitUnlessFailsOpen),
             Ok(false) => {}
             Err(fault) => kinds.push(not_analysable(fault)),
         }
@@ -2353,6 +2434,63 @@ mod tests {
     }
 
     #[test]
+    fn a_permit_limited_by_an_unless_clause_that_reads_has_is_refused() {
+        // P2 fix: a permit's `unless { has x && x > 100 }` grants a request
+        // that leaves `x` out, because the `has` test is false and the clause
+        // is not satisfied, lifting the restriction.
+        for condition in [
+            r#"unless { context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000")) }"#,
+            r#"unless { context.input has note && context.input.note == "x" }"#,
+            r#"unless { context.input has note }"#,
+            r#"unless { if context.input has note then context.input.note == "x" else context.boundary }"#,
+        ] {
+            let text = format!(
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource) {condition};"#
+            );
+            let findings = lint_team(&text);
+            assert!(
+                findings.contains(&FindingKind::PermitUnlessFailsOpen),
+                "{condition}: {findings:?}"
+            );
+            assert!(load_team(&text).is_err(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_permit_limited_by_an_unless_clause_in_the_safe_form_loads() {
+        // The safe form writes the limit as `when { if has x then ... else false }`.
+        for (label, text) in [
+            (
+                "when-if-else-false",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                when { if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("500.0000")) else false };"#,
+            ),
+            (
+                "unless-no-has",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                unless { context.boundary };"#,
+            ),
+            (
+                "unless-if-has-else-true",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                unless { if context.input has note then context.input.note == "x" else true };"#,
+            ),
+            (
+                "unless-negated-if-has-else-false",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                unless { !(if context.input has note then context.input.note != "x" else false) };"#,
+            ),
+        ] {
+            assert_eq!(
+                errors(&lint_team(text)),
+                Vec::<&FindingKind>::new(),
+                "{label}"
+            );
+            assert!(load_team(text).is_ok(), "{label}");
+        }
+    }
+
+    #[test]
     fn a_has_test_on_something_that_is_not_a_path_is_refused_as_not_inspectable() {
         let text = format!(
             r#"@id("f") {FORBID_HEAD} when {{ (if context.boundary then context.input else context.input) has note }};"#
@@ -2401,17 +2539,26 @@ mod tests {
     }
 
     #[test]
-    fn a_floor_rule_that_can_never_match_is_only_a_warning_too() {
-        // Known limit P7. The specification says lint "reports" such a rule,
-        // and the floor is held to the same rule as a team's: a forbid that
-        // does nothing, through a misspelt condition, loads and stops no call.
+    fn a_floor_rule_that_can_never_match_is_refused() {
+        // P7 fix: the floor is the safety net, and a rule that never applies
+        // is a hole no team can fill.  For teams this remains a warning.
         let text = r#"@id("never") forbid (principal, action, resource) when { false };"#;
         let kinds = lint_floor(text);
         assert!(
-            matches!(kinds.as_slice(), [FindingKind::ValidationWarning(message)] if message.contains("impossible")),
+            matches!(kinds.as_slice(), [FindingKind::FloorRuleNeverApplies(message)] if message.contains("impossible")),
             "{kinds:?}"
         );
-        assert!(errors(&kinds).is_empty());
+        assert!(!errors(&kinds).is_empty());
+        let schema = rich_schema();
+        assert!(PlatformFloor::load(&source(&schema, text)).is_err());
+
+        // For a team, the same rule is still only a warning.
+        let team_kinds = lint_team(text);
+        assert!(
+            matches!(team_kinds.as_slice(), [FindingKind::ValidationWarning(message)] if message.contains("impossible")),
+            "{team_kinds:?}"
+        );
+        assert!(errors(&team_kinds).is_empty());
     }
 
     #[test]

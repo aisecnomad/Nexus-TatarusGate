@@ -45,6 +45,7 @@
 
 pub mod chain;
 pub mod enrolment;
+pub mod integrity;
 pub mod merkle;
 pub mod reconcile_bridge;
 

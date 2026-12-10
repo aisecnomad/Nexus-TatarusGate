@@ -146,6 +146,7 @@ context.sub_is_user             // Bool
 context.scope                   // Set<String>: scopes of the token presented for this backend
 context.tree.untrusted_content  // Bool: the tree has touched Zone 3
 context.tree.sensitive_data     // Bool: the tree carries sensitive data
+context.tree.assumed            // Bool: taint was inferred from a snapshot, not read live
 context.input                   // record: the typed tool arguments, each optional
 context.arg_zones               // record: the data zone (1, 2 or 3) of each argument the call carries, each optional
 context.record_in_task_scope    // Bool: result of the Engine's relationship check

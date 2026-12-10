@@ -9,7 +9,7 @@
 use tatarus_core::RuleId;
 use tatarus_policy::{ApproverCount, Approvers, DecisionInput};
 
-/// Restrict-only verdict from an external OPA / Rego advisor (`RMP-048`).
+/// Restrict-only verdict from an external policy advisor (`RMP-048`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvisorVerdict {
     /// Advisor does not add a restriction; Cedar's existing `Permit` stands.
@@ -63,7 +63,7 @@ pub enum AdvisorFailure {
     Malformed,
 }
 
-/// Port implemented by external policy advisor adapters (e.g. OPA sidecar).
+/// Port implemented by external policy advisor adapters.
 pub trait PolicyAdvisorPort {
     /// Consults the external advisor strictly to narrow an allowed call.
     ///
@@ -72,7 +72,7 @@ pub trait PolicyAdvisorPort {
     fn consult(&mut self, input: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure>;
 }
 
-/// Default no-op advisor used when no external OPA advisor is configured on a route.
+/// Default no-op advisor used when no external policy advisor is configured on a route.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoOpAdvisor;
 

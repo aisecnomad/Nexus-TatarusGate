@@ -18,11 +18,11 @@ tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
 tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 tatarus-trust.workspace = true
-serde_json.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 hex.workspace = true

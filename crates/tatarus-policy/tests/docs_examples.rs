@@ -320,9 +320,9 @@ fn listed_by_the_guide() -> BTreeMap<String, String> {
 #[test]
 fn the_guide_lists_exactly_the_attributes_the_base_schema_declares() {
     let declared = declared_by_the_schema();
-    // Five of the agent, eight of the tool, two of the tree and twelve of
+    // Five of the agent, eight of the tool, three of the tree and twelve of
     // the context without `tree` itself.
-    assert_eq!(declared.len(), 27, "{declared:?}");
+    assert_eq!(declared.len(), 28, "{declared:?}");
     assert_eq!(listed_by_the_guide(), declared);
 }
 

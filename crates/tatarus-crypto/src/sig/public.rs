@@ -282,6 +282,30 @@ impl PublicKey {
             .map_err(|_| SignatureError::Invalid)
     }
 
+    /// Like [`verify`](Self::verify), but rejects ES256 signatures whose S
+    /// component exceeds half the curve order.
+    ///
+    /// Product-issued tokens always carry the low-S spelling (the signer
+    /// normalises), so a high-S signature on a product token is a second
+    /// spelling forged by an observer. Third-party tokens that may carry
+    /// either spelling should use the lenient [`verify`](Self::verify).
+    ///
+    /// For Ed25519 this is identical to `verify`: the library already
+    /// rejects the second spelling.
+    ///
+    /// # Errors
+    /// Returns [`SignatureError::HighS`] when the S component is too large,
+    /// or the errors of [`verify`](Self::verify).
+    pub fn verify_low_s(&self, message: &[u8], signature: &[u8]) -> Result<(), SignatureError> {
+        if let Repr::Es256 { .. } = &self.repr
+            && let Ok(array) = <&[u8; 64]>::try_from(signature)
+            && super::low_s::is_high_s_p256(array)
+        {
+            return Err(SignatureError::HighS);
+        }
+        self.verify(message, signature)
+    }
+
     /// Checks an ES256 signature in ASN.1 DER form, as X.509 and many
     /// command-line tools produce it, against `message` under this key.
     ///
@@ -865,6 +889,47 @@ mod tests {
         assert_eq!(p256().algorithm(), SignatureAlgorithm::Es256);
         assert_eq!(ed().algorithm(), SignatureAlgorithm::Ed25519);
         assert_ne!(p256(), ed());
+    }
+
+    #[test]
+    fn verify_low_s_rejects_the_high_s_twin_and_accepts_the_low_s_one() {
+        let fixed = hex::decode(P256_SIG_FIXED).unwrap();
+        let twin = hex::decode(P256_SIG_TWIN).unwrap();
+        // The lenient verifier accepts both spellings.
+        p256().verify(MESSAGE, &fixed).unwrap();
+        p256().verify(MESSAGE, &twin).unwrap();
+        // The strict verifier rejects the high-S spelling.
+        assert_eq!(
+            p256().verify_low_s(MESSAGE, &fixed),
+            Err(SignatureError::HighS)
+        );
+        // The strict verifier accepts the low-S spelling.
+        p256().verify_low_s(MESSAGE, &twin).unwrap();
+    }
+
+    #[test]
+    fn verify_low_s_is_identical_to_verify_for_ed25519() {
+        let sig = hex::decode(ED_SIG).unwrap();
+        ed().verify_low_s(MESSAGE, &sig).unwrap();
+        let mut bad = sig.clone();
+        bad[0] ^= 0x01;
+        assert_eq!(
+            ed().verify_low_s(MESSAGE, &bad),
+            Err(SignatureError::Invalid)
+        );
+    }
+
+    #[test]
+    fn signing_always_produces_low_s() {
+        let key = super::super::SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        for _ in 0..64 {
+            let sig = key.sign(MESSAGE).unwrap();
+            let array: &[u8; 64] = sig.as_slice().try_into().unwrap();
+            assert!(
+                !super::super::low_s::is_high_s_p256(array),
+                "signer produced a high-S signature"
+            );
+        }
     }
 
     #[test]

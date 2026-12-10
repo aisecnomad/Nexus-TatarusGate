@@ -163,6 +163,7 @@ fn taint_strategy() -> impl Strategy<Value = TaintView> {
             sensitive_data: true
         })),
         1 => Just(TaintView::Known(TaintFlags::ALL)),
+        1 => Just(TaintView::Assumed),
         1 => Just(TaintView::Unknown),
     ]
 }

@@ -34,7 +34,7 @@ tatarus-pep = { path = "crates/tatarus-pep", version = "0.1.0" }
 tatarus-idp-events = { path = "crates/tatarus-idp-events", version = "0.1.0" }
 
 # Third-party crates: serialisation.
-serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
 # `float_roundtrip` makes number parsing correctly rounded. Canonical JSON and
 # decimal conversion both depend on reading the exact double a number denotes.
 serde_json = { version = "=1.0.157", default-features = false, features = ["std", "float_roundtrip"] }
@@ -77,6 +77,7 @@ cedar-policy = { version = "=4.15.0", default-features = false, features = ["dec
 
 # Third-party crates used only by tests, the evaluation tooling and the lab.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+criterion = { version = "=0.8.2", default-features = false }
 hex = { version = "=0.4.3", default-features = false, features = ["std"] }
 tempfile = { version = "=3.27.0", default-features = false }
 rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }

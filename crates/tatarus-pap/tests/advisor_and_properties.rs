@@ -1,4 +1,4 @@
-//! Restrict-only External OPA Policy Advisor integration and `proptest` monotonicity tests
+//! Restrict-only external policy advisor integration and `proptest` monotonicity tests
 //! (`POL-009`, `POL-015`, `POL-018`, `POL-020`, `POL-023`, `POL-029..037`, `POL-043`,
 //! `POL-044`, `POL-047`, `RMP-048`).
 
