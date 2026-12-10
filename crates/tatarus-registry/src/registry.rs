@@ -217,8 +217,8 @@ impl Registry {
     ///
     /// # Errors
     /// Returns a specific denial for an unknown entry or a missing, stale, or
-    /// incomplete backend commitment. An explicitly standard route always denies
-    /// an irreversible tool.
+    /// incomplete backend commitment, or a quarantined backend. An explicitly
+    /// standard route always denies an irreversible tool.
     pub fn assure_tool_call(
         &self,
         route: &RouteId,
@@ -227,11 +227,17 @@ impl Registry {
     ) -> Result<(), AssuranceDeny> {
         let route = self.route(route).ok_or(AssuranceDeny::UnknownRoute)?;
         if let Some(backend) = self.backend_by_name(&route.backend) {
+            if backend.review_status(now).tools_hidden() {
+                return Err(AssuranceDeny::QuarantinedBackend);
+            }
             let tool = self
                 .tool(&backend.name, tool)
                 .ok_or(AssuranceDeny::UnknownTool)?;
             assurance::preflight(route, backend, tool, now)
         } else if let Some(remote) = self.remote_saas_mcp_by_name(&route.backend) {
+            if remote.review_status(now).tools_hidden() {
+                return Err(AssuranceDeny::QuarantinedBackend);
+            }
             let tool = self
                 .remote_tool(&remote.name, tool)
                 .ok_or(AssuranceDeny::UnknownTool)?;

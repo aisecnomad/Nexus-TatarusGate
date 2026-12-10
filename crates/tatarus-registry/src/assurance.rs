@@ -16,6 +16,8 @@ pub enum AssuranceDeny {
     UnknownRoute,
     /// The route names no signed backend.
     UnknownBackend,
+    /// The backend's review state has hidden all of its tools.
+    QuarantinedBackend,
     /// The backend has no signed tool with this name.
     UnknownTool,
     /// Irreversible tools are prohibited on explicitly standard routes.
@@ -43,6 +45,7 @@ impl AssuranceDeny {
         match self {
             Self::UnknownRoute => "unknown_route",
             Self::UnknownBackend => "unknown_backend",
+            Self::QuarantinedBackend => "quarantined_backend",
             Self::UnknownTool => "unknown_tool",
             Self::StandardRoute => "standard_route_irreversible",
             Self::MissingCommitment => "missing_commitment",

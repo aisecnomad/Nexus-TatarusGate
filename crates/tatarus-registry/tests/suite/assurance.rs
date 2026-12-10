@@ -264,6 +264,21 @@ fn unknown_signed_route_or_tool_is_denied() {
 }
 
 #[test]
+fn quarantined_backend_denies_even_read_only_tool() {
+    let mut file = fully_reviewed();
+    backend_mut(&mut file, "ledger").review = Some(ReviewPolicy {
+        owner: person("person:owner-1"),
+        review_due_at: T0,
+        temporary_exception: true,
+    });
+    let registry = World::new().load_file(&file).unwrap();
+    assert_eq!(
+        registry.assure_tool_call(&route_id("ledger-route"), &tool_name("get_balance"), T0),
+        Err(AssuranceDeny::QuarantinedBackend)
+    );
+}
+
+#[test]
 fn remote_write_cannot_hide_a_missing_ordered_kill_check_or_backend_commit_verifier() {
     let mut file = valid_file();
     let mut remote = RemoteSaasMcpEntry::new(
@@ -273,6 +288,7 @@ fn remote_write_cannot_hide_a_missing_ordered_kill_check_or_backend_commit_verif
         resource("https://crm.example.com/v1"),
     )
     .with_pinned_tls_spki_sha256(Sha256Digest::from_bytes([0xC1; 32]));
+    remote.review = Some(ReviewPolicy::new(person("person:owner-1"), T0.plus(HOUR)));
     remote.tools.push(
         bare_tool("send", "crm:write")
             .with_effect(Effect::Additive)
