@@ -960,6 +960,40 @@ mod tests {
         assert_eq!(radius.data_sensitivity, DataSensitivity::Restricted);
     }
 
+    /// A name that says both how far a call reaches and that it destroys is
+    /// read as both: neither word hides the other. A policy that escalates
+    /// only above Global must still escalate these, for what cannot be
+    /// undone. The case comes from the review of PR #250, where the two
+    /// readings were first taken from one keyword match.
+    #[test]
+    fn a_name_that_is_global_and_destructive_is_read_as_both() {
+        let escalates_only_above_global = SemanticApprovalPolicy {
+            escalation_threshold: BlastRadiusScale::Global,
+            ..SemanticApprovalPolicy::DEFAULT
+        };
+        for class in ["global_delete", "destroy_global_index", "global_admin"] {
+            let (radius, reversibility) =
+                DefaultEstimator.estimate("tool", &names(&[class]), &serde_json::json!({}));
+            assert_eq!(radius.scope(), BlastRadiusScale::Global, "{class}");
+            assert!(
+                matches!(reversibility, Reversibility::Irreversible { .. }),
+                "{class}"
+            );
+            for policy in [
+                SemanticApprovalPolicy::DEFAULT,
+                escalates_only_above_global.clone(),
+            ] {
+                assert!(
+                    matches!(
+                        policy.evaluate(&radius, &reversibility),
+                        ApprovalRequirement::EscalatedApproval { .. }
+                    ),
+                    "{class}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn read_is_a_whole_word_and_does_not_hide_in_another() {
         for class in ["read", "read-only", "read_only", "readonly", "db.read"] {
