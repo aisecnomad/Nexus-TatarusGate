@@ -166,6 +166,13 @@ def check(kubeconfig, context):
     for field, value in (("shareProcessNamespace", True), ("automountServiceAccountToken", True),
                          ("serviceAccountName", PUBLISHER)):
         negative([field], value, "isolated Linux namespaces")
+    omitted = copy.deepcopy(pod)
+    del omitted["spec"]["automountServiceAccountToken"]
+    refused(create(omitted, publisher=True, dry_run=True, require=False), "isolated Linux namespaces")
+    sources = pod["spec"]["volumes"][0]["projected"]["sources"]
+    extra_token = {"serviceAccountToken": {"audience": "different-recipient", "path": "second-token",
+                                         "expirationSeconds": 600}}
+    negative(["volumes", 0, "projected", "sources"], [*sources, extra_token], "scoped token projection")
     negative(["initContainers"], [container("startup", 20001)], "extra process containers")
     negative(["volumes", 0, "projected", "sources", 0, "serviceAccountToken", "audience"],
              "different-recipient", "scoped token projection")

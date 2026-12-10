@@ -20,7 +20,7 @@ spec:
         namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'v1.37'
       message: "Sidecar identity pilot requires Restricted Pod Security v1.37."
     - expression: >-
-        request.subResource != 'ephemeralcontainers' &&
+        (!has(request.subResource) || request.subResource != 'ephemeralcontainers') &&
         (!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0) &&
         (!has(object.spec.initContainers) || size(object.spec.initContainers) == 0)
       message: "Sidecar identity pilot forbids extra process containers."
