@@ -47,6 +47,125 @@ pub struct PostgresLedger {
     client: Client,
 }
 
+/// Current discovery policy for an exact tenant, scope, generation and workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionState {
+    /// An independently attested, unexpired automatic hold is present.
+    pub held: bool,
+    /// A complete scan supports promoting a new configuration in this scope.
+    pub promotions_open: bool,
+}
+
+/// Read-only connection used by admission and dispatch. A separately privileged
+/// scanner ingress retains exclusive access to ledger writes.
+pub struct PostgresAdmission {
+    client: Client,
+}
+
+impl PostgresAdmission {
+    /// Takes a connection established by the controller over pinned database mTLS.
+    ///
+    /// # Errors
+    /// Refuses privileged, plaintext, replica, writable or wrong-database sessions.
+    pub async fn attach(client: Client, database: &str) -> Result<Self, LedgerError> {
+        const CHECK: &str = "SELECT current_database() = $1::text
+            AND NOT pg_catalog.pg_is_in_recovery()
+            AND current_setting('default_transaction_read_only') = 'on'
+            AND current_setting('default_transaction_isolation') = 'read committed'
+            AND ssl AND version = 'TLSv1.3' AND client_dn IS NOT NULL
+            AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+            AND NOT has_schema_privilege(current_user, 'tatarus_discovery', 'CREATE')
+            AND has_table_privilege(current_user, 'tatarus_discovery.scope', 'SELECT')
+            AND has_table_privilege(current_user, 'tatarus_discovery.hold', 'SELECT')
+            AND NOT has_table_privilege(current_user, 'tatarus_discovery.scope', 'DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_table_privilege(current_user, 'tatarus_discovery.hold', 'DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_discovery.scope', 'INSERT,UPDATE')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_discovery.hold', 'INSERT,UPDATE')
+            FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
+            WHERE pid = pg_catalog.pg_backend_pid()";
+        let row = timeout(DEADLINE, client.query_one(CHECK, &[&database]))
+            .await
+            .map_err(|_| LedgerError::Unavailable)?
+            .map_err(|_| LedgerError::Unavailable)?;
+        if !get::<bool>(&row, 0)? {
+            return Err(LedgerError::Unavailable);
+        }
+        Ok(Self { client })
+    }
+
+    /// Looks up a hold and the promotion freeze in the same database snapshot.
+    /// An incomplete scan freezes Registry promotion and never creates a hold.
+    ///
+    /// # Errors
+    /// Refuses a missing or changed scope, replica, clock rollback or malformed hold.
+    pub async fn state(
+        &self,
+        tenant: &Namespace,
+        scope: &ScopeName,
+        generation: u64,
+        identity: &SpiffeId,
+        now: UnixMillis,
+    ) -> Result<AdmissionState, LedgerError> {
+        if identity.namespace().as_ref() != Some(tenant) {
+            return Err(EvidenceError::Scope.into());
+        }
+        const QUERY: &str = "SELECT state.last_seen, state.frozen, held.issued_at, held.expires_at
+            FROM tatarus_discovery.scope state LEFT JOIN LATERAL (
+                SELECT h.issued_at, h.expires_at
+                FROM tatarus_discovery.hold h
+                WHERE h.tenant = state.tenant AND h.scope = state.scope
+                  AND h.identity = $5 AND h.expires_at > $4
+                ORDER BY h.expires_at DESC LIMIT 1
+            ) held ON true
+            WHERE state.tenant = $1 AND state.scope = $2 AND state.generation = $3
+              AND NOT pg_catalog.pg_is_in_recovery()
+              AND current_setting('transaction_read_only') = 'on'
+              AND current_setting('transaction_isolation') = 'read committed'";
+        let generation = i64::try_from(generation).map_err(|_| EvidenceError::Scope)?;
+        let rows = timeout(
+            DEADLINE,
+            self.client.query(
+                QUERY,
+                &[
+                    &tenant.as_str(),
+                    &scope.as_str(),
+                    &generation,
+                    &now.as_millis(),
+                    &identity.as_str(),
+                ],
+            ),
+        )
+        .await
+        .map_err(|_| LedgerError::Unavailable)?
+        .map_err(|_| LedgerError::Unavailable)?;
+        let [row] = rows.as_slice() else {
+            return Err(LedgerError::Unavailable);
+        };
+        let last_seen = get::<Option<i64>>(row, 0)?.map(UnixMillis);
+        let frozen = get::<bool>(row, 1)?;
+        if last_seen.is_some_and(|seen| seen > now) {
+            return Err(EvidenceError::Scope.into());
+        }
+        let issued = get::<Option<i64>>(row, 2)?.map(UnixMillis);
+        let expires = get::<Option<i64>>(row, 3)?.map(UnixMillis);
+        let held = match (issued, expires) {
+            (None, None) => false,
+            (Some(issued), Some(expires))
+                if last_seen.is_some_and(|seen| issued <= seen)
+                    && issued <= now
+                    && expires == issued.plus(HOLD_LIFETIME) =>
+            {
+                true
+            }
+            (None | Some(_), None | Some(_)) => return Err(LedgerError::Unavailable),
+        };
+        Ok(AdmissionState {
+            held,
+            promotions_open: last_seen.is_some() && !frozen,
+        })
+    }
+}
+
 impl PostgresLedger {
     /// Takes ownership of the controller's authenticated writer connection.
     /// The connection must be scoped to the dedicated governance database.
@@ -82,6 +201,27 @@ impl PostgresLedger {
             return Err(LedgerError::Unavailable);
         }
         Ok(Self { client })
+    }
+
+    /// Accepts a signed scanner document from its live, authenticated mTLS
+    /// peer and applies it against an independent controller snapshot.
+    ///
+    /// # Errors
+    /// A stale or unpinned peer, invalid signature, incompatible snapshot,
+    /// replay or unavailable database refuses the report.
+    pub async fn ingest(
+        &mut self,
+        peer: &tatarus_net::PeerIdentity,
+        signed_report: &[u8],
+        pin: &super::ScannerPin,
+        snapshot: &Snapshot<'_>,
+        now: UnixMillis,
+    ) -> Result<AppliedReport, LedgerError> {
+        if peer.is_expired_at(now) {
+            return Err(EvidenceError::Scope.into());
+        }
+        let report = super::verify(signed_report, peer.spiffe_id(), pin, now)?;
+        self.record(report, snapshot, now).await
     }
 
     /// Commits the decision and quota state together. The locked scope row

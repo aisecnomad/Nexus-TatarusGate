@@ -826,7 +826,7 @@ class TheGatesRunWhole(unittest.TestCase):
             for name in job_names(self.code)
         }
         expected = {name: [f"if: needs.inventory.outputs.has_{lane} == 'true'"] for name, lane in LANE_OF_JOB.items()}
-        expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
+        expected.update({"inventory": [], "workflows": [], "secrets": [], "middleware": [], "verified-ci": ["if: always()"]})
         expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         self.assertEqual(conditions, expected)
 

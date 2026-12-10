@@ -1,0 +1,171 @@
+"""Regressions for the maintainer's narrow CI-only licence grant."""
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_framework_license_scope as scope
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def change(package="certifi", **overrides):
+    value = {
+        "change_type": "added",
+        "manifest": scope.MANIFEST,
+        "ecosystem": "pip",
+        "name": package,
+        "version": scope.APPROVED[package][0],
+        "package_url": f"pkg:pypi/{package}@{scope.APPROVED[package][0]}",
+    }
+    return value | overrides
+
+
+class FrameworkLicenseScope(unittest.TestCase):
+    def test_exact_grants_and_no_changes_pass(self):
+        scope.check_changes("[]")
+        scope.check_changes(json.dumps([change(), change("orjson")]))
+        scope.check_lock(ROOT)
+
+    def test_moving_copying_or_upgrading_a_grant_is_rejected(self):
+        for package in scope.APPROVED:
+            for overrides in (
+                {"manifest": "reference/requirements.txt"},
+                {"manifest": "sdk/python/requirements.txt"},
+                {"manifest": "./" + scope.MANIFEST},
+                {"manifest": scope.MANIFEST + "/../requirements.txt"},
+                {"version": "999.0"},
+                {"package_url": f"pkg:pypi/{package}"},
+                {"package_url": f"pkg:pypi/{package}@999.0"},
+                {"name": "unrelated-package"},
+                {"ecosystem": "npm"},
+            ):
+                with (
+                    self.subTest(package=package, overrides=overrides),
+                    self.assertRaises(ValueError),
+                ):
+                    scope.check_changes(json.dumps([change(package, **overrides)]))
+
+    def test_removal_does_not_mask_an_addition_in_another_manifest(self):
+        scope.check_changes(json.dumps([change(change_type="removed")]))
+        with self.assertRaises(ValueError):
+            scope.check_changes(
+                json.dumps(
+                    [
+                        change(change_type="removed"),
+                        change(manifest="runtime/requirements.txt"),
+                    ]
+                )
+            )
+
+    def test_malformed_missing_or_truncated_action_output_fails_closed(self):
+        for raw in ("", "null", "{}", "[", "[{}]", "[1]", "[]" + " " * 1_048_576):
+            with self.subTest(raw=raw[:30]), self.assertRaises(ValueError):
+                scope.check_changes(raw)
+        for key in change():
+            value = copy.deepcopy(change())
+            del value[key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                scope.check_changes(json.dumps([value]))
+        with self.assertRaises(ValueError):
+            scope.check_changes(json.dumps([change(change_type="updated")]))
+
+    def test_unrelated_packages_still_belong_to_the_normal_review(self):
+        scope.check_changes(
+            json.dumps(
+                [
+                    change(
+                        name="another-package",
+                        package_url="pkg:pypi/another-package@1.0",
+                        version="1.0",
+                        manifest="reference/requirements.txt",
+                    )
+                ]
+            )
+        )
+
+    def test_lock_rejects_unreviewed_wheels_includes_duplicates_and_unused_grants(self):
+        content = (ROOT / scope.MANIFEST).read_text()
+        for replacement in (
+            content.replace(scope.APPROVED["certifi"][1], "0" * 64),
+            content.replace("certifi==2026.11.20", "certifi==2026.11.21"),
+            content + "\n-r ../../runtime/requirements.txt\n",
+            content
+            + "\n"
+            + next(
+                line for line in content.splitlines() if line.startswith("certifi==")
+            ),
+            "\n".join(
+                line
+                for line in content.splitlines()
+                if not line.startswith("certifi==")
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / scope.MANIFEST
+                path.parent.mkdir(parents=True)
+                path.write_text(replacement)
+                with self.assertRaises(ValueError):
+                    scope.check_lock(root)
+
+    def test_workflow_keeps_the_denial_and_vulnerability_gate_and_checks_full_report(
+        self,
+    ):
+        workflow = (ROOT / ".github/workflows/dependency-review.yml").read_text()
+        self.assertIn("fail-on-severity: moderate", workflow)
+        self.assertIn("fail-on-scopes: runtime, development", workflow)
+        denied = next(
+            line for line in workflow.splitlines() if "deny-licenses:" in line
+        )
+        self.assertIn("MPL-2.0", denied)
+        self.assertIn(
+            "allow-dependencies-licenses: pkg:pypi/certifi@2026.11.20, pkg:pypi/orjson@3.13.0",
+            workflow,
+        )
+        self.assertIn(
+            "DEPENDENCY_CHANGES: ${{ steps.dependencies.outputs.dependency-changes }}",
+            workflow,
+        )
+        self.assertIn(
+            "run: python3 tools/ci/check_framework_license_scope.py", workflow
+        )
+        for bypass in (
+            "continue-on-error:",
+            "warn-only:",
+            "if:",
+            "allow-ghsas:",
+            "vulnerability-check:",
+        ):
+            self.assertNotIn(bypass, workflow)
+
+    def test_framework_environment_is_disposable_and_cannot_publish_artifacts(self):
+        workflow = (ROOT / ".github/workflows/verified-ci.yml").read_text()
+        job = workflow.split("\n  middleware:\n", 1)[1].split("\n  msrv:\n", 1)[0]
+        self.assertIn('python -m venv "$RUNNER_TEMP/framework-env"', job)
+        self.assertIn(
+            '"$RUNNER_TEMP/framework-env/bin/python" -m pip install --only-binary=:all: --require-hashes -r '
+            + scope.MANIFEST,
+            job,
+        )
+        self.assertIn(
+            '"$RUNNER_TEMP/framework-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/framework_tests -v',
+            job,
+        )
+        for bypass in (
+            "upload",
+            "publish",
+            "cache",
+            "permissions:",
+            "outputs:",
+            "continue-on-error:",
+        ):
+            self.assertNotIn(bypass, job)
+
+
+if __name__ == "__main__":
+    unittest.main()

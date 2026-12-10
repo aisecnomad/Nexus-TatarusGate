@@ -2506,6 +2506,10 @@ dependencies = [
 name = "tatarus-governance"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
  "serde",
  "serde_json",
  "tatarus-canon",
@@ -2565,7 +2569,9 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "thiserror",
+ "tokio",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -2599,6 +2605,20 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-postgres",
+ "zeroize",
+]
+
+[[package]]
+name = "tatarus-middleware"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+ "tokio",
  "zeroize",
 ]
 
@@ -2891,6 +2911,24 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tatarus-watch-store"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-inspection",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
 ]
 
 [[package]]

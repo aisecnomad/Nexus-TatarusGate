@@ -1,0 +1,353 @@
+//! Control-room lifecycle through real mTLS and PostgreSQL.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)]
+
+#[path = "../../../tests/support/postgres.rs"]
+mod fixture;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fixture::{DATABASE, Database, WRITER};
+use tatarus_canon::canonical_bytes_of;
+use tatarus_core::{
+    Clock, KeyId, ManualClock, Namespace, OperationId, PersonId, ScopeName, SpiffeId, SystemClock,
+    TrustDomain, UnixMillis,
+};
+use tatarus_crypto::{
+    HmacKey, Secret, SignatureAlgorithm, Signer, SigningKey, aead::SealingKey, dsse, sha256,
+};
+use tatarus_devpki::DevCa;
+use tatarus_inspection::WatchList;
+use tatarus_net::{
+    ExpectedServer, IdentitySource, PeerIdentity, ServerTlsPolicy, WorkloadIdentity, client_config,
+    server_config,
+};
+use tatarus_watch_store::{
+    Approver, Custody, IndexedAlert, POSTGRES_SCHEMA, Period, PeriodKeys, Reader, Recorder,
+    SEARCH_TYPE, Schedule, SearchGrant, WatchError,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_postgres::{Config, NoTls, config::SslMode};
+
+const TTL: Duration = Duration::from_secs(180);
+
+#[derive(Clone)]
+struct TestKeys {
+    periods: Arc<Mutex<BTreeMap<KeyId, Arc<PeriodKeys>>>>,
+    audit: Arc<SealingKey>,
+}
+
+impl Custody for TestKeys {
+    async fn period(
+        &self,
+        tenant: &Namespace,
+        jurisdiction: &Namespace,
+        key: &KeyId,
+    ) -> Result<Option<Arc<PeriodKeys>>, WatchError> {
+        assert_eq!(tenant.as_str(), "finance");
+        assert_eq!(jurisdiction.as_str(), "gb");
+        Ok(self.periods.lock().unwrap().get(key).cloned())
+    }
+
+    async fn audit(&self) -> Result<(KeyId, Arc<SealingKey>), WatchError> {
+        Ok((KeyId::parse("audit-fixture").unwrap(), self.audit.clone()))
+    }
+}
+
+fn domain() -> TrustDomain {
+    TrustDomain::parse("watch.test").unwrap()
+}
+
+fn id(label: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://watch.test/ns/control/sa/{label}")).unwrap()
+}
+
+fn tenant() -> Namespace {
+    Namespace::parse("finance").unwrap()
+}
+
+fn jurisdiction() -> Namespace {
+    Namespace::parse("gb").unwrap()
+}
+
+fn m_tls(ca: &DevCa, identity: &SpiffeId, now: UnixMillis) -> Arc<IdentitySource> {
+    let cert = ca.issue_workload(identity, None, TTL, now).unwrap();
+    IdentitySource::fixed(
+        WorkloadIdentity::from_pem(
+            cert.cert_chain_pem().as_bytes(),
+            cert.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap(),
+        Arc::new(SystemClock),
+    )
+}
+
+async fn authenticate(ca: &DevCa, device: &SpiffeId, now: UnixMillis) -> PeerIdentity {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_id = id("watch");
+    let server = server_config(
+        m_tls(ca, &server_id, now),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: false,
+        },
+    )
+    .unwrap();
+    let client = client_config(m_tls(ca, device, now), ExpectedServer::Exact(server_id)).unwrap();
+    let (client, server) = tokio::join!(
+        async {
+            client
+                .connect(TcpStream::connect(address).await.unwrap())
+                .await
+                .unwrap()
+        },
+        async {
+            server
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap()
+        }
+    );
+    drop(client);
+    server.1
+}
+
+async fn connection(source: Arc<IdentitySource>, database: &Database) -> tokio_postgres::Client {
+    let config = client_config(source, ExpectedServer::Exact(id("postgres"))).unwrap();
+    let (stream, _) = config
+        .connect_with_alpn(
+            TcpStream::connect(database.address).await.unwrap(),
+            b"postgresql",
+        )
+        .await
+        .unwrap();
+    let (client, connection) = Config::new()
+        .dbname(DATABASE)
+        .user(WRITER)
+        .ssl_mode(SslMode::Disable)
+        .connect_raw(stream, NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _result = connection.await;
+    });
+    client
+}
+
+fn approve(
+    reader: &SpiffeId,
+    subject: tatarus_core::Sha256Digest,
+    id: u8,
+    now: UnixMillis,
+    signers: &[&dyn Signer],
+) -> Vec<u8> {
+    let payload = canonical_bytes_of(&SearchGrant {
+        operation: OperationId::from_random([id; 16]),
+        reader: reader.clone(),
+        tenant: tenant(),
+        jurisdiction: jurisdiction(),
+        subject,
+        period: None,
+        issued_at: now,
+        expires_at: now.plus(Duration::from_secs(110)),
+    })
+    .unwrap();
+    canonical_bytes_of(&dsse::sign(SEARCH_TYPE, &payload, signers).unwrap()).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
+async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
+    let now = SystemClock.now();
+    let ca = DevCa::generate(&domain()).unwrap();
+    let postgres = ca.issue_workload(&id("postgres"), None, TTL, now).unwrap();
+    let database = Database::start(&postgres, &ca, &ca);
+    database.sql(DATABASE, POSTGRES_SCHEMA);
+    database.sql(
+        DATABASE,
+        "GRANT USAGE ON SCHEMA tatarus_watch TO tatarus_writer;
+        GRANT INSERT ON tatarus_watch.event TO tatarus_writer;",
+    );
+    let db_peer = m_tls(&ca, &id("watch-database"), now);
+    let collector_id = id("collector");
+    let analyst_id = id("analyst");
+    let collector = authenticate(&ca, &collector_id, now).await;
+    let analyst = authenticate(&ca, &analyst_id, now).await;
+
+    let first = KeyId::parse("period-one").unwrap();
+    let second = KeyId::parse("period-two").unwrap();
+    let periods = vec![
+        Period {
+            id: ScopeName::parse("one").unwrap(),
+            key: first.clone(),
+            starts_at: now.minus(Duration::from_secs(60)),
+            ends_at: now.plus(Duration::from_secs(1)),
+            destroy_at: now.plus(Duration::from_secs(50)),
+        },
+        Period {
+            id: ScopeName::parse("two").unwrap(),
+            key: second.clone(),
+            starts_at: now.plus(Duration::from_secs(1)),
+            ends_at: now.plus(Duration::from_secs(80)),
+            destroy_at: now.plus(Duration::from_secs(120)),
+        },
+    ];
+    let schedule = || Schedule::new(tenant(), jurisdiction(), periods.clone()).unwrap();
+    let material = |enc, mac| {
+        Arc::new(PeriodKeys {
+            sealing: SealingKey::new(&Secret::new(&[enc; 32])).unwrap(),
+            index: HmacKey::from_secret(&Secret::new(&[mac; 32])),
+        })
+    };
+    let keys = TestKeys {
+        periods: Arc::new(Mutex::new(BTreeMap::from([
+            (first.clone(), material(1, 2)),
+            (second, material(3, 4)),
+        ]))),
+        audit: Arc::new(SealingKey::new(&Secret::new(&[5; 32])).unwrap()),
+    };
+    let writer = Recorder::attach(
+        connection(db_peer.clone(), &database).await,
+        DATABASE,
+        schedule(),
+        collector_id,
+        keys.clone(),
+    )
+    .await
+    .unwrap();
+
+    let clock = ManualClock::new(now);
+    let mut watcher = WatchList::new(now, TTL);
+    watcher.add(sha256(b"opaque watch entry"), "cedar-account");
+    let subject = sha256(b"fixture subject one");
+    let unrelated = sha256(b"fixture subject two");
+    let events = |copy, subject| {
+        watcher
+            .match_copy(&clock, sha256(copy), "Case about cedar-account.")
+            .unwrap()
+            .into_iter()
+            .map(|alert| IndexedAlert { subject, alert })
+            .collect::<Vec<_>>()
+    };
+    let early = events(b"early copy", subject);
+    assert!(matches!(
+        writer.record(&analyst, &clock, &early).await,
+        Err(WatchError::Denied)
+    ));
+    writer.record(&collector, &clock, &early).await.unwrap();
+    clock.set(now.plus(Duration::from_secs(2)));
+    writer.record(&collector, &clock, &early).await.unwrap();
+    writer
+        .record(&collector, &clock, &events(b"later copy", subject))
+        .await
+        .unwrap();
+    writer
+        .record(&collector, &clock, &events(b"other copy", unrelated))
+        .await
+        .unwrap();
+    drop(writer);
+    assert_eq!(
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
+            .trim(),
+        "3"
+    );
+    assert!(
+        !database
+            .sql(
+                DATABASE,
+                "SELECT encode(sealed,'escape') FROM tatarus_watch.event"
+            )
+            .contains(subject.to_hex().as_str())
+    );
+
+    // Reconnect the disposable fixture with the search-only privileges.
+    database.sql(
+        DATABASE,
+        "REVOKE INSERT ON tatarus_watch.event FROM tatarus_writer;
+        GRANT SELECT ON tatarus_watch.event TO tatarus_writer;
+        GRANT INSERT ON tatarus_watch.access_ledger TO tatarus_writer;",
+    );
+    let a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let a_second = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let enrollment = |person, signer: &SigningKey| Approver {
+        person: PersonId::parse(person).unwrap(),
+        key: signer.public_key(),
+    };
+    let reader = Reader::attach(
+        connection(db_peer, &database).await,
+        DATABASE,
+        schedule(),
+        vec![
+            enrollment("person:alice", &a),
+            enrollment("person:alice", &a_second),
+            enrollment("person:bob", &b),
+        ],
+        keys.clone(),
+    )
+    .await
+    .unwrap();
+    let one_person = approve(&analyst_id, subject, 1, now, &[&a, &a_second]);
+    assert!(matches!(
+        reader.search(&analyst, &clock, &one_person).await,
+        Err(WatchError::Denied)
+    ));
+    let proof = approve(&analyst_id, subject, 2, now, &[&a, &b]);
+    assert!(matches!(
+        reader.search(&collector, &clock, &proof).await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.access_ledger")
+            .trim(),
+        "0"
+    );
+    let results = reader.search(&analyst, &clock, &proof).await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|event| event.subject == subject));
+    assert!(matches!(
+        reader.search(&analyst, &clock, &proof).await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.access_ledger")
+            .trim(),
+        "1"
+    );
+
+    clock.set(now.plus(Duration::from_secs(51)));
+    let plan = schedule();
+    assert_eq!(
+        plan.due_for_destruction(clock.now())
+            .next()
+            .map(|period| &period.key),
+        Some(&first)
+    );
+    keys.periods.lock().unwrap().remove(&first);
+    let proof = approve(&analyst_id, subject, 3, now, &[&a, &b]);
+    let results = reader.search(&analyst, &clock, &proof).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results.first().unwrap().alert.copy_id,
+        sha256(b"later copy")
+    );
+    assert_eq!(
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
+            .trim(),
+        "3"
+    );
+    assert_eq!(
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.access_ledger")
+            .trim(),
+        "2"
+    );
+}
