@@ -155,3 +155,12 @@ includes BSD, Apache, ISC, PSF and MPL-2.0 (`certifi` and the MPL portion of
 depend on those frameworks; it does not expand the Rust runtime licence
 allowlist. Review licences, advisories and these native API tests on every lock
 update. No signature or provenance verification of those wheels is claimed.
+
+The maintainer approved a CI-only exception on 2026-12-10 for
+`certifi==2026.11.20` and `orjson==3.13.0`. Dependency review still denies MPL
+generally and checks vulnerabilities for both packages. An additional gate reads
+its unfiltered dependency-change report and rejects either exception in any
+other manifest, version or package URL; the local lock check also pins the
+reviewed wheel hashes. A version update requires a new review. The framework job
+installs these wheels into a disposable virtual environment and publishes no
+package or artifact. The grant does not authorize runtime distribution.
