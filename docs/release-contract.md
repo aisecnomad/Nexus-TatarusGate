@@ -192,7 +192,7 @@ under representative load, measured again with each dependency failing in turn.
 
 - Falsified by: a release whose published figure came from anything other than that route, or
   that has no figure for a failing dependency.
-- Today: `crates/tatarus-policy/tests/latency.rs` gates policy evaluation alone at 100 µs, and
+- Today: `crates/tatarus-policy/tests/latency.rs` gates policy evaluation alone at 600 µs, and
   `crates/tatarus-engine/benches/engine_bench.rs` measures the engine in-process. Neither is the
   route, and neither is published as a release figure.
 - State: **Not met.** No latency figure is claimed.

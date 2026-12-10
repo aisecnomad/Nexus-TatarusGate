@@ -237,9 +237,11 @@ service binaries, Helm packaging, and GPU/auditor inference services).
 - **Reference-rig performance:** Shared-runner measurements for Cedar policy
   evaluation (`tatarus-policy`) and local high-assurance SVID proofs
   (`tatarus-exchange-proof`) are recorded in [measurements](measurements.md).
-  No number has been collected on the dedicated 8-vCPU / 3-AZ reference rig,
-  and Cedar evaluation remains above the `< 100 µs` Phase 2 p99 target on
-  typical bundles.
+  No number has been collected on the dedicated 8-vCPU / 3-AZ reference rig.
+  Cedar evaluation is at or under the `<= 600 µs` Phase 2 target
+  ([ADR 0028](../adr/0028-policy-evaluation-target.md)) at the 99th percentile
+  on small and typical bundles in three shared-container runs, the worst line
+  within 3% of it, and is over it on the large bundle.
 - **Hardware key custody:** No KMS or HSM backend is connected in CI. The
   software key store reports `Evaluation` custody so high-impact calls fail
   closed by design.
