@@ -111,41 +111,47 @@ fn release_and_review_change_each_invalidate_previous_conformance() {
 
 #[test]
 fn each_commitment_and_tool_digest_check_is_required() {
+    enum Change {
+        Approval,
+        Version,
+        Operation,
+        Revocation,
+        PreviewDigest,
+    }
     for (change, expected) in [
-        (0, AssuranceDeny::ApprovalNotVerified),
-        (1, AssuranceDeny::VersionNotChecked),
-        (2, AssuranceDeny::OperationNotRecorded),
-        (3, AssuranceDeny::RevocationNotOrdered),
-        (4, AssuranceDeny::VersionNotChecked),
+        (Change::Approval, AssuranceDeny::ApprovalNotVerified),
+        (Change::Version, AssuranceDeny::VersionNotChecked),
+        (Change::Operation, AssuranceDeny::OperationNotRecorded),
+        (Change::Revocation, AssuranceDeny::RevocationNotOrdered),
+        (Change::PreviewDigest, AssuranceDeny::VersionNotChecked),
     ] {
         let mut file = fully_reviewed();
         let backend = backend_mut(&mut file, "ledger");
         match change {
-            0 => {
+            Change::Approval => {
                 let mut p = proof();
                 p.verifies_approval = false;
                 *backend = backend.clone().with_commit_authorization(p);
             }
-            1 => {
+            Change::Version => {
                 let mut p = proof();
                 p.checks_version = false;
                 *backend = backend.clone().with_commit_authorization(p);
             }
-            2 => {
+            Change::Operation => {
                 let mut p = proof();
                 p.records_operation = false;
                 *backend = backend.clone().with_commit_authorization(p);
             }
-            3 => {
+            Change::Revocation => {
                 *backend = backend
                     .clone()
                     .with_revocation_check(RevocationCheck::NotOrdered);
             }
-            4 => {
+            Change::PreviewDigest => {
                 tool_mut(&mut file, "ledger", "transfer_funds").backend_enforces_preview_digest =
                     false;
             }
-            _ => unreachable!(),
         }
         assert_eq!(decision(&file, "transfer_funds"), Err(expected));
     }
