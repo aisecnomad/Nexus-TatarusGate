@@ -2380,6 +2380,7 @@ fn register_attested(world: &Phase1World, svc: &mut TokenService, intent: &tatar
         request_digest: intent.request,
         high_impact: intent.high_impact,
         call_deadline: intent.call_deadline,
+        approval_h: intent.approval,
         ..wal::intent(&wal::engine(), 0, T0)
     };
     assert_eq!(
@@ -2471,6 +2472,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             request: digest,
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval: None,
         },
     );
     let minted = exchange(&world, &mut svc, &root.compact_jws).unwrap();
@@ -2522,6 +2524,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             request: sha256(b"a different request"),
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval: None,
         },
     );
     assert!(matches!(
@@ -2583,6 +2586,14 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             IntentField::HighImpact,
             |intent| {
                 intent.high_impact = false;
+            },
+            T0,
+        ),
+        (
+            "approval",
+            IntentField::Approval,
+            |intent| {
+                intent.approval = Some(sha256(b"an approval the service never verified"));
             },
             T0,
         ),
@@ -2649,6 +2660,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             request: digest,
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval: None,
         };
         mutate(&mut intent);
         register_attested(&world, &mut svc, &intent);

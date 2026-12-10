@@ -392,6 +392,7 @@ impl World {
             target: self.registry.get(&uri(resource)).map(|(_, target)| target),
             taint: TaintView::Known(TaintFlags::CLEAN),
             revoked: false,
+            approval: None,
             limits: &[],
             spend: None,
         };

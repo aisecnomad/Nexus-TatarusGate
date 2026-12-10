@@ -663,6 +663,7 @@ impl World {
             target: self.registry.get(&uri(resource)).map(|(_, target)| target),
             taint: TaintView::Known(TaintFlags::CLEAN),
             revoked: false,
+            approval: None,
             limits,
             spend,
         };
@@ -698,6 +699,7 @@ impl World {
             target: uri(ERP),
             request: sha256(request),
             high_impact: true,
+            approval: None,
             call_deadline: now.plus(Duration::from_secs(30)),
         }
     }
@@ -1314,6 +1316,7 @@ fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
         target: Some(&world.registry[&uri(ERP)].1),
         taint: TaintView::Known(TaintFlags::CLEAN),
         revoked: false,
+        approval: None,
         limits: &limits,
         spend: Some(Spend {
             operation: &op(1),
@@ -1797,6 +1800,14 @@ fn an_intent_for_another_call_is_refused_before_any_other_read() {
                 ..written.clone()
             },
             IntentField::Request,
+        ),
+        // An approval the mint did not verify.
+        (
+            Intent {
+                approval: Some(sha256(b"an approval the Token Service never saw")),
+                ..written.clone()
+            },
+            IntentField::Approval,
         ),
         (
             Intent {

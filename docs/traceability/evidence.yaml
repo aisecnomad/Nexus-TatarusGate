@@ -918,10 +918,11 @@ evidence:
     that has reserved once cannot reserve again.
 
     '
-  not_shown: 'The approval half. `mint` refuses every call that needs an approval, because verifying the
-    approval signatures and the taint watermark at the mint, and redeeming an approval, are not built.
-    So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes" are not
-    tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
+  not_shown: 'The approval half. `mint` carries an approval the Token Service verified (`MintInputs::approval`)
+    and holds the intent to the same, but verifying the approval signatures and the taint watermark at the
+    mint, and redeeming an approval, are not built, so nothing gives it one and every call that needs one
+    is refused. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes"
+    are not tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
 
     '
 - requirement: LIFE-114
@@ -1022,6 +1023,7 @@ evidence:
   - tatarus-token-service::attested_intent::one_token_is_minted_for_an_operation
   - tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent
   - tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline
+  - tatarus-token-service::attested_intent::an_intent_written_under_an_approval_the_service_did_not_verify_is_refused
   - tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep
   - tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged
   - tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped
@@ -1075,7 +1077,8 @@ evidence:
     The core mint is not told that a call is high-impact, so it reads an intent only for a call under
     cumulative limits. The service makes up for it only for an exchange that names an operation: an
     exchange for a high-impact call that names none reads no intent. The intent''s approval digest is
-    not read. A second intent written after the first one''s deadline and first read after the first has
+    compared with the approval the mint verified (`IntentField::Approval`), and the service verifies none
+    yet, so an intent written under an approval is refused rather than minted for. A second intent written after the first one''s deadline and first read after the first has
     gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So
     is a record refused as a second intent while its own time was more than 60 seconds ahead of the
     service''s clock, once the operation has gone off the record and that time has come; no replica
@@ -1969,8 +1972,9 @@ evidence:
     carries only the reason and the stage.
 
     '
-  not_shown: 'Rule 10, linked roots, is not built. Rule 11 is only its refusal: no approval can be attached,
-    so a mint that needs one is always refused. Rule 12''s typed grants are not built. Nor is the service
+  not_shown: 'Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink
+    to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the
+    service verifies none yet, so through it a mint that needs one is always refused. Rule 12''s typed grants are not built. Nor is the service
     that would call `exchange`.
 
     '
@@ -2276,28 +2280,35 @@ evidence:
   covers: partial
   tests:
   - tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data
+  - tatarus-token::exchange_rules::an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree
   - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
   shows: 'Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the
     tree''s taint holds both untrusted content and sensitive data, and also when the taint is `Unknown`
     (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or
-    has only one of the two flags. An internal target is reached even with `Unknown` taint.
+    has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval
+    the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under
+    `Unknown` taint, and the token carries the approval''s digest.
 
     '
-  not_shown: 'An attached approval: none can be attached yet, so in that state the mint is always refused.
-    Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+  not_shown: 'Verifying the approval: the exchange takes the digest the Token Service verified, and the service
+    verifies none yet, so through it the mint toward a tainted sink is always refused. Reading the
+    authoritative taint record is an input (`ExchangeContext::taint`).
 
     '
 - requirement: DEL-069
   covers: partial
   tests:
   - tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval
+  - tatarus-token::exchange_rules::an_approval_the_service_verified_is_carried_and_admits_the_destructive_scope
   shows: 'A request whose scope names any of the scopes the Registry marks destructive at the target is
     refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target''s
-    other scopes are minted.
+    other scopes are minted. With an approval the Token Service verified (`ExchangeContext::approval`), the
+    destructive scope is issued and the token carries the approval''s digest; the approval lifts rule 11 and
+    no other rule, and a token minted while the service verified nothing carries nothing.
 
     '
-  not_shown: 'A token that carries an approval and so receives the destructive scope: the `approval` claim
-    is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes
+  not_shown: 'Verifying the approval: the Token Service verifies none yet, so no token minted through it
+    carries one and it refuses the scope. The backend or enforcement point that refuses the tool without the scope. Which scopes
     are destructive is an input (`Target::destructive`).
 
     '
