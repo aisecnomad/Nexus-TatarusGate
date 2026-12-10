@@ -45,14 +45,21 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: first_party
-                # Reject underscore spellings before they can be read as the
-                # hyphenated identity headers, normalise the path, and do not
-                # forward the raw client certificate (TG-AUD-002).
-                headers_with_underscores_action: REJECT_REQUEST
+                # Underscore spellings are rejected on the shared HTTP protocol
+                # options. Envoy 1.40 does not accept that field on the
+                # connection manager itself (TG-AUD-002).
+                common_http_protocol_options:
+                  headers_with_underscores_action: REJECT_REQUEST
+                # Collapse dot segments and repeated slashes, refuse escaped
+                # slashes, and do not put the raw client certificate on the
+                # upstream request.
                 normalize_path: true
                 merge_slashes: true
                 path_with_escaped_slashes_action: REJECT_REQUEST
                 forward_client_cert_details: SANITIZE
+                set_current_client_cert_details:
+                  cert: false
+                  chain: false
                 route_config:
                   name: first_party
                   virtual_hosts:
@@ -75,6 +82,10 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
                       mutations:
+                        # Exact names from the shared contract. This filter cannot
+                        # remove an unknown x-envoy-* or x-tatarus-* prefix; that
+                        # stripping is the ext_proc path, which this rehearsal does
+                        # not run (TG-AUD-002).
                         request_mutations:
                           - remove: authorization
                           - remove: proxy-authorization

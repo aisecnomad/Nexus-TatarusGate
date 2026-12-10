@@ -51,31 +51,91 @@ fn separator_and_cgi_spellings_from_the_contract_are_stripped() {
     }
 }
 
+fn config_lines() -> Vec<&'static str> {
+    TEMPLATE
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect()
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len().saturating_sub(line.trim_start().len())
+}
+
+/// `start` and every following line that stays at its indent or deeper.
+fn fields_from<'a>(lines: &[&'a str], start: &str) -> Vec<&'a str> {
+    let index = lines
+        .iter()
+        .position(|line| line.trim() == start)
+        .unwrap_or_else(|| panic!("envoy.yaml.tmpl has no `{start}`"));
+    let indent = indent_of(lines[index]);
+    lines[index..]
+        .iter()
+        .take_while(|line| line.trim().is_empty() || indent_of(line) >= indent)
+        .copied()
+        .collect()
+}
+
+/// Lines nested under the single `header` until the indent returns.
+fn block_under<'a>(lines: &[&'a str], header: &str) -> Vec<&'a str> {
+    let mut found = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim() == header);
+    let Some((index, line)) = found.next() else {
+        panic!("envoy.yaml.tmpl has no `{header}`");
+    };
+    assert!(
+        found.next().is_none(),
+        "`{header}` appears more than once in envoy.yaml.tmpl"
+    );
+    let header_indent = indent_of(line);
+    lines[index + 1..]
+        .iter()
+        .take_while(|line| line.trim().is_empty() || indent_of(line) > header_indent)
+        .copied()
+        .collect()
+}
+
 #[test]
 fn the_stock_envoy_baseline_strips_the_contract_and_rejects_underscores() {
     let policy = policy();
-    let config = TEMPLATE
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let lines = config_lines();
     for name in &policy.exact {
         let line = format!("- remove: {name}");
         assert!(
-            config.lines().any(|candidate| candidate.trim() == line),
+            lines.iter().any(|candidate| candidate.trim() == line),
             "envoy.yaml.tmpl does not remove {name}"
         );
     }
+    // The static mutation list is exact names only. Unknown `x-envoy-*` and
+    // `x-tatarus-*` spellings are not expressible here; the ext_proc path
+    // strips those prefixes. This template does not.
+    let hcm = fields_from(&lines, "stat_prefix: first_party");
+    let protocol = block_under(&hcm, "common_http_protocol_options:");
+    assert!(
+        protocol
+            .iter()
+            .any(|line| line.trim() == "headers_with_underscores_action: REJECT_REQUEST"),
+        "REJECT_REQUEST belongs to common_http_protocol_options, not HttpConnectionManager"
+    );
+    assert!(
+        hcm.iter()
+            .filter(|line| indent_of(line) == indent_of(hcm[0]))
+            .all(|line| line.trim() != "headers_with_underscores_action: REJECT_REQUEST"),
+        "Envoy 1.40 rejects headers_with_underscores_action on the connection manager"
+    );
     for setting in [
-        "headers_with_underscores_action: REJECT_REQUEST",
         "normalize_path: true",
         "merge_slashes: true",
         "path_with_escaped_slashes_action: REJECT_REQUEST",
         "forward_client_cert_details: SANITIZE",
+        "cert: false",
+        "chain: false",
     ] {
         assert!(
-            config.contains(setting),
-            "envoy.yaml.tmpl is missing {setting}"
+            hcm.iter().any(|line| line.trim() == setting),
+            "envoy.yaml.tmpl connection manager is missing {setting}"
         );
     }
 }
