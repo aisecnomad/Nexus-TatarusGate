@@ -19,8 +19,8 @@ use std::sync::{
 use std::time::Duration;
 
 use tatarus_approval::{
-    ApprovalSubject, AssertionResponse, Ceremony, CodeMode, ExclusionContext, SINGLE_APPROVER_TTL,
-    Ticket, TicketProgress, verify_assertion,
+    ApprovalSubject, AssertionError, AssertionResponse, Ceremony, CodeMode, ExclusionContext,
+    SINGLE_APPROVER_TTL, Ticket, TicketProgress, VerifiedAssertion, verify_assertion,
 };
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
@@ -28,7 +28,7 @@ use tatarus_core::{
     OperationId, PersonId, SpiffeId, Subject, SystemClock, TaintFlags, TaintView, ToolName,
     TrustDomain, Txn, UnixMillis, UserHandle,
 };
-use tatarus_crypto::{Secret, aead::SealingKey, sha256};
+use tatarus_crypto::{Secret, SigningKey, aead::SealingKey, sha256};
 use tatarus_devpki::DevCa;
 use tatarus_inspection::{DetectorPin, SpotlightingSeed};
 use tatarus_memory::erasure::{
@@ -434,12 +434,12 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     Box::pin(check_personal_promotion(&writer, &eraser, &db)).await;
 }
 
-fn approve_promotion(
+fn promotion_assertion(
     world: &TestWorld,
     ticket: &mut Ticket,
-    exclusions: &ExclusionContext,
+    key: &SigningKey,
     now: UnixMillis,
-) {
+) -> Result<VerifiedAssertion, AssertionError> {
     let rule = tatarus_core::RuleId::parse("finance::memory-promotion").unwrap();
     let (challenge_id, _) = ticket.issue_challenge(&rule, now).unwrap();
     let person = world
@@ -447,15 +447,8 @@ fn approve_promotion(
         .approver_by_person(&PersonId::parse("person:requester").unwrap())
         .unwrap();
     let credential = person.credentials.first().unwrap();
-    let signed = build_es256_assertion(
-        &world.rp,
-        &world.keys.requester,
-        &challenge_id,
-        ticket.h(),
-        0x05,
-        1,
-    );
-    let verified = verify_assertion(
+    let signed = build_es256_assertion(&world.rp, key, &challenge_id, ticket.h(), 0x05, 1);
+    verify_assertion(
         &world.rp,
         person,
         credential,
@@ -472,7 +465,15 @@ fn approve_promotion(
             signature: &signed.signature_der,
         },
     )
-    .unwrap();
+}
+
+fn approve_promotion(
+    world: &TestWorld,
+    ticket: &mut Ticket,
+    exclusions: &ExclusionContext,
+    now: UnixMillis,
+) {
+    let verified = promotion_assertion(world, ticket, &world.keys.requester, now).unwrap();
     assert_eq!(
         ticket
             .record_assertion(
@@ -636,6 +637,15 @@ async fn check_personal_promotion(
     spec.subject.expires_at = spec.created_at.plus(SINGLE_APPROVER_TTL);
     let subject = spec.subject.clone();
     let mut ticket = Ticket::register(spec.clone(), &world.registry, &exclusions).unwrap();
+    assert!(
+        promotion_assertion(
+            &world,
+            &mut ticket,
+            &world.keys.alice_primary,
+            spec.created_at
+        )
+        .is_err()
+    );
     assert!(matches!(
         guard
             .promote_personal(
@@ -717,6 +727,93 @@ async fn check_personal_promotion(
         ));
         assert!(writer.get(destination).await.unwrap().is_none());
     }
+
+    let changed_text = "Quarterly maintenance begins next Wednesday.";
+    let changed_revision = Record {
+        provenance: Provenance {
+            expires_at: source_record
+                .provenance
+                .expires_at
+                .minus(Duration::from_secs(1)),
+            ..source_record.provenance.clone()
+        },
+        text: source_record.text.clone(),
+    };
+    let changed_bytes = Record {
+        provenance: Provenance {
+            digest: sha256(changed_text.as_bytes()),
+            ..source_record.provenance
+        },
+        text: Zeroizing::new(changed_text.to_owned()),
+    };
+    let revision_binding = PromotionBinding::for_record(&changed_revision, &destination).unwrap();
+    let content_binding = PromotionBinding::for_record(&changed_bytes, &destination).unwrap();
+    let mut wrong_action = subject.clone();
+    wrong_action.tool = ToolName::parse("memory.preview").unwrap();
+    let inputs = [
+        (
+            50,
+            ApprovalSubject {
+                arguments: revision_binding.arguments,
+                ..subject.clone()
+            },
+        ),
+        (
+            51,
+            ApprovalSubject {
+                arguments: content_binding.arguments,
+                preview: content_binding.preview,
+                ..subject.clone()
+            },
+        ),
+        (52, wrong_action),
+    ];
+    for (id, altered) in inputs {
+        let mut modified = spec.clone();
+        modified.ticket_id = tatarus_core::TicketId::from_random([id; 16]);
+        modified.subject = altered.clone();
+        let mut other = Ticket::register(modified, &world.registry, &exclusions).unwrap();
+        approve_promotion(&world, &mut other, &exclusions, spec.created_at);
+        let result = guard
+            .promote_personal(
+                &tainted,
+                promotion_request(
+                    &world,
+                    &mut other,
+                    &source,
+                    &destination,
+                    &altered,
+                    &exclusions,
+                ),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Denied)));
+        assert!(writer.get(&destination).await.unwrap().is_none());
+    }
+
+    let mut revoked_spec = spec.clone();
+    revoked_spec.ticket_id = tatarus_core::TicketId::from_random([53; 16]);
+    let mut revoked = Ticket::register(revoked_spec, &world.registry, &exclusions).unwrap();
+    approve_promotion(&world, &mut revoked, &exclusions, spec.created_at);
+    let lost_standing = ExclusionContext {
+        live_revoked_people: BTreeSet::from([PersonId::parse("person:requester").unwrap()]),
+        ..ExclusionContext::default()
+    };
+    let result = guard
+        .promote_personal(
+            &tainted,
+            promotion_request(
+                &world,
+                &mut revoked,
+                &source,
+                &destination,
+                &subject,
+                &lost_standing,
+            ),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Denied)));
+    assert!(writer.get(&destination).await.unwrap().is_none());
 
     spec.ticket_id = tatarus_core::TicketId::from_random([49; 16]);
     spec.created_at = now
