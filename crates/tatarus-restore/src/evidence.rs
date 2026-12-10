@@ -87,6 +87,10 @@ pub enum Conflict {
         /// The sequence number.
         sequence: u64,
     },
+    /// A revocation record names sequence number 0. The numbers of a list run
+    /// from 1, so the record cannot be placed, and no store can hold an entry
+    /// at it.
+    RevocationAtSequenceZero,
     /// One revocation entry was recorded at more than one sequence number. A
     /// list never holds an entry twice.
     EntryAtTwoSequences {
@@ -111,7 +115,9 @@ impl Conflict {
     #[must_use]
     pub const fn blocks_opening(&self) -> bool {
         match self {
-            Self::TwoRevocations { .. } | Self::EntryAtTwoSequences { .. } => true,
+            Self::TwoRevocations { .. }
+            | Self::RevocationAtSequenceZero
+            | Self::EntryAtTwoSequences { .. } => true,
             Self::TwoIntents { .. } | Self::TwoMints { .. } | Self::TicketUsedTwice { .. } => false,
         }
     }
@@ -162,8 +168,8 @@ impl Evidence {
     /// sequence agree when they name one entry and one target. The copy is
     /// dropped all the same, so that every kind has one rule.
     ///
-    /// Only an exchange mint that names an operation is kept: a renewal, a
-    /// call handle, a re-send and a status lookup are not reservations. An
+    /// Only an exchange mint or a call-handle mint that names an operation is
+    /// kept: a renewal, a re-send and a status lookup are not reservations. An
     /// intent that is not high-impact is kept too, and is left to the caller
     /// of the rebuild to skip.
     #[must_use]
@@ -184,8 +190,15 @@ impl Evidence {
         }
         for mint in &records.mints {
             let statement = mint.statement();
-            if statement.kind != MintKind::Exchange {
-                continue;
+            // The Token Service reserves cumulative limits in the transaction
+            // that mints the delegation token or the call handle (Architecture
+            // specification, gate 7). A renewal, a re-send and a status
+            // lookup belong to a call whose reservation exists already. Every
+            // kind is decided here, so that a kind added later is a compile
+            // error and never a mint that silently reserves nothing.
+            match statement.kind {
+                MintKind::Exchange | MintKind::CallHandle => {}
+                MintKind::Renewal | MintKind::Resend | MintKind::StatusLookup => continue,
             }
             let Some(operation) = &statement.operation_id else {
                 continue;
@@ -253,6 +266,9 @@ impl Evidence {
                     operation: operation.clone(),
                 });
             }
+        }
+        if self.revocations.contains_key(&0) {
+            found.push(Conflict::RevocationAtSequenceZero);
         }
         let mut sequences_of: BTreeMap<Sha256Digest, BTreeSet<u64>> = BTreeMap::new();
         for (sequence, entries) in &self.revocations {

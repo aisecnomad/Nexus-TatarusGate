@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use tatarus_core::{BackendName, Outcome, ToolName, UnixMillis};
 use tatarus_restore::{
-    AmountFault, Coverage, Evidence, HoldReason, Rebuilt, RegistrySnapshot, SnapshotError,
-    Unavailable, rebuild,
+    AmountFault, Coverage, EntryLimits, Evidence, HoldReason, Rebuilt, RegistrySnapshot,
+    SnapshotError, Unavailable, rebuild,
 };
 use tatarus_token::Standing;
 use tatarus_wal::VerifiedRecord;
+use tatarus_wal::reconcile::{FindingKind, ReceiptSummary, reconcile};
 use tatarus_wal::statement::Resolution;
 
 use super::common::{
@@ -146,22 +147,46 @@ fn a_call_to_a_tool_with_no_limit_reserves_nothing() {
 }
 
 #[test]
-fn mints_that_are_not_exchanges_are_not_reservations() {
+fn a_renewal_a_resend_and_a_status_lookup_are_not_reservations() {
     use tatarus_wal::statement::MintKind;
     let w = World::new();
     let call = Call::new(1, 900, before(HOUR));
-    let mut renewal = call.mint();
-    renewal.kind = MintKind::Renewal;
+    for kind in [MintKind::Renewal, MintKind::Resend, MintKind::StatusLookup] {
+        let mut mint = call.mint();
+        mint.kind = kind;
+        let rebuilt = run(
+            &w,
+            vec![w.intent(&call), w.mint_of(mint)],
+            &Archive::of(std::slice::from_ref(&call)),
+            &registry(),
+        );
+        assert!(
+            rebuilt.reservations().is_empty(),
+            "a {kind:?} reserves nothing"
+        );
+    }
+}
+
+#[test]
+fn a_call_handle_mint_reserves_like_an_exchange_mint() {
+    // Gate 7 reserves in the transaction that mints the delegation token or
+    // the call handle. A call in flight with a handle and no outcome yet is
+    // the riskiest kind to forget.
+    use tatarus_wal::statement::MintKind;
+    let w = World::new();
+    let call = Call::new(1, 9_000, NOW.minus(Duration::from_secs(30)));
+    let mut handle = call.mint();
+    handle.kind = MintKind::CallHandle;
     let rebuilt = run(
         &w,
-        vec![w.intent(&call), w.mint_of(renewal)],
-        &Archive::of(&[call]),
+        vec![w.intent(&call), w.mint_of(handle)],
+        &Archive::of(std::slice::from_ref(&call)),
         &registry(),
     );
-    assert!(
-        rebuilt.reservations().is_empty(),
-        "a renewal reserves nothing"
-    );
+    let kept = &rebuilt.reservations()[&user_key(1)];
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].amount, 9_000);
+    assert_eq!(kept[0].standing, Standing::Reserved);
 }
 
 // ---- Where a reservation stands -------------------------------------------
@@ -298,10 +323,48 @@ fn a_committed_outcome_with_no_mint_record_still_counts() {
     );
     assert_eq!(kept[0].amount, 800);
     assert_eq!(
-        kept[0].at, call.at,
-        "the intent's time, there being no mint"
+        kept[0].at,
+        call.at.plus(Duration::from_secs(60)),
+        "the call's deadline, the latest time a mint could have been made"
     );
     assert_eq!(kept[0].standing, Standing::Committed);
+}
+
+#[test]
+fn without_a_mint_record_a_call_just_outside_the_window_still_counts_if_its_deadline_is_inside() {
+    // The mint, which is not in the records, may have been made up to the
+    // call's deadline, so up to a minute after the intent.
+    let w = World::new();
+    let at = before(WINDOW).minus(Duration::from_secs(10));
+    let call = Call::new(1, 4_000, at);
+    let records = vec![
+        w.intent(&call),
+        w.outcome(&call, Outcome::Committed, at.plus(Duration::from_secs(50))),
+    ];
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(rebuilt.reservations()[&user_key(1)][0].amount, 4_000);
+}
+
+#[test]
+fn without_a_mint_record_the_reservation_is_never_dated_in_the_future() {
+    let w = World::new();
+    let call = Call::new(1, 100, NOW.minus(Duration::from_secs(5)));
+    let records = vec![
+        w.intent(&call),
+        w.outcome(&call, Outcome::Unknown, NOW.minus(Duration::from_secs(1))),
+    ];
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(rebuilt.reservations()[&user_key(1)][0].at, NOW);
 }
 
 #[test]
@@ -878,6 +941,93 @@ fn a_snapshot_at_the_version_of_the_decision_or_a_later_one_serves() {
     }
 }
 
+/// Version `version` of `payments`, whose limit sums `argument` and has done
+/// since `unchanged_since`.
+fn entry_summing(version: u64, unchanged_since: u64, argument: &str) -> RegistrySnapshot {
+    let mut limits = EntryLimits {
+        limits_unchanged_since: unchanged_since,
+        ..entry(version, &["pay.create"])
+    };
+    limits.tools[0].argument = argument.to_owned();
+    RegistrySnapshot::new(vec![limits], [(assistant(), assistant_entry())]).unwrap()
+}
+
+const TWO_AMOUNTS: &[u8] = br#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"amountMinor":5000,"feeMinor":10},"name":"pay.create"}}"#;
+
+#[test]
+fn a_call_decided_before_the_limits_last_changed_holds_the_limits_of_its_entry() {
+    // Version 3 summed `amountMinor` and version 4 sums `feeMinor`. The call
+    // was decided under version 3 and reserved 5,000; read under version 4's
+    // argument it would reserve 10, and the total would be too low.
+    let w = World::new();
+    let call = Call::new(1, 5_000, before(HOUR))
+        .decided_under(3)
+        .with_request(TWO_AMOUNTS);
+    let mut records = minted(&w, &call);
+    records.push(w.outcome(&call, Outcome::Committed, call.at.plus(SECOND)));
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &entry_summing(4, 4, "feeMinor"),
+    );
+    assert_eq!(
+        held(&rebuilt),
+        vec![HoldReason::RegistryLimitsChanged {
+            operation: call.operation(),
+            backend: backend(),
+            decided_under: 3,
+            unchanged_since: 4,
+        }]
+    );
+    assert!(rebuilt.served().is_empty());
+    assert!(rebuilt.reservations().is_empty());
+}
+
+#[test]
+fn a_call_decided_since_the_limits_last_changed_is_read_under_them() {
+    let w = World::new();
+    let call = Call::new(1, 5_000, before(HOUR))
+        .decided_under(4)
+        .with_request(TWO_AMOUNTS);
+    let rebuilt = run(
+        &w,
+        minted(&w, &call),
+        &Archive::of(std::slice::from_ref(&call)),
+        &entry_summing(5, 4, "feeMinor"),
+    );
+    assert!(rebuilt.held().is_empty() && rebuilt.held_all().is_empty());
+    assert_eq!(rebuilt.reservations()[&user_key(1)][0].amount, 10);
+}
+
+#[test]
+fn an_entry_that_does_not_say_when_its_limits_changed_holds_every_older_call() {
+    // `limits_unchanged_since: version` is the answer for a caller that does
+    // not know: it is never wrong, only strict.
+    let w = World::new();
+    let call = Call::new(1, 5_000, before(HOUR)).decided_under(3);
+    let rebuilt = run(
+        &w,
+        minted(&w, &call),
+        &Archive::of(std::slice::from_ref(&call)),
+        &entry_summing(4, 4, "amountMinor"),
+    );
+    assert_eq!(rebuilt.held().len(), 1);
+    assert!(rebuilt.served().is_empty());
+}
+
+#[test]
+fn an_entry_cannot_say_its_limits_are_unchanged_since_a_version_it_has_not_reached() {
+    let limits = EntryLimits {
+        limits_unchanged_since: 5,
+        ..entry(4, &["pay.create"])
+    };
+    assert_eq!(
+        RegistrySnapshot::new(vec![limits], []),
+        Err(SnapshotError::LimitsChangeAfterVersion(backend()))
+    );
+}
+
 #[test]
 fn a_call_that_could_not_have_spent_does_not_look_up_the_registry() {
     // An intent that was never minted, to a backend the snapshot has not
@@ -967,6 +1117,56 @@ fn run_covering(from: UnixMillis, through: UnixMillis, registry: &RegistrySnapsh
     assert!(refused.is_empty());
     let evidence = Evidence::from_verified(&sorted, Coverage::new(from, through).unwrap());
     rebuild(&evidence, registry, &Archive::of(&[call]), NOW).unwrap()
+}
+
+#[test]
+fn the_windows_are_read_at_the_end_of_the_coverage_when_that_is_before_now() {
+    // Records read six hours before the rebuild say nothing of the six hours
+    // since. A total read at the later time would be a guess.
+    let w = World::new();
+    let call = Call::new(1, 9_000, before(HOUR));
+    let through = before(HOUR.saturating_mul(6));
+    let evidence = w.evidence(minted(&w, &call), through);
+    let rebuilt = rebuild(
+        &evidence,
+        &registry(),
+        &Archive::of(std::slice::from_ref(&call)),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(rebuilt.as_of(), through, "as old as the records are");
+}
+
+#[test]
+fn a_now_far_ahead_of_the_records_cannot_age_a_reservation_out() {
+    // A clock fault, or a caller that passes a wrong time, must not empty
+    // every total before the archive is even asked.
+    let w = World::new();
+    let call = Call::new(1, 9_000, before(HOUR));
+    let evidence = w.evidence(minted(&w, &call), NOW);
+    let three_days = HOUR.saturating_mul(72);
+    let rebuilt = rebuild(
+        &evidence,
+        &registry(),
+        &Archive::of(std::slice::from_ref(&call)),
+        NOW.plus(three_days),
+    )
+    .unwrap();
+    assert_eq!(rebuilt.as_of(), NOW);
+    assert!(rebuilt.held().is_empty() && rebuilt.held_all().is_empty());
+    let kept = &rebuilt.reservations()[&user_key(1)];
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].amount, 9_000);
+}
+
+#[test]
+fn a_now_before_the_end_of_the_coverage_is_the_time_the_windows_are_read_at() {
+    let w = World::new();
+    let call = Call::new(1, 100, before(HOUR));
+    let evidence = w.evidence(minted(&w, &call), NOW);
+    let earlier = NOW.minus(Duration::from_secs(30));
+    let rebuilt = rebuild(&evidence, &registry(), &Archive::of(&[call]), earlier).unwrap();
+    assert_eq!(rebuilt.as_of(), earlier);
 }
 
 #[test]
@@ -1077,6 +1277,222 @@ fn a_forged_outcome_cannot_release_a_reservation() {
         rebuilt.reservations()[&user_key(1)][0].standing,
         Standing::Reserved
     );
+}
+
+// ---- An outcome from a writer that may not say how the call ended ---------
+
+/// What the Receipt WAL's own reconciliation finds in `records`, as kinds.
+fn wal_findings(w: &World, records: &[VerifiedRecord]) -> Vec<FindingKind> {
+    let (sorted, refused) = w.sort(records.to_vec());
+    assert!(refused.is_empty(), "a writer has no grant: {refused:?}");
+    reconcile(
+        &sorted.intents,
+        &sorted.outcomes,
+        &sorted.mints,
+        &sorted.approval_uses,
+        &ReceiptSummary::default(),
+        &[],
+        NOW,
+    )
+    .into_iter()
+    .map(|finding| finding.kind)
+    .collect()
+}
+
+fn operation_set(call: &Call) -> BTreeSet<tatarus_core::OperationId> {
+    BTreeSet::from([call.operation()])
+}
+
+#[test]
+fn an_outcome_from_another_instance_of_the_engine_cannot_release_a_call_in_flight() {
+    let w = World::new();
+    let call = Call::new(1, 9_000, before(HOUR));
+    let mut records = minted(&w, &call);
+    records.push(w.outcome_by_other_instance(
+        &call,
+        Outcome::NotSent,
+        call.at.plus(SECOND.saturating_mul(2)),
+    ));
+    // The Receipt WAL refuses the same outcome: it closes no intent.
+    assert!(wal_findings(&w, &records).contains(&FindingKind::OutcomeNodeDisagreement));
+
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    let kept = &rebuilt.reservations()[&user_key(1)];
+    assert_eq!(kept[0].standing, Standing::Reserved);
+    assert_eq!(rebuilt.contradicted(), &operation_set(&call));
+    assert!(rebuilt.held().is_empty() && rebuilt.held_all().is_empty());
+    let user = tatarus_token::Total {
+        key: user_key(1),
+        version: tatarus_token::Version(1),
+        reservations: kept.clone(),
+    };
+    assert_eq!(
+        super::common::user_limit().running_total(&user, NOW),
+        Some(9_000)
+    );
+}
+
+#[test]
+fn an_unknown_call_that_another_instance_rejects_still_counts() {
+    let w = World::new();
+    let call = Call::new(1, 9_000, before(HOUR));
+    let mut records = minted(&w, &call);
+    records.push(w.outcome(
+        &call,
+        Outcome::Unknown,
+        call.at.plus(SECOND.saturating_mul(2)),
+    ));
+    records.push(w.outcome_by_other_instance(
+        &call,
+        Outcome::Rejected,
+        call.at.plus(SECOND.saturating_mul(3)),
+    ));
+    assert!(wal_findings(&w, &records).contains(&FindingKind::OutcomeNodeDisagreement));
+
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(
+        rebuilt.reservations()[&user_key(1)][0].standing,
+        Standing::Unknown
+    );
+    assert_eq!(rebuilt.contradicted(), &operation_set(&call));
+}
+
+#[test]
+fn a_release_the_dispatching_instance_wrote_counts_again_when_another_instance_also_writes_one() {
+    // The foreign record should not exist at all, so it is reported and the
+    // call counts; whether it agrees with the dispatcher does not matter.
+    let w = World::new();
+    let call = Call::new(1, 9_000, before(HOUR));
+    let mut records = minted(&w, &call);
+    records.push(w.outcome(
+        &call,
+        Outcome::NotSent,
+        call.at.plus(SECOND.saturating_mul(2)),
+    ));
+    let rebuilt = run(
+        &w,
+        records.clone(),
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(
+        rebuilt.reservations()[&user_key(1)][0].standing,
+        Standing::Released,
+        "the dispatching instance's own release stands"
+    );
+    records.push(w.outcome_by_other_instance(
+        &call,
+        Outcome::NotSent,
+        call.at.plus(SECOND.saturating_mul(3)),
+    ));
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(
+        rebuilt.reservations()[&user_key(1)][0].standing,
+        Standing::Unknown
+    );
+    assert_eq!(rebuilt.contradicted(), &operation_set(&call));
+}
+
+#[test]
+fn a_persons_decision_on_an_unknown_outcome_resolves_it() {
+    let w = World::new();
+    let call = Call::new(1, 800, before(HOUR));
+    let mut records = minted(&w, &call);
+    records.push(w.outcome(
+        &call,
+        Outcome::Unknown,
+        call.at.plus(SECOND.saturating_mul(2)),
+    ));
+    records.push(w.resolved(
+        &call,
+        Outcome::Rejected,
+        call.at.plus(SECOND.saturating_mul(30)),
+        Resolution::Person,
+    ));
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(
+        rebuilt.reservations()[&user_key(1)][0].standing,
+        Standing::Released
+    );
+    assert!(rebuilt.contradicted().is_empty());
+}
+
+#[test]
+fn a_persons_decision_may_stand_alone_when_the_dispatching_instance_recorded_no_outcome() {
+    // The instance that dispatched the call is gone: it never recorded how
+    // the dispatch ended, and a person decides. The Receipt WAL accepts that.
+    let w = World::new();
+    let call = Call::new(1, 800, before(HOUR));
+    let mut records = minted(&w, &call);
+    records.push(w.resolved(
+        &call,
+        Outcome::Rejected,
+        call.at.plus(SECOND.saturating_mul(30)),
+        Resolution::Person,
+    ));
+    assert!(!wal_findings(&w, &records).contains(&FindingKind::ResolutionWithoutUnknown));
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(
+        rebuilt.reservations()[&user_key(1)][0].standing,
+        Standing::Released
+    );
+    assert!(rebuilt.contradicted().is_empty());
+}
+
+#[test]
+fn a_persons_decision_cannot_release_a_call_the_engine_says_was_committed() {
+    // The Receipt WAL reports it as a resolution without an unknown outcome.
+    let w = World::new();
+    let call = Call::new(1, 800, before(HOUR));
+    let mut records = minted(&w, &call);
+    records.push(w.outcome(
+        &call,
+        Outcome::Committed,
+        call.at.plus(SECOND.saturating_mul(2)),
+    ));
+    records.push(w.resolved(
+        &call,
+        Outcome::Rejected,
+        call.at.plus(SECOND.saturating_mul(30)),
+        Resolution::Person,
+    ));
+    assert!(wal_findings(&w, &records).contains(&FindingKind::ResolutionWithoutUnknown));
+    let rebuilt = run(
+        &w,
+        records,
+        &Archive::of(std::slice::from_ref(&call)),
+        &registry(),
+    );
+    assert_eq!(
+        rebuilt.reservations()[&user_key(1)][0].standing,
+        Standing::Committed
+    );
+    assert_eq!(rebuilt.contradicted(), &operation_set(&call));
 }
 
 #[test]

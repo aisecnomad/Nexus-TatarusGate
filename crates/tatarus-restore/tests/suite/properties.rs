@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 use tatarus_core::{Outcome, UnixMillis};
-use tatarus_restore::{Finding, Plan, RestoreGate, RestoredStore, rebuild};
+use tatarus_restore::{Finding, Plan, Rebuilt, RestoreGate, RestoredStore, rebuild};
 use tatarus_token::{Reservation, Standing, Total, TotalKey, Version};
 use tatarus_wal::VerifiedRecord;
 
@@ -109,10 +109,12 @@ fn model(call: &Call, spec: &Spec) -> Option<(UnixMillis, u64)> {
     if released {
         return None;
     }
+    // The mint's time, or with no mint record the latest it could have been:
+    // the call's deadline, a minute after the intent.
     let at = if spec.minted {
         call.at.plus(SECOND)
     } else {
-        call.at
+        call.at.plus(Duration::from_secs(60))
     };
     (NOW.since(at) < WINDOW).then_some((at, call.amount))
 }
@@ -123,6 +125,36 @@ fn total_of(key: &TotalKey, reservations: &[Reservation]) -> Total {
         version: Version(1),
         reservations: reservations.to_vec(),
     }
+}
+
+/// The running total of each of the three users, then of the agent.
+fn running_totals(rebuilt: &Rebuilt) -> Vec<u64> {
+    let mut totals = Vec::new();
+    for user in 1..=3_u8 {
+        let key = user_key(user);
+        let kept = rebuilt
+            .reservations()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        totals.push(
+            user_limit()
+                .running_total(&total_of(&key, &kept), NOW)
+                .unwrap(),
+        );
+    }
+    let [_, agent_limit] = super::common::limits();
+    let kept = rebuilt
+        .reservations()
+        .get(&agent_key())
+        .cloned()
+        .unwrap_or_default();
+    totals.push(
+        agent_limit
+            .running_total(&total_of(&agent_key(), &kept), NOW)
+            .unwrap(),
+    );
+    totals
 }
 
 proptest! {
@@ -171,6 +203,48 @@ proptest! {
             agent_limit.running_total(&total_of(&agent_key(), &kept), NOW),
             Some(everyone)
         );
+    }
+
+    /// Records from another instance of the engine workload, which may not
+    /// say how a call that it did not dispatch ended, can add to a total and
+    /// cannot take from one, whatever they say and in whatever order.
+    #[test]
+    fn outcomes_from_another_instance_never_lower_a_total(
+        specs in prop::collection::vec(spec(), 1..=10),
+        foreign in prop::collection::vec(
+            prop_oneof![
+                Just(None),
+                Just(Some(Outcome::Committed)),
+                Just(Some(Outcome::Unknown)),
+                Just(Some(Outcome::Rejected)),
+                Just(Some(Outcome::NotSent)),
+            ],
+            10,
+        ),
+        seed in any::<u64>(),
+    ) {
+        let calls: Vec<Call> = specs.iter().enumerate().map(|(i, s)| call_of(i, s)).collect();
+        let mut records: Vec<VerifiedRecord> = Vec::new();
+        for (call, spec) in calls.iter().zip(&specs) {
+            records.extend(records_of(call, spec));
+        }
+        let mut with_foreign = records.clone();
+        for (call, result) in calls.iter().zip(&foreign) {
+            if let Some(result) = result {
+                with_foreign.push(WORLD.outcome_by_other_instance(
+                    call,
+                    *result,
+                    call.at.plus(SECOND.saturating_mul(9)),
+                ));
+            }
+        }
+        shuffle(&mut with_foreign, seed);
+        let archive = Archive::of(&calls);
+        let before = rebuild(&WORLD.evidence(records, NOW), &registry(), &archive, NOW).unwrap();
+        let after = rebuild(&WORLD.evidence(with_foreign, NOW), &registry(), &archive, NOW).unwrap();
+        for (without, with) in running_totals(&before).into_iter().zip(running_totals(&after)) {
+            prop_assert!(with >= without, "a total fell from {without} to {with}");
+        }
     }
 
     /// Applying a plan to a backup gives a store the gate opens on, a total
@@ -251,6 +325,36 @@ proptest! {
         let applied = RestoredStore::new(applied_totals.clone(), [], []).unwrap();
         let mut gate = RestoreGate::begin(restored_at());
         prop_assert_eq!(gate.open(&plan, &applied, NOW), Ok(()));
+
+        // The plan alone is what the store must hold, whatever the operator's
+        // tooling does with it: a reservation the backup held and the records
+        // do not show is in it, and so is every other one that counted, but
+        // for a call the backup held as made and the records say spent
+        // nothing.
+        for backup_total in &backup_totals {
+            let planned = plan.totals().get(&backup_total.key);
+            let shown = rebuilt.reservations().get(&backup_total.key);
+            for kept in backup_total
+                .reservations
+                .iter()
+                .filter(|r| r.standing.counts() && NOW.since(r.at) < WINDOW)
+            {
+                let closed_by_the_records = shown
+                    .and_then(|list| list.iter().find(|r| r.operation == kept.operation))
+                    .is_some_and(|r| !r.standing.counts());
+                if kept.standing == Standing::Reserved && closed_by_the_records {
+                    continue;
+                }
+                let required = planned.is_some_and(|list| {
+                    list.iter().any(|r| {
+                        r.operation == kept.operation
+                            && r.amount >= kept.amount
+                            && r.standing.counts()
+                    })
+                });
+                prop_assert!(required, "{:?} dropped {:?}", backup_total.key, kept);
+            }
+        }
 
         // No total is lower than the records alone give.
         let limit = user_limit();

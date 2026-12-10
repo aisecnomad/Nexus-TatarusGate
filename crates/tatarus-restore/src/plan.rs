@@ -9,11 +9,14 @@
 //! requires.
 //!
 //! The plan only ever adds. A reservation the backup holds and the records do
-//! not show is kept and reported, a reservation that differs from the records
-//! takes the larger amount and the later time, and a standing that counts
-//! beats one that does not. Where the plan and the backup disagree, the total
-//! can only be too high, which refuses a call that a correct total would
-//! admit, and never too low.
+//! not show is kept, reported, and required of the store again when it is read
+//! to open the cluster. A reservation that differs from the records takes the
+//! larger amount and the later time, and a standing that counts beats one that
+//! does not, but for a call the backup holds as made and not yet closed and the
+//! records close as spending nothing. Where the plan and the backup disagree,
+//! the total can only be too high, which refuses a call that a correct total
+//! would admit, and never too low, unless the assumptions in the crate
+//! documentation fail.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -358,8 +361,13 @@ impl Plan {
         for (sequence, agreed) in evidence.revocations() {
             present.insert(sequence);
             // A sequence number the records disagree on is a conflict, which
-            // is reported above and stops the restore.
+            // is reported above and stops the restore. So is sequence number
+            // 0, which no list holds: asking the operator to apply an entry
+            // there would never be satisfied.
             let Some(entry) = agreed else { continue };
+            if sequence == 0 {
+                continue;
+            }
             revocations_required.insert(sequence, entry.entry_digest);
             match store.revocations.get(&sequence) {
                 None => revocations_to_apply.push(RevocationStep {
@@ -398,8 +406,10 @@ impl Plan {
         self.restored_at
     }
 
-    /// The time the windows of the totals were read at. A plan is good for
-    /// [`MAX_PLAN_AGE`](crate::MAX_PLAN_AGE) from here.
+    /// The time the windows of the totals were read at: the earlier of the
+    /// time given to [`rebuild`](crate::rebuild) and the end of the records'
+    /// coverage. A plan is good for [`MAX_PLAN_AGE`](crate::MAX_PLAN_AGE) from
+    /// here, so it is as old as the records are.
     #[must_use]
     pub const fn as_of(&self) -> UnixMillis {
         self.as_of
@@ -412,8 +422,9 @@ impl Plan {
     }
 
     /// The reservations each running total must hold, in the order they were
-    /// made. The store may hold more, and may leave out a reservation that is
-    /// released.
+    /// made: those the records show, merged with the backup's, and those that
+    /// only the backup holds and that still count. The store may hold more,
+    /// and may leave out a reservation that is released.
     #[must_use]
     pub const fn totals(&self) -> &BTreeMap<TotalKey, Vec<Reservation>> {
         &self.totals
@@ -621,8 +632,17 @@ fn merge_totals(
                     key: key.clone(),
                     operation: operation.clone(),
                 });
+                // The records do not show it, and the store held it: a call
+                // that may have spent, whose receipts are missing, is exactly
+                // the kind of reservation a total must not lose. It is part
+                // of what the total must hold, so that the second reading
+                // refuses a store that dropped it.
+                merged.entry(key.clone()).or_default().push(kept.clone());
             }
         }
+    }
+    for list in merged.values_mut() {
+        list.sort_by(|a, b| (a.at, &a.operation).cmp(&(b.at, &b.operation)));
     }
     merged
 }

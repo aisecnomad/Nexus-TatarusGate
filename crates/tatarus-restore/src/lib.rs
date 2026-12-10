@@ -68,14 +68,33 @@
 //! - **The records are complete for the span asserted** ([`Coverage`]). The
 //!   crate cannot check it. A reader that asked a quorum of replicas, and that
 //!   knows of no gap in the span, may assert it.
-//! - **The Registry snapshot is current.** The Registry is re-applied from
-//!   signed artifacts, so the snapshot comes from there and not from the
-//!   restored database. Each entry's version is checked against the version
-//!   each intent was decided under.
+//! - **The Registry snapshot is current, and says when the limits last
+//!   changed.** The Registry is re-applied from signed artifacts, so the
+//!   snapshot comes from there and not from the restored database. Each
+//!   entry's version is checked against the version each intent was decided
+//!   under, and a call decided before the entry's limits last changed
+//!   ([`EntryLimits::limits_unchanged_since`]) holds them, because its amount
+//!   cannot be read under the new argument.
 //! - **The restored store is the only writer of the tenant's totals**, and
 //!   nothing minted against the old store after the restore began.
 //! - **Which entry is which workload.** The holder of an agent total is the
-//!   Registry entry of the caller, which the snapshot maps from the workload.
+//!   Registry entry of the caller, which the snapshot maps from the workload
+//!   as it stands. A workload that was mapped to another entry inside a
+//!   window is charged to the new one; the snapshot has no history of the
+//!   mapping.
+//! - **One writer for each record, and one mint for each operation.** The
+//!   reader that builds [`VerifiedRecords`](tatarus_wal::reconcile::VerifiedRecords)
+//!   gives each record the writer its signing key is certified for. An
+//!   outcome signed by another instance than the one that signed the intent
+//!   is not applied, the way the WAL's own reconciliation does not apply it.
+//!   Two mints for one operation hold every limit.
+//! - **The readings are the caller's.** [`Coverage`], the time the store was
+//!   brought up, and the second reading of the store are values the caller
+//!   supplies. The crate checks them against each other and against the
+//!   plan, and cannot check that they are true: an unrelated or invented one
+//!   lets a plan or a gate open that the facts would not.
+//! - **Each [`Rebuilt`] is made from the [`Evidence`] it is given to
+//!   [`Plan::new`] with.** The two are not bound to each other by a value.
 //!
 //! # What it does not do
 //!
@@ -85,11 +104,39 @@
 //! - It does not cover a store that is not the tenant's home for its totals.
 //! - Nothing in the workspace calls it. A restore has not been run.
 //!
+//! # Time
+//!
+//! The windows are read at the earlier of the time given to [`rebuild`] and
+//! the end of the records' coverage, and a plan is as old as that. A gate
+//! opens on a plan no older than [`MAX_PLAN_AGE`] at the time it is asked, so
+//! the bound runs from when the records were read and not from when the
+//! function was called.
+//!
+//! # Known limits, open
+//!
+//! - **A record that cannot be attributed holds every limit of every
+//!   tenant**, for the time of the record plus the longest window, and the
+//!   crate has no input for an operator's acknowledgement of one. An orphan
+//!   outcome, a second intent, a mint with no intent, and an intent for a
+//!   Registry entry the snapshot lacks each do this. It fails closed and is an
+//!   availability cost that one enrolled writer can impose after a restore.
+//! - **A snapshot holds one entry for each backend name.** Two tenants that
+//!   use one backend name cannot be given one snapshot, and a snapshot made
+//!   for one tenant treats another tenant's calls to a backend of that name as
+//!   its own, which holds its limits. The tenant of a call is not read from
+//!   the intent's actor.
+//! - **A newer plan replaces the limits served** without comparing its
+//!   records with the older plan's.
+//! - **Informational findings share one cap**, so a flood of one kind can push
+//!   out another.
+//!
 //! Over-counting is the failure the design accepts: where a backup and the
 //! records differ, the plan takes the larger amount and the later time, and a
-//! standing that counts. A restore can refuse a call a correct total would
-//! admit. It does not admit one a correct total would refuse, unless the
-//! assumptions above fail.
+//! standing that counts, and a reservation only the backup held is kept and
+//! required again. A restore can refuse a call a correct total would admit.
+//! Against the assumptions above and the limits listed, it does not admit one
+//! a correct total would refuse. Where an assumption fails, that is not
+//! claimed.
 
 mod evidence;
 mod gate;

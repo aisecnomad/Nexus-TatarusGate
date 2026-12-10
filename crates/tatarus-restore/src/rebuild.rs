@@ -45,7 +45,7 @@ use tatarus_core::{
 use tatarus_crypto::sha256;
 use tatarus_token::{Limit, LimitId, Reservation, SpendError, Standing, ToolLimit, TotalKey};
 use tatarus_wal::reconcile::Attested;
-use tatarus_wal::statement::DispatchOutcome;
+use tatarus_wal::statement::{DispatchIntent, DispatchOutcome};
 
 use crate::evidence::{Coverage, Evidence, Operation};
 
@@ -96,6 +96,15 @@ pub struct EntryLimits {
     /// version its decision used; an intent for a newer version than this one
     /// means the Registry in hand is older than the calls to account for.
     pub version: u64,
+    /// The first version from which the argument and the window of every
+    /// tool in [`EntryLimits::tools`] are the ones given here, never later
+    /// than `version`. The amount of a call is read from its request under the
+    /// argument of the limit, so a call decided under an older version than
+    /// this one cannot be read under these limits: its limits are held. Give
+    /// `0` when the limits have never changed, and `version` when it is not
+    /// known, which holds the limits of every call decided before this
+    /// version.
+    pub limits_unchanged_since: u64,
     /// The tools of the backend that have a cumulative limit.
     pub tools: Vec<ToolLimitSpec>,
 }
@@ -125,6 +134,10 @@ pub enum SnapshotError {
     /// Two Registry entries were given for one workload.
     #[error("two entries for one workload")]
     DuplicateAgent(SpiffeId),
+    /// An entry says its limits are unchanged since a version it has not
+    /// reached.
+    #[error("an entry's limits cannot be unchanged since a version after the entry's own")]
+    LimitsChangeAfterVersion(BackendName),
 }
 
 /// A tool with a limit, with the limit's two running totals made once.
@@ -190,12 +203,20 @@ impl LimitedTool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotEntry {
     version: u64,
+    limits_unchanged_since: u64,
     tools: Vec<LimitedTool>,
 }
 
 enum Lookup<'a> {
     NoEntry,
-    EntryOlder { have: u64 },
+    EntryOlder {
+        have: u64,
+    },
+    /// The limits of the entry are not the ones the call was decided under.
+    LimitsChanged {
+        since: u64,
+        limited: &'a [LimitedTool],
+    },
     NotLimited,
     Limited(&'a LimitedTool),
 }
@@ -229,6 +250,9 @@ impl RegistrySnapshot {
             if built.contains_key(&entry.backend) {
                 return Err(SnapshotError::DuplicateBackend(entry.backend));
             }
+            if entry.limits_unchanged_since > entry.version {
+                return Err(SnapshotError::LimitsChangeAfterVersion(entry.backend));
+            }
             let mut tools: Vec<LimitedTool> = Vec::with_capacity(entry.tools.len());
             for spec in entry.tools {
                 if tools.iter().any(|t| t.tool == spec.tool) {
@@ -243,6 +267,7 @@ impl RegistrySnapshot {
                 entry.backend,
                 SnapshotEntry {
                     version: entry.version,
+                    limits_unchanged_since: entry.limits_unchanged_since,
                     tools,
                 },
             );
@@ -267,6 +292,12 @@ impl RegistrySnapshot {
         if entry.version < needed_version {
             return Lookup::EntryOlder {
                 have: entry.version,
+            };
+        }
+        if needed_version < entry.limits_unchanged_since {
+            return Lookup::LimitsChanged {
+                since: entry.limits_unchanged_since,
+                limited: &entry.tools,
             };
         }
         match entry.tools.iter().find(|limited| &limited.tool == tool) {
@@ -375,6 +406,21 @@ pub enum HoldReason {
         /// The backend.
         backend: BackendName,
     },
+    /// The limits of the snapshot's entry are not the ones the call was
+    /// decided under: its argument or window changed since. The amount is
+    /// read from the request under the argument of the limit, so reading an
+    /// old call under a new one could give a smaller amount than the Token
+    /// Service reserved.
+    RegistryLimitsChanged {
+        /// The operation.
+        operation: OperationId,
+        /// The backend.
+        backend: BackendName,
+        /// The version the intent names.
+        decided_under: u64,
+        /// The first version from which the limits are the snapshot's.
+        unchanged_since: u64,
+    },
     /// The snapshot's entry is older than the one the call was decided under.
     RegistryEntryOlder {
         /// The operation.
@@ -463,8 +509,18 @@ struct Builder {
 
 /// Rebuilds the reservations under each running total from `evidence`.
 ///
-/// `now` is the time the windows are read at. The result says which limits
-/// are whole ([`Rebuilt::served`]) and which are held and why.
+/// The windows are read at the earlier of `now` and the end of the records'
+/// coverage ([`Evidence::coverage`]). The records say nothing of what
+/// happened after their coverage, so a total read at a later time would be a
+/// guess made of the records of an earlier one. That also makes
+/// [`Rebuilt::as_of`], and the age of a plan made from it, the age of the
+/// records and not of the call to this function: records read six hours ago
+/// give a plan six hours old however recently it was made. A `now` that is
+/// ahead of the truth cannot age reservations out before the records say
+/// they ended.
+///
+/// The result says which limits are whole ([`Rebuilt::served`]) and which are
+/// held and why.
 ///
 /// # Errors
 /// [`Unavailable`] when `archive` cannot answer. Nothing is rebuilt then, and
@@ -475,8 +531,9 @@ pub fn rebuild(
     archive: &dyn RequestArchive,
     now: UnixMillis,
 ) -> Result<Rebuilt, Unavailable> {
+    let read_at = now.min(evidence.coverage().through());
     let mut builder = Builder {
-        now,
+        now: read_at,
         longest_window: registry.longest_window(),
         reservations: BTreeMap::new(),
         held: BTreeMap::new(),
@@ -533,7 +590,7 @@ impl Builder {
                 .outcomes
                 .iter()
                 .any(|o| matches!(o.statement().outcome, Outcome::Committed | Outcome::Unknown));
-        let intent = match record.intents.as_slice() {
+        let intent_record = match record.intents.as_slice() {
             [] => {
                 if may_have_spent {
                     self.hold_all(HoldReason::RecordsWithoutIntent {
@@ -542,7 +599,7 @@ impl Builder {
                 }
                 return Ok(());
             }
-            [only] => only.statement(),
+            [only] => only,
             _ => {
                 self.hold_all(HoldReason::ConflictingRecords {
                     operation: id.clone(),
@@ -550,6 +607,7 @@ impl Builder {
                 return Ok(());
             }
         };
+        let intent = intent_record.statement();
         // Only a high-impact call is under a cumulative limit.
         if !intent.high_impact {
             return Ok(());
@@ -586,6 +644,22 @@ impl Builder {
                 });
                 return Ok(());
             }
+            Lookup::LimitsChanged { since, limited } => {
+                // Which of the entry's limits the call was under, or whether
+                // it was under one the entry no longer has, is not known.
+                for tool in limited {
+                    self.hold(
+                        &tool.id,
+                        HoldReason::RegistryLimitsChanged {
+                            operation: id.clone(),
+                            backend: intent.backend.clone(),
+                            decided_under: intent.registry_version,
+                            unchanged_since: since,
+                        },
+                    );
+                }
+                return Ok(());
+            }
             Lookup::NotLimited => return Ok(()),
             Lookup::Limited(tool) => tool,
         };
@@ -604,7 +678,13 @@ impl Builder {
                 return Ok(());
             }
         }
-        let at = mint.map_or(intent.time, |m| m.time);
+        // With no mint record the reservation may have been made at any time
+        // up to the call's deadline, and the later it was made the longer it
+        // counts. The latest time it could have been made, no later than now.
+        let at = mint.map_or_else(
+            || intent.call_deadline.min(self.now).max(intent.time),
+            |m| m.time,
+        );
         // A reservation counts while less than the window has passed since it
         // was made, and one stamped later than now still counts.
         if self.now.since(at) >= tool.window {
@@ -650,7 +730,7 @@ impl Builder {
                 return Ok(());
             }
         };
-        let (standing, contradicted) = standing_of(&record.outcomes);
+        let (standing, contradicted) = standing_of(intent_record, &record.outcomes);
         if contradicted {
             self.contradicted.insert(id.clone());
         }
@@ -702,19 +782,47 @@ impl Builder {
 }
 
 /// Where a reservation stands after `outcomes`, and whether they contradict
-/// each other.
+/// each other or the writer of the intent.
 ///
 /// The outcomes are applied in the order they were recorded, ties broken by
-/// digest. An outcome that cannot follow the standing before it is a
-/// contradiction. A contradiction never lowers a total: a standing that
-/// counts stays, and a released one becomes unknown, which counts.
-fn standing_of(outcomes: &[Attested<DispatchOutcome>]) -> (Standing, bool) {
+/// digest. Two kinds of outcome are not applied, and each is a
+/// contradiction:
+///
+/// - one that cannot follow the standing before it;
+/// - one signed by another instance than the one that signed the intent, and
+///   that is not a person's decision. The instance that dispatched a call
+///   says how the dispatch ended. The Receipt WAL's own reconciliation
+///   (`OutcomeNodeDisagreement`) holds such an outcome to close nothing and
+///   resolve nothing, so a stolen or faulty key of another enrolled instance
+///   cannot release a reservation by writing one.
+///
+/// A person's decision is written by the resolver's workload, which the
+/// records were already held to ([`VerifiedRecords::from_verified`]), and may
+/// stand alone: where the instance that dispatched the call is gone, it never
+/// recorded how the dispatch ended, and a person decides.
+///
+/// A contradiction never lowers a total: a standing that counts stays, and a
+/// released one becomes unknown, which counts.
+///
+/// [`VerifiedRecords::from_verified`]: tatarus_wal::reconcile::VerifiedRecords::from_verified
+fn standing_of(
+    intent: &Attested<DispatchIntent>,
+    outcomes: &[Attested<DispatchOutcome>],
+) -> (Standing, bool) {
     let mut ordered: Vec<&Attested<DispatchOutcome>> = outcomes.iter().collect();
     ordered.sort_by_key(|o| (o.statement().time, o.digest()));
     let mut standing = Standing::Reserved;
     let mut contradicted = false;
     for outcome in ordered {
-        match standing.after(outcome.statement().outcome) {
+        let statement = outcome.statement();
+        let from_the_dispatcher =
+            statement.is_persons_decision() || outcome.writer() == intent.writer();
+        let next = if from_the_dispatcher {
+            standing.after(statement.outcome)
+        } else {
+            None
+        };
+        match next {
             Some(next) => standing = next,
             None => contradicted = true,
         }

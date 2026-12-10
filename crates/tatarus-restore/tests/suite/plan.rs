@@ -216,10 +216,12 @@ fn a_reservation_only_the_backup_holds_is_reported_when_it_counts() {
         reservation(&unknown, Standing::Committed),
     ]);
     let plan = plan_of(&run, &store);
+    let mut required = amounts(&plan);
+    required.sort_unstable();
     assert_eq!(
-        amounts(&plan),
-        vec![100],
-        "the plan adds only what the records show"
+        required,
+        vec![100, 7_000],
+        "the plan requires what the records show and what only the backup holds"
     );
     let only_backup: Vec<_> = plan
         .findings()
@@ -681,6 +683,33 @@ fn two_different_entries_at_one_sequence_are_a_conflict_even_when_they_name_one_
         "{:?}",
         run.evidence.conflicts()
     );
+}
+
+#[test]
+fn a_revocation_record_at_sequence_zero_stops_the_restore_and_is_not_a_step_to_apply() {
+    // The numbers of a list run from 1. A step at 0 could never be applied,
+    // and the gate would refuse for a reason no finding explains.
+    let w = World::new();
+    let run = read(
+        &w,
+        vec![w.revocation(0, 7, before(Duration::from_secs(60)), true)],
+        &[],
+    );
+    assert_eq!(
+        run.evidence.conflicts(),
+        vec![Conflict::RevocationAtSequenceZero]
+    );
+    let plan = plan_of(&run, &empty_store());
+    assert!(plan.revocations_to_apply().is_empty());
+    assert_eq!(
+        plan.blockers().cloned().collect::<Vec<_>>(),
+        vec![Finding::Conflict(Conflict::RevocationAtSequenceZero)]
+    );
+    let mut gate = tatarus_restore::RestoreGate::begin(restored_at());
+    assert!(matches!(
+        gate.open(&plan, &empty_store(), NOW),
+        Err(tatarus_restore::OpenRefusal::Blocked { .. })
+    ));
 }
 
 #[test]

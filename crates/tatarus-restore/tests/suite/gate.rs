@@ -51,6 +51,9 @@ impl Parts {
 /// A restore with one call in the backup and one since, a ticket used since,
 /// and a revocation accepted since.
 struct Fixture {
+    world: World,
+    /// The records the evidence was made of, to read again later.
+    records: Vec<VerifiedRecord>,
     evidence: Evidence,
     calls: Vec<Call>,
     /// The store as restored from the backup.
@@ -73,7 +76,7 @@ fn fixture() -> Fixture {
     ));
     records.push(w.approval_use(7, &since, since.at));
     records.push(w.revocation(41, 41, before(HOUR), true));
-    let evidence = w.evidence(records, NOW);
+    let evidence = w.evidence(records.clone(), NOW);
     let calls = vec![in_backup.clone(), since];
     let rebuilt = rebuild(&evidence, &registry(), &Archive::of(&calls), NOW).unwrap();
 
@@ -102,6 +105,8 @@ fn fixture() -> Fixture {
             .map(|s| (s.sequence, s.entry_digest)),
     );
     Fixture {
+        world: w,
+        records,
         evidence,
         calls,
         before,
@@ -273,6 +278,45 @@ fn a_store_may_hold_more_than_the_plan_requires() {
 }
 
 #[test]
+fn a_reservation_only_the_backup_held_is_required_of_the_store_again() {
+    let f = fixture();
+    let rebuilt = rebuild(&f.evidence, &registry(), &Archive::of(&f.calls), NOW).unwrap();
+    // A call the receipts do not show, which the backup held as committed.
+    let only_backup = Call::new(9, 6_000, before(HOUR));
+    let mut backup = f.before.clone();
+    for total in &mut backup.totals {
+        total
+            .reservations
+            .push(only_backup.reservation(Standing::Committed));
+    }
+    let plan = Plan::new(&f.evidence, &rebuilt, &backup.build(), restored_at()).unwrap();
+    assert_eq!(plan.blockers().count(), 0, "{:?}", plan.findings());
+
+    // A store that holds what the records show and not that reservation: a
+    // total that fell from 9,000 to 3,000 between the two readings.
+    let mut gate = RestoreGate::begin(restored_at());
+    let refused = gate
+        .open(&plan, &f.applied.build(), NOW)
+        .expect_err("a store that lost a reservation must not open the gate");
+    let missing = unapplied(refused);
+    assert_eq!(
+        missing.reservations,
+        vec![
+            (user_key(1), only_backup.operation()),
+            (agent_key(), only_backup.operation())
+        ]
+    );
+
+    // A store that keeps it opens.
+    let mut kept = f.applied.clone();
+    kept.totals = vec![
+        total(user_key(1), plan.totals()[&user_key(1)].clone()),
+        total(agent_key(), plan.totals()[&agent_key()].clone()),
+    ];
+    assert_eq!(gate.open(&plan, &kept.build(), NOW), Ok(()));
+}
+
+#[test]
 fn a_ticket_the_store_does_not_refuse_is_not_applied() {
     let f = fixture();
     let mut after = f.applied.clone();
@@ -378,6 +422,26 @@ fn a_plan_is_good_for_exactly_its_age_limit() {
 }
 
 #[test]
+fn a_plan_made_from_records_read_hours_ago_is_too_old_however_recently_it_was_made() {
+    // The age bound exists because a second writer could have recorded what
+    // the plan does not show. It is measured from the records.
+    let f = fixture();
+    let six_hours = HOUR.saturating_mul(6);
+    let stale_through = NOW.minus(six_hours);
+    let evidence = f.world.evidence(f.records.clone(), stale_through);
+    let rebuilt = rebuild(&evidence, &registry(), &Archive::of(&f.calls), NOW).unwrap();
+    // The restore was brought up before the records were read.
+    let restored = stale_through.minus(Duration::from_secs(60));
+    let plan = Plan::new(&evidence, &rebuilt, &f.applied.build(), restored).unwrap();
+    assert_eq!(plan.as_of(), stale_through);
+    let mut gate = RestoreGate::begin(restored);
+    assert_eq!(
+        gate.open(&plan, &f.applied.build(), NOW),
+        Err(OpenRefusal::PlanTooOld)
+    );
+}
+
+#[test]
 fn a_plan_with_a_finding_that_stops_the_restore_does_not_open_the_gate() {
     let w = World::new();
     let records = vec![w.revocation(43, 43, before(HOUR), true)];
@@ -477,7 +541,9 @@ fn a_limit_that_was_held_is_closed_and_the_others_are_open() {
 
 // ---- Opening again --------------------------------------------------------
 
-/// The fixture's plan, rebuilt `later` after the first, with `registry`.
+/// The fixture's plan, made again from the records read `later` after the
+/// first reading, with `registry`. A plan is as new as the records it was made
+/// from, so the records are read again.
 fn replan(
     f: &Fixture,
     later: Duration,
@@ -485,8 +551,9 @@ fn replan(
     archive: &Archive,
 ) -> Plan {
     let now = NOW.plus(later);
-    let rebuilt = rebuild(&f.evidence, registry, archive, now).unwrap();
-    Plan::new(&f.evidence, &rebuilt, &f.applied.build(), restored_at()).unwrap()
+    let evidence = f.world.evidence(f.records.clone(), now);
+    let rebuilt = rebuild(&evidence, registry, archive, now).unwrap();
+    Plan::new(&evidence, &rebuilt, &f.applied.build(), restored_at()).unwrap()
 }
 
 #[test]

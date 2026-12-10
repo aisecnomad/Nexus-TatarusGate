@@ -169,6 +169,11 @@ pub(crate) struct World {
     _dir: TempDir,
     roots: Arc<TrustRoots>,
     engine: Node,
+    /// Another instance of the engine workload: the same SPIFFE ID, another
+    /// key, so another writer.
+    engine_other: Node,
+    /// The workload that records what a person decided became of a call.
+    resolver: Node,
     token: Node,
     revocation: Node,
     stranger: Node,
@@ -238,6 +243,8 @@ impl World {
         };
         Self {
             engine: node(&engine()),
+            engine_other: node(&engine()),
+            resolver: node(&resolver()),
             token: node(&token_service()),
             revocation: node(&revocation_service()),
             stranger: node(&stranger()),
@@ -291,7 +298,23 @@ impl World {
         self.verified(&self.engine, &Statement::Outcome(outcome))
     }
 
-    /// An outcome that a person resolved, through the resolver's workload.
+    /// An outcome of the call, as ANOTHER instance of the engine writes it.
+    pub(crate) fn outcome_by_other_instance(
+        &self,
+        call: &Call,
+        result: Outcome,
+        at: UnixMillis,
+    ) -> VerifiedRecord {
+        self.verified(
+            &self.engine_other,
+            &Statement::Outcome(call.outcome(result, at)),
+        )
+    }
+
+    /// An outcome that the engine resolved by a status lookup or a re-send,
+    /// or one that a person resolved when `way` is [`Resolution::Person`]:
+    /// the latter is written by the resolver's workload, the only one granted
+    /// to record a person's decision.
     pub(crate) fn resolved(
         &self,
         call: &Call,
@@ -299,11 +322,16 @@ impl World {
         at: UnixMillis,
         way: Resolution,
     ) -> VerifiedRecord {
+        let (writer, node) = match way {
+            Resolution::Person => (&self.resolver, resolver()),
+            Resolution::Resend | Resolution::StatusLookup => (&self.engine, engine()),
+        };
         let statement = DispatchOutcome {
+            node,
             resolved_by: Some(way),
             ..call.outcome(result, at)
         };
-        self.verified(&self.engine, &Statement::Outcome(statement))
+        self.verified(writer, &Statement::Outcome(statement))
     }
 
     /// An intent signed by a workload that may not write intents.
@@ -723,6 +751,8 @@ pub(crate) fn entry(version: u64, tools: &[&str]) -> EntryLimits {
         backend: backend(),
         namespace: namespace(),
         version,
+        // The limits have never changed.
+        limits_unchanged_since: 0,
         tools: tools.iter().map(|tool| spec(tool)).collect(),
     }
 }

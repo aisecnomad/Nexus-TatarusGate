@@ -4871,6 +4871,7 @@ evidence:
   - tatarus-restore::suite::plan::one_entry_at_two_sequences_stops_the_restore
   - tatarus-restore::suite::plan::two_different_entries_at_one_sequence_are_a_conflict_even_when_they_name_one_target
   - tatarus-restore::suite::plan::one_revocation_read_from_two_replicas_is_one_revocation
+  - tatarus-restore::suite::plan::a_revocation_record_at_sequence_zero_stops_the_restore_and_is_not_a_step_to_apply
   - tatarus-restore::suite::properties::the_revocation_list_must_be_a_run_with_no_gap
   - tatarus-restore::lib::plan::tests::the_runs_a_list_lacks_are_the_numbers_not_in_it
   - tatarus-restore::lib::plan::tests::the_runs_a_list_lacks_are_found
@@ -4879,7 +4880,9 @@ evidence:
     the records name. A sequence the records skip, a store that disagrees with the records about an entry,
     two entries at one sequence number and one entry at two stop the restore and are reported; the same entry
     recorded before and after the database stored it is one entry. A kill whose record was lost leaves a gap
-    in the sequence and keeps the cluster closed.
+    in the sequence and keeps the cluster closed when a later kill''s record survives; a lost highest-numbered
+    kill leaves no gap. A revocation record at sequence number 0, which no list holds, stops the restore
+    instead of becoming a step that could never be applied.
 
     '
   not_shown: '`tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed
@@ -4904,6 +4907,8 @@ evidence:
   - tatarus-restore::suite::gate::a_plan_for_another_restore_does_not_open_the_gate
   - tatarus-restore::suite::gate::a_plan_from_the_future_does_not_open_the_gate
   - tatarus-restore::suite::gate::a_plan_is_good_for_exactly_its_age_limit
+  - tatarus-restore::suite::gate::a_plan_made_from_records_read_hours_ago_is_too_old_however_recently_it_was_made
+  - tatarus-restore::suite::gate::a_reservation_only_the_backup_held_is_required_of_the_store_again
   - tatarus-restore::suite::gate::a_plan_is_newer_than_the_plan_the_gate_opened_on_not_than_the_time_it_opened
   - tatarus-restore::suite::gate::an_open_gate_does_not_open_again_on_the_plan_it_opened_on_or_an_older_one
   - tatarus-restore::suite::gate::a_newer_plan_must_still_be_applied_before_the_gate_takes_it
@@ -4914,7 +4919,10 @@ evidence:
     high-impact call and a new delegation as an outage and lets other calls through; once every entry is present
     both are served (for the limits that were rebuilt). A plan that is for another restore, from the future,
     older than ten minutes or with a finding that stops the restore does not open the gate, and a tree or a
-    ticket from before the gate opened is not allowed to go on.
+    ticket from before the gate opened is not allowed to go on. The age of a plan runs from the end of the
+    records'' coverage, so records read six hours ago give a plan six hours old however recently it was made. A
+    reservation that only the backup held is part of what the second reading must hold, so a store that lost
+    it between the two readings does not open the gate.
 
     '
   not_shown: '`tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed
@@ -4923,7 +4931,13 @@ evidence:
     paused half-way in a real cluster refuses both: the "pause" here is a store the test holds back. The gate
     is a value in memory; no Token Service, Engine or gateway path asks it, so no request in a deployment is
     refused because of it. A plan ten minutes old or less is trusted to be current for the writes made since,
-    which assumes the restored cluster is the only writer of the totals it rebuilt.
+    which assumes the restored cluster is the only writer of the totals it rebuilt. The second reading of the
+    store is an untimed value the caller supplies, with no identity of the store or of the restore, so a
+    reading taken before a rollback or a failover is not told from a fresh one; the end of the records''
+    coverage, which sets the plan''s age, is asserted by the caller; the plan and the evidence are two values
+    the caller pairs, and nothing binds one to the other; an empty list of limits passes the check for a
+    high-impact call; and a newer plan replaces the limits served without being compared with the older
+    plan''s records (independent review of the crate, findings F9 and F10).
 
     '
 - requirement: KEY-018
@@ -5469,6 +5483,19 @@ evidence:
   - tatarus-restore::suite::scenario::the_agents_total_is_rebuilt_too
   - tatarus-restore::suite::scenario::a_call_in_flight_at_the_restore_counts_until_a_person_says_it_did_not_happen
   - tatarus-restore::suite::properties::the_rebuilt_totals_are_the_sums_of_the_receipts
+  - tatarus-restore::suite::properties::outcomes_from_another_instance_never_lower_a_total
+  - tatarus-restore::suite::rebuild::an_outcome_from_another_instance_of_the_engine_cannot_release_a_call_in_flight
+  - tatarus-restore::suite::rebuild::an_unknown_call_that_another_instance_rejects_still_counts
+  - tatarus-restore::suite::rebuild::a_release_the_dispatching_instance_wrote_counts_again_when_another_instance_also_writes_one
+  - tatarus-restore::suite::rebuild::a_persons_decision_may_stand_alone_when_the_dispatching_instance_recorded_no_outcome
+  - tatarus-restore::suite::rebuild::a_persons_decision_cannot_release_a_call_the_engine_says_was_committed
+  - tatarus-restore::suite::rebuild::the_windows_are_read_at_the_end_of_the_coverage_when_that_is_before_now
+  - tatarus-restore::suite::rebuild::a_now_far_ahead_of_the_records_cannot_age_a_reservation_out
+  - tatarus-restore::suite::rebuild::a_call_decided_before_the_limits_last_changed_holds_the_limits_of_its_entry
+  - tatarus-restore::suite::rebuild::a_call_decided_since_the_limits_last_changed_is_read_under_them
+  - tatarus-restore::suite::rebuild::a_call_handle_mint_reserves_like_an_exchange_mint
+  - tatarus-restore::suite::rebuild::without_a_mint_record_a_call_just_outside_the_window_still_counts_if_its_deadline_is_inside
+  - tatarus-restore::suite::gate::a_reservation_only_the_backup_held_is_required_of_the_store_again
   - tatarus-restore::suite::rebuild::a_minted_call_reserves_its_amount_under_the_users_and_the_agents_totals
   - tatarus-restore::suite::rebuild::each_user_has_a_total_of_their_own_and_the_agent_has_one_for_all
   - tatarus-restore::suite::rebuild::a_reservation_exactly_one_window_old_no_longer_counts
@@ -5499,8 +5526,15 @@ evidence:
     it is open a call is served only under limits whose totals were rebuilt. A call that may have spent (committed,
     or sent with no answer) counts; one released does not; a reservation counts for exactly its window. Receipts
     whose amounts cannot be read, whose request is not the one the receipt names, or whose span is not covered
-    hold their limit closed instead of being guessed at. Over 64 generated histories the rebuilt totals equal
-    a model''s sums whatever order the records are read in.
+    hold their limit closed instead of being guessed at. Over 64 generated histories (one writer, one tenant,
+    one Registry version, one mint kind) the rebuilt totals equal a model''s sums whatever order the records
+    are read in. An outcome signed by another instance of the engine workload than the one that signed the
+    intent releases nothing, the way the Receipt WAL''s own reconciliation does not apply it, and over generated
+    histories a record from another instance never lowers a total. A reservation that only the backup held
+    is kept and required again of the second reading. The windows are read at the earlier of the rebuild''s
+    time and the end of the records'' coverage. A call decided before a Registry entry''s limits last changed
+    holds them, because its amount cannot be read under the new argument. A call-handle mint reserves like
+    an exchange mint, and a reservation with no mint record is dated at the call''s deadline.
 
     '
   not_shown: '`tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed
@@ -5514,6 +5548,15 @@ evidence:
     held, never charged a worst case, when its receipts are incomplete (`DEP-Q14`); revocation sequence numbers
     are dense from 1 and lifts are not modelled (`REV-Q16`). Neither is a maintainer decision yet. Only limits
     the Registry names are rebuilt; a limit a tenant''s policy sets is not in the snapshot and stays closed.
+    Not shown, and open after an independent review of the crate: two tenants that use one backend name (a
+    snapshot holds one entry for each name and the tenant is not read from the intent''s actor, so such tenants
+    cannot be given one snapshot, and a snapshot for one tenant holds its limits on another tenant''s calls to
+    a backend of that name); that one enrolled writer cannot hold every tenant''s limits after a restore (an
+    orphan outcome, a second intent or an intent for an entry the snapshot lacks does, and nothing lets an
+    operator acknowledge it); that a workload mapped to another Registry entry inside a window is charged to
+    the right entry; and that the amount a mint reserved is the amount rebuilt where the Registry changed a
+    limit''s argument without the snapshot saying so. The property model has one writer, one tenant and one
+    Registry version.
     The gate is in memory: whoever holds it persists its state, and nothing yet asks it before a mint. That
     the Token Service reads totals only through the gate is not shown, because the Token Service does not call
     this crate.
@@ -6543,6 +6586,7 @@ evidence:
   - tatarus-restore::suite::properties::a_plan_is_satisfied_by_its_own_application_and_never_lowers_a_total
   - tatarus-restore::suite::plan::a_call_the_backup_lacks_is_in_the_plan
   - tatarus-restore::suite::plan::a_reservation_only_the_backup_holds_is_reported_when_it_counts
+  - tatarus-restore::suite::gate::a_reservation_only_the_backup_held_is_required_of_the_store_again
   - tatarus-restore::suite::gate::the_store_as_restored_is_not_enough
   - tatarus-restore::suite::gate::the_gate_opens_when_the_store_holds_what_the_plan_requires
   shows: 'Given the verified records of the Receipt WAL and a store as a backup left it, the crate rebuilds
@@ -6550,8 +6594,10 @@ evidence:
     store lacks (reservations, consumed tickets, revocation entries) and reports every place the backup and
     the receipts disagree. A store restored empty is rebuilt from the receipts alone, and every receipted payment
     is then present with the standing it ended with. A receipt written by a workload that holds no grant for
-    that kind of statement is refused by the reader and is not a payment. The records must cover the restore,
-    or no plan is made. The gate stays closed until a store holds what the plan requires.
+    that kind of statement is refused by the reader and is not a payment. The end of the records'' coverage, a
+    span the reader asserts, must not be before the time the caller says the store was brought up, or no plan
+    is made. The gate stays closed until a store holds what the plan requires, including the reservations only
+    the backup held.
 
     '
   not_shown: '`tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed
