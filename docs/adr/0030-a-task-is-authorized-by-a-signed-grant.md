@@ -33,19 +33,32 @@ primitive that stops it. This record says what the grant is, who may issue one, 
 ## Decision
 
 1. **A `TaskGrant` is a signed statement in `tatarus-core`.** It names the tree (`txn`), the issuer,
-   the time of issue, a deadline, a nonce, and a list of clauses. A clause names a tool or an action
-   class and bounds one argument: `equals` one canonical value, `one_of` a list, or `max_minor_units`
-   with a cumulative window for an amount. Arguments are compared in their RFC 8785 canonical form, the
-   form `H` already uses. A grant with no clause is valid and binds nothing beyond the deadline; the
-   Registry lint warns on it, because such a grant protects nothing.
+   the time of issue, a deadline, a nonce, and a list of clauses. A clause names a backend and one of
+   its tools, or an action class, and bounds one argument: `equals` one canonical value, `one_of` a
+   list, or `max_minor_units` with a cumulative window for an amount. The backend is part of the name
+   because tool names are local to a backend (`Registry::tool` takes both), and a clause that named a
+   tool alone would match the same name at every backend the agent can reach. A clause may instead be
+   `unbounded`, naming a backend and tool or a class the issuer leaves unrestricted on purpose; it exists
+   so that the unrestricted case is written down, and the Registry lint warns on each. Arguments are
+   compared in their RFC 8785 canonical form, the form `H` already uses. A grant with no clause is valid
+   and grants nothing: under Decision 4 a task under it is held at its first write, as a task with no
+   grant is, and the lint warns on it.
 
 2. **Who issues a grant, and from what.** Authority must come from outside the model, so the issuer is
    one of exactly two:
    - **A trusted workflow**, which is a workload with its own identity and signing key, registered in
-     the Registry with a `may_issue_task_grants` grant on the backends its clauses may name, and whose
-     inputs are structured records a person or a system of record produced: a ticket, a form, an API
-     call made with a human principal's token. Its grants are signed under its key, which the Registry
-     binds to its SPIFFE identity, and the Registry's reviewers decide which workflows are trusted.
+     the Registry with a `may_issue_task_grants` grant that names the backends its clauses may name and,
+     for each, the record fields its clause values may come from. Its inputs are structured records a
+     person or a system of record produced: a ticket, a form, an API call made with a human principal's
+     token. A record is not trusted as a whole: a ticket has fields a customer typed and fields a model
+     filled, and a workflow that re-signed those would launder them into a grant. The workflow binds a
+     clause value only from a field the Registry names for it, and only when the record system's own
+     provenance shows a person or the system of record set it; a value from any other field, from free
+     text or from a model-filled field is not an input, and a task whose bounds exist nowhere else takes
+     the human path below. Its grants are signed under its key, which the Registry binds to its SPIFFE
+     identity; a grant whose clause names a backend outside the workflow's `may_issue_task_grants`
+     grant does not verify. The Registry's reviewers decide which workflows are trusted and which fields
+     they may read.
    - **A human approval**, through [0012](0012-human-approval.md): a `tatarus-approval` ticket whose
      subject is the grant itself, so the approvers' WebAuthn assertions are the signature and `H` of the
      grant is what they signed. This is how a grant is created when no trusted workflow exists, and it
@@ -64,12 +77,26 @@ primitive that stops it. This record says what the grant is, who may issue one, 
 4. **The platform floor checks every proposal against the grant.** The Engine verifies the grant and
    puts its clauses into `DecisionInput.context` under a new `DIGEST_FORMAT` name
    (`crates/tatarus-policy/src/input.rs`); the Cedar schema exposes them. A floor rule, which team
-   policy cannot weaken ([0008](0008-policy-evaluation.md)), **holds for approval** any call whose
-   argument falls outside a clause that names its tool or class, and any such call made with no grant.
-   Held, not denied: an argument outside the grant is new authority, and a person may grant it. A
-   benign inspection verdict, a trusted zone or a classifier can never widen the grant, as the
-   guarantee table already says. `record_in_task_scope` stops being a value the enforcement point
-   asserts and becomes the result of this check.
+   policy cannot weaken ([0008](0008-policy-evaluation.md)), **holds for approval** a call in any of
+   three cases: its argument falls outside a clause that names its backend and tool or its class; it
+   is a writing call (the Registry's effect for the tool is not read-only) to a tool or class the grant
+   names in no clause and no `unbounded` clause covers; or it is a writing call made with no grant.
+   The second case is what makes the grant a grant: a grant that bounds `issue_refund` says nothing
+   about `transfer`, and a task that was asked for a refund did not ask for a transfer, so a call the
+   grant does not name is outside it, not beside it. A read needs no grant, because a grant records what
+   the task may change. Held, not denied: an argument outside the grant is new authority, and a person
+   may grant it. A benign inspection verdict, a trusted zone or a classifier can never widen the grant,
+   as the guarantee table already says.
+
+   `record_in_task_scope` keeps both halves of its meaning. Today the Engine computes it as the user's
+   relationship to the record *and* the record's membership of the task's narrowing record set
+   (`docs/policy-guide.md`, "Record-Level Checks"). Under this record the record set becomes a `one_of`
+   clause on the record identifier, so it is signed and recorded like every other bound, and the
+   relationship check stays where it is, in the Engine against the relationship store. The value is the
+   conjunction: a grant that names the record does not waive a relationship the user does not have, and
+   a relationship does not admit a record the grant does not name. An amount-only grant leaves the
+   record clause absent, and a writing call that carries a record identifier is then held under the
+   second case above.
 
 5. **A grant narrows, as every grant does.** It is a per-task grant inside the standing typed grants of
    [0007](0007-typed-grants.md): a clause can only bound what policy and the agent's Registry grants
@@ -78,7 +105,8 @@ primitive that stops it. This record says what the grant is, who may issue one, 
 ## What changes if accepted
 
 - `tatarus-core`: `TaskGrant`, `GrantClause`, their canonical form and signature verification.
-- `tatarus-registry`: `may_issue_task_grants` on agent or edge entries; the empty-grant lint.
+- `tatarus-registry`: `may_issue_task_grants` on agent or edge entries, with its backends and the
+  record fields each may bind from; the lint on an empty grant and on each `unbounded` clause.
 - `tatarus-wal`: the `TaskGrant` statement kind and its reader.
 - `tatarus-approval`: a ticket subject that is a grant.
 - `tatarus-policy`: the context members, the schema, the floor rule and its text; `tatarus-pap`'s
@@ -107,3 +135,8 @@ primitive that stops it. This record says what the grant is, who may issue one, 
    records.
 3. Whether a grant may be renewed by the same issuer without a new ceremony when its deadline passes
    mid-task. This record says a renewal is a new grant.
+4. Whether the Registry should name, per writing tool, the arguments every grant that names the tool
+   must bound (the counterparty, the amount, the record), so that a clause which bounds the amount of a
+   refund and leaves its destination open is refused at issue rather than relied on. This record leaves
+   an argument no clause names to the standing grants and to policy, and asks, because the alternative
+   is a Registry member on every tool.
