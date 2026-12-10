@@ -4,6 +4,8 @@
 //! security-owned pins. The verifier checks the presented image independently
 //! against both the signed native inventory and the build statement.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::{Namespace, Sha256Digest, SpiffeId, UnixMillis};
@@ -39,6 +41,9 @@ pub struct BuilderPin {
     pub source: String,
     /// Exact `configSource.digest.sha1` of the approved revision.
     pub revision: String,
+    /// Exact URI of the source material consumed by the approved build type.
+    /// The source material must carry the approved revision.
+    pub source_material: String,
     /// Level assigned by policy based on the builder's assurance evidence.
     pub certified_level: BuildLevel,
 }
@@ -98,10 +103,11 @@ pub fn authorize_image(
     if inventory.tenant() != &pin.tenant || pin.certified_level < candidate.minimum_level {
         return Err(EvidenceError::Scope);
     }
-    inventory.check_workload(candidate.identity, candidate.image_digest)?;
+    inventory.check_workload(candidate.identity, candidate.image_digest, now)?;
     if pin.builder_id.is_empty()
         || pin.build_type.is_empty()
         || pin.source.is_empty()
+        || pin.source_material.is_empty()
         || candidate.image_name.is_empty()
         || !revision_is_sha1(&pin.revision)
     {
@@ -131,6 +137,14 @@ pub fn authorize_image(
         || source.uri != pin.source
         || source.digest.sha1 != pin.revision
     {
+        return Err(EvidenceError::Subject);
+    }
+    let mut materials = predicate
+        .materials
+        .iter()
+        .filter(|material| material.uri.as_deref() == Some(pin.source_material.as_str()));
+    let material = materials.next().ok_or(EvidenceError::Subject)?;
+    if material.digest.get("sha1") != Some(&pin.revision) || materials.next().is_some() {
         return Err(EvidenceError::Subject);
     }
     Ok(VerifiedImage {
@@ -175,6 +189,15 @@ struct Predicate {
     build_type: String,
     builder: Builder,
     invocation: Invocation,
+    #[serde(default)]
+    materials: Vec<Material>,
+}
+
+#[derive(Deserialize)]
+struct Material {
+    uri: Option<String>,
+    #[serde(default)]
+    digest: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]

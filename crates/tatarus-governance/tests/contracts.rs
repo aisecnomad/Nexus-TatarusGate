@@ -27,6 +27,8 @@ const FIXTURE_PUBLIC_KEY: &str =
 const SCANS: &str =
     include_str!("../../../tests/fixtures/contracts/shadowscan/findings-contract-suite.json");
 const NOW: UnixMillis = UnixMillis::from_secs(1_796_000_000);
+const FIXTURE_NOW: UnixMillis = UnixMillis::from_secs(1_796_309_400);
+const REVISION: &str = "00112233445566778899aabbccddeeff00112233";
 
 fn namespace() -> Namespace {
     Namespace::parse("finance").unwrap()
@@ -50,6 +52,8 @@ fn native_pin(signer: SigningPin) -> inventory::InventoryPin {
         tenant: namespace(),
         trust_domain: TrustDomain::parse("prod.corp").unwrap(),
         signer,
+        max_age: Duration::from_secs(600),
+        reviewed_revision: None,
     }
 }
 
@@ -66,20 +70,21 @@ fn captured_native_bom_compiles_without_granting_workload_authority() {
     let key = PublicKey::from_spki_der(&der).unwrap();
     let kid =
         KeyId::parse("6054c0c2cece66490337e49b552e06b8ca49853d8d32aeb3ce86328d4bbb9eaf").unwrap();
-    let pin = native_pin(pin(kid, key));
+    let mut pin = native_pin(pin(kid, key));
+    pin.signer.valid_until = FIXTURE_NOW.plus(Duration::from_secs(600));
     let inventory = inventory::compile(
         NATIVE,
         ENVELOPE,
         "symbiote-agentbom.json",
         &namespace(),
         &pin,
-        NOW,
+        FIXTURE_NOW,
     )
     .unwrap();
     assert_eq!(inventory.digest(), sha256(NATIVE));
     assert_eq!(inventory.components().len(), 3);
     assert_eq!(
-        inventory.check_workload(&workload("agent"), sha256(b"fixture image")),
+        inventory.check_workload(&workload("agent"), sha256(b"fixture image"), FIXTURE_NOW),
         Err(EvidenceError::Subject)
     );
 
@@ -91,7 +96,7 @@ fn captured_native_bom_compiles_without_granting_workload_authority() {
                 "symbiote-agentbom.json",
                 &namespace(),
                 &pin,
-                NOW
+                FIXTURE_NOW
             )
             .unwrap_err(),
             EvidenceError::Subject
@@ -104,7 +109,7 @@ fn captured_native_bom_compiles_without_granting_workload_authority() {
             "symbiote-cyclonedx.json",
             &namespace(),
             &pin,
-            NOW
+            FIXTURE_NOW
         )
         .unwrap_err(),
         EvidenceError::Format
@@ -117,7 +122,7 @@ fn captured_native_bom_compiles_without_granting_workload_authority() {
             "symbiote-agentbom.json",
             &other_tenant,
             &pin,
-            NOW
+            FIXTURE_NOW
         )
         .unwrap_err(),
         EvidenceError::Scope
@@ -139,7 +144,8 @@ fn captured_native_bom_compiles_without_granting_workload_authority() {
 #[test]
 fn compiled_workloads_bind_the_exact_identity_and_image() {
     let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let trust = native_pin(pin(signer.key_id(), signer.public_key()));
+    let mut trust = native_pin(pin(signer.key_id(), signer.public_key()));
+    trust.reviewed_revision = Some(REVISION.to_owned());
     let image = sha256(b"image release");
     let agent = workload("service");
     let document = json!({
@@ -154,7 +160,8 @@ fn compiled_workloads_bind_the_exact_identity_and_image() {
         "subject": [{ "name": "inventory.json", "digest": { "sha256": sha256(&bytes).to_hex() } }],
         "predicate": { "version": "1", "purpose": "reviewed", "signed_at": NOW.to_rfc3339(),
             "subject_format": "nexus-symbiote-aibom", "spec_version": "1.1.0",
-            "content_profile": "nexus-symbiote/inventory-content/v1", "content_digest": sha256(&bytes).to_prefixed() }
+            "content_profile": "nexus-symbiote/inventory-content/v1", "content_digest": sha256(&bytes).to_prefixed(),
+            "source_revision": REVISION }
     });
     let signature = envelope(inventory::PAYLOAD_TYPE, &signed_statement, &signer);
     let compiled = inventory::compile(
@@ -166,13 +173,13 @@ fn compiled_workloads_bind_the_exact_identity_and_image() {
         NOW,
     )
     .unwrap();
-    assert_eq!(compiled.check_workload(&agent, image), Ok(()));
+    assert_eq!(compiled.check_workload(&agent, image, NOW), Ok(()));
     assert_eq!(
-        compiled.check_workload(&workload("other-service"), image),
+        compiled.check_workload(&workload("other-service"), image, NOW),
         Err(EvidenceError::Subject)
     );
     assert_eq!(
-        compiled.check_workload(&agent, sha256(b"different image")),
+        compiled.check_workload(&agent, sha256(b"different image"), NOW),
         Err(EvidenceError::Subject)
     );
     assert!(
@@ -182,6 +189,46 @@ fn compiled_workloads_bind_the_exact_identity_and_image() {
     );
 
     verify_provenance(&compiled, &agent, image);
+    assert_eq!(
+        compiled.check_workload(&agent, image, NOW.plus(trust.max_age)),
+        Err(EvidenceError::Scope)
+    );
+    let compile_statement = |statement: &Value, pin: &inventory::InventoryPin| {
+        let signed = envelope(inventory::PAYLOAD_TYPE, statement, &signer);
+        inventory::compile(&bytes, &signed, "inventory.json", &namespace(), pin, NOW)
+    };
+    for (timestamp, expected) in [
+        ("invalid".to_owned(), EvidenceError::Format),
+        (
+            NOW.minus(Duration::from_secs(601)).to_rfc3339(),
+            EvidenceError::Scope,
+        ),
+        (
+            NOW.plus(Duration::from_secs(301)).to_rfc3339(),
+            EvidenceError::Scope,
+        ),
+    ] {
+        let mut altered = signed_statement.clone();
+        *altered.pointer_mut("/predicate/signed_at").unwrap() = json!(timestamp);
+        assert_eq!(compile_statement(&altered, &trust).unwrap_err(), expected);
+    }
+    for claimed in [
+        Value::Null,
+        json!("11112233445566778899aabbccddeeff00112233"),
+    ] {
+        let mut altered = signed_statement.clone();
+        *altered.pointer_mut("/predicate/source_revision").unwrap() = claimed;
+        assert_eq!(
+            compile_statement(&altered, &trust).unwrap_err(),
+            EvidenceError::Subject
+        );
+    }
+    let audit_pin = native_pin(trust.signer.clone());
+    let audit_only = compile_statement(&signed_statement, &audit_pin).unwrap();
+    assert_eq!(
+        audit_only.check_workload(&agent, image, NOW),
+        Err(EvidenceError::Subject)
+    );
 
     signed_statement["predicate"]["purpose"] = json!("generated");
     let generated = envelope(inventory::PAYLOAD_TYPE, &signed_statement, &signer);
@@ -195,7 +242,7 @@ fn compiled_workloads_bind_the_exact_identity_and_image() {
     )
     .unwrap();
     assert_eq!(
-        inventory_only.check_workload(&agent, image),
+        inventory_only.check_workload(&agent, image, NOW),
         Err(EvidenceError::Subject)
     );
 
@@ -227,7 +274,8 @@ fn verify_provenance(
         builder_id: "https://example.org/ci/workload-builder".to_owned(),
         build_type: "https://example.org/ci/container/v1".to_owned(),
         source: "git+https://example.org/finance/agent@refs/tags/v1".to_owned(),
-        revision: "00112233445566778899aabbccddeeff00112233".to_owned(),
+        revision: REVISION.to_owned(),
+        source_material: "git+https://example.org/finance/agent@refs/tags/v1".to_owned(),
         certified_level: provenance::BuildLevel::Two,
     };
     let image_name = "registry.example.org/finance/agent";
@@ -241,7 +289,8 @@ fn verify_provenance(
         "_type": "https://in-toto.io/Statement/v0.1", "predicateType": "https://slsa.dev/provenance/v0.2",
         "subject": [{ "name": image_name, "digest": { "sha256": image.to_hex() } }],
         "predicate": { "buildType": builder_pin.build_type, "builder": { "id": builder_pin.builder_id },
-            "invocation": { "configSource": { "uri": builder_pin.source, "digest": { "sha1": builder_pin.revision } } } }
+            "invocation": { "configSource": { "uri": builder_pin.source, "digest": { "sha1": builder_pin.revision } } },
+            "materials": [{ "uri": builder_pin.source_material, "digest": { "sha1": builder_pin.revision } }] }
     });
     let signed = envelope(inventory::PAYLOAD_TYPE, &statement, &builder);
     let allowed =
@@ -258,6 +307,23 @@ fn verify_provenance(
         provenance::authorize_image(compiled, &require_hardened, &signed, &builder_pin, NOW),
         Err(EvidenceError::Scope)
     );
+    for replacement in [
+        json!([]),
+        json!([{ "uri": "git+https://example.org/other/agent", "digest": { "sha1": REVISION } }]),
+        json!([{ "uri": builder_pin.source_material, "digest": { "sha1": "11112233445566778899aabbccddeeff00112233" } }]),
+        json!([
+            { "uri": builder_pin.source_material, "digest": { "sha1": REVISION } },
+            { "uri": builder_pin.source_material, "digest": { "sha1": "11112233445566778899aabbccddeeff00112233" } }
+        ]),
+    ] {
+        let mut altered = statement.clone();
+        *altered.pointer_mut("/predicate/materials").unwrap() = replacement;
+        let signed = envelope(inventory::PAYLOAD_TYPE, &altered, &builder);
+        assert_eq!(
+            provenance::authorize_image(compiled, &candidate, &signed, &builder_pin, NOW),
+            Err(EvidenceError::Subject)
+        );
+    }
     *statement
         .pointer_mut("/predicate/invocation/configSource/uri")
         .unwrap() = json!("git+https://example.org/other/agent@refs/tags/v1");
