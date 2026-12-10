@@ -369,6 +369,28 @@ fn request_path<G: Gateway>(
         ));
     }
 
+    if let Some(name) = kept_removal(&names) {
+        // The forward would name this header for removal, and Envoy keeps
+        // it from a processor ([`envoy_keeps`]): under the audited
+        // `disallow_is_error`, Envoy would fail the call itself, with its
+        // bare `status_on_error`, the stream closed and the call recorded
+        // unknown. `Check` named every such header it saw, and Envoy's
+        // authorizer removed them: one on the stream was never at `Check`,
+        // or was not removed. Refused before the Engine, as the MCP header
+        // above is.
+        tracing::error!(
+            trace_id = %trace_id,
+            header = ?name,
+            "a header Envoy keeps from a processor is on the stream; call refused"
+        );
+        gateway.settle(admitted.abandon());
+        return StreamOutcome::Immediate(refusal(
+            Reason::PolicyError,
+            Stage::Validate,
+            Some(trace_id),
+        ));
+    }
+
     // The gates take the call's facts; the Engine port reads the request
     // it is given here, and nothing else: the stream's headers, the
     // caller's MCP headers as `Check` read them, and the body.
@@ -567,6 +589,44 @@ fn caller_mcp_headers(headers: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// Whether Envoy keeps a header or trailer of this lowercase name from a
+/// processor: it will not remove `host` or a `:`-name for one, ever, nor a
+/// name with its own `x-envoy` prefix unless the filter's `mutation_rules`
+/// set `allow_envoy` (Envoy v1.40.2, `mutation_rules.cc`,
+/// `Checker::isAllowed`; the prefix is matched without a dash, as Envoy
+/// matches it).
+///
+/// The audit requires `mutation_rules.disallow_is_error`, under which a
+/// refused removal is not skipped: `applyHeaderMutations` returns
+/// `header_mutation_remove_headers_failed` (`mutation_utils.cc`) and the
+/// filter answers the caller with its `status_on_error` and no body, and
+/// closes the stream (`ext_proc.cc`, `handleErrorResponse`). Naming one of
+/// these for removal fails the whole call, on headers as on trailers. The
+/// server never names one: it refuses the call itself where the name would
+/// otherwise cross, with the caller's own reply and the outcome recorded.
+///
+/// A deployment that changes Envoy's header prefix (`header_prefix` in the
+/// bootstrap) is not recognised: its prefixed names fail at Envoy as before,
+/// closed.
+pub(crate) fn envoy_keeps(name: &str) -> bool {
+    name == "host" || name.starts_with(':') || name.starts_with("x-envoy")
+}
+
+/// The first header, by name, that the forward's reply would have Envoy
+/// remove ([`HeaderMutation::strip_untrusted`] and the untrusted prefixes
+/// among `names`, as `tatarus_envoy::process_request` builds it) and that
+/// Envoy keeps from a processor.
+fn kept_removal(names: &InboundHeaderNames) -> Option<String> {
+    let mut removals = HeaderMutation::strip_untrusted();
+    removals.strip_untrusted_prefixes(names.as_slice());
+    removals
+        .remove_headers
+        .iter()
+        .filter(|name| envoy_keeps(name))
+        .min()
+        .cloned()
+}
+
 /// The first value of `name`.
 pub(crate) fn header_value(headers: &[(String, Vec<u8>)], name: &str) -> Option<Vec<u8>> {
     headers
@@ -605,6 +665,65 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn envoy_keeps_host_colon_names_and_its_own_prefix_from_a_processor() {
+        for kept in [
+            "host",
+            ":authority",
+            ":status",
+            "x-envoy-attempt-count",
+            "x-envoy",
+            "x-envoyish",
+        ] {
+            assert!(envoy_keeps(kept), "{kept}");
+        }
+        for removable in [
+            "authorization",
+            "hostname",
+            "x-host",
+            "x-tatarus-call",
+            "grpc-status",
+            "x_envoy_foo",
+            "xx-envoy-foo",
+            "",
+        ] {
+            assert!(!envoy_keeps(removable), "{removable}");
+        }
+    }
+
+    #[test]
+    fn a_kept_removal_is_an_x_envoy_name_the_forward_would_strip() {
+        let names = |pairs: &[&str]| {
+            InboundHeaderNames::new(pairs.iter().copied()).expect("the names are given")
+        };
+        // The fixed list names nothing Envoy keeps, whatever the stream has.
+        assert_eq!(
+            kept_removal(&names(&[
+                ":method",
+                ":path",
+                "host",
+                "authorization",
+                "x-foo"
+            ])),
+            None
+        );
+        // An `x-envoy-` name on the stream would be named, and Envoy keeps it.
+        assert_eq!(
+            kept_removal(&names(&[
+                ":method",
+                ":path",
+                "x-envoy-retry-on",
+                "x-envoy-attempt-count"
+            ])),
+            Some("x-envoy-attempt-count".to_owned())
+        );
+        // A name Envoy keeps that the forward would not name is not one.
+        assert_eq!(
+            kept_removal(&names(&[":method", ":path", "x-envoyish"])),
+            None
+        );
     }
 
     #[test]

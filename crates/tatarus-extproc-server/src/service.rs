@@ -33,8 +33,8 @@ use crate::grpc::{
     streaming_response, unary_response,
 };
 use crate::path::{
-    CheckInput, CheckOutcome, Forwarded, Stage2, StreamInput, StreamOutcome, Waiting, header_value,
-    run_call,
+    CheckInput, CheckOutcome, Forwarded, Stage2, StreamInput, StreamOutcome, Waiting, envoy_keeps,
+    header_value, run_call,
 };
 use crate::peer::read_forwarded_certificate;
 use crate::pending::{CallTag, PendingCalls};
@@ -512,7 +512,8 @@ fn replace_body(
     })
 }
 
-/// Answers trailers by removing every one of them.
+/// Answers trailers by removing every one of them, or names the first
+/// trailer Envoy would keep.
 ///
 /// The header removal rules name headers, and a trailer is not a header: a
 /// caller could carry a credential or the call's mark upstream in one, and a
@@ -520,16 +521,24 @@ fn replace_body(
 /// and headers. Neither an MCP request nor its response needs a trailer, so
 /// none crosses.
 ///
-/// Except what Envoy keeps from a processor: it skips, and counts as a
-/// rejected mutation, the removal of `host` and of `:`-names always, and of
-/// `x-envoy-*` names unless the filter's `mutation_rules` set `allow_envoy`
-/// (`mutation_rules.cc`, `Checker::isAllowed`). A trailer with such a name
-/// still crosses. HTTP/2 forbids pseudo-headers in trailers, and a recipient
-/// does not merge a trailer into its header section (RFC 9110, 6.5.1).
+/// Envoy applies a trailers reply through the same mutation rules as a
+/// headers reply (`processor_state.cc`, `handleTrailersResponse`), and keeps
+/// `host`, `:`-names and `x-envoy` names from a processor
+/// ([`envoy_keeps`]). Under the audited `disallow_is_error`, naming one of
+/// those does not skip it: Envoy fails the whole call with its bare
+/// `status_on_error` and closes the stream. Such a trailer is returned as
+/// `Err`, for the caller to refuse the call or withhold the response with
+/// the server's own reply: either way nothing crosses, and the server, not
+/// Envoy, says why. HTTP/2 forbids pseudo-headers in trailers, and HTTP
+/// forbids a `host` trailer to a sender, not to a recipient (RFC 9110,
+/// 6.5.1); `x-envoy` trailers are anyone's to send.
 fn remove_trailers(
     response: EnvoyResponseKind,
     trailers: Option<crate::proto::HeaderMap>,
-) -> ProcessingResponse {
+) -> Result<ProcessingResponse, String> {
+    if let Some(kept) = kept_trailer(trailers.as_ref()) {
+        return Err(kept);
+    }
     let names: BTreeSet<String> = header_pairs(trailers)
         .into_iter()
         .map(|(name, _)| name)
@@ -540,10 +549,32 @@ fn remove_trailers(
             remove_headers: names.into_iter().collect(),
         }),
     };
-    ProcessingResponse::of(match response {
+    Ok(ProcessingResponse::of(match response {
         EnvoyResponseKind::Request => EnvoyResponse::RequestTrailers(common),
         EnvoyResponseKind::Response => EnvoyResponse::ResponseTrailers(common),
-    })
+    }))
+}
+
+/// The first trailer, by lowercase name, that Envoy keeps from a processor.
+fn kept_trailer(trailers: Option<&crate::proto::HeaderMap>) -> Option<String> {
+    trailers?
+        .headers
+        .iter()
+        .map(|header| header.key.to_ascii_lowercase())
+        .filter(|name| envoy_keeps(name))
+        .min()
+}
+
+/// The reply that withholds a response at its trailers: a trailer Envoy
+/// keeps from a processor would otherwise cross, or fail the call at Envoy.
+fn withheld_at_trailers(id: Option<&RequestId>) -> ProcessingResponse {
+    immediate(
+        &EnvoyImmediateResponse::from_refusal(Refusal::new(
+            Reason::ResponseWithheld,
+            Stage::InspectAndRecord,
+        )),
+        id,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -680,7 +711,7 @@ impl<G: Gateway> Stream<G> {
                 // `end_of_stream` says: false only means trailers follow.
                 Some(EnvoyRequest::RequestBody(body)) => self.request_body(body.body).await,
                 Some(EnvoyRequest::RequestTrailers(trailers)) => {
-                    self.request_trailers(trailers.trailers)
+                    self.request_trailers(trailers.trailers).await
                 }
                 Some(EnvoyRequest::ResponseHeaders(headers)) => {
                     self.response_headers(headers.headers, headers.end_of_stream)
@@ -912,7 +943,7 @@ impl<G: Gateway> Stream<G> {
 
     /// Request trailers: after the body's reply, or after the headers' when
     /// the request has no body.
-    fn request_trailers(&mut self, trailers: Option<crate::proto::HeaderMap>) -> Step {
+    async fn request_trailers(&mut self, trailers: Option<crate::proto::HeaderMap>) -> Step {
         if let Some(waiting) = self.waiting.take() {
             // Trailers and no body. Envoy has held the headers for a body,
             // and they have had none of the call's mutations: answered, the
@@ -931,7 +962,37 @@ impl<G: Gateway> Stream<G> {
         if !self.forwarded {
             return Step::Last(policy_error(self.request_id.as_ref()));
         }
-        Step::Reply(remove_trailers(EnvoyResponseKind::Request, trailers))
+        match remove_trailers(EnvoyResponseKind::Request, trailers) {
+            Ok(reply) => Step::Reply(reply),
+            Err(kept) => {
+                // Named for removal, this trailer would have Envoy fail the
+                // call itself, with its bare `status_on_error`, the stream
+                // closed and the call recorded unknown. Envoy holds a
+                // BUFFERED request until its trailers are answered
+                // (`processor_state.cc`, `finalizeBodyResponse` sends them
+                // and continues nothing), so nothing has gone upstream: the
+                // call is refused with the caller's reply, and recorded
+                // unsent. The name is logged escaped; the value is not.
+                tracing::warn!(
+                    trailer = ?kept,
+                    "a request trailer Envoy keeps from a processor; call refused unsent"
+                );
+                if let Some((sent, _hooks)) = self.sent.take() {
+                    let (mut refused, record) = sent.not_sent().await.into_parts();
+                    if let Some(debt) = refused.take_debt() {
+                        self.server.gateway.settle(debt);
+                    }
+                    self.server.gateway.outcome_recorded(record);
+                }
+                Step::Last(immediate(
+                    &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                        Reason::MalformedRequest,
+                        Stage::Validate,
+                    )),
+                    self.request_id.as_ref(),
+                ))
+            }
+        }
     }
 
     /// Response trailers. Envoy holds a BUFFERED response until they are
@@ -944,7 +1005,23 @@ impl<G: Gateway> Stream<G> {
                 .await;
         }
         if self.released || self.local_reply {
-            return Step::Reply(remove_trailers(EnvoyResponseKind::Response, trailers));
+            return match remove_trailers(EnvoyResponseKind::Response, trailers) {
+                Ok(reply) => Step::Reply(reply),
+                Err(kept) => {
+                    // Envoy holds the released response for this reply.
+                    // Named for removal, the trailer would have Envoy fail
+                    // the call with its bare `status_on_error`; passed, it
+                    // would cross Gate 8. The response is withheld with the
+                    // caller's reply. The record came with the body's reply,
+                    // as it must come before a release: it says released,
+                    // and this line is the trace of the withhold.
+                    tracing::warn!(
+                        trailer = ?kept,
+                        "a response trailer Envoy keeps from a processor, after the release; response withheld"
+                    );
+                    Step::Last(withheld_at_trailers(self.request_id.as_ref()))
+                }
+            };
         }
         Step::Last(policy_error(self.request_id.as_ref()))
     }
@@ -965,18 +1042,32 @@ impl<G: Gateway> Stream<G> {
         let tag = answered.tag();
         let operation = answered.operation().clone();
         let mut reply = hooks.response_reply(tag, &operation, response);
-        if matches!(end, ResponseEnd::Trailers(_))
+        if let ResponseEnd::Trailers(trailers) = &end
             && let Ok(ruling) = &mut reply
-            && matches!(&ruling.answer, ResponseAnswer::Release(body) if !body.is_empty())
+            && let ResponseAnswer::Release(released) = &ruling.answer
         {
-            // Released in reply to trailers, a body cannot reach the
-            // caller: a trailers reply carries none. It is withheld, and
-            // recorded as withheld, rather than lost.
-            tracing::warn!(
-                operation = %operation,
-                "Gate 8 released a body for a response that had none; withheld"
-            );
-            ruling.answer = ResponseAnswer::Withhold;
+            if let Some(kept) = kept_trailer(trailers.as_ref()) {
+                // A trailer Envoy keeps from a processor ends the response.
+                // Named for removal, it would have Envoy fail the call with
+                // its bare `status_on_error` after the record; passed, it
+                // would cross Gate 8. Withheld here, before the record,
+                // which then says so.
+                tracing::warn!(
+                    operation = %operation,
+                    trailer = ?kept,
+                    "Gate 8 released a response with a trailer Envoy keeps from a processor; withheld"
+                );
+                ruling.answer = ResponseAnswer::Withhold;
+            } else if !released.is_empty() {
+                // Released in reply to trailers, a body cannot reach the
+                // caller: a trailers reply carries none. It is withheld, and
+                // recorded as withheld, rather than lost.
+                tracing::warn!(
+                    operation = %operation,
+                    "Gate 8 released a body for a response that had none; withheld"
+                );
+                ruling.answer = ResponseAnswer::Withhold;
+            }
         }
         // The record is the sent call's last duty and must not be lost with
         // the stream, which can end while the outcome is being appended:
@@ -1026,9 +1117,15 @@ impl<G: Gateway> Stream<G> {
             Ruled::Deliver(body) => {
                 self.released = true;
                 let phase = match end {
-                    // The release is empty here: a body was withheld above.
+                    // The release is empty here, and no trailer is one
+                    // Envoy keeps: both were withheld above.
                     ResponseEnd::Trailers(trailers) => {
-                        return Step::Reply(remove_trailers(EnvoyResponseKind::Response, trailers));
+                        return match remove_trailers(EnvoyResponseKind::Response, trailers) {
+                            Ok(reply) => Step::Reply(reply),
+                            Err(_kept) => {
+                                Step::Last(withheld_at_trailers(self.request_id.as_ref()))
+                            }
+                        };
                     }
                     // No body came and none is released: the headers pass
                     // as they are.

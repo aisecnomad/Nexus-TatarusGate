@@ -400,6 +400,11 @@ evidence:
   - tatarus-extproc-server::ext_proc_contract::response_trailers_after_the_ruling_are_removed
   - tatarus-extproc-server::ext_proc_contract::response_trailers_with_no_body_before_them_do_not_skip_gate_8
   - tatarus-extproc-server::ext_proc_contract::a_body_released_in_reply_to_trailers_is_withheld_and_recorded_so
+  - tatarus-extproc-server::ext_proc_contract::a_request_trailer_envoy_keeps_is_refused_and_the_call_recorded_unsent
+  - tatarus-extproc-server::ext_proc_contract::a_response_trailer_envoy_keeps_withholds_a_body_less_response_recorded_so
+  - tatarus-extproc-server::ext_proc_contract::a_response_trailer_envoy_keeps_after_the_release_withholds_the_response
+  - tatarus-extproc-server::server_path::a_callers_x_envoy_header_is_removed_at_check_and_not_named_again_on_the_stream
+  - tatarus-extproc-server::server_path::an_x_envoy_header_still_on_the_stream_after_check_named_it_is_refused_before_the_engine
   - tatarus-extproc-server::ext_proc_contract::a_full_duplex_streamed_body_is_refused_before_the_engine
   - tatarus-extproc-server::ext_proc_contract::an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway
   - tatarus-extproc-server::inputs::a_bundle_proved_against_another_schema_is_refused_before_the_policy_guard_accepts_it
@@ -432,7 +437,16 @@ evidence:
     headers reply that may still replace the body; every request and response trailer is removed; a
     request with trailers and no body is refused `400 malformed_request` and its admission abandoned;
     a response with trailers and no body is ruled on by Gate 8 when they come, and a body released
-    there is withheld and recorded withheld; a stream whose bodies are not both BUFFERED is refused
+    there is withheld and recorded withheld; a trailer Envoy keeps from a processor (`host`, a
+    `:`-name, an `x-envoy` name, which under the audited `disallow_is_error` Envoy would not skip
+    but fail the whole call on, with its bare 503) is never named for removal: a request trailer so
+    named refuses the call `400 malformed_request`, recorded NotSent, since Envoy holds a BUFFERED
+    request until its trailers are answered; a response trailer so named withholds the response
+    `403 response_withheld`, recorded withheld when the trailers end the response, and after a
+    record that says released when a body came before them; an `x-envoy` header on the stream,
+    which the forward would name for removal, is refused `403 policy_error` before the ports see
+    the request, `Check` having had Envoy''s authorizer remove every one it saw and the forward
+    naming none again; a stream whose bodies are not both BUFFERED is refused
     `403 policy_error` before the ports see the body; and a sent call''s outcome is recorded even when
     the stream''s lifetime ends while it is being appended. Envoy strips every `mcp-*` header on
     `Check`''s answer, so gate 4 reads the caller''s own MCP headers as `Check` read them, once each;
@@ -443,7 +457,8 @@ evidence:
     match, client allowlist, the per-message bound, observability, trust domain, abandonment,
     no-answer record, forwarded body, the BUFFERED body in either direction, the reply kind, request
     trailers kept, a body-less request forwarded, Gate 8 skipped on trailers, a release at trailers
-    delivered, a full-duplex stream served, gate 4 reading the stream''s headers alone, an MCP
+    delivered, a kept trailer named for removal in either direction, a kept header on the stream
+    forwarded, a full-duplex stream served, gate 4 reading the stream''s headers alone, an MCP
     header on the stream accepted, and the ports'' upstream headers dropped or let replace the
     credential. The `deployment` module binds gates 4 to 8 to a
     deployment: the body is
@@ -478,9 +493,10 @@ evidence:
     `TaintView::Unknown`, the most restrictive), approvals (a hold is refused), and the argument-zone
     index, which is empty. Whether Envoy sends a body the server puts on a request
     that came with none (`CONTINUE_AND_REPLACE` in reply to end-of-stream headers) is not exercised
-    against a running Envoy. A trailer named `host` or
-    `x-envoy-*` still crosses: Envoy skips a processor''s removal of those names unless the filter''s
-    `mutation_rules` allow it.
+    against a running Envoy. That Envoy fails a call whose processor names `host`, a `:`-name or an
+    `x-envoy` name for removal under `disallow_is_error`, rather than skip the name, is read from
+    Envoy v1.40.2''s source (`mutation_rules.cc`, `mutation_utils.cc`, `ext_proc.cc`), not
+    exercised against a running Envoy; the server''s refusals that pre-empt it are.
 
     '
 - requirement: MODE-079

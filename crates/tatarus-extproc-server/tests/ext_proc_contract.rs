@@ -22,6 +22,15 @@
 //! ruled on by Gate 8 when its trailers come; a trailers reply cannot carry
 //! a body, so a body Gate 8 releases there is withheld.
 //!
+//! Envoy keeps `host`, `:`-names and `x-envoy` names from a processor, and
+//! under the audited `disallow_is_error` it does not skip such a removal
+//! but fails the whole call on it, with its bare `status_on_error`. The
+//! server never names one: a request trailer Envoy keeps refuses the call,
+//! recorded unsent, since Envoy holds a BUFFERED request until its trailers
+//! are answered; a response trailer Envoy keeps withholds the response,
+//! before the record when the trailers end the response, after it when a
+//! body came first.
+//!
 //! The server replaces a body with one `body` mutation, which Envoy applies
 //! only to a BUFFERED body. A full-duplex streamed body passes the
 //! conformance audit when the server holds it (`MODE-081`), but its replies
@@ -537,5 +546,97 @@ async fn two_messages_in_one_data_frame_are_read_one_by_one() {
     request_continued(stream.next().await.expect("the headers are read"));
     forwarded(stream.next().await.expect("the body is read"));
     assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_trailer_envoy_keeps_is_refused_and_the_call_recorded_unsent() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    request_continued(stream.next().await.unwrap());
+    stream.send(&request_body_with(CALLER_BODY, false)).await;
+    forwarded(stream.next().await.unwrap());
+    // Envoy keeps `x-envoy` names from a processor. Named for removal
+    // under the audited `disallow_is_error`, Envoy would fail the call
+    // itself, with its bare `status_on_error` and the stream closed. The
+    // server refuses the call first, with the caller's own reply. Envoy
+    // holds a BUFFERED request until its trailers are answered, so nothing
+    // has gone upstream: the call is recorded unsent.
+    stream
+        .send(&request_trailers(&[
+            ("x-envoy-attempt-count", "1"),
+            ("authorization", "Bearer smuggled"),
+        ]))
+        .await;
+    assert_eq!(immediate_status(&stream.next().await.unwrap()), 400);
+    assert_eq!(stream.finish().await, 0);
+
+    assert!(eventually(|| harness.gateway.seen().settled.len() == 1).await);
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1, "the sent call is recorded");
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::NotSent);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_trailer_envoy_keeps_withholds_a_body_less_response_recorded_so() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    // `host` is never a processor's to remove. Gate 8 rules with the
+    // trailers in hand, so the response is withheld before the record.
+    stream
+        .send(&response_trailers(&[("host", "backend.internal")]))
+        .await;
+    assert_eq!(immediate_status(&stream.next().await.unwrap()), 403);
+    assert_eq!(stream.finish().await, 0);
+
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    assert!(sorted.outcomes[0].statement().response_withheld);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_trailer_envoy_keeps_after_the_release_withholds_the_response() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body_with(BACKEND_BODY, false)).await;
+    released(stream.next().await.unwrap(), BACKEND_BODY);
+    // Envoy holds the released body for the trailers' reply. Naming this
+    // trailer for removal would have Envoy fail the call with its bare
+    // 503; the server withholds the response itself, with the caller's
+    // reply.
+    stream
+        .send(&response_trailers(&[(
+            "x-envoy-upstream-service-time",
+            "3",
+        )]))
+        .await;
+    assert_eq!(immediate_status(&stream.next().await.unwrap()), 403);
+    assert_eq!(stream.finish().await, 0);
+
+    // The record came with the body's reply, as it must come before a
+    // release, and so before the trailers: it says released. The server's
+    // log line is the trace of the withhold.
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    assert!(!sorted.outcomes[0].statement().response_withheld);
     harness.stop().await;
 }
