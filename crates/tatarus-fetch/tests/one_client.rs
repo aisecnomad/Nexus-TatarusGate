@@ -35,6 +35,17 @@ const WATCHED: &[&str] = &[
     "to_socket_addrs",
     "client::conn",
     "client::legacy",
+    // The same interfaces imported in a group, `use hyper::client::{conn::http1}`
+    // or `use hyper_util::client::{legacy::Client}`.
+    "conn::http1",
+    "conn::http2",
+    "legacy::",
+    "HttpConnector",
+    // This crate's own resolver and dialer. Outside code cannot make the
+    // dialer connect, since it takes an address only the client makes, but
+    // a file that names either is one to read.
+    "SystemResolver",
+    "TcpDialer",
     "tokio_postgres",
 ];
 
@@ -46,8 +57,16 @@ const REVIEWED: &[(&str, &str)] = &[
         "the hardened client: HTTP/1.1 over the stream its sealed dialer returned",
     ),
     (
+        "tatarus-fetch/src/lib.rs",
+        "the hardened client: re-exports its resolver and dialer, and opens nothing",
+    ),
+    (
         "tatarus-fetch/src/net.rs",
         "the hardened client: its resolver, and the one dialer, which connects to a checked address",
+    ),
+    (
+        "tatarus-fetch/src/tests.rs",
+        "the hardened client's own tests: the system resolver on localhost and the dialer on a loopback listener",
     ),
     (
         "tatarus-net/src/client.rs",
@@ -71,22 +90,30 @@ const REVIEWED: &[(&str, &str)] = &[
     ),
 ];
 
-/// General HTTP client crates. Each brings its own connector, resolver,
-/// proxy handling and redirect policy, none of which the hardened client's
-/// checks reach.
+/// General HTTP client crates, and crates that bring a connector or a
+/// resolver of their own (gRPC, WebSocket and QUIC clients, DNS
+/// resolvers). None of them is reached by the hardened client's checks.
 const HTTP_CLIENT_CRATES: &[&str] = &[
     "attohttpc",
     "awc",
+    "async-tungstenite",
     "curl",
     "curl-sys",
+    "h3",
     "http-client",
     "hyper-proxy",
     "hyper-rustls",
     "hyper-tls",
+    "hickory-resolver",
     "isahc",
     "minreq",
+    "quinn",
     "reqwest",
     "surf",
+    "tokio-tungstenite",
+    "tonic",
+    "trust-dns-resolver",
+    "tungstenite",
     "ureq",
 ];
 
@@ -177,6 +204,16 @@ fn the_check_sees_a_dial_and_ignores_a_comment() {
     assert!(names_a_watched_interface(
         "    use hyper_util::client::legacy::Client;\n"
     ));
+    for grouped in [
+        "use hyper_util::client::{legacy::Client, legacy::connect::HttpConnector};",
+        "use hyper::client::{conn::http1};",
+        "use hyper::client::{conn::http2::Builder};",
+        "let connector = HttpConnector::new();",
+        "drop(tatarus_fetch::TcpDialer);",
+        "let addresses = tatarus_fetch::SystemResolver.resolve(host, 443).await?;",
+    ] {
+        assert!(names_a_watched_interface(grouped), "{grouped}");
+    }
     assert!(names_a_watched_interface(
         "/// docs\nfn f() { tokio::net::lookup_host(host) }"
     ));
@@ -186,25 +223,62 @@ fn the_check_sees_a_dial_and_ignores_a_comment() {
     assert!(!names_a_watched_interface("use tokio::net::TcpListener;"));
 }
 
+/// The names of the packages a lock file holds.
+fn locked_packages(lock: &str) -> BTreeSet<&str> {
+    lock.lines()
+        .filter_map(|line| line.strip_prefix("name = \""))
+        .filter_map(|rest| rest.strip_suffix('"'))
+        .collect()
+}
+
+/// The entries of [`HTTP_CLIENT_CRATES`] among `locked`.
+fn http_clients_in(locked: &BTreeSet<&str>) -> Vec<&'static str> {
+    HTTP_CLIENT_CRATES
+        .iter()
+        .copied()
+        .filter(|name| locked.contains(name))
+        .collect()
+}
+
 #[test]
 fn no_general_http_client_crate_is_in_the_lock_file() {
     let lock = fs::read_to_string(crates_dir().join("..").join("Cargo.lock")).unwrap();
-    let locked: BTreeSet<&str> = lock
-        .lines()
-        .filter_map(|line| line.strip_prefix("name = \""))
-        .filter_map(|rest| rest.strip_suffix('"'))
-        .collect();
+    let locked = locked_packages(&lock);
     assert!(locked.contains("tatarus-fetch"), "the lock file was read");
     assert!(locked.contains("hyper"));
 
-    let present: Vec<&&str> = HTTP_CLIENT_CRATES
-        .iter()
-        .filter(|name| locked.contains(**name))
-        .collect();
+    let present = http_clients_in(&locked);
     assert!(
         present.is_empty(),
         "the lock file holds a general HTTP client: {present:?}. It brings its own connector, \
          resolver, proxy handling and redirect policy. Outbound fetches go through tatarus-fetch \
          (MED-096)."
     );
+}
+
+/// Each kind of crate that brings its own connector or resolver is caught,
+/// named here apart from the list so that dropping one from it fails.
+#[test]
+fn the_lock_check_catches_each_kind_of_client() {
+    let kinds = [
+        "reqwest",
+        "ureq",
+        "tonic",
+        "tokio-tungstenite",
+        "tungstenite",
+        "quinn",
+        "h3",
+        "hickory-resolver",
+        "trust-dns-resolver",
+    ];
+    let lock: String = kinds
+        .iter()
+        .chain(&["hyper", "rustls", "tokio"])
+        .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n"))
+        .collect();
+    let mut caught = http_clients_in(&locked_packages(&lock));
+    caught.sort_unstable();
+    let mut expected = kinds.to_vec();
+    expected.sort_unstable();
+    assert_eq!(caught, expected);
 }

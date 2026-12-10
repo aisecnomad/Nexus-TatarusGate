@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 354 of 3,889 requirements have an entry (315 of 2,757 security-critical): 4 full and 350 partial, over 670 named tests.
+Branch `main`. 354 of 3,889 requirements have an entry (315 of 2,757 security-critical): 4 full and 350 partial, over 680 named tests.
 
 ## By section
 
@@ -2719,7 +2719,7 @@ Tests:
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** The crate `tatarus-fetch` is a client for outbound HTTPS fetches, and a test that runs with the workspace lists by file every source under `crates/*/src` that names an interface able to open a network connection, resolve a host name or drive HTTP from the client side. A file that is not on the reviewed list fails the test, and so does a general HTTP client crate in the lock file.
+**Shows.** The crate `tatarus-fetch` is a client for outbound HTTPS fetches, and a test that runs with the workspace lists by file every source under `crates/*/src` that names an interface able to open a network connection, resolve a host name or drive HTTP from the client side. A file that is not on the reviewed list fails the test, and so does a general HTTP client crate, or a gRPC, WebSocket, QUIC or DNS resolver crate, in the lock file. The dialer takes only an address the client has checked, so other code cannot make it connect. The client itself sends HTTP/1.1 only to a server that agreed to it in ALPN, resumes no TLS session, reads a response head of at most its bound, and reports a TLS failure in its own words, without the names in the certificate the server presented. Fetches of unlisted destinations have their own places, so they cannot hold every place a configured fetch needs, and system name lookups are bounded and give their place back when the operating system answers.
 
 **Does not show.** That any feature fetches through the client. No crate depends on `tatarus-fetch` yet, and the features that fetch are not listed by the specification (MED-Q16). The check reads source text, so a connection opened through a name it does not watch, a macro, a re-export or a file outside `crates/*/src` is not seen, and it does not run the server-side request forgery suite against a feature because there is none to run it against.
 
@@ -2727,13 +2727,20 @@ Tests:
 - `tatarus-fetch::one_client::every_file_that_can_open_a_connection_is_on_the_reviewed_list`
 - `tatarus-fetch::one_client::the_check_sees_a_dial_and_ignores_a_comment`
 - `tatarus-fetch::one_client::no_general_http_client_crate_is_in_the_lock_file`
+- `tatarus-fetch::one_client::the_lock_check_catches_each_kind_of_client`
 - `tatarus-fetch::lib::tests::the_request_carries_only_what_the_client_put_there`
+- `tatarus-fetch::lib::tests::a_server_that_agrees_to_no_protocol_is_refused`
+- `tatarus-fetch::lib::tests::no_session_is_resumed_from_one_fetch_to_the_next`
+- `tatarus-fetch::lib::tests::a_head_at_the_default_bound_is_read_and_one_byte_more_is_refused`
+- `tatarus-fetch::lib::tests::a_handshake_error_carries_nothing_the_server_sent`
+- `tatarus-fetch::lib::tests::unlisted_fetches_cannot_take_the_places_of_listed_ones`
+- `tatarus-fetch::lib::tests::the_system_resolver_gives_its_places_back`
 
 ### MED-097: The hardened client blocks private, link-local and cloud-metadata addresses
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** A fetch whose host resolves to 10.0.0.1, 192.168.1.1, 169.254.1.1, fe80::1, 169.254.169.254 or any other address that is not globally routable is refused, and the dialer is never asked for a connection. A server with a valid certificate stands at each address in the test, so only the address check stops the fetch. One such address anywhere in a reply refuses the whole reply.
+**Shows.** A fetch whose host resolves to 10.0.0.1, 192.168.1.1, 169.254.1.1, fe80::1, 169.254.169.254 or any other address that is not globally routable is refused, and the dialer is never asked for a connection. A server with a valid certificate stands at each address in the test, so only the address check stops the fetch. One such address anywhere in a reply refuses the whole reply. The documentation, benchmarking and 6to4 relay ranges are refused as well, and so are the platform services that answer on addresses a routing table calls public or that no range rule catches: the Azure WireServer at 168.63.129.16, 100.100.100.200, and the IPv6 metadata blocks `fd00:ec2::/32` and `fd20:ce::/32`, also when a host is listed.
 
 **Does not show.** The client against a real name server and a real TCP peer. The tests replace the resolver with a script and the dialer with an in-memory pipe, because the loopback address a local test server needs is one the client refuses by design. The system resolver and the TCP dialer are each tested alone.
 
@@ -2743,12 +2750,13 @@ Tests:
 - `tatarus-fetch::lib::tests::an_empty_or_oversized_reply_is_refused`
 - `tatarus-fetch::lib::tests::no_reply_holding_a_non_public_address_is_admitted_as_public`
 - `tatarus-fetch::lib::tests::the_system_resolver_returns_addresses_that_are_then_checked`
+- `tatarus-fetch::lib::tests::a_platform_service_on_a_public_address_is_refused`
 
 ### MED-098: The address block covers IPv4 addresses mapped into IPv6
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** A private or metadata IPv4 address carried inside IPv6 is refused before a connection, as a resolved address (mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`) and as a URL host (`[::ffff:10.0.0.1]`, `[::ffff:169.254.169.254]`), which the URL type does not read at all.
+**Shows.** A private or metadata IPv4 address carried inside IPv6 is refused before a connection, as a resolved address (mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`) and as a URL host (`[::ffff:10.0.0.1]`, `[::ffff:169.254.169.254]`), which the URL type does not read at all. 6to4 (`2002::/16`) and the IPv4-translated form `::ffff:0:a.b.c.d` are refused as forms a relay or a translator delivers to an IPv4 address.
 
 **Does not show.** As for MED-097, nothing runs against a real network stack.
 
@@ -2775,13 +2783,14 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A host the policy marks as listed is fetched at a private address, and the same fetch is refused once the listing is removed. The listing covers its own origin and no other. It does not lift the block on loopback, link-local, multicast or cloud metadata addresses, which is the reading this crate takes of MED-Q16.
+**Shows.** A host the policy marks as listed is fetched at a private address, and the same fetch is refused once the listing is removed. The listing covers its own origin and no other. It does not lift the block on loopback, link-local, multicast or cloud metadata addresses, which is the reading this crate takes of MED-Q16. What a listing admits is a list, not what is left after a block list: public addresses and the private ranges (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`). Special-purpose space, site-local, Teredo, 6to4 and the IPv4-translated form are refused for a listed host too.
 
 **Does not show.** The listing read from the Registry or from the platform floor. The policy is a value its caller builds, and nothing builds it from either source, so the two listings the verification names are one kind of entry here. The listing is keyed on the origin, not on the host alone.
 
 Tests:
 - `tatarus-fetch::lib::tests::a_listed_host_is_fetched_at_a_private_address_and_refused_once_unlisted`
 - `tatarus-fetch::lib::tests::a_listing_does_not_reach_loopback_link_local_or_metadata_addresses`
+- `tatarus-fetch::lib::tests::a_listing_admits_only_public_and_private_addresses`
 - `tatarus-fetch::lib::tests::a_listing_covers_its_own_origin_and_no_other`
 - `tatarus-fetch::lib::tests::no_listing_admits_a_loopback_link_local_or_metadata_address`
 - `tatarus-fetch::lib::tests::a_policy_refuses_a_destination_listed_twice`
@@ -4632,7 +4641,7 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** The fetch client part only. A fetch to a destination outside the allowed set (another host, another port on an allowed host, a subdomain, a look-alike suffix) is refused by the fetch client before a name is looked up or a connection opened, and a client with an empty policy fetches nothing.
+**Shows.** The fetch client part only. A fetch to a destination outside the allowed set (another host, another port on an allowed host, a subdomain, a look-alike suffix) is refused by the fetch client before a name is looked up or a connection opened, and a client with an empty policy fetches nothing. A policy that admits public destinations nobody listed admits them on port 443 only.
 
 **Does not show.** Sandbox pods, call handles and operation templates, which are other crates and branches. Nothing runs agent-written code, and no sandbox component holds or uses this client.
 
@@ -4640,6 +4649,7 @@ Tests:
 - `tatarus-fetch::lib::tests::a_destination_outside_the_allowed_set_is_refused_before_any_lookup`
 - `tatarus-fetch::lib::tests::an_empty_policy_fetches_nothing`
 - `tatarus-fetch::lib::tests::a_port_other_than_443_is_dialed_and_named_in_the_host_header`
+- `tatarus-fetch::lib::tests::an_unlisted_destination_is_fetched_on_port_443_only`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use rustls::client::Resumption;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::{ClientConfig, RootCertStore};
@@ -98,5 +99,10 @@ pub(crate) fn client_config(anchors: TrustAnchors) -> Result<Arc<ClientConfig>, 
         .with_root_certificates(anchors.roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    // No session is resumed. A resumed TLS 1.3 handshake does not check the
+    // certificate again, so a stored ticket would vouch for the server past
+    // the certificate's expiry, and it is state carried from one fetch to
+    // the next. Every connection is new in any case.
+    config.resumption = Resumption::disabled();
     Ok(Arc::new(config))
 }

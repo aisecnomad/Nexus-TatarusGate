@@ -21,9 +21,9 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
-use crate::net::{Dial, Resolve, SystemResolver, TcpDialer};
+use crate::net::{CheckedAddress, Dial, Resolve, SystemResolver, TcpDialer};
 use crate::policy::{AddressRule, FetchPolicy, Refusal, check_addresses};
-use crate::tls::{TrustAnchors, TrustError, client_config};
+use crate::tls::{ALPN_HTTP11, TrustAnchors, TrustError, client_config};
 use crate::url::FetchUrl;
 
 /// How many of a reply's addresses the client tries before it gives up.
@@ -54,6 +54,11 @@ pub struct FetchLimits {
     /// How many fetches may be in flight at once. A fetch over the bound is
     /// refused at once, not queued. Between one and
     /// [`Self::MAX_IN_FLIGHT`].
+    ///
+    /// The bound applies twice over: once to destinations the policy names
+    /// and once to those it does not. Fetches of URLs someone else chose,
+    /// held open by a server that answers slowly, cannot take the places of
+    /// the fetches the deployment configured, such as a key set.
     pub max_in_flight: usize,
 }
 
@@ -137,11 +142,30 @@ pub enum BuildError {
     Trust(#[from] TrustError),
 }
 
+/// Why a TLS handshake failed, in words that hold nothing the server sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum TlsFailure {
+    /// The server's certificate did not prove, under the configured trust
+    /// anchors, that it is the host the URL names: an unknown issuer, another
+    /// name, an expired certificate or one not issued for a server.
+    #[error("the server's certificate does not verify for the host")]
+    Certificate,
+    /// The server did not agree to HTTP/1.1.
+    #[error("the server did not agree to HTTP/1.1")]
+    Protocol,
+    /// The handshake broke off or the server sent what TLS 1.3 does not
+    /// allow.
+    #[error("the handshake failed ({0})")]
+    Handshake(io::ErrorKind),
+}
+
 /// Why a fetch produced no response.
 ///
-/// No variant carries bytes the server sent. The text of
-/// [`Tls`](Self::Tls) and [`Http`](Self::Http) comes from the TLS and HTTP
-/// libraries and describes the failure.
+/// No variant carries bytes the server sent, so an error can be logged as
+/// it stands. A TLS failure is named by [`TlsFailure`], not by the library's
+/// text, which quotes the names in the server's certificate. The text of
+/// [`Http`](Self::Http) comes from the HTTP library and describes the
+/// failure in its own words.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FetchError {
     /// The client refused the fetch and opened no connection.
@@ -163,7 +187,7 @@ pub enum FetchError {
     /// configured trust anchors, that it is the host the URL names; no
     /// request was sent.
     #[error("the TLS handshake failed: {0}")]
-    Tls(String),
+    Tls(TlsFailure),
     /// The exchange failed below the level of a response: the connection
     /// broke, or what came back was not HTTP/1.1.
     #[error("the HTTP exchange failed: {0}")]
@@ -259,6 +283,7 @@ pub struct FetchClient<R = SystemResolver, D = TcpDialer> {
     resolver: R,
     dialer: D,
     in_flight: Semaphore,
+    unlisted_in_flight: Semaphore,
 }
 
 impl FetchClient {
@@ -309,6 +334,7 @@ impl<R: Resolve, D: Dial> FetchClient<R, D> {
             resolver,
             dialer,
             in_flight: Semaphore::new(limits.max_in_flight),
+            unlisted_in_flight: Semaphore::new(limits.max_in_flight),
         })
     }
 
@@ -345,7 +371,12 @@ impl<R: Resolve, D: Dial> FetchClient<R, D> {
     pub async fn get(&self, url: &FetchUrl, accept: &str) -> Result<FetchResponse, FetchError> {
         let accept = HeaderValue::from_str(accept).map_err(|_| FetchError::Accept)?;
         let rule = self.policy.rule_for(url.origin())?;
-        let Ok(_in_flight) = self.in_flight.try_acquire() else {
+        let places = if self.policy.names(url.origin()) {
+            &self.in_flight
+        } else {
+            &self.unlisted_in_flight
+        };
+        let Ok(_in_flight) = places.try_acquire() else {
             return Err(FetchError::Busy);
         };
         timeout(self.limits.deadline, self.exchange(url, rule, accept))
@@ -370,13 +401,21 @@ impl<R: Resolve, D: Dial> FetchClient<R, D> {
         check_addresses(rule, &resolved)?;
         let (stream, connected_to) = self.connect(&resolved, origin.port()).await?;
 
+        // The origin parser admits DNS names only, so this conversion does
+        // not fail; if it did, nothing would have been sent.
         let server_name = ServerName::try_from(origin.host().to_owned())
-            .map_err(|error| FetchError::Tls(error.to_string()))?;
+            .map_err(|_| FetchError::Tls(TlsFailure::Certificate))?;
         let stream = self
             .tls
             .connect(server_name, stream)
             .await
-            .map_err(|error| FetchError::Tls(describe(&error)))?;
+            .map_err(|error| FetchError::Tls(tls_failure(&error)))?;
+        // rustls refuses a protocol the client did not offer, and accepts a
+        // server that names none. A server that did not agree to HTTP/1.1
+        // may be some other service holding a certificate for the name.
+        if stream.get_ref().1.alpn_protocol() != Some(ALPN_HTTP11) {
+            return Err(FetchError::Tls(TlsFailure::Protocol));
+        }
 
         let host = if origin.port() == 443 {
             origin.host().to_owned()
@@ -410,7 +449,8 @@ impl<R: Resolve, D: Dial> FetchClient<R, D> {
         let mut last = io::ErrorKind::NotConnected;
         for ip in checked.iter().take(MAX_CONNECT_ATTEMPTS) {
             let address = SocketAddr::new(*ip, port);
-            match timeout(self.limits.connect_timeout, self.dialer.dial(address)).await {
+            let dial = self.dialer.dial(CheckedAddress::after_check(address));
+            match timeout(self.limits.connect_timeout, dial).await {
                 Ok(Ok(stream)) => return Ok((stream, address)),
                 Ok(Err(error)) => last = error.kind(),
                 Err(_) => last = io::ErrorKind::TimedOut,
@@ -431,8 +471,12 @@ impl<R: Resolve, D: Dial> FetchClient<R, D> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        // `max_header_size` bounds the head exactly. `max_buf_size` alone
+        // is checked only before each read, and a read may fill the buffer
+        // well past it.
         let (mut sender, connection) = http1::Builder::new()
             .max_buf_size(self.limits.max_head_bytes)
+            .max_header_size(self.limits.max_head_bytes)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(|error| http_error(&error))?;
@@ -507,6 +551,24 @@ fn http_error(error: &hyper::Error) -> FetchError {
         FetchError::HeadTooLarge
     } else {
         FetchError::Http(describe(error))
+    }
+}
+
+/// Names a handshake failure without the library's text.
+fn tls_failure(error: &io::Error) -> TlsFailure {
+    let certificate = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|inner| {
+            matches!(
+                inner,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+            )
+        });
+    if certificate {
+        TlsFailure::Certificate
+    } else {
+        TlsFailure::Handshake(error.kind())
     }
 }
 

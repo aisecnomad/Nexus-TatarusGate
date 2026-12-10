@@ -21,8 +21,8 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
-use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{HandshakeKind, ServerConfig};
 use tatarus_egress::PinnedOrigin;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::Notify;
@@ -30,10 +30,10 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::net::Sealed;
 use crate::{
-    AddressRule, BuildError, Dial, FetchClient, FetchError, FetchLimits, FetchPolicy, FetchUrl,
-    LimitsError, MAX_CONNECT_ATTEMPTS, MAX_DESTINATIONS, MAX_RESOLVED_ADDRESSES, PolicyError,
-    Refusal, Resolve, TrustAnchors, TrustError, UnexpectedStatus, Unlisted, UrlError,
-    check_addresses,
+    AddressRule, BuildError, CheckedAddress, Dial, FetchClient, FetchError, FetchLimits,
+    FetchPolicy, FetchUrl, LimitsError, MAX_CONNECT_ATTEMPTS, MAX_DESTINATIONS,
+    MAX_RESOLVED_ADDRESSES, PolicyError, Refusal, Resolve, TlsFailure, TrustAnchors, TrustError,
+    UnexpectedStatus, Unlisted, UrlError, check_addresses,
 };
 use crate::{SystemResolver, TcpDialer};
 
@@ -126,6 +126,9 @@ struct NetState {
     servers: Mutex<BTreeMap<SocketAddr, Server>>,
     dialed: Mutex<Vec<SocketAddr>>,
     requests: Mutex<Vec<String>>,
+    /// For each completed handshake: the name the client asked for (SNI)
+    /// and whether the session was new or resumed.
+    handshakes: Mutex<Vec<(Option<String>, Option<HandshakeKind>)>>,
 }
 
 #[derive(Clone, Default)]
@@ -151,6 +154,12 @@ impl TestNet {
             .collect()
     }
 
+    /// The name the client asked for and the kind of each handshake that
+    /// completed, in order.
+    fn handshakes(&self) -> Vec<(Option<String>, Option<HandshakeKind>)> {
+        self.0.handshakes.lock().unwrap().clone()
+    }
+
     /// Every request head a server read, in order.
     fn requests(&self) -> Vec<String> {
         self.0.requests.lock().unwrap().clone()
@@ -168,7 +177,8 @@ impl Sealed for TestNet {}
 impl Dial for TestNet {
     type Stream = DuplexStream;
 
-    async fn dial(&self, address: SocketAddr) -> io::Result<DuplexStream> {
+    async fn dial(&self, address: CheckedAddress) -> io::Result<DuplexStream> {
+        let address = address.socket_addr();
         self.0.dialed.lock().unwrap().push(address);
         let server = self.0.servers.lock().unwrap().get(&address).cloned();
         match server {
@@ -196,6 +206,12 @@ async fn serve(server: Server, pipe: DuplexStream, state: Arc<NetState>) {
     let Ok(mut tls) = TlsAcceptor::from(config).accept(pipe).await else {
         return;
     };
+    let session = tls.get_ref().1;
+    let handshake = (
+        session.server_name().map(ToOwned::to_owned),
+        session.handshake_kind(),
+    );
+    state.handshakes.lock().unwrap().push(handshake);
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -381,6 +397,32 @@ async fn an_allowed_public_url_is_fetched_from_the_address_that_was_checked() {
     assert_eq!(response.into_ok_body().unwrap().as_ref(), br#"{"keys":[]}"#);
     assert_eq!(world.dns.asked(), [IDP]);
     assert_eq!(world.net.dialed(), [format!("{PUBLIC_A}:443")]);
+    // The server was asked, by name, to prove it is the host of the URL.
+    assert_eq!(
+        world.net.handshakes(),
+        [(Some(IDP.to_owned()), Some(HandshakeKind::Full))]
+    );
+}
+
+/// Every fetch makes a full handshake, so every fetch checks the
+/// certificate. A resumed session would not, and would carry state from one
+/// fetch to the next.
+#[tokio::test]
+async fn no_session_is_resumed_from_one_fetch_to_the_next() {
+    let world = World::with_idp(ok(b"{}"));
+    let client = world.client(idp_only());
+
+    for _ in 0..3 {
+        client.get(&url(IDP_URL), JSON).await.unwrap();
+    }
+
+    let kinds: Vec<_> = world
+        .net
+        .handshakes()
+        .into_iter()
+        .map(|(_, kind)| kind)
+        .collect();
+    assert_eq!(kinds, [Some(HandshakeKind::Full); 3]);
 }
 
 /// The request is these bytes and no others: nothing of the caller's but the
@@ -449,6 +491,35 @@ async fn a_port_other_than_443_is_dialed_and_named_in_the_host_header() {
 // ---------------------------------------------------------------------------
 // RMP-070: a destination outside the allowed set
 // ---------------------------------------------------------------------------
+
+/// A destination nobody listed is fetched on port 443 only, so a feature
+/// whose URLs someone else chooses cannot probe the ports of public hosts.
+#[tokio::test]
+async fn an_unlisted_destination_is_fetched_on_port_443_only() {
+    let world = World::with_idp(ok(b"{}"));
+    world.net.put(
+        &format!("{PUBLIC_A}:8443"),
+        Server::Answers(world.authority.server(IDP), ok(b"{}")),
+    );
+    let client = world.client(any_public());
+
+    for other_port in [
+        "https://idp.example.com:8443/",
+        "https://idp.example.com:22/",
+        "https://idp.example.com:6379/",
+    ] {
+        assert_eq!(
+            client.get(&url(other_port), JSON).await.unwrap_err(),
+            FetchError::Refused(Refusal::NotAllowed),
+            "{other_port}"
+        );
+    }
+    assert!(world.dns.asked().is_empty(), "nothing was looked up");
+    assert!(world.net.dialed().is_empty());
+
+    client.get(&url(IDP_URL), JSON).await.unwrap();
+    assert_eq!(world.net.dialed(), [format!("{PUBLIC_A}:443")]);
+}
 
 #[tokio::test]
 async fn a_destination_outside_the_allowed_set_is_refused_before_any_lookup() {
@@ -564,6 +635,20 @@ async fn assert_never_dialed(policy: FetchPolicy, addresses: &[&str], expected: 
 async fn private_link_local_and_metadata_addresses_are_refused_before_a_connection() {
     assert_never_dialed(idp_only(), NOT_PUBLIC, Refusal::NotPublic).await;
     assert_never_dialed(any_public(), NOT_PUBLIC, Refusal::NotPublic).await;
+}
+
+/// Azure's WireServer answers on a globally routable address, in each of
+/// the spellings that reach it.
+#[tokio::test]
+async fn a_platform_service_on_a_public_address_is_refused() {
+    let wire_server = &[
+        "168.63.129.16",
+        "::ffff:168.63.129.16",
+        "64:ff9b::168.63.129.16",
+    ];
+    assert_never_dialed(idp_only(), wire_server, Refusal::LocalOrMetadata).await;
+    assert_never_dialed(any_public(), wire_server, Refusal::LocalOrMetadata).await;
+    assert_never_dialed(idp_listed(), wire_server, Refusal::LocalOrMetadata).await;
 }
 
 #[tokio::test]
@@ -881,8 +966,50 @@ async fn a_listing_does_not_reach_loopback_link_local_or_metadata_addresses() {
             "::169.254.169.254",
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::1",
+            // The rest of the AWS platform block (`::23` is the EKS pod
+            // identity agent) and the Google Cloud metadata service.
+            "fd00:ec2::23",
+            "fd00:ec2::253",
+            "fd20:ce::254",
+            "::ffff:100.100.100.200",
         ],
         Refusal::LocalOrMetadata,
+    )
+    .await;
+}
+
+/// What a listing admits is a list: public addresses and the private
+/// ranges. Special-purpose space, and IPv4 addresses inside tunnel and
+/// translation forms the check cannot follow, are refused, so are blocks
+/// this crate has not heard of.
+#[tokio::test]
+async fn a_listing_admits_only_public_and_private_addresses() {
+    assert_never_dialed(
+        idp_listed(),
+        &[
+            // IETF protocol assignments, including `192.0.0.192`, which
+            // Oracle's classic cloud served metadata on.
+            "192.0.0.192",
+            "192.0.0.9",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            // 6to4 and Teredo carry an IPv4 address a relay delivers to.
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            // IPv4-translated (RFC 2765) is neither mapped nor in `::/96`.
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            // Site-local, deprecated, and the benchmarking and ORCHID blocks.
+            "fec0::1",
+            "2001:2::1",
+            "2001:20::1",
+            "2001:db8::1",
+        ],
+        Refusal::NotPrivate,
     )
     .await;
 }
@@ -1146,7 +1273,7 @@ async fn an_error_status_is_a_response_and_not_a_document() {
 // The server must prove who it is before anything is sent
 // ---------------------------------------------------------------------------
 
-async fn assert_handshake_fails(server: Arc<ServerConfig>, world: &World) {
+async fn handshake_failure(server: Arc<ServerConfig>, world: &World) -> TlsFailure {
     world.dns.answer(IDP, &[&[PUBLIC_A]]);
     world.net.put(
         &format!("{PUBLIC_A}:443"),
@@ -1156,8 +1283,18 @@ async fn assert_handshake_fails(server: Arc<ServerConfig>, world: &World) {
 
     let error = client.get(&url(IDP_URL), JSON).await.unwrap_err();
 
-    assert!(matches!(error, FetchError::Tls(_)), "{error:?}");
     assert!(world.net.requests().is_empty(), "no request was sent");
+    let FetchError::Tls(failure) = error else {
+        panic!("not a TLS failure: {error:?}");
+    };
+    failure
+}
+
+async fn assert_handshake_fails(server: Arc<ServerConfig>, world: &World) {
+    assert_eq!(
+        handshake_failure(server, world).await,
+        TlsFailure::Certificate
+    );
 }
 
 #[tokio::test]
@@ -1200,7 +1337,41 @@ async fn a_server_that_offers_only_another_protocol_is_refused() {
     let world = World::new();
     let mut config = (*world.authority.server(IDP)).clone();
     config.alpn_protocols = vec![b"h2".to_vec()];
-    assert_handshake_fails(Arc::new(config), &world).await;
+    assert!(matches!(
+        handshake_failure(Arc::new(config), &world).await,
+        TlsFailure::Handshake(_)
+    ));
+}
+
+/// A server that names no application protocol completes the handshake in
+/// rustls. It has not agreed to HTTP/1.1, and nothing is sent to it.
+#[tokio::test]
+async fn a_server_that_agrees_to_no_protocol_is_refused() {
+    let world = World::new();
+    let mut config = (*world.authority.server(IDP)).clone();
+    config.alpn_protocols = Vec::new();
+    assert_eq!(
+        handshake_failure(Arc::new(config), &world).await,
+        TlsFailure::Protocol
+    );
+}
+
+/// The error names the failure in its own words. The names in the server's
+/// certificate, which the TLS library quotes, do not reach the caller.
+#[tokio::test]
+async fn a_handshake_error_carries_nothing_the_server_sent() {
+    let world = World::new();
+    let named = world
+        .authority
+        .server("marker-zq9.injected-name.example.org");
+    let failure = handshake_failure(named, &world).await;
+    let error = FetchError::Tls(failure);
+
+    assert_eq!(failure, TlsFailure::Certificate);
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(!text.contains("marker"), "{text}");
+        assert!(!text.contains("injected"), "{text}");
+    }
 }
 
 #[test]
@@ -1372,6 +1543,34 @@ async fn a_response_head_over_the_bound_fails_the_fetch() {
 
 /// The client asks for no content coding and decodes none. A server that
 /// sends one anyway is refused, so nothing can expand past the body bound.
+/// The head bound is exact at the default too, where the read buffer can
+/// grow well past it in one read.
+#[tokio::test]
+async fn a_head_at_the_default_bound_is_read_and_one_byte_more_is_refused() {
+    let bound = FetchLimits::DEFAULT.max_head_bytes;
+    let head_of = |length: usize| {
+        let start = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nx-pad: ";
+        let end = "\r\n\r\n";
+        let pad = "p".repeat(length - start.len() - end.len());
+        format!("{start}{pad}{end}").into_bytes()
+    };
+    assert_eq!(head_of(bound).len(), bound);
+
+    let world = World::with_idp(head_of(bound));
+    let client = world.client(idp_only());
+    assert_eq!(
+        client.get(&url(IDP_URL), JSON).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let world = World::with_idp(head_of(bound + 1));
+    let client = world.client(idp_only());
+    assert_eq!(
+        client.get(&url(IDP_URL), JSON).await.unwrap_err(),
+        FetchError::HeadTooLarge
+    );
+}
+
 #[tokio::test]
 async fn a_body_with_a_content_coding_is_refused() {
     for coding in ["gzip", "br", "deflate", "identity, gzip", "GZIP"] {
@@ -1510,6 +1709,49 @@ async fn fetches_over_the_in_flight_bound_are_refused_and_the_place_is_returned(
         client.get(&target, JSON).await.unwrap().status(),
         StatusCode::OK
     );
+}
+
+/// Fetches of destinations nobody listed have places of their own. When a
+/// slow server holds all of them, a fetch the deployment configured still
+/// goes through, and the reverse.
+#[tokio::test]
+async fn unlisted_fetches_cannot_take_the_places_of_listed_ones() {
+    let world = World::with_idp(ok(b"listed"));
+    let release = Arc::new(Notify::new());
+    world.dns.answer("slow.example.net", &[&[PUBLIC_B]]);
+    world.net.put(
+        &format!("{PUBLIC_B}:443"),
+        Server::AnswersWhenReleased(
+            world.authority.server("slow.example.net"),
+            ok(b"slow"),
+            release.clone(),
+        ),
+    );
+    let policy = FetchPolicy::new(
+        [(origin("https://idp.example.com"), AddressRule::Public)],
+        Unlisted::Public,
+    )
+    .unwrap();
+    assert!(policy.names(&origin("https://idp.example.com")));
+    assert!(!policy.names(&origin("https://slow.example.net")));
+    let limits = FetchLimits {
+        max_in_flight: 1,
+        ..quick()
+    };
+    let client = world.client_with(policy, limits);
+    let slow = url("https://slow.example.net/doc");
+
+    let (held, others) = tokio::join!(client.get(&slow, JSON), async {
+        world.net.until_requests(1).await;
+        let second_unlisted = client.get(&slow, JSON).await;
+        let listed = client.get(&url(IDP_URL), JSON).await;
+        release.notify_one();
+        (second_unlisted, listed)
+    });
+
+    assert_eq!(held.unwrap().body().as_ref(), b"slow");
+    assert_eq!(others.0.unwrap_err(), FetchError::Busy);
+    assert_eq!(others.1.unwrap().body().as_ref(), b"listed");
 }
 
 #[tokio::test]
@@ -1667,7 +1909,13 @@ async fn a_path_that_looks_like_another_host_goes_to_the_host_of_the_url() {
 /// resolves, and to nothing the client would connect to.
 #[tokio::test]
 async fn the_system_resolver_returns_addresses_that_are_then_checked() {
-    let resolved = SystemResolver.resolve("localhost", 443).await.unwrap();
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(5),
+        SystemResolver.resolve("localhost", 443),
+    )
+    .await
+    .expect("a place was free")
+    .unwrap();
 
     assert!(!resolved.is_empty());
     assert!(resolved.iter().all(IpAddr::is_loopback), "{resolved:?}");
@@ -1681,6 +1929,22 @@ async fn the_system_resolver_returns_addresses_that_are_then_checked() {
     );
 }
 
+/// Each lookup gives its place back when the operating system answers, so
+/// more lookups than the bound, one after another, all complete.
+#[tokio::test]
+async fn the_system_resolver_gives_its_places_back() {
+    for _ in 0..=crate::MAX_SYSTEM_LOOKUPS + 8 {
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(5),
+            SystemResolver.resolve("localhost", 443),
+        )
+        .await
+        .expect("a place was free")
+        .unwrap();
+        assert!(!resolved.is_empty());
+    }
+}
+
 /// The TCP dialer connects to the socket address it is given: that address
 /// and that port, with no name involved.
 #[tokio::test]
@@ -1689,7 +1953,10 @@ async fn the_tcp_dialer_connects_to_the_address_it_is_given() {
     let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
 
-    let stream = TcpDialer.dial(address).await.unwrap();
+    let stream = TcpDialer
+        .dial(CheckedAddress::after_check(address))
+        .await
+        .unwrap();
     let (_accepted, from) = listener.accept().await.unwrap();
 
     assert_eq!(stream.peer_addr().unwrap(), address);
@@ -1700,7 +1967,12 @@ async fn the_tcp_dialer_connects_to_the_address_it_is_given() {
     // instead of trying anything else.
     drop(listener);
     drop(stream);
-    assert!(TcpDialer.dial(address).await.is_err());
+    assert!(
+        TcpDialer
+            .dial(CheckedAddress::after_check(address))
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1719,17 +1991,31 @@ fn not_public_v4() -> impl Strategy<Value = [u8; 4]> {
         any::<[u8; 2]>().prop_map(|[c, d]| [169, 254, c, d]),
         (64_u8..=127, any::<[u8; 2]>()).prop_map(|(b, [c, d])| [100, b, c, d]),
         (224_u8..=255, any::<[u8; 3]>()).prop_map(|(a, [b, c, d])| [a, b, c, d]),
+        // IETF protocol assignments, the documentation networks, the old
+        // 6to4 relays and the benchmarking block.
+        any::<u8>().prop_map(|d| [192, 0, 0, d]),
+        any::<u8>().prop_map(|d| [192, 0, 2, d]),
+        any::<u8>().prop_map(|d| [192, 88, 99, d]),
+        (18_u8..=19, any::<[u8; 2]>()).prop_map(|(b, [c, d])| [198, b, c, d]),
+        any::<u8>().prop_map(|d| [198, 51, 100, d]),
+        any::<u8>().prop_map(|d| [203, 0, 113, d]),
     ]
 }
 
-/// The ways one IPv4 address can be handed to a connect call.
-fn spellings([a, b, c, d]: [u8; 4]) -> [IpAddr; 4] {
+/// The ways one IPv4 address can be handed to a connect call. The first
+/// four are forms the address check reads through; the last two are tunnel
+/// and translation forms it refuses whole.
+fn spellings([a, b, c, d]: [u8; 4]) -> [IpAddr; 6] {
     let v4 = format!("{a}.{b}.{c}.{d}");
     [
         v4.parse().unwrap(),
         format!("::ffff:{v4}").parse().unwrap(),
         format!("::{v4}").parse().unwrap(),
         format!("64:ff9b::{v4}").parse().unwrap(),
+        format!("2002:{a:02x}{b:02x}:{c:02x}{d:02x}::1")
+            .parse()
+            .unwrap(),
+        format!("::ffff:0:{v4}").parse().unwrap(),
     ]
 }
 
@@ -1742,7 +2028,7 @@ proptest! {
     #[test]
     fn no_reply_holding_a_non_public_address_is_admitted_as_public(
         bad in not_public_v4(),
-        spelling in 0_usize..4,
+        spelling in 0_usize..6,
         position in 0_usize..4,
         public_count in 0_usize..=3,
     ) {
@@ -1763,7 +2049,7 @@ proptest! {
     fn no_listing_admits_a_loopback_link_local_or_metadata_address(
         block in prop_oneof![Just(127_u8), Just(0_u8), Just(169_u8)],
         rest in any::<[u8; 3]>(),
-        spelling in 0_usize..4,
+        spelling in 0_usize..6,
         private_first in any::<bool>(),
     ) {
         let bad = if block == 169 {
@@ -1774,11 +2060,11 @@ proptest! {
         let private: IpAddr = "10.1.2.3".parse().unwrap();
         let bad = spellings(bad)[spelling];
         let reply = if private_first { vec![private, bad] } else { vec![bad, private] };
+        // A form the check reads through is refused for what it carries; a
+        // tunnel form is refused for being one.
+        let refusal = if spelling < 4 { Refusal::LocalOrMetadata } else { Refusal::NotPrivate };
 
-        prop_assert_eq!(
-            check_addresses(AddressRule::Listed, &reply),
-            Err(Refusal::LocalOrMetadata)
-        );
+        prop_assert_eq!(check_addresses(AddressRule::Listed, &reply), Err(refusal));
         prop_assert_eq!(check_addresses(AddressRule::Listed, &[private]), Ok(()));
     }
 
