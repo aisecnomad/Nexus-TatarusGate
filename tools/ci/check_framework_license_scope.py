@@ -20,6 +20,7 @@ MANIFEST_GRANTS = {
     "sdk/python/adk_tests/requirements.txt": {"certifi"},
     "sdk/python/crewai_tests/requirements.txt": {"certifi"},
 }
+PENDING_MPL = {"tqdm"}
 APPROVED = {
     "certifi": (
         "2026.11.20",
@@ -57,6 +58,8 @@ def check_changes(raw: str) -> None:
         if change["change_type"] == "removed":
             continue
         name = re.sub(r"[-_.]+", "-", change["name"].lower())
+        if name in PENDING_MPL:
+            raise ValueError("mixed-license package requires a maintainer grant")
         # Check names as well as PURLs: no alternate spelling or inconsistent
         # API metadata may evade the scope guard while matching the action.
         purl_name = change["package_url"].split("@", 1)[0]
@@ -118,6 +121,7 @@ def main() -> int:
     try:
         check_changes(os.environ.get("DEPENDENCY_CHANGES", ""))
         check_lock(Path(__file__).resolve().parents[2])
+        check_pending_licenses(Path(__file__).resolve().parents[2])
     except (ValueError, OSError, RecursionError):
         # Do not echo untrusted dependency metadata as workflow commands.
         print(
@@ -129,6 +133,15 @@ def main() -> int:
         "Exact-version MPL exceptions are confined to isolated framework CI manifests."
     )
     return 0
+
+
+def check_pending_licenses(root: Path) -> None:
+    """Do not let incomplete upstream license classification bypass the grant."""
+    for manifest in MANIFEST_GRANTS:
+        for line in (root / manifest).read_text(encoding="utf-8").splitlines():
+            name = re.sub(r"[-_.]+", "-", line.split("==", 1)[0].lower())
+            if name in PENDING_MPL:
+                raise ValueError("mixed-license package requires a maintainer grant")
 
 
 if __name__ == "__main__":

@@ -91,6 +91,24 @@ class FrameworkLicenseScope(unittest.TestCase):
             scope.check_changes(json.dumps([change("orjson", manifest=manifest)]))
         self.assertNotIn("tqdm", scope.APPROVED)
 
+    def test_mixed_license_is_blocked_even_if_the_upstream_report_omits_it(self):
+        with self.assertRaises(ValueError):
+            scope.check_changes(
+                json.dumps(
+                    [
+                        change(
+                            name="tqdm",
+                            version="4.70.1",
+                            package_url="pkg:pypi/tqdm@4.70.1",
+                            manifest="sdk/python/crewai_tests/requirements.txt",
+                        )
+                    ]
+                )
+            )
+        scope.check_changes("[]")
+        with self.assertRaises(ValueError):
+            scope.check_pending_licenses(ROOT)
+
     def test_malformed_missing_or_truncated_action_output_fails_closed(self):
         for raw in ("", "null", "{}", "[", "[{}]", "[1]", "[]" + " " * 1_048_576):
             with self.subTest(raw=raw[:30]), self.assertRaises(ValueError):
