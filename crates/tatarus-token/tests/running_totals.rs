@@ -648,6 +648,25 @@ impl World {
         ports: &mut Ports<'_>,
         now: UnixMillis,
     ) -> Result<Issued, MintError> {
+        self.exchange_under(
+            parent, caller, resource, scope, limits, spend, None, ports, now,
+        )
+    }
+
+    /// `exchange_with`, carrying `approval` as the Token Service verified it.
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_under(
+        &self,
+        parent: &VerifiedToken,
+        caller: &Caller,
+        resource: &str,
+        scope: &str,
+        limits: &[Limit],
+        spend: Option<Spend<'_>>,
+        approval: Option<Sha256Digest>,
+        ports: &mut Ports<'_>,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
         let request = ExchangeRequest {
             resources: vec![resource.to_owned()],
             scope: Some(scope.to_owned()),
@@ -663,6 +682,7 @@ impl World {
             target: self.registry.get(&uri(resource)).map(|(_, target)| target),
             taint: TaintView::Known(TaintFlags::CLEAN),
             revoked: false,
+            approval,
             limits,
             spend,
         };
@@ -698,6 +718,7 @@ impl World {
             target: uri(ERP),
             request: sha256(request),
             high_impact: true,
+            approval: None,
             call_deadline: now.plus(Duration::from_secs(30)),
         }
     }
@@ -1314,6 +1335,7 @@ fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
         target: Some(&world.registry[&uri(ERP)].1),
         taint: TaintView::Known(TaintFlags::CLEAN),
         revoked: false,
+        approval: None,
         limits: &limits,
         spend: Some(Spend {
             operation: &op(1),
@@ -1798,6 +1820,14 @@ fn an_intent_for_another_call_is_refused_before_any_other_read() {
             },
             IntentField::Request,
         ),
+        // An approval the mint did not verify.
+        (
+            Intent {
+                approval: Some(sha256(b"an approval the Token Service never saw")),
+                ..written.clone()
+            },
+            IntentField::Approval,
+        ),
         (
             Intent {
                 high_impact: false,
@@ -1873,6 +1903,93 @@ fn an_intent_for_another_call_is_refused_before_any_other_read() {
             NOW,
         )
         .unwrap();
+}
+
+#[test]
+fn a_call_under_an_approval_is_minted_only_against_an_intent_written_under_the_same() {
+    let world = World::new();
+    let limits = [per_user()];
+    let operation = op(1);
+    let bytes = payment(600);
+    let spend = Spend {
+        operation: &operation,
+        amount: 600,
+        request: sha256(&bytes),
+    };
+    let h = sha256(b"the approval the Token Service verified for this call");
+    let written = Intent {
+        approval: Some(h),
+        ..world.intent(ALICE_1, Agent::Coordinator, &operation, &bytes, NOW)
+    };
+    let (parent, caller) = world.party(ALICE_1, Agent::Coordinator);
+
+    // The intent names the approval, and the mint carries the same: the call
+    // is minted, and the signed token and the mint log both carry `H`.
+    world.write(written.clone());
+    let mut ports = world.ports();
+    let issued = world
+        .exchange_under(
+            parent,
+            &caller,
+            ERP,
+            "ledger:write",
+            &limits,
+            Some(spend),
+            Some(h),
+            &mut ports,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!((ports.intent_reads, ports.commits), (1, 1));
+    assert_eq!(issued.claims.approval, Some(h));
+    let token = verify(&issued.token, &pinned(), NOW).unwrap();
+    assert_eq!(token.claims().approval, Some(h));
+    let (logged, reserved) = world.state().log.last().cloned().unwrap();
+    assert_eq!(logged.approval, Some(h));
+    assert_eq!(reserved, Some((operation.clone(), 600, sha256(&bytes))));
+
+    // An intent written under no approval, or under another, is not minted
+    // for with this one: the intent and the token would name different
+    // approvals. Nothing else is read and nothing is written.
+    let operation = op(2);
+    let spend = Spend {
+        operation: &operation,
+        ..spend
+    };
+    let written = world.intent(ALICE_1, Agent::Coordinator, &operation, &bytes, NOW);
+    let before = world.state();
+    for intent in [
+        written.clone(),
+        Intent {
+            approval: Some(sha256(b"an approval for another call")),
+            ..written.clone()
+        },
+    ] {
+        world.wal.lock().unwrap().clear();
+        world.write(intent.clone());
+        let mut ports = world.ports();
+        let error = world
+            .exchange_under(
+                parent,
+                &caller,
+                ERP,
+                "ledger:write",
+                &limits,
+                Some(spend),
+                Some(h),
+                &mut ports,
+                NOW,
+            )
+            .unwrap_err();
+        refused_for_its_intent(error, MintError::IntentMismatch(IntentField::Approval));
+        assert_eq!(
+            (ports.reads, ports.totals_reads, ports.commits),
+            (0, 0, 0),
+            "{:?}",
+            intent.approval
+        );
+        assert_eq!(world.state(), before);
+    }
 }
 
 #[test]
