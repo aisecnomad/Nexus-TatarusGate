@@ -228,7 +228,9 @@ pub enum RecordedOutcome {
     Hold,
     /// Call was refused due to identity budget or tree call cap (HTTP 429).
     BudgetExhausted,
-    /// External advisor failed closed (HTTP 503).
+    /// A dependency failed closed (HTTP 503): the external advisor, or the budget ledger,
+    /// which could not mint a reservation handle (`TG-AUD-094`) or, while Valkey is down,
+    /// does not know the cluster size (`DEP-154`).
     Outage,
 }
 
@@ -254,13 +256,31 @@ pub struct EngineDecisionRecord {
 /// Carries the unforgeable [`Permit`] from `tatarus-policy` alongside the
 /// canonical validated [`DecisionInput`] so downstream dispatchers can verify
 /// `permit.covers(&decision_input)` immediately before forwarding.
+///
+/// It also carries the call's budget reservation and its [`owner`](Self::owner), the key
+/// the Engine reserved it under. Every later use of the reservation states that owner
+/// (`TG-AUD-094`), so keep `owner` with `reservation` and `operation` until the call is
+/// settled, released or closed.
 pub struct EngineAllowed {
     /// Unforgeable Cedar permit proving evaluation succeeded for `decision_input`.
     pub permit: Permit,
     /// Exact validated & typed [`DecisionInput`] covered by `permit`.
     pub decision_input: DecisionInput,
-    /// Active budget reservation to settle at Gate 8 (`MED-167`) or release if unsent (`LIFE-147`).
+    /// Random handle of the call's budget reservation (`TG-AUD-094`): settle it at Gate 8
+    /// (`MED-167`), or release it if the call is not sent (`LIFE-147`), stating
+    /// [`Self::owner`].
     pub reservation: Reservation,
+    /// The [`BudgetKey`] the Engine reserved the call under, built from the request as
+    /// `(tenant_id, sub, pod)`. Pass this value unchanged as the `owner` of
+    /// [`DecisionEngine::settle_call`], [`DecisionEngine::release_rejected_call`],
+    /// [`DecisionEngine::close_operation`] and [`DecisionEngine::check_stream_usage`]; do
+    /// not rebuild it. A key that differs in any field, the pod included (`pod: None` for
+    /// a call made from a pod, say), is answered exactly as a reservation or operation
+    /// that is not open, and the reservation stays held: the ledger has no reservation
+    /// expiry. A path that settles the call out of band must keep this value with the
+    /// operation, because the PEP's `Orphan` and `Refused` and the dispatch record's
+    /// `IntentFacts` do not carry it.
+    pub owner: BudgetKey,
     /// Operation ID for the allowed call.
     pub operation: OperationId,
     /// Resolved PEP target.
@@ -289,7 +309,11 @@ pub enum EngineDecision {
         /// Optional ticket ID for PEP `Pending` replies.
         ticket: Option<TicketId>,
     },
-    /// Call exceeded identity budget or tree call cap (HTTP `429` + `Retry-After`, `LIFE-199`).
+    /// Gate 5c refused the budget reservation. A spent identity budget or tree call cap is
+    /// HTTP `429` + `Retry-After` (`LIFE-199`); a reservation handle that could not be
+    /// minted, or an unknown cluster size while Valkey is down, is HTTP `503` +
+    /// `Retry-After` (`TG-AUD-094`, `DEP-154`). `detail` says which, and
+    /// [`BudgetDenyReason::reason`] is the refusal's reason.
     BudgetDenied {
         /// Canonical refusal with `Retry-After`.
         refusal: Refusal,
@@ -353,7 +377,8 @@ impl EvaluationOutput {
 pub struct DecisionEngine {
     policy_store: PolicyStore,
     budgets: BudgetLedger,
-    open_operations: BTreeMap<OperationId, Reservation>,
+    /// Each open operation's reservation and the key it was reserved under, its owner.
+    open_operations: BTreeMap<OperationId, (Reservation, BudgetKey)>,
 }
 
 impl DecisionEngine {
@@ -688,10 +713,11 @@ impl DecisionEngine {
         ) {
             Ok(r) => r,
             Err(detail) => {
-                let reason = match detail {
-                    BudgetDenyReason::IdentityBudgetExhausted { .. } => Reason::BudgetExhausted,
-                    BudgetDenyReason::TxnCallCapExhausted { .. } => Reason::CallBudgetExhausted,
-                };
+                // `BudgetDenyReason` maps each case: a spent limit is a 429 recorded as
+                // budget exhaustion, a handle that could not be minted or an unknown
+                // cluster size a 503 recorded as an outage (`TG-AUD-094`, `DEP-154`).
+                let reason = detail.reason();
+                let outcome = detail.recorded_outcome();
                 let refusal = Refusal::new(reason, Stage::Authorize)
                     .with_trace(req.trace_id.clone())
                     .with_retry_after_secs(detail.retry_after_secs());
@@ -701,7 +727,7 @@ impl DecisionEngine {
                         tenant_id: req.tenant_id.to_owned(),
                         action_classes,
                         effect,
-                        outcome: RecordedOutcome::BudgetExhausted,
+                        outcome,
                         input_digest: Some(input_digest),
                         policy_eval_micros,
                     },
@@ -711,7 +737,7 @@ impl DecisionEngine {
 
         // 5. Final Permit coverage sanity check before returning `Allow`.
         if !permit.covers(&decision_input) {
-            let _ = self.budgets.release(reservation);
+            let _ = self.budgets.release(&bkey, reservation);
             let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
                 .with_trace(req.trace_id.clone());
             return EvaluationOutput {
@@ -731,13 +757,14 @@ impl DecisionEngine {
         }
 
         self.open_operations
-            .insert(req.operation_id.clone(), reservation);
+            .insert(req.operation_id.clone(), (reservation, bkey.clone()));
 
         EvaluationOutput {
             decision: EngineDecision::Allow(Box::new(EngineAllowed {
                 permit,
                 decision_input,
                 reservation,
+                owner: bkey,
                 operation: req.operation_id.clone(),
                 target: verified_target,
             })),
@@ -753,24 +780,44 @@ impl DecisionEngine {
     }
 
     /// Gate 8 settlement of exact call usage (`MED-167`).
-    pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
-        let ok = self.budgets.settle(reservation, actual_units);
+    ///
+    /// `owner` is the [`BudgetKey`] the call was reserved under: pass
+    /// [`EngineAllowed::owner`] unchanged. The ledger settles the reservation only for
+    /// that key (`TG-AUD-094`). For a handle that is not live, or one presented with
+    /// another key, this returns `false` and changes nothing, the two cases alike, and the
+    /// owner's operation stays open. A wrong key is not reported as such and nothing
+    /// expires the reservation, so a caller that rebuilds the key, rather than echo it,
+    /// can leave the units held for the life of the ledger.
+    pub fn settle_call(
+        &mut self,
+        owner: &BudgetKey,
+        reservation: Reservation,
+        actual_units: u64,
+    ) -> bool {
+        let ok = self.budgets.settle(owner, reservation, actual_units);
         self.forget_dead_operations(reservation);
         ok
     }
 
     /// Releases a budget reservation when a call is rejected or never dispatched (`LIFE-147`).
-    pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
-        self.open_operations.retain(|_, &mut r| r != reservation);
-        self.budgets.release(reservation)
+    ///
+    /// `owner` is [`EngineAllowed::owner`], as for [`Self::settle_call`]; another key gets
+    /// `false`, exactly as a handle that is not live, changes nothing, and leaves the
+    /// units held (`TG-AUD-094`).
+    pub fn release_rejected_call(&mut self, owner: &BudgetKey, reservation: Reservation) -> bool {
+        let ok = self.budgets.release(owner, reservation);
+        self.forget_dead_operations(reservation);
+        ok
     }
 
     /// Drops the operation mapping of `reservation` once the ledger no longer holds it,
     /// whether it settled within the cap, settled over it, or was released. A refused
-    /// settlement leaves the reservation live, so its mapping stays.
+    /// settlement leaves the reservation live, so its mapping stays. So does a refusal for
+    /// another owner: liveness is asked whoever owns the handle, so a caller with someone
+    /// else's handle cannot close the owner's operation (`TG-AUD-094`).
     fn forget_dead_operations(&mut self, reservation: Reservation) {
-        if self.budgets.reserved_units(reservation).is_none() {
-            self.open_operations.retain(|_, &mut r| r != reservation);
+        if !self.budgets.is_live(reservation) {
+            self.open_operations.retain(|_, (r, _)| *r != reservation);
         }
     }
 
@@ -795,46 +842,64 @@ impl DecisionEngine {
     /// open. Returns `false` when the operation is not open, and also when the ledger
     /// refuses a settlement (zero units on a non-zero reservation). A refused settlement
     /// leaves the reservation live, so the operation stays open and can be closed again.
-    /// To tell the two `false` cases apart, check `budgets().reserved_units(reservation)`:
-    /// it is `Some` only while the operation is still open.
+    /// To tell the two `false` cases apart, check
+    /// `budgets().reserved_units(owner, reservation)`: it is `Some` only while the
+    /// operation is still open.
+    ///
+    /// `owner` is [`EngineAllowed::owner`], the key the Engine recorded when it opened the
+    /// operation (`TG-AUD-094`). For any other key this returns `false` and changes
+    /// nothing, exactly as for an operation that is not open: the operation stays open
+    /// for its owner, and its units stay held until that key closes it.
     pub fn close_operation(
         &mut self,
+        owner: &BudgetKey,
         operation: &OperationId,
         outcome: Outcome,
         actual_units: Option<u64>,
     ) -> bool {
-        if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
-            return self.open_operations.contains_key(operation);
-        }
-        let Some(reservation) = self.open_operations.get(operation).copied() else {
+        let Some((reservation, opened_by)) = self.open_operations.get(operation) else {
             return false;
         };
+        // Only the key the operation was opened for may close it; from here the ledger is
+        // asked for that recorded key.
+        if opened_by != owner {
+            return false;
+        }
+        let reservation = *reservation;
+        if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
+            return self.budgets.is_live(reservation);
+        }
         let ok = match outcome {
-            Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
+            Outcome::NotSent | Outcome::Rejected => self.budgets.release(opened_by, reservation),
             Outcome::Committed | Outcome::Unknown => {
                 let units = actual_units
-                    .or_else(|| self.budgets.reserved_units(reservation))
+                    .or_else(|| self.budgets.reserved_units(opened_by, reservation))
                     .unwrap_or(0);
-                self.budgets.settle(reservation, units)
+                self.budgets.settle(opened_by, reservation, units)
             }
         };
         // The key is known here, so the mapping goes by key once the ledger no longer
         // holds the reservation; a refused settlement leaves both in place.
-        if self.budgets.reserved_units(reservation).is_none() {
+        if !self.budgets.is_live(reservation) {
             self.open_operations.remove(operation);
         }
         ok
     }
 
     /// Checks a streaming response's cumulative usage against remaining budget (`MED-166`).
+    ///
+    /// `owner` is [`EngineAllowed::owner`], as for [`Self::settle_call`]. A handle that is
+    /// not live, or one presented with another key, is cut with `cap: 0`, the two cases
+    /// alike (`TG-AUD-094`).
     #[must_use]
     pub fn check_stream_usage(
         &self,
+        owner: &BudgetKey,
         reservation: Reservation,
         cumulative_units: u64,
         outage: OutageShare,
     ) -> StreamBudgetVerdict {
         self.budgets
-            .check_stream_usage(reservation, cumulative_units, outage)
+            .check_stream_usage(owner, reservation, cumulative_units, outage)
     }
 }

@@ -4683,8 +4683,16 @@ evidence:
   tests:
   - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
   - tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap
+  - tatarus-engine::reservation_handles::an_unknown_cluster_size_while_degraded_admits_nothing
+  - tatarus-engine::reservation_handles::an_unknown_cluster_size_is_a_zero_share_of_any_cap
+  - tatarus-engine::reservation_handles::an_unknown_cluster_size_is_refused_as_such_even_where_a_limit_is_spent
+  - tatarus-engine::reservation_handles::an_unknown_cluster_size_while_degraded_is_an_outage_and_not_a_spent_call_budget
   shows: OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across
-    all cluster nodes never exceeds the global cap.
+    all cluster nodes never exceeds the global cap. A node that does not know the cluster size
+    (`cluster_nodes = 0`) gets a share of 0 while Valkey is down, instead of taking the whole cap
+    as a one-node cluster would, and refuses every reservation before any limit is checked. The
+    refusal is an outage (`ClusterSizeUnknown`, HTTP 503, Retry-After 1, recorded as `Outage`),
+    not a spent call budget (`T-022a`).
   not_shown: Live Valkey outage detection and multi-node cluster integration test.
 - requirement: DEP-165
   covers: partial

@@ -1,17 +1,20 @@
-//! Identity-keyed, multi-tenant budgets with reservation/settlement, streaming
-//! budget cut, Valkey outage per-node cap shares, and asymmetric state signing
-//! authority (`RMP-053`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`,
-//! `DEP-031`, `DEP-154`, `DEP-246`, `KEY-101`, `KEY-102`, `KEY-106`,
-//! `KEY-114`, `THR-176`).
+//! Identity-keyed, multi-tenant budgets with reservation/settlement through random,
+//! owner-bound reservation handles, streaming budget cut, Valkey outage per-node cap
+//! shares, and asymmetric state signing authority (`RMP-053`, `LIFE-147`, `LIFE-199`,
+//! `MED-166`, `MED-167`, `DEP-031`, `DEP-154`, `DEP-246`, `KEY-101`, `KEY-102`,
+//! `KEY-106`, `KEY-114`, `THR-176`, `TG-AUD-094`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{KeyId, PodUid, Sha256Digest, Subject, Txn, UnixMillis};
-use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields, sha256};
+use tatarus_core::{KeyId, PodUid, Reason, Sha256Digest, Subject, Txn, UnixMillis};
+use tatarus_crypto::random::random_array;
+use tatarus_crypto::{PublicKey, RandomError, SignError, Signer, frame_fields, sha256};
 use tatarus_pep::Reservation;
 use thiserror::Error;
+
+use crate::engine::RecordedOutcome;
 
 /// Default maximum calls a single delegation tree (`Txn`) may make (`DEP-246`).
 pub const DEFAULT_TXN_CALL_CAP: u64 = 200;
@@ -71,7 +74,10 @@ impl Default for BudgetPolicy {
 pub struct OutageShare {
     /// Whether the Valkey security instance is currently degraded/unreachable.
     pub valkey_down: bool,
-    /// Total active nodes sharing the global cap (`>= 1`).
+    /// Total active nodes sharing the global cap. `0` means this node does not know the
+    /// cluster size: while `valkey_down`, [`BudgetLedger::reserve`] refuses every
+    /// reservation as [`BudgetDenyReason::ClusterSizeUnknown`], and the share is `0`
+    /// (see [`Self::effective_cap`]). Ignored while connected.
     pub cluster_nodes: u64,
 }
 
@@ -84,24 +90,35 @@ impl OutageShare {
 
     /// Computes this node's safe cap share (`DEP-154`): integer floor division
     /// ensures `per_node_share * cluster_nodes <= global_cap`.
+    ///
+    /// While `valkey_down`, an unknown cluster size (`cluster_nodes == 0`) gives a share
+    /// of `0`. A size that is not known cannot be shared safely: every node that took the
+    /// whole cap, as one that counted itself the only node would, could spend it again,
+    /// so `N` such nodes together could spend `N` times the cap. Refusing until the size
+    /// is known fails closed. [`BudgetLedger::reserve`] refuses such a reservation as
+    /// [`BudgetDenyReason::ClusterSizeUnknown`] before it asks for any share; this share
+    /// of `0` stays as a second line, and is what cuts a stream metered on such a node.
+    /// Connected mode returns `global_cap` whatever the size.
     #[must_use]
     pub const fn effective_cap(self, global_cap: u64) -> u64 {
         if !self.valkey_down {
             return global_cap;
         }
-        let nodes = if self.cluster_nodes == 0 {
-            1
-        } else {
-            self.cluster_nodes
-        };
-        match global_cap.checked_div(nodes) {
+        // `checked_div` is `None` exactly when `cluster_nodes == 0`.
+        match global_cap.checked_div(self.cluster_nodes) {
             Some(share) => share,
             None => 0,
         }
     }
 }
 
-/// Reason a budget reservation was refused (`LIFE-199`: HTTP `429` + `Retry-After`).
+/// Reason a budget reservation was refused.
+///
+/// A spent budget or call cap is a limit: HTTP `429` + `Retry-After` (`LIFE-199`). A
+/// reservation handle that could not be minted (`TG-AUD-094`), or a cluster size that is
+/// not known while Valkey is down (`DEP-154`), is an outage: HTTP `503` + `Retry-After`.
+/// [`Self::reason`] gives the caller-facing [`Reason`] for each, and
+/// [`Self::recorded_outcome`] the [`RecordedOutcome`] of its audit record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetDenyReason {
     /// Identity's unit budget is exhausted (`RMP-053`).
@@ -114,16 +131,64 @@ pub enum BudgetDenyReason {
         /// Suggested `Retry-After` delay in seconds (`>= 1`, `LIFE-199`).
         retry_after_secs: u32,
     },
+    /// No unpredictable reservation handle could be minted (`TG-AUD-094`): the random
+    /// source failed, or every one of the bounded draws was zero or a live handle, which a
+    /// working source does not produce. The budget checks had passed; nothing was
+    /// reserved and nothing was counted. Reported as [`Reason::DependencyUnavailable`]
+    /// (HTTP `503`, retry after one second), never as a spent budget: the caller did
+    /// nothing to cause it and a retry may succeed, while a refusal would tell it not to
+    /// retry and a `429` would blame its budget.
+    HandleUnavailable,
+    /// Valkey is down and this node does not know the cluster size
+    /// ([`OutageShare::cluster_nodes`] is `0`), so it cannot work out its share of any cap
+    /// (`DEP-154`). Checked before every limit; nothing was reserved and nothing was
+    /// counted. Reported as [`Reason::DependencyUnavailable`] (HTTP `503`, retry after one
+    /// second), never as a spent budget or call cap: the caller spent nothing, the share
+    /// of the limit is what is not known, and the refusal lifts as soon as the node knows
+    /// the size or Valkey is back.
+    ClusterSizeUnknown,
 }
 
 impl BudgetDenyReason {
-    /// HTTP status code required by `LIFE-199`.
+    /// The caller-facing [`Reason`]: [`Reason::BudgetExhausted`],
+    /// [`Reason::CallBudgetExhausted`] or, for a handle that could not be minted or an
+    /// unknown cluster size, [`Reason::DependencyUnavailable`].
     #[must_use]
-    pub const fn http_status(self) -> u16 {
-        429
+    pub const fn reason(self) -> Reason {
+        match self {
+            Self::IdentityBudgetExhausted { .. } => Reason::BudgetExhausted,
+            Self::TxnCallCapExhausted { .. } => Reason::CallBudgetExhausted,
+            Self::HandleUnavailable => Reason::DependencyUnavailable,
+            Self::ClusterSizeUnknown => Reason::DependencyUnavailable,
+        }
     }
 
-    /// Non-zero `Retry-After` seconds (`LIFE-199`).
+    /// The [`RecordedOutcome`] of the Engine's audit record for this refusal:
+    /// [`RecordedOutcome::BudgetExhausted`] for a spent budget or call cap, and
+    /// [`RecordedOutcome::Outage`] for a handle that could not be minted or an unknown
+    /// cluster size, the refusals that are outages and not limits.
+    #[must_use]
+    pub const fn recorded_outcome(self) -> RecordedOutcome {
+        match self {
+            Self::IdentityBudgetExhausted { .. } | Self::TxnCallCapExhausted { .. } => {
+                RecordedOutcome::BudgetExhausted
+            }
+            Self::HandleUnavailable => RecordedOutcome::Outage,
+            Self::ClusterSizeUnknown => RecordedOutcome::Outage,
+        }
+    }
+
+    /// HTTP status code of [`Self::reason`]: `429` for a spent budget or call cap
+    /// (`LIFE-199`), `503` for a handle that could not be minted (`TG-AUD-094`) or an
+    /// unknown cluster size (`DEP-154`).
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        self.reason().http_status()
+    }
+
+    /// Non-zero `Retry-After` seconds (`LIFE-199`); one second for a handle that could
+    /// not be minted or an unknown cluster size, as for any other dependency outage of
+    /// the Engine.
     #[must_use]
     pub const fn retry_after_secs(self) -> u32 {
         match self {
@@ -135,6 +200,8 @@ impl BudgetDenyReason {
                     retry_after_secs
                 }
             }
+            Self::HandleUnavailable => 1,
+            Self::ClusterSizeUnknown => 1,
         }
     }
 }
@@ -366,10 +433,36 @@ impl IdentityLedger {
 
 #[derive(Debug, Clone)]
 struct ActiveReservation {
+    /// The owner: only a caller that states this key may use the handle (`TG-AUD-094`).
     key: BudgetKey,
     txn_key: (String, String),
     reserved_units: u64,
     reserved_at: UnixMillis,
+}
+
+/// Most handles one reservation draws before it is refused (`TG-AUD-094`). A draw is
+/// rejected only when it is zero or equal to a live handle, which for 64 random bits and
+/// any realistic number of live reservations does not happen twice in a row; a source
+/// that keeps producing them is not random, and the reservation fails closed.
+const MAX_HANDLE_DRAWS: u32 = 4;
+
+/// Draws a reservation handle from `draw`: 64 random bits, never zero and never equal to
+/// a handle in `live` (`TG-AUD-094`).
+///
+/// Returns `None`, and the reservation is refused, at the first failed draw, because there
+/// is no weaker source to fall back to, or after [`MAX_HANDLE_DRAWS`] draws that were all
+/// rejected.
+fn draw_handle<D>(live: &BTreeMap<u64, ActiveReservation>, mut draw: D) -> Option<u64>
+where
+    D: FnMut() -> Result<[u8; 8], RandomError>,
+{
+    for _ in 0..MAX_HANDLE_DRAWS {
+        let handle = u64::from_be_bytes(draw().ok()?);
+        if handle != 0 && !live.contains_key(&handle) {
+            return Some(handle);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Default)]
@@ -380,14 +473,31 @@ struct NodeConsumeWindow {
 
 /// Multi-tenant, identity-keyed budget ledger (`RMP-053`, `DEP-031`, `DEP-154`,
 /// `DEP-246`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`, `KEY-101..114`).
+///
+/// # Reservation handles (`TG-AUD-094`)
+///
+/// This ledger uses `tatarus_pep::Reservation` and meets the same contract that type sets
+/// for its adapters. It is not the gate 3 admission adapter, whose handles are its own. A
+/// [`Reservation`] it mints is 64 bits from the random source ([`random_array`]), never
+/// zero and never equal to a live handle, so a handle cannot be guessed from another one. A handle is
+/// bound to its owner, the [`BudgetKey`] it was reserved under: [`Self::release`],
+/// [`Self::settle`], [`Self::check_stream_usage`] and [`Self::reserved_units`] take the
+/// owner from the caller and act only when it is that key. A handle presented with any
+/// other key is answered exactly as one that was never minted, and changes nothing.
+///
+/// The owner is the whole key, pod included: the reservation's units are held on that
+/// key's ledger entry and under that key's policy, and a pod replica is its own workload
+/// instance (`IDN-039`). A sibling replica or the pod-agnostic identity scope that could
+/// release a pod's reservation could free units that pod's call still holds and leave
+/// that call's settlement to find no reservation.
 #[derive(Debug)]
 pub struct BudgetLedger {
     default_policy: BudgetPolicy,
     overrides: BTreeMap<BudgetKey, BudgetPolicy>,
     identities: BTreeMap<BudgetKey, IdentityLedger>,
     txn_calls: BTreeMap<(String, String), u64>,
+    /// Live reservations by handle. Handles are random, see [`draw_handle`].
     reservations: BTreeMap<u64, ActiveReservation>,
-    next_reservation_id: u64,
     authority_key: Option<PublicKey>,
     enrolled_nodes: BTreeMap<KeyId, PublicKey>,
     revoked_nodes: BTreeSet<KeyId>,
@@ -410,7 +520,6 @@ impl BudgetLedger {
             identities: BTreeMap::new(),
             txn_calls: BTreeMap::new(),
             reservations: BTreeMap::new(),
-            next_reservation_id: 1,
             authority_key: None,
             enrolled_nodes: BTreeMap::new(),
             revoked_nodes: BTreeSet::new(),
@@ -510,12 +619,32 @@ impl BudgetLedger {
         }
     }
 
-    /// Units still held by a live `reservation`, or `None` once it was settled or released.
+    /// Units still held by a live `reservation` that `owner` holds (`TG-AUD-094`).
+    ///
+    /// `None` once it was settled or released, for a handle that was never minted, and for
+    /// a live handle presented with a key other than the one it was reserved under: the
+    /// three cases are not told apart.
     #[must_use]
-    pub fn reserved_units(&self, reservation: Reservation) -> Option<u64> {
+    pub fn reserved_units(&self, owner: &BudgetKey, reservation: Reservation) -> Option<u64> {
+        self.owned(owner, reservation)
+            .map(|active| active.reserved_units)
+    }
+
+    /// The live reservation behind `reservation` if `owner` is the key it was reserved
+    /// under, and `None` otherwise, an unknown handle and another owner's alike
+    /// (`TG-AUD-094`). Every caller-facing use of a handle goes through this.
+    fn owned(&self, owner: &BudgetKey, reservation: Reservation) -> Option<&ActiveReservation> {
         self.reservations
             .get(&reservation.0)
-            .map(|active| active.reserved_units)
+            .filter(|active| active.key == *owner)
+    }
+
+    /// Whether `reservation` is live, whoever owns it. Only for the Engine's own record of
+    /// which operations are open, so that a refused call for another owner cannot drop the
+    /// owner's record; never offered to a caller, to whom it would tell that a handle it
+    /// does not own exists.
+    pub(crate) fn is_live(&self, reservation: Reservation) -> bool {
+        self.reservations.contains_key(&reservation.0)
     }
 
     /// Calls counted so far for `(tenant_id, txn)`.
@@ -529,9 +658,17 @@ impl BudgetLedger {
 
     /// Reserves `estimated_units` and 1 delegation-tree call (`RMP-053`, `DEP-246`, `DEP-154`).
     ///
+    /// The returned handle is random and owned by `key` (`TG-AUD-094`, see the type's
+    /// documentation): settle or release it with that same key.
+    ///
     /// # Errors
-    /// Returns [`BudgetDenyReason`] (HTTP `429` + `Retry-After`, `LIFE-199`) if
-    /// the identity's effective budget or the tree's call cap would be exceeded.
+    /// Returns [`BudgetDenyReason::ClusterSizeUnknown`] (HTTP `503`) while `outage` is
+    /// degraded with an unknown cluster size, before any limit is checked (`DEP-154`).
+    /// Returns [`BudgetDenyReason::IdentityBudgetExhausted`] or
+    /// [`BudgetDenyReason::TxnCallCapExhausted`] (HTTP `429` + `Retry-After`, `LIFE-199`)
+    /// if the identity's effective budget or the tree's call cap would be exceeded.
+    /// Returns [`BudgetDenyReason::HandleUnavailable`] (HTTP `503`) if no handle could be
+    /// minted (`TG-AUD-094`). A refused reservation changes nothing.
     pub fn reserve(
         &mut self,
         key: &BudgetKey,
@@ -540,6 +677,30 @@ impl BudgetLedger {
         outage: OutageShare,
         now: UnixMillis,
     ) -> Result<Reservation, BudgetDenyReason> {
+        self.reserve_with(key, txn, estimated_units, outage, now, random_array::<8>)
+    }
+
+    /// [`Self::reserve`], drawing the handle from `draw`. Production code passes only
+    /// [`random_array`], through [`Self::reserve`]; the parameter lets this module's unit
+    /// tests pin the refusals for a failed source, a zero draw and a live draw, which a
+    /// working source never produces on demand.
+    fn reserve_with<D>(
+        &mut self,
+        key: &BudgetKey,
+        txn: &Txn,
+        estimated_units: u64,
+        outage: OutageShare,
+        now: UnixMillis,
+        draw: D,
+    ) -> Result<Reservation, BudgetDenyReason>
+    where
+        D: FnMut() -> Result<[u8; 8], RandomError>,
+    {
+        // Every share below would be 0 and refuse, naming a limit the caller did not
+        // spend; the node's missing view of the cluster is said instead (`DEP-154`).
+        if outage.valkey_down && outage.cluster_nodes == 0 {
+            return Err(BudgetDenyReason::ClusterSizeUnknown);
+        }
         let policy = self.policy_for(key);
         let identity_policy = self.policy_for(&key.identity_scope());
         let eff_unit_cap = outage.effective_cap(policy.unit_cap);
@@ -593,6 +754,11 @@ impl BudgetLedger {
             });
         }
 
+        // The handle is drawn before anything is recorded, so a refusal changes nothing.
+        let Some(id) = draw_handle(&self.reservations, draw) else {
+            return Err(BudgetDenyReason::HandleUnavailable);
+        };
+
         let ledger = self
             .identities
             .entry(key.clone())
@@ -602,8 +768,6 @@ impl BudgetLedger {
         self.txn_calls
             .insert(txn_key.clone(), current_calls.saturating_add(1));
 
-        let id = self.next_reservation_id;
-        self.next_reservation_id = self.next_reservation_id.saturating_add(1);
         self.reservations.insert(
             id,
             ActiveReservation {
@@ -616,9 +780,16 @@ impl BudgetLedger {
         Ok(Reservation(id))
     }
 
-    /// Releases a reservation after a rejected/unsent call (`LIFE-147`).
+    /// Releases a reservation that `owner` holds after a rejected/unsent call (`LIFE-147`).
     /// Idempotent: releasing an already-released or already-settled handle is a safe no-op.
-    pub fn release(&mut self, reservation: Reservation) -> bool {
+    ///
+    /// Returns `false` and changes nothing for a handle that is not live, and for a live
+    /// handle presented with a key other than the one it was reserved under
+    /// (`TG-AUD-094`); the two are not told apart.
+    pub fn release(&mut self, owner: &BudgetKey, reservation: Reservation) -> bool {
+        if self.owned(owner, reservation).is_none() {
+            return false;
+        }
         let Some(active) = self.reservations.remove(&reservation.0) else {
             return false;
         };
@@ -639,15 +810,24 @@ impl BudgetLedger {
         true
     }
 
-    /// Settles exact usage at Gate 8 (`MED-167`), replacing the reservation with
-    /// the exact settled cost.
+    /// Settles exact usage at Gate 8 (`MED-167`), replacing the reservation that `owner`
+    /// holds with the exact settled cost.
     ///
     /// Refuses zero-unit settlement on a non-zero reservation (`AG-AUD-013`; unsent
     /// calls must call [`Self::release`]). If `actual_units` exceeds the identity's
     /// configured cap (`F106-1`), the full spend is still debited fail-closed so
     /// subsequent calls are blocked, and `false` is returned to signal cap breach.
-    pub fn settle(&mut self, reservation: Reservation, actual_units: u64) -> bool {
-        let Some(peek) = self.reservations.get(&reservation.0) else {
+    ///
+    /// Returns `false` and changes nothing for a handle that is not live, and for a live
+    /// handle presented with a key other than the one it was reserved under
+    /// (`TG-AUD-094`); the two are not told apart.
+    pub fn settle(
+        &mut self,
+        owner: &BudgetKey,
+        reservation: Reservation,
+        actual_units: u64,
+    ) -> bool {
+        let Some(peek) = self.owned(owner, reservation) else {
             return false;
         };
         if peek.reserved_units > 0 && actual_units == 0 {
@@ -683,15 +863,21 @@ impl BudgetLedger {
     }
 
     /// Checks whether a live response stream's `cumulative_stream_units` crosses
-    /// the remaining budget (`MED-166`).
+    /// the remaining budget of `owner` (`MED-166`).
+    ///
+    /// A handle that is not live, and a live handle presented with a key other than the
+    /// one it was reserved under (`TG-AUD-094`), both get
+    /// [`StreamBudgetVerdict::Cut`] with `consumed: cumulative_stream_units` and `cap: 0`:
+    /// a stream is never metered against another owner's budget.
     #[must_use]
     pub fn check_stream_usage(
         &self,
+        owner: &BudgetKey,
         reservation: Reservation,
         cumulative_stream_units: u64,
         outage: OutageShare,
     ) -> StreamBudgetVerdict {
-        let Some(active) = self.reservations.get(&reservation.0) else {
+        let Some(active) = self.owned(owner, reservation) else {
             return StreamBudgetVerdict::Cut {
                 consumed: cumulative_stream_units,
                 cap: 0,
@@ -937,14 +1123,14 @@ mod tests {
             .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
             .unwrap();
         assert_eq!(ledger.identities.len(), 1);
-        assert!(ledger.release(r));
+        assert!(ledger.release(&k, r));
         assert!(ledger.identities.is_empty());
 
         // Settled spend is real usage and stays.
         let r = ledger
             .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
             .unwrap();
-        assert!(ledger.settle(r, 10));
+        assert!(ledger.settle(&k, r, 10));
         assert_eq!(ledger.identities.len(), 1);
 
         // An entry carrying a reset watermark is never pruned.
@@ -959,7 +1145,7 @@ mod tests {
         let r = ledger
             .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
             .unwrap();
-        assert!(ledger.release(r));
+        assert!(ledger.release(&k, r));
         assert_eq!(ledger.identities.len(), 1);
     }
 
@@ -974,10 +1160,10 @@ mod tests {
             let ten = ledger
                 .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
                 .unwrap();
-            assert!(ledger.release(ten));
+            assert!(ledger.release(&k, ten));
             // The zero-unit reservation still references the key, so the entry stays.
             assert_eq!(ledger.identities.len(), 1);
-            assert_eq!(ledger.settle(zero, actual), within_cap);
+            assert_eq!(ledger.settle(&k, zero, actual), within_cap);
             assert_eq!(ledger.total_used(&k), actual);
             // Once nothing references the key and it holds spend, it stays for the window.
             assert_eq!(ledger.identities.len(), 1);
@@ -1005,6 +1191,218 @@ mod tests {
         assert_eq!(ledger.total_used(&ident), 30);
         assert_eq!(ledger.total_used(&pod_a), 10);
         assert_eq!(ledger.total_used(&other_tenant), 40);
+    }
+
+    /// A random source that hands out `draws` in order (`None` is a failed draw) and counts
+    /// how often it was asked. Asking past the script is a test failure.
+    fn scripted<'a>(
+        draws: &'a [Option<u64>],
+        asked: &'a std::cell::Cell<usize>,
+    ) -> impl FnMut() -> Result<[u8; 8], RandomError> + 'a {
+        move || {
+            let n = asked.get();
+            asked.set(n.saturating_add(1));
+            match draws.get(n) {
+                Some(Some(handle)) => Ok(handle.to_be_bytes()),
+                Some(None) => Err(RandomError),
+                None => panic!("asked past the {} scripted draws", draws.len()),
+            }
+        }
+    }
+
+    /// What a refused reservation must leave as it was.
+    fn snapshot(ledger: &BudgetLedger) -> (u64, u64, usize, usize, Vec<u64>) {
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        (
+            ledger.total_used(&k),
+            ledger.txn_call_count("tenant-a", &txn()),
+            ledger.identities.len(),
+            ledger.txn_calls.len(),
+            ledger.reservations.keys().copied().collect(),
+        )
+    }
+
+    #[test]
+    fn a_failed_random_source_refuses_the_reservation_at_once_and_changes_nothing() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let asked = std::cell::Cell::new(0);
+        let held = ledger
+            .reserve_with(
+                &k,
+                &txn(),
+                10,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&[Some(7)], &asked),
+            )
+            .unwrap();
+        assert_eq!(held, Reservation(7));
+        let before = snapshot(&ledger);
+
+        let asked = std::cell::Cell::new(0);
+        assert_eq!(
+            ledger.reserve_with(
+                &k,
+                &txn(),
+                10,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&[None, Some(9)], &asked)
+            ),
+            Err(BudgetDenyReason::HandleUnavailable)
+        );
+        // A failed source is not asked again: there is no weaker one to fall back to.
+        assert_eq!(asked.get(), 1);
+        assert_eq!(snapshot(&ledger), before);
+
+        // A key with no ledger yet gets none.
+        let other = key("tenant-b", "usr_0000000000000002", None);
+        assert_eq!(
+            ledger.reserve_with(
+                &other,
+                &txn(),
+                10,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&[None], &std::cell::Cell::new(0))
+            ),
+            Err(BudgetDenyReason::HandleUnavailable)
+        );
+        assert!(!ledger.identities.contains_key(&other));
+        assert_eq!(ledger.txn_call_count("tenant-b", &txn()), 0);
+        assert_eq!(snapshot(&ledger), before);
+        assert_eq!(ledger.reserved_units(&k, held), Some(10));
+    }
+
+    #[test]
+    fn zero_is_never_a_handle() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let asked = std::cell::Cell::new(0);
+        assert_eq!(
+            ledger.reserve_with(
+                &k,
+                &txn(),
+                10,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&[Some(0), Some(0), Some(5)], &asked)
+            ),
+            Ok(Reservation(5))
+        );
+        assert_eq!(asked.get(), 3);
+        assert_eq!(ledger.reserved_units(&k, Reservation(0)), None);
+        let before = snapshot(&ledger);
+
+        // A source that only ever yields zero is refused after the bounded draws.
+        let zeros = [Some(0); MAX_HANDLE_DRAWS as usize];
+        let asked = std::cell::Cell::new(0);
+        assert_eq!(
+            ledger.reserve_with(
+                &k,
+                &txn(),
+                10,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&zeros, &asked)
+            ),
+            Err(BudgetDenyReason::HandleUnavailable)
+        );
+        assert_eq!(asked.get(), MAX_HANDLE_DRAWS as usize);
+        assert_eq!(snapshot(&ledger), before);
+    }
+
+    #[test]
+    fn a_draw_equal_to_a_live_handle_is_drawn_again_and_the_draws_are_bounded() {
+        let mut ledger = small_ledger();
+        let a = key("tenant-a", "usr_0000000000000001", None);
+        let b = key("tenant-b", "usr_0000000000000002", None);
+        let first = ledger
+            .reserve_with(
+                &a,
+                &txn(),
+                10,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&[Some(7)], &std::cell::Cell::new(0)),
+            )
+            .unwrap();
+        assert_eq!(first, Reservation(7));
+
+        // `7` is live: it is drawn again, and `b` never gets `a`'s handle.
+        let asked = std::cell::Cell::new(0);
+        let second = ledger
+            .reserve_with(
+                &b,
+                &txn(),
+                20,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&[Some(7), Some(9)], &asked),
+            )
+            .unwrap();
+        assert_eq!(second, Reservation(9));
+        assert_eq!(asked.get(), 2);
+        assert_eq!(ledger.reserved_units(&a, first), Some(10));
+        assert_eq!(ledger.reserved_units(&b, second), Some(20));
+        assert_eq!(ledger.reserved_units(&b, first), None);
+        let before = snapshot(&ledger);
+
+        // A source that only ever yields live handles is refused after the bounded draws.
+        let live = [Some(7), Some(9), Some(7), Some(9)];
+        assert_eq!(live.len(), MAX_HANDLE_DRAWS as usize);
+        let asked = std::cell::Cell::new(0);
+        assert_eq!(
+            ledger.reserve_with(
+                &a,
+                &txn(),
+                10,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&live, &asked)
+            ),
+            Err(BudgetDenyReason::HandleUnavailable)
+        );
+        assert_eq!(asked.get(), MAX_HANDLE_DRAWS as usize);
+        assert_eq!(snapshot(&ledger), before);
+        assert_eq!(ledger.reserved_units(&a, first), Some(10));
+        assert_eq!(ledger.reserved_units(&b, second), Some(20));
+    }
+
+    #[test]
+    fn a_budget_refusal_draws_no_handle() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let asked = std::cell::Cell::new(0);
+        assert!(matches!(
+            ledger.reserve_with(
+                &k,
+                &txn(),
+                101,
+                OutageShare::CONNECTED,
+                T0,
+                scripted(&[], &asked)
+            ),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        assert_eq!(asked.get(), 0);
+        let degraded_unknown_size = OutageShare {
+            valkey_down: true,
+            cluster_nodes: 0,
+        };
+        assert_eq!(
+            ledger.reserve_with(
+                &k,
+                &txn(),
+                1,
+                degraded_unknown_size,
+                T0,
+                scripted(&[], &asked)
+            ),
+            Err(BudgetDenyReason::ClusterSizeUnknown)
+        );
+        assert_eq!(asked.get(), 0);
     }
 
     #[test]

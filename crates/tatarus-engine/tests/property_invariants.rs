@@ -49,9 +49,9 @@ proptest! {
                 .reserve(&key, &txn, est, OutageShare::CONNECTED, now)
                 .unwrap();
             prop_assert_eq!(ledger.total_used(&key), est);
-            prop_assert!(ledger.release(res));
+            prop_assert!(ledger.release(&key, res));
             for _ in 0..extra_releases {
-                prop_assert!(!ledger.release(res));
+                prop_assert!(!ledger.release(&key, res));
             }
             prop_assert_eq!(ledger.total_used(&key), 0);
             prop_assert_eq!(ledger.txn_call_count("t-prop", &txn), 0);

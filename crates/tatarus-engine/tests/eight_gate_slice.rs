@@ -225,6 +225,10 @@ struct Slice<'a> {
     listed_at_dispatch: bool,
     token_unavailable: bool,
     outcome: Option<RecordedOutcome>,
+    /// The owner the Engine handed back with its last `Allow`. A refusal after the Allow
+    /// names only the operation, so the adapter keeps the owner to close it with
+    /// (`TG-AUD-094`).
+    allowed_owner: Option<tatarus_engine::BudgetKey>,
 }
 
 struct FailingAdvisor;
@@ -304,6 +308,9 @@ impl Ports<EngineAllowed> for Slice<'_> {
                 self.engine.evaluate_call(&request, &mut NoOpAdvisor, NOW)
             };
             let outcome = output.record.outcome;
+            if let EngineDecision::Allow(allowed) = &output.decision {
+                self.allowed_owner = Some(allowed.owner.clone());
+            }
             assert!(
                 !matches!(output.decision, EngineDecision::Hold { ticket: None, .. }),
                 "slice requests always carry hold_ticket_id"
@@ -352,7 +359,11 @@ fn drive_call(call: &Call<'_>, slice: &mut Slice<'_>, expect: Expect) {
             let (allowed, dispatched) = forward.dispatch();
             assert!(allowed.permit.covers(&allowed.decision_input));
             assert_eq!(slice.outcome, Some(RecordedOutcome::Allow));
-            assert!(slice.engine.settle_call(allowed.reservation, 90));
+            assert!(
+                slice
+                    .engine
+                    .settle_call(&allowed.owner, allowed.reservation, 90)
+            );
             let answered = dispatched.answered();
             let reply = ResponseReply {
                 tag: EchoedTag::from_wire(answered.tag().wire()),
@@ -389,8 +400,12 @@ fn drive_call(call: &Call<'_>, slice: &mut Slice<'_>, expect: Expect) {
             assert_eq!(refused.refusal().reason, reason);
             assert_eq!(refused.refusal().stage, stage);
             if let (Some(op), Some(outcome)) = (refused.operation().cloned(), refused.outcome()) {
+                let owner = slice
+                    .allowed_owner
+                    .clone()
+                    .expect("a refusal that names an operation follows an Allow");
                 assert!(
-                    slice.engine.close_operation(&op, outcome, None),
+                    slice.engine.close_operation(&owner, &op, outcome, None),
                     "engine reservation leaked after a post-allow refusal"
                 );
             }
@@ -433,6 +448,7 @@ fn slice<'a>(schema: &'a CompiledSchema, arguments: &'a [u8]) -> Slice<'a> {
         listed_at_dispatch: false,
         token_unavailable: false,
         outcome: None,
+        allowed_owner: None,
     }
 }
 

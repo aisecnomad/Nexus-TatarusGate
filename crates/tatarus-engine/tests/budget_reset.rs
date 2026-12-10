@@ -92,12 +92,12 @@ fn reset_keeps_a_local_settlement_reserved_at_or_after_the_new_window_start() {
         .ledger
         .reserve(&k, &txn, 30, OutageShare::CONNECTED, at(-10))
         .unwrap();
-    assert!(f.ledger.settle(before, 30));
+    assert!(f.ledger.settle(&k, before, 30));
     let after = f
         .ledger
         .reserve(&k, &txn, 20, OutageShare::CONNECTED, at(10))
         .unwrap();
-    assert!(f.ledger.settle(after, 25));
+    assert!(f.ledger.settle(&k, after, 25));
     f.reset(&k, T);
     assert_eq!(f.ledger.total_used(&k), 25);
 }

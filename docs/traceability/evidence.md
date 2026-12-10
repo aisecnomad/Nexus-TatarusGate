@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 644 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 648 named tests.
 
 ## By section
 
@@ -3808,13 +3808,17 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across all cluster nodes never exceeds the global cap.
+**Shows.** OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across all cluster nodes never exceeds the global cap. A node that does not know the cluster size (`cluster_nodes = 0`) gets a share of 0 while Valkey is down, instead of taking the whole cap as a one-node cluster would, and refuses every reservation before any limit is checked. The refusal is an outage (`ClusterSizeUnknown`, HTTP 503, Retry-After 1, recorded as `Outage`), not a spent call budget (`T-022a`).
 
 **Does not show.** Live Valkey outage detection and multi-node cluster integration test.
 
 Tests:
 - `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 - `tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap`
+- `tatarus-engine::reservation_handles::an_unknown_cluster_size_while_degraded_admits_nothing`
+- `tatarus-engine::reservation_handles::an_unknown_cluster_size_is_a_zero_share_of_any_cap`
+- `tatarus-engine::reservation_handles::an_unknown_cluster_size_is_refused_as_such_even_where_a_limit_is_spent`
+- `tatarus-engine::reservation_handles::an_unknown_cluster_size_while_degraded_is_an_outage_and_not_a_spent_call_budget`
 
 ### DEP-165: The primary database's deadline is 50 ms
 

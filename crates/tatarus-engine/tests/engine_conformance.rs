@@ -223,7 +223,7 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
     match out.decision {
         EngineDecision::Allow(allowed) => {
             assert!(allowed.permit.covers(&allowed.decision_input));
-            assert!(engine.settle_call(allowed.reservation, 90));
+            assert!(engine.settle_call(&allowed.owner, allowed.reservation, 90));
         }
         EngineDecision::Deny { .. }
         | EngineDecision::Hold { .. }
@@ -386,7 +386,7 @@ fn identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_
     let r1 = ledger
         .reserve(&alice, &txn_a, 1_000, OutageShare::CONNECTED, T0)
         .unwrap();
-    assert!(ledger.settle(r1, 1_000));
+    assert!(ledger.settle(&alice, r1, 1_000));
 
     // Alice's next call is refused with HTTP 429 + Retry-After (`LIFE-199`).
     let err = ledger
@@ -409,20 +409,20 @@ fn identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_
         .unwrap();
 
     // 2. Rejected call releases reservation (`LIFE-147`) and double release is idempotent.
-    assert!(ledger.release(r_tb));
-    assert!(!ledger.release(r_tb));
+    assert!(ledger.release(&alice_tenant_b, r_tb));
+    assert!(!ledger.release(&alice_tenant_b, r_tb));
     assert_eq!(ledger.total_used(&alice_tenant_b), 0);
 
     // 3. Streaming budget cut (`MED-166`) + Gate 8 exact settlement (`MED-167`).
     assert_eq!(
-        ledger.check_stream_usage(r_bob, 900, OutageShare::CONNECTED),
+        ledger.check_stream_usage(&bob, r_bob, 900, OutageShare::CONNECTED),
         StreamBudgetVerdict::Continue
     );
     assert!(matches!(
-        ledger.check_stream_usage(r_bob, 1_001, OutageShare::CONNECTED),
+        ledger.check_stream_usage(&bob, r_bob, 1_001, OutageShare::CONNECTED),
         StreamBudgetVerdict::Cut { .. }
     ));
-    assert!(ledger.settle(r_bob, 320));
+    assert!(ledger.settle(&bob, r_bob, 320));
     assert_eq!(ledger.total_used(&bob), 320);
 
     // 4. Valkey outage splits global cap across N nodes so sum <= global_cap (`DEP-154`).
@@ -439,7 +439,7 @@ fn identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_
             .reserve(&alice_tenant_b, &txn_b, 1, outage, T0)
             .is_err()
     );
-    assert!(ledger.release(r_out));
+    assert!(ledger.release(&alice_tenant_b, r_out));
 
     // 5. Default 200-call cap per delegation tree (`DEP-246`).
     let txn_loop = Txn::parse("del-00000000-0000-4000-8000-000000000099").unwrap();
@@ -447,7 +447,7 @@ fn identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_
         let r = ledger
             .reserve(&alice_tenant_b, &txn_loop, 0, OutageShare::CONNECTED, T0)
             .unwrap();
-        assert!(ledger.settle(r, 0));
+        assert!(ledger.settle(&alice_tenant_b, r, 0));
     }
     assert!(matches!(
         ledger.reserve(&alice_tenant_b, &txn_loop, 0, OutageShare::CONNECTED, T0),
@@ -532,7 +532,7 @@ fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
     for _ in 0..10 {
         let out = engine.evaluate_call(&req, &mut noop, T0);
         if let EngineDecision::Allow(a) = out.decision {
-            let _ = engine.release_rejected_call(a.reservation);
+            assert!(engine.release_rejected_call(&a.owner, a.reservation));
         }
     }
     let mut samples_us = Vec::with_capacity(100);
@@ -540,7 +540,7 @@ fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
         let out = engine.evaluate_call(&req, &mut noop, T0);
         samples_us.push(out.record.policy_eval_micros);
         if let EngineDecision::Allow(a) = out.decision {
-            let _ = engine.release_rejected_call(a.reservation);
+            assert!(engine.release_rejected_call(&a.owner, a.reservation));
         }
     }
     samples_us.sort_unstable();
@@ -706,7 +706,7 @@ fn budget_reserve_overflow_and_malleable_es256_duplicate_consume_fail_closed() {
         ledger.reserve(&key, &txn, 100, OutageShare::CONNECTED, T0),
         Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
     ));
-    assert!(ledger.release(r1));
+    assert!(ledger.release(&key, r1));
 
     // 2. Distinct ES256 signatures over the exact same consume payload must dedup to one charge.
     let es256_node = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
@@ -863,10 +863,10 @@ fn pod_replicas_share_identity_cap_settle_rejects_zero_and_per_node_consume_wate
     assert_eq!(ledger.total_used(&id_key), 300);
 
     // 2. `settle(ra, 0)` on a non-zero reservation (`300`) MUST fail closed without releasing (`AG-AUD-013`).
-    assert!(!ledger.settle(ra, 0));
+    assert!(!ledger.settle(&pod_a, ra, 0));
     assert_eq!(ledger.total_used(&id_key), 300);
     // Over-cap settlement (`600 > 500`) signals `false` while debiting fail-closed (`F106-1`).
-    assert!(!ledger.settle(ra, 600));
+    assert!(!ledger.settle(&pod_a, ra, 600));
     assert_eq!(ledger.total_used(&id_key), 600);
     assert!(
         ledger

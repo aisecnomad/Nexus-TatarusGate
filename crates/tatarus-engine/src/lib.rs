@@ -7,11 +7,13 @@
 //!   advisor port ([`PolicyAdvisorPort`]), fail-closed errors-deny, and
 //!   action-class receipt recording (`RMP-048`, `RMP-050`, `RMP-062`).
 //! - **Identity-Keyed Multi-Tenant Budgets**: Per-identity & per-tenant spend
-//!   caps, 200-call delegation-tree caps, reservation release on rejection,
+//!   caps, 200-call delegation-tree caps, random reservation handles bound to
+//!   the key they were reserved under, reservation release on rejection,
 //!   Gate 8 exact settlement, streaming budget cut, Valkey outage per-node cap
 //!   shares, and asymmetric node vs Token-Service signing authority (`RMP-053`,
 //!   `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`, `DEP-031`, `DEP-154`,
-//!   `DEP-246`, `KEY-101`, `KEY-102`, `KEY-106`, `KEY-114`, `THR-176`).
+//!   `DEP-246`, `KEY-101`, `KEY-102`, `KEY-106`, `KEY-114`, `THR-176`,
+//!   `TG-AUD-094`).
 
 pub mod advisor;
 pub mod budget;
