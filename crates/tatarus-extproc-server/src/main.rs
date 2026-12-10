@@ -8,6 +8,11 @@
 //! distribution service; and the dispatch recorder, which signs intents and
 //! outcomes with the node's audit key and writes them to the WAL replicas.
 //!
+//! Envoy's `ext_authz` filter for a governed route must set
+//! `include_peer_certificate: true` and `encode_raw_headers: true`; a `Check`
+//! with its headers in the map form is refused (see the crate's
+//! documentation).
+//!
 //! Nothing is served until every input has verified. At start the server
 //! refuses trust roots that are not the pinned document, a Registry or policy
 //! bundle that is not signed by enough reviewers or is older than one this

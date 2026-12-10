@@ -214,6 +214,22 @@ impl<G: Gateway> ProcessingServer<G> {
     async fn run_check(&self, request: CheckRequest) -> CheckOutcome {
         let attributes = request.attributes.unwrap_or_default();
         let http = attributes.request.and_then(|r| r.http).unwrap_or_default();
+        if http.header_map.is_none() {
+            // Envoy sends the request's headers as a map unless the filter
+            // sets `encode_raw_headers`. The map joins a repeated header
+            // into one comma-separated value and rewrites bytes that are
+            // not UTF-8, so gate 4 would take a repeated MCP header for
+            // one the caller sent once. The server reads the raw form
+            // only; a filter without the setting is misconfigured.
+            tracing::error!(
+                "ext_authz sent the request headers as a map; the filter must set \
+                 encode_raw_headers: true; call refused"
+            );
+            return CheckOutcome::Deny(EnvoyImmediateResponse::from_refusal(Refusal::new(
+                Reason::PolicyError,
+                Stage::Validate,
+            )));
+        }
         let certificate = attributes.source.map(|s| s.certificate).unwrap_or_default();
         let peer = if certificate.is_empty() {
             None

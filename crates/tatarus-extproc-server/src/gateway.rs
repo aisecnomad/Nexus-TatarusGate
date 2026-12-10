@@ -95,7 +95,8 @@ pub struct BackendResponse {
     pub body: Vec<u8>,
 }
 
-/// Where the ports see the request itself.
+/// Where the ports see the request itself, and name the headers the
+/// forwarded request carries with the body they release.
 ///
 /// The pipeline's gates take the call's facts, not its body; the Engine
 /// port a gateway supplies reads the body to classify the MCP request and
@@ -103,10 +104,26 @@ pub struct BackendResponse {
 /// after the stream delivered it and before gate 4 runs. A port that reads
 /// the body from anywhere else has read something the server did not
 /// check.
+///
+/// `Check` has Envoy strip every `mcp-*` header from the caller's request
+/// before the stream opens (`NTG-SWARM-006`), so that the backend receives
+/// only MCP headers the gateway wrote from the verified call. Gate 4
+/// verifies the call as the caller sent it, headers and body together, so
+/// the server hands the ports the caller's own MCP headers as `Check` read
+/// them, and the ports hand back the MCP headers the backend must receive.
 pub trait RequestSink {
-    /// The request as the stream delivered it: every header, lowercase
-    /// names, and the complete body.
+    /// The request as the caller sent it: every header the stream
+    /// delivered, with the caller's own `mcp-*` headers as `Check` read
+    /// them, lowercase names, and the complete body.
     fn request_arrived(&mut self, headers: &[(String, Vec<u8>)], body: &[u8]);
+
+    /// The headers the backend must receive with the body the ports
+    /// released, other than the credential: the MCP transport headers,
+    /// written from the verified call. Taken once, when the call is
+    /// forwarded, and each set on the upstream request over any value it
+    /// carries. A header the server does not write, `authorization` or a
+    /// name or value Envoy cannot carry, stops the call unsent.
+    fn upstream_headers(&mut self) -> Vec<(String, String)>;
 }
 
 /// Everything one call needs, made at its start.
