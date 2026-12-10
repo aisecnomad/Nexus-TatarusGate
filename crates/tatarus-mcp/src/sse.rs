@@ -211,7 +211,13 @@ impl SseParser {
                 if value.len() > MAX_SSE_EVENT_TYPE_BYTES {
                     return Err(SseError::EventTypeTooLong);
                 }
-                self.event = Some(value.to_owned());
+                // WHATWG: an empty event type is the default `message`, which
+                // this reader stores as `None` (`TG-AUD-104`).
+                self.event = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_owned())
+                };
             }
             // `id` and `retry` steer reconnection, which the gateway does not
             // do. Any other field is not defined and is ignored, as the
@@ -304,6 +310,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(datas(&events), ["x"]);
+    }
+
+    #[test]
+    fn an_empty_event_field_is_the_default_message() {
+        let events = read_all(b"event:\ndata: hello\n\nevent: \ndata: there\n\n", 1024).unwrap();
+        assert_eq!(datas(&events), ["hello", "there"]);
+        assert_eq!(events[0].event(), None);
+        assert_eq!(events[1].event(), None);
     }
 
     #[test]
