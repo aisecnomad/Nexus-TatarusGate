@@ -3,7 +3,10 @@
 //! that a value the file does record is read as recorded.
 
 use tatarus_canon::{Limits, Value, canonical_bytes_of, from_value, parse_as, to_value};
-use tatarus_core::{ActionClass, AutonomyLevel, DataZone, Effect, TaintFlags, TrustTier};
+use tatarus_core::{
+    ActionClass, AutonomyLevel, DataZone, Effect, PostKillExecution, RevocationCheck, TaintFlags,
+    TrustTier,
+};
 use tatarus_registry::{AgentEntry, BackendEntry, SourceLabels, StateIsolation, ToolEntry};
 
 use crate::common::{World, backend_mut, backend_name, bare_tool, tool_name, valid_file};
@@ -27,6 +30,7 @@ fn a_tool_entry_with_no_grants_does_not_even_write_them() {
         "idempotent",
         "source_labels",
         "output_zone",
+        "post_kill_execution",
     ] {
         assert!(value.get(member).is_none(), "{member}");
     }
@@ -47,6 +51,14 @@ fn a_tool_entry_with_no_action_classes_no_effect_and_no_idempotent_member_reads_
     // And, for the other grants that can be left out:
     assert_eq!(tool.source_labels(), TaintFlags::ALL);
     assert_eq!(tool.output_zone(), DataZone::Zone3);
+    // An effect nobody said may outlive a kill may not.
+    assert_eq!(tool.post_kill_execution(), PostKillExecution::Unacceptable);
+    assert_eq!(
+        bare_tool("t", "s:t")
+            .with_post_kill_execution(PostKillExecution::Acceptable)
+            .post_kill_execution(),
+        PostKillExecution::Acceptable
+    );
 }
 
 #[test]
@@ -130,7 +142,7 @@ fn an_agent_that_does_not_record_its_grants_reads_as_tier_three_level_one_and_sh
 fn a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three() {
     let mut value = to_value(&valid_file().backends[0]).unwrap();
     let members = value.as_object_mut().unwrap();
-    for member in ["agentic", "trust_tier"] {
+    for member in ["agentic", "trust_tier", "revocation_check"] {
         assert!(
             members.remove(member).is_some(),
             "{member} is in the valid file"
@@ -139,10 +151,16 @@ fn a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three() {
     let backend: BackendEntry = from_value(&value).unwrap();
     assert!(backend.agentic());
     assert_eq!(backend.trust_tier(), TrustTier::UNTRUSTED);
+    // A revocation check nobody declared is not relied on.
+    assert_eq!(backend.revocation_check(), RevocationCheck::NotOrdered);
 
     let recorded = valid_file().backends[0].clone();
     assert!(!recorded.agentic());
     assert_eq!(recorded.trust_tier().get(), 1);
+    assert_eq!(
+        recorded.revocation_check(),
+        RevocationCheck::OrderedWithCommit
+    );
 }
 
 #[test]
@@ -161,6 +179,9 @@ fn a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default() {
         ("output_zone", Value::from(4_i32)),
         ("output_zone", Value::from("zone3")),
         ("source_labels", Value::Bool(true)),
+        ("post_kill_execution", Value::from("Acceptable")),
+        ("post_kill_execution", Value::from("sometimes")),
+        ("post_kill_execution", Value::Bool(false)),
     ] {
         let mut value = base.clone();
         value
@@ -170,6 +191,22 @@ fn a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default() {
             .unwrap();
         assert!(
             from_value::<ToolEntry>(&value).is_err(),
+            "{member} = {bad:?} was read"
+        );
+    }
+
+    let backend = to_value(&valid_file().backends[0]).unwrap();
+    for (member, bad) in [
+        ("revocation_check", Value::from("ordered")),
+        ("revocation_check", Value::from("OrderedWithCommit")),
+        ("revocation_check", Value::Bool(true)),
+    ] {
+        let mut value = backend.clone();
+        let members = value.as_object_mut().unwrap();
+        members.remove(member);
+        members.insert(member, bad.clone()).unwrap();
+        assert!(
+            from_value::<BackendEntry>(&value).is_err(),
             "{member} = {bad:?} was read"
         );
     }

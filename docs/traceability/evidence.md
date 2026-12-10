@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 424 of 3,889 requirements have an entry (376 of 2,757 security-critical): 4 full and 420 partial, over 1136 named tests.
+Branch `main`. 435 of 3,889 requirements have an entry (385 of 2,757 security-critical): 4 full and 431 partial, over 1167 named tests.
 
 ## By section
 
@@ -22,7 +22,7 @@ Branch `main`. 424 of 3,889 requirements have an entry (376 of 2,757 security-cr
 | Request lifecycle | LIFE | 236 | 0 | 26 |
 | Identity and trust | IDN | 152 | 0 | 21 |
 | Delegation | DEL | 124 | 3 | 45 |
-| Authorization and policy | POL | 142 | 0 | 40 |
+| Authorization and policy | POL | 142 | 0 | 48 |
 | Human approval | APR | 129 | 1 | 25 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 13 |
@@ -30,8 +30,8 @@ Branch `main`. 424 of 3,889 requirements have an entry (376 of 2,757 security-cr
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 37 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 4 |
-| Revocation and kill switch | REV | 151 | 0 | 19 |
-| Key management | KEY | 146 | 0 | 9 |
+| Revocation and kill switch | REV | 151 | 0 | 21 |
+| Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 27 |
 | Deployment, availability and performance | DEP | 310 | 0 | 39 |
@@ -825,7 +825,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** The reservation and the mint are one commit. The store records the tree's charge, the child's lineage record and the reservation under every running total together, on the condition that none of what was read has changed, or it records nothing. When the key manager fails after the limits are checked and before the commit, no token leaves, nothing is committed, and the tree and every running total are as they were. A store that cannot answer for its totals (down, not serving, or answering with too few, too many or repeated totals) refuses the call before anything is written, and an operation that has reserved once cannot reserve again.
 
-**Does not show.** The approval half. `mint` refuses every call that needs an approval, because verifying the approval signatures and the taint watermark at the mint, and redeeming an approval, are not built. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes" are not tested. The transaction is the test's in-memory store; the PostgreSQL adapter is not built.
+**Does not show.** The approval half. `mint` carries an approval the Token Service verified (`MintInputs::approval`) and holds the intent to the same, but verifying the approval signatures and the taint watermark at the mint, and redeeming an approval, are not built, so nothing gives it one and every call that needs one is refused. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes" are not tested. The transaction is the test's in-memory store; the PostgreSQL adapter is not built.
 
 Tests:
 - `tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing`
@@ -888,9 +888,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes. The service that composes the mint holds an intent only as a statement the Receipt WAL's reader attested: its record verified under a certified node audit key and its signer holds the grant to write dispatch intents. A record from a workload without that grant is refused by the reader and never reaches the service. The first record read for an operation is the one held. Any other record for the operation is refused, also one that says the same under another key and one whose call window no enforcement point writes. From then on every record offered for the operation is refused, the first too, and nothing is minted for it. An intent stays on record for one call window (one hour) past its call deadline and is then dropped, so a second intent written before the first one's deadline is never held, whenever it is read. An operation that two records were read for stays on record for two call windows and 60 seconds after the last of them was offered, so a record that was refused is not taken once the first has aged out. An intent whose deadline is not after its time, or is more than one hour after it, or whose time is more than 60 seconds ahead of the service's clock, is refused. The service keeps at most 262,144 intents, or the fewer it is set to keep, and refuses more until some age out; an intent refused for that leaves no trace and is taken when it is offered again. An exchange through the service that names an operation is refused without a held intent, and refused when the held intent is for another tree, user, caller, target or request, was not written as high-impact, or has less than two seconds left to its call deadline. The target is the resource, the Registry entry and the tool: an exchange that names another tool, or none, is refused, and with the intent's tool revoked the exchange is refused whichever tool it names. The token expires no later than the call deadline. One token is minted for an operation: a second exchange that names it is refused and charges nothing. A root mint that names an operation is refused and opens no tree: an intent names its tree, and the tree does not exist before its root is minted.
+**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. An intent written under the approval the mint carries is minted for, and the signed token and the mint log carry the same digest; one written under none, or under another, is refused before any other read. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes. The service that composes the mint holds an intent only as a statement the Receipt WAL's reader attested: its record verified under a certified node audit key and its signer holds the grant to write dispatch intents. A record from a workload without that grant is refused by the reader and never reaches the service. The first record read for an operation is the one held. Any other record for the operation is refused, also one that says the same under another key and one whose call window no enforcement point writes. From then on every record offered for the operation is refused, the first too, and nothing is minted for it. An intent stays on record for one call window (one hour) past its call deadline and is then dropped, so a second intent written before the first one's deadline is never held, whenever it is read. An operation that two records were read for stays on record for two call windows and 60 seconds after the last of them was offered, so a record that was refused is not taken once the first has aged out. An intent whose deadline is not after its time, or is more than one hour after it, or whose time is more than 60 seconds ahead of the service's clock, is refused. The service keeps at most 262,144 intents, or the fewer it is set to keep, and refuses more until some age out; an intent refused for that leaves no trace and is taken when it is offered again. An exchange through the service that names an operation is refused without a held intent, and refused when the held intent is for another tree, user, caller, target or request, was not written as high-impact, or has less than two seconds left to its call deadline. The target is the resource, the Registry entry and the tool: an exchange that names another tool, or none, is refused, and with the intent's tool revoked the exchange is refused whichever tool it names. The token expires no later than the call deadline. One token is minted for an operation: a second exchange that names it is refused and charges nothing. A root mint that names an operation is refused and opens no tree: an intent names its tree, and the tree does not exist before its root is minted.
 
-**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The WAL's replicas offer no read by operation, so what feeds the service its attested intents, and reading enough replicas to see every intent a quorum acknowledged, are not built. The core mint is not told that a call is high-impact, so it reads an intent only for a call under cumulative limits. The service makes up for it only for an exchange that names an operation: an exchange for a high-impact call that names none reads no intent. The intent's approval digest is not read. A second intent written after the first one's deadline and first read after the first has gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So is a record refused as a second intent while its own time was more than 60 seconds ahead of the service's clock, once the operation has gone off the record and that time has come; no replica stores such a record. The one-hour window and the limit of 262,144 intents are constants of the service and are not sized against a measured load. The limit is for the whole service: a workload that may write intents can fill the record, or write a second intent for an operation, and so stop mints. No share of the record for each writer is built.
+**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The WAL's replicas offer no read by operation, so what feeds the service its attested intents, and reading enough replicas to see every intent a quorum acknowledged, are not built. The core mint is not told that a call is high-impact, so it reads an intent only for a call under cumulative limits. The service makes up for it only for an exchange that names an operation: an exchange for a high-impact call that names none reads no intent. The intent's approval digest is compared with the approval the mint verified (`IntentField::Approval`), and the service verifies none yet, so an intent written under an approval is refused rather than minted for. A second intent written after the first one's deadline and first read after the first has gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So is a record refused as a second intent while its own time was more than 60 seconds ahead of the service's clock, once the operation has gone off the record and that time has come; no replica stores such a record. The one-hour window and the limit of 262,144 intents are constants of the service and are not sized against a measured load. The limit is for the whole service: a workload that may write intents can fill the record, or write a second intent for an operation, and so stop mints. No share of the record for each writer is built.
 
 Tests:
 - `tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent`
@@ -898,6 +898,7 @@ Tests:
 - `tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent`
 - `tatarus-token::running_totals::an_operation_with_two_intents_has_none`
 - `tatarus-token::running_totals::the_intent_is_read_once_however_many_attempts_the_mint_takes`
+- `tatarus-token::running_totals::a_call_under_an_approval_is_minted_only_against_an_intent_written_under_the_same`
 - `tatarus-token-service::attested_intent::an_intent_an_enforcement_point_signed_is_held`
 - `tatarus-token-service::attested_intent::an_intent_from_a_workload_that_may_not_write_intents_never_reaches_the_service`
 - `tatarus-token-service::attested_intent::the_first_intent_for_an_operation_is_the_one_held`
@@ -905,6 +906,7 @@ Tests:
 - `tatarus-token-service::attested_intent::one_token_is_minted_for_an_operation`
 - `tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent`
 - `tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline`
+- `tatarus-token-service::attested_intent::an_intent_written_under_an_approval_the_service_did_not_verify_is_refused`
 - `tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep`
 - `tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged`
 - `tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped`
@@ -1538,7 +1540,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** `exchange` either keeps a rule by construction or refuses with its own `ExchangeError`. Rule 1 is kept by construction: the actor is always the verified caller, nested in front of the parent's chain, and a chain that would pass eight actors is refused. Rules 2 to 9 and 12 each have a refusal and tests, listed under their own requirements. Rule 11 refuses a destructive scope, and a mint toward an external sink for a tree with untrusted content and sensitive data. Every refusal maps to one reason from the platform's list and one OAuth code, none of them an outage, and the refusal a caller sees carries only the reason and the stage.
 
-**Does not show.** Rule 10, linked roots, is not built. Rule 11 is only its refusal: no approval can be attached, so a mint that needs one is always refused. Rule 12's typed grants are not built. Nor is the service that would call `exchange`.
+**Does not show.** Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the service verifies none yet, so through it a mint that needs one is always refused. Rule 12's typed grants are not built. Nor is the service that would call `exchange`.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -1766,24 +1768,31 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint.
+**Shows.** Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under `Unknown` taint, and the token carries the approval's digest.
 
-**Does not show.** An attached approval: none can be attached yet, so in that state the mint is always refused. Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+**Does not show.** Verifying the approval: the exchange takes the digest the Token Service verified, and the service verifies none yet, so through it the mint toward a tainted sink is always refused. Reading the authoritative taint record is an input (`ExchangeContext::taint`).
 
 Tests:
 - `tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data`
+- `tatarus-token::exchange_rules::an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree`
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
 
 ### DEL-069: Rule 11: a destructive tool has its own scope that only an approved token receives
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted.
+**Shows.** A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted. With an approval the Token Service verified (`ExchangeContext::approval`), the destructive scope is issued and the token carries the approval's digest; the approval lifts rule 11 and no other rule, and a token minted while the service verified nothing carries nothing. Through `mint`, the digest the service gives is in the signed token a reader verifies and in the mint log entry the store records, and the destructive scope is refused without it and still held to the parent's scope with it. A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted. The Token Service gives the exchange the scopes its signed entry file marks destructive at the backend (`MinimalBackendEntry::destructive_scopes`), and applies the same rule to a root mint and to a renewal, so no path mints or re-issues such a scope to a token with no approval, and a refused request charges the tree nothing and opens no tree. A live token whose scope a later file marks destructive is not renewed, while a token in the same tree for an unmarked scope is. A file that marks a scope the backend does not accept is refused at load.
 
-**Does not show.** A token that carries an approval and so receives the destructive scope: the `approval` claim is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes are destructive is an input (`Target::destructive`).
+**Does not show.** The Token Service verifies no approval yet, so its destructive-scope paths refuse without one. Backend or enforcement-point refusal of a tool without the scope remains outside this evidence. The service uses the signed entry catalog declaration per backend, with no per-tool Registry derivation. A catalog declaring no destructive scopes refuses none.
 
 Tests:
 - `tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval`
+- `tatarus-token::exchange_rules::an_approval_the_service_verified_is_carried_and_admits_the_destructive_scope`
+- `tatarus-token::mint_transaction::a_mint_under_an_approval_carries_it_through_the_token_and_the_mint_log`
+- `tatarus-token-service::destructive_scopes::an_exchange_for_a_destructive_scope_is_refused_and_the_tree_is_not_charged`
+- `tatarus-token-service::destructive_scopes::a_root_for_a_destructive_scope_is_refused_and_opens_no_tree`
+- `tatarus-token-service::destructive_scopes::a_destructive_scope_the_backend_does_not_accept_is_refused_at_load`
+- `tatarus-token-service::destructive_scopes::a_live_token_whose_scope_the_file_now_marks_destructive_is_not_renewed`
 
 ### DEL-072: Rule 12: scope strings are never compared or copied across audiences
 
@@ -1999,6 +2008,20 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof`
 
+### POL-007: Evaluator step 2a: the platform floor in Cedar forbids or holds what no team may weaken
+
+Partial; security-critical; components at level library.
+
+**Shows.** The shipped Release 1a floor (`RELEASE_1A_FLOOR`, read from `crates/tatarus-policy/floor/release-1a.cedar`) is loaded through `PlatformFloor::load` and evaluated with a team bundle that permits the call: a plain floor forbid (mode outside the gateway, a code-execution tool) is a deny whose deciding rule is the floor rule, and a floor hold (`platform::financial-transaction-needs-approval`) is `RequireApproval` under a team permit as wide as a team can write. The hold is released only by an approval that names that floor rule.
+
+**Does not show.** The Engine daemon and the order of its stages in a receipt. The floor is evaluated in the library with no advisor stage.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else`
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+- `tatarus-policy::shipped_floor::a_financial_transaction_is_held_for_the_user_until_approved`
+- `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
+
 ### POL-009: Evaluator step 2c: the optional external policy advisor can object
 
 Partial; security-critical; components at level library.
@@ -2137,6 +2160,44 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 
+### POL-039: The platform floor contains only forbid policies
+
+Partial; security-critical; components at level library.
+
+**Shows.** The shipped floor text carries no permit, loads strictly as a floor on the base schema and on a schema generated from a Registry backend, and is proved and signed by two policy signers. The loader's refusal of a permit in a floor is shown by the existing `errors_deny` and `proofs_and_lint` tests.
+
+**Does not show.** Nothing beyond the one shipped text: a floor submitted at run time is not in these tests.
+
+Tests:
+- `tatarus-policy::shipped_floor::text_carries_forbids_and_holds_only`
+- `tatarus-policy::shipped_floor::loads_strictly_on_the_base_schema_and_on_a_deployment_schema`
+- `tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend`
+
+### POL-040: A matching plain floor forbid is a deny that nothing later can lift
+
+Partial; security-critical; components at level library.
+
+**Shows.** Each plain forbid of the shipped floor denies with a team permit covering the same call, and the code-execution forbid denies even when the context carries approvals for every floor hold. The denial's deciding rule is the floor rule and its detail is `Forbidden`.
+
+**Does not show.** An advisor that answers allow: the advisor stage is in `tatarus-pap` and is not part of this evaluation.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else`
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+- `tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden`
+- `tatarus-policy::shipped_floor::a_high_impact_call_without_the_high_assurance_proof_is_forbidden`
+
+### POL-041: Team policy: no matching permit is a deny
+
+Partial; security-critical; components at level library.
+
+**Shows.** Under the shipped floor, a call that passes every floor rule and matches no team permit is denied with no deciding rule.
+
+**Does not show.** The Engine daemon's receipt for such a denial.
+
+Tests:
+- `tatarus-policy::shipped_floor::without_a_team_permit_nothing_is_allowed`
+
 ### POL-043: The advisor runs third and only on a request that Cedar would let through
 
 Partial; not security-critical; components at level library.
@@ -2159,6 +2220,8 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together`
+- `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
 
 ### POL-047: Before opening an approval the Engine re-evaluates as if every hold were satisfied
 
@@ -2238,6 +2301,7 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
+- `tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused`
 
 ### POL-063: Proof 3: no forbid can be skipped because each guards every optional attribute it reads
 
@@ -2261,6 +2325,7 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
 - `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
+- `tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend`
 
 ### POL-070: An amount is never compared without its currency
 
@@ -2290,6 +2355,17 @@ Tests:
 - `tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable`
 - `tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not`
 
+### POL-079: Code execution through a gateway runs only in a sandbox, whatever the route's mode
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Release 1a ships no sandbox, and the shipped floor refuses every tool in the `code_execution` class outright (`platform::no-code-execution`), whatever approvals the context carries: through this floor no code-execution call is dispatched anywhere. This is the stand that ADR 0027 takes for the release, not the sandbox dispatch the requirement describes.
+
+**Does not show.** A sandbox, dispatch to a sandbox pod, or a route configured to dispatch directly being overridden: none exists in Release 1a.
+
+Tests:
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+
 ### POL-084: Financial transactions have cumulative limits per user, agent and time window
 
 Partial; security-critical; components at level library.
@@ -2310,6 +2386,43 @@ Tests:
 - `tatarus-token::tool_limits::an_amount_that_a_reader_ignoring_case_could_take_from_another_member_is_refused`
 - `tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from`
 - `tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names`
+
+### POL-101: The external sink class has no extra always-applied rule
+
+Partial; not security-critical; components at level library.
+
+**Shows.** In the shipped floor the only rule that names the `external_sink` class is the approval trigger (`platform::tainted-sink-needs-approval`), and a sink call from a clean, known tree is allowed by the floor. The list of rule ids in the text is pinned, so an added unconditional sink rule changes a test.
+
+**Does not show.** Nothing: the claim is about the shipped text, and the text is the thing read.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content`
+- `tatarus-policy::shipped_floor::every_rule_is_named_and_every_hold_names_itself_in_its_unless`
+
+### POL-102: An external sink call needs approval when the tree holds Zone 3 content and sensitive data
+
+Partial; security-critical; components at level library.
+
+**Shows.** Through the shipped floor, a call to an `external_sink` tool is allowed from a known tree with neither flag, with only untrusted content, and with only sensitive data, and is held (`platform::tainted-sink-needs-approval`) when the tree has both. An assumed or unknown tree view, which Release 1a has for every tree because it carries no live taint, is held. Dropping `sensitive_data` from the rule fails the test.
+
+**Does not show.** The Approval Verifier opening the approval, and the live taint that would make the view known in a later release.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content`
+- `tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together`
+
+### POL-120: The platform floor is a set of Cedar forbid policies plus CEL require rules, locked at gateway level
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A team permit as wide as the loader accepts does not lift a shipped-floor hold, and a team hold stacks with the floor's. Removing a rule from the shipped floor without a named exception is refused by the publish-time monotonicity proof.
+
+**Does not show.** CEL require rules: the floor is Cedar only. The gateway-level lock of the floor's deployment.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+- `tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused`
 
 ### POL-123: A per-call threshold is always paired with a velocity limit
 
@@ -4158,6 +4271,35 @@ Tests:
 - `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
 - `tatarus-token-service::phase1_attack_matrix::idp_termination`
 
+### REV-111: Work a backend accepted before the kill is outside the figure
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The exclusion is made visible per tool rather than claimed away. A Registry tool entry records whether a call the backend accepted before a kill may take effect after it (`post_kill_execution`), and a backend or hosted server records whether it checks the revocation list in order with its commit (`revocation_check`). A tool that records nothing may not run after a kill, and a server that records nothing orders no check. `lint` warns `effect_outlives_kill` for every tool that writes, may not run after a kill, and sits at a server that orders no check, naming `backend/tool`, so a reviewer signing the file and an operator reading it are told exactly which effects a kill does not reach. The warning is quiet when the reviewers accept the effect, when the server orders the check, and for a read-only tool, which has no effect to outlive a kill.
+
+**Does not show.** The published figures and the operator documentation that state the exclusion, and the drill report that excludes calls whose intent precedes the commit: not read for this entry. The enforcement half (issue 241): no enforcement point refuses a call to a tool that may not run after a kill at a server that orders no check, and the ordered check itself is a backend protocol with no specification section yet. The declaration and the lint are read by no live path, so they do not close the issue.
+
+Tests:
+- `tatarus-registry::suite::lint::a_writing_tool_that_may_not_run_after_a_kill_warns_when_its_backend_orders_no_check`
+- `tatarus-registry::suite::lint::the_warning_is_quiet_when_the_reviewers_accept_the_effect_or_the_backend_orders_the_check`
+- `tatarus-registry::suite::lint::a_read_only_tool_has_no_effect_to_outlive_a_kill`
+- `tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule`
+- `tatarus-registry::suite::defaults::a_tool_entry_with_no_action_classes_no_effect_and_no_idempotent_member_reads_as_the_most_dangerous`
+- `tatarus-core::lib::action::tests::unknown_effect_is_destructive_and_unknown_agent_is_powerless`
+
+### REV-112: The deployment record states per provider and backend whether an accepted call can be cancelled
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The signed Registry file is where a backend states, in a form policy and tooling read, whether it checks the revocation list in order with its commit and so can stop an accepted call from taking effect after a kill (`revocation_check`: `not_ordered` or `ordered_with_commit`, per backend and per hosted server). An entry that records nothing orders no check, a recorded value is read as recorded, and a value outside the two names is an error and never a default.
+
+**Does not show.** The deployment record itself, per provider, and whether a call a provider has accepted can be cancelled: the Registry records the backend's check, not a provider's cancellation. What the reviewers accepted as "ordered with the commit" is their judgement; nothing here tests the backend.
+
+Tests:
+- `tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three`
+- `tatarus-registry::suite::defaults::a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default`
+- `tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule`
+
 ### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
 
 Partial; security-critical; components at level library.
@@ -4298,6 +4440,18 @@ Tests:
 - `tatarus-restore::suite::gate::a_tree_or_ticket_from_before_the_gate_opened_ends`
 - `tatarus-restore::suite::scenario::a_cluster_restored_from_a_backup_serves_nothing_until_the_revocations_since_are_applied`
 - `tatarus-restore::suite::scenario::a_kill_whose_receipt_was_lost_keeps_the_cluster_closed`
+
+### KEY-013: High-impact routes are refused when the key manager is the software key store
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Through the shipped floor, a high-impact call with `key_custody` other than `hardware` is denied by `platform::high-impact-needs-hardware-keys`, and an `internal_record` write on evaluation keys is allowed by the team permit.
+
+**Does not show.** The platform reading the key manager's label and placing it in the context; the status code and reason string of the refusal, which the specification leaves open.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden`
+- `tatarus-policy::shipped_floor::an_internal_record_write_needs_neither_hardware_keys_nor_the_proof`
 
 ### KEY-018: Each key in the key manager is usable by exactly one workload identity
 

@@ -206,6 +206,7 @@ fn exchange_erp(
             lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(seconds)),
     )
@@ -257,6 +258,7 @@ fn confused_deputy() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -290,6 +292,7 @@ fn confused_deputy() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -324,6 +327,7 @@ fn confused_deputy() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -381,6 +385,7 @@ fn audience_replay() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -422,6 +427,7 @@ fn audience_replay() {
             lineage: &minted.lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(10)),
     )
@@ -446,6 +452,7 @@ fn audience_replay() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -471,6 +478,7 @@ fn audience_replay() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -527,6 +535,7 @@ fn registration_spoofing() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -560,6 +569,7 @@ fn registration_spoofing() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -668,6 +678,7 @@ fn idp_termination() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: true,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -696,6 +707,7 @@ fn idp_termination() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -719,6 +731,7 @@ fn idp_termination() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(21)),
     )
@@ -815,6 +828,7 @@ fn idp_termination() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -876,6 +890,7 @@ fn state_isolation() {
             lineage: &alice_lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -905,6 +920,7 @@ fn state_isolation() {
             lineage: &wrong_lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -937,6 +953,7 @@ fn state_isolation() {
                 lineage: &alice_lineage,
                 taint,
                 revoked: false,
+                approval: None,
             },
             NOW.plus(Duration::from_secs(5)),
         )
@@ -1061,6 +1078,7 @@ fn hop() {
             lineage: &lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(5)),
     )
@@ -1117,6 +1135,7 @@ fn hop() {
                 lineage: &hop1.lineage,
                 taint: clean_taint(),
                 revoked: false,
+                approval: None,
             },
             NOW.plus(Duration::from_secs(10)),
         )
@@ -1144,6 +1163,7 @@ fn hop() {
             lineage: &hop1.lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(10)),
     )
@@ -1174,6 +1194,7 @@ fn hop() {
             lineage: &hop1.lineage,
             taint: clean_taint(),
             revoked: false,
+            approval: None,
         },
         NOW.plus(Duration::from_secs(10)),
     )
