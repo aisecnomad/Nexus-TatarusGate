@@ -221,7 +221,10 @@ fn reversible_write_still_requires_ordered_kill_check_if_post_kill_is_unacceptab
     *backend_mut(&mut file, "ledger") = backend_mut(&mut file, "ledger")
         .clone()
         .with_revocation_check(RevocationCheck::NotOrdered);
-    assert_eq!(decision(&file, "add_note"), Err(AssuranceDeny::RevocationNotOrdered));
+    assert_eq!(
+        decision(&file, "add_note"),
+        Err(AssuranceDeny::RevocationNotOrdered)
+    );
     *tool_mut(&mut file, "ledger", "add_note") = tool_mut(&mut file, "ledger", "add_note")
         .clone()
         .with_post_kill_execution(PostKillExecution::Acceptable);
