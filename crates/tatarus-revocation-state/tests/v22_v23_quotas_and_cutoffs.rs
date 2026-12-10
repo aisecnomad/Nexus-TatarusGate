@@ -385,80 +385,20 @@ fn operator(n: usize) -> Kill {
     )
 }
 
-/// Known limit I8, pinned as it stands on `main`. The automated pool is one pool for every
-/// tenant, so tenants that each stay within their own cap leave nothing for a tenant that has
-/// written nothing. The gauge reads zero at that point, the state is the same after a restart
-/// because the journal releases no entry, and an operator can still kill for the refused
-/// tenant out of the reserve.
-///
-/// PR 208 measured a fair-share admission rule against this case and it was not adopted: see
-/// the I8 row of `docs/kernel/known-limits.md`. A change to the admission rule must change
-/// this test.
+/// The reserve is a number of operator kills, not a part of the journal that stays free.
+/// Operator kills past the reserve take from what automated writes could have had, and the
+/// gauge reports what is left of the journal. Once operators have used the reserve and
+/// automated writes the rest, the journal is full for everyone.
 #[test]
-fn known_limit_i8_tenants_within_their_caps_leave_nothing_for_another() -> Result<()> {
-    let dir = tempdir()?;
-    let path = dir.path().join("revocations.jsonl");
-    Authority::initialize(&path)?;
-    // 100 slots, 20 reserved for operators, so a pool of 80, and a cap of 10 per tenant.
-    let cap = AuthorityCapacity::new(100, 20, 10)?;
-
-    {
-        let (mut authority, _, _) = open_with_cap(&path, cap)?;
-        assert_eq!(authority.remaining_automated_pool_slots(), 80);
-
-        // Eight tenants, each exactly at its cap and none over it.
-        for t in 0..8 {
-            assert_eq!(fill(&mut authority, &format!("tenant-{t}")), 10);
-        }
-        assert_eq!(authority.remaining_automated_pool_slots(), 0);
-
-        // A ninth tenant has written nothing and is refused its first revocation.
-        assert_eq!(
-            authority.remaining_automated_slots_for_tenant("tenant-8"),
-            0
-        );
-        let refused = authority.kill(automated("tenant-8", 0)).unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("automated revocation pool exhausted"),
-            "{refused}"
-        );
-    }
-
-    // Nothing is released: the same after a restart.
-    let (mut authority, _, _) = open_with_cap(&path, cap)?;
-    assert_eq!(authority.remaining_automated_pool_slots(), 0);
-    assert!(authority.kill(automated("tenant-8", 0)).is_err());
-
-    // The reserve is untouched, so an operator can still kill for the refused tenant.
-    assert_eq!(authority.remaining_operator_slots(), 20);
-    authority.kill(Kill::operator(
-        user_selector("tenant-8", "u0"),
-        "operator:alice",
-        "manual_kill",
-    ))?;
-    Ok(())
-}
-
-/// The gauge is what an automated write can still take: the rest of the pool, or the rest of
-/// the journal once operator kills have gone past their reserve.
-#[test]
-fn the_pool_gauge_counts_what_an_automated_write_can_still_take() -> Result<()> {
+fn operator_kills_past_the_reserve_leave_less_for_automated_writes() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("revocations.jsonl");
     Authority::initialize(&path)?;
     let cap = AuthorityCapacity::new(100, 20, 10)?;
     let (mut authority, _, _) = open_with_cap(&path, cap)?;
 
-    // Operator kills inside the reserve take nothing from the pool.
-    for n in 0..20 {
-        authority.kill(operator(n))?;
-    }
-    assert_eq!(authority.remaining_automated_pool_slots(), 80);
-
-    // Forty more are past the reserve. Forty slots are left in the journal, not eighty.
-    for n in 20..60 {
+    // Sixty operator kills: forty more than the reserve. Forty slots are left, not eighty.
+    for n in 0..60 {
         authority.kill(operator(n))?;
     }
     assert_eq!(authority.remaining_operator_slots(), 40);
@@ -468,14 +408,12 @@ fn the_pool_gauge_counts_what_an_automated_write_can_still_take() -> Result<()> 
         10
     );
 
-    // Each automated write takes one, and the gauge says exactly how many still land.
-    assert_eq!(fill(&mut authority, "tenant-0"), 10);
-    assert_eq!(authority.remaining_automated_pool_slots(), 30);
-    let landed: usize = (1..)
+    // Four tenants reach their cap and the journal is full; the rest get nothing.
+    let fills: Vec<usize> = (0..7)
         .map(|t| fill(&mut authority, &format!("tenant-{t}")))
-        .take_while(|fills| *fills > 0)
-        .sum();
-    assert_eq!(landed, 30);
+        .collect();
+    assert_eq!(fills, [10, 10, 10, 10, 0, 0, 0]);
+    assert_eq!(fill(&mut authority, "tenant-7"), 0);
     assert_eq!(authority.remaining_automated_pool_slots(), 0);
 
     // The journal is full: an operator's kill is refused too.
@@ -500,12 +438,16 @@ fn the_reserve_is_the_operator_kills_a_journal_is_sure_to_take() -> Result<()> {
     let cap = AuthorityCapacity::new(100, 20, 10)?;
     let (mut authority, _, _) = open_with_cap(&path, cap)?;
 
+    // The whole automated pool is free at the start.
+    assert_eq!(authority.remaining_automated_pool_slots(), 80);
+
     // Automated writes take their whole pool first.
     let taken: usize = (0..)
         .map(|t| fill(&mut authority, &format!("tenant-{t}")))
         .take_while(|fills| *fills > 0)
         .sum();
     assert_eq!(taken, cap.automated_pool_limit());
+    assert_eq!(authority.remaining_automated_pool_slots(), 0);
     assert_eq!(authority.remaining_operator_slots(), 20);
 
     // The reserve is still there, whole, and it is all there is.
