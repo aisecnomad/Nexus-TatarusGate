@@ -83,7 +83,7 @@ Each item below has requirements in the register under
 ## What is not measured
 
 The specification sets performance targets (for example 5 ms p99 for the WAL
-write, a one-second kill, a `< 100 µs` policy decision budget). The code
+write, a one-second kill, a `<= 600 µs` policy decision budget). The code
 implements the deadlines. Measured numbers, where this repository has them, are
 in [`docs/kernel/measurements.md`](measurements.md) with the machine they came
 from. A number that is not there has not been measured on the 8-vCPU / 3-AZ

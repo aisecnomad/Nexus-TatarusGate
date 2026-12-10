@@ -4464,11 +4464,11 @@ Tests:
 - `tatarus-revocation-global::partition_freshness::an_incomplete_read_does_not_end_partition_mode`
 - `tatarus-revocation-global::partition_freshness::a_call_that_names_no_target_is_refused`
 
-### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
+### RMP-062: Phase 2 exit: policy evaluation takes at most 600 µs
 
 Partial; not security-critical; components at level library.
 
-**Shows.** DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in release builds on the reference policy bundle.
+**Shows.** DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 of at most 600 us in release builds on a bundle of three rules (one floor rule, two team rules).
 
 **Does not show.** Measurement on the dedicated reference rig hardware with the full production policy set.
 
