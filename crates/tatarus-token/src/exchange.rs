@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
 use tatarus_core::{
-    BackendName, Jti, PodUid, ResourceUri, ScopeName, SpiffeId, TaintView, UnixMillis,
+    BackendName, Jti, PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, TaintView, UnixMillis,
 };
 
 use crate::signed::{fits, within_bounds};
@@ -169,6 +169,15 @@ pub struct ExchangeContext<'a> {
     /// Whether the revocation list names the tree, its user, the caller or the
     /// target.
     pub revoked: bool,
+    /// The digest `H` of an approval the Token Service verified for itself,
+    /// for the call this exchange is for, or `None`. The service sets it only
+    /// once it has checked every approver's signature against its own approver
+    /// roots and marked the ticket used; it is never a value read from the
+    /// request, nor from a record an enforcement point wrote. The child carries
+    /// it as its `approval` claim, and only with it does rule 11 issue a
+    /// destructive scope, or mint toward an external sink for a tree that holds
+    /// both untrusted content and sensitive data.
+    pub approval: Option<Sha256Digest>,
 }
 
 /// The result of an exchange that every rule allowed.
@@ -316,13 +325,18 @@ pub fn exchange(
         return Err(ExchangeError::ScopeTooWide);
     }
 
-    // Rule 11. Approvals are not built yet, so a mint that needs one is
-    // refused rather than issued without it.
-    if scope.contains_any(&target.destructive) {
-        return Err(ExchangeError::ApprovalRequired);
-    }
-    if target.external_sink && ctx.taint.effective().is_exfiltration_risk() {
-        return Err(ExchangeError::ApprovalRequired);
+    // Rule 11. A destructive scope, and a mint toward an external sink for a
+    // tree that holds both untrusted content and sensitive data, go only to a
+    // token that carries an approval: the one the Token Service verified and
+    // gave as `ctx.approval`. Without one the mint is refused, never issued
+    // unapproved. The approval lifts this rule and no other.
+    if ctx.approval.is_none() {
+        if scope.contains_any(&target.destructive) {
+            return Err(ExchangeError::ApprovalRequired);
+        }
+        if target.external_sink && ctx.taint.effective().is_exfiltration_risk() {
+            return Err(ExchangeError::ApprovalRequired);
+        }
     }
 
     // Rule 8, key binding.
@@ -375,7 +389,7 @@ pub fn exchange(
         pod_uid: caller.pod_uid.clone(),
         cnf,
         act: Some(act),
-        approval: None,
+        approval: ctx.approval,
     };
     // Checked before the call is charged: a token that no reader would
     // accept is never minted, so the tree never pays for one.

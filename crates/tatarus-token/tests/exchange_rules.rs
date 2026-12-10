@@ -144,6 +144,8 @@ struct World {
     registry: BTreeMap<ResourceUri, (Workload, Target)>,
     taint: TaintView,
     revoked: bool,
+    /// The approval the Token Service verified for the call, if any.
+    approval: Option<Sha256Digest>,
 }
 
 /// One Registry row: resource, namespace, service account (also the entry's
@@ -270,6 +272,7 @@ impl World {
             registry,
             taint: TaintView::Known(TaintFlags::CLEAN),
             revoked: false,
+            approval: None,
         }
     }
 
@@ -368,6 +371,7 @@ impl World {
             lineage,
             taint: self.taint,
             revoked: self.revoked,
+            approval: self.approval,
         };
         exchange(&verified(parent), request, &ctx, now)
     }
@@ -849,6 +853,7 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
         lineage: &lineage,
         taint: world.taint,
         revoked: false,
+        approval: None,
     };
     assert_eq!(
         exchange(&parent, &ask(far.as_str(), "ledger:read"), &ctx, NOW),
@@ -1022,6 +1027,7 @@ fn the_registry_record_must_be_for_the_resource_asked_for() {
         lineage: &lineage,
         taint: world.taint,
         revoked: false,
+        approval: None,
     };
     assert_eq!(
         exchange(
@@ -1364,6 +1370,7 @@ fn a_child_never_takes_its_parents_jti() {
         lineage: &lineage,
         taint: world.taint,
         revoked: false,
+        approval: None,
     };
     let request = ask(RECONCILER, "agent:invoke");
     let error = exchange(&verified(&root), &request, &ctx, NOW).unwrap_err();
@@ -1477,6 +1484,67 @@ fn a_destructive_scope_needs_an_approval() {
             )
             .is_ok()
     );
+}
+
+#[test]
+fn an_approval_the_service_verified_is_carried_and_admits_the_destructive_scope() {
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let h = Sha256Digest::from_bytes([0xA5; 32]);
+    world.approval = Some(h);
+    for text in ["ledger:delete", "ledger:read ledger:delete"] {
+        let minted = world
+            .run(&coordinator, &world.root(), &ask(ERP, text), NOW)
+            .unwrap();
+        assert_eq!(minted.claims.approval, Some(h), "{text}");
+        assert_eq!(minted.claims.scope, Scope::parse(text).unwrap(), "{text}");
+    }
+    // The approval lifts rule 11 and no other: with it in hand, a scope outside the policy
+    // maximum is still too wide, and a revoked tree still mints nothing.
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &ask(ERP, "ledger:admin"), NOW)),
+        ExchangeError::ScopeTooWide
+    );
+    world.revoked = true;
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &ask(ERP, "ledger:delete"), NOW)),
+        ExchangeError::Revoked
+    );
+    world.revoked = false;
+    // A token minted while the service verified nothing carries nothing.
+    world.approval = None;
+    let minted = world
+        .run(&coordinator, &world.root(), &ask(ERP, "ledger:read"), NOW)
+        .unwrap();
+    assert_eq!(minted.claims.approval, None);
+}
+
+#[test]
+fn an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree() {
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let to_sink = ask(PARTNER, "hook:send");
+    let h = Sha256Digest::from_bytes([0x5A; 32]);
+    for taint in [
+        TaintView::Known(TaintFlags {
+            untrusted_content: true,
+            sensitive_data: true,
+        }),
+        TaintView::Unknown,
+    ] {
+        world.taint = taint;
+        world.approval = None;
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &to_sink, NOW)),
+            ExchangeError::ApprovalRequired,
+            "{taint:?}"
+        );
+        world.approval = Some(h);
+        let minted = world
+            .run(&coordinator, &world.root(), &to_sink, NOW)
+            .unwrap();
+        assert_eq!(minted.claims.approval, Some(h), "{taint:?}");
+    }
 }
 
 #[test]
@@ -2072,6 +2140,7 @@ fn exchange_and_sign_stop_at_the_same_byte() {
             lineage: &lineage,
             taint: world.taint,
             revoked: false,
+            approval: None,
         };
         match exchange(&parent, &ask(far(n).as_str(), "ledger:read"), &ctx, NOW) {
             Ok(minted) => {
