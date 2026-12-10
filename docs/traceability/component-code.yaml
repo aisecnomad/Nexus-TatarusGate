@@ -201,11 +201,25 @@ components:
   sidecar:
     level: none
   memory-guard:
-    level: none
+    level: library
+    crates:
+    - tatarus-memory
+    note: Byte-preserving text guard with tenant, owner and trust partitions, screened read and
+      write, expiry, digest checking, pre-release taint and a separately scoped encrypted PostgreSQL
+      store. Managed rewriting providers, live taint and policy integration remain open.
   discovery-scanner:
-    level: none
+    level: primitives
+    crates:
+    - tatarus-governance
+    note: Signed findings validation and bounded hold decisions using independent mesh evidence.
+      PostgreSQL serializes scope budgets and replay watermarks across sessions. Deployed intake
+      and runtime hold enforcement remain open.
   agentbom-compiler:
-    level: none
+    level: primitives
+    crates:
+    - tatarus-governance
+    note: Native inventory index, reviewed workload binding and pinned SLSA image statement checks.
+      Registry grant intersection and controller admission integration remain open.
   console:
     level: none
   release-pipeline:

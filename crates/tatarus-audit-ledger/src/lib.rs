@@ -44,6 +44,7 @@
 //!   tampered spool recoveries leave the ledger's stored chain and gap state untouched.
 
 pub mod chain;
+pub mod coverage;
 pub mod enrolment;
 pub mod integrity;
 pub mod merkle;

@@ -361,6 +361,30 @@ RUST_GATES = [
         '            | tee "$RUNNER_TEMP/native-postgres-replay.log"',
         "          grep -Fx 'test native_postgres_exchange ... ok' \"$RUNNER_TEMP/native-postgres-replay.log\"",
     ],
+    [
+        "      - name: Enforce memory and discovery persistence against PostgreSQL",
+        "        shell: bash",
+        "        run: |",
+        "          set -euo pipefail",
+        "          image=\"docker.io/library/postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9\"",
+        "          runtime=(docker run --rm --network none --read-only --user postgres --cap-drop ALL",
+        "                   --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777)",
+        "          version=\"$(\"${runtime[@]}\" --entrypoint initdb \"$image\" --version)\"",
+        "          echo \"$version\"",
+        "          [[ \"$version\" =~ ^initdb\\ \\(PostgreSQL\\)\\ ([0-9]+)\\. ]]",
+        "          (( BASH_REMATCH[1] >= 17 ))",
+        "          run_case() {",
+        "            local package=\"$1\" case_name=\"$2\" executable",
+        "            executable=\"$(cargo test --locked -p \"$package\" --test postgres --no-run --message-format=json |",
+        "              jq -ers '[.[] | select(.reason == \"compiler-artifact\" and .target.kind == [\"test\"] and .target.name == \"postgres\") | .executable]",
+        "                       | select(length == 1) | .[0]')\"",
+        "            \"${runtime[@]}\" --mount \"type=bind,source=$executable,target=/usr/local/bin/acceptance,readonly\" \\",
+        "              --entrypoint /usr/local/bin/acceptance \"$image\" --exact --ignored \"$case_name\" | tee \"$RUNNER_TEMP/$package-postgres.log\"",
+        "            grep -Fx \"test $case_name ... ok\" \"$RUNNER_TEMP/$package-postgres.log\"",
+        "          }",
+        "          run_case tatarus-memory tls_store_persists_encrypted_records_and_preserves_tombstones",
+        "          run_case tatarus-governance scope_budget_and_replay_state_survive_new_sessions",
+    ],
 ]
 
 MSRV = (
@@ -531,6 +555,7 @@ CONTRACTS_GATES = [
         '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
         '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
         '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+        '          "$peer/bin/python" -I -m unittest discover -s tools/agentbom -v',
     ],
 ]
 
@@ -637,6 +662,11 @@ REFERENCE = (
             "          python -m pip install --only-binary=:all: --require-hashes -r requirements.txt",
         ],
         ["      - run: python -m unittest discover -s tests -v"],
+        [
+            "      - name: Verify cooperative SDK skill activation",
+            "        working-directory: sdk/python",
+            "        run: python -m unittest discover -s tests -v",
+        ],
         [
             "      - name: OAuth discovery on the pinned agentgateway release",
             "        run: |",
@@ -774,7 +804,7 @@ CONTROLLER = (
 # when inventory reports its lane, and the three repository-wide jobs always run.
 LANE_OF_JOB = {
     "reference": "reference", "rust": "cargo", "deny": "cargo", "msrv": "cargo", "controller": "controller",
-    "contracts": "contracts", "conformance": "conformance", "traceability": "traceability",
+    "contracts": "contracts", "conformance": "conformance", "traceability": "traceability", "sidecar": "sidecar",
 }
 
 
@@ -799,6 +829,18 @@ class TheGatesRunWhole(unittest.TestCase):
         expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
         expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         self.assertEqual(conditions, expected)
+
+    def test_sidecar_lane_calls_the_api_and_packet_rehearsal(self):
+        header, steps = job_parts(self.code, "sidecar")
+        self.assertEqual(header, [
+            "    name: Sidecar namespace admission and packet isolation",
+            "    needs: inventory",
+            "    if: needs.inventory.outputs.has_sidecar == 'true'",
+            "    runs-on: ubuntu-24.04",
+            "    timeout-minutes: 15",
+        ])
+        for script in ("check_admission.py", "check_traffic.py", "check_identity.py"):
+            self.assertIn(f'          python3 -I deploy/sidecar/{script} "$config" "kind-$name"', steps[-1])
 
     def test_the_workflow_environment_is_exactly_this(self):
         top = self.code[: self.code.index("jobs:")]
@@ -876,6 +918,7 @@ class TheGatesRunWhole(unittest.TestCase):
             '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
             '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
             '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+            '          "$peer/bin/python" -I -m unittest discover -s tools/agentbom -v',
         ]
         self.assertIn((checkout, replay), list(zip(steps, steps[1:])))
 
