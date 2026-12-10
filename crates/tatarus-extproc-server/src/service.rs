@@ -85,10 +85,34 @@ impl ServerSettings {
     }
 }
 
+/// The header that marks a `Check` denial's local reply.
+///
+/// Envoy sends a reply it makes itself, `ext_authz`'s denial among them,
+/// through the encoder filters, so the `ext_proc` filter opens a stream for
+/// it whose first message is the response headers. Unmarked, that reply
+/// cannot be told from a backend's answer whose request skipped this
+/// server, and it is refused: the caller would get `403` where `Check`
+/// denied `401` or `429`. The mark is a single-use tag that `Check`
+/// records with the status it denied with; the stream that presents it
+/// passes the reply unchanged, the mark removed.
+const DENIAL_HEADER: &str = "x-tatarus-denial";
+
+/// How many denials, per call the server may run at once, can wait for
+/// their local reply's stream. Past it a denial goes out unmarked, and its
+/// caller gets `403`: still a refusal.
+const DENIALS_PER_WORKER: usize = 16;
+
+/// A `Check` denial waiting for its local reply's stream.
+struct Denied {
+    /// The status `Check` denied with, which the reply must carry.
+    status: u16,
+}
+
 /// The server. Cheap to clone; every clone serves the same calls.
 pub struct ProcessingServer<G: Gateway> {
     gateway: Arc<G>,
     pending: Arc<PendingCalls<Waiting<G>>>,
+    denials: Arc<PendingCalls<Denied>>,
     workers: Arc<Semaphore>,
     settings: Arc<ServerSettings>,
 }
@@ -98,6 +122,7 @@ impl<G: Gateway> Clone for ProcessingServer<G> {
         Self {
             gateway: self.gateway.clone(),
             pending: self.pending.clone(),
+            denials: self.denials.clone(),
             workers: self.workers.clone(),
             settings: self.settings.clone(),
         }
@@ -121,9 +146,16 @@ impl<G: Gateway> ProcessingServer<G> {
             settings.max_in_flight,
             settings.pending_lifetime,
         ));
+        // A denial's local reply reaches its stream as soon as `Check`
+        // answers; it may take as long as an admitted call's request.
+        let denials = Arc::new(PendingCalls::new(
+            settings.max_in_flight.saturating_mul(DENIALS_PER_WORKER),
+            settings.pending_lifetime,
+        ));
         Self {
             gateway,
             pending,
+            denials,
             workers: Arc::new(Semaphore::new(settings.max_in_flight)),
             settings: Arc::new(settings),
         }
@@ -141,10 +173,13 @@ impl<G: Gateway> ProcessingServer<G> {
         self.pending.len()
     }
 
-    /// Drops the table entries of calls whose wait has ended. Their threads
-    /// abandon the calls themselves; this only frees the table.
+    /// Drops the table entries of calls whose wait has ended, and the marks
+    /// of denials whose local reply never came. The calls' threads abandon
+    /// the calls themselves; this only frees the tables.
     pub fn sweep(&self) {
-        drop(self.pending.expire(Instant::now()));
+        let now = Instant::now();
+        drop(self.pending.expire(now));
+        drop(self.denials.expire(now));
     }
 
     /// The handler for [`tatarus_net::serve`].
@@ -208,7 +243,7 @@ impl<G: Gateway> ProcessingServer<G> {
             Err(error) => return status_response(error.status()),
         }
         let outcome = self.run_check(request).await;
-        unary_response(&check_response(outcome))
+        unary_response(&check_response(outcome, &self.denials))
     }
 
     async fn run_check(&self, request: CheckRequest) -> CheckOutcome {
@@ -319,7 +354,7 @@ impl<G: Gateway> ProcessingServer<G> {
 /// The future [`ProcessingServer::handler`] returns.
 pub type ServeFuture = std::pin::Pin<Box<dyn Future<Output = Response<GrpcBody>> + Send + 'static>>;
 
-fn check_response(outcome: CheckOutcome) -> CheckResponse {
+fn check_response(outcome: CheckOutcome, denials: &PendingCalls<Denied>) -> CheckResponse {
     match outcome {
         CheckOutcome::Allow {
             tag,
@@ -346,6 +381,28 @@ fn check_response(outcome: CheckOutcome) -> CheckResponse {
         CheckOutcome::Deny(response) => {
             let (status, headers, _body) =
                 tatarus_mcp::refusal_reply(None, &response.refusal).into_parts();
+            let status = status.as_u16();
+            // The refusal's headers are ASCII the MCP reply wrote
+            // (`retry-after`, the content type); `value` is a string.
+            let mut headers: Vec<HeaderValueOption> = headers
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|v| HeaderValueOption::overwrite_text(k.as_str(), v))
+                })
+                .collect();
+            match denials.register(Denied { status }, Instant::now()) {
+                Ok(mark) => headers.push(HeaderValueOption::overwrite_text(
+                    DENIAL_HEADER,
+                    &mark.to_hex(),
+                )),
+                Err((error, _denied)) => tracing::warn!(
+                    %error,
+                    status,
+                    "a denial goes out unmarked; its caller will get 403"
+                ),
+            }
             CheckResponse {
                 status: Some(RpcStatus {
                     code: rpc_code::PERMISSION_DENIED,
@@ -353,18 +410,9 @@ fn check_response(outcome: CheckOutcome) -> CheckResponse {
                 }),
                 http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
                     status: Some(HttpStatus {
-                        code: i32::from(status.as_u16()),
+                        code: i32::from(status),
                     }),
-                    // The refusal's headers are ASCII the MCP reply wrote
-                    // (`retry-after`, the content type); `value` is a string.
-                    headers: headers
-                        .iter()
-                        .filter_map(|(k, v)| {
-                            v.to_str()
-                                .ok()
-                                .map(|v| HeaderValueOption::overwrite_text(k.as_str(), v))
-                        })
-                        .collect(),
+                    headers,
                     body: String::new(),
                 })),
             }
@@ -403,6 +451,31 @@ fn continue_headers(response: EnvoyResponseKind) -> ProcessingResponse {
         EnvoyResponseKind::Request => EnvoyResponse::RequestHeaders(common),
         EnvoyResponseKind::Response => EnvoyResponse::ResponseHeaders(common),
     })
+}
+
+/// Lets a `Check` denial's local reply through as Envoy made it, without
+/// its mark.
+fn pass_local_reply() -> ProcessingResponse {
+    ProcessingResponse::of(EnvoyResponse::ResponseHeaders(HeadersResponse {
+        response: Some(CommonResponse {
+            status: response_status::CONTINUE,
+            header_mutation: Some(HeaderMutation {
+                set_headers: Vec::new(),
+                remove_headers: vec![DENIAL_HEADER.to_owned()],
+            }),
+            ..CommonResponse::default()
+        }),
+    }))
+}
+
+/// Lets a response body through unchanged.
+fn continue_response_body() -> ProcessingResponse {
+    ProcessingResponse::of(EnvoyResponse::ResponseBody(BodyResponse {
+        response: Some(CommonResponse {
+            status: response_status::CONTINUE,
+            ..CommonResponse::default()
+        }),
+    }))
 }
 
 /// Replaces the body, in reply to the message that ended it: Envoy expects
@@ -560,6 +633,9 @@ struct Stream<G: Gateway> {
     sent: Option<(SentCall, G::Response)>,
     /// Whether Gate 8 released the response: its trailers may follow.
     released: bool,
+    /// Whether the stream carries a `Check` denial's local reply, which
+    /// passes unchanged: its body and trailers may follow.
+    local_reply: bool,
     response_status: u16,
     response_headers: Vec<(String, Vec<u8>)>,
 }
@@ -577,6 +653,7 @@ impl<G: Gateway> Stream<G> {
             forwarded: false,
             sent: None,
             released: false,
+            local_reply: false,
             response_status: 0,
             response_headers: Vec::new(),
         }
@@ -643,8 +720,8 @@ impl<G: Gateway> Stream<G> {
         headers: Option<crate::proto::HeaderMap>,
         end_of_stream: bool,
     ) -> Step {
-        if self.waiting.is_some() || self.sent.is_some() {
-            // Request headers twice on one stream.
+        if self.waiting.is_some() || self.sent.is_some() || self.local_reply {
+            // Request headers twice on one stream, or after a response.
             return Step::Last(policy_error(None));
         }
         self.request_headers = header_pairs(headers);
@@ -752,6 +829,9 @@ impl<G: Gateway> Stream<G> {
         end_of_stream: bool,
     ) -> Step {
         if self.sent.is_none() {
+            if self.carries_nothing() {
+                return self.local_reply_headers(headers, end_of_stream);
+            }
             return Step::Last(policy_error(self.request_id.as_ref()));
         }
         self.response_headers = header_pairs(headers);
@@ -764,8 +844,66 @@ impl<G: Gateway> Stream<G> {
         Step::Reply(continue_headers(EnvoyResponseKind::Response))
     }
 
+    /// Whether nothing has come on this stream before: no request, no
+    /// response.
+    fn carries_nothing(&self) -> bool {
+        self.request_headers.is_empty()
+            && self.waiting.is_none()
+            && self.request_id.is_none()
+            && !self.forwarded
+            && !self.released
+            && !self.local_reply
+    }
+
+    /// Response headers on a stream with no request: Envoy passing through
+    /// `ext_proc` a reply it made itself. A reply that carries one live
+    /// denial mark, with the status that denial had, is `Check`'s denial and
+    /// passes unchanged but for the mark. Anything else is refused, as any
+    /// response with no forwarded call is: under a configuration that skips
+    /// the request phase, a backend's answer would otherwise come back past
+    /// Gate 8.
+    fn local_reply_headers(
+        &mut self,
+        headers: Option<crate::proto::HeaderMap>,
+        end_of_stream: bool,
+    ) -> Step {
+        let headers = header_pairs(headers);
+        let mut marks = headers.iter().filter(|(name, _)| name == DENIAL_HEADER);
+        let mark = match (marks.next(), marks.next()) {
+            (Some((_, value)), None) => CallTag::from_hex(value),
+            _ => None,
+        };
+        let status = header_value(&headers, ":status")
+            .and_then(|v| std::str::from_utf8(&v).ok()?.parse::<u16>().ok());
+        // Taken before the status is compared: a mark is good for one
+        // stream, whatever that stream carries.
+        let denied = mark.and_then(|mark| self.server.denials.take(&mark, Instant::now()));
+        match (denied, status) {
+            (Some(denied), Some(status)) if denied.status == status => {
+                self.local_reply = true;
+                if end_of_stream {
+                    Step::Last(pass_local_reply())
+                } else {
+                    Step::Reply(pass_local_reply())
+                }
+            }
+            _ => {
+                tracing::warn!(
+                    marked = mark.is_some(),
+                    status,
+                    "a response with no request on its stream is not a denial this server made; refused"
+                );
+                Step::Last(policy_error(None))
+            }
+        }
+    }
+
     /// The response body: one message, as for the request.
     async fn response_body(&mut self, body: Vec<u8>) -> Step {
+        if self.local_reply {
+            // The body of a denial's local reply: Envoy's, not a backend's.
+            return Step::Reply(continue_response_body());
+        }
         if self.sent.is_none() {
             return Step::Last(policy_error(self.request_id.as_ref()));
         }
@@ -805,7 +943,7 @@ impl<G: Gateway> Stream<G> {
                 .finish_response(Vec::new(), ResponseEnd::Trailers(trailers))
                 .await;
         }
-        if self.released {
+        if self.released || self.local_reply {
             return Step::Reply(remove_trailers(EnvoyResponseKind::Response, trailers));
         }
         Step::Last(policy_error(self.request_id.as_ref()))
