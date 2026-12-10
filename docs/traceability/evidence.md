@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 650 named tests.
+Branch `main`. 347 of 3,889 requirements have an entry (308 of 2,757 security-critical): 4 full and 343 partial, over 660 named tests.
 
 ## By section
 
@@ -32,7 +32,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
 | Revocation and kill switch | REV | 151 | 0 | 17 |
 | Key management | KEY | 146 | 0 | 9 |
-| Threat model | THR | 218 | 0 | 0 |
+| Threat model | THR | 218 | 0 | 1 |
 | Observability and audit | OBS | 171 | 0 | 27 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
@@ -3256,6 +3256,26 @@ Tests:
 - `tatarus-token::certified_keys::the_issuer_signs_exactly_what_its_readers_accept`
 - `tatarus-token::mint_transaction::certified::a_key_whose_certificate_ends_before_the_token_charges_nothing`
 - `tatarus-token::mint_transaction::a_key_that_cannot_sign_charges_nothing`
+
+### THR-028: Configuration reaches an enforcement node only when it is signed
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** A Receipt WAL replica (`tatarus-wal-replica`) takes who may write which kind of statement, who may record a person's decision and who may read from a DSSE envelope of type `application/vnd.tatarusgate.wal-access.v1+json`, and applies it only when a platform administrator named in the pinned trust roots signed it with a key unexpired at the replica's clock. A policy signed by a key the roots do not name, by a signer of the roots in another role, or by the administrator as another kind of document (the revocation reader policy) is refused, as is one with a member this version does not know (`audit_mode`, `enforcement_mode`) or without a required member. A version lower than one accepted, or another document under an accepted version, is refused, and a policy refused for any reason leaves the version guard where it was. As a process, the replica refuses to start on each of these and serves nothing. Started on a signed policy, each caller gets exactly its grant over mutual TLS: a writer of mint records is refused an intent, a reader cannot write, a writer cannot read, and a workload the policy does not name, or a replica of the cluster, can neither write, read nor ask for health.
+
+**Does not show.** Configuration delivered to a node while it runs: the replica reads its policy at start only, so a new policy takes effect at its next restart. One administrator's signature is enough, as for the revocation reader policy; there is no two-person rule. The enforcement nodes the requirement names (controller, gateway, Engine) are not covered by these tests.
+
+Tests:
+- `tatarus-wal-replica::lib::policy::tests::a_policy_not_signed_by_a_platform_administrator_of_the_roots_is_refused`
+- `tatarus-wal-replica::lib::policy::tests::a_platform_administrators_signature_over_another_kind_of_document_is_refused`
+- `tatarus-wal-replica::lib::policy::tests::a_signer_whose_key_expired_cannot_sign_a_policy`
+- `tatarus-wal-replica::lib::policy::tests::a_member_this_version_does_not_know_is_refused_and_not_ignored`
+- `tatarus-wal-replica::lib::policy::tests::a_signed_policy_grants_exactly_what_it_lists`
+- `tatarus-wal-replica::lib::policy::tests::an_older_policy_or_another_document_of_an_accepted_version_is_refused`
+- `tatarus-wal-replica::lib::policy::tests::a_policy_refused_for_its_scope_does_not_move_the_version_guard`
+- `tatarus-wal-replica::binary::the_replica_does_not_start_on_a_policy_it_cannot_accept`
+- `tatarus-wal-replica::binary::a_policy_older_than_one_accepted_is_refused_at_the_next_start_and_records_survive`
+- `tatarus-wal-replica::binary::each_caller_gets_only_what_the_policy_grants`
 
 ### OBS-008: One receipt is written for every vault injection
 

@@ -1,0 +1,38 @@
+[package]
+name = "tatarus-wal-replica"
+description = "A Receipt WAL replica as a service: tatarus-wal's replica server on mutual TLS, admitting each caller by a signed access policy for its cluster."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tatarus-wal-replica"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rustix.workspace = true
+serde.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+tatarus-trust.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tatarus-devpki.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
