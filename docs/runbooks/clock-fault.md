@@ -46,16 +46,36 @@ pods reconnect elsewhere. No other node stops.
    ```
 
 2. Confirm the skew from the host itself, if it has `tatarusctl` and a
-   watcher configuration. A count above zero means its clock is more than
-   500 ms from the authority's signed time.
+   watcher configuration. Each run keeps its own files, so a later run does
+   not overwrite the one that confirmed the fault.
 
    ```bash
+   PROBE="$EVIDENCE_DIR/clock-probe-$(date -u +%Y%m%dT%H%M%SZ)"
    timeout 15 tatarusctl watch --network-config "$WATCH_CONFIG" --cluster "$CLUSTER" \
      --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
      --tenant "$PROBE_TENANT" --kind transaction --value clock-probe \
-     > "$EVIDENCE_DIR/clock-probe.jsonl" 2> "$EVIDENCE_DIR/clock-probe.err"
-   grep -c 'heartbeat clock skew' "$EVIDENCE_DIR/clock-probe.err"
+     > "$PROBE.jsonl" 2> "$PROBE.err"
+   echo "skew refusals: $(grep -c 'heartbeat clock skew' "$PROBE.err"), last status: $(tail -n 1 "$PROBE.jsonl" | jq -r '.status')"
    ```
+
+   A refusal means a signed heartbeat reached the host more than 500 ms from
+   the time it carries. The clock is within 500 ms only when there is no
+   refusal and the last status is `clear`, which a watcher reaches only by
+   accepting a heartbeat. A watcher that reaches no authority refuses
+   nothing either, and stays `unavailable`; its errors are in the `.err`
+   file. A clock off by more than an SVID's lifetime fails sooner: the
+   watcher stops at once with `the leaf certificate has already expired` or
+   `the leaf certificate is not valid yet`, and prints no status. A host
+   without `tatarusctl` and a watcher configuration cannot show `clear`
+   either, so step 5 cannot return it: provide both for the check, or keep
+   the host cordoned.
+
+   A heartbeat that arrives more than 500 ms late is refused in the same
+   way. So if the host's clock agrees with its time source (with chrony,
+   `chronyc tracking` shows the offset), the delay is on the network path to
+   the authority, not in the clock. If several hosts whose clocks agree with
+   their time sources all show refusals, suspect the authority's clock or
+   its path, and do not drain them for it.
 
 3. Not yet available: knowing that each enforcement point's receipt spool on
    the host has drained to the Audit Ledger, which is not built. Draining
@@ -73,9 +93,17 @@ pods reconnect elsewhere. No other node stops.
    kubectl drain "$K8S_NODE" --ignore-daemonsets --delete-emptydir-data --grace-period=240 --timeout=5m
    ```
 
-5. Manual: fix the host's time source (NTS, RFC 8915), then repeat step 2
-   until the count is zero. Only then return the host to service:
-   `kubectl uncordon "$K8S_NODE"`.
+5. Manual: fix the host's time source (NTS, RFC 8915), or the network path
+   if step 2 found the delay there, then repeat step 2 until it shows no
+   refusal and a `clear` status. Only then return the host to service. The
+   command below reads the last run of step 2 in this shell, and uncordons
+   the host only if that run passed.
+
+   ```bash
+   test "$(tail -n 1 "$PROBE.jsonl" | jq -r '.status')" = clear \
+     && ! grep -q 'heartbeat clock skew' "$PROBE.err" \
+     && kubectl uncordon "$K8S_NODE"
+   ```
 
 ## Exit check
 
@@ -86,7 +114,8 @@ host:
 kubectl get pods --all-namespaces --field-selector "spec.nodeName=$K8S_NODE" --output wide
 ```
 
-Before the host is uncordoned, step 2 prints `0`.
+Before the host is uncordoned, the last run of step 2 shows no skew
+refusal and a last status of `clear`.
 
 ## Drill record
 

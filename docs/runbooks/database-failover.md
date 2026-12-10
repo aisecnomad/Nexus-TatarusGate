@@ -47,7 +47,7 @@ revocation authority's journal does not live in this database.
    ```
 
 2. Find out whether any member accepts writes. A row ending in `f` names a
-   writable primary; go to step 6. No row means there is no primary: go on.
+   writable primary; go to step 7. No row means there is no primary: go on.
 
    ```bash
    psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5" \
@@ -55,51 +55,105 @@ revocation authority's journal does not live in this database.
    ```
 
 3. Not yet available: automatic failover with fencing, in under 60 seconds.
-   Instead, the platform on-call fences and promotes by hand (steps 4 and 5),
-   in the order the rehearsal in `tatarus-postgres-replay` proves.
+   Instead, the platform on-call fences, promotes and repoints by hand
+   (steps 4 to 6), in the order the rehearsal in `tatarus-postgres-replay`
+   proves.
 
 4. Manual: fence the old primary first. Stop it, isolate its host or detach
    its storage, and confirm that it cannot accept a write. Promoting a standby
    while the old primary can still accept writes splits the database, and
-   writes to one side are lost.
+   writes to one side are lost. Keep it fenced, and never start it on its old
+   data again: it may hold commits that no standby received. Rebuild it as a
+   standby of the new primary, with `pg_rewind` if the cluster runs with data
+   checksums or `wal_log_hints = on`, otherwise from a fresh base backup, and
+   keep the old data directory until the incident is closed.
 
-5. Promote the synchronous standby that has replayed the most. List each
-   member's replay position, then promote the one with the highest position
-   and set its synchronous standbys.
+5. Promote the standby that holds the most WAL. A standby can have received
+   more WAL than it has replayed, and an acknowledged commit may exist only
+   in the WAL a standby has received, so the listing compares the greater of
+   the two, as a byte position in its last column. Run the listing twice, a
+   few seconds apart: a standby that restarted may still be replaying WAL it
+   holds, and its position grows until it has. Once no position changes,
+   choose the member with the highest one: promoting another loses the
+   commits only it holds.
+
+   Set the new primary's synchronous standbys while it is still a standby,
+   then promote it. In that order no commit after the promotion is
+   acknowledged without a standby: until one streams to the new primary
+   (step 6), commits wait. The promotion runs only while the setting is in
+   effect, and prints `t`; no row means it is not, so check the setting and
+   run the command again.
 
    ```bash
    for HOST in ${DB_HOSTS//,/ }; do
-     psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery(), pg_last_wal_replay_lsn()"
+     psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery(), pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0')"
    done
-   export NEW_PRIMARY=pg-1.pg                          # the standby with the highest replay position
+   export NEW_PRIMARY=pg-1.pg                          # the standby with the highest position
    export SYNC_STANDBYS='ANY 1 (pg_2)'                 # the remaining synchronous standbys, by application_name
-   psql "host=$NEW_PRIMARY dbname=$DB_NAME" -Atc 'SELECT pg_promote()'
-   psql "host=$NEW_PRIMARY dbname=$DB_NAME" -c "ALTER SYSTEM SET synchronous_standby_names = '$SYNC_STANDBYS'" -c 'SELECT pg_reload_conf()'
+   psql "host=$NEW_PRIMARY dbname=$DB_NAME connect_timeout=5" -c "ALTER SYSTEM SET synchronous_standby_names = '$SYNC_STANDBYS'" -c 'SELECT pg_reload_conf()'
+   psql "host=$NEW_PRIMARY dbname=$DB_NAME connect_timeout=5" -Atc "SELECT pg_promote() WHERE current_setting('synchronous_standby_names') <> ''"
    ```
 
-6. Check that the standbys stream to the new primary, and look for commits
-   stuck waiting for a standby.
+   If no other standby is left, commits wait until step 4's rebuild of the
+   old primary streams. Do not clear `SYNC_STANDBYS` to let them through: a
+   commit would then be acknowledged while its data is on one node only.
+
+6. Point every other standby at the new primary. Each keeps its own
+   connection settings, such as its user and `application_name`; only the
+   host changes. A member that is not in recovery is left alone, and one
+   that cannot be reached, such as the fenced old primary, prints a
+   connection error.
 
    ```bash
-   psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write" \
+   for HOST in ${DB_HOSTS//,/ }; do
+     [ "$HOST" = "$NEW_PRIMARY" ] && continue
+     printf '%s\n' "SELECT format('ALTER SYSTEM SET primary_conninfo = %L', regexp_replace(current_setting('primary_conninfo'), '(^|\s)host=\S+', '\1host=' || :'new')) WHERE pg_is_in_recovery() \gexec" 'SELECT pg_reload_conf() WHERE pg_is_in_recovery();' \
+       | psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -v new="$NEW_PRIMARY" -At
+   done
+   ```
+
+   If a standby's connection names its primary another way, such as by
+   `hostaddr` or through a name that moves with the primary, change that
+   instead. A standby that has received WAL the new primary lacks cannot
+   follow it; step 5's choice means none should. If one does, it never
+   reaches `streaming` in step 7, and its log says that the new timeline
+   forked off before its current recovery point: rebuild it from the new
+   primary as step 4 describes.
+
+7. Check that the standbys stream to the new primary and that a commit
+   completes. The probe creates a temporary table, which writes WAL, so its
+   commit waits for a synchronous standby like any other; `timeout` bounds
+   the wait. It asks for `remote_apply`, the level the replay adapter in
+   `tatarus-postgres-replay` uses, so it completes only once a synchronous
+   standby has applied the commit, and it records the time it completed.
+
+   ```bash
+   psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5" \
      -Atc 'SELECT application_name, state, sync_state FROM pg_stat_replication ORDER BY 1'
-   psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write" \
+   timeout 10 psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5 options='-c synchronous_commit=remote_apply'" \
+     -Atc 'CREATE TEMP TABLE failover_probe AS SELECT now() AS at' \
+     && date -u +%Y-%m-%dT%H:%M:%SZ >> "$EVIDENCE_DIR/writes-completed-at"
+   psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5" \
      -Atc "SELECT pid, now() - xact_start FROM pg_stat_activity WHERE wait_event = 'SyncRep'"
    ```
 
-   Manual: end a stuck session with `SELECT pg_terminate_backend(<pid>)`, not
-   `pg_cancel_backend`. Its transaction is already committed on the primary
-   and not yet acknowledged by a standby; terminating also frees the
-   connection.
+   The probe prints `SELECT 1`. A session waiting in `SyncRep` has committed
+   on the new primary and waits for a standby to confirm it; it finishes on
+   its own once a synchronous standby streams, and a probe stopped by
+   `timeout` leaves one such session behind. Do not end these sessions:
+   ending one tells its client the commit failed while the data stays, on
+   no standby. If they keep waiting while standbys stream, the names in
+   `SYNC_STANDBYS` do not match the standbys' `application_name`: correct
+   the setting as in step 5.
 
-7. Not yet available: counting live trees as tainted and rebuilding the
+8. Not yet available: counting live trees as tainted and rebuilding the
    volatile caches after the failover, which gateways do on their own in the
    specification. The rebuild exists as a library function
    (`VolatileReplayCache::rebuild_after_failover` in `tatarus-state-store`),
    and no gateway runs yet. Instead, record this as open in the incident
    record so that the drill checks it once gateways exist.
 
-8. Manual: if the database was restored from a backup rather than failed
+9. Manual: if the database was restored from a backup rather than failed
    over, apply every revocation entry recorded after the backup was taken
    before any high-impact call or new delegation is served
    ([When parts are missing](../spec/architecture.md#when-parts-are-missing)).
@@ -109,19 +163,29 @@ revocation authority's journal does not live in this database.
 
 ## Exit check
 
-A member accepts writes, the standbys stream to it, no session is stuck in
-`SyncRep`, and the old primary is fenced:
+Only the new primary accepts writes, a commit completes on it once a
+synchronous standby has applied it, and no session waits in `SyncRep`:
 
 ```bash
+for HOST in ${DB_HOSTS//,/ }; do
+  psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery()"
+done
+timeout 10 psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5 options='-c synchronous_commit=remote_apply'" \
+  -Atc 'CREATE TEMP TABLE failover_probe AS SELECT now() AS at' \
+  && date -u +%Y-%m-%dT%H:%M:%SZ >> "$EVIDENCE_DIR/writes-completed-at"
 psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5" \
-  -Atc 'SELECT inet_server_addr(), pg_is_in_recovery()'
-psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write" \
+  -Atc "SELECT application_name FROM pg_stat_replication WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum') ORDER BY 1"
+psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5" \
   -Atc "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'"
 ```
 
-The first prints the new primary and `f`; the second prints `0`. Record the
-time from the loss of the primary to the first write the new primary
-accepted.
+The loop prints `f` for the new primary only: every other member prints
+`t`, or a connection error while it stays fenced. A second `f` is a second
+primary; fence it at once (step 4). The probe prints `SELECT 1`. The next
+command names at least one synchronous standby: with none, the new primary
+acknowledges commits without a standby, and the probe proves nothing. The
+last prints `0`. Record the time from the loss of the primary to the first
+line of `$EVIDENCE_DIR/writes-completed-at`.
 
 ## Drill record
 

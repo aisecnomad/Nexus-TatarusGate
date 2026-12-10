@@ -64,17 +64,23 @@ known-good.
    promote.
 
 3. Verify the running fleet against the known-good digests. List the image
-   digest of every container the cluster reports, then the ones not on the
-   known-good list:
+   digest of every container the cluster reports, init and ephemeral
+   containers included, then the ones not on the known-good list. Each
+   command runs only if the one before it succeeded, so a failed `kubectl`
+   cannot leave an empty list that looks clean, and the last line prints both
+   counts: the first must not be 0.
 
    ```bash
-   kubectl get pods --all-namespaces --output jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.imageID}{"\n"}{end}{range .status.initContainerStatuses[*]}{.imageID}{"\n"}{end}{end}' \
-     | sed 's/.*@//' | sort -u > "$EVIDENCE_DIR/running-digests.txt"
-   sort -u "$KNOWN_GOOD" | comm -23 "$EVIDENCE_DIR/running-digests.txt" - > "$EVIDENCE_DIR/unknown-digests.txt"
+   kubectl get pods --all-namespaces --output json > "$EVIDENCE_DIR/pods.json" \
+     && jq -r '.items[].status | (.containerStatuses // []) + (.initContainerStatuses // []) + (.ephemeralContainerStatuses // []) | .[].imageID | select(. != null and . != "") | sub(".*@"; "")' "$EVIDENCE_DIR/pods.json" | sort -u > "$EVIDENCE_DIR/running-digests.txt" \
+     && sort -u "$KNOWN_GOOD" | comm -23 "$EVIDENCE_DIR/running-digests.txt" - > "$EVIDENCE_DIR/unknown-digests.txt" \
+     && wc -l "$EVIDENCE_DIR/running-digests.txt" "$EVIDENCE_DIR/unknown-digests.txt"
    ```
 
    Each digest in `unknown-digests.txt` is a running image that is not known
    to be good: find its pods and stop them, or record why it is safe. A
+   digest without the `sha256:` of a registry manifest, such as an image
+   loaded on a host by hand, is never on the list, so it is listed too. A
    compromised host's kubelet can misreport what it runs, so check a sample
    on the hosts themselves by hashing each container's executable.
 
@@ -90,13 +96,16 @@ known-good.
    from a clone checked out at a commit recorded before the suspected
    compromise, such as the commit of the last release that verified. Use the
    full commit hash, not a tag: a tag can be moved. Set that commit, the
-   artifact, its attestation, its tag and its commit first.
+   artifact, its attestation, its tag and its commit first. The release's
+   commit is the full 40-character hash from its release record, not one
+   read from the tag, for the same reason.
 
    ```bash
-   export KNOWN_GOOD=0123456789abcdef0123456789abcdef01234567   # recorded before the incident
-   export ARTIFACT=/path/to/source.tar.gz PROVENANCE=/path/to/source.tar.gz.intoto.jsonl TAG=v1.2.3 COMMIT=0123abc
+   export VERIFIER_COMMIT=0123456789abcdef0123456789abcdef01234567   # recorded before the incident
+   export ARTIFACT=/path/to/source.tar.gz PROVENANCE=/path/to/source.tar.gz.intoto.jsonl TAG=v1.2.3
+   export COMMIT=89abcdef0123456789abcdef0123456789abcdef            # the release's full commit hash
    git fetch origin main
-   git checkout --detach "$KNOWN_GOOD"
+   git checkout --detach "$VERIFIER_COMMIT"
    git rev-parse HEAD > "$EVIDENCE_DIR/verifier-commit"
    tools/ci/fetch_slsa_verifier.sh "$EVIDENCE_DIR/bin"
    "$EVIDENCE_DIR/bin/slsa-verifier" verify-artifact "$ARTIFACT" --provenance-path "$PROVENANCE" \

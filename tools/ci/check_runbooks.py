@@ -27,6 +27,9 @@ The check fails when:
   ``crates/tatarusctl/src`` does not define, leaves out a flag the
   subcommand requires, or gives a kill or a watch a tenant, value, owner or
   reason code that the revocation authority refuses;
+* a number it quotes from the code, such as the journal capacity that a
+  capacity check computes with, differs from the constant in the code, or
+  that constant cannot be read;
 * its drill record does not open with ``Unconfirmed:`` or ``Confirmed:``
   (``OPS-046``: a target no drill has measured is reported as unconfirmed),
   or has no table whose columns include the date, who ran the drill and the
@@ -85,6 +88,26 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 REDIRECTION = re.compile(r"^(?:\d*|&)(?:>>?|<)")
 FENCE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)\s*$")
 STEP = re.compile(r"^(\d+)\.\s+(.*)$")
+REVOCATION_STATE = Path("crates") / "tatarus-revocation-state" / "src"
+# Numbers the runbooks quote from the code: the pattern that finds a quote,
+# the file that defines the number and the constant's name. The capacity
+# checks in regional-failover.md and suspected-compromise-of-an-enforcement-
+# point.md compute with these, so a limit that changes in the code without
+# the runbooks would let a kill list overrun the journal, or refuse one that
+# fits. Patterns match the runbook with its whitespace made single spaces,
+# so a quote may wrap over lines; TheRepository's tests check that each still
+# finds one.
+NUMBER = r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"  # 10,000 or 10000, never a trailing comma
+QUOTED_NUMBERS = (
+    (r"holds at most " + NUMBER + r" entries", REVOCATION_STATE / "revocation.rs", "MAX_ENTRIES"),
+    (r"so " + NUMBER + r" less the lines", REVOCATION_STATE / "revocation.rs", "MAX_ENTRIES"),
+    (r"\$\(\( ?" + NUMBER + r" - \$\(jq '\.sequence'", REVOCATION_STATE / "revocation.rs", "MAX_ENTRIES"),
+    (r"at least " + NUMBER + r" entries free, the size of the operator reserve",
+     REVOCATION_STATE / "revocation.rs", "DEFAULT_OPERATOR_RESERVE"),
+    (r"must print at least " + NUMBER, REVOCATION_STATE / "revocation.rs", "DEFAULT_OPERATOR_RESERVE"),
+    (r"If it is below " + NUMBER, REVOCATION_STATE / "revocation.rs", "DEFAULT_OPERATOR_RESERVE"),
+    (r"name up to " + NUMBER + r" receipts", REVOCATION_STATE / "receipt.rs", "MAX_RECEIPTS"),
+)
 
 
 class SpecError(Exception):
@@ -616,6 +639,32 @@ def check_runbook(runbook: Runbook, row: dict[str, str] | None,
     return errors
 
 
+def constant(root: Path, source: Path, name: str) -> int | None:
+    """The value of ``const NAME: <type> = <integer>;`` in ``source``, if any."""
+    try:
+        text = (root / source).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    found = re.findall(rf"\bconst {re.escape(name)}\s*:\s*\w+\s*=\s*([0-9][0-9_]*)\s*;", text)
+    # Two definitions would leave the quote's meaning open: read neither.
+    return int(found[0].replace("_", "")) if len(found) == 1 else None
+
+
+def quoted_numbers(text: str, root: Path) -> list[str]:
+    """Each number ``text`` quotes from the code that the code does not set."""
+    errors = []
+    flat = normalise(text)
+    for pattern, source, name in QUOTED_NUMBERS:
+        for match in re.finditer(pattern, flat):
+            quoted = match.group(1)
+            value = constant(root, source, name)
+            if value is None:
+                errors.append(f"quotes {quoted} for {name}, which {source} does not define once")
+            elif int(quoted.replace(",", "")) != value:
+                errors.append(f"quotes {quoted} for {name}, but {source} sets it to {value}")
+    return errors
+
+
 def unconfirmed(root: Path) -> list[str]:
     """The runbooks whose target no drill has confirmed (``OPS-046``)."""
     found = []
@@ -650,6 +699,7 @@ def check(root: Path) -> tuple[list[str], int]:
                 errors.append(f"{path.relative_to(root)}: has the title of {seen[runbook.title].name}")
             seen.setdefault(runbook.title, path)
         problems = check_runbook(runbook, rows.get(runbook.title or ""), commands)
+        problems += quoted_numbers(path.read_text(encoding="utf-8"), root)
         errors.extend(f"{path.relative_to(root)}: {problem}" for problem in problems)
     for name in rows:
         if name not in seen:

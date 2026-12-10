@@ -56,22 +56,30 @@ not affected.
 2. Probe freshness from the affected side, on a host in the affected cluster
    that has a watcher configuration ([Phase 0](../phase-0.md)). The probe
    watches a transaction no one has killed, so its status shows freshness
-   alone.
+   alone. Each run keeps its own files, so a later run does not overwrite
+   the one the decision rests on.
 
    ```bash
+   PROBE="$EVIDENCE_DIR/partition-probe-$(date -u +%Y%m%dT%H%M%SZ)"
    timeout 15 tatarusctl watch --network-config "$WATCH_CONFIG" --cluster "$CLUSTER" \
      --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
      --tenant "$PROBE_TENANT" --kind transaction --value partition-probe \
-     > "$EVIDENCE_DIR/probe.jsonl" 2> "$EVIDENCE_DIR/probe.err"
-   tail -n 1 "$EVIDENCE_DIR/probe.jsonl"
-   sort -u "$EVIDENCE_DIR/probe.err"
+     > "$PROBE.jsonl" 2> "$PROBE.err"
+   tail -n 1 "$PROBE.jsonl"
+   sort -u "$PROBE.err"
    ```
 
-   `clear` means this host hears the authority: look for the stale nodes
-   elsewhere. `unavailable` with `revocation stream disconnected` or
-   `revocation pull failed` means it cannot. `heartbeat clock skew` means this
-   host's clock is wrong, not the network: follow
-   [Clock fault](clock-fault.md) instead.
+   Read the errors first. A line ending in `heartbeat clock skew` means this
+   host reaches the authority, but a heartbeat arrived more than 500 ms from
+   the time it carries. Such lines begin like those below, so check this
+   host's clock against its time source (with chrony, `chronyc tracking`).
+   If the clock is wrong, follow [Clock fault](clock-fault.md) instead. If it
+   is right, the path delays heartbeats, or, when hosts with good clocks all
+   show it, the authority's clock is wrong: stay in this runbook.
+
+   Otherwise `clear` means this host hears the authority: look for the
+   stale nodes elsewhere. `unavailable` with `revocation stream
+   disconnected` or `revocation pull failed` means it cannot.
 
 3. Check the authority itself, on its host. A head printed here means the
    authority serves and its journal verifies against the retained head, so

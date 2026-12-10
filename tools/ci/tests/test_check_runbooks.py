@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from check_runbooks import (  # noqa: E402
+    QUOTED_NUMBERS,
     ROOT,
     SpecError,
     check,
@@ -24,6 +25,7 @@ from check_runbooks import (  # noqa: E402
     cli_commands,
     kebab,
     main,
+    normalise,
     slug,
     spec_rows,
     unconfirmed,
@@ -235,6 +237,21 @@ class TheRepository(unittest.TestCase):
         self.assertIn("logical-agent", kill.flags["kind"].choices)
         self.assertFalse(commands["watch"].flags["dir"].required)
         self.assertIn("verify", commands["policy"].subcommands)
+
+
+    def test_each_quoted_number_still_finds_its_quote_and_its_constant(self):
+        # A pattern that no longer matches would let a runbook's number go
+        # unchecked, and a constant that cannot be read fails every quote.
+        text = normalise(
+            " ".join(
+                path.read_text(encoding="utf-8")
+                for path in sorted((ROOT / "docs" / "runbooks").glob("*.md"))
+            )
+        )
+        for pattern, source, name in QUOTED_NUMBERS:
+            with self.subTest(name=name, pattern=pattern):
+                self.assertRegex(text, pattern)
+                self.assertIn(f"const {name}:", (ROOT / source).read_text(encoding="utf-8"))
 
 
 class AWellFormedSet(Fixture):
@@ -570,6 +587,78 @@ class TheCommands(Fixture):
         errors = self.errors()
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("--kind takes one of", errors[0])
+
+
+QUOTING = (
+    "1. Check that the kills fit. A journal holds at most\n"
+    "   10,000 entries; this runbook leaves at least 2,000 entries free, the\n"
+    "   size of the operator reserve, and a spool can name up to 100,000 receipts.\n\n"
+    "   ```bash\n"
+    "   echo \"free: $(( 10000 - $(jq '.sequence' head.json) - 1 ))\"\n"
+    "   ```\n\n"
+    "   The line must print at least 2000. If it is below 2,000, stop. An\n"
+    "   empty journal means none are in use, so 10,000 less the lines stay free.\n"
+)
+
+
+class TheQuotedNumbers(Fixture):
+    """Numbers a runbook quotes from the code must be the code's."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = self.root / "crates" / "tatarus-revocation-state" / "src"
+        self.source.mkdir(parents=True)
+        self.limits(entries="10_000", reserve="2_000", receipts="100_000")
+        self.write("node-compromise.md", runbook(steps=QUOTING))
+
+    def limits(self, entries, reserve, receipts):
+        (self.source / "revocation.rs").write_text(
+            f"pub const MAX_ENTRIES: usize = {entries};\n"
+            f"pub const DEFAULT_OPERATOR_RESERVE: usize = {reserve};\n",
+            encoding="utf-8",
+        )
+        (self.source / "receipt.rs").write_text(
+            f"pub const MAX_RECEIPTS: usize = {receipts};\n", encoding="utf-8"
+        )
+
+    def test_numbers_the_code_sets_pass_even_when_a_quote_wraps(self):
+        self.assertEqual(self.errors(), [])
+
+    def test_a_capacity_changed_in_the_code_is_reported_in_prose_and_formula(self):
+        self.limits(entries="20_000", reserve="2_000", receipts="100_000")
+        errors = self.errors()
+        self.assertEqual(len(errors), 3, errors)
+        for error in errors:
+            self.assertIn("node-compromise.md: quotes", error)
+            self.assertIn("MAX_ENTRIES", error)
+            self.assertIn("sets it to 20000", error)
+
+    def test_the_reserve_and_the_spool_limit_are_checked(self):
+        self.limits(entries="10_000", reserve="1_000", receipts="50_000")
+        errors = self.errors()
+        self.assertEqual(len(errors), 4, errors)
+        self.assertIn("quotes 2,000 for DEFAULT_OPERATOR_RESERVE, but", "\n".join(errors))
+        self.assertEqual(sum("DEFAULT_OPERATOR_RESERVE" in error for error in errors), 3)
+        self.assertEqual(sum("MAX_RECEIPTS" in error for error in errors), 1)
+
+    def test_a_constant_that_cannot_be_read_fails_closed(self):
+        (self.source / "revocation.rs").unlink()
+        errors = self.errors()
+        self.assertEqual(len(errors), 6, errors)
+        self.assertTrue(all("does not define once" in error for error in errors), errors)
+
+    def test_a_constant_defined_twice_fails_closed(self):
+        (self.source / "receipt.rs").write_text(
+            "pub const MAX_RECEIPTS: usize = 100_000;\nconst MAX_RECEIPTS: usize = 5;\n",
+            encoding="utf-8",
+        )
+        self.assertOneError("quotes 100,000 for MAX_RECEIPTS", "does not define once")
+
+    def test_a_runbook_that_quotes_no_number_needs_no_constant(self):
+        (self.source / "revocation.rs").unlink()
+        (self.source / "receipt.rs").unlink()
+        self.write("node-compromise.md", runbook())
+        self.assertEqual(self.errors(), [])
 
 
 class TheIndex(Fixture):
