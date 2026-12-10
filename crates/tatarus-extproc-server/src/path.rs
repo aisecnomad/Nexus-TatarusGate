@@ -272,7 +272,16 @@ pub(crate) fn run_call<G: Gateway>(
         }
     };
 
-    let outcome = request_path(gateway, &call, admitted, parts, stream, trace_id);
+    let caller_mcp = caller_mcp_headers(&input.headers);
+    let outcome = request_path(
+        gateway,
+        runtime,
+        &call,
+        admitted,
+        parts,
+        stream,
+        &caller_mcp,
+    );
     if let Err(StreamOutcome::Forward(forwarded)) = reply.send(outcome) {
         // The stream closed before it could read the answer. A forward
         // that never reached Envoy was not sent, and is recorded so.
@@ -285,14 +294,20 @@ pub(crate) fn run_call<G: Gateway>(
 }
 
 /// Gates 4 to 7 on the body the stream delivered.
+///
+/// `caller_mcp` holds the caller's own MCP headers as `Check` read them.
+/// Envoy stripped them from the request on `Check`'s answer, so the stream
+/// does not carry them.
 fn request_path<G: Gateway>(
     gateway: &G,
+    runtime: &tokio::runtime::Handle,
     call: &Call<'_>,
     admitted: Admitted<'_>,
     mut parts: CallParts<G>,
     stream: StreamInput,
-    trace_id: TraceId,
+    caller_mcp: &[(String, Vec<u8>)],
 ) -> StreamOutcome<G> {
+    let trace_id = call.trace_id.clone();
     let Some(binding) = parts.binding.take() else {
         // The route has no registered backend: nothing to exchange a
         // credential for, nothing to forward to.
@@ -337,9 +352,29 @@ fn request_path<G: Gateway>(
         ));
     }
 
-    // The gates take the call's facts; the Engine port reads the body it
-    // is given here, and nothing else.
-    parts.ports.request_arrived(&stream.headers, &stream.body);
+    if stream.headers.iter().any(|(name, _)| is_mcp_header(name)) {
+        // `Check` had Envoy strip every MCP header before the stream
+        // opened. One on the stream was not stripped, or was written again
+        // after `Check` answered: the edge strip did not hold, and gate 4
+        // could not tell the caller's header from the other.
+        tracing::error!(
+            trace_id = %trace_id,
+            "an MCP header reached the stream after Check had Envoy strip it; call refused"
+        );
+        gateway.settle(admitted.abandon());
+        return StreamOutcome::Immediate(refusal(
+            Reason::PolicyError,
+            Stage::Validate,
+            Some(trace_id),
+        ));
+    }
+
+    // The gates take the call's facts; the Engine port reads the request
+    // it is given here, and nothing else: the stream's headers, the
+    // caller's MCP headers as `Check` read them, and the body.
+    let mut request_headers = stream.headers.clone();
+    request_headers.extend_from_slice(caller_mcp);
+    parts.ports.request_arrived(&request_headers, &stream.body);
 
     match process_request(
         call,
@@ -353,7 +388,31 @@ fn request_path<G: Gateway>(
     ) {
         RequestOutcome::Forward(recorded) => {
             let (upstream, sent) = recorded.dispatch();
-            let (body, header_mutation) = upstream.into_reply_parts();
+            let (body, mut header_mutation) = upstream.into_reply_parts();
+            for (name, value) in parts.ports.upstream_headers() {
+                if header_mutation.set_header(&name, &value) {
+                    continue;
+                }
+                // The ports named a header the server does not write: the
+                // credential's, or one Envoy cannot carry. Nothing has
+                // reached Envoy, and the call ends unsent. The name is
+                // logged escaped; the value is not logged.
+                tracing::error!(
+                    trace_id = %trace_id,
+                    header = ?name,
+                    "the ports named an upstream header the server does not write; call refused unsent"
+                );
+                let (mut refused, record) = runtime.block_on(sent.not_sent()).into_parts();
+                if let Some(debt) = refused.take_debt() {
+                    gateway.settle(debt);
+                }
+                gateway.outcome_recorded(record);
+                return StreamOutcome::Immediate(refusal(
+                    Reason::PolicyError,
+                    Stage::Dispatch,
+                    Some(trace_id),
+                ));
+            }
             StreamOutcome::Forward(Box::new(Forwarded {
                 body,
                 header_mutation,
@@ -493,6 +552,21 @@ fn mint_trace_id() -> Option<TraceId> {
     TraceId::parse(&hex).ok()
 }
 
+/// Whether `name`, lowercase, names an MCP header: the `mcp-*` family the
+/// edge strips (`NTG-SWARM-006`) and gate 4 reads.
+fn is_mcp_header(name: &str) -> bool {
+    name.starts_with("mcp-")
+}
+
+/// The caller's own MCP headers among `headers`, in order, repeats kept.
+fn caller_mcp_headers(headers: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    headers
+        .iter()
+        .filter(|(name, _)| is_mcp_header(name))
+        .cloned()
+        .collect()
+}
+
 /// The first value of `name`.
 pub(crate) fn header_value(headers: &[(String, Vec<u8>)], name: &str) -> Option<Vec<u8>> {
     headers
@@ -584,6 +658,28 @@ mod tests {
         assert!(observed.observability_mode);
         assert!(!observed.inbound_authorization_stripped);
         assert!(tatarus_envoy::audit_stream_settings(&observed).is_err());
+    }
+
+    #[test]
+    fn the_callers_mcp_headers_are_picked_in_order_with_repeats() {
+        let all = headers(&[
+            (":method", "POST"),
+            ("mcp-session-id", "a"),
+            ("authorization", "Bearer t"),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("x-mcp-session-id", "not-one"),
+            ("mcp-session-id", "b"),
+        ]);
+        assert_eq!(
+            caller_mcp_headers(&all),
+            headers(&[
+                ("mcp-session-id", "a"),
+                ("mcp-protocol-version", "2025-11-25"),
+                ("mcp-session-id", "b"),
+            ]),
+            "a repeat stays a repeat, for gate 4 to refuse"
+        );
+        assert!(caller_mcp_headers(&headers(&[(":path", "/mcp")])).is_empty());
     }
 
     #[test]

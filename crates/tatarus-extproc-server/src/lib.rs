@@ -19,6 +19,16 @@
 //! is refused: Envoy's two filters are two clients of this server, and a
 //! second client is not trusted to speak for the first.
 //!
+//! `Check` has Envoy strip the caller's credential and every `mcp-*`
+//! header from the request before the stream opens (`NTG-SWARM-006`), so
+//! the backend receives only MCP headers the gateway wrote from the
+//! verified call. Gate 4 verifies the call against the caller's own MCP
+//! headers, which the server keeps from `Check` for the stream. It reads
+//! `Check`'s headers in Envoy's raw form, so the `ext_authz` filter must
+//! set `encode_raw_headers: true` as well as `include_peer_certificate:
+//! true`: the map form joins a repeated header into one value, and a
+//! `Check` in that form is refused.
+//!
 //! The server does not decide anything itself. Every decision is the
 //! library's ([`tatarus_envoy`], [`tatarus_extproc`], and the [`Ports`]
 //! implementation a deployment supplies through [`Gateway`]); this crate
