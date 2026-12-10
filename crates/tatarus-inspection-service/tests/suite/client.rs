@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tatarus_core::DataZone;
 use tatarus_inspection::InspectionAction;
-use tatarus_inspection_service::breaker::{BreakerConfig, BreakerState, Refusal};
+use tatarus_inspection_service::breaker::{BreakerConfig, BreakerState, Refusal, WindowCounts};
 use tatarus_inspection_service::client::{Answer, FastPathClient, MissCause, Verdict};
 use tatarus_inspection_service::contract::{ReplyError, ScreenRequest};
 use tatarus_inspection_service::deadline::{Deadlines, Direction};
@@ -203,16 +203,11 @@ fn a_reply_that_is_refused_says_why() {
         Verdict::Missed(MissCause::InvalidReply(ReplyError::RequestMismatch))
     );
 
-    let from_other_detector = tatarus_inspection_service::contract::ScreenReply::from_result(
-        &asked,
-        &other_pin(),
-        &crate::common::scan(&asked),
-    )
-    .unwrap()
-    .to_json()
-    .unwrap();
+    // A reply that says another detector produced it.
+    let mut from_other_detector: Value = serde_json::from_slice(&reply_bytes(&asked)).unwrap();
+    from_other_detector["pin_digest"] = json!(other_pin().pin_digest().to_hex());
     assert_eq!(
-        run(&from_other_detector),
+        run(&serde_json::to_vec(&from_other_detector).unwrap()),
         Verdict::Missed(MissCause::InvalidReply(ReplyError::PinMismatch))
     );
 
@@ -240,7 +235,7 @@ fn every_kind_of_miss_is_a_failure_of_the_service() {
             let verdict = check(&mut client, ms(n), elapsed, &request, answer);
             assert!(matches!(verdict, Verdict::Missed(_)), "{name}");
         }
-        assert_eq!(client.breaker_mut().state(), BreakerState::Open, "{name}");
+        assert_eq!(client.breaker_state(), BreakerState::Open, "{name}");
         assert_eq!(
             client.begin(secs(1), &request).unwrap_err(),
             MissCause::BreakerRefused(Refusal::Open),
@@ -267,9 +262,9 @@ fn a_reply_that_says_block_is_a_healthy_service() {
         };
         assert_eq!(read.action(), InspectionAction::Block);
     }
-    assert_eq!(client.breaker_mut().state(), BreakerState::Closed);
-    assert_eq!(client.breaker_mut().counts(ms(50)).failures, 0);
-    assert_eq!(client.breaker_mut().counts(ms(50)).calls, 50);
+    assert_eq!(client.breaker_state(), BreakerState::Closed);
+    assert_eq!(client.breaker_counts(ms(50)).failures, 0);
+    assert_eq!(client.breaker_counts(ms(50)).calls, 50);
 }
 
 #[test]
@@ -309,7 +304,7 @@ fn an_open_breaker_sends_nothing_and_a_probe_that_succeeds_ends_the_outage() {
         &pin(),
     );
     assert!(matches!(verdict, Verdict::Inspected(_)));
-    assert_eq!(client.breaker_mut().state(), BreakerState::Closed);
+    assert_eq!(client.breaker_state(), BreakerState::Closed);
     assert!(client.begin(secs(7), &request).is_ok());
 }
 
@@ -324,9 +319,105 @@ fn a_probe_that_misses_keeps_the_breaker_open() {
     let probe = client.begin(secs(6), &request).unwrap();
     let verdict = client.finish(probe, secs(6) + ms(300), Answer::Absent, &request, &pin());
     assert_eq!(verdict, Verdict::Missed(MissCause::Late));
-    assert_eq!(client.breaker_mut().state(), BreakerState::Open);
+    assert_eq!(client.breaker_state(), BreakerState::Open);
     assert_eq!(
         client.begin(secs(7), &request).unwrap_err(),
         MissCause::BreakerRefused(Refusal::Open)
     );
+}
+
+// ---------------------------------------------------------------------------
+// A check is finished with the request it was begun for
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_check_finished_with_another_request_is_a_miss_and_nothing_is_read() {
+    // Before, `begin` for a hostile request and `finish` with a benign
+    // request and the benign request's own valid reply returned `Inspected`:
+    // with several checks in flight, a pairing mistake applied the verdict of
+    // one call to another.
+    let begun = request(Direction::Request, DataZone::Zone3, SECRET);
+    let benign = request(Direction::Request, DataZone::Zone3, CLEAN);
+    let missed = Verdict::Missed(MissCause::InvalidReply(ReplyError::RequestMismatch));
+
+    for (answer_for, finished_with) in [(&benign, &benign), (&begun, &benign), (&benign, &begun)] {
+        let mut client = client();
+        let pending = client.begin(secs(1), &begun).unwrap();
+        let reply = reply_bytes(answer_for);
+        let verdict = client.finish(
+            pending,
+            secs(1) + ms(5),
+            Answer::Bytes(&reply),
+            finished_with,
+            &pin(),
+        );
+        // `(&begun, &begun)` is the one pairing that is right and is not in
+        // the list.
+        assert_eq!(verdict, missed);
+        // The breaker is told it was not a success.
+        assert_eq!(
+            client.breaker_counts(secs(2)),
+            WindowCounts {
+                calls: 1,
+                failures: 1
+            }
+        );
+    }
+
+    // The same content in the other direction is another request.
+    let response = request(Direction::Response, DataZone::Zone3, SECRET);
+    let mut client = client();
+    let pending = client.begin(secs(1), &begun).unwrap();
+    let verdict = client.finish(
+        pending,
+        secs(1) + ms(5),
+        Answer::Bytes(&reply_bytes(&response)),
+        &response,
+        &pin(),
+    );
+    assert_eq!(verdict, missed);
+}
+
+#[test]
+fn a_mismatch_is_reported_before_lateness_is_looked_at_and_never_as_a_pass() {
+    // Whatever the timing and whatever came back, a check finished with the
+    // wrong request is a miss.
+    let begun = request(Direction::Request, DataZone::Zone3, SECRET);
+    let benign = request(Direction::Request, DataZone::Zone3, CLEAN);
+    for elapsed in [ms(5), ms(250), ms(5_000)] {
+        for answer in [Answer::Absent, Answer::Bytes(b"not json")] {
+            let mut client = client();
+            let pending = client.begin(secs(1), &begun).unwrap();
+            let verdict = client.finish(pending, secs(1) + elapsed, answer, &benign, &pin());
+            assert!(matches!(verdict, Verdict::Missed(_)), "{elapsed:?}");
+        }
+    }
+}
+
+#[test]
+fn an_inspected_verdict_carries_the_digest_of_the_request_that_was_begun() {
+    for direction in DIRECTIONS {
+        let asked = request(direction, DataZone::Zone2, SECRET);
+        let mut client = client();
+        let reply = reply_bytes(&asked);
+        let Verdict::Inspected(read) =
+            check(&mut client, secs(1), ms(5), &asked, Answer::Bytes(&reply))
+        else {
+            panic!("{direction:?}: the check was not inspected");
+        };
+        assert_eq!(read.request_digest(), asked.digest());
+    }
+}
+
+#[test]
+fn the_breaker_is_not_handed_out_and_its_clock_resets_are_visible() {
+    // The client shows the state, the counts and the clock resets, and no way
+    // to admit or record a call that did not happen.
+    let asked = request(Direction::Request, DataZone::Zone3, CLEAN);
+    let mut client = client();
+    assert_eq!(client.breaker_state(), BreakerState::Closed);
+    assert_eq!(client.clock_resets(), 0);
+    let _far = client.begin(Duration::MAX, &asked).unwrap();
+    let _back = client.begin(secs(1), &asked).unwrap();
+    assert_eq!(client.clock_resets(), 1);
 }

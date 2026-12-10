@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use tatarus_inspection_service::deadline::{
-    Deadlines, Direction, SPECIFIED_DEADLINE, Timeliness, ZeroDeadline,
+    DeadlineError, Deadlines, Direction, MAX_DEADLINE, SPECIFIED_DEADLINE, Timeliness,
 };
 
 use crate::common::ms;
@@ -86,13 +86,38 @@ fn each_direction_keeps_its_own_deadline() {
 fn a_deadline_of_no_length_is_refused_in_either_direction() {
     assert_eq!(
         Deadlines::new(Duration::ZERO, ms(250)).unwrap_err(),
-        ZeroDeadline
+        DeadlineError::Zero
     );
     assert_eq!(
         Deadlines::new(ms(250), Duration::ZERO).unwrap_err(),
-        ZeroDeadline
+        DeadlineError::Zero
     );
     assert!(Deadlines::new(Duration::from_nanos(1), Duration::from_nanos(1)).is_ok());
+}
+
+#[test]
+fn a_deadline_with_no_practical_end_is_refused_in_either_direction() {
+    // A deadline of `Duration::MAX` was accepted, and "late" meant nothing.
+    assert_eq!(MAX_DEADLINE, Duration::from_secs(10));
+    assert!(Deadlines::new(MAX_DEADLINE, MAX_DEADLINE).is_ok());
+    let over = MAX_DEADLINE + Duration::from_nanos(1);
+    assert_eq!(
+        Deadlines::new(over, ms(250)).unwrap_err(),
+        DeadlineError::TooLong
+    );
+    assert_eq!(
+        Deadlines::new(ms(250), over).unwrap_err(),
+        DeadlineError::TooLong
+    );
+    assert_eq!(
+        Deadlines::new(Duration::MAX, Duration::MAX).unwrap_err(),
+        DeadlineError::TooLong
+    );
+    // Zero is still the first thing refused.
+    assert_eq!(
+        Deadlines::new(Duration::ZERO, Duration::MAX).unwrap_err(),
+        DeadlineError::Zero
+    );
 }
 
 #[test]

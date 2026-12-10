@@ -89,7 +89,7 @@ fn a_service_that_is_down_refuses_the_six_classes_and_recovers() {
 
     // The breaker is open now. No call is sent, and the call is a miss, not a
     // pass: the same rules apply.
-    assert_eq!(client.breaker_mut().state(), BreakerState::Open);
+    assert_eq!(client.breaker_state(), BreakerState::Open);
     let declined = client.begin(secs(3), &asked).unwrap_err();
     assert_eq!(declined, MissCause::BreakerRefused(Refusal::Open));
     assert_eq!(
@@ -111,7 +111,7 @@ fn a_service_that_is_down_refuses_the_six_classes_and_recovers() {
         &pin(),
     );
     assert!(matches!(verdict, Verdict::Inspected(_)));
-    assert_eq!(client.breaker_mut().state(), BreakerState::Closed);
+    assert_eq!(client.breaker_state(), BreakerState::Closed);
     assert!(client.begin(secs(7), &asked).is_ok());
 }
 
@@ -181,8 +181,13 @@ fn pass_tainted_lets_one_uninspected_call_through_and_then_the_tree_is_tainted()
     );
 }
 
+/// A sampled call goes to the audit after its outcome is settled, and what the
+/// auditor says is counted. That the verdict has no way back to the call is not
+/// an assertion this test can make: it is a property of the types (the queue
+/// takes no action and returns none), which
+/// `sample::an_audit_verdict_has_no_conversion_into_an_action` probes.
 #[test]
-fn a_sampled_verdict_is_measured_and_changes_nothing_about_the_call() {
+fn a_sampled_call_is_measured_and_what_the_auditor_says_is_counted() {
     let sampler = Sampler::new(key(9), SampleRate::new(1_000).unwrap());
     let config = QueueConfig::new(1_000, 1_000, 100, Duration::from_secs(300)).unwrap();
     let mut queue: SampleQueue<u32> = SampleQueue::new(config);
@@ -228,9 +233,6 @@ fn a_sampled_verdict_is_measured_and_changes_nothing_about_the_call() {
                 AuditVerdict::Aligned
             };
             assert!(queue.resolve(taken.id(), Resolution::Verdict(verdict)));
-            // Whatever the auditor said, the outcome recorded for the call is
-            // the one that was settled before it was sampled.
-            assert_eq!(outcome, InspectionAction::Pass);
         }
     }
     assert_eq!(passed, 3_000);

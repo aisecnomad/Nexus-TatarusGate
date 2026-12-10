@@ -4,8 +4,11 @@
 //! a [`ScreenReply`]. The reply comes from another process, so it is input
 //! like any other: it is parsed strictly, bounded in size and count, and
 //! checked against the request it answers before anything in it is used.
-//! What the Engine uses is a [`ValidatedReply`], which cannot be built any
-//! other way.
+//! What the Engine uses is a [`ValidatedReply`], which [`ScreenReply::bind`]
+//! alone makes. (Code that links this crate can still call
+//! [`ScreenReply::from_result`] and `bind` without a service: the type is
+//! not a proof that the bytes came over the channel, and the channel's
+//! authentication is the transport's.)
 //!
 //! # What a reply is trusted for
 //!
@@ -39,9 +42,29 @@
 //!   or was produced by a different detector from the pin the Engine expects;
 //! - has a score above 10,000 basis points, a detector identifier or custom
 //!   class name outside a short charset, more than 256 findings or more than
-//!   32 classes, a span that runs backwards, or more cached windows than
-//!   windows;
-//! - says an action milder than one of its own findings.
+//!   32 classes, a span that runs backwards or ends past the content it
+//!   answers, or more cached windows than windows;
+//! - says an action milder than one of its own findings, a highest score
+//!   below one of its own findings, or that findings were left out when its
+//!   list is not full;
+//! - contradicts the request it answers: it says no window was scanned for
+//!   content the scan does not exempt (empty content and the pinned Zone 1
+//!   system prompt are the only exemptions), or more windows than the content
+//!   has bytes;
+//! - passes content whose highest score is at or over the block threshold of
+//!   the pinned detector.
+//!
+//! # What the Engine derives instead of trusting
+//!
+//! Where a field follows from others the Engine already holds, the Engine
+//! computes it and takes the more restrictive of the two, so a reply that
+//! leaves out a flag its own findings call for does not get away with it. The
+//! taint carries `sensitive_data` whenever the reply reports personal data, a
+//! secret or an MNPI class (as a class or as a finding), and
+//! `untrusted_content` for an injected-instruction or stealth-obfuscation
+//! finding and for any Zone 3 content. The uncertainty flag is set whenever
+//! the highest score is in the pinned detector's uncertain band. Neither can
+//! be lowered by the service.
 //!
 //! # What this module does not do
 //!
@@ -146,12 +169,32 @@ pub enum ReplyError {
     /// A data class is listed twice.
     #[error("a data class is listed more than once")]
     DuplicateClass,
-    /// A finding's span runs backwards or past the largest scannable content.
+    /// A finding's span runs backwards or past the end of the content the
+    /// request carried.
     #[error("a finding has an impossible span")]
     BadSpan,
-    /// The reply says more windows were cached than were scanned.
-    #[error("the reply counts more cached windows than windows")]
+    /// The reply's window counts cannot be true: more windows were cached
+    /// than were scanned, or more windows were scanned than the content has
+    /// bytes to start one at.
+    #[error("the reply's window counts are impossible")]
     WindowCounts,
+    /// The reply says no window was scanned, and the request had content that
+    /// the scan does not exempt. A scanner that scanned nothing has not
+    /// inspected anything, whatever else the reply says.
+    #[error("the reply says nothing was scanned, for a request that had content to scan")]
+    NothingScanned,
+    /// The reply's highest score is below the score of one of its own
+    /// findings.
+    #[error("the reply's highest score is below the score of one of its findings")]
+    ScoreBelowFinding,
+    /// The reply passes content whose highest score is at or over the block
+    /// threshold of the detector the Engine pinned.
+    #[error("the reply passes content that scored at or over the block threshold")]
+    PassAtBlockingScore,
+    /// The reply says findings were left out, but its list of findings is not
+    /// full, so nothing explains why any were left out.
+    #[error("the reply says findings were left out but its list is not full")]
+    OmittedWithoutFullList,
     /// The reply's action is milder than one of its own findings.
     #[error("the reply's action is milder than one of its findings")]
     ActionBelowFinding,
@@ -534,9 +577,12 @@ impl ScreenReply {
     /// # Errors
     /// [`ReplyError`] when the result is not one a reply can carry: a score
     /// over 10,000, an identifier outside the charset, more than
-    /// [`MAX_CLASSES`] classes, an action milder than one of its findings.
-    /// The service answers with an error and the Engine takes a miss: a
-    /// result that cannot be told truthfully is not told.
+    /// [`MAX_CLASSES`] classes, an action milder than one of its findings,
+    /// or any of the contradictions [`ScreenReply::bind`] refuses (no window
+    /// scanned for content that has to be scanned, a span past the end of the
+    /// content, a pass at a blocking score). The service answers with an
+    /// error and the Engine takes a miss: a result that cannot be told
+    /// truthfully is not told.
     pub fn from_result(
         request: &ScreenRequest,
         pin: &DetectorPin,
@@ -557,6 +603,7 @@ impl ScreenReply {
             windows_cached: saturating_u32(result.windows_cached),
         };
         reply.validate()?;
+        reply.check_against(request, pin)?;
         Ok(reply)
     }
 
@@ -659,24 +706,35 @@ impl ScreenReply {
                 return Err(ReplyError::ActionBelowFinding);
             }
         }
+        // The highest score is the highest over every window and finding, so
+        // it cannot be below one that the reply itself carries.
+        if self
+            .findings
+            .iter()
+            .any(|finding| finding.score_bps > self.max_score_bps)
+        {
+            return Err(ReplyError::ScoreBelowFinding);
+        }
+        // Findings are dropped only to fit the cap, so a reply that says some
+        // were dropped has a full list.
+        if self.findings_omitted > 0 && self.findings.len() != MAX_FINDINGS {
+            return Err(ReplyError::OmittedWithoutFullList);
+        }
         if self.windows_cached > self.windows_total {
             return Err(ReplyError::WindowCounts);
         }
         Ok(())
     }
 
-    /// Checks that this reply answers `request` and was produced by the
-    /// pinned detector `pin`, and returns what the Engine may use.
+    /// The checks that need the request and the pin the Engine holds: that
+    /// the reply answers this request, that the pinned detector produced it,
+    /// and that it does not contradict what the request carried.
     ///
-    /// # Errors
-    /// [`ReplyError::RequestMismatch`] when the reply echoes the digest of
-    /// another request, [`ReplyError::PinMismatch`] when it was produced by a
-    /// detector other than `pin`.
-    pub fn bind(
-        self,
-        request: &ScreenRequest,
-        pin: &DetectorPin,
-    ) -> Result<ValidatedReply, ReplyError> {
+    /// A reply that fails any of them is one no conforming scanner makes for
+    /// this request, whatever it was asked to scan. The service runs the same
+    /// checks before it sends a reply, so a result it could not tell
+    /// truthfully is an error on its side rather than a miss on the Engine's.
+    fn check_against(&self, request: &ScreenRequest, pin: &DetectorPin) -> Result<(), ReplyError> {
         if self.request_digest != request.digest {
             return Err(ReplyError::RequestMismatch);
         }
@@ -686,11 +744,110 @@ impl ScreenReply {
         if self.pin_digest != pin.pin_digest() || request.pin_digest != self.pin_digest {
             return Err(ReplyError::PinMismatch);
         }
+        let content_len = request.content.len();
+        // The Engine holds what the service was asked to scan, so it knows
+        // what the scan cannot have been. Empty content and the pinned system
+        // prompt are the only inputs the scanner reads as no window; for
+        // anything else, "no windows" says the scan never ran.
+        if self.windows_total == 0 && content_len > 0 && !request.is_pinned_system_prompt {
+            return Err(ReplyError::NothingScanned);
+        }
+        // Windows start at distinct byte offsets and are not empty, so there
+        // are never more of them than bytes.
+        let windows_fit =
+            usize::try_from(self.windows_total).is_ok_and(|windows| windows <= content_len);
+        if !windows_fit {
+            return Err(ReplyError::WindowCounts);
+        }
+        // A span is a position in the content, or in a window of it. It
+        // cannot end beyond the content.
+        if self
+            .findings
+            .iter()
+            .filter_map(|finding| finding.span)
+            .any(|(_, end)| end > content_len)
+        {
+            return Err(ReplyError::BadSpan);
+        }
+        // A blocking score is not a pass. The converse is not checked: a
+        // score at the block threshold need not carry the action `Block`
+        // (an ambiguous watch-list hit scores 7,500 and asks for approval).
+        if self.action == InspectionAction::Pass && pin.is_blocking(self.max_score_bps) {
+            return Err(ReplyError::PassAtBlockingScore);
+        }
+        Ok(())
+    }
+
+    /// What the findings and classes of this reply imply for the taint of the
+    /// tree, whatever the reply's own `taint_delta` says. Every category and
+    /// class is decided by name, so adding one to the scanner's vocabulary
+    /// does not compile until someone decides what it implies.
+    fn implied_taint(&self) -> TaintFlags {
+        let mut implied = TaintFlags::CLEAN;
+        for class in &self.detected_classes {
+            match class {
+                DataClass::PersonalData | DataClass::Secret | DataClass::Mnpi => {
+                    implied.sensitive_data = true;
+                }
+                // These classes say the content is not sensitive, or name a
+                // class this crate has no rule for: the service's own taint
+                // stands for them.
+                DataClass::Public | DataClass::Internal | DataClass::Custom(_) => {}
+            }
+        }
+        for finding in &self.findings {
+            match finding.category {
+                FindingCategory::Secret
+                | FindingCategory::PersonalData
+                | FindingCategory::RestrictedList
+                | FindingCategory::AmbiguousMnpi => implied.sensitive_data = true,
+                FindingCategory::InjectedInstruction | FindingCategory::StealthObfuscation => {
+                    implied.untrusted_content = true;
+                }
+                // A cloud guardrail says what it found in the taint it
+                // returns; nothing is implied by the category alone.
+                FindingCategory::CloudGuardrail => {}
+            }
+        }
+        implied
+    }
+
+    /// Checks that this reply answers `request`, was produced by the pinned
+    /// detector `pin` and does not contradict the request, and returns what
+    /// the Engine may use.
+    ///
+    /// What comes back is never milder than what was sent. The taint is the
+    /// reply's, joined with what the zone implies and with what the reply's
+    /// own findings and classes imply, and the uncertainty flag is the
+    /// reply's, or true when the reply's highest score is in the pinned
+    /// detector's uncertain band. A service that leaves out a flag its own
+    /// findings call for gets the flag set for it.
+    ///
+    /// # Errors
+    /// [`ReplyError::RequestMismatch`] when the reply echoes the digest of
+    /// another request, [`ReplyError::PinMismatch`] when it was produced by a
+    /// detector other than `pin`, and for a reply that contradicts the
+    /// request or itself: [`ReplyError::NothingScanned`] (no window scanned
+    /// for content that has to be scanned), [`ReplyError::WindowCounts`]
+    /// (more windows than bytes), [`ReplyError::BadSpan`] (a span past the
+    /// end of the content) and [`ReplyError::PassAtBlockingScore`].
+    pub fn bind(
+        self,
+        request: &ScreenRequest,
+        pin: &DetectorPin,
+    ) -> Result<ValidatedReply, ReplyError> {
+        self.check_against(request, pin)?;
+        let taint_delta = self
+            .taint_delta
+            .join(zone_taint_floor(request.zone))
+            .join(self.implied_taint());
+        let has_uncertain_score = self.has_uncertain_score || pin.is_uncertain(self.max_score_bps);
         Ok(ValidatedReply {
+            request_digest: self.request_digest,
             action: self.action,
             max_score_bps: self.max_score_bps,
-            has_uncertain_score: self.has_uncertain_score,
-            taint_delta: self.taint_delta.join(zone_taint_floor(request.zone)),
+            has_uncertain_score,
+            taint_delta,
             detected_classes: self.detected_classes,
             findings: self.findings,
             findings_omitted: self.findings_omitted,
@@ -728,10 +885,18 @@ fn keep_most_restrictive(findings: &[Finding]) -> (Vec<Finding>, u32) {
 }
 
 /// A reply that has been checked against its request and the pinned detector.
-/// It is the only form in which the Engine uses a fast-path answer, and it
-/// can only be made by [`ScreenReply::bind`].
+/// It is the only form in which the Engine uses a fast-path answer, and the
+/// only way to make one is [`ScreenReply::bind`].
+///
+/// It carries the digest of the request it answers, so code further along
+/// (the router, the receipt) can check that the answer it was handed is the
+/// answer to the call it is deciding. The type does not prove that the bytes
+/// came from the service: [`ScreenReply::from_result`] and `bind` are public,
+/// so code that links this crate can make one without a service, and the
+/// authentication of the channel is the transport's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedReply {
+    request_digest: Sha256Digest,
     action: InspectionAction,
     max_score_bps: u16,
     has_uncertain_score: bool,
@@ -744,6 +909,13 @@ pub struct ValidatedReply {
 }
 
 impl ValidatedReply {
+    /// The digest of the request this reply answers: the same value as
+    /// [`ScreenRequest::digest`] for the request it was bound to.
+    #[must_use]
+    pub const fn request_digest(&self) -> &Sha256Digest {
+        &self.request_digest
+    }
+
     /// The restrict-only action. `Pass` adds no restriction and grants
     /// nothing: combine it with [`InspectionAction::restrict`].
     #[must_use]
@@ -758,15 +930,19 @@ impl ValidatedReply {
     }
 
     /// Whether any window scored in the detector's uncertain band, which is
-    /// one of the reasons to escalate to the deep path.
+    /// one of the reasons to escalate to the deep path. It is the service's
+    /// flag, or true when the highest score is in the pinned detector's
+    /// uncertain band, so a service cannot suppress it.
     #[must_use]
     pub const fn has_uncertain_score(&self) -> bool {
         self.has_uncertain_score
     }
 
     /// The taint to join into the tree. It is the service's taint joined with
-    /// what the zone alone implies, so a service cannot lower it: Zone 3
-    /// content always carries `untrusted_content`.
+    /// what the zone alone implies and with what the reply's own findings and
+    /// classes imply, so a service cannot lower it: Zone 3 content always
+    /// carries `untrusted_content`, and a reply that reports personal data, a
+    /// secret or an MNPI class always carries `sensitive_data`.
     #[must_use]
     pub const fn taint_delta(&self) -> TaintFlags {
         self.taint_delta

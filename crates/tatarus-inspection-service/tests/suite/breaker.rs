@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use tatarus_inspection_service::breaker::{
     Admission, Breaker, BreakerConfig, BreakerState, CallOutcome, ConfigError, DEFAULT_COOL_DOWN,
-    DEFAULT_MIN_CALLS, Permit, Refusal, SPECIFIED_THRESHOLD_BPS, SPECIFIED_WINDOW, WindowCounts,
+    DEFAULT_MIN_CALLS, MAX_COOL_DOWN, MAX_MIN_CALLS, MAX_WINDOW, Permit, Refusal,
+    SPECIFIED_THRESHOLD_BPS, SPECIFIED_WINDOW, WindowCounts,
 };
 
 use crate::common::{ms, secs};
@@ -412,17 +413,23 @@ fn a_failure_reported_with_an_earlier_time_still_counts() {
         call(&mut breaker, secs(20), CallOutcome::Failure);
     }
     let last = permit(&mut breaker, secs(20));
-    breaker.record(secs(1), last, CallOutcome::Failure);
+    // Eight seconds back is a step of the clock, not another clock: the
+    // failure is filed under the latest time seen and counts.
+    breaker.record(secs(12), last, CallOutcome::Failure);
     assert_eq!(breaker.state(), BreakerState::Open);
+    assert_eq!(breaker.clock_resets(), 0);
 }
 
 #[test]
 fn a_clock_that_runs_backwards_does_not_end_a_cool_down_early() {
     let mut breaker = breaker();
     open(&mut breaker, secs(100));
-    assert_eq!(refusal(&mut breaker, secs(50)), Refusal::Open);
+    // Steps back of up to the window and the cool-down together (15 s) are
+    // steps of the clock: the cool-down is measured from the latest time.
+    assert_eq!(refusal(&mut breaker, secs(95)), Refusal::Open);
     assert_eq!(refusal(&mut breaker, ms(104_999)), Refusal::Open);
-    assert_eq!(refusal(&mut breaker, secs(10)), Refusal::Open);
+    assert_eq!(refusal(&mut breaker, ms(89_999)), Refusal::Open);
+    assert_eq!(breaker.clock_resets(), 0);
     let probe = permit(&mut breaker, secs(105));
     breaker.record(secs(105), probe, CallOutcome::Success);
 }
@@ -503,4 +510,199 @@ fn a_probe_given_up_on_cannot_decide_the_next_probe() {
     // The second probe decides.
     breaker.record(secs(17), next, CallOutcome::Failure);
     assert_eq!(breaker.state(), BreakerState::Open);
+}
+
+// ---------------------------------------------------------------------------
+// The settings stay inside bounds that mean something
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_cool_down_under_a_millisecond_is_no_cool_down_and_is_refused() {
+    // The breaker counts in milliseconds. Half a millisecond was accepted and
+    // read as none, so an open breaker admitted a probe in the same
+    // millisecond it opened in.
+    let ok = |cool| BreakerConfig::new(secs(10), 5_000, 1, cool);
+    assert_eq!(
+        ok(Duration::from_micros(500)).unwrap_err(),
+        ConfigError::NoCoolDown
+    );
+    assert_eq!(
+        ok(Duration::from_micros(999)).unwrap_err(),
+        ConfigError::NoCoolDown
+    );
+    assert_eq!(
+        ok(Duration::from_nanos(1)).unwrap_err(),
+        ConfigError::NoCoolDown
+    );
+    assert!(ok(Duration::from_micros(1_000)).is_ok());
+    assert!(ok(ms(1)).is_ok());
+}
+
+#[test]
+fn the_window_the_minimum_and_the_cool_down_have_upper_bounds() {
+    let ok = |window, min, cool| BreakerConfig::new(window, 5_000, min, cool);
+    // At the bounds.
+    assert!(ok(MAX_WINDOW, MAX_MIN_CALLS, MAX_COOL_DOWN).is_ok());
+    assert_eq!(MAX_WINDOW, secs(3_600));
+    assert_eq!(MAX_COOL_DOWN, secs(3_600));
+    assert_eq!(MAX_MIN_CALLS, 10_000);
+    // Past them. A minimum of `u32::MAX` is a breaker that never opens.
+    let over = Duration::from_nanos(1);
+    assert_eq!(
+        ok(MAX_WINDOW + over, 10, secs(5)).unwrap_err(),
+        ConfigError::WindowTooLong
+    );
+    assert_eq!(
+        ok(Duration::MAX, 10, secs(5)).unwrap_err(),
+        ConfigError::WindowTooLong
+    );
+    assert_eq!(
+        ok(secs(10), MAX_MIN_CALLS + 1, secs(5)).unwrap_err(),
+        ConfigError::MinimumTooHigh
+    );
+    assert_eq!(
+        ok(secs(10), u32::MAX, secs(5)).unwrap_err(),
+        ConfigError::MinimumTooHigh
+    );
+    assert_eq!(
+        ok(secs(10), 10, MAX_COOL_DOWN + over).unwrap_err(),
+        ConfigError::CoolDownTooLong
+    );
+    assert_eq!(
+        ok(secs(10), 10, Duration::MAX).unwrap_err(),
+        ConfigError::CoolDownTooLong
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The clock: one wrong reading does not stop time
+// ---------------------------------------------------------------------------
+
+#[test]
+fn one_reading_in_the_far_future_does_not_hold_an_open_breaker_open_for_ever() {
+    // Before, after one `admit(Duration::MAX)` and ten failures the breaker was
+    // open at every later time, because "now" could not be earlier than the
+    // far future: the cool-down never passed.
+    let mut breaker = breaker();
+    assert_eq!(breaker.clock_resets(), 0);
+    assert!(matches!(
+        breaker.admit(Duration::MAX),
+        Admission::Granted(_)
+    ));
+    // Real time returns. The reading is far behind the one before, so it is
+    // not a step of the clock: the breaker starts over from it.
+    open(&mut breaker, secs(1));
+    assert_eq!(breaker.clock_resets(), 1);
+    assert_eq!(refusal(&mut breaker, ms(5_999)), Refusal::Open);
+    // The cool-down passes in real time, and the probe closes the breaker.
+    let probe = permit(&mut breaker, secs(6));
+    assert_eq!(breaker.state(), BreakerState::HalfOpen);
+    breaker.record(secs(6), probe, CallOutcome::Success);
+    assert_eq!(breaker.state(), BreakerState::Closed);
+    assert_eq!(breaker.clock_resets(), 1);
+}
+
+#[test]
+fn one_reading_an_hour_ahead_does_not_freeze_the_window() {
+    // Before, after one reading an hour ahead a failing service needed 1,001
+    // failing calls to open the breaker instead of 10, because the successes
+    // counted before it never aged out of a window that did not move.
+    let mut breaker = breaker();
+    for _ in 0..1_000 {
+        call(&mut breaker, secs(1), CallOutcome::Success);
+    }
+    call(&mut breaker, secs(3_600), CallOutcome::Success);
+    // The next reading is back where the clock was.
+    for n in 0..9 {
+        call(&mut breaker, secs(2), CallOutcome::Failure);
+        assert_eq!(breaker.state(), BreakerState::Closed, "{n}");
+    }
+    assert_eq!(breaker.clock_resets(), 1);
+    call(&mut breaker, secs(2), CallOutcome::Failure);
+    assert_eq!(breaker.state(), BreakerState::Open);
+}
+
+#[test]
+fn a_call_that_was_out_across_a_clock_reset_is_not_counted() {
+    let mut breaker = breaker();
+    let before = permit(&mut breaker, secs(100));
+    // A reading 99 s behind: the breaker starts over.
+    let after = permit(&mut breaker, secs(1));
+    assert_eq!(breaker.clock_resets(), 1);
+    breaker.record(secs(1), before, CallOutcome::Failure);
+    assert_eq!(
+        breaker.counts(secs(1)),
+        WindowCounts {
+            calls: 0,
+            failures: 0
+        }
+    );
+    // A call admitted after the reset counts as usual.
+    breaker.record(secs(1), after, CallOutcome::Failure);
+    assert_eq!(
+        breaker.counts(secs(1)),
+        WindowCounts {
+            calls: 1,
+            failures: 1
+        }
+    );
+}
+
+#[test]
+fn a_clock_reset_closes_an_open_breaker_and_forgets_what_it_counted() {
+    // The cost of starting over, stated: a failing service has to fail again
+    // before it is cut off. What happens to a call that is not inspected is
+    // decided elsewhere, so this costs time and not safety.
+    let mut breaker = breaker();
+    open(&mut breaker, secs(100));
+    assert_eq!(refusal(&mut breaker, secs(101)), Refusal::Open);
+    let granted = permit(&mut breaker, secs(1));
+    assert_eq!(breaker.state(), BreakerState::Closed);
+    assert_eq!(breaker.clock_resets(), 1);
+    breaker.record(secs(1), granted, CallOutcome::Success);
+    assert_eq!(
+        breaker.counts(secs(1)),
+        WindowCounts {
+            calls: 1,
+            failures: 0
+        }
+    );
+}
+
+#[test]
+fn a_reading_is_a_step_of_the_clock_until_it_is_behind_by_more_than_the_window_and_the_cool_down() {
+    // Window 10 s and cool-down 5 s: 15 s behind the latest reading is held at
+    // the latest, and one millisecond more starts the breaker over.
+    let mut breaker = breaker();
+    call(&mut breaker, secs(100), CallOutcome::Success);
+    call(&mut breaker, secs(85), CallOutcome::Failure);
+    assert_eq!(breaker.clock_resets(), 0);
+    assert_eq!(
+        breaker.counts(secs(100)),
+        WindowCounts {
+            calls: 2,
+            failures: 1
+        }
+    );
+    call(&mut breaker, ms(84_999), CallOutcome::Success);
+    assert_eq!(breaker.clock_resets(), 1);
+    assert_eq!(
+        breaker.counts(ms(84_999)),
+        WindowCounts {
+            calls: 1,
+            failures: 0
+        }
+    );
+}
+
+#[test]
+fn the_distance_that_counts_as_a_reset_follows_the_settings() {
+    // A one-second window and a one-second cool-down: 2 s is the distance.
+    let config = BreakerConfig::new(secs(1), 5_000, 1, secs(1)).unwrap();
+    let mut breaker = Breaker::new(config);
+    call(&mut breaker, secs(100), CallOutcome::Success);
+    call(&mut breaker, secs(98), CallOutcome::Success);
+    assert_eq!(breaker.clock_resets(), 0);
+    call(&mut breaker, ms(97_999), CallOutcome::Success);
+    assert_eq!(breaker.clock_resets(), 1);
 }

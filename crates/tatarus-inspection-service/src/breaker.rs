@@ -24,8 +24,27 @@
 //! The window is ten buckets. A call counts for at least nine tenths of the
 //! window and at most the whole of it.
 //!
-//! Time is the time elapsed on a monotonic clock since an origin the caller
-//! picks. The breaker never lets it go backwards.
+//! # The clock
+//!
+//! Time is the time elapsed on one monotonic clock since an origin the caller
+//! picks, and every call into the breaker must use that clock and that
+//! origin. A reading that is a little behind the latest one (a clock that
+//! steps back by a moment) is treated as the latest, so time never runs
+//! backwards inside the breaker. A reading that is behind the latest by more
+//! than the window and the cool-down together cannot be a small step back: it
+//! is either a clock that was reset or one earlier reading that was wrong
+//! (one `Duration::MAX` is enough). The breaker then starts over from the new
+//! reading: it closes, forgets the calls it counted, ignores every permit it
+//! had handed out, and counts a clock reset (see [`Breaker::clock_resets`]).
+//! Without that, one reading far in the future would hold the breaker's
+//! notion of "now" there until real time caught up: an open breaker would
+//! never reach its cool-down, and a closed one would never age out an old
+//! success.
+//!
+//! Starting over closes the breaker, so a failing service has to fail again
+//! (at least [`BreakerConfig::min_calls`] times in the window) before it is
+//! cut off. That costs time, not safety: what happens to a call that is not
+//! inspected is decided by [`crate::miss`], not by the breaker.
 
 use std::time::Duration;
 
@@ -41,6 +60,16 @@ pub const DEFAULT_MIN_CALLS: u32 = 10;
 /// How long an open breaker admits nothing (`DEP-Q17`).
 pub const DEFAULT_COOL_DOWN: Duration = Duration::from_secs(5);
 
+/// The longest window a [`BreakerConfig`] accepts: one hour.
+pub const MAX_WINDOW: Duration = Duration::from_secs(3_600);
+
+/// The longest cool-down a [`BreakerConfig`] accepts: one hour.
+pub const MAX_COOL_DOWN: Duration = Duration::from_secs(3_600);
+
+/// The largest minimum number of calls a [`BreakerConfig`] accepts. A larger
+/// number is a breaker that does not open at any traffic the window can hold.
+pub const MAX_MIN_CALLS: u32 = 10_000;
+
 const BUCKETS: u64 = 10;
 const BUCKET_SLOTS: usize = 10;
 const FULL_BPS: u128 = 10_000;
@@ -52,15 +81,25 @@ pub enum ConfigError {
     /// length.
     #[error("the window must be at least ten milliseconds")]
     WindowTooShort,
+    /// The window is longer than [`MAX_WINDOW`].
+    #[error("the window must be at most one hour")]
+    WindowTooLong,
     /// The threshold is zero, which opens on any call, or above 100%.
     #[error("the threshold must be from 1 to 10,000 basis points")]
     ThresholdOutOfRange,
     /// The minimum number of calls is zero.
     #[error("the minimum number of calls cannot be zero")]
     NoMinimum,
-    /// The cool-down is zero, so an open breaker would admit at once.
-    #[error("the cool-down cannot be zero")]
+    /// The minimum number of calls is above [`MAX_MIN_CALLS`].
+    #[error("the minimum number of calls must be at most 10,000")]
+    MinimumTooHigh,
+    /// The cool-down is under one millisecond, the unit the breaker counts
+    /// in, so an open breaker would admit at once.
+    #[error("the cool-down must be at least one millisecond")]
     NoCoolDown,
+    /// The cool-down is longer than [`MAX_COOL_DOWN`].
+    #[error("the cool-down must be at most one hour")]
+    CoolDownTooLong,
 }
 
 /// The settings of a [`Breaker`].
@@ -78,8 +117,11 @@ impl BreakerConfig {
     /// for `cool_down`.
     ///
     /// # Errors
-    /// [`ConfigError`] for a window under ten milliseconds, a threshold
-    /// outside 1 to 10,000, a zero minimum or a zero cool-down.
+    /// [`ConfigError`] for a window under ten milliseconds or over an hour, a
+    /// threshold outside 1 to 10,000, a minimum of zero or over 10,000 calls,
+    /// or a cool-down under a millisecond or over an hour. The specification
+    /// fixes 50% over 10 seconds; a deployment may move off that, inside
+    /// these bounds.
     pub fn new(
         window: Duration,
         threshold_bps: u16,
@@ -89,14 +131,25 @@ impl BreakerConfig {
         if window.as_millis() < u128::from(BUCKETS) {
             return Err(ConfigError::WindowTooShort);
         }
+        if window > MAX_WINDOW {
+            return Err(ConfigError::WindowTooLong);
+        }
         if threshold_bps == 0 || u128::from(threshold_bps) > FULL_BPS {
             return Err(ConfigError::ThresholdOutOfRange);
         }
         if min_calls == 0 {
             return Err(ConfigError::NoMinimum);
         }
-        if cool_down.is_zero() {
+        if min_calls > MAX_MIN_CALLS {
+            return Err(ConfigError::MinimumTooHigh);
+        }
+        // The breaker counts in milliseconds, so a cool-down is measured in
+        // them: half a millisecond would round to none at all.
+        if cool_down.as_millis() == 0 {
             return Err(ConfigError::NoCoolDown);
+        }
+        if cool_down > MAX_COOL_DOWN {
+            return Err(ConfigError::CoolDownTooLong);
         }
         Ok(Self {
             window,
@@ -235,6 +288,7 @@ pub struct Breaker {
     generation: u64,
     buckets: [Bucket; BUCKET_SLOTS],
     last_ms: u64,
+    clock_resets: u64,
 }
 
 impl Breaker {
@@ -247,7 +301,17 @@ impl Breaker {
             generation: 0,
             buckets: [Bucket::default(); BUCKET_SLOTS],
             last_ms: 0,
+            clock_resets: 0,
         }
+    }
+
+    /// How many times the breaker has found a reading far behind the latest
+    /// one and started over from it (see the module documentation). A count
+    /// that grows means the clock the caller passes in is not one monotonic
+    /// clock.
+    #[must_use]
+    pub const fn clock_resets(&self) -> u64 {
+        self.clock_resets
     }
 
     /// The settings.
@@ -331,10 +395,27 @@ impl Breaker {
         }
     }
 
-    /// The time in milliseconds, never earlier than one already seen.
+    /// The time in milliseconds: the reading, or the latest one already seen
+    /// when the reading is a little behind it. A reading far behind the
+    /// latest one starts the breaker over from it (see the module
+    /// documentation).
     fn observe(&mut self, now: Duration) -> u64 {
-        self.last_ms = self.last_ms.max(millis(now));
+        let reading = millis(now);
+        if reading >= self.last_ms {
+            self.last_ms = reading;
+        } else if self.last_ms.saturating_sub(reading) > self.reset_after_ms() {
+            self.last_ms = reading;
+            self.clock_resets = self.clock_resets.saturating_add(1);
+            self.close();
+        }
         self.last_ms
+    }
+
+    /// How far behind the latest reading a new one may be before it is taken
+    /// for a different clock rather than a step back: what the breaker
+    /// remembers (the window) and what it waits for (the cool-down).
+    fn reset_after_ms(&self) -> u64 {
+        millis(self.config.window).saturating_add(millis(self.config.cool_down))
     }
 
     fn bucket_ms(&self) -> u64 {

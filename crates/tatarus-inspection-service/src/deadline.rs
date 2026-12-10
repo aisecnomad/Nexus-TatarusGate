@@ -10,6 +10,12 @@ use std::time::Duration;
 /// The deadline the specification gives each direction: 250 ms (`DEP-133`).
 pub const SPECIFIED_DEADLINE: Duration = Duration::from_millis(250);
 
+/// The longest deadline [`Deadlines::new`] accepts: ten seconds, forty times
+/// the specified one. The specification lists 250 ms as a tunable and gives
+/// no range. A deadline with no practical end would make "late" mean
+/// nothing, and a check that waits that long is not a fast path.
+pub const MAX_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Which scan a fast-path check belongs to.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -42,10 +48,16 @@ pub enum Timeliness {
     Late,
 }
 
-/// A deadline of no length, which would make every check a miss.
+/// Why a deadline was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a fast-path deadline cannot be zero")]
-pub struct ZeroDeadline;
+pub enum DeadlineError {
+    /// A deadline of no length would make every check a miss.
+    #[error("a fast-path deadline cannot be zero")]
+    Zero,
+    /// A deadline over [`MAX_DEADLINE`] is not a fast path's.
+    #[error("a fast-path deadline cannot be longer than ten seconds")]
+    TooLong,
+}
 
 /// The deadline of each direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,14 +74,22 @@ impl Deadlines {
     };
 
     /// Deadlines of the given lengths. The specification lists the 250 ms as
-    /// a tunable and gives no range, so the only bound here is that neither
-    /// is zero.
+    /// a tunable and gives no range, so the bounds here are the ones that
+    /// keep a deadline meaningful: neither is zero and neither is over
+    /// [`MAX_DEADLINE`].
+    ///
+    /// The clock of a check starts when the caller begins it, which is after
+    /// it has built and serialised the request. That time is not part of the
+    /// deadline unless the caller begins the check first.
     ///
     /// # Errors
-    /// [`ZeroDeadline`] for a deadline of no length.
-    pub fn new(request: Duration, response: Duration) -> Result<Self, ZeroDeadline> {
+    /// [`DeadlineError`] for a deadline of no length or over ten seconds.
+    pub fn new(request: Duration, response: Duration) -> Result<Self, DeadlineError> {
         if request.is_zero() || response.is_zero() {
-            return Err(ZeroDeadline);
+            return Err(DeadlineError::Zero);
+        }
+        if request > MAX_DEADLINE || response > MAX_DEADLINE {
+            return Err(DeadlineError::TooLong);
         }
         Ok(Self { request, response })
     }

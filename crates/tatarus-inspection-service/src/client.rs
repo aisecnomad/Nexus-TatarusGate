@@ -32,9 +32,12 @@
 
 use std::time::Duration;
 
+use tatarus_core::Sha256Digest;
 use tatarus_inspection::DetectorPin;
 
-use crate::breaker::{Admission, Breaker, BreakerConfig, CallOutcome, Permit, Refusal};
+use crate::breaker::{
+    Admission, Breaker, BreakerConfig, BreakerState, CallOutcome, Permit, Refusal, WindowCounts,
+};
 use crate::contract::{ReplyError, ScreenReply, ScreenRequest, ValidatedReply};
 use crate::deadline::{Deadlines, Direction, Timeliness};
 
@@ -74,15 +77,18 @@ pub enum Verdict {
 
 /// A check that has been admitted and is waiting for its answer.
 ///
-/// Give it back to [`FastPathClient::finish`]. A check that is dropped
-/// without being finished, because the caller was cancelled, tells the
-/// breaker nothing, except that an unfinished probe is treated as failed once
-/// the cool-down has passed.
+/// Give it back to [`FastPathClient::finish`], with the request it was begun
+/// for: it remembers that request's digest, and a check finished with another
+/// request is a miss and is not read. A check that is dropped without being
+/// finished, because the caller was cancelled, tells the breaker nothing,
+/// except that an unfinished probe is treated as failed once the cool-down
+/// has passed.
 #[derive(Debug)]
 #[must_use = "report the check with FastPathClient::finish"]
 pub struct Pending {
     permit: Permit,
     direction: Direction,
+    request_digest: Sha256Digest,
     started: Duration,
     deadline: Duration,
 }
@@ -121,10 +127,29 @@ impl FastPathClient {
         &self.deadlines
     }
 
-    /// The breaker, for reading its state and counts.
+    /// Where the breaker stands, as of the last time it was told.
+    ///
+    /// The breaker itself is not handed out: a caller that could call its
+    /// `admit` and `record` could open it, close it or count calls that never
+    /// happened.
     #[must_use]
-    pub fn breaker_mut(&mut self) -> &mut Breaker {
-        &mut self.breaker
+    pub const fn breaker_state(&self) -> BreakerState {
+        self.breaker.state()
+    }
+
+    /// The calls and failures in the breaker's window ending at `now`.
+    #[must_use]
+    pub fn breaker_counts(&mut self, now: Duration) -> WindowCounts {
+        self.breaker.counts(now)
+    }
+
+    /// How many times the breaker has found the clock far behind a reading it
+    /// had already seen and started over (see the module documentation of
+    /// [`crate::breaker`]). A count that grows means the caller's clock is not
+    /// the monotonic one this crate asks for.
+    #[must_use]
+    pub const fn clock_resets(&self) -> u64 {
+        self.breaker.clock_resets()
     }
 
     /// Starts a check at `now`.
@@ -139,6 +164,7 @@ impl FastPathClient {
                 Ok(Pending {
                     permit,
                     direction,
+                    request_digest: *request.digest(),
                     started: now,
                     deadline: self.deadlines.of(direction),
                 })
@@ -149,8 +175,13 @@ impl FastPathClient {
 
     /// Ends a check at `now`.
     ///
-    /// `request` and `pin` are the ones the check was started with. The
-    /// breaker is told how it ended.
+    /// `request` and `pin` are the ones the check was started with. If
+    /// `request` is not the request `pending` was begun for, the check is a
+    /// miss with [`ReplyError::RequestMismatch`] and nothing is read: a verdict
+    /// for one call must not be applied to another when several checks are in
+    /// flight and the caller pairs them wrongly. The breaker is told how it
+    /// ended, and a mismatch is told as a failure, because a check the
+    /// breaker cannot attribute is not a success.
     pub fn finish(
         &mut self,
         pending: Pending,
@@ -162,6 +193,7 @@ impl FastPathClient {
         let Pending {
             permit,
             direction,
+            request_digest,
             started,
             ..
         } = pending;
@@ -169,13 +201,17 @@ impl FastPathClient {
             Some(elapsed) => self.deadlines.timeliness(direction, elapsed),
             None => Timeliness::Late,
         };
-        let verdict = match (timeliness, answer) {
-            (Timeliness::Late, _) => Verdict::Missed(MissCause::Late),
-            (Timeliness::InTime, Answer::Absent) => Verdict::Missed(MissCause::Unreachable),
-            (Timeliness::InTime, Answer::Bytes(bytes)) => {
-                match ScreenReply::from_json(bytes).and_then(|reply| reply.bind(request, pin)) {
-                    Ok(reply) => Verdict::Inspected(Box::new(reply)),
-                    Err(error) => Verdict::Missed(MissCause::InvalidReply(error)),
+        let verdict = if request_digest != *request.digest() {
+            Verdict::Missed(MissCause::InvalidReply(ReplyError::RequestMismatch))
+        } else {
+            match (timeliness, answer) {
+                (Timeliness::Late, _) => Verdict::Missed(MissCause::Late),
+                (Timeliness::InTime, Answer::Absent) => Verdict::Missed(MissCause::Unreachable),
+                (Timeliness::InTime, Answer::Bytes(bytes)) => {
+                    match ScreenReply::from_json(bytes).and_then(|reply| reply.bind(request, pin)) {
+                        Ok(reply) => Verdict::Inspected(Box::new(reply)),
+                        Err(error) => Verdict::Missed(MissCause::InvalidReply(error)),
+                    }
                 }
             }
         };

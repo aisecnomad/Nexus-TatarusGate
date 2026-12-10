@@ -1,5 +1,6 @@
 //! `INS-139`: the sample of low-risk traffic for the deep path.
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use tatarus_core::{Namespace, Sha256Digest};
@@ -7,8 +8,8 @@ use tatarus_inspection::{
     AuditVerdict, DeepPathMode, EscalationTrigger, InspectionAction, RouterMode, RoutingDecision,
 };
 use tatarus_inspection_service::sample::{
-    NotEligible, Offer, QueueConfig, QueueConfigError, Resolution, SampleDecision, SampleId,
-    SampleQueue, SampleRate, SampleRateError, Sampler,
+    MAX_AGE, NotEligible, Offer, QueueConfig, QueueConfigError, Resolution, SampleDecision,
+    SampleId, SampleQueue, SampleRate, SampleRateError, Sampler,
 };
 
 use crate::common::{digest, key, ms, secs};
@@ -554,9 +555,10 @@ fn a_clock_that_runs_backwards_does_not_age_a_call_early() {
         queue.offer(secs(100), &tenant("acme"), id(1), 1),
         Offer::Queued
     );
-    // The clock steps back. The call is queued at the latest time seen.
+    // The clock steps back by less than the age limit. The call is queued at
+    // the latest time seen.
     assert_eq!(
-        queue.offer(secs(10), &tenant("acme"), id(2), 2),
+        queue.offer(secs(50), &tenant("acme"), id(2), 2),
         Offer::Queued
     );
     // 59.999 s after the later time, neither has waited out the 60 s limit.
@@ -564,4 +566,133 @@ fn a_clock_that_runs_backwards_does_not_age_a_call_early() {
     assert_eq!(*queue.take(now).unwrap().payload(), 1);
     assert_eq!(*queue.take(now).unwrap().payload(), 2);
     assert_eq!(queue.report().expired, 0);
+    assert_eq!(queue.clock_resets(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The clock: one wrong reading does not stop calls ageing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn one_reading_in_the_far_future_does_not_stop_calls_ageing() {
+    // Before, after `offer(Duration::MAX)` nothing aged: thirty days later
+    // `take` returned nothing, no call was counted as unanswered and both
+    // calls were still out with workers.
+    let mut queue = queue(10, 10, 10);
+    assert_eq!(
+        queue.offer(Duration::MAX, &tenant("acme"), id(1), 1),
+        Offer::Queued
+    );
+    assert_eq!(
+        queue.offer(Duration::MAX, &tenant("acme"), id(2), 2),
+        Offer::Queued
+    );
+    assert_eq!(queue.clock_resets(), 0);
+    // Real time returns. The queue starts its clock over, and what was waiting
+    // is taken as having been queued at that time.
+    assert_eq!(*queue.take(secs(10)).unwrap().payload(), 1);
+    assert_eq!(queue.clock_resets(), 1);
+    assert_eq!(*queue.take(secs(10)).unwrap().payload(), 2);
+    assert_eq!(queue.in_flight(), 2);
+    // Thirty days later both have been with their workers past the age limit.
+    assert!(queue.take(secs(2_592_000)).is_none());
+    assert_eq!(queue.in_flight(), 0);
+    assert_eq!(queue.report().unanswered, 2);
+}
+
+#[test]
+fn a_call_queued_under_a_clock_that_was_reset_waits_out_its_age_from_the_reset() {
+    let mut queue = queue(10, 10, 10);
+    assert_eq!(
+        queue.offer(Duration::MAX, &tenant("acme"), id(1), 1),
+        Offer::Queued
+    );
+    // A later offer at the real time: the reset happens, and the first call is
+    // taken as queued at 10 s. It has not waited out 60 s at 69.999 s...
+    assert_eq!(
+        queue.offer(secs(10), &tenant("acme"), id(2), 2),
+        Offer::Queued
+    );
+    assert_eq!(queue.clock_resets(), 1);
+    assert_eq!(queue.queued(), 2);
+    assert!(queue.take(ms(69_999)).is_some());
+    assert_eq!(queue.report().expired, 0);
+    // ...and has at 70 s.
+    assert!(queue.take(secs(70)).is_none());
+    assert_eq!(queue.report().expired, 1);
+    assert_eq!(queue.queued(), 0);
+}
+
+#[test]
+fn a_reading_behind_by_the_age_limit_is_a_step_and_one_more_millisecond_is_a_reset() {
+    let mut queue = queue(10, 10, 10);
+    assert_eq!(
+        queue.offer(secs(100), &tenant("acme"), id(1), 1),
+        Offer::Queued
+    );
+    // 60 s behind: held at the latest time seen.
+    assert_eq!(
+        queue.offer(secs(40), &tenant("acme"), id(2), 2),
+        Offer::Queued
+    );
+    assert_eq!(queue.clock_resets(), 0);
+    // 60.001 s behind: a different clock.
+    assert_eq!(
+        queue.offer(ms(39_999), &tenant("acme"), id(3), 3),
+        Offer::Queued
+    );
+    assert_eq!(queue.clock_resets(), 1);
+}
+
+#[test]
+fn an_age_limit_of_no_length_or_more_than_a_day_is_refused() {
+    let new = |age| QueueConfig::new(10, 10, 10, age);
+    assert_eq!(new(Duration::ZERO).unwrap_err(), QueueConfigError::Age);
+    assert_eq!(MAX_AGE, secs(86_400));
+    assert!(new(MAX_AGE).is_ok());
+    assert_eq!(
+        new(MAX_AGE.saturating_add(secs(1))).unwrap_err(),
+        QueueConfigError::Age
+    );
+    assert_eq!(new(Duration::MAX).unwrap_err(), QueueConfigError::Age);
+    assert!(new(Duration::from_nanos(1)).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// A sampled verdict has no way back to the call
+// ---------------------------------------------------------------------------
+
+/// Whether a value of `A` converts into a value of `B` through `Into`, found
+/// on stable Rust without a call: the inherent method is a candidate only
+/// when `A: Into<B>` holds, and otherwise the trait's method is chosen. A
+/// compile error for any other reason would fail the build, not read as
+/// "does not convert", which is what a `compile_fail` doctest cannot tell.
+struct Converts<A, B>(PhantomData<(A, B)>);
+
+trait DoesNot {
+    fn converts(&self) -> bool {
+        false
+    }
+}
+
+impl<A, B> DoesNot for Converts<A, B> {}
+
+impl<A: Into<B>, B> Converts<A, B> {
+    #[allow(clippy::unused_self)]
+    fn converts(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_audit_verdict_has_no_conversion_into_an_action() {
+    // The probe says yes where there is a conversion...
+    assert!(Converts::<u8, u16>(PhantomData).converts());
+    assert!(Converts::<InspectionAction, InspectionAction>(PhantomData).converts());
+    // ...and no where there is none. Everything a worker's audit produces is an
+    // `AuditVerdict`, and nothing turns one into the action of a call.
+    assert!(!Converts::<AuditVerdict, InspectionAction>(PhantomData).converts());
+    assert!(!Converts::<InspectionAction, AuditVerdict>(PhantomData).converts());
+    assert!(!Converts::<Resolution, InspectionAction>(PhantomData).converts());
+    assert!(!Converts::<SampleId, InspectionAction>(PhantomData).converts());
 }

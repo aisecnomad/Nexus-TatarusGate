@@ -24,11 +24,10 @@
 //! here carries a verdict back to the call, to its receipt or to its taint, so
 //! there is no code path by which a verdict could alter an outcome.
 //!
-//! ```compile_fail,E0277
-//! // A sampled verdict has no conversion into the action of a call.
-//! use tatarus_inspection::{AuditVerdict, InspectionAction};
-//! let action: InspectionAction = AuditVerdict::NotAligned.into();
-//! ```
+//! That an [`AuditVerdict`] has no conversion into an [`InspectionAction`] is
+//! checked by a test that probes for the missing `Into`, which fails if the
+//! conversion appears. (A `compile_fail` doctest would pass on any compile
+//! error, so it would not show it.)
 //!
 //! # Why the choice is keyed
 //!
@@ -85,6 +84,10 @@ pub const MAX_QUEUE_ITEMS: usize = 100_000;
 
 /// The most items a queue may be configured to have out with workers.
 pub const MAX_IN_FLIGHT: usize = 10_000;
+
+/// The longest a queue may be configured to keep a call, waiting or with a
+/// worker: one day.
+pub const MAX_AGE: Duration = Duration::from_secs(86_400);
 
 /// A share of eligible calls, in basis points: `1` is one call in 10,000 and
 /// `10_000` is every eligible call.
@@ -246,8 +249,8 @@ pub enum QueueConfigError {
     /// The share of one tenant is more than the whole queue.
     #[error("a tenant's share is more than the whole queue")]
     TenantShare,
-    /// The age limit is zero.
-    #[error("the age limit cannot be zero")]
+    /// The age limit is zero or over [`MAX_AGE`].
+    #[error("the age limit must be from 1 nanosecond to one day")]
     Age,
 }
 
@@ -267,7 +270,8 @@ impl QueueConfig {
     ///
     /// # Errors
     /// [`QueueConfigError`] for a zero size, a size over [`MAX_QUEUE_ITEMS`]
-    /// or [`MAX_IN_FLIGHT`], a tenant share above the queue, or a zero age.
+    /// or [`MAX_IN_FLIGHT`], a tenant share above the queue, or an age that
+    /// is zero or over [`MAX_AGE`].
     pub const fn new(
         max_items: usize,
         max_per_tenant: usize,
@@ -285,7 +289,7 @@ impl QueueConfig {
         if max_per_tenant > max_items {
             return Err(QueueConfigError::TenantShare);
         }
-        if max_age.is_zero() {
+        if max_age.is_zero() || max_age.as_secs() > MAX_AGE.as_secs() {
             return Err(QueueConfigError::Age);
         }
         Ok(Self {
@@ -379,6 +383,7 @@ pub struct SampleQueue<T> {
     known_order: VecDeque<SampleId>,
     measurement: MissMeasurement,
     last: Duration,
+    clock_resets: u64,
 }
 
 impl<T> SampleQueue<T> {
@@ -394,7 +399,16 @@ impl<T> SampleQueue<T> {
             known_order: VecDeque::new(),
             measurement: MissMeasurement::new(),
             last: Duration::ZERO,
+            clock_resets: 0,
         }
+    }
+
+    /// How many times the queue has found a reading far behind the latest one
+    /// and started its clock over from it. The times are on one monotonic
+    /// clock from one origin; a count that grows means they are not.
+    #[must_use]
+    pub const fn clock_resets(&self) -> u64 {
+        self.clock_resets
     }
 
     /// The report for what the queue has counted so far.
@@ -415,9 +429,30 @@ impl<T> SampleQueue<T> {
         self.in_flight.len()
     }
 
-    /// The time, never earlier than one already seen.
+    /// The time: the reading, or the latest one already seen when the reading
+    /// is a little behind it, so that time never runs backwards inside the
+    /// queue.
+    ///
+    /// A reading behind the latest by more than the age limit cannot be a
+    /// small step back. It is a clock that was reset, or an earlier reading
+    /// that was wrong (one `Duration::MAX` is enough). Holding the high-water
+    /// mark there would stop every call ageing until real time caught up, so
+    /// the queue starts its clock over from the reading: the times it holds
+    /// are brought back to it, so what was waiting ages from now, and the
+    /// reset is counted.
     fn observe(&mut self, now: Duration) -> Duration {
-        self.last = self.last.max(now);
+        if now >= self.last {
+            self.last = now;
+        } else if self.last.saturating_sub(now) > self.config.max_age {
+            self.last = now;
+            self.clock_resets = self.clock_resets.saturating_add(1);
+            for item in &mut self.queue {
+                item.queued_at = item.queued_at.min(now);
+            }
+            for taken_at in self.in_flight.values_mut() {
+                *taken_at = (*taken_at).min(now);
+            }
+        }
         self.last
     }
 
