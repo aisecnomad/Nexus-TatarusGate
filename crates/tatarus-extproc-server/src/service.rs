@@ -705,6 +705,9 @@ impl<G: Gateway> Stream<G> {
         self.server.gateway.outcome_recorded(record);
         match outcome {
             tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
+                self.server
+                    .gateway
+                    .delivered(delivery.operation(), delivery.settled());
                 let body = delivery.into_response();
                 let mutation = HeaderMutation {
                     set_headers: vec![HeaderValueOption::overwrite(

@@ -270,6 +270,10 @@ evidence:
   - tatarus-extproc-server::server_path::a_certificate_from_another_trust_domain_yields_no_caller
   - tatarus-extproc-server::server_path::a_workload_that_is_not_envoy_gets_nothing
   - tatarus-extproc-server::server_path::an_admitted_call_whose_stream_never_comes_is_abandoned
+  - tatarus-extproc-server::deployment_path::a_governed_read_is_authorised_forwarded_recorded_and_released
+  - tatarus-extproc-server::deployment_path::a_credential_for_another_pod_or_another_certificate_is_refused_at_check
+  - tatarus-extproc-server::deployment_path::a_revoked_workload_is_refused_at_check
+  - tatarus-extproc-server::deployment_path::a_route_at_its_rate_refuses_the_next_call_at_check
   shows: '`check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy
     and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns
     identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide`
@@ -284,11 +288,22 @@ evidence:
     is abandoned after the configured wait with its reservation handed back. A missing credential,
     an unnamed route, a certificate from another trust domain and a client that is not one of the
     configured Envoy identities are refused with nothing left waiting. Removing the client allowlist,
-    the trust-domain check or the abandonment each makes its test fail.
+    the trust-domain check or the abandonment each makes its test fail. The `deployment` module binds
+    the ports to a deployment: gate 2 verifies the presented token with `tatarus-token-service`''s
+    resource-server verifier against the Token Service''s published working certificates, bound to the
+    peer''s SPIFFE ID, pod and certificate thumbprint (a credential minted for another pod or another
+    certificate, or a string that is not a token, is refused `401` with nothing waiting); gate 2 asks
+    the revocation `Replica` for the workload, instance, transaction, user, logical-agent and backend
+    selectors (a killed workload is refused `401` once the replica has the kill and a later heartbeat);
+    gate 3 reserves a slot in a per-route sliding minute from the Registry route''s `rate_per_minute`
+    (the next call at the rate is refused `429` while the first still waits). Binding a constant
+    instead of the peer thumbprint, asking with no selectors or without the workload selector, and
+    ignoring the route rate each make a test fail.
 
     '
-  not_shown: 'A live Envoy consulting the server over the network, and the gateway that binds real
-    Token Service, Revocation and CEL evaluators to the ports (the tests script them).
+  not_shown: 'A live Envoy consulting the server over the network, the service binary that loads the
+    signed Registry, trust roots and policy bundle from files, and CEL route rules (the deployment
+    passes a route the Registry names).
 
     '
 - requirement: MODE-076
@@ -307,6 +322,12 @@ evidence:
   - tatarus-extproc-server::server_path::a_stream_that_closes_after_the_forward_records_the_call_unanswered
   - tatarus-extproc-server::server_path::a_withheld_response_is_an_immediate_response_and_the_outcome_is_recorded
   - tatarus-extproc-server::server_path::an_unknown_method_an_oversized_frame_and_a_compressed_frame_get_grpc_statuses
+  - tatarus-extproc-server::deployment_path::a_governed_read_is_authorised_forwarded_recorded_and_released
+  - tatarus-extproc-server::deployment_path::an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot
+  - tatarus-extproc-server::deployment_path::a_call_no_policy_permits_is_refused_by_the_engine_with_nothing_recorded
+  - tatarus-extproc-server::deployment_path::a_tool_error_result_is_released_and_recorded_rejected
+  - tatarus-extproc-server::deployment_path::an_unreadable_answer_is_withheld_and_recorded_as_a_write_that_may_have_happened
+  - tatarus-extproc-server::deployment_path::a_token_service_outage_forwards_nothing_and_records_the_intent_not_sent
   shows: '`process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8
     over `tatarus-pep`''s typestate transitions: request-path allow/deny/pause, dispatch-time revocation
     recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome
@@ -326,12 +347,27 @@ evidence:
     A refusal carries the caller''s JSON-RPC id. Frames that are compressed, oversized or malformed and
     unknown methods end with gRPC statuses, not HTTP bodies. Eight mutations (tag match, client
     allowlist, body bound, observability, trust domain, abandonment, no-answer record, forwarded body)
-    each make a test fail.
+    each make a test fail. The `deployment` module binds gates 4 to 8 to a deployment: the body is
+    classified with `tatarus-mcp`, the tool resolved in the signed Registry and its `inputSchema`
+    compiled, the arguments canonicalised and zoned, and `tatarus-engine` consulted over a
+    `PolicyStore` built from the platform floor and the team bundle with the schema `tatarus-pap`
+    generates from the Registry; an allowed call''s `DispatchIntent` carries the Registry version, the
+    bundle versions, the tool pin, the replica''s revocation sequence and the route''s audience, and
+    the body Envoy forwards is `forward_tools_call`''s canonical form. A tool the Registry does not
+    list is refused before the Engine and its slot is given back; a call no policy permits is refused
+    with no intent and no exchange. The backend''s answer is parsed with `parse_response` and
+    classified: a result is re-encoded and released, with `isError: true` recorded `Rejected`; a
+    JSON-RPC error or an unreadable body is withheld, and an unreadable body on a 2xx is recorded
+    `Committed` because the write may have happened. The Token Service client is the one port still
+    scripted: `NoExchange` refuses every call until the service exists. Five mutations (a tool error
+    recorded committed, an unreadable 2xx recorded rejected, an unreadable body released, a refused
+    call keeping its slot, the Engine seeing no scopes) each make a test fail.
 
     '
-  not_shown: 'A live Envoy `ext_proc` stream from a running Envoy, the gateway that binds a running
-    Engine and Token Service to the ports (the tests script them), and hold mode: a pause is answered
-    as its refusal and the ticket dropped.
+  not_shown: 'A live Envoy `ext_proc` stream from a running Envoy, a Token Service client over the
+    wire (R1a-4), the service binary, the taint view (every call is evaluated with
+    `TaintView::Unknown`, the most restrictive), approvals (a hold is refused), and the argument-zone
+    index, which is empty.
 
     '
 - requirement: MODE-079

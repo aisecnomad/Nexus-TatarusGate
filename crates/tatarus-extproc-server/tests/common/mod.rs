@@ -13,6 +13,7 @@
     clippy::indexing_slicing
 )]
 
+pub mod deployment;
 pub mod envoy;
 
 use std::collections::BTreeMap;

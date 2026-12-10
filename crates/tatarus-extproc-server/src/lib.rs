@@ -25,11 +25,15 @@
 //! moves bytes between Envoy's protocol and the library's types, in both
 //! directions, and makes sure that a call admitted at gate 3 is always
 //! settled: forwarded and recorded, refused with its debt released, or
-//! abandoned when Envoy never came back for it.
+//! abandoned when Envoy never came back for it. The [`deployment`] module
+//! is the [`Gateway`] for Release 1a: it binds the ports to a signed
+//! Registry, the Token Service's verifier, a revocation replica, a route
+//! rate limit, the decision Engine and the WAL recorder.
 //!
 //! [`Ports`]: tatarus_pep::Ports
 //! [`Gateway`]: crate::gateway::Gateway
 
+pub mod deployment;
 pub mod gateway;
 pub mod grpc;
 pub mod path;

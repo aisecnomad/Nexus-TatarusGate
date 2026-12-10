@@ -37,8 +37,8 @@ use tatarus_extproc_server::proto::{
     body_send_mode,
 };
 use tatarus_extproc_server::{
-    BackendResponse, CallParts, Gateway, ProcessingServer, RequestSink, ResponseHooks,
-    RouteSettings, ServerSettings,
+    BackendResponse, CallParts, Gateway, PresentedPeer, ProcessingServer, RequestSink,
+    ResponseHooks, RouteSettings, ServerSettings,
 };
 use tatarus_net::{
     ClientTls, ExpectedServer, IdentitySource, ServerLimits, ServerTlsPolicy, WorkloadIdentity,
@@ -157,6 +157,8 @@ pub struct Seen {
     pub exchanges: usize,
     /// Backend responses the hooks classified.
     pub responses: Vec<BackendResponse>,
+    /// Operations whose response was delivered, with the reservation settled.
+    pub delivered: Vec<(OperationId, Reservation)>,
 }
 
 pub struct ScriptedGateway {
@@ -360,7 +362,7 @@ impl Gateway for ScriptedGateway {
         self.clock.now()
     }
 
-    fn begin(&self, route_id: &RouteId) -> CallParts<Self> {
+    fn begin(&self, route_id: &RouteId, _peer: Option<&PresentedPeer>) -> CallParts<Self> {
         let slot = FactsSlot::new();
         let known = *route_id == route();
         CallParts {
@@ -402,6 +404,14 @@ impl Gateway for ScriptedGateway {
         self.seen.lock().unwrap().settled.push(orphan);
     }
 
+    fn delivered(&self, operation: &OperationId, settled: Reservation) {
+        self.seen
+            .lock()
+            .unwrap()
+            .delivered
+            .push((operation.clone(), settled));
+    }
+
     fn outcome_recorded(&self, record: OutcomeRecord) {
         self.seen.lock().unwrap().records.push(record);
     }
@@ -409,9 +419,9 @@ impl Gateway for ScriptedGateway {
 
 // ---- The server and its client --------------------------------------------
 
-pub struct Harness {
-    pub gateway: Arc<ScriptedGateway>,
-    pub server: ProcessingServer<ScriptedGateway>,
+pub struct Harness<G: Gateway = ScriptedGateway> {
+    pub gateway: Arc<G>,
+    pub server: ProcessingServer<G>,
     pub ca: DevCa,
     pub addr: SocketAddr,
     pub clock: Arc<ManualClock>,
@@ -419,21 +429,14 @@ pub struct Harness {
     served: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl Harness {
-    pub async fn start(script: Script) -> Self {
-        Self::start_with(script, |settings| settings).await
-    }
-
-    pub async fn start_with(
-        script: Script,
+impl<G: Gateway> Harness<G> {
+    /// Serves `gateway` on a loopback port with an identity from `ca`.
+    pub async fn start_gateway(
+        gateway: Arc<G>,
+        ca: DevCa,
+        clock: Arc<ManualClock>,
         adjust: impl FnOnce(ServerSettings) -> ServerSettings,
     ) -> Self {
-        let gateway = Arc::new(ScriptedGateway::new(
-            script,
-            tokio::runtime::Handle::current(),
-        ));
-        let clock = gateway.clock.clone();
-        let ca = DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
         let identity = issue(&ca, &server_id(), None, clock.now());
         let source = IdentitySource::fixed(identity, clock.clone());
         let tls = server_config(
@@ -491,9 +494,14 @@ impl Harness {
 
     /// The caller's certificate, as Envoy forwards it.
     pub fn caller_certificate(&self) -> String {
+        self.certificate_of(&agent(), None)
+    }
+
+    /// The certificate of `id` in `pod`, as Envoy forwards it.
+    pub fn certificate_of(&self, id: &SpiffeId, pod: Option<&PodUid>) -> String {
         let issued = self
             .ca
-            .issue_workload(&agent(), None, Duration::from_secs(3600), self.clock.now())
+            .issue_workload(id, pod, Duration::from_secs(3600), self.clock.now())
             .unwrap();
         tatarus_extproc_server::peer::percent_encode(issued.cert_chain_pem())
     }
@@ -505,6 +513,25 @@ impl Harness {
         if let Some(served) = self.served.take() {
             let _joined = tokio::time::timeout(GENEROUS, served).await;
         }
+    }
+}
+
+impl Harness<ScriptedGateway> {
+    pub async fn start(script: Script) -> Self {
+        Self::start_with(script, |settings| settings).await
+    }
+
+    pub async fn start_with(
+        script: Script,
+        adjust: impl FnOnce(ServerSettings) -> ServerSettings,
+    ) -> Self {
+        let gateway = Arc::new(ScriptedGateway::new(
+            script,
+            tokio::runtime::Handle::current(),
+        ));
+        let clock = gateway.clock.clone();
+        let ca = DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
+        Self::start_gateway(gateway, ca, clock, adjust).await
     }
 }
 
@@ -736,19 +763,23 @@ pub fn buffered() -> ProtocolConfiguration {
 }
 
 pub fn request_headers(tag: &str, path: &str) -> ProcessingRequest {
+    request_headers_with(tag, path, &[])
+}
+
+/// The request headers with `extra` headers after the usual ones.
+pub fn request_headers_with(tag: &str, path: &str, extra: &[(&str, &str)]) -> ProcessingRequest {
+    let mut pairs = vec![
+        (":method", "POST"),
+        (":path", path),
+        (":authority", "gateway"),
+        (":scheme", "https"),
+        ("content-type", "application/json"),
+        ("x-request-id", "req-1"),
+        ("x-tatarus-call", tag),
+    ];
+    pairs.extend_from_slice(extra);
     ProcessingRequest {
-        request: Some(EnvoyRequest::RequestHeaders(headers_message(
-            &[
-                (":method", "POST"),
-                (":path", path),
-                (":authority", "gateway"),
-                (":scheme", "https"),
-                ("content-type", "application/json"),
-                ("x-request-id", "req-1"),
-                ("x-tatarus-call", tag),
-            ],
-            false,
-        ))),
+        request: Some(EnvoyRequest::RequestHeaders(headers_message(&pairs, false))),
         observability_mode: false,
         protocol_config: Some(buffered()),
     }

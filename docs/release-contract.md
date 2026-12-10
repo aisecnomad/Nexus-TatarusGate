@@ -111,10 +111,16 @@ made on.
   Envoy's two gRPC services over mutual TLS: in `crates/tatarus-extproc-server/tests/server_path.rs`
   a client playing Envoy's filters runs `Check` and the `ext_proc` stream against the server, and
   Envoy is told to forward the Engine's payload with the exchanged credential while the signed
-  intent and outcome land on WAL replicas. The Engine, Registry and Token Service behind the
-  server's ports are scripted in those tests. The token-exchange port has no implementation
-  against the Token Service, no running Envoy has consulted the server, and nothing compares the
-  digest with the decision
+  intent and outcome land on WAL replicas. In `crates/tatarus-extproc-server/tests/deployment_path.rs`
+  the same client runs against the server's `deployment` module, which binds the ports to a signed
+  Registry, the Token Service's resource-server verifier over its published working certificates,
+  a revocation replica, a per-route rate limit, the decision Engine over the platform floor and a
+  team bundle, and the signed WAL recorder: a governed read is authorised, forwarded in canonical
+  form, recorded and released, and a foreign credential, a killed workload, an unlisted tool, a
+  call no policy permits, a route at its rate and an unreadable answer are each refused or
+  withheld. The token-exchange port has no implementation against the Token Service (`NoExchange`
+  refuses every call), no running Envoy has consulted the server, no binary loads the inputs from
+  files, and nothing compares the digest with the decision
   ([known limit P1](kernel/known-limits.md), issues
   [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).
