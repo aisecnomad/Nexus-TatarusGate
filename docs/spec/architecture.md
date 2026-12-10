@@ -20,10 +20,12 @@ The guarantees below hold for traffic that crosses an enforcement point on a con
 |---|---|---|
 | A hijacked agent cannot exceed policy | Cedar policy evaluated outside the model, with a platform floor that team policy cannot weaken | Any evaluation error is a deny |
 | Authority only narrows | A new single-audience, key-bound token at every hop | Token lifetime of 60 s at most |
-| Untrusted content cannot instruct | Data zones, spotlighting, taint rules, and inspection that can only restrict | Fast path under 100 ms |
+| Untrusted content cannot grant authority | Policy, the task's grant and a human approval are the only sources of authority. Data zones, spotlighting, taint rules, and inspection can only restrict | A benign verdict never widens what a task may do. Fast path under 100 ms |
 | A human approves what policy holds | WebAuthn signature over a digest of the exact request, on a display the approval broker cannot alter | Single use, challenge fresh for 5 minutes |
-| Anything can be stopped | Kill switch pushed to gateways and checked again at every token mint | Under 1 s p99 in the cluster, 5 s across clusters with the global tier, 60 s worst case |
+| New authority can be stopped, and an effect is bounded at the resource | Kill switch pushed to gateways and checked again at every token mint. Nothing is dispatched to a resource after the last dispatch the kill drill measures | Under 1 s p99 in the cluster, 5 s across clusters with the global tier, 60 s worst case. A request already in transit arrives within the call deadline. Work a backend accepted before the kill is outside these figures |
 | Everything can be proved | A signed receipt per decision.  A high-impact action has a durable intent before dispatch and a recorded outcome after it | No record, no action |
+
+Rows 3 and 5 are worded as [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md) decided. The source reads "Untrusted content cannot instruct" and "Anything can be stopped". What a release promises is the [release contract](../release-contract.md), not this table.
 
 
 ## Architecture principles

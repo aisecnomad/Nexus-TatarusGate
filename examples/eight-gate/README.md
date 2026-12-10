@@ -24,3 +24,4 @@ cargo test -p tatarus-engine --test eight_gate_slice -- --nocapture
 - Gate 6 inspection is not called. `DecisionEngine` evaluates schema and Cedar (and the advisor port). It does not run `tatarus-inspection`.
 - Nothing listens on a socket. A live MCP or model route is still deployment work.
 - The Phase 2 policy-latency exit gate is not measured here.
+- This is not the Release 1a path. No claim of the [release contract](../../docs/release-contract.md) is shown by it.

@@ -1,7 +1,7 @@
 # ADR 0026 — Phase 2 Decision on Thin Fork Retention vs Unmodified Upstream (`RMP-060`)
 
 - **Date:** 2026-12-06
-- **Status:** Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 `PR #150` at `0fdda1d`)
+- **Status:** Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 `PR #150` at `0fdda1d`). Amended by [0027](0027-release-1a-is-one-qualified-path.md) in one respect: the fork is kept and rebased as decided here, and it is not the Release 1a data plane.
 - **Authors:** Antigravity `366700be` (synthesizing Phase 0 fork rehearsal evidence from `PR #108`, `docs/phase-0-hooks.md`, and `docs/agentgateway-patches.md`)
 - **Requirements:** `RMP-060`, `RMP-008`, `RMP-010`, `RMP-022`, `RMP-054`, `RMP-056`, `RMP-064`
 

@@ -90,10 +90,19 @@
 //!
 //! Per [ledger decision V17](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449374896),
 //! the freshness ladder applies the Registry's action classes and effects
-//! to model routes as it does to tools. A restricted or sustained-partition
-//! gateway permits internal reads and additive internal writes only on
-//! already-live trees. A contained gateway permits only internal reads on
-//! those trees. See [`Target::is_high_impact`] and [`Freshness::permits`].
+//! to model routes as it does to tools. Under the specification's ladder a
+//! restricted or sustained-partition gateway permits internal reads and
+//! additive internal writes only on already-live trees, and a contained
+//! gateway permits only internal reads on those trees. See
+//! [`Target::is_high_impact`] and [`Freshness::permits`].
+//!
+//! This crate is narrower than that ladder in one respect. It has no
+//! partition mode, so once the heartbeat is stale it forwards no write of any
+//! kind: a restricted, sustained-partition or contained gateway permits only
+//! internal reads on already-live trees
+//! ([`Freshness::permits_without_stale_writes`], ADR 0027 decision 5,
+//! deviation D16). A node that cannot see a kill must not make an effect the
+//! kill was meant to stop.
 //! The Engine resolves the classes and effect of any enabled provider-hosted
 //! tool as part of the target. See [`Allowed::target`].
 //!

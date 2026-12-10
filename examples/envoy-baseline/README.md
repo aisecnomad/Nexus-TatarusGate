@@ -44,3 +44,8 @@ The `Stock Envoy wire rehearsal` workflow retains only the JSON report.
 RMP-054 still requires this flow with the production Token Service and a gate 7
 trace. RMP-056 requires replaying the same recorded traffic through both deployed
 data planes and comparing every decision.
+
+This fixture is not the Release 1a path. That path is stock Envoy in front of a
+first-party connector that alone holds the backend credential
+([ADR 0027](../../docs/adr/0027-release-1a-is-one-qualified-path.md)), and no
+claim of the [release contract](../../docs/release-contract.md) is shown here.
