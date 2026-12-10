@@ -21,6 +21,7 @@ use tatarus_core::{
     BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
     SpiffeId, Subject, ToolName, Txn, UnixMillis,
 };
+use tatarus_crypto::dsse::Envelope;
 
 /// `POST`: exchange a token held by an agent for one for the next hop.
 pub const EXCHANGE_PATH: &str = "/v1/token/exchange";
@@ -32,6 +33,8 @@ pub const ROOT_PATH: &str = "/v1/token/root";
 pub const FEDERATED_ROOT_PATH: &str = "/v1/token/root/federated";
 /// `GET`: whether the service can mint.
 pub const HEALTH_PATH: &str = "/v1/token/health";
+/// `GET`: the certificates of the working keys that sign the service's tokens.
+pub const KEYS_PATH: &str = "/v1/token/keys";
 
 /// The `grant_type` of an exchange (RFC 8693, section 2.1).
 pub const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -375,4 +378,26 @@ pub struct HealthBody {
     pub catalog_version: u64,
     /// Whether the revocation view can clear a mint now.
     pub revocation_current: bool,
+    /// Whole seconds the active working key's certificate has left. The service mints nothing
+    /// once it has ended, so the process replaces the key well before: a value under an hour
+    /// means that it has not been able to, and the service answers a health check with a
+    /// refusal from then on.
+    pub working_key_valid_secs: u64,
+}
+
+/// The limits an answer to a request for the keys is read under: room for 64 certificates, the
+/// most a verifier pins, of about a kibibyte each.
+pub const KEYS_LIMITS: Limits = Limits::new(256 * 1024, 8, 2048);
+
+/// `GET /v1/token/keys`: the certificates of the working keys that sign the service's tokens.
+///
+/// Each is a certificate the issuer root in the Key Manager signed, as an envelope that nothing
+/// here has checked. A verifier checks each against its own pinned roots, pins the keys of those
+/// that verify, and ignores the rest: what the service says is not what a verifier trusts. The
+/// list holds the active key's certificate and the superseded ones still in their grace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeysBody {
+    /// The certificates, the superseded ones first.
+    pub certificates: Vec<Envelope>,
 }

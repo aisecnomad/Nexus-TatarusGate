@@ -1622,6 +1622,8 @@ pub struct TokenService {
     issuer_uri: ResourceUri,
     working_key: SigningKey,
     working_cert: Envelope,
+    /// The span `working_cert` covers.
+    working_window: (UnixMillis, UnixMillis),
     /// Certificates verifiers accept: the superseded ones still in their grace, then the active.
     published_certs: Vec<Envelope>,
     /// When each superseded certificate in `published_certs` stops being published, in order.
@@ -1690,6 +1692,7 @@ impl TokenService {
             published_certs: vec![working_cert.clone()],
             superseded_until: Vec::new(),
             working_cert,
+            working_window: (now, now.plus(WORKING_KEY_TTL)),
             catalog,
             store: TransactionalStore::default(),
             intent_capacity: MAX_INTENTS_ON_RECORD,
@@ -1749,6 +1752,7 @@ impl TokenService {
         .map_err(|e| MintError::KeyManagement(e.to_string()))?;
         self.working_key = next_key;
         self.working_cert = next_cert.clone();
+        self.working_window = (now, now.plus(WORKING_KEY_TTL));
         self.superseded_until.push(now.plus(SUPERSEDED_KEY_GRACE));
         self.published_certs.push(next_cert.clone());
         Ok(next_cert)
@@ -1781,6 +1785,15 @@ impl TokenService {
     #[must_use]
     pub const fn active_working_certificate(&self) -> &Envelope {
         &self.working_cert
+    }
+
+    /// The span the active working key's certificate covers: when it was issued and when it
+    /// ends. The service mints nothing from the second the certificate ends, so a process that
+    /// runs the service rotates the key well before then ([`TokenService::rotate_working_key`])
+    /// and reports how long the key has left.
+    #[must_use]
+    pub const fn working_key_window(&self) -> (UnixMillis, UnixMillis) {
+        self.working_window
     }
 
     /// Returns the working-key certificates verifiers accept: superseded ones still in their

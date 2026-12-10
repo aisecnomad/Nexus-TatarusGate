@@ -316,10 +316,11 @@ impl Running {
         self.listener.local_addr()
     }
 
-    /// Serves until `shutdown` resolves, and runs the revocation follower and the intent pump
-    /// beside it. The tasks that feed the process stop with it.
+    /// Serves until `shutdown` resolves, and runs the revocation follower, the intent pump and
+    /// the replacement of the working key beside it. The tasks stop with it.
     pub async fn run(self, shutdown: impl std::future::Future<Output = ()>) {
         let follower = tokio::spawn(self.follower.run());
+        let rotation = tokio::spawn(crate::server::rotate_working_keys(self.endpoint.clone()));
         let pump = self.pump.map(|pump| tokio::spawn(pump.run()));
         let report = crate::server::serve(
             self.listener,
@@ -331,6 +332,7 @@ impl Running {
         .await;
         tracing::info!(?report, "token service stopped");
         follower.abort();
+        rotation.abort();
         if let Some(pump) = pump {
             pump.abort();
         }

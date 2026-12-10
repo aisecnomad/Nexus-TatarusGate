@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::wire::{
     ACCESS_TOKEN_TYPE, ConfirmationBody, EXCHANGE_PATH, ExchangeBody, HEALTH_PATH, HealthBody,
-    MAX_REQUEST_BYTES, TokenResponse,
+    KEYS_LIMITS, KEYS_PATH, KeysBody, MAX_REQUEST_BYTES, TokenResponse,
 };
 
 /// The limits for reading a token. A token is a few hundred bytes; the rest is the room a long
@@ -194,6 +194,18 @@ impl TokenServiceClient {
             .call(Method::POST, EXCHANGE_PATH, body, &ANSWER_LIMITS, deadline)
             .await?;
         issued(response, &request.scope).map_err(CallError::Protocol)
+    }
+
+    /// The certificates of the working keys that sign the service's tokens
+    /// (`GET /v1/token/keys`), unchecked: the caller verifies each against the trust roots it has
+    /// pinned and pins the keys of those that verify. What this returns is the service's word
+    /// for which certificates exist, and carries no trust of its own.
+    ///
+    /// # Errors
+    /// [`CallError`]. A request for the keys is not a mint, so it changes nothing at the service.
+    pub async fn keys(&self, deadline: Instant) -> Result<KeysBody, CallError> {
+        self.call(Method::GET, KEYS_PATH, Vec::new(), &KEYS_LIMITS, deadline)
+            .await
     }
 
     /// Whether the service can mint now (`GET /v1/token/health`).

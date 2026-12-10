@@ -25,8 +25,8 @@ use tatarus_core::{
     ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
-    b64_encode, sha256,
+    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
+    SignatureAlgorithm, SigningKey, SoftwareKeyStore, b64_encode, sha256,
 };
 use tatarus_devpki::DevCa;
 use tatarus_net::{
@@ -59,6 +59,9 @@ use tokio::sync::oneshot;
 pub(crate) const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 pub(crate) const DOMAIN: &str = "prod.tatarus.internal";
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+/// How long every identity the harness issues is valid: long enough that a test can move the
+/// clock a day and still be talking to a server that can verify its peers.
+pub(crate) const SVID_LIFETIME: Duration = Duration::from_secs(48 * 60 * 60);
 
 pub(crate) fn spiffe(ns: &str, sa: &str) -> SpiffeId {
     SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/{ns}/sa/{sa}")).unwrap()
@@ -190,6 +193,53 @@ pub(crate) fn trace_of(body: &Bytes) -> String {
         .to_owned()
 }
 
+/// A Key Manager that can be made to refuse, as one that cannot be reached does.
+pub(crate) struct FlakyKeys {
+    inner: Arc<SoftwareKeyStore>,
+    pub(crate) down: AtomicBool,
+}
+
+impl FlakyKeys {
+    fn guard(&self) -> Result<(), KeyManagerError> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(KeyManagerError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl KeyManager for FlakyKeys {
+    fn custody(&self) -> KeyCustody {
+        self.inner.custody()
+    }
+
+    fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+        self.guard()?;
+        self.inner.root_public_key(class)
+    }
+
+    fn sign_with_root(
+        &self,
+        class: RootKeyClass,
+        caller: &SpiffeId,
+        message: &[u8],
+    ) -> Result<Vec<u8>, KeyManagerError> {
+        self.guard()?;
+        self.inner.sign_with_root(class, caller, message)
+    }
+
+    fn derive(
+        &self,
+        master: DerivationMaster,
+        caller: &SpiffeId,
+        info: &[&[u8]],
+    ) -> Result<Secret<32>, KeyManagerError> {
+        self.guard()?;
+        self.inner.derive(master, caller, info)
+    }
+}
+
 pub(crate) struct Harness {
     pub(crate) ca: DevCa,
     pub(crate) clock: Arc<ManualClock>,
@@ -197,6 +247,9 @@ pub(crate) struct Harness {
     pub(crate) server_id: SpiffeId,
     pub(crate) revocation: Arc<FixedRevocation>,
     pub(crate) log: Arc<RecordingLog>,
+    pub(crate) endpoint: Arc<TokenEndpoint>,
+    pub(crate) roots: Arc<TrustRoots>,
+    pub(crate) keys: Arc<FlakyKeys>,
     pub(crate) stop: Option<oneshot::Sender<()>>,
     pub(crate) _dir: TempDir,
 }
@@ -205,7 +258,7 @@ impl Harness {
     pub(crate) fn workload(&self, id: &SpiffeId, pod: PodUid) -> Workload {
         let issued = self
             .ca
-            .issue_workload(id, Some(&pod), Duration::from_secs(3_600), T0)
+            .issue_workload(id, Some(&pod), SVID_LIFETIME, T0)
             .unwrap();
         let identity = WorkloadIdentity::from_pem(
             issued.cert_chain_pem().as_bytes(),
@@ -283,7 +336,7 @@ impl Harness {
         let server_id = spiffe("tatarus-system", "token-service");
 
         // Keys and trust roots, as the deployment's signed files would hold them.
-        let km = Arc::new(
+        let store = Arc::new(
             SoftwareKeyStore::create(
                 &dir.path().join("km"),
                 AccessPolicy {
@@ -301,6 +354,10 @@ impl Harness {
             )
             .unwrap(),
         );
+        let km = Arc::new(FlakyKeys {
+            inner: store,
+            down: AtomicBool::new(false),
+        });
         let lifetime = Duration::from_secs(100 * 24 * 60 * 60);
         let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let reviewer_b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -359,10 +416,10 @@ impl Harness {
         let log = Arc::new(RecordingLog::default());
         let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
             service,
-            roots,
+            roots: roots.clone(),
             revocation: revocation.clone(),
             log: log.clone(),
-            key_manager: km,
+            key_manager: km.clone(),
             clock: clock.clone(),
             identity,
             replay: None,
@@ -373,7 +430,7 @@ impl Harness {
             listener,
             tls,
             ServerLimits::default(),
-            endpoint,
+            endpoint.clone(),
             async {
                 stopped.await.ok();
             },
@@ -385,6 +442,9 @@ impl Harness {
             server_id,
             revocation,
             log,
+            endpoint,
+            roots,
+            keys: km,
             stop: Some(stop),
             _dir: dir,
         }
@@ -405,9 +465,7 @@ pub(crate) fn server_side(
     clock: &Arc<ManualClock>,
     id: &SpiffeId,
 ) -> (Arc<IdentitySource>, ServerTls) {
-    let issued = ca
-        .issue_workload(id, None, Duration::from_secs(3_600), T0)
-        .unwrap();
+    let issued = ca.issue_workload(id, None, SVID_LIFETIME, T0).unwrap();
     let identity = IdentitySource::fixed(
         WorkloadIdentity::from_pem(
             issued.cert_chain_pem().as_bytes(),

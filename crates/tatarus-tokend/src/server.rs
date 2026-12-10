@@ -40,8 +40,10 @@ use rustls_pki_types::CertificateDer;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tatarus_canon::{canonical_bytes_of, parse_as};
+use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::limits::size::MCP_REQUEST_MAX;
 use tatarus_core::{Clock, Reason, ReasonKind, Refusal, SpiffeId, Stage, TraceId, UnixMillis};
+use tatarus_crypto::SignatureAlgorithm;
 use tatarus_crypto::{KeyManager, b64_decode_strict, b64url_decode_strict};
 use tatarus_net::{
     BodyError, IdentitySource, PeerIdentity, ServerLimits, ServerTls, ShutdownReport,
@@ -65,10 +67,43 @@ use crate::replay::MemoryReplayStore;
 use crate::revocation::RevocationSource;
 use crate::wire::{
     ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, EXCHANGE_PATH, ExchangeBody,
-    FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, HEALTH_PATH, HealthBody,
+    FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, HEALTH_PATH, HealthBody, KEYS_PATH, KeysBody,
     MAX_CHAIN_CERTIFICATES, MAX_REQUEST_BYTES, ProviderBody, RENEW_PATH, REQUEST_LIMITS, ROOT_PATH,
     RenewBody, RootBody, SessionBody, TOKEN_EXCHANGE_GRANT, TokenResponse,
 };
+
+/// How old the active working key is when the process replaces it: half the life its certificate
+/// has. A replacement that fails is tried again, with the other half of the life to spare.
+pub const ROTATE_AFTER: Duration = Duration::from_secs(WORKING_KEY_TTL.as_secs() / 2);
+
+/// The least life the active working key's certificate may have left for the service to say it
+/// is healthy. Below it the process has been unable to replace the key for most of the half of
+/// the life it had to do so in, and the replica should stop being sent mints before it can mint
+/// none.
+pub const MIN_KEY_LIFE_FOR_HEALTH: Duration = Duration::from_secs(60 * 60);
+
+/// What a check of the working key found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// The active key has more than half its life left.
+    NotDue,
+    /// The key was replaced. The new certificate covers the service until `valid_until`.
+    Rotated {
+        /// When the new key's certificate ends.
+        valid_until: UnixMillis,
+    },
+}
+
+/// Why the working key was not replaced.
+#[derive(Debug, thiserror::Error)]
+pub enum RotationError {
+    /// The service's lock was poisoned by a panic. The endpoint refuses everything.
+    #[error("the token service is unavailable")]
+    Unavailable,
+    /// The Key Manager would not certify a new key, or too many superseded ones are in grace.
+    #[error("the working key could not be replaced")]
+    Refused(#[source] MintError),
+}
 
 /// The routes the service answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +113,7 @@ enum Route {
     Root,
     FederatedRoot,
     Health,
+    Keys,
 }
 
 impl Route {
@@ -89,6 +125,7 @@ impl Route {
             Self::Root => "root",
             Self::FederatedRoot => "root_federated",
             Self::Health => "health",
+            Self::Keys => "keys",
         }
     }
 }
@@ -194,6 +231,12 @@ impl TokenEndpoint {
                 Route::Root | Route::FederatedRoot => edge,
                 Route::Exchange | Route::Renew => exchanger,
                 Route::Health => edge || exchanger,
+                // The keys are public, and every workload that checks a token needs them: the
+                // backends the tokens are for as well as the callers. The catalog is still the
+                // list of who may ask.
+                Route::Keys => {
+                    edge || exchanger || catalog.backends().any(|b| &b.spiffe_id == caller)
+                }
             }
         })
     }
@@ -262,8 +305,10 @@ impl TokenEndpoint {
                 return refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace);
             }
         }
-        if route == Route::Health {
-            return self.health(trace);
+        match route {
+            Route::Health => return self.health(trace),
+            Route::Keys => return self.keys(trace),
+            Route::Exchange | Route::Renew | Route::Root | Route::FederatedRoot => {}
         }
         let body = match read_limited_within(request.into_body(), MAX_REQUEST_BYTES, deadline).await
         {
@@ -293,7 +338,9 @@ impl TokenEndpoint {
                 Some(parsed) => self.federated_root(peer, parsed, now),
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
-            Route::Health => return refuse(Reason::UnsupportedOperation, Stage::Validate, trace),
+            Route::Health | Route::Keys => {
+                return refuse(Reason::UnsupportedOperation, Stage::Validate, trace);
+            }
         };
         drop(body);
         let minted = match minted {
@@ -310,18 +357,74 @@ impl TokenEndpoint {
     }
 
     fn health(&self, trace: Option<TraceId>) -> Response<Full<Bytes>> {
+        let now = self.clock.now();
         let current = self.revocation.current().is_ok();
-        let version = self.with_service(|service| service.catalog().version());
-        match version {
-            Ok(catalog_version) if current => ok_response(&HealthBody {
-                catalog_version,
-                revocation_current: true,
-            }),
-            Ok(_) => refuse(Reason::StaleFreshness, Stage::Dispatch, trace),
+        let state = self
+            .with_service(|service| (service.catalog().version(), service.working_key_window().1));
+        match state {
+            Ok((catalog_version, key_ends)) => {
+                let key_valid_secs =
+                    u64::try_from(key_ends.as_secs().saturating_sub(now.as_secs())).unwrap_or(0);
+                if !current {
+                    refuse(Reason::StaleFreshness, Stage::Dispatch, trace)
+                } else if key_valid_secs < MIN_KEY_LIFE_FOR_HEALTH.as_secs() {
+                    // The key's certificate is about to end, or has: a service that cannot mint
+                    // for much longer does not say it is healthy.
+                    refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace)
+                } else {
+                    ok_response(&HealthBody {
+                        catalog_version,
+                        revocation_current: true,
+                        working_key_valid_secs: key_valid_secs,
+                    })
+                }
+            }
             Err(ServiceUnavailable) => {
                 refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace)
             }
         }
+    }
+
+    /// The certificates of the keys that sign the service's tokens: the active one and the
+    /// superseded ones still in their grace.
+    fn keys(&self, trace: Option<TraceId>) -> Response<Full<Bytes>> {
+        let now = self.clock.now();
+        let certificates = self.with_service(|service| {
+            service.prune_working_certificates(now);
+            service.published_working_certificates().to_vec()
+        });
+        match certificates {
+            Ok(certificates) => ok_response(&KeysBody { certificates }),
+            Err(ServiceUnavailable) => {
+                refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace)
+            }
+        }
+    }
+
+    /// Replaces the working key if it is older than [`ROTATE_AFTER`].
+    ///
+    /// The service mints under a key the Key Manager certified for twelve hours, and mints
+    /// nothing once that certificate ends, so the process calls this on a timer
+    /// ([`crate::config::Running::run`]). The certificate of the key it replaces stays published
+    /// for the grace that lets the tokens it signed expire.
+    ///
+    /// # Errors
+    /// [`RotationError`]. The key in use is left as it was, and the call can be repeated.
+    pub fn rotate_working_key_if_due(&self) -> Result<Rotation, RotationError> {
+        let now = self.clock.now();
+        self.with_service(|service| {
+            let (issued, _) = service.working_key_window();
+            if now < issued.plus(ROTATE_AFTER) {
+                return Ok(Rotation::NotDue);
+            }
+            service
+                .rotate_working_key(SignatureAlgorithm::Es256, self.key_manager.as_ref(), now)
+                .map_err(RotationError::Refused)?;
+            Ok(Rotation::Rotated {
+                valid_until: service.working_key_window().1,
+            })
+        })
+        .map_err(|ServiceUnavailable| RotationError::Unavailable)?
     }
 
     fn exchange(
@@ -609,6 +712,7 @@ fn route_of(method: &Method, path: &str) -> Option<Route> {
         (&Method::POST, ROOT_PATH) => Some(Route::Root),
         (&Method::POST, FEDERATED_ROOT_PATH) => Some(Route::FederatedRoot),
         (&Method::GET, HEALTH_PATH) => Some(Route::Health),
+        (&Method::GET, KEYS_PATH) => Some(Route::Keys),
         _ => None,
     }
 }
@@ -724,6 +828,31 @@ fn refusal_response(refusal: &Refusal) -> Response<Full<Bytes>> {
         response.headers_mut().insert(RETRY_AFTER, value);
     }
     response
+}
+
+/// How often [`rotate_working_keys`] looks at the key.
+const ROTATION_CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// Replaces the working key whenever it is due, until the task is stopped.
+///
+/// A failure is logged and tried again on the next turn: the key in use is good for the other
+/// half of its life, and the health check says so when that half is nearly gone.
+pub async fn rotate_working_keys(endpoint: Arc<TokenEndpoint>) {
+    let mut turns = tokio::time::interval(ROTATION_CHECK_EVERY);
+    turns.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        turns.tick().await;
+        match endpoint.rotate_working_key_if_due() {
+            Ok(Rotation::NotDue) => {}
+            Ok(Rotation::Rotated { valid_until }) => {
+                tracing::info!(valid_until = valid_until.0, "replaced the working key");
+            }
+            Err(error) => {
+                let cause = std::error::Error::source(&error).map(ToString::to_string);
+                tracing::warn!(%error, cause, "could not replace the working key");
+            }
+        }
+    }
 }
 
 /// Serves `endpoint` on `listener` until `shutdown` resolves.

@@ -211,12 +211,34 @@ async fn health_is_what_the_service_reports_and_changes_nothing() {
     let health = client.health(soon()).await.unwrap();
     assert_eq!(health.catalog_version, 1);
     assert!(health.revocation_current);
+    // The key that signs the tokens has its whole life left at the start.
+    assert_eq!(health.working_key_valid_secs, 12 * 60 * 60);
 
     // A service that cannot mint says so as a refusal, and a caller that polls it for readiness
     // reads that as not ready.
     world.harness.set_fresh(false);
     match client.health(soon()).await {
         Err(CallError::Refused(refusal)) => assert_eq!(refusal.reason, Reason::StaleFreshness),
+        other => panic!("{other:?}"),
+    }
+    assert!(world.harness.records().is_empty());
+}
+
+#[tokio::test]
+async fn the_keys_are_read_through_the_client_and_what_they_vouch_for_is_the_callers_to_check() {
+    let world = World::start().await;
+    let client = world.harness.token_client(&world.specialist);
+
+    let keys = client.keys(soon()).await.unwrap();
+    assert_eq!(keys.certificates.len(), 1);
+    // Nothing about them has been checked: the first signature is over a payload the caller has
+    // not seen verify under any root it pinned.
+    assert!(!keys.certificates[0].signatures.is_empty());
+
+    // A caller the catalog does not name is refused, as a refusal and not as a certificate list.
+    let stranger = world.harness.token_client(&world.stranger);
+    match stranger.keys(soon()).await {
+        Err(CallError::Refused(refusal)) => assert_eq!(refusal.reason, Reason::RouteForbidden),
         other => panic!("{other:?}"),
     }
     assert!(world.harness.records().is_empty());
