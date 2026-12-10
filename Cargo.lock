@@ -2491,6 +2491,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-extproc-server"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-dispatch-record",
+ "tatarus-envoy",
+ "tatarus-extproc",
+ "tatarus-mcp",
+ "tatarus-net",
+ "tatarus-pep",
+ "tatarus-revocation",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "x509-parser",
+]
+
+[[package]]
 name = "tatarus-federation"
 version = "0.1.0"
 dependencies = [

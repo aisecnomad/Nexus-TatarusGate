@@ -1,0 +1,166 @@
+//! What a deployment supplies: the ports behind every gate, for one call.
+//!
+//! The server knows Envoy's protocol and the shape of the library's
+//! pipeline. It does not know which Engine decides, which Registry names
+//! the routes, which Token Service exchanges credentials or which WAL
+//! records intents; those are the deployment's, and they reach the server
+//! through [`Gateway`]. The server asks the gateway once per call, at the
+//! start of `ext_authz`, for everything that call will need, and gives the
+//! gateway back what the call leaves behind: a reservation to release or an
+//! outcome record that was not made durable.
+//!
+//! The split keeps the two testable apart. The server's tests drive it with
+//! a scripted gateway and check the protocol; a gateway's tests check its
+//! decisions without a gRPC client.
+
+use std::time::Duration;
+
+use tatarus_core::{OperationId, RouteId, TrustDomain, UnixMillis};
+use tatarus_envoy::{ExchangeBinding, RouteAudiencePort, StreamSettings, TokenExchangePort};
+use tatarus_extproc::{BackendResult, OutcomeRecord, WalIntentPort};
+use tatarus_pep::{CallTag, Orphan, Port, Ports, ResponseReply, Target};
+
+/// How a route is configured on Envoy, as far as the server cannot observe
+/// it on the stream.
+///
+/// The stream tells the server the body modes, whether observability mode
+/// is on and whether the caller's `authorization` header is gone. The
+/// header and trailer modes, the message timeout, `failure_mode_allow` and
+/// `allow_mode_override` are filter configuration the stream does not
+/// carry; a deployment states them here from the same Envoy configuration
+/// it audited with [`tatarus_envoy::audit_envoy_config`], and the server
+/// audits the result on every stream with
+/// [`tatarus_envoy::audit_stream_settings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteSettings {
+    /// The configured settings. The server replaces the body modes,
+    /// `observability_mode` and `inbound_authorization_stripped` with what
+    /// it observes before auditing.
+    pub configured: StreamSettings,
+}
+
+impl RouteSettings {
+    /// The settings a conformant governed route has: everything sent and
+    /// buffered, no fail-open, no override, and the timeout Envoy needs for
+    /// a fast-path route.
+    #[must_use]
+    pub fn conformant(message_timeout: Duration) -> Self {
+        Self {
+            configured: StreamSettings {
+                processing_mode: tatarus_envoy::config::ProcessingMode::buffered(),
+                observability_mode: false,
+                allow_mode_override: false,
+                failure_mode_allow: false,
+                message_timeout: Some(message_timeout),
+                route_uses_inline_deep_path: false,
+                route_uses_hold_mode: false,
+                inbound_authorization_stripped: true,
+                route_bypass_detected: false,
+            },
+        }
+    }
+}
+
+/// What the backend's response looks like to the pipeline's last gates.
+///
+/// The server has the HTTP status, headers and body Envoy buffered. The
+/// deployment reads them: what the backend says it did, for the outcome
+/// record, and whether the response may be released to the caller.
+pub trait ResponseHooks: Send + Sync {
+    /// What the backend says became of the call, for the outcome record.
+    fn backend_result(&mut self, response: &BackendResponse) -> BackendResult;
+
+    /// Gate 8: the response path's ruling on the response. `tag` is the
+    /// call's own; a ruling that echoes it has passed through a path that
+    /// knew which call it was ruling on. The ruling's body is what Envoy
+    /// returns to the caller when it is released.
+    fn response_reply(
+        &mut self,
+        tag: CallTag,
+        operation: &OperationId,
+        response: BackendResponse,
+    ) -> Port<ResponseReply<Vec<u8>>>;
+}
+
+/// The backend's response as Envoy buffered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendResponse {
+    /// The HTTP status, from the `:status` header; `0` when absent.
+    pub status: u16,
+    /// Every header, lowercase names, in Envoy's order.
+    pub headers: Vec<(String, Vec<u8>)>,
+    /// The body, complete.
+    pub body: Vec<u8>,
+}
+
+/// Where the ports see the request itself.
+///
+/// The pipeline's gates take the call's facts, not its body; the Engine
+/// port a gateway supplies reads the body to classify the MCP request and
+/// build the Engine's input. The server gives the ports the body here,
+/// after the stream delivered it and before gate 4 runs. A port that reads
+/// the body from anywhere else has read something the server did not
+/// check.
+pub trait RequestSink {
+    /// The request as the stream delivered it: every header, lowercase
+    /// names, and the complete body.
+    fn request_arrived(&mut self, headers: &[(String, Vec<u8>)], body: &[u8]);
+}
+
+/// Everything one call needs, made at its start.
+#[must_use]
+pub struct CallParts<G: Gateway + ?Sized> {
+    /// The ports behind gates 1 to 7.
+    pub ports: G::Ports,
+    /// The Token Service client for gate 7.
+    pub exchange: G::Exchange,
+    /// The Receipt WAL port for the dispatch intent.
+    pub intent: WalIntentPort,
+    /// The response half.
+    pub response: G::Response,
+    /// What the route's backend is, as the Registry has it, or
+    /// [`Target::unknown`] when the route is not registered; the ports then
+    /// refuse the call at the route-rules gate.
+    pub target: Target,
+    /// The audience and sender binding for the token exchange, or `None`
+    /// when the route has no registered backend. `None` stops the call
+    /// before the Engine with `policy_error`.
+    pub binding: Option<ExchangeBinding>,
+    /// How Envoy is configured for the route.
+    pub route: RouteSettings,
+}
+
+/// The deployment behind the server.
+///
+/// One gateway serves every call; it is shared between the server's
+/// threads, so it holds its state behind its own synchronisation and hands
+/// each call its own [`CallParts`].
+pub trait Gateway: Send + Sync + 'static {
+    /// The ports behind gates 1 to 7 for one call.
+    type Ports: Ports<Vec<u8>> + RouteAudiencePort + RequestSink + Send + 'static;
+    /// The Token Service client for one call.
+    type Exchange: TokenExchangePort + Send + 'static;
+    /// The response half for one call.
+    type Response: ResponseHooks + 'static;
+
+    /// The trust domain callers' certificates must be issued in.
+    fn trust_domain(&self) -> &TrustDomain;
+
+    /// The time, for certificate validity and the ports.
+    fn now(&self) -> UnixMillis;
+
+    /// Makes the parts for a call on `route`. Called on the call's own
+    /// thread, before gate 1; it may block briefly, for instance on a
+    /// Registry read lock.
+    fn begin(&self, route: &RouteId) -> CallParts<Self>;
+
+    /// Takes a reservation the pipeline could not settle itself: a call
+    /// abandoned because Envoy never opened its stream, or a refusal's
+    /// debt. The gateway releases it on its ledger. Must not block.
+    fn settle(&self, orphan: Orphan);
+
+    /// Takes the outcome record of a sent call. A record that is
+    /// [`OutcomeRecord::Unrecorded`] is the only copy of a signed outcome
+    /// no quorum acknowledged; the gateway retries or reports it.
+    fn outcome_recorded(&self, record: OutcomeRecord);
+}

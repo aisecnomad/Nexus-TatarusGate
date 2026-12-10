@@ -107,9 +107,14 @@ made on.
   `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward, acknowledged by a
   quorum before the credential is asked for. The port refuses facts whose `target` is not the
   audience the Registry gives the route, so the destination in the signed record is the one the
-  credential and the request go to. That is one port in a library test. The
-  token-exchange port has no implementation against the Token Service, no server puts the path
-  behind Envoy, and nothing compares the digest with the decision
+  credential and the request go to. `crates/tatarus-extproc-server` now puts that path behind
+  Envoy's two gRPC services over mutual TLS: in `crates/tatarus-extproc-server/tests/server_path.rs`
+  a client playing Envoy's filters runs `Check` and the `ext_proc` stream against the server, and
+  Envoy is told to forward the Engine's payload with the exchanged credential while the signed
+  intent and outcome land on WAL replicas. The Engine, Registry and Token Service behind the
+  server's ports are scripted in those tests. The token-exchange port has no implementation
+  against the Token Service, no running Envoy has consulted the server, and nothing compares the
+  digest with the decision
   ([known limit P1](kernel/known-limits.md), issues
   [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).

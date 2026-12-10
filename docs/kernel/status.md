@@ -9,7 +9,7 @@ fix the page.
 **Current workspace snapshot (`main@202b2b2`, pinned Rust `1.100.0` via
 `rust-toolchain.toml`, MSRV `1.97.0`):**
 
-- **39 Rust crates** under `crates/` (expanded from the original 11 foundation
+- **40 Rust crates** under `crates/` (expanded from the original 11 foundation
   crates across Phases 0–2 and early Phases 3a/3b), passing **`2,549`** tests
   (`0` failed, `7` ignored) across `170` test and doctest suites via
   `cargo test --workspace --locked`.
@@ -215,7 +215,7 @@ Rust crates** under `crates/` (grouped below; 38 at `main@202b2b2`), plus the Go
 reconciler under `controller/` and the Python reference gateway under
 `reference/`:
 
-| Group | Crates on `main` (`39` total) | Reference Ledger |
+| Group | Crates on `main` (`40` total) | Reference Ledger |
 | --- | --- | --- |
 | **Foundation kernel (`11`)** | `tatarus-core`, `tatarus-canon`, `tatarus-crypto`, `tatarus-trust`, `tatarus-net`, `tatarus-devpki`, `tatarus-policy`, `tatarus-schema`, `tatarus-mcp`, `tatarus-wal`, `tatarus-registry` | Original foundation kernel (historically 1,688 tests at `6a14391`) |
 | **Phase 0 revocation & CLI (`4`)** | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarusctl` | [Phase 0](../phase-0.md) |
@@ -223,9 +223,9 @@ reconciler under `controller/` and the Python reference gateway under
 | **Phase 2 policy, Envoy, egress, adapters & global revocation (`9`)** | `tatarus-engine`, `tatarus-pap`, `tatarus-pep`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global` | [Phase 2](../phase-2.md) |
 | **Phase 3a / 3b kernels (`2`)** | `tatarus-approval` (WebAuthn/lanes/rotas kernel), `tatarus-inspection` (deterministic zones, spotlighting, PII/secrets/injection/MNPI scanners, risk router, streaming hold-back) | [Roadmap](../roadmap.md) |
 
-| **Release 1a path assembly (`1`)** | `tatarus-extproc` (the Envoy `ext_proc` request path with its dispatch intent on the signed Receipt WAL; a library with no socket yet) | [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md), [release contract](../release-contract.md) |
+| **Release 1a path assembly (`2`)** | `tatarus-extproc` (the Envoy `ext_proc` request path with its dispatch intent on the signed Receipt WAL), `tatarus-extproc-server` (Envoy's `ext_authz` and `ext_proc` services as gRPC over mutual TLS, one call thread from `Check` to the end of its stream, behind a `Gateway` a deployment supplies; a library, the gateway and binary are the next increment) | [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md), [release contract](../release-contract.md) |
 
-*(Count check: `11 + 4 + 12 + 9 + 2 + 1 = 39` crates matching `crates/*` in `Cargo.toml`.)*
+*(Count check: `11 + 4 + 12 + 9 + 2 + 2 = 40` crates matching `crates/*` in `Cargo.toml`.)*
 
 ## What is not built yet
 

@@ -1,0 +1,43 @@
+[package]
+name = "tatarus-extproc-server"
+description = "The processing server of Release 1a: Envoy's ext_authz and ext_proc services over gRPC on mutual TLS, running the tatarus-extproc request path for each call behind the ports a deployment supplies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+tatarus-pep.workspace = true
+tatarus-envoy = { path = "../tatarus-envoy", version = "0.1.0" }
+tatarus-extproc = { path = "../tatarus-extproc", version = "0.1.0" }
+tatarus-mcp = { path = "../tatarus-mcp", version = "0.1.0" }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+prost.workspace = true
+tatarus-canon.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tatarus-revocation.workspace = true
+tatarus-devpki.workspace = true
+tatarus-trust.workspace = true
+tatarus-dispatch-record = { path = "../tatarus-dispatch-record", version = "0.1.0" }
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+hyper-util.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,752 @@
+//! The two gRPC services, over one handler for `tatarus_net::serve`.
+//!
+//! `Check` is unary: one `CheckRequest` in, one `CheckResponse` out. The
+//! handler reads the request, hands it to a call thread
+//! ([`crate::path`]) and answers with what the thread sends back.
+//!
+//! `Process` is a bidirectional stream. The handler answers at once with a
+//! streaming body and moves the request body to a task that reads Envoy's
+//! messages and writes the responses: request headers (the tag is looked
+//! up), request body (the call thread runs the request path), response
+//! headers and body (the response is recorded and released or withheld).
+//! The stream is bounded in time and in bytes; what it leaves unfinished
+//! is settled when it ends.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use http::{Request, Response};
+use hyper::body::Incoming;
+use tatarus_core::{Reason, Refusal, RouteId, SpiffeId, Stage};
+use tatarus_envoy::EnvoyImmediateResponse;
+use tatarus_extproc::SentCall;
+use tatarus_mcp::RequestId;
+use tatarus_net::PeerIdentity;
+use tokio::sync::{Semaphore, oneshot};
+
+use crate::gateway::{BackendResponse, Gateway, ResponseHooks};
+use crate::grpc::{
+    Code, GrpcBody, GrpcLimits, MessageReader, MessageSender, Status, expect_grpc, status_response,
+    streaming_response, unary_response,
+};
+use crate::path::{
+    CheckInput, CheckOutcome, Forwarded, Stage2, StreamInput, StreamOutcome, Waiting, header_value,
+    run_call,
+};
+use crate::peer::read_forwarded_certificate;
+use crate::pending::{CallTag, PendingCalls};
+use crate::proto::{
+    BodyMutation, BodyResponse, CHECK_PATH, CheckRequest, CheckResponse, CommonResponse,
+    DeniedHttpResponse, HeaderMutation, HeaderValueOption, HeadersResponse, HttpResponse,
+    HttpStatus, ImmediateResponse, Mutation, OkHttpResponse, PROCESS_PATH, ProcessingRequest,
+    ProcessingResponse, ProtocolConfiguration, Request as EnvoyRequest, Response as EnvoyResponse,
+    RpcStatus, TrailersResponse, response_status, rpc_code,
+};
+
+/// The context extension the `ext_authz` filter names the route in.
+pub const ROUTE_EXTENSION: &str = "tatarus.route";
+
+/// How the server is run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSettings {
+    /// The workload identities that may consult the server: the Envoy
+    /// instances of this enforcement point. Any other peer, in the trust
+    /// domain or not, is refused before a message is read.
+    pub allowed_clients: BTreeSet<SpiffeId>,
+    /// How many calls may be between `Check` and the end of their request
+    /// path at once; each holds a thread. Past it, `Check` answers
+    /// `overloaded`.
+    pub max_in_flight: usize,
+    /// How long an admitted call waits for its stream before it is
+    /// abandoned.
+    pub pending_lifetime: Duration,
+    /// How long a stream may stay open, from its first message to the end
+    /// of the response, before the server ends it and records the call
+    /// unanswered.
+    pub stream_lifetime: Duration,
+    /// Bounds on gRPC messages.
+    pub grpc: GrpcLimits,
+}
+
+impl ServerSettings {
+    /// Settings for `allowed_clients`, with the defaults for the rest.
+    #[must_use]
+    pub fn for_clients(allowed_clients: BTreeSet<SpiffeId>) -> Self {
+        Self {
+            allowed_clients,
+            max_in_flight: 256,
+            pending_lifetime: Duration::from_secs(10),
+            stream_lifetime: Duration::from_secs(120),
+            grpc: GrpcLimits::default(),
+        }
+    }
+}
+
+/// The server. Cheap to clone; every clone serves the same calls.
+pub struct ProcessingServer<G: Gateway> {
+    gateway: Arc<G>,
+    pending: Arc<PendingCalls<Waiting<G>>>,
+    workers: Arc<Semaphore>,
+    settings: Arc<ServerSettings>,
+}
+
+impl<G: Gateway> Clone for ProcessingServer<G> {
+    fn clone(&self) -> Self {
+        Self {
+            gateway: self.gateway.clone(),
+            pending: self.pending.clone(),
+            workers: self.workers.clone(),
+            settings: self.settings.clone(),
+        }
+    }
+}
+
+impl<G: Gateway> std::fmt::Debug for ProcessingServer<G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessingServer")
+            .field("pending", &self.pending)
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G: Gateway> ProcessingServer<G> {
+    /// A server over `gateway`.
+    #[must_use]
+    pub fn new(gateway: Arc<G>, settings: ServerSettings) -> Self {
+        let pending = Arc::new(PendingCalls::new(
+            settings.max_in_flight,
+            settings.pending_lifetime,
+        ));
+        Self {
+            gateway,
+            pending,
+            workers: Arc::new(Semaphore::new(settings.max_in_flight)),
+            settings: Arc::new(settings),
+        }
+    }
+
+    /// The settings.
+    #[must_use]
+    pub fn settings(&self) -> &ServerSettings {
+        &self.settings
+    }
+
+    /// How many admitted calls are waiting for their stream.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Drops the table entries of calls whose wait has ended. Their threads
+    /// abandon the calls themselves; this only frees the table.
+    pub fn sweep(&self) {
+        drop(self.pending.expire(Instant::now()));
+    }
+
+    /// The handler for [`tatarus_net::serve`].
+    pub fn handler(
+        self,
+    ) -> impl Fn(Request<Incoming>, Arc<PeerIdentity>) -> ServeFuture + Clone + Send + Sync + 'static
+    {
+        move |request, peer| {
+            let server = self.clone();
+            Box::pin(async move { server.handle(request, &peer).await })
+        }
+    }
+
+    /// Answers one request from Envoy.
+    pub async fn handle(
+        &self,
+        request: Request<Incoming>,
+        peer: &PeerIdentity,
+    ) -> Response<GrpcBody> {
+        if !self.settings.allowed_clients.contains(peer.spiffe_id()) {
+            tracing::warn!(peer = %peer.spiffe_id(), "a workload that is not Envoy consulted the processing server");
+            return status_response(Status::new(
+                Code::PERMISSION_DENIED,
+                "not a client of this server",
+            ));
+        }
+        if let Err(not_grpc) = expect_grpc(&request) {
+            return not_grpc.response();
+        }
+        match request.uri().path() {
+            CHECK_PATH => self.check(request.into_body()).await,
+            PROCESS_PATH => self.process(request.into_body()),
+            _ => status_response(Status::new(Code::UNIMPLEMENTED, "unknown method")),
+        }
+    }
+
+    // ---- Check -----------------------------------------------------------
+
+    async fn check(&self, body: Incoming) -> Response<GrpcBody> {
+        self.sweep();
+        let mut reader = MessageReader::new(body, self.settings.grpc);
+        let request: CheckRequest = match reader.next().await {
+            Ok(Some(request)) => request,
+            Ok(None) => {
+                return status_response(Status::new(Code::INVALID_ARGUMENT, "no request"));
+            }
+            Err(error) => return status_response(error.status()),
+        };
+        let outcome = self.run_check(request).await;
+        unary_response(&check_response(outcome))
+    }
+
+    async fn run_check(&self, request: CheckRequest) -> CheckOutcome {
+        let attributes = request.attributes.unwrap_or_default();
+        let http = attributes.request.and_then(|r| r.http).unwrap_or_default();
+        let certificate = attributes.source.map(|s| s.certificate).unwrap_or_default();
+        let peer = if certificate.is_empty() {
+            None
+        } else {
+            match read_forwarded_certificate(
+                &certificate,
+                self.gateway.trust_domain(),
+                self.gateway.now(),
+            ) {
+                Ok(peer) => Some(peer),
+                Err(error) => {
+                    // Envoy validated the chain; a leaf it forwards that
+                    // this server cannot read is in another trust domain or
+                    // of another shape than a workload SVID. It is not a
+                    // workload of this enforcement point.
+                    tracing::info!(%error, "the forwarded caller certificate yields no identity");
+                    return CheckOutcome::Deny(EnvoyImmediateResponse::from_refusal(Refusal::new(
+                        Reason::Unauthenticated,
+                        Stage::Authenticate,
+                    )));
+                }
+            }
+        };
+        let route = attributes
+            .context_extensions
+            .get(ROUTE_EXTENSION)
+            .and_then(|name| RouteId::parse(name).ok());
+        let input = CheckInput {
+            peer,
+            route,
+            headers: http.header_pairs(),
+        };
+
+        let Ok(permit) = self.workers.clone().try_acquire_owned() else {
+            return CheckOutcome::Deny(EnvoyImmediateResponse::from_refusal(
+                Refusal::new(Reason::Overloaded, Stage::Admit).with_retry_after_secs(1),
+            ));
+        };
+        let (reply, answer) = oneshot::channel();
+        let gateway = self.gateway.clone();
+        let pending = self.pending.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let wait = self.settings.pending_lifetime;
+        let spawned = std::thread::Builder::new()
+            .name("tatarus-call".to_owned())
+            .spawn(move || {
+                let _held = permit;
+                run_call(&*gateway, &pending, &runtime, input, reply, wait);
+            });
+        if let Err(error) = spawned {
+            tracing::error!(%error, "no thread for a call");
+            return CheckOutcome::Deny(EnvoyImmediateResponse::from_refusal(Refusal::new(
+                Reason::DependencyUnavailable,
+                Stage::Admit,
+            )));
+        }
+        match answer.await {
+            Ok(outcome) => outcome,
+            // The thread ended without answering: it panicked. The call it
+            // held is dropped with it; `tatarus-pep` counts the drop.
+            Err(_) => CheckOutcome::Deny(EnvoyImmediateResponse::from_refusal(Refusal::new(
+                Reason::DependencyUnavailable,
+                Stage::Admit,
+            ))),
+        }
+    }
+
+    // ---- Process ---------------------------------------------------------
+
+    fn process(&self, body: Incoming) -> Response<GrpcBody> {
+        let (response, sender) = streaming_response(4);
+        let reader = MessageReader::new(body, self.settings.grpc);
+        let server = self.clone();
+        drop(tokio::spawn(async move {
+            let mut stream = Stream::new(server, sender);
+            let lifetime = stream.server.settings.stream_lifetime;
+            let status = match tokio::time::timeout(lifetime, stream.drive(reader)).await {
+                Ok(status) => status,
+                Err(_elapsed) => Status::new(Code::DEADLINE_EXCEEDED, "stream lifetime"),
+            };
+            stream.end(status).await;
+        }));
+        response
+    }
+}
+
+/// The future [`ProcessingServer::handler`] returns.
+pub type ServeFuture = std::pin::Pin<Box<dyn Future<Output = Response<GrpcBody>> + Send + 'static>>;
+
+fn check_response(outcome: CheckOutcome) -> CheckResponse {
+    match outcome {
+        CheckOutcome::Allow {
+            tag,
+            remove_headers,
+        } => CheckResponse {
+            status: Some(RpcStatus {
+                code: rpc_code::OK,
+                message: String::new(),
+            }),
+            http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                headers: vec![HeaderValueOption::overwrite(
+                    CallTag::HEADER,
+                    tag.to_hex().as_bytes(),
+                )],
+                headers_to_remove: remove_headers
+                    .into_iter()
+                    .filter(|name| name != CallTag::HEADER)
+                    .collect(),
+            })),
+        },
+        CheckOutcome::Deny(response) => {
+            let (status, headers, _body) =
+                tatarus_mcp::refusal_reply(None, &response.refusal).into_parts();
+            CheckResponse {
+                status: Some(RpcStatus {
+                    code: rpc_code::PERMISSION_DENIED,
+                    message: String::new(),
+                }),
+                http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                    status: Some(HttpStatus {
+                        code: i32::from(status.as_u16()),
+                    }),
+                    headers: headers
+                        .iter()
+                        .map(|(k, v)| HeaderValueOption::overwrite(k.as_str(), v.as_bytes()))
+                        .collect(),
+                    body: String::new(),
+                })),
+            }
+        }
+    }
+}
+
+/// The immediate response for a refusal, as the MCP reply writes it.
+fn immediate(response: &EnvoyImmediateResponse, id: Option<&RequestId>) -> ProcessingResponse {
+    let (status, headers, body) = tatarus_mcp::refusal_reply(id, &response.refusal).into_parts();
+    ProcessingResponse::of(EnvoyResponse::ImmediateResponse(ImmediateResponse {
+        status: Some(HttpStatus {
+            code: i32::from(status.as_u16()),
+        }),
+        headers: Some(HeaderMutation {
+            set_headers: headers
+                .iter()
+                .map(|(k, v)| HeaderValueOption::overwrite(k.as_str(), v.as_bytes()))
+                .collect(),
+            remove_headers: Vec::new(),
+        }),
+        body: body.unwrap_or_default(),
+        grpc_status: None,
+        details: String::new(),
+    }))
+}
+
+fn continue_headers(response: EnvoyResponseKind) -> ProcessingResponse {
+    let common = HeadersResponse {
+        response: Some(CommonResponse {
+            status: response_status::CONTINUE,
+            ..CommonResponse::default()
+        }),
+    };
+    ProcessingResponse::of(match response {
+        EnvoyResponseKind::Request => EnvoyResponse::RequestHeaders(common),
+        EnvoyResponseKind::Response => EnvoyResponse::ResponseHeaders(common),
+    })
+}
+
+fn replace_body(
+    response: EnvoyResponseKind,
+    body: Vec<u8>,
+    header_mutation: Option<HeaderMutation>,
+) -> ProcessingResponse {
+    let common = BodyResponse {
+        response: Some(CommonResponse {
+            status: response_status::CONTINUE_AND_REPLACE,
+            header_mutation,
+            body_mutation: Some(BodyMutation {
+                mutation: Some(Mutation::Body(body)),
+            }),
+            clear_route_cache: false,
+        }),
+    };
+    ProcessingResponse::of(match response {
+        EnvoyResponseKind::Request => EnvoyResponse::RequestBody(common),
+        EnvoyResponseKind::Response => EnvoyResponse::ResponseBody(common),
+    })
+}
+
+fn trailers(response: EnvoyResponseKind) -> ProcessingResponse {
+    let common = TrailersResponse {
+        header_mutation: None,
+    };
+    ProcessingResponse::of(match response {
+        EnvoyResponseKind::Request => EnvoyResponse::RequestTrailers(common),
+        EnvoyResponseKind::Response => EnvoyResponse::ResponseTrailers(common),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum EnvoyResponseKind {
+    Request,
+    Response,
+}
+
+fn header_pairs(headers: Option<crate::proto::HeaderMap>) -> Vec<(String, Vec<u8>)> {
+    headers
+        .map(|map| {
+            map.headers
+                .into_iter()
+                .map(|h| (h.key.to_ascii_lowercase(), h.bytes().to_vec()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The JSON-RPC request id in an MCP body, for the error reply. A body
+/// that is not one JSON object with an id gets a reply without one.
+fn request_id(body: &[u8]) -> Option<RequestId> {
+    let value = tatarus_canon::parse(body, &tatarus_canon::Limits::default()).ok()?;
+    RequestId::from_value(value.get("id")?).ok()
+}
+
+fn policy_error(id: Option<&RequestId>) -> ProcessingResponse {
+    immediate(
+        &EnvoyImmediateResponse::from_refusal(Refusal::new(Reason::PolicyError, Stage::Validate)),
+        id,
+    )
+}
+
+/// What one message does to the stream.
+enum Step {
+    /// Send this and read on.
+    Reply(ProcessingResponse),
+    /// Send this and end the stream: Envoy answers the caller itself.
+    Last(ProcessingResponse),
+    /// Read on.
+    Nothing,
+}
+
+/// One `Process` stream.
+struct Stream<G: Gateway> {
+    server: ProcessingServer<G>,
+    sender: Option<MessageSender>,
+    /// The admitted call, from request headers until the body is complete.
+    waiting: Option<Waiting<G>>,
+    request_headers: Vec<(String, Vec<u8>)>,
+    protocol: Option<ProtocolConfiguration>,
+    observability_mode: bool,
+    request_body: Vec<u8>,
+    request_id: Option<RequestId>,
+    /// The forwarded call, from the body's reply until the response ends.
+    sent: Option<(SentCall, G::Response)>,
+    response_status: u16,
+    response_headers: Vec<(String, Vec<u8>)>,
+    response_body: Vec<u8>,
+}
+
+impl<G: Gateway> Stream<G> {
+    fn new(server: ProcessingServer<G>, sender: MessageSender) -> Self {
+        Self {
+            server,
+            sender: Some(sender),
+            waiting: None,
+            request_headers: Vec::new(),
+            protocol: None,
+            observability_mode: false,
+            request_body: Vec::new(),
+            request_id: None,
+            sent: None,
+            response_status: 0,
+            response_headers: Vec::new(),
+            response_body: Vec::new(),
+        }
+    }
+
+    /// Reads messages until the stream ends or a step ends it.
+    async fn drive(&mut self, mut reader: MessageReader) -> Status {
+        loop {
+            let message: ProcessingRequest = match reader.next().await {
+                Ok(Some(message)) => message,
+                Ok(None) => return Status::ok(),
+                Err(error) => return error.status(),
+            };
+            if message.protocol_config.is_some() {
+                self.protocol = message.protocol_config;
+            }
+            self.observability_mode |= message.observability_mode;
+            let step = match message.request {
+                Some(EnvoyRequest::RequestHeaders(headers)) => {
+                    self.request_headers(headers.headers, headers.end_of_stream)
+                        .await
+                }
+                Some(EnvoyRequest::RequestBody(body)) => {
+                    self.request_body(body.body, body.end_of_stream).await
+                }
+                Some(EnvoyRequest::RequestTrailers(_)) => {
+                    Step::Reply(trailers(EnvoyResponseKind::Request))
+                }
+                Some(EnvoyRequest::ResponseHeaders(headers)) => {
+                    self.response_headers(headers.headers, headers.end_of_stream)
+                        .await
+                }
+                Some(EnvoyRequest::ResponseBody(body)) => {
+                    self.response_body(body.body, body.end_of_stream).await
+                }
+                Some(EnvoyRequest::ResponseTrailers(_)) => {
+                    Step::Reply(trailers(EnvoyResponseKind::Response))
+                }
+                None => Step::Nothing,
+            };
+            match step {
+                Step::Nothing => {}
+                Step::Reply(response) => {
+                    if self.send(&response).await.is_err() {
+                        return Status::ok();
+                    }
+                }
+                Step::Last(response) => {
+                    // The stream ends either way.
+                    let _unread = self.send(&response).await;
+                    return Status::ok();
+                }
+            }
+        }
+    }
+
+    async fn send(&self, response: &ProcessingResponse) -> Result<(), ()> {
+        match &self.sender {
+            Some(sender) => sender.send(response).await.map_err(|_| ()),
+            None => Err(()),
+        }
+    }
+
+    async fn request_headers(
+        &mut self,
+        headers: Option<crate::proto::HeaderMap>,
+        end_of_stream: bool,
+    ) -> Step {
+        if self.waiting.is_some() || self.sent.is_some() {
+            // Request headers twice on one stream.
+            return Step::Last(policy_error(None));
+        }
+        self.request_headers = header_pairs(headers);
+        let tag = header_value(&self.request_headers, CallTag::HEADER)
+            .and_then(|value| CallTag::from_hex(&value));
+        let Some(tag) = tag else {
+            // No admitted call: the ext_authz filter did not run for this
+            // request, or something between the filters removed its mark.
+            return Step::Last(policy_error(None));
+        };
+        let Some(waiting) = self.server.pending.take(&tag, Instant::now()) else {
+            return Step::Last(policy_error(None));
+        };
+        let method = header_value(&self.request_headers, ":method").unwrap_or_default();
+        let path = header_value(&self.request_headers, ":path").unwrap_or_default();
+        if !waiting.matches(&method, &path) {
+            // The stream's request is not the one that was admitted;
+            // dropping `waiting` abandons the admitted call.
+            drop(waiting);
+            return Step::Last(policy_error(None));
+        }
+        self.waiting = Some(waiting);
+        if end_of_stream {
+            return self.run_request_path().await;
+        }
+        Step::Reply(continue_headers(EnvoyResponseKind::Request))
+    }
+
+    async fn request_body(&mut self, chunk: Vec<u8>, end_of_stream: bool) -> Step {
+        if self.waiting.is_none() {
+            return Step::Last(policy_error(None));
+        }
+        let total = self.request_body.len().saturating_add(chunk.len());
+        if total > self.server.settings.grpc.max_message_bytes {
+            drop(self.waiting.take());
+            return Step::Last(immediate(
+                &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                    Reason::TooLarge,
+                    Stage::Validate,
+                )),
+                None,
+            ));
+        }
+        self.request_body.extend_from_slice(&chunk);
+        if !end_of_stream {
+            return Step::Nothing;
+        }
+        self.run_request_path().await
+    }
+
+    async fn run_request_path(&mut self) -> Step {
+        let Some(waiting) = self.waiting.take() else {
+            return Step::Last(policy_error(None));
+        };
+        let body = std::mem::take(&mut self.request_body);
+        self.request_id = request_id(&body);
+        let (reply, answer) = oneshot::channel();
+        let stage = Stage2 {
+            input: StreamInput {
+                headers: self.request_headers.clone(),
+                body,
+                protocol: self.protocol,
+                observability_mode: self.observability_mode,
+            },
+            reply,
+        };
+        if waiting.deliver(stage).is_err() {
+            // The call's thread gave up waiting just before the body came.
+            return Step::Last(policy_error(self.request_id.as_ref()));
+        }
+        match answer.await {
+            Ok(StreamOutcome::Forward(forwarded)) => {
+                let Forwarded {
+                    body,
+                    header_mutation,
+                    sent,
+                    response,
+                } = *forwarded;
+                self.sent = Some((sent, response));
+                let mutation = HeaderMutation {
+                    set_headers: header_mutation
+                        .set_headers()
+                        .iter()
+                        .map(|(k, v)| HeaderValueOption::overwrite(k, v.as_bytes()))
+                        .collect(),
+                    remove_headers: header_mutation.remove_headers.clone(),
+                };
+                Step::Reply(replace_body(
+                    EnvoyResponseKind::Request,
+                    body,
+                    Some(mutation),
+                ))
+            }
+            Ok(StreamOutcome::Immediate(response)) => {
+                Step::Last(immediate(&response, self.request_id.as_ref()))
+            }
+            Err(_) => {
+                // The thread ended without an answer: it panicked, and
+                // dropped the admitted call with it.
+                Step::Last(immediate(
+                    &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                        Reason::DependencyUnavailable,
+                        Stage::Authorize,
+                    )),
+                    self.request_id.as_ref(),
+                ))
+            }
+        }
+    }
+
+    async fn response_headers(
+        &mut self,
+        headers: Option<crate::proto::HeaderMap>,
+        end_of_stream: bool,
+    ) -> Step {
+        if self.sent.is_none() {
+            return Step::Last(policy_error(self.request_id.as_ref()));
+        }
+        self.response_headers = header_pairs(headers);
+        self.response_status = header_value(&self.response_headers, ":status")
+            .and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok())
+            .unwrap_or(0);
+        if end_of_stream {
+            return self.finish_response().await;
+        }
+        Step::Reply(continue_headers(EnvoyResponseKind::Response))
+    }
+
+    async fn response_body(&mut self, chunk: Vec<u8>, end_of_stream: bool) -> Step {
+        if self.sent.is_none() {
+            return Step::Last(policy_error(self.request_id.as_ref()));
+        }
+        let total = self.response_body.len().saturating_add(chunk.len());
+        if total > self.server.settings.grpc.max_message_bytes {
+            // The backend answered more than the stream may carry. The
+            // call was sent; its response is withheld and it is recorded as
+            // answered with an unreadable response.
+            self.response_body.clear();
+            self.response_status = 0;
+            return self.finish_response().await;
+        }
+        self.response_body.extend_from_slice(&chunk);
+        if !end_of_stream {
+            return Step::Nothing;
+        }
+        self.finish_response().await
+    }
+
+    /// Gate 8 and the outcome record.
+    async fn finish_response(&mut self) -> Step {
+        let Some((sent, mut hooks)) = self.sent.take() else {
+            return Step::Last(policy_error(self.request_id.as_ref()));
+        };
+        let response = BackendResponse {
+            status: self.response_status,
+            headers: std::mem::take(&mut self.response_headers),
+            body: std::mem::take(&mut self.response_body),
+        };
+        let backend = hooks.backend_result(&response);
+        let answered = sent.answered();
+        let tag = answered.tag();
+        let operation = answered.operation().clone();
+        let reply = hooks.response_reply(tag, &operation, response);
+        let (outcome, record) = answered.record(backend, reply).await.into_parts();
+        self.server.gateway.outcome_recorded(record);
+        match outcome {
+            tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
+                let body = delivery.into_response();
+                let mutation = HeaderMutation {
+                    set_headers: vec![HeaderValueOption::overwrite(
+                        "content-length",
+                        body.len().to_string().as_bytes(),
+                    )],
+                    remove_headers: Vec::new(),
+                };
+                Step::Reply(replace_body(
+                    EnvoyResponseKind::Response,
+                    body,
+                    Some(mutation),
+                ))
+            }
+            tatarus_envoy::ExtProcResponseOutcome::Withhold {
+                response,
+                mut refused,
+            } => {
+                if let Some(debt) = refused.take_debt() {
+                    self.server.gateway.settle(debt);
+                }
+                Step::Last(immediate(&response, self.request_id.as_ref()))
+            }
+        }
+    }
+
+    /// Settles what the stream left and ends the gRPC body.
+    async fn end(mut self, status: Status) {
+        // An admitted call whose body never came: dropping the table entry
+        // makes its thread abandon it.
+        drop(self.waiting.take());
+        if let Some((sent, _hooks)) = self.sent.take() {
+            // Forwarded, and the stream ended before the response: the
+            // backend may or may not have acted.
+            let (mut refused, record) = sent.no_answer().await.into_parts();
+            if let Some(debt) = refused.take_debt() {
+                self.server.gateway.settle(debt);
+            }
+            self.server.gateway.outcome_recorded(record);
+        }
+        if let Some(sender) = self.sender.take() {
+            sender.finish(status).await;
+        }
+    }
+}
