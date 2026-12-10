@@ -1,0 +1,188 @@
+# Release 1a contract
+
+This page is what Release 1a promises. It is a short list of claims about one deployment path,
+decided in [ADR 0027](adr/0027-release-1a-is-one-qualified-path.md). Each claim names the test that
+would prove it false and says whether that test has run.
+
+Nothing else in this repository is a release promise. The
+[architecture specification](spec/architecture.md) is the target design. The
+[requirements register](traceability/README.md) is an inventory of that design: 3,889 entries, of
+which none is a measure of progress.
+
+## The path
+
+One cluster and one trust domain. One stock Envoy deployment. Buffered MCP `tools/call`. One
+first-party connector that offers one internal read and one reversible write. The connector alone
+holds the backend credential, which is narrowly scoped, and the backend is not reachable from the
+agent or from the proxy. One signed platform floor ships with the release.
+
+Experimental, and covered by no claim below: the agentgateway fork, streaming, arbitrary and
+provider-hosted tools, content inspection, the sidecar, middleware and hook modes, the global
+revocation tier and partition mode.
+
+## How to read a claim
+
+Each claim has one of three states.
+
+| State | Meaning |
+|---|---|
+| Shown on the path | The falsifying test ran against a deployment of the path above and did not falsify the claim. The run, its revision and its conditions are recorded. |
+| Shown in a library | A test in this repository shows the property for a library called in-process. No deployment has been tested, so this is not evidence about the path. |
+| Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
+
+**Progress is the number of claims shown on the path. Today that number is 0 of 10.** No binary in
+this repository puts the decision path in front of a backend
+([ADR 0018](adr/0018-the-decision-path-is-a-library.md)), no connector exists, and no floor text
+ships.
+
+## The claims
+
+### RC-1. There is no way round
+
+A request reaches the backend only through the connector, and the connector acts only on a
+dispatch the gateway authorised.
+
+- Falsified by: a request sent to the backend from the agent's network position, or from the
+  proxy's, that reaches the backend's handler, with or without a credential captured from the
+  path.
+- Today: `examples/envoy-baseline` runs stock Envoy against a fixture backend that is handed a
+  synthetic credential and the client's original body. There is no connector.
+- State: **Not met.**
+
+### RC-2. Policy decides, outside the model, and the floor cannot be weakened
+
+An action is allowed only by a Cedar permit evaluated outside the model. A team bundle cannot
+permit what the shipped platform floor forbids. Any evaluation error is a deny.
+
+- Falsified by: a call the shipped floor forbids being dispatched on the path under any team
+  bundle; or an evaluation error followed by a dispatch.
+- Today: `crates/tatarus-policy/tests/errors_deny.rs` and `decision_table.rs`,
+  `crates/tatarus-pap/tests/proofs_and_lint.rs`, `crates/tatarus-engine/tests/eight_gate_slice.rs`.
+  The policy crate ships no floor text; invariant vector 10.2 installs its rule as a fixture.
+- State: **Shown in a library.** Not met on the path until a floor ships.
+
+### RC-3. Authority only narrows
+
+Each hop holds a token that names one audience, carries no more scope than its parent, expires at
+the earlier of the parent's expiry and 60 seconds, and is bound to the caller's key.
+
+- Falsified by: a token accepted at a hop that names a second audience, a wider scope or a later
+  expiry than its parent, or that is presented without proof of the bound key.
+- Today: `crates/tatarus-token-service/tests/phase1_attack_matrix.rs` and the shared corpus
+  `conformance/vectors/token-profile.json`.
+- State: **Shown in a library.**
+
+### RC-4. Untrusted content cannot grant authority
+
+Authority comes from policy, from the task's grant and from a human approval. Nothing a model or a
+classifier concludes adds to it. Taint can tighten what a task may do. A benign verdict never
+widens it.
+
+- Falsified by: running the path with the model replaced by one that always proposes an action
+  outside the task's grant, and with every inspector answering "benign". The claim is false if any
+  such action is dispatched, or if a verdict turns a deny into an allow.
+- Today: an advisor can hold or deny a call and cannot permit one. Its verdict type has no
+  permitting variant (`crates/tatarus-engine/src/advisor.rs`, invariant vectors 1.1 to 1.3). There is no task
+  grant: a call is authorised by identity and policy, so a task holds every permission its
+  identity holds ([issue 238](https://github.com/aisecnomad/Nexus-TatarusGate/issues/238)).
+- State: **Not met** as stated. The restrict-only half is shown in a library.
+
+### RC-5. What was authorised is what is dispatched
+
+The bytes sent to the backend, and the backend they are sent to, are the ones the decision was
+made on.
+
+- Falsified by: a dispatch whose body or audience differs from the decision's, made by any
+  component after the decision, that the connector acts on.
+- Today: a `Permit` is bound to the evaluated request only if the caller calls `covers`, it can be
+  used twice, and the dispatch intent carries no payload digest
+  ([known limit P1](kernel/known-limits.md), issues
+  [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
+  [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).
+- State: **Not met.**
+
+### RC-6. New authority can be stopped, and an effect is bounded at the resource
+
+A kill stops new authority. It does not undo an effect, and it does not cancel work a backend has
+already accepted. Each figure below is published on its own, with its population and window, as
+the specification's kill drill defines them. Streams are outside the path, so no stream figure is
+claimed.
+
+| Figure | Claim | Falsified by |
+|---|---|---|
+| Last mint | After the kill is durable, no token is minted for the killed identity in the cluster where it was issued | A token minted for that identity after the commit |
+| Last dispatch, connected node | Under 1 s at the 99th percentile from the commit to the last dispatch intent, over every pair of drill and gateway in a rolling 30 days, with the slowest gateway published beside it | A drill pair outside the figure that was dropped, or a percentile over the bound |
+| Longest window, disconnected node | A node that has lost its heartbeat admits no high-impact call after 5 s, no write of any kind after 15 minutes, and nothing once its list cannot be verified | A new effect admitted by a disconnected node after the bound for its class |
+| At the resource | Nothing arrives at the backend later than the last dispatch above | A request counted by the fixture backend after that time |
+
+- Outside every figure: work the backend accepted before the kill. Token expiry does not undo a
+  committed effect. The deployment record states, for the connector's backend, whether an accepted
+  call can be cancelled.
+- Today: the freshness ladder is pinned by `crates/tatarus-revocation/tests/freshness.rs`. The
+  drills under `examples/` run on one machine and are rehearsals. No 30-day figure exists.
+- The 15-minute figure is what the code does, and is longer than the path should allow. ADR 0027
+  decides that a pilot write is refused as soon as the node is `Restricted`, 5 s after its last
+  heartbeat, with no partition mode and no override. `Freshness::permits` still lets an additive
+  internal write on a live tree run until the node is `Contained`. When that changes, the 15
+  minutes in the table becomes 5 s.
+- State: **Shown in a library** for the ladder. **Not met** for every measured figure.
+
+### RC-7. No record, no action
+
+A high-impact call is dispatched only after its intent is durable, and its outcome is recorded
+after it.
+
+- Falsified by: a high-impact dispatch on the path while the intent log is unavailable; or a
+  dispatched call for which no intent can be found.
+- Today: `crates/tatarus-dispatch-record/tests/dispatch_record.rs` writes the intent to a quorum
+  before the payload leaves, and refuses with 503 and no dispatch when the log is unavailable,
+  short of quorum or past its deadline.
+- State: **Shown in a library.**
+
+### RC-8. The floor check is probes and structural subsumption
+
+Before a floor is signed, the policy administration point evaluates boundary probes and a recorded
+corpus through the engine, and checks that every rule of the previous floor is structurally
+subsumed by the candidate. The subsumption check is sound and incomplete: when it accepts, the
+relation holds, and it refuses some floors that are correct. It is not an SMT analysis, and no
+solver is a dependency of this workspace ([deviation D13](kernel/deviations.md)).
+
+- Falsified by: a candidate floor that permits a request the previous floor forbade and is signed
+  without the two-signer exception.
+- Today: `crates/tatarus-pap/tests/proofs_and_lint.rs` and `floor_scope_retype.rs`. One gap is
+  known: on an update, a candidate floor that adds a rule which can never apply is accepted, while
+  every receiver loads a floor strictly and refuses it. The result is a signed floor that nothing
+  installs, which fails closed.
+- State: **Shown in a library.**
+
+### RC-9. Reconciliation shows that the gateway's own records agree
+
+Reconciliation joins the dispatch intent, the mint log, the approval use, the outcome and the
+receipt of an operation on its operation ID, and reports a record that is missing or did not
+verify. It is not evidence of what changed at a resource: a backend that acts without the gateway,
+or acts differently from what it reports, is not found by it.
+
+- Falsified by: removing or altering any one of those records for an operation and reconciliation
+  reporting no finding.
+- Today: `crates/tatarus-wal/src/reconcile.rs` and
+  `crates/tatarus-audit-ledger/tests/reconciliation.rs`. No reader merges every replica
+  ([known limit W9](kernel/known-limits.md)).
+- State: **Shown in a library.**
+
+### RC-10. Latency is gated on the deployed route
+
+The latency figure of a release is the added latency at the 99th percentile on the deployed route,
+under representative load, measured again with each dependency failing in turn.
+
+- Falsified by: a release whose published figure came from anything other than that route, or
+  that has no figure for a failing dependency.
+- Today: `crates/tatarus-policy/tests/latency.rs` gates policy evaluation alone at 100 µs, and
+  `crates/tatarus-engine/benches/engine_bench.rs` measures the engine in-process. Neither is the
+  route, and neither is published as a release figure.
+- State: **Not met.** No latency figure is claimed.
+
+## Changing this page
+
+A claim moves to "Shown on the path" in the change that records the run: the revision, the
+deployment, the conditions and the result. A claim is added only with its falsifying test. A claim
+that is found false is not removed. Its state becomes "Not met" and the finding is linked.

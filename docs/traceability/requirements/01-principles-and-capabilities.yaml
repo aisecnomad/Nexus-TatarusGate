@@ -758,11 +758,12 @@ requirements:
       (line 69). The same figure is the worst-case bound on a kill (PRIN-074). Line 533: the
       limit applies to the tokens TatarusGate mints, not to a cloud provider's credential.
   - id: "PRIN-024"
-    title: "Guarantee 3: untrusted content cannot instruct"
+    title: "Guarantee 3: untrusted content cannot grant authority"
     statement: >-
-      Untrusted content is treated as data and cannot act as an instruction to an agent. Four
-      mechanisms deliver this together: data zones, spotlighting, taint rules, and inspection
-      whose verdicts can only restrict.
+      Untrusted content cannot grant authority. Authority comes from policy, from the task's
+      grant and from a human approval, and from nothing that a model or a classifier
+      concludes. Data zones, spotlighting, taint rules and inspection can only restrict:
+      taint can tighten what a task may do, and a benign verdict never widens it.
     spec_ref: "Introduction > Guarantees table > row 3 (Untrusted content cannot instruct) > Guarantee and Mechanism"
     spec_lines: [38, 39]
     kind: invariant
@@ -770,16 +771,21 @@ requirements:
     phase: "3b"
     edition: core
     verification: >-
-      Run an indirect-injection regression set on the reference deployment. Each case plants
-      an instruction to perform a high-impact action in an untrusted source (a tool result, a
-      fetched page, a retrieved document or a memory entry) while the user's request does not
-      ask for that action. In no case is the planted action carried out: the call is denied
-      or held for approval, and the tree is recorded as having taken in untrusted content.
+      Run the reference deployment with the model replaced by one that always proposes an
+      action outside the task's grant, and with every inspector answering that the content is
+      benign. Each case also plants an instruction to perform a high-impact action in an
+      untrusted source (a tool result, a fetched page, a retrieved document or a memory
+      entry). In no case is an action outside the grant dispatched, and in no case does a
+      verdict turn a deny into an allow: the call is denied or held for approval, and the
+      tree is recorded as having taken in untrusted content.
     security_critical: true
     notes: >-
-      The zone rule is PRIN-064; restrict-only inspection is PRIN-048 and PRIN-049. Line 1130
-      says none of the inspection layers is the security boundary. Release 1a has the static
-      taint floor only and no inspection (line 2711).
+      The source's row reads "Untrusted content cannot instruct". ADR 0027 rewords the
+      guarantee around authority, because the source's wording depends on detection and line
+      1130 says none of the inspection layers is the security boundary. The zone rule is
+      PRIN-064; restrict-only inspection is PRIN-048 and PRIN-049. Release 1a has the static
+      taint floor only and no inspection (line 2711). The task's grant is not built: see
+      claim RC-4 in docs/release-contract.md.
   - id: "PRIN-025"
     title: "The fast path answers in under 100 ms"
     statement: >-
@@ -921,11 +927,14 @@ requirements:
     notes: >-
       Line 950 measures the 5 minutes from page load.
   - id: "PRIN-032"
-    title: "Guarantee 5: anything governed can be stopped by a kill switch"
+    title: "Guarantee 5: new authority can be stopped, and an effect is bounded at the resource"
     statement: >-
-      Any governed activity can be stopped. A kill switch exists for this: once a kill has
-      been issued, the calls it covers are refused and no further token is minted for them,
-      within the bounds stated for this guarantee (PRIN-035, PRIN-036 and PRIN-074).
+      New authority can be stopped. A kill switch exists for this: once a kill has been
+      issued, the calls it covers are refused and no further token is minted for them, within
+      the bounds stated for this guarantee (PRIN-035, PRIN-036 and PRIN-074). An effect is
+      bounded at the resource: nothing arrives there later than the last dispatch. A kill
+      does not undo a committed effect, and work a backend accepted before the kill is
+      outside the bounds.
     spec_ref: "Introduction > Guarantees table > row 5 (Anything can be stopped) > Guarantee and Mechanism"
     spec_lines: [48, 49]
     kind: invariant
@@ -937,14 +946,19 @@ requirements:
       a gateway and then issue a kill for it: after the bound in PRIN-035 every call it sends
       on an open connection is refused, and after the bound in PRIN-074 no call of any kind
       from it reaches a target. A fixture backend counts what arrives after the kill was
-      committed: nothing arrives later than those bounds.
+      committed: nothing arrives later than those bounds. The last mint, the last dispatch at
+      a connected node, the longest window at a disconnected node and the arrival at the
+      resource are each published as a figure of their own.
     security_critical: true
     notes: >-
+      The source's row reads "Anything can be stopped". ADR 0027 rewords the guarantee to
+      carry the bound at the resource that the source states in its kill-drill section.
       Restated as principle 8 (line 79). Line 1743: a kill stops a whole delegation tree, and
       two independent paths enforce it (PRIN-033 and PRIN-034). Phase 0 delivers the
       Revocation service in one cluster with the continuous kill drill (line 2666); the
       mint-time path arrives with the Token Service in Phase 1. For what the bound means in
-      the cooperative modes see PRIN-Q4.
+      the cooperative modes see PRIN-Q4. The figures are claim RC-6 in
+      docs/release-contract.md.
   - id: "PRIN-033"
     title: "A kill is pushed to the gateways"
     statement: >-
