@@ -918,15 +918,11 @@ evidence:
     that has reserved once cannot reserve again.
 
     '
-  not_shown: 'The approval half of the commit. The Token Service redeems the approval ticket it holds
-    immediately before the core mint and in the same call of the service (`DEL-069`), and the ticket is
-    then spent whatever the mint does: a delegation rule the core mint refuses on, or a store, key or
-    signing failure, after the redemption leaves a redeemed ticket with no token, and the call needs a
-    new approval. The redemption and the mint are not
-    one transaction of one store, so "the approval is still unredeemed" is not a condition of the commit,
-    and "redeem one approval concurrently from two nodes" is answered by the ticket''s state in one
-    service, not by a store. The taint watermark is not verified at the mint. The transaction is the
-    test''s in-memory store; the PostgreSQL adapter is not built.
+  not_shown: 'The approval half. `mint` carries an approval the Token Service verified (`MintInputs::approval`)
+    and holds the intent to the same, but verifying the approval signatures and the taint watermark at the
+    mint, and redeeming an approval, are not built, so nothing gives it one and every call that needs one
+    is refused. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes"
+    are not tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
 
     '
 - requirement: LIFE-114
@@ -1029,8 +1025,6 @@ evidence:
   - tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent
   - tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline
   - tatarus-token-service::attested_intent::an_intent_written_under_an_approval_the_service_did_not_verify_is_refused
-  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
-  - tatarus-token-service::approval_redemption::without_a_redeemed_approval_the_destructive_scope_is_refused_as_before
   - tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep
   - tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged
   - tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped
@@ -1086,9 +1080,8 @@ evidence:
     The core mint is not told that a call is high-impact, so it reads an intent only for a call under
     cumulative limits. The service makes up for it only for an exchange that names an operation: an
     exchange for a high-impact call that names none reads no intent. The intent''s approval digest is
-    compared with the `H` of the approval the exchange redeems (`IntentField::Approval`): an intent written
-    under an approval the exchange does not carry, and one written under none when the exchange carries
-    one, are refused rather than minted for. A second intent written after the first one''s deadline and first read after the first has
+    compared with the approval the mint verified (`IntentField::Approval`), and the service verifies none
+    yet, so an intent written under an approval is refused rather than minted for. A second intent written after the first one''s deadline and first read after the first has
     gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So
     is a record refused as a second intent while its own time was more than 60 seconds ahead of the
     service''s clock, once the operation has gone off the record and that time has come; no replica
@@ -2331,45 +2324,25 @@ evidence:
   - tatarus-token-service::destructive_scopes::a_root_for_a_destructive_scope_is_refused_and_opens_no_tree
   - tatarus-token-service::destructive_scopes::a_destructive_scope_the_backend_does_not_accept_is_refused_at_load
   - tatarus-token-service::destructive_scopes::a_live_token_whose_scope_the_file_now_marks_destructive_is_not_renewed
-  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
-  - tatarus-token-service::approval_redemption::without_a_redeemed_approval_the_destructive_scope_is_refused_as_before
-  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
-  - tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched
-  - tatarus-token-service::approval_redemption::a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing
-  shows: 'A request whose scope names any of the scopes the Registry marks destructive at the target is
-    refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target''s
-    other scopes are minted. With an approval the Token Service verified (`ExchangeContext::approval`), the
-    destructive scope is issued and the token carries the approval''s digest; the approval lifts rule 11 and
-    no other rule, and a token minted while the service verified nothing carries nothing. Through `mint`,
-    the digest the service gives is in the signed token a reader verifies and in the mint log entry the
-    store records, and the destructive scope is refused without it and still held to the parent''s scope
-    with it. The Token Service
-    gives the exchange the scopes its signed entry file marks destructive at the backend
-    (`MinimalBackendEntry::destructive_scopes`), and applies the same rule to a root mint and to a renewal,
-    so no path mints or re-issues such a scope to a token with no approval, and a refused request charges
-    the tree nothing and opens no tree. A live token whose scope a later file marks destructive is not
-    renewed, while a token in the same tree for an unmarked scope is. A file that marks a scope the backend
-    does not accept is refused at load. Through the Token Service, the destructive scope is minted only
-    by an exchange that carries the subject of an approval ticket the service holds (`ADR 0012`): the
-    service recomputes `H` from that subject, takes no digest from the request, holds the subject to this
-    tree, user, caller, target and tool and the call''s dispatch intent to the same `H`, re-checks the
-    approvers'' standing in the approver Registry it loaded, and redeems the ticket in the same step as
-    the mint of the token that carries `H` and the `ApprovalUse` record for the Receipt WAL. The same
-    exchange again, and any other exchange under the ticket, is refused as already redeemed. A subject for
-    another tree, user, caller, target or tool, an unknown ticket, an approval with no operation, a ticket
-    that is pending rather than approved, a ticket held twice, and a service with no approver Registry
-    each redeem nothing and mint nothing, and the ticket is not touched by a subject that does not name
-    the call.
-
-    '
-  not_shown: 'Who hands the ticket to the Token Service and from where: `hold_approval_ticket` is an
-    in-process call, and the Approval Verifier''s ceremony runs in the test. The redemption and the mint
-    are one step of one service, not one transaction of a store: a delegation rule the core mint refuses
-    on after the redemption spends the ticket without a token (`LIFE-089`). The backend or enforcement
-    point that refuses the tool without the scope. Which scopes are destructive is the entry file''s declaration per backend, not a reading of each
-    tool''s effect as the Registry records it; a file that declares none refuses nothing.
-
-    '
+  shows: A request whose scope names any of the scopes the Registry marks destructive at the target is
+    refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's
+    other scopes are minted. With an approval the Token Service verified (`ExchangeContext::approval`),
+    the destructive scope is issued and the token carries the approval's digest; the approval lifts rule
+    11 and no other rule, and a token minted while the service verified nothing carries nothing. Through
+    `mint`, the digest the service gives is in the signed token a reader verifies and in the mint log
+    entry the store records, and the destructive scope is refused without it and still held to the parent's
+    scope with it. A request whose scope names any of the scopes the Registry marks destructive at the
+    target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes.
+    The target's other scopes are minted. The Token Service gives the exchange the scopes its signed entry
+    file marks destructive at the backend (`MinimalBackendEntry::destructive_scopes`), and applies the
+    same rule to a root mint and to a renewal, so no path mints or re-issues such a scope to a token with
+    no approval, and a refused request charges the tree nothing and opens no tree. A live token whose
+    scope a later file marks destructive is not renewed, while a token in the same tree for an unmarked
+    scope is. A file that marks a scope the backend does not accept is refused at load.
+  not_shown: The Token Service verifies no approval yet, so its destructive-scope paths refuse without
+    one. Backend or enforcement-point refusal of a tool without the scope remains outside this evidence.
+    The service uses the signed entry catalog declaration per backend, with no per-tool Registry derivation.
+    A catalog declaring no destructive scopes refuses none.
 - requirement: DEL-072
   covers: partial
   tests:
@@ -2644,6 +2617,19 @@ evidence:
   not_shown: 'Renewal, which is not built. Only the exchange path is shown.
 
     '
+- requirement: POL-007
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  - tatarus-policy::shipped_floor::a_financial_transaction_is_held_for_the_user_until_approved
+  - tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it
+  shows: 'The shipped Release 1a floor (`RELEASE_1A_FLOOR`, read from `crates/tatarus-policy/floor/release-1a.cedar`) is loaded through `PlatformFloor::load` and evaluated with a team bundle that permits the call: a plain floor forbid (mode outside the gateway, a code-execution tool) is a deny whose deciding rule is the floor rule, and a floor hold (`platform::financial-transaction-needs-approval`) is `RequireApproval` under a team permit as wide as a team can write. The hold is released only by an approval that names that floor rule.
+
+    '
+  not_shown: 'The Engine daemon and the order of its stages in a receipt. The floor is evaluated in the library with no advisor stage.
+
+    '
 - requirement: POL-009
   covers: partial
   tests:
@@ -2793,6 +2779,41 @@ evidence:
   not_shown: 'Ticket creation in the Token Service from the resulting `HeldCall`.
 
     '
+- requirement: POL-039
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::text_carries_forbids_and_holds_only
+  - tatarus-policy::shipped_floor::loads_strictly_on_the_base_schema_and_on_a_deployment_schema
+  - tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend
+  shows: 'The shipped floor text carries no permit, loads strictly as a floor on the base schema and on a schema generated from a Registry backend, and is proved and signed by two policy signers. The loader''s refusal of a permit in a floor is shown by the existing `errors_deny` and `proofs_and_lint` tests.
+
+    '
+  not_shown: 'Nothing beyond the one shipped text: a floor submitted at run time is not in these tests.
+
+    '
+- requirement: POL-040
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  - tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden
+  - tatarus-policy::shipped_floor::a_high_impact_call_without_the_high_assurance_proof_is_forbidden
+  shows: 'Each plain forbid of the shipped floor denies with a team permit covering the same call, and the code-execution forbid denies even when the context carries approvals for every floor hold. The denial''s deciding rule is the floor rule and its detail is `Forbidden`.
+
+    '
+  not_shown: 'An advisor that answers allow: the advisor stage is in `tatarus-pap` and is not part of this evaluation.
+
+    '
+- requirement: POL-041
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::without_a_team_permit_nothing_is_allowed
+  shows: 'Under the shipped floor, a call that passes every floor rule and matches no team permit is denied with no deciding rule.
+
+    '
+  not_shown: 'The Engine daemon''s receipt for such a denial.
+
+    '
 - requirement: POL-043
   covers: partial
   tests:
@@ -2809,6 +2830,8 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  - tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together
+  - tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it
   shows: '`evaluate_with_advisor` collects the sorted union `R` of Cedar holds (`platform::floor-hold-over-500`)
     and advisor holds (`rego::cfo-review`) and rejects colliding rule IDs.
 
@@ -2892,6 +2915,7 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  - tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused
   shows: 'Removing a floor forbid or weakening `@approver_count("2")` to `"1"` fails `sign_platform_bundle`
     with `FloorMonotonicityViolation`; naming the exception with one person (even with two keys) fails;
     naming the exception with two distinct `Role::PolicySigner` people succeeds.
@@ -2917,6 +2941,7 @@ evidence:
   tests:
   - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
   - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  - tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend
   shows: '`prove_team_bundle` runs Proofs 1 and 3 (`ProofReport`), and `prove_platform_bundle` with `previous_floor:
     Some(...)` runs Proofs 1, 2, and 3 before signing.
 
@@ -2964,6 +2989,16 @@ evidence:
     policy does with a tier is not shown here (the policy crate''s use of it was not read for this entry).
 
     '
+- requirement: POL-079
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  shows: 'Release 1a ships no sandbox, and the shipped floor refuses every tool in the `code_execution` class outright (`platform::no-code-execution`), whatever approvals the context carries: through this floor no code-execution call is dispatched anywhere. This is the stand that ADR 0027 takes for the release, not the sandbox dispatch the requirement describes.
+
+    '
+  not_shown: 'A sandbox, dispatch to a sandbox pod, or a route configured to dispatch directly being overridden: none exists in Release 1a.
+
+    '
 - requirement: POL-084
   covers: partial
   tests:
@@ -3008,6 +3043,40 @@ evidence:
     as the per-call limit, which is policy''s, at gate 5, and is not here. The store that keeps the totals
     is the test''s; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after`
     are not built.
+
+    '
+- requirement: POL-101
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content
+  - tatarus-policy::shipped_floor::every_rule_is_named_and_every_hold_names_itself_in_its_unless
+  shows: 'In the shipped floor the only rule that names the `external_sink` class is the approval trigger (`platform::tainted-sink-needs-approval`), and a sink call from a clean, known tree is allowed by the floor. The list of rule ids in the text is pinned, so an added unconditional sink rule changes a test.
+
+    '
+  not_shown: 'Nothing: the claim is about the shipped text, and the text is the thing read.
+
+    '
+- requirement: POL-102
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content
+  - tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together
+  shows: 'Through the shipped floor, a call to an `external_sink` tool is allowed from a known tree with neither flag, with only untrusted content, and with only sensitive data, and is held (`platform::tainted-sink-needs-approval`) when the tree has both. An assumed or unknown tree view, which Release 1a has for every tree because it carries no live taint, is held. Dropping `sensitive_data` from the rule fails the test.
+
+    '
+  not_shown: 'The Approval Verifier opening the approval, and the live taint that would make the view known in a later release.
+
+    '
+- requirement: POL-120
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  - tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused
+  shows: 'A team permit as wide as the loader accepts does not lift a shipped-floor hold, and a team hold stacks with the floor''s. Removing a rule from the shipped floor without a named exception is refused by the publish-time monotonicity proof.
+
+    '
+  not_shown: 'CEL require rules: the floor is Cedar only. The gateway-level lock of the floor''s deployment.
 
     '
 - requirement: POL-123
@@ -3280,22 +3349,6 @@ evidence:
   not_shown: 'The Engine re-invoking a live backend''s read-only preview tool over MCP.
 
     '
-- requirement: APR-036
-  covers: partial
-  tests:
-  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
-  - tatarus-token-service::approval_redemption::a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing
-  shows: 'The Token Service mints the token that carries `H` only against a ticket in `Approved` state that
-    it holds, and `Ticket::redeem_at_mint` re-checks each approver''s credential, revocation and standing
-    against the approver Registry the service loaded before the token is minted; a pending ticket and a
-    service with no approver Registry mint nothing.
-
-    '
-  not_shown: 'The assertion itself is verified when it is recorded on the ticket, by whoever holds the
-    ticket before the service (`APR-089`); the service does not re-run the WebAuthn verification at the
-    mint. The Token Vault and third-party credentials are not built.
-
-    '
 - requirement: APR-042
   covers: partial
   tests:
@@ -3314,20 +3367,6 @@ evidence:
     from wire requests.
 
     '
-- requirement: APR-052
-  covers: full
-  tests:
-  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
-  - tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched
-  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
-  shows: 'The exchange carries the approval subject, never a digest. The Token Service computes `H` from the
-    subject (`ApprovalSubject::digest`), the ticket recomputes and compares it at redemption, and the service
-    checks the two agree before the claim is set; a dispatch intent written under a digest the node chose,
-    with the genuine subject in the exchange, is refused as an intent mismatch rather than minted under the
-    node''s digest.
-
-    '
-  not_shown: ''
 - requirement: APR-064
   covers: partial
   tests:
@@ -3427,8 +3466,7 @@ evidence:
 
     '
   not_shown: 'Atomic persistence of ticket redemption alongside token minting inside the Token Service''s
-    journal: the service redeems and then mints in one call (`DEL-069`), and a refusal or failure of the
-    mint after the redemption leaves a redeemed ticket with no token.
+    journal.
 
     '
 - requirement: APR-090
@@ -4005,6 +4043,51 @@ evidence:
     Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
   not_shown: |
     Console/CLI operator response formatting and operator runbook inspection.
+- requirement: REV-111
+  covers: partial
+  tests:
+  - tatarus-registry::suite::lint::a_writing_tool_that_may_not_run_after_a_kill_warns_when_its_backend_orders_no_check
+  - tatarus-registry::suite::lint::the_warning_is_quiet_when_the_reviewers_accept_the_effect_or_the_backend_orders_the_check
+  - tatarus-registry::suite::lint::a_read_only_tool_has_no_effect_to_outlive_a_kill
+  - tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule
+  - tatarus-registry::suite::defaults::a_tool_entry_with_no_action_classes_no_effect_and_no_idempotent_member_reads_as_the_most_dangerous
+  - tatarus-core::lib::action::tests::unknown_effect_is_destructive_and_unknown_agent_is_powerless
+  shows: 'The exclusion is made visible per tool rather than claimed away. A Registry tool entry records
+    whether a call the backend accepted before a kill may take effect after it (`post_kill_execution`),
+    and a backend or hosted server records whether it checks the revocation list in order with its commit
+    (`revocation_check`). A tool that records nothing may not run after a kill, and a server that records
+    nothing orders no check. `lint` warns `effect_outlives_kill` for every tool that writes, may not run
+    after a kill, and sits at a server that orders no check, naming `backend/tool`, so a reviewer signing
+    the file and an operator reading it are told exactly which effects a kill does not reach. The warning
+    is quiet when the reviewers accept the effect, when the server orders the check, and for a read-only
+    tool, which has no effect to outlive a kill.
+
+    '
+  not_shown: 'The published figures and the operator documentation that state the exclusion, and the drill
+    report that excludes calls whose intent precedes the commit: not read for this entry. The enforcement
+    half (issue 241): no enforcement point refuses a call to a tool that may not run after a kill at a
+    server that orders no check, and the ordered check itself is a backend protocol with no specification
+    section yet. The declaration and the lint are read by no live path, so they do not close the issue.
+
+    '
+- requirement: REV-112
+  covers: partial
+  tests:
+  - tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three
+  - tatarus-registry::suite::defaults::a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default
+  - tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule
+  shows: 'The signed Registry file is where a backend states, in a form policy and tooling read, whether
+    it checks the revocation list in order with its commit and so can stop an accepted call from taking
+    effect after a kill (`revocation_check`: `not_ordered` or `ordered_with_commit`, per backend and per
+    hosted server). An entry that records nothing orders no check, a recorded value is read as recorded,
+    and a value outside the two names is an error and never a default.
+
+    '
+  not_shown: 'The deployment record itself, per provider, and whether a call a provider has accepted can be
+    cancelled: the Registry records the backend''s check, not a provider''s cancellation. What the
+    reviewers accepted as "ordered with the commit" is their judgement; nothing here tests the backend.
+
+    '
 - requirement: REV-134
   covers: partial
   tests:
@@ -4099,6 +4182,17 @@ evidence:
 
     '
   not_shown: 'As for IDN-149, the ceiling is the library''s answer, not a refused request to a Token Service.
+
+    '
+- requirement: KEY-013
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden
+  - tatarus-policy::shipped_floor::an_internal_record_write_needs_neither_hardware_keys_nor_the_proof
+  shows: 'Through the shipped floor, a high-impact call with `key_custody` other than `hardware` is denied by `platform::high-impact-needs-hardware-keys`, and an `internal_record` write on evaluation keys is allowed by the team permit.
+
+    '
+  not_shown: 'The platform reading the key manager''s label and placing it in the context; the status code and reason string of the refusal, which the specification leaves open.
 
     '
 - requirement: KEY-018
@@ -4248,25 +4342,6 @@ evidence:
     The key manager is not made unreachable: the certificate''s end is simply passed, and the signer that
     does not answer is a test double. "No token is minted under an uncertified key" is not shown: `WorkingKey::uncertified`
     signs with no certificate, for the Phase 0 corpus and tests.
-
-    '
-- requirement: THR-125
-  covers: partial
-  tests:
-  - tatarus-token-service::approval_redemption::without_a_redeemed_approval_the_destructive_scope_is_refused_as_before
-  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
-  - tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched
-  - tatarus-token-service::approval_redemption::a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing
-  - tatarus-token-service::destructive_scopes::an_exchange_for_a_destructive_scope_is_refused_and_the_tree_is_not_charged
-  shows: 'Through a caller that stands for the enforcement point, a token for a destructive scope is refused
-    (a) with no approval, (b) with an approval the node asserts by writing its digest into the dispatch
-    intent while no ticket the service holds was approved for it, and (c) with a genuine approval whose
-    subject names another request, target, tool, user, tree or caller. The service verifies the approval
-    for itself: it holds the ticket, recomputes `H`, and re-checks the approvers in its own Registry.
-
-    '
-  not_shown: 'The fixture backend that rejects a destructive call whose token carries no approval
-    (`THR-126`). The enforcement point on main sends no exchange.
 
     '
 - requirement: OBS-008
