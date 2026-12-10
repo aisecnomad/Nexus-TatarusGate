@@ -448,8 +448,21 @@ impl<G: Gateway> Harness<G> {
         clock: Arc<ManualClock>,
         adjust: impl FnOnce(ServerSettings) -> ServerSettings,
     ) -> Self {
-        let identity = issue(&ca, &server_id(), None, clock.now());
-        let source = IdentitySource::fixed(identity, clock.clone());
+        let source = identity_of(&ca, &server_id(), None, &clock);
+        Self::start_gateway_as(gateway, ca, clock, source, adjust).await
+    }
+
+    /// Serves `gateway` on a loopback port as `source`, which must be an
+    /// identity for [`server_id`] from `ca`. The binary serves Envoy and
+    /// calls the Token Service with one SVID, and a test of the exchange
+    /// does the same.
+    pub async fn start_gateway_as(
+        gateway: Arc<G>,
+        ca: DevCa,
+        clock: Arc<ManualClock>,
+        source: Arc<IdentitySource>,
+        adjust: impl FnOnce(ServerSettings) -> ServerSettings,
+    ) -> Self {
         let tls = server_config(
             source,
             ServerTlsPolicy {
@@ -534,6 +547,16 @@ impl Harness<ScriptedGateway> {
         let ca = DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
         Self::start_gateway(gateway, ca, clock, adjust).await
     }
+}
+
+/// An identity for `id` in `pod` from `ca`, judged by `clock`.
+pub fn identity_of(
+    ca: &DevCa,
+    id: &SpiffeId,
+    pod: Option<&PodUid>,
+    clock: &Arc<ManualClock>,
+) -> Arc<IdentitySource> {
+    IdentitySource::fixed(issue(ca, id, pod, clock.now()), clock.clone())
 }
 
 fn issue(ca: &DevCa, id: &SpiffeId, pod: Option<&PodUid>, now: UnixMillis) -> WorkloadIdentity {

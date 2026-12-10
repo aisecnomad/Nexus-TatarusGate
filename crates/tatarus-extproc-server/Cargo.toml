@@ -36,6 +36,7 @@ tatarus-revocation-api = { path = "../tatarus-revocation-api", version = "0.1.0"
 tatarus-schema = { path = "../tatarus-schema", version = "0.1.0" }
 tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
 tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
+tatarus-token-api = { path = "../tatarus-token-api", version = "0.1.0" }
 tatarus-trust.workspace = true
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 bytes.workspace = true
@@ -54,6 +55,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tatarus-devpki.workspace = true
+tatarus-tokend = { path = "../tatarus-tokend", version = "0.1.0" }
 hyper-util.workspace = true
 tempfile.workspace = true
 

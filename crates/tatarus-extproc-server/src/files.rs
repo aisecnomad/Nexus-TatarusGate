@@ -589,7 +589,7 @@ fn load_trust(
         return Err(LoadError::NoWorkingCertificates);
     }
     Ok(TrustState {
-        registry,
+        registry: Arc::new(registry),
         roots,
         working_certificates,
     })

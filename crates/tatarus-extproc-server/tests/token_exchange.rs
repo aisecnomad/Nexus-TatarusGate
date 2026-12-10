@@ -1,0 +1,547 @@
+//! The token exchange end to end. The processing server is built as the
+//! binary builds it, over [`TokenServiceExchange`], and the Token Service
+//! process's endpoint (`tatarus_tokend`) answers it on a loopback socket over
+//! mutual TLS. Envoy is played by a gRPC client. The backend's own check is
+//! made on the token the gateway sets: it verifies for a connection that
+//! presents the gateway's certificate, the one Envoy's upstream TLS uses, and
+//! for no other.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::deployment::{
+    AGENT_POD, CONNECTOR_RESOURCE, READ_TOOL, ROUTE, World, agent, backend_result,
+    canonical_tools_call, domain, issuer, mcp_headers, mint_credential, pod, scope,
+    token_service_id, tools_call,
+};
+use common::envoy::{
+    Client, GENEROUS, Harness, Stream, check_request, identity_of, request_body,
+    request_headers_with, response_body, response_headers, tag_of,
+};
+use common::{DOMAIN, NOW, engine};
+use tatarus_core::{Clock, Outcome, PodUid, ResourceUri, Sha256Digest, TrustDomain};
+use tatarus_crypto::dsse::Envelope;
+use tatarus_devpki::DevCa;
+use tatarus_extproc::FactsSlot;
+use tatarus_extproc_server::deployment::{
+    CallExchange, Deployment, ExchangeSource, ServicePort, TokenServiceExchange, TrustState,
+};
+use tatarus_extproc_server::peer::read_leaf_der;
+use tatarus_extproc_server::proto::{
+    HttpResponse, Mutation, ProcessingResponse, Response as EnvoyResponse, response_status,
+};
+use tatarus_net::{
+    Address, IdentityPaths, IdentitySource, ServerLimits, ServerTlsPolicy, server_config,
+};
+use tatarus_token::ActorChain;
+use tatarus_token_service::{
+    Confirmation, MintedToken, OAuthResourceServer, PeerBinding, ResourceVerifyError,
+    RevocationSet, TokenService,
+};
+use tatarus_tokend::mintlog::BoxFuture;
+use tatarus_tokend::{
+    EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation, TokenEndpoint,
+};
+use tatarus_wal::statement::MintRecord;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+
+/// The pod the processing server runs in. The Token Service takes a client
+/// only when its certificate names its pod.
+const GATEWAY_POD: &str = "pod-00000000-0000-4000-8000-0000000000e1";
+
+// ---- The Token Service process, in this one --------------------------------
+
+/// Nothing is revoked, and the list is fresh.
+struct NothingRevoked;
+
+impl RevocationSource for NothingRevoked {
+    fn current(&self) -> Result<Arc<RevocationSet>, StaleRevocation> {
+        Ok(Arc::new(RevocationSet::new()))
+    }
+}
+
+/// Keeps every mint record the service makes durable before it answers.
+#[derive(Default)]
+struct MintRecords(Mutex<Vec<MintRecord>>);
+
+impl MintLog for MintRecords {
+    fn record<'a>(
+        &'a self,
+        record: &'a MintRecord,
+    ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(record.clone());
+            Ok(())
+        })
+    }
+}
+
+/// The Token Service's endpoint on a loopback socket, as `tatarus-tokend`
+/// serves it, with its own identity from the deployment's CA.
+struct TokenServiceProcess {
+    address: Address,
+    records: Arc<MintRecords>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl TokenServiceProcess {
+    async fn start(service: TokenService, world: &World, ca: &DevCa) -> Self {
+        let identity = identity_of(ca, &token_service_id(), None, &world.clock);
+        let tls = server_config(
+            identity.clone(),
+            ServerTlsPolicy {
+                allowed_trust_domains: BTreeSet::from([TrustDomain::parse(DOMAIN).unwrap()]),
+                require_pod_uid: true,
+            },
+        )
+        .unwrap();
+        let records = Arc::new(MintRecords::default());
+        let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
+            service,
+            roots: Arc::new(world.roots.clone()),
+            revocation: Arc::new(NothingRevoked),
+            log: records.clone(),
+            key_manager: world.km.clone(),
+            clock: world.clock.clone(),
+            identity,
+            replay: None,
+            request_timeout: GENEROUS,
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        drop(tokio::spawn(tatarus_tokend::serve(
+            listener,
+            tls,
+            ServerLimits::default(),
+            endpoint,
+            async {
+                stopped.await.ok();
+            },
+        )));
+        Self {
+            address,
+            records,
+            stop: Some(stop),
+        }
+    }
+
+    fn records(&self) -> Vec<MintRecord> {
+        self.records.0.lock().unwrap().clone()
+    }
+}
+
+impl Drop for TokenServiceProcess {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+    }
+}
+
+/// A Token Service from the deployment's keys and catalog, and the agent's
+/// credential it minted: a credential verifies against the working
+/// certificate of the service that minted it, which is the one the gateway
+/// exchanges at.
+fn service_and_credential(world: &World) -> (TokenService, Vec<Envelope>, MintedToken) {
+    let mut service = world.another_token_service();
+    let working = service.published_working_certificates().to_vec();
+    let minted = mint_credential(
+        &mut service,
+        &world.roots,
+        &pod(AGENT_POD),
+        world.agent_thumbprint,
+    );
+    (service, working, minted)
+}
+
+// ---- The gateway and the backend --------------------------------------------
+
+/// The processing server as the binary builds it: one SVID, `source`, to
+/// serve Envoy and to ask the Token Service at `tokens`.
+async fn gateway(
+    world: &World,
+    ca: DevCa,
+    source: Arc<IdentitySource>,
+    tokens: &Address,
+    working: Vec<Envelope>,
+) -> Harness<Deployment<TokenServiceExchange>> {
+    let exchange = TokenServiceExchange::new(
+        source.clone(),
+        tokens.clone(),
+        token_service_id(),
+        Handle::current(),
+        GENEROUS,
+        world.clock.clone(),
+    );
+    let deployment = world.deployment_with(Some(600), exchange, working);
+    Harness::start_gateway_as(deployment, ca, world.clock.clone(), source, |settings| {
+        settings
+    })
+    .await
+}
+
+/// The backend's resource server: it takes a token a forwarding gateway
+/// presents for an agent, and only on a connection whose certificate the
+/// token is bound to (ADR 0006).
+fn backend() -> OAuthResourceServer {
+    OAuthResourceServer::new(
+        ResourceUri::parse(CONNECTOR_RESOURCE).unwrap(),
+        issuer(),
+        token_service_id(),
+    )
+    .with_forwarding_gateways([engine()])
+}
+
+/// What the backend sees of a connection: who presents it, from which pod,
+/// with which certificate.
+fn connection<'a>(
+    who: &'a tatarus_core::SpiffeId,
+    pod_uid: &'a PodUid,
+    thumbprint: Sha256Digest,
+) -> PeerBinding<'a> {
+    PeerBinding {
+        spiffe_id: who,
+        pod_uid,
+        cnf: Confirmation::SvidThumbprint(thumbprint),
+    }
+}
+
+// ---- Envoy -------------------------------------------------------------------
+
+/// Gates 1 to 3, then the request path of one read, as Envoy runs them.
+/// Returns the stream and the reply to the request body.
+async fn read_once(envoy: &mut Client, world: &World, token: &str) -> (Stream, ProcessingResponse) {
+    let mut headers = World::check_headers(token);
+    headers.extend(
+        mcp_headers()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned())),
+    );
+    let refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let check = envoy
+        .check(&check_request(
+            Some(world.agent_certificate.clone()),
+            Some(ROUTE),
+            &refs,
+        ))
+        .await;
+    assert_eq!(check.status, 0);
+    let response = check.message.expect("a CheckResponse");
+    assert!(
+        matches!(response.http_response, Some(HttpResponse::OkResponse(_))),
+        "not allowed: {response:?}"
+    );
+    let tag = tag_of(&response);
+
+    let mut stream = envoy.process().await;
+    stream
+        .send(&request_headers_with(&tag, "/mcp", &mcp_headers()))
+        .await;
+    let headers = stream.next().await.expect("a headers response");
+    assert!(
+        matches!(headers.response, Some(EnvoyResponse::RequestHeaders(_))),
+        "{headers:?}"
+    );
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
+        .await;
+    let reply = stream.next().await.expect("a body response");
+    (stream, reply)
+}
+
+/// The body Envoy forwards after CONTINUE_AND_REPLACE, and the one
+/// credential set on the request.
+fn forwarded(response: ProcessingResponse) -> (Vec<u8>, String) {
+    let Some(EnvoyResponse::RequestBody(body)) = response.response else {
+        panic!("not forwarded: {response:?}");
+    };
+    let common = body.response.unwrap();
+    assert_eq!(common.status, response_status::CONTINUE_AND_REPLACE);
+    let Mutation::Body(bytes) = common.body_mutation.unwrap().mutation.unwrap() else {
+        panic!("not a body replacement");
+    };
+    let set: Vec<String> = common
+        .header_mutation
+        .unwrap()
+        .set_headers
+        .iter()
+        .filter_map(|option| {
+            let header = option.header.as_ref().unwrap();
+            (header.key == "authorization")
+                .then(|| String::from_utf8(header.bytes().to_vec()).unwrap())
+        })
+        .collect();
+    assert_eq!(set.len(), 1, "one credential is set: {set:?}");
+    let token = set[0]
+        .strip_prefix("Bearer ")
+        .expect("a bearer credential")
+        .to_owned();
+    (bytes, token)
+}
+
+/// The backend answers, and the gateway releases the answer.
+async fn answered(mut stream: Stream) {
+    stream.send(&response_headers("200")).await;
+    let headers = stream.next().await.expect("a response headers response");
+    assert!(
+        matches!(headers.response, Some(EnvoyResponse::ResponseHeaders(_))),
+        "{headers:?}"
+    );
+    stream.send(&response_body(&backend_result(1, false))).await;
+    let body = stream.next().await.expect("a response body response");
+    assert!(
+        matches!(body.response, Some(EnvoyResponse::ResponseBody(_))),
+        "{body:?}"
+    );
+    assert_eq!(stream.finish().await, 0);
+}
+
+// ---- The tests ---------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it() {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let gateway_pod = pod(GATEWAY_POD);
+    let source = identity_of(&ca, &engine(), Some(&gateway_pod), &world.clock);
+    let (service, working, minted) = service_and_credential(&world);
+    let tokens = TokenServiceProcess::start(service, &world, &ca).await;
+    let harness = gateway(&world, ca, source.clone(), &tokens.address, working.clone()).await;
+    let mut envoy = harness.envoy().await;
+
+    let (stream, reply) = read_once(&mut envoy, &world, &minted.compact_jws).await;
+    let (body, token) = forwarded(reply);
+    assert_eq!(
+        body,
+        canonical_tools_call(READ_TOOL, "inv-2026-001", 1),
+        "the backend sees the canonical call the Engine authorised"
+    );
+
+    // On the connection Envoy opens with the gateway's certificate, the
+    // backend takes the token: the agent's tree, for the agent, with the
+    // read's scope.
+    let gateway_thumbprint = *source.current().certificate_thumbprint();
+    let verified = backend()
+        .verify_access_token(
+            Some(&token),
+            &working,
+            &world.roots,
+            &connection(&engine(), &gateway_pod, gateway_thumbprint),
+            Some(&scope("records:read")),
+            NOW,
+        )
+        .expect("the backend takes the token from the gateway");
+    let claims = verified.claims();
+    assert_eq!(claims.txn, minted.claims.txn);
+    assert_eq!(claims.act.as_ref().map(ActorChain::current), Some(&agent()));
+    assert!(!claims.scope.contains(&scope("records:write")));
+
+    // The agent itself cannot use it: the token is bound to the gateway's
+    // certificate, not to the one the agent holds.
+    assert!(matches!(
+        backend().verify_access_token(
+            Some(&token),
+            &working,
+            &world.roots,
+            &connection(&agent(), &pod(AGENT_POD), world.agent_thumbprint),
+            None,
+            NOW,
+        ),
+        Err(ResourceVerifyError::SenderConstraintMismatch)
+    ));
+
+    // The service minted once, for the backend, and recorded it first.
+    let records = tokens.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].audience,
+        ResourceUri::parse(CONNECTOR_RESOURCE).unwrap()
+    );
+    assert_eq!(records[0].txn, minted.claims.txn);
+    assert_eq!(records[0].actor, agent());
+
+    answered(stream).await;
+    let sorted = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_service_that_cannot_be_reached_refuses_the_call_and_it_is_recorded_not_sent() {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let source = identity_of(&ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock);
+    let (service, working, minted) = service_and_credential(&world);
+    drop(service);
+    // A port nobody listens on.
+    let nowhere = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Address::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap()
+    };
+    let harness = gateway(&world, ca, source, &nowhere, working).await;
+    let mut envoy = harness.envoy().await;
+
+    let (stream, reply) = read_once(&mut envoy, &world, &minted.compact_jws).await;
+    let Some(EnvoyResponse::ImmediateResponse(immediate)) = reply.response else {
+        panic!("not refused: {reply:?}");
+    };
+    assert_eq!(immediate.status.map(|s| s.code), Some(503));
+    assert_eq!(stream.finish().await, 0);
+
+    let sorted = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::NotSent);
+    harness.stop().await;
+}
+
+/// Writes an identity for the gateway in `pod_uid` where `paths` say.
+fn write_identity(ca: &DevCa, world: &World, pod_uid: &PodUid, paths: &IdentityPaths) {
+    let issued = ca
+        .issue_workload(
+            &engine(),
+            Some(pod_uid),
+            Duration::from_secs(3_600),
+            world.clock.now(),
+        )
+        .unwrap();
+    fs::write(&paths.certificate_chain, issued.cert_chain_pem()).unwrap();
+    fs::write(&paths.private_key, issued.private_key_pem()).unwrap();
+    fs::set_permissions(&paths.private_key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&paths.trust_bundle, ca.bundle_pem()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_gateways_certificate_is_renewed_the_next_token_is_bound_to_the_new_one() {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let gateway_pod = pod(GATEWAY_POD);
+    let dir = TempDir::new().unwrap();
+    let paths = IdentityPaths {
+        certificate_chain: dir.path().join("svid.crt"),
+        private_key: dir.path().join("svid.key"),
+        trust_bundle: dir.path().join("bundle.crt"),
+    };
+    write_identity(&ca, &world, &gateway_pod, &paths);
+    let source = IdentitySource::from_files(paths.clone(), world.clock.clone()).unwrap();
+    let first = *source.current().certificate_thumbprint();
+    let (service, working, minted) = service_and_credential(&world);
+    let tokens = TokenServiceProcess::start(service, &world, &ca).await;
+    let harness = gateway(&world, ca, source.clone(), &tokens.address, working.clone()).await;
+    let mut envoy = harness.envoy().await;
+
+    let (stream, reply) = read_once(&mut envoy, &world, &minted.compact_jws).await;
+    let (_, before) = forwarded(reply);
+    answered(stream).await;
+
+    // The certificate is renewed in place, as the SPIFFE helper does, and
+    // the server reloads it, as it does every 30 seconds and on SIGHUP.
+    write_identity(&harness.ca, &world, &gateway_pod, &paths);
+    source.reload().unwrap();
+    let renewed = *source.current().certificate_thumbprint();
+    assert_ne!(renewed, first);
+
+    let (stream, reply) = read_once(&mut envoy, &world, &minted.compact_jws).await;
+    let (_, after) = forwarded(reply);
+    answered(stream).await;
+
+    let on = |thumbprint| {
+        backend().verify_access_token(
+            Some(&after),
+            &working,
+            &world.roots,
+            &connection(&engine(), &gateway_pod, thumbprint),
+            None,
+            NOW,
+        )
+    };
+    assert!(on(renewed).is_ok(), "bound to the renewed certificate");
+    assert!(matches!(
+        on(first),
+        Err(ResourceVerifyError::SenderConstraintMismatch)
+    ));
+    // The token minted before the renewal is bound to the certificate the
+    // gateway presented then.
+    assert!(
+        backend()
+            .verify_access_token(
+                Some(&before),
+                &working,
+                &world.roots,
+                &connection(&engine(), &gateway_pod, first),
+                None,
+                NOW,
+            )
+            .is_ok()
+    );
+    assert_eq!(tokens.records().len(), 2);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_whose_forwarded_certificate_names_no_pod_gets_no_exchange() {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let source = identity_of(&ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock);
+    let exchange = TokenServiceExchange::new(
+        source.clone(),
+        Address::new("127.0.0.1", 9).unwrap(),
+        token_service_id(),
+        Handle::current(),
+        GENEROUS,
+        world.clock.clone(),
+    );
+    // The key the token is bound to is the certificate the server presents
+    // now.
+    assert_eq!(
+        exchange.sender_key(),
+        *source.current().certificate_thumbprint()
+    );
+
+    let trust = Arc::new(TrustState {
+        registry: Arc::new(world.registry(None)),
+        roots: world.roots.clone(),
+        working_certificates: Vec::new(),
+    });
+    let facts = FactsSlot::new();
+    let port = |peer| {
+        exchange.port(CallExchange {
+            trust: &trust,
+            facts: &facts,
+            peer,
+        })
+    };
+    let leaf = |pod_uid: Option<&PodUid>| {
+        let issued = ca
+            .issue_workload(&agent(), pod_uid, Duration::from_secs(3_600), NOW)
+            .unwrap();
+        read_leaf_der(issued.certificate_der(), &domain(), NOW).unwrap()
+    };
+
+    assert!(matches!(port(None), ServicePort::NoActor));
+    let podless = leaf(None);
+    assert!(matches!(port(Some(&podless)), ServicePort::NoActor));
+    let in_pod = leaf(Some(&pod(AGENT_POD)));
+    assert!(matches!(port(Some(&in_pod)), ServicePort::Ask(_)));
+}
