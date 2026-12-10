@@ -19,6 +19,7 @@
 //! | [`domains`] | Processing domains, default-deny routing matrix, failover & conversion-worker checks, information barriers and freshness-checked MNPI lists |
 //! | [`fast_path`] | Pinned detector bundles, 15-minute TTL content-addressed window cache, deterministic linear-time secrets/PII/injection scanners and opt-in cloud-guardrail gating |
 //! | [`router`] | Risk router, structured [`AuditorView`] without raw traces, distinct model-family check, byte-bound [`PendingAuditTicket`]s, outage rules and multimodal policy |
+//! | [`capacity`] | Deep-path slots: reservation by reason, per-tenant reserved concurrency with reclaim, weighted fair queueing, admission control and the `audit_pending` share |
 //! | [`streaming`] | 512-byte trailing prose hold-back window, cross-chunk Markdown/HTML link-exfiltration tracker and complete tool-call delta buffering |
 //!
 //! # Rules the crate keeps
@@ -89,6 +90,7 @@
 //! separate services or adapters and feed their verdicts into the restrict-only
 //! types and state machines defined here.
 
+pub mod capacity;
 pub mod domains;
 pub mod fast_path;
 pub mod normalize;
@@ -97,6 +99,11 @@ pub mod spotlight;
 pub mod streaming;
 pub mod zones;
 
+pub use capacity::{
+    Admission, AuditId, AuditPhase, AuditReason, CapacityConfig, CapacityConfigError,
+    CapacityError, CapacityEvent, DeepPathCapacity, PerReason, RefuseCause, Released, ShedCause,
+    Submitted, TenantAuditStats, TenantShare,
+};
 pub use domains::{
     BarrierSide, BarrierViolation, ComplianceList, ComplianceListError, ComplianceMatchOutcome,
     DataClass, DomainMatrix, DomainViolation, IsolationTier, ProcessingDomain, ProviderClass,

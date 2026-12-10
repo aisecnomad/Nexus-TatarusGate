@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 356 of 3,889 requirements have an entry (308 of 2,757 security-critical): 4 full and 352 partial, over 658 named tests.
 
 ## By section
 
@@ -25,7 +25,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
-| Inspection | INS | 248 | 0 | 12 |
+| Inspection | INS | 248 | 0 | 22 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
@@ -2856,6 +2856,128 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-inspection::lib::router::tests::high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited`
 - `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
+
+### INS-198: Deep-path capacity is reserved by reason, high-impact classes first
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** With every slot of `DeepPathCapacity` held by tainted-tree and uncertain-band audits, a tenant's high-impact audits inside its reservation are admitted at once. Each takes back a borrowed slot, and the slot comes from the uncertain band first, then a tainted tree, then a high-impact borrower. The audit that gives way is queued again, not shed. In one tenant's queue a tainted-tree audit starts ahead of an uncertain-band audit submitted before it.
+
+**Does not show.** A saturated deep-path service under real traffic. The scheduler is a library that no deep-path service calls yet, so no audit runs behind it. Between tenants spare capacity goes by weight and not by reason, which is a reading of the specification that the module documentation states.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::a_reserved_high_impact_audit_starts_at_once_when_lower_reasons_hold_every_slot`
+- `tatarus-inspection::deep_path_capacity::a_slot_is_reclaimed_from_the_lowest_reason_first_and_a_high_impact_borrower_is_queued_not_shed`
+
+### INS-199: When capacity runs short, uncertain-band and tainted traffic is shed first
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** When a tenant's queue is full, a new high-impact audit displaces that tenant's uncertain-band audit first and its tainted-tree audit next, and each is reported shed. A new uncertain-band audit with nothing lower to displace is itself shed. With only high-impact audits queued, a further high-impact audit is refused and none is shed. A tenant cannot displace another tenant's queued audit. Over 256 generated sequences of up to 200 submissions, completions, cancellations and clock steps, no high-impact audit is ever shed and the per-tenant shed counter for high-impact stays zero.
+
+**Does not show.** A shed counter exported as a metric, and a service driven past its capacity. The scheduler is a library that no deep-path service calls yet, so no audit runs behind it.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::a_full_queue_sheds_the_tenants_lower_reasons_and_never_a_high_impact_audit`
+- `tatarus-inspection::deep_path_capacity::one_tenant_cannot_spend_another_tenants_place_in_the_queue`
+- `tatarus-inspection::deep_path_capacity::the_schedulers_promises_hold_under_arbitrary_traffic`
+
+### INS-200: A shed item's tree is marked tainted and the taint rules apply
+
+Partial; security-critical; components at level library.
+
+**Shows.** The scheduler reports every audit that will not run as a shed event or a shed admission, with its cause, and an inline-mode audit is shed at the inline deadline whether it is queued or running. `handle_inline_timeout_or_shed`, the outcome the crate gives a shed item, continues with the fast path only and raises `untrusted_content`.
+
+**Does not show.** The taint written to the tree's record, and the next state-changing call in that tree held under the taint rules. Nothing joins the scheduler's shed event to a tree yet: the caller that would do so is the deep-path service, which does not exist.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::what_a_caller_does_with_a_shed_audit_taints_the_tree_and_a_refusal_is_never_a_pass`
+- `tatarus-inspection::deep_path_capacity::an_inline_audit_is_shed_at_its_deadline_whether_it_waits_or_runs`
+
+### INS-201: A tenant that lives on the deep path cannot starve other tenants or itself
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** With one tenant submitting ten times the service's slots, another tenant's audit inside its reservation starts at once in each of ten rounds, and its audit beyond the reservation starts ahead of the 37 the first tenant queued earlier. A tenant whose own queue is too long for the hold deadline is told so at once. Over 256 generated traffic sequences a reservation is never left unused while its tenant has an audit of that reason waiting, and no slot stays free while any audit waits.
+
+**Does not show.** A load test with measured queueing times and a tolerance. The scheduler is a library that no deep-path service calls yet, so no audit runs behind it.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::a_burst_from_one_tenant_does_not_make_another_wait_behind_it`
+- `tatarus-inspection::deep_path_capacity::a_call_that_cannot_finish_inside_the_hold_deadline_is_pending_at_once`
+- `tatarus-inspection::deep_path_capacity::the_schedulers_promises_hold_under_arbitrary_traffic`
+
+### INS-202: Each tenant has a guaranteed number of audits in flight per reason
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** With tenant A holding all six slots, tenant B's audits up to its reservation for each reason (two high-impact, one tainted-tree, one uncertain-band) all start at once on slots taken back from A. A configuration whose reservations add up to more than the slots is refused, so every reservation has a slot behind it.
+
+**Does not show.** How a reservation is sized and configured per tenant in a deployment (`INS-Q5`). The scheduler is a library that no deep-path service calls yet, so no audit runs behind it.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::every_reserved_audit_of_a_tenant_starts_at_once_while_another_tenant_saturates_the_service`
+- `tatarus-inspection::deep_path_capacity::the_schedulers_promises_hold_under_arbitrary_traffic`
+- `tatarus-inspection::deep_path_capacity::a_configuration_that_could_not_keep_its_promises_is_refused`
+
+### INS-203: Unused reservation is lent out and reclaimed on demand
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** While tenant B is idle, tenant A runs six audits on a service where four slots are B's reservation. When B submits, A falls back to two in flight and its four other audits are queued. Reclaim is immediate: the borrowed audit is stopped and queued again. Among several borrowers the slot comes from the one holding the most borrowed slots for its weight, and from its audit started last. When the owner's audit completes, the slot is lent again to the audit that lost it, which is not charged a second time against its tenant's share.
+
+**Does not show.** A reclaim bound measured against a running auditor, where stopping an audit in flight takes time. The scheduler is a library that no deep-path service calls yet, so no audit runs behind it.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::every_reserved_audit_of_a_tenant_starts_at_once_while_another_tenant_saturates_the_service`
+- `tatarus-inspection::deep_path_capacity::a_reclaimed_slot_is_lent_again_when_its_owner_is_done_with_it`
+- `tatarus-inspection::deep_path_capacity::a_slot_is_reclaimed_from_the_tenant_that_borrowed_most_for_its_weight`
+- `tatarus-inspection::deep_path_capacity::an_audit_that_lost_its_slot_is_not_charged_for_a_second_one`
+
+### INS-204: Beyond the reservation, tenants share spare capacity by weight
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** Two tenants with weights 1 and 3 and no reservation keep audits queued for one spare slot. Over 400 starts the slot goes to them 100 and 300 times, within one start.
+
+**Does not show.** Shares measured in audit time and not in starts: an audit is charged as one unit whatever it costs. Weights and their defaults in a deployment (`INS-Q5`). The scheduler is a library that no deep-path service calls yet, so no audit runs behind it.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::spare_capacity_is_shared_in_the_ratio_of_the_weights`
+
+### INS-205: No tenant waits behind another tenant's burst
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** A tenant with one reserved slot keeps starting its next audit at once while another tenant has 37 audits queued, and its audit beyond the reservation is the next to start when a slot frees.
+
+**Does not show.** A queueing-time distribution before and during a burst, with a tolerance. The scheduler is a library that no deep-path service calls yet, so no audit runs behind it.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::a_burst_from_one_tenant_does_not_make_another_wait_behind_it`
+
+### INS-206: Admission control: a pending ticket at once when the tenant's queue would exceed the hold budget
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** With an audit time of 800 ms and one reserved slot, a tenant's first queued hold-mode call waits and its second is answered pending on submission, with its audit still queued, while another tenant's call is held in line. At 2,000 ms the calls that waited are reported pending once, and the one told at once is not reported again. An audit whose caller was told it is pending is not displaced by a later audit.
+
+**Does not show.** The pending ticket itself and the `audit_pending` reason on the wire, which the caller mints. The estimate is this implementation's reading of `INS-Q4`: the specification does not define the hold budget or how a queue's wait is estimated. The scheduler is a library that no deep-path service calls yet, so no audit runs behind it.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::a_call_that_cannot_finish_inside_the_hold_deadline_is_pending_at_once`
+- `tatarus-inspection::deep_path_capacity::an_audit_whose_caller_was_promised_a_verdict_is_not_displaced`
+
+### INS-207: The share of calls answered with audit_pending is reported
+
+Partial; not security-critical; components at level none, primitives.
+
+**Shows.** Per tenant, `TenantAuditStats::audit_pending_share_bps` is the hold-mode calls answered pending, at once or at the deadline, over the hold-mode calls submitted: 5,000 after two of four, 7,500 after three of four, unmoved by an inline call, and absent before the first hold-mode call.
+
+**Does not show.** The figure exported as a metric and shown to a tenant or an operator.
+
+Tests:
+- `tatarus-inspection::deep_path_capacity::the_share_of_hold_calls_answered_audit_pending_is_the_fraction_that_were`
 
 ### INS-238: The hold-back window on prose is 512 bytes by default
 
