@@ -31,6 +31,28 @@ class FrameworkLicenseScope(unittest.TestCase):
         scope.check_changes(json.dumps([change(), change("orjson")]))
         scope.check_lock(ROOT)
 
+    def test_adk_grant_is_certifi_only_and_binds_the_existing_reviewed_hash(self):
+        manifest = "sdk/python/adk_tests/requirements.txt"
+        scope.check_changes(json.dumps([change(manifest=manifest)]))
+        with self.assertRaises(ValueError):
+            scope.check_changes(json.dumps([change("orjson", manifest=manifest)]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for path in scope.MANIFEST_GRANTS:
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text((ROOT / path).read_text())
+            scope.check_lock(root)
+            target = root / manifest
+            content = target.read_text()
+            target.write_text(content.replace(scope.APPROVED["certifi"][1], "0" * 64))
+            with self.assertRaises(ValueError):
+                scope.check_lock(root)
+            target.write_text(content)
+            target.unlink()
+            with self.assertRaises(ValueError):
+                scope.check_lock(root)
+
     def test_moving_copying_or_upgrading_a_grant_is_rejected(self):
         for package in scope.APPROVED:
             for overrides in (
@@ -154,6 +176,15 @@ class FrameworkLicenseScope(unittest.TestCase):
         )
         self.assertIn(
             '"$RUNNER_TEMP/framework-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/framework_tests -v',
+            job,
+        )
+        self.assertIn('python -m venv "$RUNNER_TEMP/adk-env"', job)
+        self.assertIn(
+            '"$RUNNER_TEMP/adk-env/bin/python" -m pip install --only-binary=:all: --require-hashes -r sdk/python/adk_tests/requirements.txt',
+            job,
+        )
+        self.assertIn(
+            '"$RUNNER_TEMP/adk-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/adk_tests -v',
             job,
         )
         for bypass in (

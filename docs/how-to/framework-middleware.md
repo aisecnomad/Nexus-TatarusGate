@@ -8,6 +8,7 @@ The Python SDK checks local function tools in these tested framework versions:
 | OpenAI Agents | 0.27.0 | Copied local `FunctionTool` |
 | Pydantic AI | 2.80.0 | Wrapped async `FunctionToolset` |
 | AWS Strands | 1.69.0 | Configured native `Agent` with inspected async tools |
+| Google ADK | 2.16.0 | Non-live `LlmAgent` with inspected async JSON functions |
 
 Checks run before execution and before returning a tool result. The SDK
 contains no policy evaluator, token minter or receipt signing key. A separate,
@@ -15,7 +16,7 @@ administrator-controlled Engine daemon must supply those decisions.
 
 This increment is the client and native tool adapters. A production daemon for
 the protocol below, authenticated session registration at the gateway, native
-model-call interception, native memory integration and the Google ADK, CrewAI
+model-call interception, native memory integration and the CrewAI
 and Vercel adapters are still required. The test daemon is a protocol fixture, not an
 Engine or a deployment example. These tests do not close MODE-100..104 or
 MODE-106 in full.
@@ -84,6 +85,25 @@ configuration. The socket directory must be writable only by the administrator;
 the daemon must validate the connecting UID before reading content and map that
 peer to authenticated Registry state. A client-supplied transaction is a lookup
 hint, never proof of identity or permission.
+
+For Google ADK, register `framework="google_adk"` and use
+`tatarusgate_middleware.google_adk.governed_agent` with an explicitly configured
+`BaseLlm`, a list of native `FunctionTool` objects and the session. Run the returned
+agent with `Runner.run_async`. Only async functions accepting and returning plain
+JSON are supported. Arguments reach the function unchanged after inspection;
+ADK's implicit argument coercion is not used. Tools accepting `ToolContext`,
+streams, long-running tools and native confirmation flows are refused. Live/BIDI
+invocation stops before tool execution. Use the gateway's signed approvals.
+
+`GoogleAdkMiddlewareStop` derives from `BaseException` to bypass ADK's error
+callbacks, which can otherwise turn a denial or private exception into model
+input. Catch it only at the application boundary. Cancellation propagates.
+Do not add callbacks, plugins, delegation, code execution or other tools to the
+configured agent. Those are separate cooperative surfaces, outside this adapter.
+The ADK compatibility suite has its own hash-locked CI environment because its
+OpenTelemetry constraints differ from the other SDKs. The existing exact certifi
+version and wheel hash are approved only for these isolated test environments;
+neither the frameworks nor these CI dependencies ship in TatarusGate artifacts.
 
 `MiddlewareDenied`, `ApprovalRequired` and `MiddlewareUnavailable` stop an
 invocation. In OpenAI Agents 0.27.0, the runner wraps a tool exception in
