@@ -15,8 +15,11 @@
 //! 2. Its header names, by `kid`, one of the keys pinned for the issuer. The
 //!    unauthenticated header is read for this and for nothing else.
 //! 3. The signature verifies under that key with the key's own algorithm,
-//!    ES256. The header never chooses the algorithm, so `none`, a MAC or
-//!    another algorithm cannot pass.
+//!    ES256, and it is the low-S spelling. [`sign`] writes only that spelling.
+//!    The other ECDSA spelling, `r || (n - s)`, is refused, so a token cannot
+//!    be rewritten into a second string this function accepts. The header
+//!    never chooses the algorithm, so `none`, a MAC or another algorithm
+//!    cannot pass.
 //! 4. The authenticated header is exactly `alg` `ES256`, that `kid` and `typ`
 //!    `at+jwt`: no other member, none twice, no `crit`. RFC 9068 requires a
 //!    resource server to check `typ`, so a JWT of another kind cannot pass as
@@ -71,13 +74,14 @@
 //! verified under one carries [`KeyCustody::Evaluation`], and the platform
 //! refuses high-impact routes on evaluation custody.
 //!
-//! # Nothing is keyed on a token's text
+//! # One signature spelling
 //!
-//! An ECDSA signature has a second valid form (`s` and `n - s`), so anyone who
-//! holds a token can write a second string that [`verify`] accepts with the
-//! same claims. A revocation list, a replay cache or a log that needs to name
-//! a token uses its `jti`, its `txn` or the `kid` of the key that signed it,
-//! never the text.
+//! ECDSA admits a second signature, `r || (n - s)`. [`sign`] normalises to the
+//! low-S form and [`verify`] refuses the high-S form, so the two strings are
+//! not both credentials at this verifier. A store that names a token still
+//! uses its `jti` or its `txn`, next to the issuer. Other verifiers in this
+//! workspace still accept both spellings: identity-provider tokens, DPoP
+//! proofs and exchange proofs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -85,7 +89,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tatarus_core::limits::delegation::{HOPS_CEILING, TOKEN_MAX_TTL};
 use tatarus_core::{KeyCustody, KeyId, Reason, Refusal, ResourceUri, SpiffeId, Stage, UnixMillis};
-use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned};
+use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned_low_s};
 use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer};
 use tatarus_trust::{CertifiedKey, WorkingKeyClass};
 
@@ -635,17 +639,18 @@ pub fn verify(
     // The unauthenticated header chooses the key and nothing else.
     let chosen = HeaderIn::parse(parts.unverified_header())?;
     let pinned = keys.keys.get(&chosen.kid).ok_or(TokenError::UnknownKey)?;
-    let verified = verify_compact_pinned(&parts, &pinned.key).map_err(|error| match error {
-        JwsError::Signature(_) | JwsError::Sign(_) => TokenError::Signature,
-        JwsError::Header | JwsError::AlgMismatch | JwsError::Critical => TokenError::Header,
-        JwsError::TooLong
-        | JwsError::SegmentCount
-        | JwsError::EmptySegment
-        | JwsError::Encoding => TokenError::Malformed,
-    })?;
-    // The same bytes, now authenticated. `verify_compact_pinned` has already
-    // matched `alg` to the key; it is checked here as well so that this
-    // profile's rule does not rest on that function's list of spellings.
+    let verified =
+        verify_compact_pinned_low_s(&parts, &pinned.key).map_err(|error| match error {
+            JwsError::Signature(_) | JwsError::Sign(_) => TokenError::Signature,
+            JwsError::Header | JwsError::AlgMismatch | JwsError::Critical => TokenError::Header,
+            JwsError::TooLong
+            | JwsError::SegmentCount
+            | JwsError::EmptySegment
+            | JwsError::Encoding => TokenError::Malformed,
+        })?;
+    // Authenticated bytes. `verify_compact_pinned_low_s` has already matched
+    // `alg` to the key and refused a high-S ES256 spelling. `alg` is checked
+    // again so this profile does not rest on that function's list of names.
     let header = HeaderIn::parse(verified.header())?;
     if header.alg != ALG || header.typ != TOKEN_TYPE {
         return Err(TokenError::Header);

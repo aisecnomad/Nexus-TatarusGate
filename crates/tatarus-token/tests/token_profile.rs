@@ -456,6 +456,51 @@ fn a_signed_token_verifies_to_the_same_claims() {
     assert_eq!(verified.into_claims(), example());
 }
 
+/// P-256 group order. `s` and `n - s` are both valid ECDSA signatures of one
+/// message; only the low-S spelling is a delegation token.
+const P256_N: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+/// The other ES256 spelling of `token`: the same header and payload, with `s`
+/// replaced by `n - s`. Product signatures are low-S, so this result is high-S.
+fn es256_high_s_twin(token: &str) -> String {
+    let (signed, sig_text) = token.rsplit_once('.').unwrap();
+    let mut sig = b64url_decode_strict(sig_text).unwrap();
+    assert_eq!(sig.len(), 64, "an ES256 signature is r || s");
+    let mut borrow = 0u16;
+    for i in (0..32).rev() {
+        let minuend = u16::from(P256_N[i]);
+        let subtrahend = u16::from(sig[32 + i]) + borrow;
+        if minuend >= subtrahend {
+            sig[32 + i] = u8::try_from(minuend - subtrahend).unwrap();
+            borrow = 0;
+        } else {
+            sig[32 + i] = u8::try_from(minuend + 256 - subtrahend).unwrap();
+            borrow = 1;
+        }
+    }
+    assert_eq!(borrow, 0, "s was not in 1..n");
+    format!("{signed}.{}", b64url_encode(&sig))
+}
+
+#[test]
+fn verify_refuses_the_high_s_spelling_of_a_delegation_token() {
+    // C1: a holder of a token must not be able to write a second string that
+    // `verify` accepts. The twin is computed here, not by the signer, so the
+    // test fails both if `verify` accepts high-S and if `sign` ever emits it
+    // (the constructed twin would then be the low-S spelling and would verify).
+    let key = issuer_key();
+    let token = sign(&example(), &uri(ISSUER), key).unwrap();
+    let keys = pinned(&[key]);
+    assert!(verify(&token, &keys, NOW).is_ok());
+    let twin = es256_high_s_twin(&token);
+    assert_ne!(twin, token);
+    assert_eq!(verify(&twin, &keys, NOW), Err(TokenError::Signature));
+    assert!(verify(&token, &keys, NOW).is_ok());
+}
+
 #[test]
 fn rotation_keeps_the_old_key_until_it_is_unpinned() {
     let old = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
