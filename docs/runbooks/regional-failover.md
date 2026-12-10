@@ -110,8 +110,8 @@ Calls in flight have an unknown outcome until resolved from receipts.
    Sort the records. The lost cluster's persistent kills go to `reissue.tsv`,
    with the `_` a record spells in a kind turned into the `-` the command
    line takes. Every other record goes to `not-reissued.tsv`, under the
-   reason it is left out. `retained.tsv` keeps every record with its owner
-   and origin, for the review below:
+   reason it is left out. `retained.tsv` keeps every record with its owner,
+   origin and sequence, for the review below:
 
    - `transaction`: the lost cluster's trees end anyway.
    - `session-cutoff`: the record ends the sessions a user started before a
@@ -122,7 +122,7 @@ Calls in flight have an unknown outcome until resolved from receipts.
 
    ```bash
    rm -f "$EVIDENCE_DIR/retained.tsv" "$EVIDENCE_DIR/reissue.tsv" "$EVIDENCE_DIR/not-reissued.tsv"
-   jq -r -s --arg cluster "${LOST_CLUSTER:?set LOST_CLUSTER to the lost cluster}" '.[] | (if .body.domain != "nexus-tatarusgate/revocation-entry/v1" or .body.stream != $cluster then "other-record" elif .body.payload.selector.kind == "transaction" then "transaction" elif .body.payload.session_cutoff_unix_ms != null then "session-cutoff" else "reissue" end) as $why | .body.payload | [$why, .selector.tenant, ((.selector.kind // "") | gsub("_"; "-")), .selector.value, .reason_code, .session_cutoff_unix_ms, .owner, (.origin // "operator")] | @tsv' \
+   jq -r -s --arg cluster "${LOST_CLUSTER:?set LOST_CLUSTER to the lost cluster}" '.[] | (if .body.domain != "nexus-tatarusgate/revocation-entry/v1" or .body.stream != $cluster then "other-record" elif .body.payload.selector.kind == "transaction" then "transaction" elif .body.payload.session_cutoff_unix_ms != null then "session-cutoff" else "reissue" end) as $why | .body.sequence as $seq | .body.payload | [$why, .selector.tenant, ((.selector.kind // "") | gsub("_"; "-")), .selector.value, .reason_code, .session_cutoff_unix_ms, .owner, (.origin // "operator"), $seq] | @tsv' \
      "${RETAINED_KILLS:?no verified journal copy and no accounted-for kills file}" > "$EVIDENCE_DIR/retained.tsv" \
      && awk -F '\t' '$1 == "reissue"' "$EVIDENCE_DIR/retained.tsv" | cut -f 2-5 | sort -u > "$EVIDENCE_DIR/reissue.tsv" \
      && awk -F '\t' '$1 != "reissue"' "$EVIDENCE_DIR/retained.tsv" > "$EVIDENCE_DIR/not-reissued.tsv" \
@@ -278,14 +278,19 @@ Calls in flight have an unknown outcome until resolved from receipts.
   and `entry differs from the retained revocation checkpoint` means it holds
   another record there. The records form a signed hash chain, so the earlier
   kills hold their places too, unless the authority's signing key was
-  stolen.
+  stolen. When `reissue.tsv` is empty, nothing needed re-issuing and there
+  is no kill to pin: the block says so instead, and that is recorded.
 
   ```bash
   jq -r --arg cluster "$CLUSTER" 'select(.body.stream == $cluster) | .body.payload.selector | [.tenant, (.kind | gsub("_"; "-")), .value] | @tsv' "$EVIDENCE_DIR/kills.jsonl" | sort -u > "$EVIDENCE_DIR/reissued.tsv"
   cut -f 1-3 "$EVIDENCE_DIR/reissue.tsv" | sort -u | comm -23 - "$EVIDENCE_DIR/reissued.tsv"
-  jq -c -s --arg cluster "$CLUSTER" 'map(select(.body.stream == $cluster)) | max_by(.body.sequence) | {sequence: .body.sequence, hash}' "$EVIDENCE_DIR/kills.jsonl" > "$EVIDENCE_DIR/last-kill.json"
-  tatarusctl revocation-checkpoint --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-    --freshness-key "$FRESHNESS_KEY" --checkpoint "$EVIDENCE_DIR/last-kill.json"
+  if [ -s "$EVIDENCE_DIR/reissued.tsv" ]; then
+    jq -c -s --arg cluster "$CLUSTER" 'map(select(.body.stream == $cluster)) | max_by(.body.sequence) | {sequence: .body.sequence, hash}' "$EVIDENCE_DIR/kills.jsonl" > "$EVIDENCE_DIR/last-kill.json"
+    tatarusctl revocation-checkpoint --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
+      --freshness-key "$FRESHNESS_KEY" --checkpoint "$EVIDENCE_DIR/last-kill.json"
+  else
+    echo "no kill record of this cluster: right only if reissue.tsv is empty"
+  fi
   ```
 
 ## Drill record
