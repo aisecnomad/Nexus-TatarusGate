@@ -135,7 +135,8 @@ impl<'c> TokenChecked<'c> {
     /// # Errors
     /// Returns `revoked` when the call is on the list. Returns
     /// `stale_freshness`, an outage, when the node's copy is too stale for
-    /// this call or could not be read at all.
+    /// this call or could not be read at all. Any write is too much for a
+    /// copy past its budget: see [`Freshness::permits_without_stale_writes`].
     ///
     /// The call counts as part of a live tree only if it carries a verified
     /// token and the view says the tree began before the copy's last
@@ -153,7 +154,9 @@ impl<'c> TokenChecked<'c> {
                 tree_predates_heartbeat,
             }) => {
                 let tree_live = token.is_some() && tree_predates_heartbeat;
-                if freshness.permits(&call.target, tree_live) {
+                // This path has no partition mode: a node that cannot see a
+                // kill writes nothing (ADR 0027, decision 5).
+                if freshness.permits_without_stale_writes(&call.target, tree_live) {
                     Ok(Verified {
                         call,
                         tag,
@@ -632,7 +635,8 @@ impl<P> Cleared<'_, P> {
     ///
     /// The call is forwarded only if the copy lists nothing about it and the
     /// freshness ladder permits the resolved target in the staler of the
-    /// state gate 2 saw and the state now.
+    /// state gate 2 saw and the state now. As at gate 2, a write is not
+    /// forwarded on a stale heartbeat.
     ///
     /// # Errors
     /// Each refusal releases the reservation and closes the operation as
@@ -656,9 +660,10 @@ impl<P> Cleared<'_, P> {
         let reason = match now {
             Ok(view) if view.listed => Reason::Revoked,
             Ok(view)
-                if freshness
-                    .max(view.freshness)
-                    .permits(&allowed.target, tree_live && view.tree_predates_heartbeat) =>
+                if freshness.max(view.freshness).permits_without_stale_writes(
+                    &allowed.target,
+                    tree_live && view.tree_predates_heartbeat,
+                ) =>
             {
                 return Ok(Forward::new(allowed, tag, reservation, trace_id, watch));
             }

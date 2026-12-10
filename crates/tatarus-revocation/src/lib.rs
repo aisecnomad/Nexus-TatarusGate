@@ -75,6 +75,31 @@ impl Freshness {
             Self::Unverified => false,
         }
     }
+
+    /// The rule of a path that has no partition mode: once the heartbeat is
+    /// stale, nothing is written.
+    ///
+    /// [`permits`](Self::permits) is the specification's ladder. Under it an
+    /// additive internal write on a live tree continues until the node is
+    /// [`Contained`](Self::Contained), 15 minutes after its last heartbeat. A
+    /// node in that state cannot see a kill, so such a write is an effect a
+    /// kill does not stop. This rule ends every write where the ladder ends
+    /// high-impact calls, at [`Restricted`](Self::Restricted). A read on a
+    /// live tree continues as the ladder allows.
+    ///
+    /// It is the ladder with one more condition, so it never permits what
+    /// [`permits`](Self::permits) refuses.
+    #[must_use]
+    pub fn permits_without_stale_writes(
+        self,
+        operation: impl Into<Operation>,
+        live_tree: bool,
+    ) -> bool {
+        let operation = operation.into();
+        self.permits(operation, live_tree)
+            && (matches!(self, Self::Fresh | Self::Warning)
+                || matches!(operation, Operation::ReadOnly))
+    }
 }
 
 /// The revocation-relevant classification of an operation.

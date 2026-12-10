@@ -1336,7 +1336,12 @@ requirements:
       model call, a read-only tool call and an additive write to an internal record. All three
       are served and their receipts record the Restricted state.
     security_critical: false
-    notes: "The table qualifies the list with 'on trees that are already live'; whether that qualifier covers model routes and read-only tools as well as additive writes is not explicit."
+    notes: >-
+      The table qualifies the list with 'on trees that are already live'; whether that qualifier
+      covers model routes and read-only tools as well as additive writes is not explicit.
+      Deviation D16 (ADR 0027, decision 5): tatarus-pep is narrower and forwards no write once
+      the heartbeat is stale, so on that path the additive write of this entry is refused with
+      503. Freshness::permits keeps the behaviour stated here.
   - id: "REV-066"
     title: "Ladder: at 5 s a Restricted gateway refuses high-impact calls and new delegations"
     statement: >-

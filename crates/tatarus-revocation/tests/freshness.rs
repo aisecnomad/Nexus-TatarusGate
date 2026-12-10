@@ -74,3 +74,53 @@ fn the_shared_policy_pins_every_operation_and_tree_state() {
         }
     }
 }
+
+/// A path with no partition mode writes nothing on a stale heartbeat. The
+/// rule is the ladder with one more condition: it agrees with the ladder
+/// while the heartbeat is fresh, permits only a read on a live tree once it
+/// is not, and never permits what the ladder refuses.
+#[test]
+fn without_stale_writes_only_a_read_on_a_live_tree_survives_a_stale_heartbeat() {
+    let operations = [
+        Operation::ReadOnly,
+        Operation::AdditiveInternalWrite,
+        Operation::DestructiveWrite,
+        Operation::HighImpact,
+        Operation::NewDelegation,
+    ];
+    for freshness in [
+        Freshness::Fresh,
+        Freshness::Warning,
+        Freshness::Restricted,
+        Freshness::SustainedPartition,
+        Freshness::Contained,
+        Freshness::Unverified,
+    ] {
+        for operation in operations {
+            for live_tree in [true, false] {
+                let expected = match freshness {
+                    Freshness::Fresh | Freshness::Warning => true,
+                    Freshness::Restricted
+                    | Freshness::SustainedPartition
+                    | Freshness::Contained => live_tree && operation == Operation::ReadOnly,
+                    Freshness::Unverified => false,
+                };
+                let strict = freshness.permits_without_stale_writes(operation, live_tree);
+                assert_eq!(
+                    strict, expected,
+                    "{freshness:?} {operation:?} live={live_tree}"
+                );
+                assert!(
+                    !strict || freshness.permits(operation, live_tree),
+                    "{freshness:?} {operation:?} live={live_tree}: wider than the ladder"
+                );
+            }
+        }
+    }
+    // The one place the two rules differ: the additive internal write that the
+    // ladder lets a partitioned node keep making for 15 minutes.
+    for freshness in [Freshness::Restricted, Freshness::SustainedPartition] {
+        assert!(freshness.permits(Operation::AdditiveInternalWrite, true));
+        assert!(!freshness.permits_without_stale_writes(Operation::AdditiveInternalWrite, true));
+    }
+}
