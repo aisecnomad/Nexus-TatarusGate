@@ -274,6 +274,15 @@ impl World {
     }
 
     fn with_budget(call_budget: Option<u32>) -> Self {
+        Self::build(call_budget, &[])
+    }
+
+    /// A world whose Registry marks `destructive` at the ERP tool.
+    fn with_destructive_at_erp(destructive: &[&str]) -> Self {
+        Self::build(None, destructive)
+    }
+
+    fn build(call_budget: Option<u32>, destructive_at_erp: &[&str]) -> Self {
         let mut registry = BTreeMap::new();
         let mut targets = BTreeMap::new();
         for (i, (resource, ns, sa, kind, max)) in ROWS.into_iter().enumerate() {
@@ -288,11 +297,19 @@ impl World {
                 ))),
                 proof: ActorProof::AgentProven,
             };
+            let destructive = if resource == ERP {
+                destructive_at_erp
+                    .iter()
+                    .flat_map(|names| scope(names).names().cloned().collect::<Vec<_>>())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
             let target = Target {
                 resource: uri(resource),
                 kind,
                 policy_max: scope(max),
-                destructive: BTreeSet::new(),
+                destructive,
                 high_assurance: false,
                 external_sink: false,
             };
@@ -377,6 +394,23 @@ impl World {
         ports: &mut Ports<'_>,
         now: UnixMillis,
     ) -> Result<Issued, MintError> {
+        self.mint_under(parent, caller, resource, scope, None, key, ports, now)
+    }
+
+    /// One mint from `parent` by `caller`, toward `resource` with `scope`,
+    /// carrying `approval` as the Token Service verified it.
+    #[allow(clippy::too_many_arguments)]
+    fn mint_under(
+        &self,
+        parent: &VerifiedToken,
+        caller: &Caller,
+        resource: &str,
+        scope: &str,
+        approval: Option<Sha256Digest>,
+        key: &WorkingKey<'_>,
+        ports: &mut Ports<'_>,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
         let request = ExchangeRequest {
             resources: vec![resource.to_owned()],
             scope: Some(scope.to_owned()),
@@ -392,6 +426,7 @@ impl World {
             target: self.registry.get(&uri(resource)).map(|(_, target)| target),
             taint: TaintView::Known(TaintFlags::CLEAN),
             revoked: false,
+            approval,
             limits: &[],
             spend: None,
         };
@@ -516,6 +551,88 @@ fn a_mint_charges_the_tree_and_records_itself_before_its_token_leaves() {
     let record = &store.lineages[&next.claims.jti];
     assert_eq!(record.len(), 3);
     assert_eq!(record.scope_at(&uri(ERP)), Some(&scope("ledger:read")));
+}
+
+#[test]
+fn a_mint_under_an_approval_carries_it_through_the_token_and_the_mint_log() {
+    let world = World::with_destructive_at_erp(&["ledger:write"]);
+    let mut ports = world.ports();
+    let child = world.delegate(&mut ports).unwrap();
+    let child = verify(&child.token, &pinned(), NOW).unwrap();
+    let reconciler = world.caller(RECONCILER);
+    let before = world.state();
+
+    // The destructive scope goes to no token that carries no approval, and
+    // the refusal writes nothing.
+    let mut ports = world.ports();
+    let error = world
+        .mint(
+            &child,
+            &reconciler,
+            ERP,
+            "ledger:write",
+            &working_key(),
+            &mut ports,
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(error, MintError::Refused(ExchangeError::ApprovalRequired));
+    assert_eq!(ports.commits, 0);
+    assert_eq!(world.state(), before);
+
+    // With the approval the Token Service verified, the same mint is issued,
+    // and the signed token and the mint log both carry its digest: a reader
+    // and an auditor see the approval the service minted under.
+    let h = Sha256Digest::from_bytes([0xA9; 32]);
+    let mut ports = world.ports();
+    let issued = world
+        .mint_under(
+            &child,
+            &reconciler,
+            ERP,
+            "ledger:write",
+            Some(h),
+            &working_key(),
+            &mut ports,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(ports.commits, 1);
+    assert_eq!(issued.claims.approval, Some(h));
+    assert_eq!(issued.claims.scope, scope("ledger:write"));
+    let token = verify(&issued.token, &pinned(), NOW).unwrap();
+    assert_eq!(token.claims().approval, Some(h));
+    let store = world.state();
+    assert_eq!(store.calls_made(), 2);
+    assert_eq!(
+        store.log.last(),
+        Some(&Logged {
+            claims: issued.claims.clone(),
+            key_id: signing_key().key_id(),
+            at: NOW,
+        })
+    );
+    assert_eq!(store.log.last().unwrap().claims.approval, Some(h));
+
+    // The approval lifts rule 11 and no other: a scope outside the parent's
+    // is still refused with it, and nothing is written.
+    let before = world.state();
+    let mut ports = world.ports();
+    let error = world
+        .mint_under(
+            &child,
+            &reconciler,
+            ERP,
+            "ledger:write ledger:admin",
+            Some(h),
+            &working_key(),
+            &mut ports,
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(error, MintError::Refused(ExchangeError::ScopeTooWide));
+    assert_eq!(ports.commits, 0);
+    assert_eq!(world.state(), before);
 }
 
 // ---------------------------------------------------------------------------
