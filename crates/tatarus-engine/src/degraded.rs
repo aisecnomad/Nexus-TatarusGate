@@ -3,13 +3,27 @@
 //! Degraded-mode policy for the decision engine.
 //!
 //! When one or more dependencies are unhealthy (their circuit breakers are
-//! open), the engine sheds non-critical capabilities rather than hard-denying
+//! not closed), the engine gives up a capability rather than hard-denying
 //! every request. The [`DegradedModePolicy`] derives the current
 //! [`DegradedMode`] from the breaker states of each dependency.
 //!
-//! Capability shedding is ordered by severity: the engine drops the least
-//! critical capabilities first (external advisor) and escalates to emergency
-//! deny-all only when all critical paths are down.
+//! # No rule removes a check
+//!
+//! Every [`ShedRule`] replaces a check the engine can no longer make with a
+//! stricter stand-in, never with no check: a call the advisor would have seen
+//! is refused, a budget is held to this node's share of its cap, unknown taint
+//! counts as tainted, and a call that would have been held for approval is
+//! denied. The controls behind these rules can only restrict a call, so
+//! skipping one can only allow more than the healthy engine would. The
+//! behaviour of each rule is the one `docs/spec/architecture.md` gives under
+//! "When a dependency is down".
+//!
+//! # What this module does not do
+//!
+//! Nothing in the decision path reads a [`DegradedMode`] yet. The module is the
+//! derivation and its contract; [`crate::DecisionEngine`] already refuses a
+//! call whose advisor fails and already takes an
+//! [`OutageShare`](crate::budget::OutageShare) from its caller.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,14 +33,26 @@ use tatarus_core::UnixMillis;
 /// A single capability the engine can shed under degraded operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShedRule {
-    /// Skip the external policy advisor. The platform floor and team Cedar
-    /// rules still apply.
-    DropAdvisor,
-    /// Skip per-identity budget checks. Hard per-node limits still apply, but
-    /// fine-grained identity budgets that require the state store are skipped.
-    DropBudgetCheck,
-    /// Skip live taint lookup. The engine treats all trees as fully tainted
-    /// (`TaintView::Assumed`), which is the safe direction.
+    /// Policy updates are not arriving. Enforcement continues on the last
+    /// signed policy, and a new or tightened policy waits. No check changes.
+    ///
+    /// This module puts no bound on how old that policy may become.
+    PolicyFrozen,
+    /// The external policy advisor cannot be asked. A call on a route that
+    /// consults it is refused as unavailable, which is what the engine already
+    /// does when the advisor fails. A route that does not consult it is
+    /// unaffected.
+    ///
+    /// The advisor is never skipped: it can only restrict, so a call that
+    /// proceeds without it may be one it would have denied.
+    AdvisorUnavailable,
+    /// The shared budget counters cannot be read. Every budget is still
+    /// enforced, against this node's share of its cap
+    /// ([`OutageShare`](crate::budget::OutageShare)), so the shares of all
+    /// nodes cannot add up to more than the cap.
+    BudgetNodeShare,
+    /// Live taint cannot be read. The engine treats every tree as fully
+    /// tainted (`TaintView::Assumed`), which is the safe direction.
     DropTaintLookup,
     /// Do not hold requests for human approval. Instead, deny requests that
     /// would have been held — this preserves fail-closed semantics when the
@@ -39,10 +65,11 @@ impl ShedRule {
     #[must_use]
     pub const fn severity(self) -> u8 {
         match self {
-            Self::DropAdvisor => 1,
-            Self::DropBudgetCheck => 2,
-            Self::DropTaintLookup => 3,
-            Self::DropApproval => 4,
+            Self::PolicyFrozen => 1,
+            Self::AdvisorUnavailable => 2,
+            Self::BudgetNodeShare => 3,
+            Self::DropTaintLookup => 4,
+            Self::DropApproval => 5,
         }
     }
 
@@ -50,9 +77,10 @@ impl ShedRule {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::DropAdvisor => "external advisor skipped",
-            Self::DropBudgetCheck => "budget checks skipped (hard limits only)",
-            Self::DropTaintLookup => "taint lookup skipped (assumed tainted)",
+            Self::PolicyFrozen => "policy updates unavailable (last signed policy in force)",
+            Self::AdvisorUnavailable => "external advisor unavailable (advised calls refused)",
+            Self::BudgetNodeShare => "shared budget unavailable (per-node share of each cap)",
+            Self::DropTaintLookup => "taint unknown (assumed tainted)",
             Self::DropApproval => "approval unavailable (deny instead of hold)",
         }
     }
@@ -145,16 +173,20 @@ impl DegradedModePolicy {
 
         let mut shed = Vec::new();
 
-        if advisor_down || pap_down {
-            shed.push(ShedRule::DropAdvisor);
+        // Each dependency sheds only what depends on it. The advisor does not
+        // depend on policy administration, so an administration outage leaves
+        // the advisor in the path.
+        if pap_down {
+            shed.push(ShedRule::PolicyFrozen);
+        }
+
+        if advisor_down {
+            shed.push(ShedRule::AdvisorUnavailable);
         }
 
         if store_down {
+            shed.push(ShedRule::BudgetNodeShare);
             shed.push(ShedRule::DropTaintLookup);
-            shed.push(ShedRule::DropBudgetCheck);
-        }
-
-        if store_down {
             shed.push(ShedRule::DropApproval);
         }
 
@@ -185,6 +217,14 @@ mod tests {
         }
     }
 
+    const ALL_RULES: [ShedRule; 5] = [
+        ShedRule::PolicyFrozen,
+        ShedRule::AdvisorUnavailable,
+        ShedRule::BudgetNodeShare,
+        ShedRule::DropTaintLookup,
+        ShedRule::DropApproval,
+    ];
+
     fn trip(cb: &mut CircuitBreaker, at: UnixMillis) {
         cb.record_failure(at);
         cb.record_failure(at);
@@ -200,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn advisor_down_sheds_advisor() {
+    fn advisor_down_refuses_advised_calls() {
         let mut h = healthy();
         trip(&mut h.advisor, UnixMillis(1_000));
         let policy = DegradedModePolicy::new(h);
@@ -208,7 +248,7 @@ mod tests {
         assert_eq!(
             mode,
             DegradedMode::ReducedCapability {
-                shed: vec![ShedRule::DropAdvisor],
+                shed: vec![ShedRule::AdvisorUnavailable],
             }
         );
     }
@@ -222,7 +262,7 @@ mod tests {
         match &mode {
             DegradedMode::ReducedCapability { shed } => {
                 assert!(shed.contains(&ShedRule::DropTaintLookup));
-                assert!(shed.contains(&ShedRule::DropBudgetCheck));
+                assert!(shed.contains(&ShedRule::BudgetNodeShare));
                 assert!(shed.contains(&ShedRule::DropApproval));
             }
             other @ DegradedMode::Normal | other @ DegradedMode::EmergencyDeny => {
@@ -231,8 +271,10 @@ mod tests {
         }
     }
 
+    /// The advisor is a restrict-only control that does not depend on policy
+    /// administration. An administration outage must leave it in the path.
     #[test]
-    fn pap_down_sheds_advisor() {
+    fn a_policy_administration_outage_does_not_shed_the_advisor() {
         let mut h = healthy();
         trip(&mut h.pap, UnixMillis(1_000));
         let policy = DegradedModePolicy::new(h);
@@ -240,9 +282,48 @@ mod tests {
         assert_eq!(
             mode,
             DegradedMode::ReducedCapability {
-                shed: vec![ShedRule::DropAdvisor],
+                shed: vec![ShedRule::PolicyFrozen],
             }
         );
+    }
+
+    #[test]
+    fn each_dependency_sheds_only_what_depends_on_it() {
+        let mut h = healthy();
+        trip(&mut h.pap, UnixMillis(1_000));
+        trip(&mut h.advisor, UnixMillis(1_000));
+        let mode = DegradedModePolicy::new(h).evaluate(UnixMillis(1_000));
+        assert_eq!(
+            mode,
+            DegradedMode::ReducedCapability {
+                shed: vec![ShedRule::PolicyFrozen, ShedRule::AdvisorUnavailable],
+            }
+        );
+
+        let mut h = healthy();
+        trip(&mut h.advisor, UnixMillis(1_000));
+        trip(&mut h.state_store, UnixMillis(1_000));
+        let mode = DegradedModePolicy::new(h).evaluate(UnixMillis(1_000));
+        assert_eq!(
+            mode,
+            DegradedMode::ReducedCapability {
+                shed: vec![
+                    ShedRule::AdvisorUnavailable,
+                    ShedRule::BudgetNodeShare,
+                    ShedRule::DropTaintLookup,
+                    ShedRule::DropApproval,
+                ],
+            }
+        );
+    }
+
+    /// A label is what an operator and a caller read. None may say a check is
+    /// skipped, because no rule skips one.
+    #[test]
+    fn no_rule_is_described_as_skipping_a_check() {
+        for rule in ALL_RULES {
+            assert!(!rule.label().contains("skip"), "{rule:?}: {}", rule.label());
+        }
     }
 
     #[test]
@@ -288,13 +369,7 @@ mod tests {
 
     #[test]
     fn shed_rule_labels_are_nonempty() {
-        let rules = [
-            ShedRule::DropAdvisor,
-            ShedRule::DropBudgetCheck,
-            ShedRule::DropTaintLookup,
-            ShedRule::DropApproval,
-        ];
-        for rule in rules {
+        for rule in ALL_RULES {
             assert!(!rule.label().is_empty());
             assert!(rule.severity() > 0);
         }
