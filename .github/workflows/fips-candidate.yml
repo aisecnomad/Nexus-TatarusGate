@@ -1,17 +1,11 @@
 name: Linux FIPS candidate
 
+# Workspace regressions also read fixtures outside their crates. Test the
+# candidate on the PR merge tree and again on the revision integrated into main.
 on:
   pull_request:
-    paths:
-      - .github/workflows/fips-candidate.yml
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - crates/tatarus-crypto/**
-      - crates/tatarus-net/**
-      - crates/tatarusctl/**
-      - tools/ci/build_fips.py
-      - tools/ci/fips-workspace.patch
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -45,3 +39,14 @@ jobs:
           cargo install --locked --version 0.73.2 bindgen-cli
       - name: Verify the FIPS candidate and run Rust regressions
         run: python3 -B tools/ci/build_fips.py --target-dir "$RUNNER_TEMP/tatarus-fips" --regression
+      - name: Record the tested source and binary
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse --verify HEAD)"
+          test "$commit" = "$GITHUB_SHA"
+          tree="$(git rev-parse --verify 'HEAD^{tree}')"
+          target="$(rustc --print host-tuple)"
+          binary="$RUNNER_TEMP/tatarus-fips/$target/release/tatarusctl"
+          digest="$(sha256sum < "$binary")"
+          printf '### Linux FIPS candidate regression\n\nCommit `%s`\n\nTree `%s`\n\nTarget `%s`\n\ntatarusctl SHA-256 `%s`\n' \
+            "$commit" "$tree" "$target" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
