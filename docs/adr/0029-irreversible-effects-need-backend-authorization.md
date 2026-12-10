@@ -56,11 +56,20 @@ explicit for one profile and leaves the default alone.
 3. **Under `highest`, an irreversible tool is grantable only at a backend that authorizes the commit
    for itself.** `BackendEntry` gains an optional member `commit_authorization` with three required
    booleans, each stating what the reviewers verified about the backend:
-   - `verifies_approval`: the backend verifies the sender-bound token and, separately, the approvers'
-     WebAuthn assertions carried with the call, under the approver public keys in the Registry, using
-     the same `tatarus-approval` function every other component uses, and refuses a call whose
-     recomputed `H` is not the `approval` claim of the token or whose assertions do not verify. The
-     assertions are what a Token Service cannot fabricate alone: it holds no approver's authenticator.
+   - `verifies_approval`: the backend verifies the sender-bound token and, separately, the *approval*
+     carried with the call, not one signature of it. `tatarus-approval::verify_assertion` verifies a
+     single assertion; the quorum, the approvers' eligibility, the exclusions and the distinct-person
+     rules live in `Ticket`, which the backend does not hold and must not take from the issuer. The
+     backend therefore rebuilds the approval from what it is given: it recomputes `H` from the request
+     it is about to execute, derives the rules the subject's operation requires from the Registry, and
+     verifies that the assertions satisfy every one of them, with a stateless function the approval
+     crate gains for the purpose (below), the one the Token Service and the Engine are also made to call.
+     One valid assertion out of a two-person approval is refused, as is a signer the Registry does not
+     hold as eligible for the rule. The backend checks the subject's `expires_at` against its own clock,
+     because the digest only requires the value to be positive and the assertion verifier has no clock,
+     and refuses an operation identifier it has already recorded. The assertions are what a Token
+     Service cannot fabricate alone: it holds no approver's authenticator, and under this rule it cannot
+     substitute one assertion for a quorum either.
    - `checks_version`: the backend commits with optimistic concurrency against the approved resource
      version (`expectedPreviewDigest`) and fails the write when it no longer matches.
    - `records_operation`: the backend records the operation identifier atomically with the effect,
@@ -73,12 +82,22 @@ explicit for one profile and leaves the default alone.
    lint: such a file is not signed. A backend that cannot do this stays supported for every other tool,
    on every profile, and for its irreversible tools on `standard` routes.
 
-4. **The call carries what the backend needs.** Under `highest`, the dispatched request carries the
-   approval ticket's subject and assertions in `_meta.tatarus.approval` beside the existing
-   `expectedPreviewDigest`, and the token carries `H` in its `approval` claim (issue #245). The backend
-   receives nothing it has to take on trust from the Token Service: it recomputes `H` from the request
-   it is about to execute, checks the claim, and verifies the signatures under keys the Registry's
-   reviewers signed.
+4. **The call carries what the backend needs.** Under `highest`, the dispatched request carries in
+   `_meta.tatarus.approval` the approval ticket's subject and, for each assertion, the raw assertion
+   together with the `challenge_id` of its ceremony, beside the existing `expectedPreviewDigest`; the
+   token carries `H` in its `approval` claim (issue #245). The identifier is required: the WebAuthn
+   challenge is derived from `challenge_id` and `H`, so without it the backend cannot show that an
+   assertion was signed over this `H` and not another. The backend receives nothing it has to take on
+   trust from the Token Service: it recomputes `H` from the request it is about to execute, checks the
+   claim, recomputes each challenge, verifies the signatures under keys the Registry's reviewers signed,
+   and checks the rules and the expiry as Decision 3 states.
+
+   What the backend cannot rebuild is the exclusion context the Token Service holds from the mint log
+   and the linked delegation trees (`ExclusionContext::linked_subjects`, `linked_actor_chains`,
+   `extra_excluded_people`). The backend verifies under the Registry's record and the live revocation
+   feed where it has one; the linked-tree exclusions stay the Token Service's check and are recorded as
+   residual risk of this record. A compromised Token Service can at most let an approver that a linked
+   tree should have excluded count, never fewer approvers than the rule requires.
 
 5. **Specification text changes with the record.** "Preview and change control" states the refusal
    under `highest` where today it states the warning. The compromise table's Token Service row states
@@ -90,8 +109,12 @@ explicit for one profile and leaves the default alone.
 
 - `tatarus-registry`: `RouteEntry::assurance_profile`, `BackendEntry::commit_authorization`, one
   validation rule, builders, tests with a signed fixture that fails and one that passes.
+- `tatarus-approval`: a stateless verifier that takes a subject, the assertions with their challenge
+  identifiers, `&Registry`, an `ExclusionContext` and `now`, rebuilds the rules the operation requires,
+  and returns the verified approval or an error; `Ticket::redeem_at_mint` and `verify_for_engine` are
+  made to call the same code so the three verifiers cannot drift.
 - `tatarus-token-service` (`OAuthResourceServer`) or a new `tatarus-backend-auth` crate: the verifier a
-  backend links, with the approval check from `tatarus-approval`.
+  backend links, which calls that function and adds the clock check and the operation record.
 - `tatarus-engine` and the enforcement points: refuse a dispatch of an irreversible tool on a `highest`
   route whose Registry entry does not carry the authorization (defence in depth behind validation), and
   attach the approval evidence to the call.
