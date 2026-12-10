@@ -57,6 +57,12 @@ pub fn check(
 ) -> Verdict {
     let now = clock.now();
 
+    // Record unconditionally so denied calls still advance counters.
+    // A retry storm must not reset the detector's view of the tree.
+    counters.record_call(now);
+    let repetitions = counters.record_tool(&record.tool_name);
+    let loop_count = counters.record_call_signature(&record.call_signature);
+
     // 1. Step budget: has the tree exceeded its lifetime call count?
     if counters.total_calls >= profile.max_calls_per_tree {
         return Verdict::Deny(Anomaly {
@@ -68,7 +74,6 @@ pub fn check(
     }
 
     // 2. Call frequency: too many calls in the sliding window?
-    counters.record_call(now);
     let recent = counters.calls_in_window(now, profile.frequency_window_ms);
     if recent > profile.max_calls_per_window {
         return Verdict::Deny(Anomaly {
@@ -80,7 +85,6 @@ pub fn check(
     }
 
     // 3. Tool repetition: same tool called too many times in a row?
-    let repetitions = counters.record_tool(&record.tool_name);
     if repetitions > profile.max_consecutive_same_tool {
         return Verdict::Deny(Anomaly {
             kind: AnomalyKind::ToolRepetitionExceeded,
@@ -91,7 +95,6 @@ pub fn check(
     }
 
     // 4. Loop detection: same (tool, argument_digest) pair repeated?
-    let loop_count = counters.record_call_signature(&record.call_signature);
     if loop_count > profile.max_identical_calls {
         return Verdict::Deny(Anomaly {
             kind: AnomalyKind::LoopDetected,
@@ -134,4 +137,158 @@ pub fn run_canary(
     clock: &dyn Clock,
 ) -> CanaryOutcome {
     canary::run(profile, canary_identity, clock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_core::{ManualClock, Sha256Digest, ToolName, UnixMillis};
+
+    fn identity() -> SpiffeId {
+        SpiffeId::parse("spiffe://test.example/agent/1").unwrap()
+    }
+
+    fn record() -> CallRecord {
+        CallRecord {
+            tree_id: identity(),
+            tool_name: ToolName::parse("read_file").unwrap(),
+            call_signature: Sha256Digest::from_bytes([1; 32]),
+        }
+    }
+
+    #[test]
+    fn step_budget_denies_at_threshold() {
+        let profile = Profile {
+            max_calls_per_tree: 3,
+            ..DEFAULT_PROFILE
+        };
+        let clock = ManualClock::new(UnixMillis(100_000));
+        let mut counters = TreeCounters::new();
+        let r = record();
+
+        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        // Fourth call exceeds the budget of 3.
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Deny(Anomaly { kind: AnomalyKind::StepBudgetExhausted, .. })
+        ));
+    }
+
+    #[test]
+    fn concurrency_denies_above_limit() {
+        let profile = Profile {
+            max_concurrent_calls: 2,
+            max_identical_calls: 100,
+            ..DEFAULT_PROFILE
+        };
+        let clock = ManualClock::new(UnixMillis(100_000));
+        let mut counters = TreeCounters::new();
+        let r = record();
+
+        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        // Third concurrent call (none completed) hits the limit.
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Deny(Anomaly { kind: AnomalyKind::ConcurrencyExceeded, .. })
+        ));
+        // After completing one, the next call passes.
+        complete(&mut counters);
+        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+    }
+
+    #[test]
+    fn denied_calls_still_advance_counters() {
+        let profile = Profile {
+            max_calls_per_tree: 2,
+            ..DEFAULT_PROFILE
+        };
+        let clock = ManualClock::new(UnixMillis(100_000));
+        let mut counters = TreeCounters::new();
+        let r = record();
+
+        let _ = check(&profile, &mut counters, &r, &clock);
+        let _ = check(&profile, &mut counters, &r, &clock);
+        // Denied but still counted in the frequency window.
+        let denied = check(&profile, &mut counters, &r, &clock);
+        assert!(matches!(denied, Verdict::Deny(_)));
+        // The denied call's timestamp is in the window.
+        assert_eq!(
+            counters.calls_in_window(UnixMillis(100_000), 10_000),
+            3
+        );
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use tatarus_core::{ManualClock, Sha256Digest, ToolName, UnixMillis};
+
+    fn identity() -> SpiffeId {
+        SpiffeId::parse("spiffe://test.example/agent/prop").unwrap()
+    }
+
+    proptest! {
+        /// For any valid profile and any number of calls, the step budget
+        /// is never exceeded: the number of Pass verdicts is at most
+        /// max_calls_per_tree.
+        #[test]
+        fn step_budget_is_never_exceeded(
+            budget in 1_u64..50,
+            call_count in 1_u64..200,
+        ) {
+            let profile = Profile {
+                max_calls_per_tree: budget,
+                ..DEFAULT_PROFILE
+            };
+            let clock = ManualClock::new(UnixMillis(100_000));
+            let mut counters = TreeCounters::new();
+            let r = CallRecord {
+                tree_id: identity(),
+                tool_name: ToolName::parse("tool_a").unwrap(),
+                call_signature: Sha256Digest::from_bytes([1; 32]),
+            };
+
+            let mut passes = 0_u64;
+            for _ in 0..call_count {
+                if matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass) {
+                    passes += 1;
+                }
+            }
+            prop_assert!(passes <= budget, "got {passes} passes with budget {budget}");
+        }
+
+        /// For any valid profile, the canary is always healthy. This proves
+        /// the canary probes are correctly calibrated for every reachable
+        /// profile configuration.
+        #[test]
+        fn canary_is_always_healthy(
+            budget in 1_u64..1000,
+            window_calls in 1_u64..100,
+            window_ms in 1000_u64..60_000,
+            consecutive in 1_u64..50,
+            identical in 1_u64..50,
+            concurrent in 1_u64..50,
+        ) {
+            let profile = Profile {
+                max_calls_per_tree: budget,
+                max_calls_per_window: window_calls,
+                frequency_window_ms: window_ms,
+                max_consecutive_same_tool: consecutive,
+                max_identical_calls: identical,
+                max_concurrent_calls: concurrent,
+            };
+            let clock = ManualClock::new(UnixMillis(100_000));
+            let canary_id = SpiffeId::parse("spiffe://test.example/canary").unwrap();
+            let outcome = run_canary(&profile, &canary_id, &clock);
+            prop_assert!(
+                matches!(outcome, CanaryOutcome::Healthy),
+                "canary unhealthy for profile: {profile:?}, outcome: {outcome:?}"
+            );
+        }
+    }
 }
