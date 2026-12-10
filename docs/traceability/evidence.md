@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 352 of 3,889 requirements have an entry (313 of 2,757 security-critical): 4 full and 348 partial, over 660 named tests.
 
 ## By section
 
@@ -28,7 +28,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
-| Sandboxed execution | SBX | 84 | 0 | 0 |
+| Sandboxed execution | SBX | 84 | 0 | 6 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
 | Revocation and kill switch | REV | 151 | 0 | 17 |
 | Key management | KEY | 146 | 0 | 9 |
@@ -2880,6 +2880,88 @@ Partial; security-critical; components at level library, primitives.
 Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
+
+### SBX-055: A high-impact tool's Registry entry carries an operation template
+
+Partial; security-critical; components at level library.
+
+**Shows.** `OperationTemplate`, read from the form a Registry entry would write, is refused without a tool, a method, a host or a path pattern, with a member it does not know, and when any part is not well formed. `check_covers` refuses a template that gives an argument of its tool no position, and one that places an argument the tool does not have.
+
+**Does not show.** That a Registry entry carries a template. `tatarus-registry` has no field for one and no publish path calls `check_covers`. Templates derived from an OpenAPI operation map (SBX-061) and the admission rule for a high-impact tool with no template (SBX-062) are not built.
+
+Tests:
+- `tatarus-egress::operation_templates::a_template_states_the_method_the_host_the_path_and_each_argument_position`
+- `tatarus-egress::operation_templates::a_template_that_is_not_well_formed_is_refused`
+
+### SBX-056: A credential enters only a request that matches the template with the decided values
+
+Partial; security-critical; components at level library.
+
+**Shows.** With a payment of 10 to X approved, `TemplateSet::decide` answers `Inject` for the matching request and refuses one with amount 1000, one to account Y, one to another path on the host, another method and another origin. The path and query must equal, byte for byte, the text written from the template and the decided values; a JSON body is read once by `tatarus-canon` (a repeated member name is refused) and must hold the listed members and nothing else unless the template allows more. The answer carries the request to send: the written target, the listed headers and the body in canonical form. Over 512 generated payments, no request that differs in a value, a member, the account, the query or the method is injected.
+
+**Does not show.** That a credential is withheld: `EgressGateway` does not call this module, so nothing injects or refuses on its answer. The verified handle and the decided values are inputs; nothing loads the decision a handle was minted for (SBX-Q9). No test runs against an HTTP stack or a backend, so how a given backend reads the request sent is argued, not observed. A backend that takes its operation from a query or body field is outside what a template sees. Bodies other than JSON are not supported.
+
+Tests:
+- `tatarus-egress::operation_templates::a_credential_enters_only_the_request_the_decision_covered`
+- `tatarus-egress::operation_templates::what_is_checked_is_what_is_sent`
+- `tatarus-egress::operation_templates::a_body_two_readers_could_read_two_ways_is_refused`
+- `tatarus-egress::operation_templates::a_path_or_query_spelled_another_way_is_not_the_request`
+- `tatarus-egress::operation_templates::a_value_that_could_change_the_path_is_never_placed_in_it`
+- `tatarus-egress::operation_templates::every_decided_value_is_checked_or_the_request_is_refused`
+- `tatarus-egress::operation_templates::listed_headers_are_checked_and_free_headers_carry_plain_text_only`
+- `tatarus-egress::operation_templates::a_body_that_allows_unlisted_members_still_checks_the_listed_ones`
+- `tatarus-egress::operation_templates::a_root_path_and_a_nested_body_are_matched_exactly`
+- `tatarus-egress::operation_templates::only_the_approved_request_is_injected`
+
+### SBX-057: A templated handle is honoured once, unless the entry sets maxUses higher
+
+Partial; security-critical; components at level library.
+
+**Shows.** With `max_uses` unset the second matching request under one handle is refused; with 3 the fourth is. A request that does not match spends nothing. A spent handle is remembered until it expires by a clock that does not run backwards, an expired handle and one claiming more than the mint bound of life are refused, and a full table refuses new handles without dropping a live one.
+
+**Does not show.** Counting across egress replicas or across a restart: one `HandleUses` table counts in one process (SBX-Q10). The ceiling of 32 uses is the crate's own.
+
+Tests:
+- `tatarus-egress::operation_templates::a_handle_is_honoured_once_unless_the_template_sets_max_uses_higher`
+- `tatarus-egress::operation_templates::a_spent_handle_stays_spent_until_it_expires_and_cannot_be_revived`
+
+### SBX-058: An operation template reserves its operation for its own tool
+
+Partial; security-critical; components at level library.
+
+**Shows.** A payment request sent under a read-only balance tool's handle, or under no handle, is refused. So is the same path in another letter case, with a trailing slash, or with a percent-escape in a segment; and a path with an empty or dot segment, a raw semicolon or backslash, or an escape of a slash, backslash, percent sign or control character gets no credential at that origin at all, as does a lower-case method and a method-override header. Over 512 generated respellings of the reserved path none is answered `NotTemplated`.
+
+**Does not show.** The same on a deployment: `EgressGateway` does not call this module. Which templates are loaded for a request is the caller's choice (SBX-Q11); here it is every template of the set for the request's host. A backend that routes by something other than method, host and path is not covered.
+
+Tests:
+- `tatarus-egress::operation_templates::a_template_reserves_its_operation_for_its_own_tool`
+- `tatarus-egress::operation_templates::the_reservation_holds_against_a_request_written_to_slip_past_it`
+- `tatarus-egress::operation_templates::only_the_templates_of_the_requests_own_host_reserve_it`
+- `tatarus-egress::operation_templates::a_root_path_and_a_nested_body_are_matched_exactly`
+- `tatarus-egress::operation_templates::no_respelling_of_a_reserved_path_gets_past_the_reservation`
+
+### SBX-059: A refused attempt on a reserved operation raises a finding against the server's entry
+
+Partial; security-critical; components at level library.
+
+**Shows.** The refusal carries a `ReservationFinding` that names the server that sent the request, the time, the method, origin and path, the tools whose templates it matched, and the identifier and tool of the handle presented.
+
+**Does not show.** That a finding is raised against a Registry entry. The finding is a returned value; nothing stores it, attaches it to an entry or shows it to anyone.
+
+Tests:
+- `tatarus-egress::operation_templates::a_template_reserves_its_operation_for_its_own_tool`
+- `tatarus-egress::operation_templates::a_preview_tool_that_shares_an_operation_needs_a_template_of_its_own`
+
+### SBX-060: A preview or status tool whose request matches a template needs a template of its own
+
+Partial; security-critical; components at level library.
+
+**Shows.** A preview tool whose request has the method, host and path of the payment template gets no credential while it has no template. With a template of its own (the same path with `dry_run=true`) its request is injected, its handle cannot be spent on the payment itself, and the payment's handle cannot be spent on the preview.
+
+**Does not show.** Registration of either tool in a Registry, and the same on a deployment.
+
+Tests:
+- `tatarus-egress::operation_templates::a_preview_tool_that_shares_an_operation_needs_a_template_of_its_own`
 
 ### SUP-022: Grants carry a version number that only rises
 

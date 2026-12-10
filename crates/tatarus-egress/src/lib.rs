@@ -19,10 +19,16 @@
 //!   Registry records as a model or an agent to non-agentic callers, blocks killed
 //!   workloads at egress without a token, and isolates a gateway built for the
 //!   untrusted-tier pool from internal backends.
+//! - **Operation templates** (`SBX-055..060`, [`template`]): for a
+//!   high-impact tool on a sandboxed server, a credential enters only the
+//!   request the decision covered, once for each call handle, and a template
+//!   reserves its operation for its own tool. A library the egress point
+//!   calls; [`EgressGateway`] does not call it yet.
 
 pub mod gateway;
 pub mod origin;
 pub mod partner;
+pub mod template;
 
 pub use gateway::{
     ApprovedEgressRequest, CredentialInjectionReceipt, DestinationClass, DialPermit,
@@ -38,4 +44,10 @@ pub use partner::{
     DEFAULT_MAX_CLOCK_SKEW, DEFAULT_MAX_SIGNATURE_TTL, DEFAULT_REPLAY_CACHE_CAPACITY,
     PartnerKeyRing, PartnerMessage, PartnerMessageSignature, PartnerMessageVerifier,
     PartnerSignatureError, VerifiedPartnerMessage, sign_partner_message,
+};
+pub use template::{
+    BindingSpec, BodySpec, CoverError, DecidedArguments, HandleUses, MatchedRequest, MemberSpec,
+    Method, Mismatch, NotCanonical, OperationTemplate, OutboundRequest, PresentedHandle,
+    ReservationFinding, TemplateDecision, TemplateError, TemplateRefusal, TemplateSet,
+    TemplateSetError, TemplateSpec, Unlisted,
 };
