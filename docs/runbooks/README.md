@@ -229,8 +229,11 @@ or `--no-current`). Verified CI runs the same check through
   it. For the same reason, a runbook whose action must be undone later, such
   as quarantining a backend until it is patched, does not use a kill.
 - **Preserve evidence before you remove anything.** The node-compromise
-  runbook isolates the node rather than deleting it, and copies and verifies
-  its receipt spool against its enrolled key before the pod is removed. Every
+  runbook isolates the node rather than deleting it, copies its receipt
+  spool and verifies the copy against the node's enrolled key before the
+  pod is removed. When isolation cannot be shown to hold, containment comes
+  first: the runbook takes a short capture, removes the pod, and records
+  what was lost with it. Every
   runbook that kills keeps each signed kill record and then the verified
   revocation head in `$EVIDENCE_DIR`. A deleted pod cannot be examined:
   deleting it destroys its containers' writable layers, its `emptyDir`

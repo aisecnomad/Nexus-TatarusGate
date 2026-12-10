@@ -83,13 +83,23 @@ never clear one. Other nodes keep serving.
    run on the authority's host, as the README explains. Every other step
    runs in your own shell, which reaches the cluster with `kubectl` and the
    SPIRE server with `spire`. Keep this incident's files under one name: in
-   any later shell, on either host, set the README's variables but give
-   `EVIDENCE_DIR` this incident's directory (`echo "$EVIDENCE_DIR"` here
-   shows it) rather than run the two lines that make a new one. On the
-   authority's host, create it once and copy `paged-at` there, as the README
-   says. In a later shell of your own, then run steps 1 and 2 again: they
-   record nothing a second time, and set the variables from what step 2
-   saved.
+   any later shell, set the README's variables but give `EVIDENCE_DIR` this
+   incident's directory rather than run the two lines that make a new one.
+   In your own shell, that is the path `echo "$EVIDENCE_DIR"` prints here.
+   On the authority's host, the account that runs `tatarusctl serve` can
+   have another home, so use a directory with the same last part under its own
+   home: `$HOME/` and the name `basename "$EVIDENCE_DIR"` prints here.
+   Create it once and copy `paged-at` there, as the README says. In a later
+   shell of your own, steps 1 and 2 are run again. They replace nothing
+   that was recorded, and set the variables from what step 2 saved, but
+   they fill any of step 2's files that was left empty, such as a SPIRE
+   listing refused before the grant. So before you run them again, list
+   those files, and record each name it prints as filled late, with the
+   time:
+
+   ```bash
+   for F in node-pod.json node-logs.txt spire-entries.json spire-entries-by-id.json; do [ -s "${EVIDENCE_DIR:?}/$F" ] || echo "$F"; done
+   ```
 
 2. Record the pod, the host it runs on and its SPIRE registration before
    anything changes. The logs are the node's own account and may lie; they
@@ -179,21 +189,34 @@ never clear one. Other nodes keep serving.
    `true` all the same. Treat it as a failed check (see the end of this
    step) and record why. If `spire-entries-by-id.json` holds no entry
    either, the pod UID or the SPIFFE ID is wrong: check both against your
-   record. Even once the node gets no new SVID, the one it holds stays valid
+   record. Neither reading holds for listings that step 2 took after the
+   relabelling, because the grant came late: a registrar may already have
+   withdrawn the node's own entry, so an empty `spire-entries.json` does not
+   show that the node had none, and a `spire-entries-by-id.json` that holds
+   only the other replicas' entries does not show that a value is wrong.
+   Record that the listings were late. An entry in them that names no pod
+   UID is still shared, as above, and the last check of this step shows
+   whether an entry of the node's own remains. Even once the node gets no new SVID, the one it holds stays valid
    until it expires, at most one hour, and nothing refuses that SPIFFE ID
    before then. That residual hour is why the node stays isolated until it
    is removed.
 
-   Then check that the isolation holds. The first command lists every
-   EndpointSlice that still routes to the pod. The second lists every policy
-   in the namespace that still selects the pod and allows it something, such
-   as one that selects every pod. Both must print nothing. Neither sees a
-   policy of the network plugin itself, or one that applies to the whole
-   cluster: check those by the plugin's own means.
+   Then check that the isolation holds. Each line must print `true`, and
+   prints nothing when it cannot run, as when `kubectl` is refused or the
+   API server cannot be reached. The first shows that `kubectl` reaches the
+   cluster the suspect pod is in: in another context, the lists below would
+   be empty and look clean. The second prints every EndpointSlice that
+   still routes to the pod, then `false`. The third prints every policy in
+   the namespace that still selects the pod and allows it something, such
+   as one that selects every pod, then `false`; it stops with an error if
+   the list lacks the isolating policy above. Neither sees a policy of the
+   network plugin itself, or one that applies to the whole cluster: check
+   those by the plugin's own means.
 
    ```bash
-   kubectl get endpointslices --all-namespaces --output json | jq -r --arg uid "${NODE_POD_UID:?}" --arg ip "${NODE_POD_IP:?}" '.items[] | select(any(.endpoints[]?; .targetRef.uid? == $uid or any(.addresses[]?; . == $ip))) | "\(.metadata.namespace)/\(.metadata.name)"'
-   kubectl get networkpolicies --namespace "${NODE_NAMESPACE:?}" --output json | jq -r --argjson labels '{"tatarusgate.io/isolated":"true"}' '.items[] | select(.spec.podSelector as $s | (($s.matchLabels // {}) | to_entries | all(.key as $k | $labels[$k] == .value)) and (($s.matchExpressions // []) | all(.key as $k | if .operator == "In" then any(.values[]; . == $labels[$k]) elif .operator == "NotIn" then all(.values[]; . != $labels[$k]) elif .operator == "Exists" then $labels | has($k) else ($labels | has($k) | not) end))) | select((.spec.ingress // []) != [] or (.spec.egress // []) != []) | .metadata.name'
+   kubectl get pod "${NODE_POD:?}" --namespace "${NODE_NAMESPACE:?}" --output json | jq -e --arg uid "${NODE_POD_UID:?}" '.metadata.uid == $uid'
+   kubectl get endpointslices --all-namespaces --output json | jq -r -e --arg uid "${NODE_POD_UID:?}" --arg ip "${NODE_POD_IP:?}" '[.items[] | select(any(.endpoints[]?; .targetRef.uid? == $uid or any(.addresses[]?; . == $ip))) | "\(.metadata.namespace)/\(.metadata.name)"] | if . == [] then true else (.[], false) end'
+   kubectl get networkpolicies --namespace "${NODE_NAMESPACE:?}" --output json | jq -r -e --argjson labels '{"tatarusgate.io/isolated":"true"}' 'if any(.items[]; .metadata.name == "tatarusgate-isolate-suspect-node") | not then error("the isolating policy is not in this list") else . end | [.items[] | select(.spec.podSelector as $s | (($s.matchLabels // {}) | to_entries | all(.key as $k | $labels[$k] == .value)) and (($s.matchExpressions // []) | all(.key as $k | if .operator == "In" then any(.values[]; . == $labels[$k]) elif .operator == "NotIn" then all(.values[]; . != $labels[$k]) elif .operator == "Exists" then $labels | has($k) else ($labels | has($k) | not) end))) | select((.spec.ingress // []) != [] or (.spec.egress // []) != []) | .metadata.name] | if . == [] then true else (.[], false) end'
    ```
 
    Manual: confirm it from outside the pod, because a plugin that does not
@@ -218,7 +241,8 @@ never clear one. Other nodes keep serving.
 
    If a check fails or cannot be done within the 5-minute target, the node
    has not been shown to be contained: copy the spool (step 4), then remove
-   the pod (step 11) at once. Do the same unless you know that the network
+   the pod (step 11) at once, taking only the short capture and the spool
+   check that step 11 allows for this case. Do the same unless you know that the network
    plugin cuts connections that were open before step 3. Removing the pod
    loses what is only in its memory; leaving it reachable leaves it serving.
 
@@ -248,17 +272,40 @@ never clear one. Other nodes keep serving.
    `kubectl exec`, without `-t`, which would change line endings, and save
    its output in `$EVIDENCE_DIR`. First save `ls -la` of the volume's
    directory and `stat -c '%F %s'` of the spool, which follows no link. Only
-   if that names a regular file, copy it to `receipts.spool.copy` with
+   if that names a regular file, `regular file` or `regular empty file`,
+   copy it to `receipts.spool.copy` with
    `timeout 60 dd if=<spool> iflag=nofollow bs=1M count=800 status=none`:
    `nofollow` refuses a link put there since the `stat`, and 800 MiB is more
    than a spool can hold, since it can name up to 100,000 receipts of at most
-   8 KiB. Anything else, or a copy that reaches 800 MiB, is tampering: record
-   it. Do not make the debug pod privileged, so that a device the container
-   puts at that path after the `stat` cannot be one that holds the host's
-   data, such as a disk. A spool in a subdirectory of the volume, rather than
-   at its top, can still be swapped through a linked directory between the
-   two commands: record its path. Then delete the debug pod. Do not open the
-   spool on the node with anything that can write to it.
+   8 KiB. Anything else at that path, such as a link or a pipe, is
+   tampering: record it, and skip steps 5 and 6. Write an empty
+   `kill-list.tsv` instead, and record the kills as open in the incident
+   record, because the spool was tampered with; step 7 then issues no kill.
+   A regular file whose copy reaches 800 MiB is tampering too, but its first
+   records may still be the node's: run step 5 on the copy, which will not
+   verify, so step 6 takes `served-txns.txt` and step 7's capacity rule
+   applies, and record the kills as open whatever step 7 issues. Do not make the debug pod
+   privileged, so that a device the container puts at that path after the
+   `stat` cannot be one that holds the host's data, such as a disk. A spool
+   in a subdirectory of the volume, rather than at its top, can still be
+   swapped through a linked directory between the two commands: record its
+   path.
+
+   The copy is whole only if the `kubectl exec` that ran `dd` exited 0 and
+   the copy, as `stat -c %s "$EVIDENCE_DIR/receipts.spool.copy"` prints its
+   size, is at least the size the first `stat` printed. It can be larger,
+   since the node may have written in between. A copy that `timeout`
+   stopped, or whose stream dropped, ends early, and step 5 cannot tell: it
+   reads the newest receipts, the ones it lists, as never written. So if
+   either test fails, rename the copy with the time and copy again. If the
+   new copy fails too, keep both, put the larger one back at
+   `receipts.spool.copy` for step 5, record how many bytes it falls short of
+   the first `stat`, record the spool as cut short, and keep the kills open
+   (see the exit check).
+
+   On every path, delete this debug pod when you are done with it, and
+   record that you did; step 11's privileged pod is a separate one. Do not
+   open the spool on the node with anything that can write to it.
 
 5. Verify the copy against the node's enrolled key, then list the trees the
    node served and those it served from 15 minutes before the page on, by
@@ -372,12 +419,14 @@ never clear one. Other nodes keep serving.
 
    A kill cannot be lifted, so check the list before any kill is issued. The
    line below prints every line of `kill-list.tsv` that is not a tenant and a
-   tree the authority would accept, separated by one tab. It must print
-   nothing; a line ending in a carriage return is accepted, and the loop
-   drops the return.
+   tree the authority would accept, separated by one tab, and then prints
+   `true` only if it found none and both commands ran, so it must print
+   `true` and nothing else. A missing `kill-list.tsv` prints no `true`; an
+   empty one passes. A line ending in a carriage return is accepted, and the
+   loop drops the return.
 
    ```bash
-   tr -d '\r' < "$EVIDENCE_DIR/kill-list.tsv" | LC_ALL=C grep -n -v -x -E $'[A-Za-z0-9._:/-]{1,256}\t[A-Za-z0-9._:/-]{1,256}'
+   tr -d '\r' < "${EVIDENCE_DIR:?}/kill-list.tsv" | LC_ALL=C grep -n -v -x -E $'[A-Za-z0-9._:/-]{1,256}\t[A-Za-z0-9._:/-]{1,256}'; [ "${PIPESTATUS[*]}" = "0 1" ] && echo true
    ```
 
    Only a namespace owner, inside the namespace, or a user, for their own
@@ -453,8 +502,8 @@ never clear one. Other nodes keep serving.
     sha256sum "${EVIDENCE_DIR:?}/kills.jsonl" "$EVIDENCE_DIR"/revocation-head-*.json
     ```
 
-11. When the incident lead agrees that the evidence in `$EVIDENCE_DIR` is
-    complete, remove the pod.
+11. Capture what the pod holds that no step above keeps, then remove the
+    pod.
 
     Not yet available: a command that captures a container's state before
     its pod is removed. Deleting the pod destroys what no step above keeps:
@@ -462,19 +511,58 @@ never clear one. Other nodes keep serving.
     are, the pod's other `emptyDir` volumes, its processes and their
     executables, its open connections, and the kubelet's log files for the
     pod. Instead, capture them first from the host's side, through a debug
-    pod as in step 4, never with the container's own tools. Save in
-    `$EVIDENCE_DIR`, each as a file: `crictl inspect` of each of the pod's
-    containers; a `tar` archive of the directory
+    pod as in step 4, never with the container's own tools. Reading the
+    executable of a process that runs as another user, and entering its
+    network namespace, need more than step 4's pod may have, so start a
+    second debug pod that is privileged, or has at least the `SYS_PTRACE`
+    and `SYS_ADMIN` capabilities: `kubectl debug node/$K8S_NODE` with
+    `--profile=sysadmin`, where your kubectl has that profile, in the
+    namespace kept for node debugging, with an image pinned by digest and a
+    command such as `sleep 600`. It does not touch the spool, so it can
+    start while step 4's copy runs. Its image needs `crictl`, `tar`,
+    `nsenter` and `ss`. `crictl` needs the runtime's socket under `/host`,
+    given as `--runtime-endpoint unix:///host/run/containerd/containerd.sock`
+    for containerd. Try all of this in the drill, as for step 4. Delete
+    this pod when the capture ends, since it holds the host's root and the
+    runtime's socket, and record that you did.
+
+    Two kinds of output come out of it. Save these in `$EVIDENCE_DIR`, each
+    as a file: a `tar` archive of the directory
     `/var/log/pods/<namespace>_<pod>_<uid>`; for each of the container's
-    processes, its command line and the SHA-256 of `/proc/<pid>/exe`; and
-    its connections, with `nsenter -t <pid> -n ss -tanp`, which needs a
-    privileged debug pod. Archive the volumes and the writable layer with
-    `tar`, which keeps a symbolic link as a link instead of following it.
-    Those archives, and a checkpoint of the container's memory where your
-    cluster supports one, can hold the node's keys and tokens: put them in a
-    store kept for such material, never in `$EVIDENCE_DIR`, and record their
-    SHA-256 sums there. When step 3's fallback removes the pod at once,
-    capture only what fits first. Record what was not captured.
+    processes, the SHA-256 of `/proc/<pid>/exe`; and its connections, with
+    `nsenter -t <pid> -n ss -tanp`. The rest can hold the node's keys and
+    tokens: `crictl inspect` shows a container's environment, a command line
+    can carry a credential, and so can the volumes, the writable layer and
+    the container's memory. So write `crictl inspect` of each of the pod's
+    containers, each process's command line, `tar` archives of the volumes
+    and the writable layer (`tar` keeps a symbolic link as a link instead of
+    following it), and a checkpoint of the container's memory where your
+    cluster supports one, straight to the platform's restricted forensic
+    store, never into or through `$EVIDENCE_DIR`, and record their SHA-256
+    sums in `$EVIDENCE_DIR`. The pod records step 2 and the block below save
+    hold the literal values of the containers' environment, though not
+    values drawn from a Secret, and the exit check reads them where they
+    are. Where a deployment puts a credential in a literal value, handle
+    this `$EVIDENCE_DIR` as you would the store, and record that as a
+    finding against the deployment. Then the incident
+    lead checks what was captured against this list, and agrees that it is
+    complete before the pod is removed. The incident record names them and
+    lists what was not captured.
+
+    When step 3's fallback sends you here, the pod may still be serving, so
+    do not wait for the whole capture or for the lead: containment comes
+    first, and the writable layer, the other volumes and the memory are
+    lost with the pod. From the second debug pod, save in this order, where
+    the paragraph above says: `crictl ps` and `crictl inspect` of each of
+    the pod's containers, which give the PIDs the rest need (record the
+    PIDs); then each process's connections; then its command line and the
+    SHA-256 of its executable. Meanwhile, in your own shell, run step 5's
+    block on step 4's copy: it takes seconds, and if its `jq -e` line
+    prints `false` the spool can still be copied again while the pod
+    exists. Stop two minutes after step 4's last copy attempt ended,
+    whatever is left, and run the block below. Record in the incident
+    record each item of the list above that was not captured, and that the
+    pod was removed without the lead's agreement.
 
     Then capture its logs again: they hold what it wrote since step 2, and
     the logs of a container that restarted are kept only while the pod
@@ -531,13 +619,15 @@ nothing for a node whose SVID comes from a shared entry. Compare it with the
 two listings step 2 saved, and record, for each entry of `spire-entries.json`
 and each entry of `spire-entries-by-id.json` that names no pod UID, whether
 step 3 deleted it or kept it, and why. The other entries of the second
-listing belong to the other replicas. While the pod still runs, the two
-checks after step 3 must still print nothing, and the connection from a
-client must still fail.
+listing belong to the other replicas. While the pod still runs, the three
+isolation checks of step 3 must still print `true`, and the connection from
+a client must still fail.
 
 Every line of `kill-list.tsv` has a signed kill record, and the journal holds
 the last of them in its place. Run these on the authority's host. The `comm`
-line prints each line left without a record, so it must print nothing.
+line prints each line left without a record, and then `true` only if there
+is none, `kills.jsonl` exists and each command of the line ran, so it must
+print `true` and nothing else.
 `revocation-checkpoint --checkpoint` replays the journal and refuses unless
 the record at the last kill's sequence is that kill: `replay has not reached
 the retained revocation checkpoint` means the journal is shorter, and `entry
@@ -545,19 +635,23 @@ differs from the retained revocation checkpoint` means it holds another
 record there. The records form a signed hash chain, so the earlier kills
 hold their places too, unless the authority's signing key was stolen.
 
+Whatever `kill-list.tsv` holds, record the kills as open if step 4 found
+the spool tampered with or cut short, step 5 found it empty or cut short,
+or step 6 found no tenant for some trees: the missing receipts are the
+newest, so the list names fewer trees than the node could renew, and the
+lines below can all pass on it.
+
 If `kill-list.tsv` is empty, no kill was issued, so the `comm` line prints
-nothing, and there is no last kill to pin and none to watch: skip the last
+only `true`, and there is no last kill to pin and none to watch: skip the last
 two commands and the watch below, and record why in the incident record.
 Only one reason lets the record show the kills as done: the spool held
 receipts (step 5's `jq -e` line printed `true`) but none from the window,
-and nothing else, such as the trigger, shows that the node served then. If
-step 6 found no tenant for the trees, or step 5 found the spool empty or
-cut short, record the kills as open. A missing `kills.jsonl` means step 7
-never ran.
+and nothing else, such as the trigger, shows that the node served then. A
+missing `kills.jsonl` means step 7 never ran.
 
 ```bash
 jq -r --arg cluster "$CLUSTER" 'select(.body.stream == $cluster and .body.payload.selector.kind == "transaction") | .body.payload.selector | [.tenant, .value] | @tsv' "${EVIDENCE_DIR:?}/kills.jsonl" | sort -u > "${EVIDENCE_DIR:?}/killed.tsv"
-tr -d '\r' < "${EVIDENCE_DIR:?}/kill-list.tsv" | awk 'NF' | sort -u | comm -23 - "${EVIDENCE_DIR:?}/killed.tsv"
+tr -d '\r' < "${EVIDENCE_DIR:?}/kill-list.tsv" | awk 'NF' | sort -u | comm -23 - "${EVIDENCE_DIR:?}/killed.tsv" | grep ''; [ "${PIPESTATUS[*]}" = "0 0 0 0 1" ] && [ -f "$EVIDENCE_DIR/kills.jsonl" ] && echo true
 jq -c -s --arg cluster "$CLUSTER" 'map(select(.body.stream == $cluster)) | max_by(.body.sequence) | {sequence: .body.sequence, hash}' "${EVIDENCE_DIR:?}/kills.jsonl" > "$EVIDENCE_DIR/last-kill.json"
 tatarusctl revocation-checkpoint --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
   --freshness-key "$FRESHNESS_KEY" --checkpoint "${EVIDENCE_DIR:?}/last-kill.json"
