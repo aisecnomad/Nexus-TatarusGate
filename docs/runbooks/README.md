@@ -100,7 +100,7 @@ export REVOCATION_CHECKPOINT=/var/lib/tatarus/checkpoints/latest.json   # the cl
 export OPERATOR=oncall:your-name                   # recorded as the owner of each kill
 export SPIRE_NAMESPACE=spire-server                # the namespace the SPIRE server runs in
 export SPIRE_POD=spire-server-0                    # one SPIRE server pod
-spire() { kubectl exec --namespace "${SPIRE_NAMESPACE:?}" "${SPIRE_POD:?}" --container spire-server -- /opt/spire/bin/spire-server "$@"; }
+spire() { timeout 60 kubectl exec --namespace "${SPIRE_NAMESPACE:?}" "${SPIRE_POD:?}" --container spire-server -- /opt/spire/bin/spire-server "$@"; }
 export PAGED_AT=                                   # set: when the target's clock starts, in UTC, like 2026-12-10T09:58:00Z
 export EVIDENCE_DIR="$HOME/incident-$(date -u +%Y%m%dT%H%M%SZ)"
 if [[ ${PAGED_AT:?set PAGED_AT} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [ "$(date -u -d "$PAGED_AT" +%s)" -le "$(date -u +%s)" ]; then
@@ -161,7 +161,11 @@ your SPIRE server runs:
   `--context` and that context's name to the `kubectl exec`.
 - It runs outside Kubernetes: run it on its host instead, quoting each word
   for the remote shell, as in
-  `spire() { ssh spire-host -- "$(printf '%q ' /opt/spire/bin/spire-server "$@")"; }`.
+  `spire() { timeout 60 ssh spire-host -- "$(printf '%q ' /opt/spire/bin/spire-server "$@")"; }`.
+
+`timeout 60` ends a call that hangs, such as one to a SPIRE server that no
+longer answers, and the call then fails like any other: a runbook that goes
+on when a listing fails also goes on when it hangs.
 
 `tatarusctl` reads keys, checkpoints, receipt spools and watcher
 configurations only from regular files, not symbolic links, that are owned

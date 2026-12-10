@@ -42,10 +42,10 @@ That tenant's vault releases and stored content pause while data keys are re-wra
 Other tenants are not affected (`OPS-054`), unless step 2 must revoke a
 key-manager credential that serves other tenants too, such as the one a
 store uses for every tenant it holds: their releases and reads stop as well
-until step 8 gives the store a new credential. For offboarding, step 4 also
-stops the tenant's workloads, and step 5 records a tenant kill that no
-command lifts: once enforcement reads the list, it refuses the tenant's
-traffic for good.
+from step 2 until the store has the new credential that step 2 issues. For
+offboarding, step 4 also stops the tenant's workloads, and step 5 records a
+tenant kill that no command lifts: once enforcement reads the list, it
+refuses the tenant's traffic for good.
 
 ## Steps
 
@@ -74,6 +74,17 @@ traffic for good.
    runbook for each of those tenants. Whatever was exposed, start step 9 as
    soon as this step is done, without waiting for the steps between.
 
+   If the credential revoked is the store's own, the store needs a new one
+   before it can resume. Issue it once, not once per tenant: when the old
+   one served other tenants too, the incident commander names one owner,
+   who issues the store a single new credential at once, with use of every
+   tenant key the old one held, and records its identity. The owner also
+   records the time the old one was cut off and both identities, and copies
+   that record into each affected tenant's `$EVIDENCE_DIR`: every tenant's
+   exit check reads the log from then. Each tenant's run then grants that
+   credential its own new key in step 6. Until the store has it, every
+   tenant whose keys the store holds is stopped.
+
 3. Not yet available: pausing the tenant's vault releases and stored-content
    reads while its keys change (`OPS-054`). No TatarusGate service holds
    tenant data keys yet: the native Token Vault arrives in Phase 4. Instead,
@@ -95,13 +106,13 @@ traffic for good.
    The block first records what is there, under names with the time in them,
    so a second run cannot overwrite the first record: the namespace's
    objects, then its SPIRE entries, which a controller may delete along with
-   the pods they name. Nothing changes if the namespace or the SPIRE server
-   cannot be read.
+   the pods they name. Nothing changes if `EVIDENCE_DIR` or `TENANT` is
+   unset, or if the namespace or the SPIRE server cannot be read.
 
    ```bash
    export TENANT=acme   # the tenant's namespace
-   TENANT_RECORD="${EVIDENCE_DIR:?}/tenant-$(date -u +%Y%m%dT%H%M%SZ)"
-   kubectl get namespace "${TENANT:?}" --output name \
+   TENANT_RECORD="${EVIDENCE_DIR:?}/tenant-$(date -u +%Y%m%dT%H%M%SZ)" \
+     && kubectl get namespace "${TENANT:?}" --output name \
      && kubectl get all,networkpolicies,resourcequotas --namespace "$TENANT" --output yaml > "$TENANT_RECORD.yaml" \
      && spire entry show -selector "k8s:ns:$TENANT" > "$TENANT_RECORD-spire-entries.txt" \
      && echo '{"apiVersion":"v1","kind":"ResourceQuota","metadata":{"name":"tatarus-offboarded"},"spec":{"hard":{"pods":"0"}}}' \
@@ -176,8 +187,18 @@ traffic for good.
    Then point whatever names the tenant's key at the new key, such as a key
    alias or the key ID in the store's configuration, before step 7 disables
    the old one: otherwise the store goes on making data keys under the old
-   key, and its writes fail once that key is disabled. Record the old and new
-   key identifiers, what now names the new key, and the time.
+   key, and its writes fail once that key is disabled. Before you point
+   anything at a new key, grant the store's credential the operations it
+   needs on it: the credential the store uses now, or the one step 2 issued
+   in its place. Where its permissions name key identifiers rather than an
+   alias, the store's requests fail at once without this grant. Check it,
+   before step 7 disables the old key, by a means that leaves the credential
+   where it is: the store's own health check against the new key, or the key
+   manager's policy simulation for that principal and operation. Never copy
+   the store's credential into a person's shell: that hands a workload's
+   secret to a human, and a workload-identity credential does not work from
+   there anyway. Record the old and new key identifiers, what now names the
+   new key, how the grant was checked, and the time.
 
 7. Not yet available: re-wrapping the tenant's data keys under the new key.
    Instead, where your deployment keeps data keys wrapped under the tenant
@@ -194,20 +215,28 @@ traffic for good.
    reads. Instead, for a suspected exposure, resume access to the store by the
    same means that paused it in step 3, once step 7 has re-wrapped the data
    keys, and record the time. Re-encrypting content does not hold this up. If
-   step 2 revoked the store's own credential, give the store a new one first,
-   with access to the new key in place of the old one, and to the other keys
-   the old credential held. For offboarding, leave the store paused: the
-   tenant's data waits for the deletion date that step 10 confirms.
+   step 2 revoked the store's own credential, the store resumes with the one
+   step 2 issued, which step 6 granted the new key. For offboarding, leave
+   the store paused: the tenant's data waits for the deletion date that
+   step 10 confirms.
 
 9. Not yet available: revoking the third-party grants the vault holds for the
    tenant (`OPS-055`). Instead, revoke them in the external vault that holds
    them (HashiCorp Vault or OpenBao, AgentCore, or the Entra or Auth0 token
-   vault) with that product's own administration. For a suspected exposure,
-   do this as soon as step 2 is done, alongside steps 3 to 8 rather than
-   after them: where the grants are stored under the tenant's key, whoever
-   holds the exposed key may have read them, and a new key does not take
-   back what was read. First record the time, so that the exit check can
-   tell a grant found here from one a user gives later by consenting again.
+   vault) with that product's own administration. Where a vault keeps the
+   grants under the tenant's key, revoking one at the third party presents
+   its token, so the vault decrypts under the old key: write down the
+   identity the vault uses at the key manager, for the exit check. For a
+   suspected exposure, do this as soon as step 2 is done, alongside steps 3
+   to 8 rather than after them: where the grants are stored under the
+   tenant's key, whoever holds the exposed key may have read them, and a
+   new key does not take back what was read. If step 2 cut off the vault's
+   own credential, the vault cannot decrypt the stored tokens to revoke a
+   grant until it has the new one: revoke through each third party's admin
+   console instead where it offers one, or wait for the new credential, and
+   record which and how long. First record the time, so that the exit check
+   can tell a grant found here from one a user gives later by consenting
+   again.
 
    ```bash
    date -u +%Y-%m-%dT%H:%M:%SZ >> "${EVIDENCE_DIR:?}/grants-listed-at"
@@ -217,7 +246,12 @@ traffic for good.
    clients, and write them to `$EVIDENCE_DIR/grants-held.tsv`. Then write
    each grant you revoke to `$EVIDENCE_DIR/grants-revoked.tsv`. Each line is
    one grant: the vault, the user, the client and the resource, separated by
-   tabs, never its secret. The exit check compares the two files.
+   tabs, never its secret. The exit check compares the two files. When the
+   last revocation is done, record the time:
+
+   ```bash
+   date -u +%Y-%m-%dT%H:%M:%SZ >> "${EVIDENCE_DIR:?}/grants-revoked-at"
+   ```
 
 10. Manual: tell the tenant's administrators that their users will be asked to
     consent again to each third-party connection, and why. For offboarding,
@@ -246,18 +280,25 @@ traffic for good.
 - For a suspected exposure, the key manager's own log, read after the old
   key was disabled, shows no call by the credential step 2 cut off since it
   was cut off, and no decrypt under the old key since step 2 except the
-  store's own before step 3 paused it, and step 7's re-wrap. The log must
+  store's own before step 3 paused it, step 7's re-wrap, and step 9's
+  revocations, by the vault's identity, between the first line of
+  `grants-listed-at` and the last line of `grants-revoked-at`. The vault's
+  decrypts under the old key in that window number at most the lines in
+  `grants-revoked.tsv`, since each revocation presents one token; record any
+  beyond that as unexplained. The log must
   show step 7's re-wrap calls: a log without them does not record these
   operations, or has not caught up, and so shows nothing either way. Wait
   for them, and if they never appear, record that this check could not be
   made. A read of the tenant's stored content succeeds after step 8, once
   any cache of unwrapped data keys has expired: its data keys now unwrap
   under the new key alone.
-- Each vault, asked again, lists no grant for the tenant's users and clients
-  given before the time on the first line of `grants-listed-at`, and every
-  grant step 9 found is recorded as revoked. A grant given since is a user's
-  new consent. Where a vault does not show when a grant was given, ask it as
-  soon as step 9's revocations end, before users consent again. The first
+- Each vault, asked again, lists for the tenant's users and clients no grant
+  at all for offboarding, and for a suspected exposure no grant given before
+  the time on the first line of `grants-listed-at`; every grant step 9 found
+  is recorded as revoked. For an exposure, a grant given since is a user's
+  new consent; a tenant that is leaving keeps no grant. Where a vault does
+  not show when a grant was given, ask it as soon as step 9's revocations
+  end, before users consent again. The first
   command prints how many grants step 9 found; if it prints 0, check in each
   vault's own console that it held none. The second prints each grant found
   but not recorded as revoked, so it must print nothing:
