@@ -118,17 +118,25 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The last of a log, for a failure message.
+/// The last of a log, for a failure message. Envoy logs the headers it was sent, so the log
+/// may hold bytes that are not text: they are shown as replacement characters and not lost.
 fn tail(path: &Path) -> String {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    let start = text.len().saturating_sub(12 * 1024);
-    let start = (start..=text.len())
-        .find(|at| text.is_char_boundary(*at))
-        .unwrap_or(text.len());
-    text[start..].to_owned()
+    let bytes = fs::read(path).unwrap_or_default();
+    let start = bytes.len().saturating_sub(12 * 1024);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
 // ---- The configuration ---------------------------------------------------------------------
+
+/// How the `ext_authz` filter writes a request's headers into its Check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderForm {
+    /// `headers`: one text value for each name. It is what the filter does unless told
+    /// otherwise.
+    Joined,
+    /// `header_map`: every header line, its value as bytes (`encode_raw_headers: true`).
+    Raw,
+}
 
 /// Where everything is, for the configuration.
 struct Wiring<'a> {
@@ -136,6 +144,7 @@ struct Wiring<'a> {
     backend: u16,
     gate: u16,
     dir: &'a Path,
+    form: HeaderForm,
 }
 
 /// A cluster that reaches the server over HTTP/2 and mutual TLS 1.3, and accepts only the
@@ -214,6 +223,7 @@ fn envoy_config(wiring: &Wiring<'_>) -> String {
                       failure_mode_allow: false
                       status_on_error: {{code: ServiceUnavailable}}
                       include_peer_certificate: true
+                      encode_raw_headers: {raw}
                       grpc_service:
                         envoy_grpc: {{cluster_name: authorize}}
                         timeout: 5s
@@ -255,6 +265,7 @@ fn envoy_config(wiring: &Wiring<'_>) -> String {
 {authorize}{process}"#,
         listen = wiring.listen,
         backend = wiring.backend,
+        raw = wiring.form == HeaderForm::Raw,
         authorize = gate_cluster("authorize", wiring),
         process = gate_cluster("process", wiring),
     )
@@ -545,6 +556,28 @@ impl Rig {
         backend_delay: Duration,
         tune: impl FnOnce(&mut ShellConfig),
     ) -> Self {
+        Self::assemble(
+            scenario,
+            backend_answers,
+            backend_delay,
+            tune,
+            HeaderForm::Joined,
+        )
+        .await
+    }
+
+    /// A rig whose Envoy writes the headers of its Checks in `form`.
+    async fn start_form(scenario: Scenario, backend_answers: &[u8], form: HeaderForm) -> Self {
+        Self::assemble(scenario, backend_answers, Duration::ZERO, |_| {}, form).await
+    }
+
+    async fn assemble(
+        scenario: Scenario,
+        backend_answers: &[u8],
+        backend_delay: Duration,
+        tune: impl FnOnce(&mut ShellConfig),
+        form: HeaderForm,
+    ) -> Self {
         // Envoy reads the clock of the machine, so the certificates are issued by it.
         let server = Server::start_tuned(Pki::at(real_now()), scenario, tune).await;
         let backend = Backend::start(backend_answers.to_vec(), backend_delay).await;
@@ -569,6 +602,7 @@ impl Rig {
             backend: backend.addr.port(),
             gate: server.addr.port(),
             dir: path,
+            form,
         };
         let binary = staged_envoy(path);
         let envoy = Envoy::start(&binary, path, &envoy_config(&wiring), listen).await;
@@ -967,4 +1001,144 @@ async fn a_server_at_capacity_turns_a_call_away_with_a_429_and_a_retry_delay() {
     assert_eq!(second.header("retry-after"), Some("1"), "{second:?}");
     let seen = rig.backend.take();
     assert_eq!(seen.len(), 1, "only the first call reached the backend");
+}
+
+// ---- The two forms of a Check's headers ----------------------------------------------------------
+//
+// `ext_authz` writes a request's headers into its Check in one of two ways, and `ext_proc`
+// always sends them as bytes. These tests pin what stock Envoy does with each, because the
+// difference is between what the server decides on and what the backend is sent.
+
+/// Sends a governed call that carries [`PROBE`] as `lines`, one header line each. Returns the
+/// reply, what each Check was shown under that name, and what the backend was sent under it.
+async fn probe(rig: &Rig, lines: &[&[u8]]) -> (Reply, Vec<Vec<String>>, Vec<Vec<u8>>) {
+    let mut call = request("POST", "/mcp", FORGED, CLIENT_BODY);
+    for line in lines {
+        call.headers_mut()
+            .append(PROBE, http::HeaderValue::from_bytes(line).unwrap());
+    }
+    let reply = rig.send(call).await;
+    let sent = rig
+        .backend
+        .take()
+        .iter()
+        .flat_map(|seen| seen.values(PROBE))
+        .map(<[u8]>::to_vec)
+        .collect();
+    let shown = std::mem::take(&mut rig.server.log.lock().unwrap().probes);
+    (reply, shown, sent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Envoy executable; see the module documentation"]
+async fn a_governed_call_goes_through_with_raw_headers_as_it_does_without() {
+    let rig = Rig::start_form(Scenario::new(), BACKEND_BODY, HeaderForm::Raw).await;
+    let reply = rig.governed(CLIENT_BODY).await;
+    assert_delivered(&reply, RELEASED_BODY);
+
+    let seen = rig.backend.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_governed(&seen[0], CANONICAL_BODY);
+    rig.server
+        .eventually("no request is left in flight", |_| {
+            rig.server.shell.pending() == 0
+        })
+        .await;
+    let record = rig.server.log.lock().unwrap();
+    assert_eq!(record.engine_bodies, [CLIENT_BODY.to_vec()]);
+    assert_eq!(record.order, ["engine", "intent", "exchange", "inspect"]);
+    assert_eq!(record.inspections, [(200, BACKEND_BODY.to_vec())]);
+    assert!(record.settled.is_empty(), "a clean call owes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Envoy executable; see the module documentation"]
+async fn a_repeated_header_reaches_the_check_joined_by_default_and_apart_when_raw() {
+    let lines: [&[u8]; 2] = [b"one", b"two"];
+
+    // By default the Check has one value for the name, the lines joined by a comma. The
+    // backend is sent two lines, and a single line `one,two` would have looked the same to
+    // the server.
+    let rig = Rig::start_form(Scenario::new(), BACKEND_BODY, HeaderForm::Joined).await;
+    let (reply, shown, sent) = probe(&rig, &lines).await;
+    assert_delivered(&reply, RELEASED_BODY);
+    assert_eq!(shown, [vec!["one,two".to_owned()]]);
+    assert_eq!(sent, lines);
+
+    // Raw, the Check has the two lines the backend is sent.
+    let rig = Rig::start_form(Scenario::new(), BACKEND_BODY, HeaderForm::Raw).await;
+    let (reply, shown, sent) = probe(&rig, &lines).await;
+    assert_delivered(&reply, RELEASED_BODY);
+    assert_eq!(shown, [vec!["one".to_owned(), "two".to_owned()]]);
+    assert_eq!(sent, lines);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Envoy executable; see the module documentation"]
+async fn a_header_value_that_is_not_text_never_reaches_the_backend_in_either_form() {
+    // "café" in Latin-1: bytes a header value may carry, and that are not UTF-8.
+    let lines: [&[u8]; 1] = [b"caf\xe9"];
+
+    // Raw, the Check is shown the bytes, and the server refuses the call there, before it
+    // reserves anything.
+    let rig = Rig::start_form(Scenario::new(), BACKEND_BODY, HeaderForm::Raw).await;
+    let (reply, shown, sent) = probe(&rig, &lines).await;
+    assert_refused(&reply, 400, "malformed_request");
+    assert!(shown.is_empty(), "{shown:?}");
+    assert!(sent.is_empty(), "the backend was reached: {sent:?}");
+    assert_eq!(rig.server.shell.pending(), 0);
+    assert!(rig.server.log.lock().unwrap().settled.is_empty());
+
+    // By default Envoy rewrites the value for the Check, which passes on a value nobody
+    // sent, and gives the processor the bytes, which the server will not read. The stream
+    // ends in an error and Envoy fails closed with a 503 of its own. The claim was never
+    // redeemed, so what the Check reserved comes back when the claim runs out.
+    let rig = Rig::assemble(
+        Scenario::new(),
+        BACKEND_BODY,
+        Duration::ZERO,
+        |config| config.claim_ttl = Duration::from_millis(400),
+        HeaderForm::Joined,
+    )
+    .await;
+    let (reply, shown, sent) = probe(&rig, &lines).await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert!(reply.body.is_empty(), "{reply:?}");
+    assert_eq!(shown, [vec!["caf!".to_owned()]]);
+    assert!(sent.is_empty(), "the backend was reached: {sent:?}");
+    rig.server
+        .eventually("the reservation was given back", |record| {
+            record.settled.len() == 1
+        })
+        .await;
+    assert_eq!(rig.server.shell.pending(), 0);
+    let record = rig.server.log.lock().unwrap();
+    assert!(record.engine_bodies.is_empty(), "the Engine was asked");
+    assert_eq!((record.intents, record.exchanges), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Envoy executable; see the module documentation"]
+async fn a_call_with_two_credentials_is_refused_whichever_way_the_check_is_written() {
+    // Envoy joins the lines of this one name into a single value by itself, so in neither
+    // form is the server shown two headers: it is shown one value with a comma in it, which
+    // is no token. That two headers are no credential either is pinned without Envoy, by
+    // `a_credential_is_read_from_one_header_and_never_from_an_alias`.
+    for form in [HeaderForm::Joined, HeaderForm::Raw] {
+        let rig = Rig::start_form(Scenario::new(), BACKEND_BODY, form).await;
+        // `request` sends the caller's credential. This is a second line of the same name.
+        let second = [("authorization", "Bearer second.token.s3cr3t")];
+        let reply = rig
+            .send(request("POST", "/mcp", &second, CLIENT_BODY))
+            .await;
+        assert_refused(&reply, 401, "invalid_token");
+        assert!(
+            !String::from_utf8_lossy(&reply.body).contains("second.token"),
+            "{form:?}"
+        );
+        nothing_reached_the_backend(&rig);
+        let record = rig.server.log.lock().unwrap();
+        assert!(record.engine_bodies.is_empty(), "{form:?}");
+        assert_eq!((record.intents, record.exchanges), (0, 0), "{form:?}");
+    }
 }

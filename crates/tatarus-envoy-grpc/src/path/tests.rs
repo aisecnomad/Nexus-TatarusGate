@@ -44,6 +44,8 @@ const BACKEND_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":"raw
 const RELEASED_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":"inspected"}}"#;
 /// The credential the Token Service mints.
 const MINTED: &str = "backend-credential-d34db33f";
+/// A header a test sends to see how it arrives. The server neither reads nor strips it.
+const PROBE: &str = "x-probe";
 /// The delegation token the caller presented.
 const CLIENT_TOKEN: &str = "client.token.s3cr3t";
 
@@ -125,6 +127,8 @@ struct Record {
     inspection_debug: Vec<String>,
     settled: Vec<Settled>,
     settle_attempts: usize,
+    /// For each Check that carried [`PROBE`], its values as the Check gave them, in order.
+    probes: Vec<Vec<String>>,
 }
 
 /// A debt that was taken.
@@ -318,6 +322,15 @@ impl Assembly for Scenario {
     type Exchange = Minter;
 
     fn identify(&self, request: &AuthzRequest) -> Result<Identified, Refusal> {
+        let probes: Vec<String> = request
+            .headers()
+            .iter()
+            .filter(|(name, _)| *name == PROBE)
+            .map(|(_, value)| value.to_owned())
+            .collect();
+        if !probes.is_empty() {
+            self.log.lock().unwrap().probes.push(probes);
+        }
         if let Err(reason) = self.identity {
             return Err(Refusal::new(reason, Stage::Authenticate).with_trace(trace()));
         }

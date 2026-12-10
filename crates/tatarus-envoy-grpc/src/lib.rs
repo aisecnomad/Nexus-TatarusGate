@@ -88,8 +88,9 @@
 //!   a backend. They need the binary: set `TATARUS_ENVOY_BIN` and run
 //!   `cargo test -p tatarus-envoy-grpc --lib envoy_live -- --ignored`.
 //!
-//! Running the live Envoy found three things the specification and the unit tests could not,
-//! each now handled and tested:
+//! Running the live Envoy found four things the specification and the unit tests could not.
+//! The first three are handled in the server. The fourth is a setting of the filter, and
+//! both of its values are tested:
 //!
 //! - Envoy sends the local reply of an `ext_authz` denial through `ext_proc` (the echo above).
 //! - Envoy's `ext_authz` client reads a denial's header values from `value` and ignores
@@ -99,6 +100,13 @@
 //!   `mutation_rules.disallow_is_error` (which the audit requires) that is a `503` for the whole
 //!   call. The names to remove are those the stream shows, since the Check's answer had Envoy
 //!   remove the others, so a client that sends `x-envoy-` headers is stripped and served.
+//! - Envoy's `ext_authz` writes a Check's headers in one of two forms, and by default it is
+//!   not the form the backend is sent. Each name has one text value: lines of one name are
+//!   joined by a comma, and a value that is not text is rewritten. With
+//!   `encode_raw_headers: true` the Check carries every line as bytes. The server reads
+//!   either. A governed route should set the raw form, so that what is decided on is what is
+//!   sent. In the default form a header value that is not text passes the Check altered and
+//!   is refused on the stream, which the caller sees as Envoy's own `503`.
 //!
 //! The live tests also confirm what the design depends on: `protocol_config` is populated;
 //! a header mutation with a body replacement and its `content-length` is applied; an
