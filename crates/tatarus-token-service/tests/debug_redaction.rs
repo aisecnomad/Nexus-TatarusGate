@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 
 use http::Method;
 use rustls_pki_types::CertificateDer;
-use support::{Phase1World, T0, cnf_for, pod, service_root, spiffe, tls_peer};
+use support::{Phase1World, T0, cnf_for, forwarded_actor, pod, service_root, spiffe, tls_peer};
 use tatarus_core::{BackendName, ScopeName};
 use tatarus_token_service::{
     ExchangeCaller, ExchangeRequest, ForwardedProof, RenewalRequest, RevocationSet,
@@ -88,7 +88,7 @@ fn what_nests_a_proof_hides_it_too() {
         &spiffe("tatarus-system", "gateway-egress"),
         &pod(91),
     );
-    let actor = tls_peer(
+    let actor = forwarded_actor(
         &world.transport_ca,
         &spiffe("finance", "specialist-agent"),
         &pod(2),

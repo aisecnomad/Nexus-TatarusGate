@@ -27,7 +27,9 @@ use tatarus_crypto::{
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ReplayError, ReplayStore, sign as sign_exchange_proof,
 };
-use tatarus_net::{IdentitySource, WorkloadIdentity};
+use tatarus_net::{
+    ExpectedServer, IdentitySource, ServerTlsPolicy, WorkloadIdentity, client_config, server_config,
+};
 use tatarus_registry::StateIsolation;
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
@@ -80,37 +82,49 @@ fn cnf_for(tag: &[u8]) -> Confirmation {
     Confirmation::SvidThumbprint(sha256(tag))
 }
 
-fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
-    use std::sync::Arc;
-    use tatarus_core::ManualClock;
-    use tatarus_net::{
-        ExpectedServer, IdentitySource, ServerTlsPolicy, WorkloadIdentity, client_config,
-        server_config,
-    };
+/// A certificate for `id` on `pod`, issued by `ca`.
+fn issue(
+    ca: &tatarus_devpki::DevCa,
+    id: &SpiffeId,
+    pod: Option<&PodUid>,
+) -> tatarus_devpki::IssuedIdentity {
+    ca.issue_workload(id, pod, Duration::from_secs(3_600), T0)
+        .unwrap()
+}
+
+fn workload_of(
+    ca: &tatarus_devpki::DevCa,
+    issued: &tatarus_devpki::IssuedIdentity,
+) -> WorkloadIdentity {
+    WorkloadIdentity::from_pem(
+        issued.cert_chain_pem().as_bytes(),
+        issued.private_key_pem().as_bytes(),
+        ca.bundle_pem().as_bytes(),
+    )
+    .unwrap()
+}
+
+/// The peer the Token Service learns when the holder of `client` connects to it.
+fn peer_of(
+    ca: &tatarus_devpki::DevCa,
+    client: &tatarus_devpki::IssuedIdentity,
+) -> tatarus_net::PeerIdentity {
     let domain = TrustDomain::parse(DOMAIN).unwrap();
     let clock = Arc::new(ManualClock::new(T0));
-    let source = |name: &SpiffeId, pod| {
-        let issued = ca
-            .issue_workload(name, pod, Duration::from_secs(3_600), T0)
-            .unwrap();
-        let workload = WorkloadIdentity::from_pem(
-            issued.cert_chain_pem().as_bytes(),
-            issued.private_key_pem().as_bytes(),
-            ca.bundle_pem().as_bytes(),
-        )
-        .unwrap();
-        IdentitySource::fixed(workload, clock.clone())
-    };
     let server_id = spiffe("tatarus-system", "token-service");
     let server = server_config(
-        source(&server_id, None),
+        IdentitySource::fixed(workload_of(ca, &issue(ca, &server_id, None)), clock.clone()),
         ServerTlsPolicy {
             allowed_trust_domains: BTreeSet::from([domain]),
             require_pod_uid: true,
         },
     )
     .unwrap();
-    let client = client_config(source(id, Some(pod)), ExpectedServer::Exact(server_id)).unwrap();
+    let client = client_config(
+        IdentitySource::fixed(workload_of(ca, client), clock),
+        ExpectedServer::Exact(server_id),
+    )
+    .unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -122,6 +136,31 @@ fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_
             client_result.unwrap();
             server_result.unwrap().1
         })
+}
+
+/// The actor a gateway names when it forwards the certificate `client`, read the way the service
+/// reads a forwarded chain: against its own trust anchors, for exactly this identity and pod. The
+/// actor did not connect, so it is a [`tatarus_net::ForwardedActor`] and not a peer.
+fn forwarded_of(
+    ca: &tatarus_devpki::DevCa,
+    client: &tatarus_devpki::IssuedIdentity,
+    id: &SpiffeId,
+    pod: &PodUid,
+) -> tatarus_net::ForwardedActor {
+    let service = workload_of(
+        ca,
+        &issue(ca, &spiffe("tatarus-system", "token-service"), None),
+    );
+    let chain = [CertificateDer::from(client.certificate_der().to_vec())];
+    service
+        .verify_forwarded_svid(&chain, id, pod, T0)
+        .unwrap()
+        .actor()
+        .clone()
+}
+
+fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
+    peer_of(ca, &issue(ca, id, Some(pod)))
 }
 
 fn edge_peer(world: &Phase1World) -> tatarus_net::PeerIdentity {
@@ -2063,10 +2102,18 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         .unwrap();
 
     let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000017").unwrap();
-    let actor = tls_peer(
+    // One certificate, seen two ways: as the peer of a connection the agent opens itself, and as
+    // the actor a gateway forwards. They are different types and carry the same certificate.
+    let actor_cert = issue(
         &world.transport_ca,
         &spiffe("finance", "specialist-agent"),
-        &pod,
+        Some(&pod),
+    );
+    let actor = peer_of(&world.transport_ca, &actor_cert);
+    let forwarded = forwarded_of(&world.transport_ca, &actor_cert, actor.spiffe_id(), &pod);
+    assert_eq!(
+        forwarded.certificate_thumbprint(),
+        actor.certificate_thumbprint()
     );
     let gateway_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000018").unwrap();
     let gateway = tls_peer(
@@ -2106,7 +2153,7 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         subject_token: token.to_owned(),
         caller: ExchangeCaller::Gateway {
             peer: peer.clone(),
-            actor: actor.clone(),
+            actor: forwarded.clone(),
         },
         target_backend: target.clone(),
         requested_scopes: BTreeSet::from([scope.clone()]),
@@ -2329,7 +2376,13 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         PrivatePkcs8KeyDer::from_pem_slice(actor_issued.private_key_pem().as_bytes()).unwrap();
     let actor_signer =
         SigningKey::from_pkcs8(SignatureAlgorithm::Es256, actor_pkcs8.secret_pkcs8_der()).unwrap();
-    let actor_peer = tls_peer(&world.transport_ca, &actor_spiffe, &actor_pod);
+    // The actor is read from the chain it is proved by, as the service's adapter reads it.
+    let actor = forwarded_of(
+        &world.transport_ca,
+        &actor_issued,
+        &actor_spiffe,
+        &actor_pod,
+    );
 
     let gateway_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000082").unwrap();
     let gateway_peer = tls_peer(
@@ -2362,7 +2415,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
                 session_ends_at: Some(SESSION_END),
                 entry_agent: name.clone(),
                 agent_pod_uid: actor_pod,
-                agent_cnf: Confirmation::SvidThumbprint(*actor_peer.certificate_thumbprint()),
+                agent_cnf: Confirmation::SvidThumbprint(*actor.certificate_thumbprint()),
                 target_backend: name,
                 target_tool: None,
                 requested_scopes: BTreeSet::from([invoke]),
@@ -2390,7 +2443,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         subject_token: ha_root.compact_jws.clone(),
         caller: ExchangeCaller::GatewayWithProof {
             peer: gateway_peer.clone(),
-            actor: actor_peer.clone(),
+            actor: actor.clone(),
             proof: ForwardedProof {
                 chain: vec![actor_leaf],
                 compact_proof,

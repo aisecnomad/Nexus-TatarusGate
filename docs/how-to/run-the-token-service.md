@@ -188,6 +188,19 @@ The caller is whoever the mutual TLS handshake proves. Nothing in a header or
 body names the caller, and any header that claims an identity is dropped. A
 caller the catalog does not list gets `route_forbidden` before its body is read.
 
+A forwarding gateway may name the agent it exchanges for in the body (`actor`:
+the SPIFFE ID, the pod and the agent's certificate chain, leaf first). The name
+is a claim to be matched and never the identity: the service checks the chain
+against its own trust bundle for exactly that identity and pod, and holds the
+result as a forwarded actor, which is a different type from the connection's
+peer. Only a registered forwarding gateway may send one. Any other caller that
+names an actor is refused, with `route_forbidden` when the chain is good and
+`unauthenticated` when it is not, and is never served as itself. The chain must
+hold every certificate from the agent's leaf up to a root of the
+bundle, so a deployment whose SPIRE server signs through an intermediate that
+the bundle does not hold has to send the intermediate too
+([TD17](../kernel/known-limits.md#tatarus-tokend)).
+
 ## When it refuses
 
 A refusal is a JSON object with a fixed set of members and no free text:
@@ -202,6 +215,7 @@ reason says where to look.
 | `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. |
 | `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). No mint in this process carries an approval today ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
 | `proof_required` | 401 | The caller must send the agent's own proof and the certificate chain, or `replay` is `"none"` |
+| `unauthenticated` | 401 | A forwarded actor's chain does not verify for the identity and pod the gateway named: another certificate, an expired one, another trust domain, or a leaf sent without the intermediate that signed it ([TD17](../kernel/known-limits.md#tatarus-tokend)) |
 | `revoked` | 401 | A subject, tree, workload, pod, backend or tool is on the revocation list |
 | `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. An intent that names an approval is refused here too, because the service binds no approval at the mint and this process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
 | `unsupported_operation` | 403 | A federated root with no provider configured, or an operation-bound token that is renewed |

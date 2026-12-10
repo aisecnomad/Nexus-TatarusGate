@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 
 use http::{Method, StatusCode};
 use serde_json::Value;
-use tatarus_core::{Clock, Namespace, Reason, Subject, UnixMillis, UserHandle};
+use tatarus_core::{Clock, Namespace, Reason, Stage, Subject, UnixMillis, UserHandle};
 use tatarus_crypto::{b64_encode, sha256};
 use tatarus_token_service::{ADVISORY_LABEL_MAX, RevocationSelector, valid_advisory_label};
 use tatarus_tokend::REFUSAL_LINES_PER_WINDOW;
@@ -541,6 +541,60 @@ async fn a_forwarded_actor_is_the_one_its_own_certificate_chain_proves() {
 
     // Only the root and the first exchange minted.
     assert_eq!(h.records().len(), 2);
+}
+
+/// A call has one caller. With no actor in the body, the caller is the peer of the connection.
+/// With one, it is the actor a forwarding gateway shows a chain for, and only a gateway may say
+/// so. A body that names an actor does not fall back to serving its sender as itself: the
+/// forwarded actor is a different type from the connection's peer (`tatarus_net::ForwardedActor`),
+/// so `ExchangeCaller::Direct` cannot be built from it, and the endpoint refuses the sender.
+#[tokio::test]
+async fn a_body_that_names_an_actor_is_never_served_as_a_direct_call() {
+    let world = World::start().await;
+    let root = world.root().await;
+    let h = &world.harness;
+    assert_eq!(h.records().len(), 1);
+
+    // The control: the same agent with the same token and target, naming nobody, is served as
+    // itself.
+    let (status, body) = h
+        .post(
+            &world.specialist,
+            EXCHANGE_PATH,
+            &exchange_body(root.access_token.clone(), None),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let served: TokenResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        served.cnf,
+        ConfirmationBody::X5tS256(world.specialist.thumbprint)
+    );
+    assert_eq!(h.records().len(), 2);
+
+    // Naming itself, naming another registered agent and naming a workload the catalog does not
+    // know are all refused. Each chain is a good one: the refusal is that the sender is no
+    // gateway, not that the chain failed.
+    let planner = h.workload(&spiffe("finance", "planner-agent"), pod(5));
+    for (who, named) in [
+        ("itself", &world.specialist),
+        ("another agent", &planner),
+        ("a stranger", &world.stranger),
+    ] {
+        let (status, body) = h
+            .post(
+                &world.specialist,
+                EXCHANGE_PATH,
+                &exchange_body(root.access_token.clone(), Some(world.actor_for(named))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "naming {who}");
+        let refused = refusal(&body);
+        assert_eq!(refused.reason, Reason::RouteForbidden, "naming {who}");
+        assert_eq!(refused.stage, Stage::Admit, "naming {who}");
+        assert_fixed_refusal(&body);
+    }
+    assert_eq!(h.records().len(), 2, "a refused call minted a token");
 }
 
 #[tokio::test]

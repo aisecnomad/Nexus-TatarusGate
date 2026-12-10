@@ -47,7 +47,7 @@ use tatarus_idp_session::{
     Ceiling, Expectation, Introspector, MAX_LIVE_TREES, Refusal as SessionRefusal, Session,
     SessionIdentity, SessionKey, SessionPolicy, TreeRevocationSink, check_session, retry_ending,
 };
-use tatarus_net::{IdentitySource, PeerIdentity};
+use tatarus_net::{ForwardedActor, IdentitySource, PeerIdentity};
 use tatarus_registry::StateIsolation;
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
@@ -617,28 +617,71 @@ pub enum ExchangeCaller {
     Gateway {
         /// Current mTLS peer of the forwarding gateway whose egress certificate binds the child.
         peer: PeerIdentity,
-        /// Upstream actor identity verified by the gateway.
-        actor: PeerIdentity,
+        /// The upstream actor: a chain the adapter checked against the service's own trust
+        /// anchors for the identity and pod the gateway named. It did not connect and signed no
+        /// handshake, so it is a [`ForwardedActor`] and cannot be passed as [`ExchangeCaller::Direct`].
+        actor: ForwardedActor,
     },
     /// A registered forwarding gateway presents a request-bound, replay-protected actor SVID proof
     /// while binding the child `cnf` to its own egress certificate (`ActorProof::AgentProven`, `ADR 0006`).
     GatewayWithProof {
         /// Current mTLS peer of the forwarding gateway whose egress certificate binds the child.
         peer: PeerIdentity,
-        /// Upstream actor workload & pod identity proved by `proof`.
-        actor: PeerIdentity,
+        /// Upstream actor workload and pod, checked as for [`ExchangeCaller::Gateway`]; `proof`
+        /// shows that it holds the key.
+        actor: ForwardedActor,
         /// Request-bound SVID proof verified against [`tatarus_exchange_proof`].
         proof: ForwardedProof,
     },
 }
 
-fn peer_pod(peer: &PeerIdentity, now: UnixMillis) -> Result<&PodUid, MintError> {
-    if now < peer.not_before() || peer.is_expired_at(now) {
+/// What an exchange reads of the certificate of a workload it acts through or for: its name, its
+/// pod, its thumbprint and its validity period.
+///
+/// The connection's peer and a forwarded actor are both read through this and only through this.
+/// They stay different types wherever the caller is described ([`ExchangeCaller`]), so nothing
+/// here can turn the one into the other.
+#[derive(Clone, Copy)]
+struct Certificate<'a> {
+    spiffe_id: &'a SpiffeId,
+    pod_uid: Option<&'a PodUid>,
+    thumbprint: &'a Sha256Digest,
+    not_before: UnixMillis,
+    not_after: UnixMillis,
+}
+
+impl<'a> From<&'a PeerIdentity> for Certificate<'a> {
+    fn from(peer: &'a PeerIdentity) -> Self {
+        Self {
+            spiffe_id: peer.spiffe_id(),
+            pod_uid: peer.pod_uid(),
+            thumbprint: peer.certificate_thumbprint(),
+            not_before: peer.not_before(),
+            not_after: peer.not_after(),
+        }
+    }
+}
+
+impl<'a> From<&'a ForwardedActor> for Certificate<'a> {
+    fn from(actor: &'a ForwardedActor) -> Self {
+        Self {
+            spiffe_id: actor.spiffe_id(),
+            pod_uid: Some(actor.pod_uid()),
+            thumbprint: actor.certificate_thumbprint(),
+            not_before: actor.not_before(),
+            not_after: actor.not_after(),
+        }
+    }
+}
+
+fn peer_pod<'a>(who: impl Into<Certificate<'a>>, now: UnixMillis) -> Result<&'a PodUid, MintError> {
+    let who = who.into();
+    if now < who.not_before || now > who.not_after {
         return Err(MintError::InvalidParameter(
             "peer certificate is outside its validity period",
         ));
     }
-    peer.pod_uid().ok_or(MintError::InvalidParameter(
+    who.pod_uid.ok_or(MintError::InvalidParameter(
         "peer certificate must identify its pod",
     ))
 }
@@ -2938,8 +2981,10 @@ impl TokenService {
         )?;
         let parent = verified_parent.claims();
 
-        let (egress_peer, actor_peer, forwarder, mut actor_proof) = match &req.caller {
-            ExchangeCaller::Direct(peer) => (peer, peer, None, ActorProof::AgentProven),
+        let (egress_peer, actor_cert, forwarder, mut actor_proof) = match &req.caller {
+            ExchangeCaller::Direct(peer) => {
+                (peer, Certificate::from(peer), None, ActorProof::AgentProven)
+            }
             ExchangeCaller::Gateway { peer, actor } => {
                 let gateway_pod = peer_pod(peer, now)?;
                 revocations.check_transport_peer(peer, gateway_pod)?;
@@ -2950,7 +2995,7 @@ impl TokenService {
                 }
                 (
                     peer,
-                    actor,
+                    Certificate::from(actor),
                     Some((peer.spiffe_id().clone(), gateway_pod.clone())),
                     ActorProof::EndpointVouched,
                 )
@@ -2992,15 +3037,15 @@ impl TokenService {
                     .map_err(|e| MintError::InvalidActorProof(e.to_string()))?;
                 (
                     peer,
-                    actor,
+                    Certificate::from(actor),
                     Some((peer.spiffe_id().clone(), gateway_pod.clone())),
                     ActorProof::AgentProven,
                 )
             }
         };
 
-        let actor_spiffe = actor_peer.spiffe_id();
-        let actor_pod = peer_pod(actor_peer, now)?;
+        let actor_spiffe = actor_cert.spiffe_id;
+        let actor_pod = peer_pod(actor_cert, now)?;
         let _egress_pod = peer_pod(egress_peer, now)?;
 
         // Non-agentic backends and edge initiators may NEVER exchange downstream tokens (`DEL-080`).
@@ -3044,7 +3089,7 @@ impl TokenService {
         if parent_meta.forwarder.is_none()
             && &parent_meta.actor_spiffe == actor_spiffe
             && (actor_pod != &parent.pod_uid
-                || Confirmation::SvidThumbprint(*actor_peer.certificate_thumbprint()) != parent.cnf)
+                || Confirmation::SvidThumbprint(*actor_cert.thumbprint) != parent.cnf)
         {
             return Err(MintError::InvalidSubjectToken(
                 ResourceVerifyError::SenderConstraintMismatch,
@@ -4085,6 +4130,64 @@ mod intent_store_tests {
         assert_eq!(
             on_record.map(|held| held.intent.call_deadline),
             Some(deadline)
+        );
+    }
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+
+    const FIRST: UnixMillis = UnixMillis(1_800_000_000_000);
+    const LAST: UnixMillis = UnixMillis(1_800_000_030_000);
+    const MILLISECOND: Duration = Duration::from_millis(1);
+
+    const OUTSIDE: MintError =
+        MintError::InvalidParameter("peer certificate is outside its validity period");
+
+    fn spiffe() -> SpiffeId {
+        SpiffeId::parse("spiffe://dev.example/ns/finance/sa/agent")
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn pod() -> PodUid {
+        PodUid::parse("pod-00000000-0000-4000-8000-000000000017")
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn certificate<'a>(
+        spiffe_id: &'a SpiffeId,
+        pod_uid: Option<&'a PodUid>,
+        thumbprint: &'a Sha256Digest,
+    ) -> Certificate<'a> {
+        Certificate {
+            spiffe_id,
+            pod_uid,
+            thumbprint,
+            not_before: FIRST,
+            not_after: LAST,
+        }
+    }
+
+    #[test]
+    fn a_certificate_serves_from_its_first_instant_to_its_last_and_not_outside() {
+        let (id, pod, thumbprint) = (spiffe(), pod(), Sha256Digest::from_bytes([7; 32]));
+        let cert = certificate(&id, Some(&pod), &thumbprint);
+        assert_eq!(peer_pod(cert, FIRST.minus(MILLISECOND)), Err(OUTSIDE));
+        assert_eq!(peer_pod(cert, FIRST), Ok(&pod));
+        assert_eq!(peer_pod(cert, LAST), Ok(&pod));
+        assert_eq!(peer_pod(cert, LAST.plus(MILLISECOND)), Err(OUTSIDE));
+    }
+
+    #[test]
+    fn a_certificate_that_names_no_pod_is_refused_inside_its_period() {
+        let (id, thumbprint) = (spiffe(), Sha256Digest::from_bytes([7; 32]));
+        let cert = certificate(&id, None, &thumbprint);
+        assert_eq!(
+            peer_pod(cert, FIRST),
+            Err(MintError::InvalidParameter(
+                "peer certificate must identify its pod"
+            ))
         );
     }
 }

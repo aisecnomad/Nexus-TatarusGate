@@ -583,12 +583,15 @@ impl TokenEndpoint {
             .current()
             .verify_forwarded_svid(&chain, &actor.spiffe_id, &actor.pod_uid, now)
             .map_err(|_| Failure::BadActor)?;
-        let actor_peer = proven.peer().clone();
+        // The actor did not connect: it is a name a gateway sent with a chain that checks out,
+        // held as a `ForwardedActor`. That type is not accepted where a connection's peer is
+        // (`ExchangeCaller::Direct`), so no body can make its sender into somebody else.
+        let forwarded = proven.actor().clone();
         match &actor.proof {
             None => Ok((
                 ExchangeCaller::Gateway {
                     peer: peer.clone(),
-                    actor: actor_peer,
+                    actor: forwarded,
                 },
                 false,
             )),
@@ -605,7 +608,7 @@ impl TokenEndpoint {
                 Ok((
                     ExchangeCaller::GatewayWithProof {
                         peer: peer.clone(),
-                        actor: actor_peer,
+                        actor: forwarded,
                         proof: ForwardedProof {
                             chain,
                             compact_proof: proof.compact_proof.clone(),
