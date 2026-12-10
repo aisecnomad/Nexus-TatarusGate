@@ -21,12 +21,19 @@
 //! header mutations and is refused. A response with trailers and no body is
 //! ruled on by Gate 8 when its trailers come; a trailers reply cannot carry
 //! a body, so a body Gate 8 releases there is withheld.
+//!
+//! The server replaces a body with one `body` mutation, which Envoy applies
+//! only to a BUFFERED body. A full-duplex streamed body passes the
+//! conformance audit when the server holds it (`MODE-081`), but its replies
+//! are `streamed_response` mutations this server does not write: such a
+//! stream is refused before the Engine.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use bytes::Bytes;
 use common::envoy::{
@@ -37,12 +44,13 @@ use common::envoy::{
 };
 use tatarus_core::Outcome;
 use tatarus_dispatch_record::OutcomeRecord;
-use tatarus_extproc_server::GrpcLimits;
+use tatarus_envoy::config::ExtProcBodyMode;
 use tatarus_extproc_server::grpc::frame;
 use tatarus_extproc_server::proto::{
-    Mutation, ProcessingResponse, Request as EnvoyRequest, Response as EnvoyResponse,
-    TrailersResponse, response_status,
+    Mutation, ProcessingResponse, ProtocolConfiguration, Request as EnvoyRequest,
+    Response as EnvoyResponse, TrailersResponse, body_send_mode, response_status,
 };
+use tatarus_extproc_server::{GrpcLimits, RouteSettings};
 
 /// Gates 1 to 3 for one call; the tag its stream presents.
 async fn admit(harness: &Harness, envoy: &mut Client) -> String {
@@ -373,6 +381,49 @@ async fn a_body_released_in_reply_to_trailers_is_withheld_and_recorded_so() {
     assert_eq!(sorted.outcomes.len(), 1, "the sent call is recorded");
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
     assert!(sorted.outcomes[0].statement().response_withheld);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_duplex_streamed_body_is_refused_before_the_engine() {
+    let held = ExtProcBodyMode::FullDuplexStreamed {
+        server_holds_body_until_checked: true,
+    };
+    let mut route = RouteSettings::conformant(Duration::from_millis(1_600));
+    route.configured.processing_mode.request_body_mode = held;
+    route.configured.processing_mode.response_body_mode = held;
+    let harness = Harness::start(Script {
+        route_settings: Some(route),
+        ..Script::default()
+    })
+    .await;
+    let mut envoy = harness.envoy().await;
+
+    // Whether Envoy reports the mode on the stream or only the route's
+    // configuration says it, the stream is refused.
+    let reported = ProtocolConfiguration {
+        request_body_mode: body_send_mode::FULL_DUPLEX_STREAMED,
+        response_body_mode: body_send_mode::FULL_DUPLEX_STREAMED,
+        send_body_without_waiting_for_header_response: false,
+    };
+    for (calls, protocol) in [(1, Some(reported)), (2, None)] {
+        let tag = admit(&harness, &mut envoy).await;
+        let mut stream = envoy.process().await;
+        let mut headers = request_headers(&tag, "/mcp");
+        headers.protocol_config = protocol;
+        stream.send(&headers).await;
+        request_continued(stream.next().await.unwrap());
+        stream.send(&request_body(CALLER_BODY)).await;
+        assert_eq!(immediate_status(&stream.next().await.unwrap()), 403);
+        assert_eq!(stream.finish().await, 0);
+        assert!(eventually(|| harness.gateway.seen().settled.len() == calls).await);
+    }
+    {
+        let seen = harness.gateway.seen();
+        assert!(seen.bodies.is_empty(), "the ports never saw a body");
+        assert_eq!(seen.exchanges, 0);
+        assert!(seen.records.is_empty());
+    }
     harness.stop().await;
 }
 
