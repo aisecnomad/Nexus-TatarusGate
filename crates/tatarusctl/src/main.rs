@@ -334,6 +334,14 @@ async fn main() -> Result<()> {
                 signing_key(&freshness_key).context("load freshness signing key")?,
                 checkpoint.as_ref(),
             )?;
+            if let Some(repair) = authority.tail_repair() {
+                // An acknowledged kill may have been kept whole or a torn line removed;
+                // either way the operator hears of it before the journal is served.
+                eprintln!(
+                    "revocation journal tail repaired at open: {}",
+                    serde_json::to_string(&repair)?
+                );
+            }
             transport::serve(
                 &dir,
                 authority,

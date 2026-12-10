@@ -8,9 +8,12 @@
 //! authority does not hold, or the authority compacted its journal past that
 //! head), a network feed fetches the authority's signed snapshot, installs it
 //! and continues from the snapshot head; if that fails, or the snapshot would
-//! roll the feed back, the feed's proof is withdrawn at once as before. The
-//! Unix-socket drill transport has no snapshot endpoint, so there a rejected
-//! head still withdraws the proof.
+//! roll the feed back, the feed's proof is withdrawn at once as before. A
+//! network feed that refused an entry the authority serves does the same at
+//! its next reconnect ([`Replica::needs_snapshot`]) instead of asking for the
+//! same entry again and again. The Unix-socket drill transport has no
+//! snapshot endpoint, so there a rejected head still withdraws the proof and
+//! a refused entry is refused again at each reconnect.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -31,6 +34,9 @@ use crate::transport::{
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
+/// A snapshot can approach `MAX_SNAPSHOT_BYTES` (about 19.5 MiB), so its read
+/// gets longer than a pull page's.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Source<'a> {
@@ -202,7 +208,7 @@ impl Feed {
 /// the feed's proof is withdrawn: the authority has disowned this feed's head
 /// and nothing current replaces it.
 async fn resync(client: &DistributionClient, state: &RefCell<Watch>, feed: Feed) -> Result<()> {
-    let snapshot = client.snapshot(deadline(PULL_TIMEOUT)).await;
+    let snapshot = client.snapshot(deadline(SNAPSHOT_TIMEOUT)).await;
     let mut watch = state.borrow_mut();
     let installed = match snapshot {
         Ok(snapshot) => feed.replica(&mut watch).install_snapshot(&snapshot),
@@ -402,7 +408,8 @@ mod tests {
     };
     use tatarus_revocation_api::serve_distribution;
     use tatarus_revocation_state::revocation::{
-        Authority, Freshness, HARD_STALE_AT, Kill, Kind, SESSION_KILL_LIFETIME_MS,
+        Authority, EXPIRY_SAFETY_MARGIN_MS, Freshness, HARD_STALE_AT, Kill, KillAlreadyExpired,
+        Kind, SESSION_KILL_LIFETIME_MS,
     };
     use tatarus_revocation_state::signing_key_from_seed;
     use tokio::io::AsyncWriteExt;
@@ -510,6 +517,14 @@ mod tests {
             kind: Kind::Transaction,
             value: value.into(),
         }
+    }
+
+    /// Wait until the wall clock is past `at`.
+    async fn wait_until(at: u64) -> Result<()> {
+        while unix_ms()? <= at {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
     }
 
     fn kill(value: &str) -> Kill {
@@ -865,16 +880,18 @@ mod tests {
             signing_key_from_seed(&[92; 32])?,
             signing_key_from_seed(&FRESHNESS_SEED)?,
         )?;
-        let now_ms = unix_ms()?;
         authority.kill(kill("killed"))?;
-        // An expired cutoff is in the chain but not in the snapshot.
+        // An expired cutoff is in the chain but not in the snapshot. The authority
+        // refuses one already expired, so this one expires moments after it is accepted.
+        let expires_at = unix_ms()? + 300;
         authority.kill(Kill::session_cutoff(
             "drill",
             "old-user",
             "idp:okta",
             "session_revoked",
-            now_ms - SESSION_KILL_LIFETIME_MS - 1_000,
+            expires_at - SESSION_KILL_LIFETIME_MS,
         ))?;
+        wait_until(expires_at).await?;
         let head = authority.head().clone();
         let rig = Rig::start(authority).await?;
 
@@ -1020,6 +1037,95 @@ mod tests {
         assert_eq!(watch.pull.head(), &before);
         assert_eq!(watch.push.freshness(now), Freshness::Unverified);
         assert_eq!(watch.pull.freshness(now), Freshness::Unverified);
+        rig.stop().await
+    }
+
+    /// Both feeds are caught up on a tree kill; it expires and the authority compacts it
+    /// away; the same kill is submitted again. Before the fix the authority accepted it
+    /// as new and every caught-up feed refused it as a non-increasing bound, asking for
+    /// it again at every reconnect. Now the authority refuses it as already expired, and
+    /// the feeds follow the chain past the compaction.
+    #[tokio::test]
+    async fn a_kill_resubmitted_after_compaction_leaves_caught_up_feeds_following() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("kills");
+        Authority::initialize(&journal)?;
+        let key = signing_key_from_seed(&[92; 32])?;
+        let public = key.public_key();
+        let freshness_pin = signing_key_from_seed(&FRESHNESS_SEED)?.public_key();
+        let mut authority = Authority::open(
+            &journal,
+            CLUSTER,
+            key,
+            signing_key_from_seed(&FRESHNESS_SEED)?,
+        )?;
+        let tree = Kill::tree(
+            "drill",
+            "short",
+            "test-operator",
+            "drill",
+            unix_ms()? + 300 - EXPIRY_SAFETY_MARGIN_MS,
+        );
+        let until = tree
+            .effective_until_unix_ms()
+            .context("a tree kill is bounded")?;
+        authority.kill(tree.clone())?;
+        authority.kill(kill("killed"))?;
+        let caught_up = authority.head().clone();
+        let rig = Rig::start(authority).await?;
+        let state = RefCell::new(Watch::new(
+            CLUSTER,
+            public,
+            freshness_pin,
+            selector("short"),
+            None,
+            false,
+        )?);
+        follow_for(&rig.client, &state, Duration::from_secs(2)).await;
+        assert!(matches!(
+            read_network_page(&rig.client, &state).await?,
+            Page::Complete
+        ));
+        assert_eq!(state.borrow().push.head(), &caught_up);
+        assert_eq!(state.borrow().pull.head(), &caught_up);
+
+        wait_until(until).await?;
+        {
+            let mut authority = rig
+                .authority
+                .lock()
+                .map_err(|_| anyhow::anyhow!("authority poisoned"))?;
+            let report = authority.compact()?;
+            assert_eq!(report.anchor, caught_up);
+            assert_eq!((report.retained, report.dropped), (1, 1));
+            let refused = authority
+                .kill(tree)
+                .err()
+                .context("an expired kill is refused")?;
+            assert!(refused.downcast_ref::<KillAlreadyExpired>().is_some());
+            assert_eq!(authority.head(), &caught_up);
+        }
+
+        let later = rig
+            .authority
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authority poisoned"))?
+            .kill(kill("later"))?;
+        rig.updates.send_replace(());
+        follow_for(&rig.client, &state, Duration::from_secs(3)).await;
+        assert!(matches!(
+            read_network_page(&rig.client, &state).await?,
+            Page::Complete
+        ));
+        {
+            let mut watch = state.borrow_mut();
+            assert_eq!(watch.push.head().sequence, later.body.sequence);
+            assert_eq!(watch.pull.head().sequence, later.body.sequence);
+            assert!(!watch.push.needs_snapshot() && !watch.pull.needs_snapshot());
+            assert_eq!(watch.push.freshness(Instant::now()), Freshness::Fresh);
+            watch.selector = selector("later");
+            assert_eq!(watch.check(Instant::now()).0, Err(Block::Revoked));
+        }
         rig.stop().await
     }
 }

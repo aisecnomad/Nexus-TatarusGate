@@ -254,10 +254,13 @@ async fn pull_page(
     }
 }
 
-/// Serve the authority's current snapshot. It is signed at most once per
-/// cadence or head change ([`Authority::current_snapshot`]), so a burst of
-/// resyncing replicas does not cost a signing each; the journal lock is held
-/// only for the copy, and the pull permits bound the concurrency.
+/// Serve the authority's current snapshot. It is signed and encoded at most
+/// once per cadence or head change ([`Authority::current_snapshot_bytes`]),
+/// so a burst of resyncing replicas does not cost a signing or an encoding
+/// each: every response shares the held bytes, which can approach
+/// [`MAX_SNAPSHOT_BYTES`](tatarus_revocation_state::revocation::MAX_SNAPSHOT_BYTES).
+/// The journal lock is held only to take a reference, and the pull permits
+/// bound the concurrency.
 async fn snapshot(state: &Distribution, deadline: Instant) -> Response<DistributionBody> {
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         return refuse(Reason::Overloaded, Stage::Admit);
@@ -266,13 +269,14 @@ async fn snapshot(state: &Distribution, deadline: Instant) -> Response<Distribut
     let document = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let now = unix_ms().map_err(|_| ())?;
-        let snapshot = lock_authority(&authority)
-            .current_snapshot(now)
-            .map_err(|_| ())?;
-        canonical_bytes_of(&snapshot).map_err(|_| ())
+        lock_authority(&authority)
+            .current_snapshot_bytes(now)
+            .map_err(|_| ())
     });
     match timeout_at(deadline, document).await {
-        Ok(Ok(Ok(document))) => json_response(StatusCode::OK, document).map(Either::Left),
+        Ok(Ok(Ok(document))) => {
+            json_response(StatusCode::OK, Bytes::from_owner(document)).map(Either::Left)
+        }
         _ => refuse(Reason::DependencyUnavailable, Stage::VerifyTokens),
     }
 }

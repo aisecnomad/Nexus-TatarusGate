@@ -189,38 +189,41 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     let (mut authority, entry_pub, freshness_pub) =
         open_with_cap(&path, AuthorityCapacity::DEFAULT)?;
     let alice = user_selector("acme", "alice");
+    // The authority refuses a cutoff already past its lifetime, so every time here is
+    // within the last minute of the host clock.
+    let base = tatarus_revocation_state::revocation::unix_ms()? - 60_000;
 
-    // 1. Initial session cutoff at T = 5_000 ms.
+    // 1. Initial session cutoff at T = base + 5_000 ms.
     let r1 = authority.kill(Kill::session_cutoff(
         "acme",
         "alice",
         "idp:okta",
         "idp_session_revoked",
-        5_000,
+        base + 5_000,
     ))?;
     assert_eq!(r1.body.sequence, 1);
 
     let mut replica = Replica::new(CLUSTER, entry_pub.clone(), freshness_pub.clone())?;
     replica.apply_entry(&r1)?;
     let now = Instant::now();
-    let hb1 = authority.heartbeat(10_000)?;
-    replica.apply_heartbeat(&hb1, 10_000, now)?;
+    let hb1 = authority.heartbeat(base + 10_000)?;
+    replica.apply_heartbeat(&hb1, base + 10_000, now)?;
 
-    // Trees started before or exactly at cutoff (<= 5_000) are revoked.
+    // Trees started before or exactly at cutoff (<= base + 5_000) are revoked.
     assert!(
         replica
-            .view(std::slice::from_ref(&alice), Some(4_999), now)?
+            .view(std::slice::from_ref(&alice), Some(base + 4_999), now)?
             .listed
     );
     assert!(
         replica
-            .view(std::slice::from_ref(&alice), Some(5_000), now)?
+            .view(std::slice::from_ref(&alice), Some(base + 5_000), now)?
             .listed
     );
     assert_eq!(
         replica.check_with_tree_start(
             std::slice::from_ref(&alice),
-            Some(5_000),
+            Some(base + 5_000),
             Operation::ReadOnly,
             now,
         ),
@@ -243,16 +246,16 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
         Err(Block::Revoked)
     );
 
-    // Freshly re-authenticated session started strictly after cutoff (> 5_000) is NOT revoked.
+    // Freshly re-authenticated session started strictly after cutoff (> base + 5_000) is NOT revoked.
     assert!(
         !replica
-            .view(std::slice::from_ref(&alice), Some(5_001), now)?
+            .view(std::slice::from_ref(&alice), Some(base + 5_001), now)?
             .listed
     );
     assert_eq!(
         replica.check_with_tree_start(
             std::slice::from_ref(&alice),
-            Some(5_001),
+            Some(base + 5_001),
             Operation::ReadOnly,
             now,
         ),
@@ -265,30 +268,30 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
         "alice",
         "idp:okta",
         "idp_session_revoked",
-        4_500,
+        base + 4_500,
     ))?;
     assert_eq!(stale.body.sequence, 1);
 
-    // 3. Strictly newer cutoff at T = 7_000 advances the watermark monotonically.
+    // 3. Strictly newer cutoff at T = base + 7_000 advances the watermark monotonically.
     let r2 = authority.kill(Kill::session_cutoff(
         "acme",
         "alice",
         "idp:okta",
         "idp_session_revoked",
-        7_000,
+        base + 7_000,
     ))?;
     assert_eq!(r2.body.sequence, 2);
     replica.apply_entry(&r2)?;
-    let hb2 = authority.heartbeat(10_500)?;
-    replica.apply_heartbeat(&hb2, 10_500, now)?;
+    let hb2 = authority.heartbeat(base + 10_500)?;
+    replica.apply_heartbeat(&hb2, base + 10_500, now)?;
     assert!(
         replica
-            .view(std::slice::from_ref(&alice), Some(6_500), now)?
+            .view(std::slice::from_ref(&alice), Some(base + 6_500), now)?
             .listed
     );
     assert!(
         !replica
-            .view(std::slice::from_ref(&alice), Some(7_001), now)?
+            .view(std::slice::from_ref(&alice), Some(base + 7_001), now)?
             .listed
     );
 
@@ -301,13 +304,13 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     assert_eq!(r3.body.sequence, 3);
     assert_eq!(r3.body.payload.session_cutoff_unix_ms, None);
     replica.apply_entry(&r3)?;
-    let hb3 = authority.heartbeat(11_000)?;
-    replica.apply_heartbeat(&hb3, 11_000, now)?;
+    let hb3 = authority.heartbeat(base + 11_000)?;
+    replica.apply_heartbeat(&hb3, base + 11_000, now)?;
 
     // Persistent kill blocks EVEN sessions started far in the future.
     assert!(
         replica
-            .view(std::slice::from_ref(&alice), Some(9_999_999), now)?
+            .view(std::slice::from_ref(&alice), Some(base + 9_999_999), now)?
             .listed
     );
 
@@ -317,7 +320,7 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
         "alice",
         "idp:okta",
         "idp_session_revoked",
-        99_999,
+        base + 99_999,
     ))?;
     assert_eq!(no_downgrade.body.sequence, 3);
     assert_eq!(no_downgrade.body.payload.session_cutoff_unix_ms, None);
@@ -327,7 +330,13 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     let req_cutoff = KillRequest {
         cluster: CLUSTER.to_owned(),
         authority_key: entry_pub.as_bytes().try_into()?,
-        kill: Kill::session_cutoff("acme", "alice", "idp:okta", "idp_session_revoked", 8_000),
+        kill: Kill::session_cutoff(
+            "acme",
+            "alice",
+            "idp:okta",
+            "idp_session_revoked",
+            base + 8_000,
+        ),
         challenge: [0x77; 32],
     };
     let ack = authority.commit(req_cutoff.clone())?;

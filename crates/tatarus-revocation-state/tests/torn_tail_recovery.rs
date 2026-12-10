@@ -1,6 +1,7 @@
 //! What a crash in the middle of an append leaves in a signed journal, and
 //! what opening the journal does about it: one unterminated final line is
-//! removed, and anything else refuses as before, with the file untouched.
+//! removed, unless it holds a complete record, which is kept and its newline
+//! restored; anything else refuses as before, with the file untouched.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -9,7 +10,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use tatarus_crypto::SigningKey;
 use tatarus_revocation_state::receipt::{self, Decision, DecisionReceipt, Spool};
-use tatarus_revocation_state::revocation::{Authority, Head, Kill, Kind, Record, Selector};
+use tatarus_revocation_state::revocation::{
+    Authority, Head, Kill, Kind, Record, Selector, TailRepair,
+};
 use tatarus_revocation_state::signing_key_from_seed;
 
 const CLUSTER: &str = "cluster-a";
@@ -98,19 +101,44 @@ fn open_removes_a_torn_trailing_record_and_the_chain_continues_from_the_last_com
     let dir = tempfile::tempdir()?;
     let f = fixture(dir.path())?;
 
-    // Every way the second record's write can be cut, including a complete
-    // record that lacks only its newline: none of it was acknowledged.
-    for kept in 1..f.second_line.len() {
+    // Every way the second record's write can be cut short of the whole
+    // record: none of it was acknowledged, and it is removed.
+    let record_bytes = f.second_line.len() - 1;
+    for kept in 1..record_bytes {
         fs::write(
             &f.path,
             [f.first.as_slice(), &f.second_line[..kept]].concat(),
         )?;
         let mut authority = open(&f.path)?;
         assert_eq!(fs::read(&f.path)?, f.first, "{kept} bytes kept");
+        assert_eq!(
+            authority.tail_repair(),
+            Some(TailRepair::Removed {
+                bytes: u64::try_from(kept)?
+            })
+        );
         let next = authority.kill(kill("txn-2"))?;
         assert_eq!(next.body.sequence, 2, "{kept} bytes kept");
         assert_eq!(next.body.previous_hash, f.first_head.hash);
     }
+    // The whole record without its newline is kept, and the newline restored:
+    // keeping a kill that may not have been acknowledged is the safe direction.
+    fs::write(
+        &f.path,
+        [f.first.as_slice(), &f.second_line[..record_bytes]].concat(),
+    )?;
+    let mut authority = open(&f.path)?;
+    assert_eq!(fs::read(&f.path)?, f.complete);
+    assert_eq!(authority.head(), &f.second_head);
+    assert_eq!(
+        authority.tail_repair(),
+        Some(TailRepair::Restored {
+            sequence: 2,
+            replaced_bytes: 0
+        })
+    );
+    assert_eq!(authority.kill(kill("txn-2"))?.body.sequence, 2);
+    drop(authority);
 
     // A fragment after two complete records.
     fs::write(&f.path, &f.complete)?;
@@ -138,6 +166,78 @@ fn open_removes_a_torn_trailing_record_and_the_chain_continues_from_the_last_com
         Authority::repair_torn_tail(&f.path, CLUSTER, &entry_key()?.public_key(), &f.second_head)?;
     assert_eq!(repair.removed_bytes, 0);
     assert_eq!(repair.head, f.second_head);
+    Ok(())
+}
+
+#[test]
+fn one_damaged_byte_on_the_last_newline_does_not_erase_the_last_kill() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = fixture(dir.path())?;
+    let record = &f.second_line[..f.second_line.len() - 1];
+    for bit in 0..8 {
+        // Each single-bit flip of the final newline: the record still verifies, and
+        // opening keeps it and puts the newline back.
+        let damaged = [f.first.as_slice(), record, &[b'\n' ^ (1 << bit)]].concat();
+        fs::write(&f.path, &damaged)?;
+        let authority = open(&f.path)?;
+        assert_eq!(authority.head(), &f.second_head, "bit {bit}");
+        assert_eq!(
+            authority.tail_repair(),
+            Some(TailRepair::Restored {
+                sequence: 2,
+                replaced_bytes: 1
+            })
+        );
+        drop(authority);
+        assert_eq!(fs::read(&f.path)?, f.complete, "bit {bit}");
+
+        // A retained checkpoint at that record is found in it.
+        fs::write(&f.path, &damaged)?;
+        drop(Authority::open_with_checkpoint(
+            &f.path,
+            CLUSTER,
+            entry_key()?,
+            freshness_key()?,
+            Some(&f.second_head),
+        )?);
+        assert_eq!(fs::read(&f.path)?, f.complete, "bit {bit}");
+
+        // The operator's repair does the same and says so.
+        fs::write(&f.path, &damaged)?;
+        let repair = Authority::repair_torn_tail(
+            &f.path,
+            CLUSTER,
+            &entry_key()?.public_key(),
+            &f.first_head,
+        )?;
+        assert_eq!(repair.head, f.second_head);
+        assert_eq!(repair.removed_bytes, 0);
+        assert_eq!(repair.restored_sequence, Some(2));
+        assert_eq!(fs::read(&f.path)?, f.complete, "bit {bit}");
+    }
+
+    // Damage that leaves the last record unreadable cannot be told from a torn
+    // append, but a retained checkpoint at that record refuses before anything
+    // is removed.
+    let unreadable = [f.first.as_slice(), &record[..record.len() - 1], b"xx"].concat();
+    fs::write(&f.path, &unreadable)?;
+    let Err(refused) = Authority::open_with_checkpoint(
+        &f.path,
+        CLUSTER,
+        entry_key()?,
+        freshness_key()?,
+        Some(&f.second_head),
+    ) else {
+        panic!("a checkpoint in the unreadable tail was not refused");
+    };
+    // The operator's drill (`examples/local_drill.py`) looks for these words.
+    assert!(
+        refused
+            .to_string()
+            .contains("retained revocation checkpoint"),
+        "{refused:#}"
+    );
+    assert_eq!(fs::read(&f.path)?, unreadable, "the file was changed");
     Ok(())
 }
 

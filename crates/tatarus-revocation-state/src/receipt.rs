@@ -8,8 +8,11 @@ use tatarus_crypto::{HmacKey, PublicKey, Secret, SigningKey, hmac_sha256};
 use zeroize::Zeroizing;
 
 use crate::local_file;
-pub use crate::signed::{Head, Record};
-use crate::signed::{Journal, MAX_SAFE_INTEGER, Segment, replay, require_ed25519, validate_id};
+pub use crate::signed::{Head, Record, TailRepair};
+use crate::signed::{
+    Journal, MAX_SAFE_INTEGER, Segment, name_missing_checkpoint, replay, require_ed25519,
+    validate_id,
+};
 
 const DOMAIN: &str = "nexus-tatarusgate/local-decision-receipt/v1";
 const MAX_RECEIPTS: usize = 100_000;
@@ -108,7 +111,6 @@ impl Spool {
                 "invalid receipt checkpoint"
             );
         }
-        let mut checkpoint_found = checkpoint.is_none();
         let start = Head::default();
         let segment = Segment {
             domain: DOMAIN,
@@ -116,11 +118,13 @@ impl Spool {
             start: &start,
             limit: MAX_RECEIPTS,
         };
+        // The journal looks for the checkpoint before it repairs the tail.
         let journal = Journal::open(
             path,
             &segment,
             key,
             checkpoint.is_none(),
+            checkpoint,
             |record: Record<DecisionReceipt>| {
                 record.body.payload.validate()?;
                 if let Some(head) = checkpoint
@@ -130,16 +134,24 @@ impl Spool {
                         head.hash.as_deref() == Some(record.hash.as_str()),
                         "receipt journal differs from retained checkpoint"
                     );
-                    checkpoint_found = true;
                 }
                 Ok(())
             },
-        )?;
-        ensure!(
-            checkpoint_found,
-            "receipt journal does not include retained checkpoint"
-        );
+        )
+        .map_err(|error| {
+            name_missing_checkpoint(
+                error,
+                "receipt journal does not include retained checkpoint",
+            )
+        })?;
         Ok(Self(journal))
+    }
+
+    /// What opening the spool did about bytes after its last newline, if
+    /// anything: report it to the operator. See [`TailRepair`].
+    #[must_use]
+    pub fn tail_repair(&self) -> Option<TailRepair> {
+        self.0.tail_repair()
     }
 
     /// Validate, sign and durably append a receipt.

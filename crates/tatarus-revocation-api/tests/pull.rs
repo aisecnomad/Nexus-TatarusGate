@@ -376,8 +376,10 @@ async fn a_replica_the_authority_rejected_resumes_from_a_verified_snapshot() {
     let mut rig = Rig::start(3).await;
     let entry_key = signing_key_from_seed(&[11; 32]).unwrap().public_key();
     let client = rig.client(&rig.reader);
-    let now_ms = unix_ms().unwrap();
-    // A cutoff that has already expired is in the chain but not in the effective set.
+    // A cutoff that has expired is in the chain but not in the effective set. The
+    // authority refuses one already expired when it is submitted, so this one expires
+    // moments after it is accepted.
+    let expires_at = unix_ms().unwrap() + 300;
     rig.authority
         .lock()
         .unwrap()
@@ -386,9 +388,12 @@ async fn a_replica_the_authority_rejected_resumes_from_a_verified_snapshot() {
             "old-user",
             "idp:okta",
             "session_revoked",
-            now_ms - SESSION_KILL_LIFETIME_MS - 1_000,
+            expires_at - SESSION_KILL_LIFETIME_MS,
         ))
         .unwrap();
+    while unix_ms().unwrap() <= expires_at {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let authority_head = rig.authority.lock().unwrap().head().clone();
 
     // Authorization precedes the snapshot as it precedes a pull, and the body must parse.

@@ -58,3 +58,45 @@ what the reference gateway does for its own connections.
   its tree cannot mint.
 - Availability is traded for safety on purpose: a partitioned node loses
   high-impact capability within five seconds.
+
+## Amendment (2026-12-10): records only widen, a replica that refuses resyncs, and every snapshot fits its readers
+
+- **Records for one selector only widen what is in force.** Replay on the
+  authority and on every replica keeps the later bound, or the later session
+  cutoff, of the statement it holds and of a later record, and a persistent
+  kill absorbs either; it no longer refuses a record that does not extend
+  the statement. The authority still answers a kill that a record in force
+  covers with that record, and now refuses a bounded kill whose bound is
+  not after its own clock (`KillAlreadyExpired`). Before, a kill submitted
+  again after compaction had dropped its expired record was committed as
+  new, and every replica that held the old record refused it at every
+  reconnect.
+- **A replica that refuses an entry asks for a snapshot.**
+  `Replica::needs_snapshot` is true after a refused entry, and the watcher
+  and the gateway install the authority's signed snapshot before their next
+  pull, as they already did when the authority rejected their head. A
+  replica refuses a snapshot dated more than 500 ms after its own wall
+  clock, the bound a heartbeat must meet.
+- **Compaction stops the writer if it stops part-way, and uses the
+  authority's clock.** `Authority::compact` takes no time. It refuses with
+  nothing moved when a name it needs is taken or a reader would refuse the
+  snapshot, stages the anchor and the new segment under temporary names,
+  and makes no rename that replaces a file. A failure from the first rename
+  on refuses every later kill, heartbeat and snapshot until the authority
+  is opened again. The layouts a stop can leave, including the one between
+  archiving a previous anchor and installing the new one, and how to finish
+  each are in `docs/kernel/known-limits.md` (RS4).
+- **Every snapshot the authority signs, its readers read.**
+  `MAX_SNAPSHOT_BYTES` (about 19.5 MiB) is derived from `MAX_ENTRIES`
+  records of the largest size a record can have, with margin, and the
+  parser limits match it. The authority refuses to sign a snapshot with
+  more entries or more bytes, so it never serves one, or compacts into an
+  anchor one, that a replica or its own restart would refuse.
+- **A final record whose newline was lost is kept.** On open, an
+  unterminated final line that is (or is, without its last byte) a
+  complete record that verifies and continues the chain is kept and its
+  newline restored; any other unterminated final line is removed as
+  before. A retained checkpoint is looked for before anything is cut, and
+  the repair is reported. Removing a line can still lose an acknowledged
+  record that was damaged in more than its last byte; only a retained
+  checkpoint shows that (RS11).

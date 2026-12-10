@@ -22,17 +22,31 @@
 //! signed time of its last accepted heartbeat advanced by its monotonic clock.
 //! A replica with no accepted heartbeat lets nothing expire.
 //!
+//! The authority refuses a bounded kill whose bound is already behind its own
+//! clock ([`KillAlreadyExpired`]) unless a record in force already covers it.
+//! Records for one selector only ever widen what is in force: a replica, and
+//! the authority on replay, keep the wider of the statement they hold and a
+//! later record for the same selector (see `next_effective_kill`), so a
+//! record the authority accepted after compaction dropped an expired one
+//! never stops a replica that still holds it.
+//!
 //! A signed [`Snapshot`] states the effective set at a chain head. A replica
-//! that cannot resume from its head installs one and continues from the
-//! snapshot head; the authority uses one to [`Authority::compact`] its journal
-//! into a new segment that continues the chain from the snapshot head while
-//! the previous file is archived, never deleted.
+//! that cannot resume from its head, or that refused an entry, installs one
+//! and continues from the snapshot head ([`Replica::needs_snapshot`]); it
+//! refuses a snapshot dated more than 500 ms (the clock skew it tolerates)
+//! ahead of its own clock. The authority uses one to [`Authority::compact`]
+//! its journal into a new segment that continues the chain from the snapshot
+//! head while the previous file is archived, never deleted; it dates that
+//! snapshot by its own clock. It never signs a snapshot larger than
+//! [`MAX_SNAPSHOT_BYTES`] or with more than [`MAX_ENTRIES`] entries, the
+//! bounds every reader applies.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -41,10 +55,10 @@ use tatarus_canon::{Limits, parse_as};
 use tatarus_crypto::{PublicKey, SigningKey};
 
 use crate::local_file;
-pub use crate::signed::{Head, Record, monotonic_ns};
+pub use crate::signed::{Head, Record, TailRepair, monotonic_ns};
 use crate::signed::{
-    Journal, MAX_SAFE_INTEGER, Segment, canonical, repair_torn_tail, require_ed25519, sha256,
-    validate_id, verify_signature,
+    Journal, MAX_SAFE_INTEGER, Segment, canonical, name_missing_checkpoint, repair_torn_tail,
+    require_ed25519, sha256, validate_id, verify_signature,
 };
 pub use tatarus_revocation::{Freshness, HARD_STALE_AT, Operation, RevocationView};
 
@@ -88,10 +102,39 @@ pub const SESSION_KILL_LIFETIME_MS: u64 = TREE_CEILING_MS + EXPIRY_SAFETY_MARGIN
 
 /// Maximum number of signed records returned by one pull.
 pub const PULL_PAGE_ENTRIES: usize = 64;
-/// Largest canonical snapshot a replica reads: 8 MiB.
-pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-/// Parser bounds for a snapshot of [`MAX_ENTRIES`] records.
-pub const SNAPSHOT_LIMITS: Limits = Limits::new(MAX_SNAPSHOT_BYTES, 16, 600_000);
+/// An upper bound on one canonical signed kill record, in bytes.
+///
+/// The largest record names a cluster, tenant, value, owner and reason code
+/// of 256 bytes each (the identifier limit), is an automated
+/// [`Kind::Transaction`] kill with an explicit bound, and has a sequence and
+/// a bound of sixteen digits: 1,840 bytes. `tests/snapshot_bounds.rs` builds
+/// it and pins it below this bound, which leaves about 11% of margin.
+pub const MAX_KILL_RECORD_BYTES: usize = 2_048;
+/// An upper bound on a canonical snapshot apart from its records: the
+/// domain, a 256-byte cluster, the head, the time, the key identifier and
+/// the signature (about 500 bytes; pinned by the same test).
+pub const SNAPSHOT_ENVELOPE_BYTES: usize = 1_024;
+/// Largest canonical snapshot: [`MAX_ENTRIES`] records of
+/// [`MAX_KILL_RECORD_BYTES`], the commas between them, and the envelope.
+///
+/// About 19.5 MiB. [`Authority::sign_snapshot`] refuses to produce a larger
+/// one, so that a replica and [`read_snapshot_file`] never meet a snapshot
+/// the authority signed and they cannot read.
+pub const MAX_SNAPSHOT_BYTES: usize =
+    MAX_ENTRIES * (MAX_KILL_RECORD_BYTES + 1) + SNAPSHOT_ENVELOPE_BYTES;
+/// An upper bound on the parser nodes of one record (33 for the largest;
+/// pinned by `tests/snapshot_bounds.rs`).
+const SNAPSHOT_RECORD_NODES: usize = 48;
+/// An upper bound on the parser nodes of a snapshot apart from its records
+/// (21; pinned by the same test).
+const SNAPSHOT_ENVELOPE_NODES: usize = 64;
+/// Parser bounds for a snapshot of [`MAX_ENTRIES`] records of the largest
+/// size. Records nest seven containers deep in a snapshot.
+pub const SNAPSHOT_LIMITS: Limits = Limits::new(
+    MAX_SNAPSHOT_BYTES,
+    16,
+    MAX_ENTRIES * SNAPSHOT_RECORD_NODES + SNAPSHOT_ENVELOPE_NODES,
+);
 /// How often [`Authority::current_snapshot`] re-signs the effective set by default.
 pub const DEFAULT_SNAPSHOT_CADENCE: Duration = Duration::from_secs(60);
 
@@ -456,6 +499,26 @@ impl Kill {
     }
 }
 
+/// [`Authority::kill`] refused a bounded kill whose bound the authority's
+/// clock had already passed: it would revoke nothing.
+///
+/// An earlier record that covers the request is returned instead, as for any
+/// retry; this error means there is none in force. The kill is not written,
+/// so that a retry or a redelivery after the record expired, or after
+/// compaction dropped it, does not grow the chain. Downcast an
+/// [`anyhow::Error`] from [`Authority::kill`] or [`Authority::commit`] to
+/// tell it apart from a failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "kill already expired: its bound {until_unix_ms} is not after the authority's clock {now_unix_ms}"
+)]
+pub struct KillAlreadyExpired {
+    /// The kill's bound ([`Kill::effective_until_unix_ms`]).
+    pub until_unix_ms: u64,
+    /// The authority's clock when it refused the kill.
+    pub now_unix_ms: u64,
+}
+
 fn record_covers_request(committed: &Kill, requested: &Kill) -> bool {
     committed.selector == requested.selector && committed.effective().covers(requested.effective())
 }
@@ -781,7 +844,7 @@ pub struct Authority {
     entries: Vec<Record<Kill>>,
     revoked: HashMap<Selector, SelectorState>,
     snapshot_cadence: Duration,
-    cached_snapshot: Option<Snapshot>,
+    cached_snapshot: Option<CachedSnapshot>,
 }
 
 /// Result of a verified repair of the local revocation journal.
@@ -791,6 +854,11 @@ pub struct RepairReport {
     pub head: Head,
     /// Number of bytes removed from the incomplete final line.
     pub removed_bytes: u64,
+    /// The sequence of a complete final record that lacked its newline (or
+    /// had one damaged byte in its place) and was kept, its newline
+    /// restored. Absent when there was none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_sequence: Option<u64>,
 }
 
 /// What [`Authority::compact`] did.
@@ -809,29 +877,35 @@ pub struct CompactionReport {
     pub dropped: usize,
 }
 
+/// The statement in force for a selector after a record for it is replayed.
+///
+/// A kill only ever widens what is revoked, so replay takes the wider of the
+/// two statements, whatever order the records come in: persistent over
+/// anything, the later bound of two tree kills, the later cutoff of two
+/// session cutoffs. The authority never writes a record that adds nothing
+/// to what it holds (see [`Effective::covers`]), but after compaction it no
+/// longer holds an expired statement that a replica that followed the chain
+/// still does; a later, narrower record for that selector must not stop the
+/// replica. A tree kill and a session cutoff never name the same selector
+/// (one is only valid for [`Kind::Transaction`], the other for
+/// [`Kind::User`]), so the one transition left is refused.
 fn next_effective_kill(existing: Option<Effective>, payload: &Kill) -> Result<Effective> {
     payload.validate()?;
     let incoming = payload.effective();
     match (existing, incoming) {
         (None, next) => Ok(next),
-        (Some(Effective::Persistent), _) => {
-            bail!("duplicate or downgrade kill for persistent selector in journal")
+        (Some(Effective::Persistent), _) | (Some(_), Effective::Persistent) => {
+            Ok(Effective::Persistent)
         }
-        (
-            Some(Effective::Bounded { .. } | Effective::SessionCutoff { .. }),
-            Effective::Persistent,
-        ) => Ok(Effective::Persistent),
         (Some(Effective::Bounded { until: prev }), Effective::Bounded { until: next }) => {
-            ensure!(next > prev, "non-increasing tree kill bound in journal");
-            Ok(incoming)
+            Ok(Effective::Bounded {
+                until: prev.max(next),
+            })
         }
         (
-            Some(Effective::SessionCutoff { cutoff: prev, .. }),
+            Some(previous @ Effective::SessionCutoff { cutoff: prev, .. }),
             Effective::SessionCutoff { cutoff: next, .. },
-        ) => {
-            ensure!(next > prev, "non-increasing session cutoff in journal");
-            Ok(incoming)
-        }
+        ) => Ok(if next > prev { incoming } else { previous }),
         (Some(Effective::Bounded { .. }), Effective::SessionCutoff { .. })
         | (Some(Effective::SessionCutoff { .. }), Effective::Bounded { .. }) => {
             bail!("kill changes the bound kind of a selector in journal")
@@ -950,7 +1024,9 @@ impl Authority {
         local_file::sync_parent(path)
     }
 
-    /// Verify the complete journal and truncate only an unterminated final line.
+    /// Verify the complete journal and repair only an unterminated final
+    /// line: a complete record there is kept and its newline restored,
+    /// anything else is removed (see [`TailRepair`]).
     ///
     /// The caller supplies the independently retained checkpoint, including a
     /// recorded empty head when recovering the first append. For a compacted
@@ -988,12 +1064,18 @@ impl Authority {
             start: &start,
             limit: MAX_SEGMENT_RECORDS,
         };
-        let (head, removed_bytes) = repair_torn_tail(path, &segment, key, checkpoint, |record| {
+        let (head, repair) = repair_torn_tail(path, &segment, key, checkpoint, |record| {
             verify_kill_transition(&record, &mut revoked)
         })?;
+        let (removed_bytes, restored_sequence) = match repair {
+            None => (0, None),
+            Some(TailRepair::Removed { bytes }) => (bytes, None),
+            Some(TailRepair::Restored { sequence, .. }) => (0, Some(sequence)),
+        };
         Ok(RepairReport {
             head,
             removed_bytes,
+            restored_sequence,
         })
     }
 
@@ -1088,31 +1170,39 @@ impl Authority {
             start: &base,
             limit: MAX_SEGMENT_RECORDS,
         };
-        let journal = Journal::open(path, &segment, entry_key, false, |record: Record<Kill>| {
-            let payload = &record.body.payload;
-            let existing = revoked.get(&payload.selector).map(|state| state.effective);
-            let next = next_effective_kill(existing, payload)?;
-            revoked.insert(
-                payload.selector.clone(),
-                SelectorState {
-                    effective: next,
-                    origin: payload.origin,
-                    record: RecordRef::Segment(entries.len()),
-                },
-            );
-            entries.push(record);
-            Ok(())
+        // The journal looks for the checkpoint (the anchor head or a record
+        // after it) before it repairs anything after the last newline.
+        let journal = Journal::open(
+            path,
+            &segment,
+            entry_key,
+            false,
+            checkpoint,
+            |record: Record<Kill>| {
+                let payload = &record.body.payload;
+                let existing = revoked.get(&payload.selector).copied();
+                let next = next_effective_kill(existing.map(|state| state.effective), payload)?;
+                // A record that widens nothing leaves the record in force as it is.
+                if existing.is_none_or(|state| state.effective != next) {
+                    revoked.insert(
+                        payload.selector.clone(),
+                        SelectorState {
+                            effective: next,
+                            origin: payload.origin,
+                            record: RecordRef::Segment(entries.len()),
+                        },
+                    );
+                }
+                entries.push(record);
+                Ok(())
+            },
+        )
+        .map_err(|error| {
+            name_missing_checkpoint(
+                error,
+                "journal does not include the retained revocation checkpoint",
+            )
         })?;
-        if let Some(checkpoint) = checkpoint {
-            ensure!(
-                history_contains(
-                    &base,
-                    |index| entries.get(index).map(|entry| entry.hash.clone()),
-                    checkpoint
-                ),
-                "journal does not include the retained revocation checkpoint"
-            );
-        }
         Ok(Self {
             cluster: cluster.into(),
             path: path.to_path_buf(),
@@ -1145,6 +1235,15 @@ impl Authority {
     #[must_use]
     pub fn head(&self) -> &Head {
         self.journal.head()
+    }
+
+    /// What opening the journal did about bytes after its last newline, if
+    /// anything; a caller that opens the authority reports it to the
+    /// operator. A [`TailRepair::Restored`] record was kept whole; a
+    /// [`TailRepair::Removed`] line was not a complete record.
+    #[must_use]
+    pub fn tail_repair(&self) -> Option<TailRepair> {
+        self.journal.tail_repair()
     }
 
     /// Count the entries in force by class when the authority's clock reads `now_unix_ms`.
@@ -1234,7 +1333,9 @@ impl Authority {
     /// Commit a revocation statement, enforcing V22 quotas and V23 monotonic cutoff rules.
     ///
     /// Returns the existing commit idempotently when the selector is already persistently
-    /// revoked or already covered by an equal or newer bound.
+    /// revoked or already covered by an equal or newer bound. Refuses, with
+    /// [`KillAlreadyExpired`], a bounded kill that nothing covers and whose bound the
+    /// authority's clock has already passed.
     pub fn kill(&mut self, kill: Kill) -> Result<Record<Kill>> {
         self.commit_entry(kill, false).map(|(record, _)| record)
     }
@@ -1249,6 +1350,15 @@ impl Authority {
             return Ok((self.record_at(state.record)?, None));
         }
         let now = unix_ms()?;
+        if let Some(until_unix_ms) = kill.effective_until_unix_ms()
+            && until_unix_ms <= now
+        {
+            return Err(KillAlreadyExpired {
+                until_unix_ms,
+                now_unix_ms: now,
+            }
+            .into());
+        }
         self.check_admission(&kill, now)?;
         let next_effective = next_effective_kill(existing.map(|state| state.effective), &kill)?;
         let (record, committed_at) = self.journal.append_with_timing(kill, measure)?;
@@ -1409,7 +1519,19 @@ impl Authority {
     }
 
     /// Sign a snapshot of the entries in force at `now_unix_ms` at the current head.
+    ///
+    /// Refuses to produce a snapshot that [`Snapshot::verify`] or
+    /// [`read_snapshot_file`] would refuse: more than [`MAX_ENTRIES`] records
+    /// in force at `now_unix_ms` (possible only for a time before the clock
+    /// that admitted them) or a canonical encoding over
+    /// [`MAX_SNAPSHOT_BYTES`].
     pub fn sign_snapshot(&self, now_unix_ms: u64) -> Result<Snapshot> {
+        self.encode_snapshot(now_unix_ms)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`Self::sign_snapshot`] and its canonical bytes.
+    fn encode_snapshot(&self, now_unix_ms: u64) -> Result<(Snapshot, Vec<u8>)> {
         ensure!(
             (1..=MAX_SAFE_INTEGER).contains(&now_unix_ms),
             "invalid clock"
@@ -1421,6 +1543,11 @@ impl Authority {
                 entries.push(self.record_at(state.record)?);
             }
         }
+        ensure!(
+            entries.len() <= MAX_ENTRIES,
+            "{} entries are in force at {now_unix_ms}, more than a snapshot holds ({MAX_ENTRIES})",
+            entries.len()
+        );
         entries.sort_by(|a, b| a.body.payload.selector.cmp(&b.body.payload.selector));
         let body = SnapshotBody {
             domain: SNAPSHOT_DOMAIN.into(),
@@ -1431,7 +1558,14 @@ impl Authority {
             entries,
         };
         let signature = hex::encode(key.sign(&canonical(&body)?)?);
-        Ok(Snapshot { body, signature })
+        let snapshot = Snapshot { body, signature };
+        let encoded = canonical(&snapshot)?;
+        ensure!(
+            encoded.len() <= MAX_SNAPSHOT_BYTES,
+            "a snapshot of {} bytes is larger than a replica reads ({MAX_SNAPSHOT_BYTES})",
+            encoded.len()
+        );
+        Ok((snapshot, encoded))
     }
 
     /// How often [`Self::current_snapshot`] re-signs the effective set.
@@ -1450,81 +1584,126 @@ impl Authority {
     /// The snapshot the authority serves to replicas that resume from one.
     ///
     /// It is re-signed when none is held, when the head has moved since, or
-    /// when the held one is at least a cadence old; otherwise the held one is
-    /// returned, so a burst of resyncing replicas costs one signing per
-    /// cadence. An older snapshot is still a true statement at its head; the
-    /// replica streams forward from there.
+    /// when the held one is at least a cadence old or dated after
+    /// `now_unix_ms`; otherwise the held one is returned, so a burst of
+    /// resyncing replicas costs one signing per cadence. An older snapshot
+    /// is still a true statement at its head; the replica streams forward
+    /// from there.
     pub fn current_snapshot(&mut self, now_unix_ms: u64) -> Result<Snapshot> {
+        self.refresh_snapshot(now_unix_ms)
+            .map(|cached| cached.snapshot.clone())
+    }
+
+    /// The canonical bytes of [`Self::current_snapshot`], shared with the
+    /// held snapshot rather than copied or encoded again for each reader.
+    pub fn current_snapshot_bytes(&mut self, now_unix_ms: u64) -> Result<Arc<[u8]>> {
+        self.refresh_snapshot(now_unix_ms)
+            .map(|cached| Arc::clone(&cached.encoded))
+    }
+
+    fn refresh_snapshot(&mut self, now_unix_ms: u64) -> Result<&CachedSnapshot> {
         let cadence_ms = u64::try_from(self.snapshot_cadence.as_millis()).unwrap_or(u64::MAX);
-        let reusable = self.cached_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.head() == self.journal.head()
-                && now_unix_ms.saturating_sub(snapshot.issued_unix_ms()) < cadence_ms
+        let reusable = self.cached_snapshot.as_ref().is_some_and(|cached| {
+            let issued = cached.snapshot.issued_unix_ms();
+            cached.snapshot.head() == self.journal.head()
+                && issued <= now_unix_ms
+                && now_unix_ms.saturating_sub(issued) < cadence_ms
         });
         if !reusable {
-            self.cached_snapshot = Some(self.sign_snapshot(now_unix_ms)?);
+            let (snapshot, encoded) = self.encode_snapshot(now_unix_ms)?;
+            self.cached_snapshot = Some(CachedSnapshot {
+                snapshot,
+                encoded: encoded.into(),
+            });
         }
         self.cached_snapshot
-            .clone()
+            .as_ref()
             .context("snapshot was not retained")
     }
 
     /// Start a new journal segment anchored to a snapshot of the current head.
     ///
     /// The rule: the snapshot is signed at the current head `H` (sequence
-    /// `N`); its canonical bytes are written to [`anchor_path`] (through a
-    /// temporary file, synced, then renamed); the previous anchor, if any, is
-    /// archived first as `<journal>.anchor.archived-N`; the journal file is
-    /// then renamed to `<journal>.archived-N`, an empty file is created in
-    /// its place, and the writer continues from `H` there, so the next record
-    /// is numbered `N + 1` with `previous_hash` equal to `H`'s hash. Nothing
-    /// is deleted and no archive name is ever overwritten. A verifier of the
-    /// archived file replays it from its own anchor (or from the empty head)
-    /// and finds `H` at its end; a verifier of the new segment starts from
-    /// the anchor snapshot, which verifies standalone.
+    /// `N`) at the authority's own clock ([`unix_ms`]), never a caller's, and
+    /// one a replica could not read is refused ([`Self::sign_snapshot`]).
+    /// Every name a file moves to must be free (`<journal>.archived-N`, and
+    /// `<journal>.anchor.archived-N` when the segment has an anchor, or no
+    /// [`anchor_path`] when it has none); otherwise compaction is refused
+    /// with nothing changed. The snapshot's canonical bytes are written to
+    /// `<journal>.anchor.tmp` and an empty `<journal>.segment.tmp` is
+    /// created, both synced, and then four renames follow, none of which
+    /// replaces a file:
     ///
-    /// If the process stops between the anchor rename and the journal rename,
-    /// the next open fails because the whole chain does not continue the
-    /// anchor: move the journal to `<journal>.archived-N` and initialize an
-    /// empty one. If it stops between the two journal steps, the next open
-    /// finds no journal: initialize an empty one. The archived file is
-    /// complete in both cases.
-    pub fn compact(&mut self, now_unix_ms: u64) -> Result<CompactionReport> {
+    /// 1. the previous anchor, if any, to `<journal>.anchor.archived-N`;
+    /// 2. `<journal>.anchor.tmp` to [`anchor_path`];
+    /// 3. the journal to `<journal>.archived-N`;
+    /// 4. `<journal>.segment.tmp` to the journal.
+    ///
+    /// The writer then continues from `H` in the new file, so the next
+    /// record is numbered `N + 1` with `previous_hash` equal to `H`'s hash.
+    /// Nothing is deleted but a stale `<journal>.anchor.tmp` or an empty
+    /// stale `<journal>.segment.tmp` from an earlier attempt, and no archive
+    /// name is ever overwritten. A verifier of the archived file replays it
+    /// from its own anchor (or from the empty head) and finds `H` at its
+    /// end; a verifier of the new segment starts from the anchor snapshot,
+    /// which verifies standalone.
+    ///
+    /// If anything fails from the first rename on, the writer refuses every
+    /// later kill, heartbeat and snapshot until it is opened again, so that
+    /// nothing is acknowledged that the recovery below could lose. A failure
+    /// or a stop part-way leaves one of these layouts, each of which the
+    /// next open refuses; the archived files are complete in every case:
+    ///
+    /// - After step 1 (only when the segment had an anchor): the journal and
+    ///   no anchor. Move `<journal>.anchor.tmp` to the anchor and go on as
+    ///   after step 2, or undo by moving `<journal>.anchor.archived-N` back
+    ///   to the anchor.
+    /// - After step 2: the whole previous segment next to the new anchor.
+    ///   Move the journal to `<journal>.archived-N` and go on as after step 3.
+    /// - After step 3: no journal. Move `<journal>.segment.tmp` to the
+    ///   journal (or initialize an empty one).
+    pub fn compact(&mut self) -> Result<CompactionReport> {
         self.journal.require_healthy()?;
         ensure!(
             !self.entries.is_empty(),
             "journal segment has no records to compact"
         );
-        let snapshot = self.sign_snapshot(now_unix_ms)?;
+        let (snapshot, encoded) = self.encode_snapshot(unix_ms()?)?;
         let anchor = snapshot.head().clone();
         let retained = snapshot.entries().len();
         let suffix = format!(".archived-{}", anchor.sequence);
 
         let anchor_file = anchor_path(&self.path)?;
-        let temporary = sibling(&self.path, ".anchor.tmp")?;
-        match std::fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("remove a stale anchor temporary"),
-        }
-        write_new_private(&temporary, &canonical(&snapshot)?)?;
+        let archived_journal = sibling(&self.path, &suffix)?;
         let archived_anchor = if self.base.sequence > 0 {
-            let archived = sibling(&self.path, &format!(".anchor{suffix}"))?;
-            rename_new(&anchor_file, &archived)?;
-            Some(archived)
+            Some(sibling(&self.path, &format!(".anchor{suffix}"))?)
         } else {
             None
         };
-        rename_new(&temporary, &anchor_file)?;
-        let archived_journal = sibling(&self.path, &suffix)?;
-        rename_new(&self.path, &archived_journal)?;
-        Self::initialize(&self.path)?;
+        require_absent(&archived_journal)?;
+        require_absent(archived_anchor.as_deref().unwrap_or(&anchor_file))?;
+        let staged_anchor = sibling(&self.path, ".anchor.tmp")?;
+        let staged_segment = sibling(&self.path, ".segment.tmp")?;
+        remove_stale(&staged_anchor, false)?;
+        remove_stale(&staged_segment, true)?;
+        write_new_private(&staged_anchor, &encoded)?;
+        write_new_private(&staged_segment, &[])?;
 
-        // The writer moves onto the new segment; if that fails, the on-disk
-        // layout no longer matches the file this writer holds, so it stops
-        // until an operator looks (the archived file is complete).
-        if let Err(error) = self.journal.restart(&self.path, &anchor) {
+        let moved = self.move_to_new_segment(
+            &staged_anchor,
+            &staged_segment,
+            &anchor_file,
+            archived_anchor.as_deref(),
+            &archived_journal,
+            &anchor,
+        );
+        if let Err(error) = moved {
+            // The files are between two layouts and the writer may still
+            // hold the old one; it stops until an operator recovers them.
             self.journal.mark_failed();
-            return Err(error.context("continue the journal on the new segment"));
+            return Err(error.context(
+                "compaction stopped part-way; the writer refuses until the journal files are recovered",
+            ));
         }
         let dropped = self
             .anchored
@@ -1550,7 +1729,10 @@ impl Authority {
                 )
             })
             .collect();
-        self.cached_snapshot = Some(snapshot);
+        self.cached_snapshot = Some(CachedSnapshot {
+            snapshot,
+            encoded: encoded.into(),
+        });
         Ok(CompactionReport {
             anchor,
             archived_journal,
@@ -1559,6 +1741,92 @@ impl Authority {
             dropped,
         })
     }
+
+    /// The four renames of [`Self::compact`] and the writer's move onto the
+    /// new file. Any error leaves the layout part-way.
+    fn move_to_new_segment(
+        &mut self,
+        staged_anchor: &Path,
+        staged_segment: &Path,
+        anchor_file: &Path,
+        archived_anchor: Option<&Path>,
+        archived_journal: &Path,
+        anchor: &Head,
+    ) -> Result<()> {
+        if let Some(archived) = archived_anchor {
+            rename_new(anchor_file, archived)?;
+        }
+        compaction_fault(1)?;
+        rename_new(staged_anchor, anchor_file)?;
+        compaction_fault(2)?;
+        rename_new(&self.path, archived_journal)?;
+        compaction_fault(3)?;
+        rename_new(staged_segment, &self.path)?;
+        compaction_fault(4)?;
+        self.journal.restart(&self.path, anchor)
+    }
+}
+
+/// The snapshot [`Authority::current_snapshot`] holds, with its canonical
+/// bytes.
+struct CachedSnapshot {
+    snapshot: Snapshot,
+    encoded: Arc<[u8]>,
+}
+
+/// Refuse to go on when `path` exists: compaction never replaces a file.
+fn require_absent(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => bail!(
+            "{} already exists, and compaction never replaces a file",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+/// Remove what an earlier, interrupted compaction staged at `path`. A
+/// staged segment is removed only while it is an empty regular file.
+fn remove_stale(path: &Path, only_if_empty: bool) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                !only_if_empty || (metadata.is_file() && metadata.len() == 0),
+                "{} is not an empty file; inspect it before compacting",
+                path.display()
+            );
+            std::fs::remove_file(path)
+                .with_context(|| format!("remove the stale {}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The step of [`Authority::move_to_new_segment`] after which a test makes
+    /// compaction fail.
+    static COMPACTION_FAULT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn compaction_fault(step: u8) -> Result<()> {
+    ensure!(
+        COMPACTION_FAULT.with(std::cell::Cell::get) != Some(step),
+        "injected failure after compaction step {step}"
+    );
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the test build injects failures here"
+)]
+const fn compaction_fault(_step: u8) -> Result<()> {
+    Ok(())
 }
 
 /// Outcome when a call cannot pass the revocation gate.
@@ -1606,6 +1874,8 @@ pub struct Replica {
     last_signed_time: u64,
     accepted: Option<AcceptedHeartbeat>,
     pending_checkpoint: Option<Head>,
+    /// An entry could not be applied; only a snapshot moves this replica on.
+    resync: bool,
 }
 
 impl Replica {
@@ -1637,6 +1907,7 @@ impl Replica {
             last_signed_time: 0,
             accepted: None,
             pending_checkpoint: checkpoint,
+            resync: false,
         })
     }
 
@@ -1658,10 +1929,14 @@ impl Replica {
 
     /// Whether this replica should rebase onto a snapshot before it applies
     /// more records: it has replayed half of [`MAX_SEGMENT_RECORDS`] since
-    /// its base.
+    /// its base, or [`Self::apply_entry`] refused an entry since its last
+    /// snapshot. An authority that still accepts this replica's head would
+    /// send the refused entry again on every resume, so a feeder that asks
+    /// this before each pull or subscription moves on through the
+    /// authority's snapshot instead of failing forever.
     #[must_use]
     pub fn needs_snapshot(&self) -> bool {
-        self.history.len() >= MAX_SEGMENT_RECORDS / 2
+        self.resync || self.history.len() >= MAX_SEGMENT_RECORDS / 2
     }
 
     /// Invalidate freshness after a failed proof without discarding verified kills or replay state.
@@ -1672,8 +1947,20 @@ impl Replica {
     }
 
     /// Authenticate and apply the next contiguous kill record.
+    ///
+    /// A refused record changes nothing but the proof, which is dropped as
+    /// for any record, and makes [`Self::needs_snapshot`] true until a
+    /// snapshot is installed.
     pub fn apply_entry(&mut self, record: &Record<Kill>) -> Result<()> {
         self.accepted = None;
+        let applied = self.try_apply_entry(record);
+        if applied.is_err() {
+            self.resync = true;
+        }
+        applied
+    }
+
+    fn try_apply_entry(&mut self, record: &Record<Kill>) -> Result<()> {
         ensure!(
             self.history.len() < MAX_SEGMENT_RECORDS,
             "replica record limit reached"
@@ -1712,7 +1999,23 @@ impl Replica {
     /// refuses the install; one at the head is confirmed, one after it stays
     /// pending. The heartbeat proof is dropped: freshness at the new head
     /// needs a heartbeat signed for it.
+    ///
+    /// A snapshot dated more than the 500 ms heartbeat clock agreement after
+    /// this host's wall clock ([`unix_ms`]) is refused, as a heartbeat would
+    /// be: an authority whose clock ran ahead has left out kills that are
+    /// still in force. [`Self::install_snapshot_at`] takes the clock
+    /// reading.
     pub fn install_snapshot(&mut self, snapshot: &Snapshot) -> Result<()> {
+        self.install_snapshot_at(snapshot, unix_ms()?)
+    }
+
+    /// [`Self::install_snapshot`] with this host's wall clock reading
+    /// `local_unix_ms`.
+    pub fn install_snapshot_at(&mut self, snapshot: &Snapshot, local_unix_ms: u64) -> Result<()> {
+        ensure!(
+            snapshot.issued_unix_ms() <= local_unix_ms.saturating_add(MAX_CLOCK_SKEW_MS),
+            "snapshot is dated ahead of this replica's clock"
+        );
         snapshot.verify(&self.cluster, &self.entry_key)?;
         let head = snapshot.head();
         ensure!(
@@ -1748,6 +2051,7 @@ impl Replica {
         self.history.clear();
         self.revoked = revoked;
         self.accepted = None;
+        self.resync = false;
         Ok(())
     }
 
@@ -1964,5 +2268,180 @@ impl Replica {
         } else {
             Err(Block::Unavailable)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLUSTER: &str = "cluster-unit";
+
+    fn open(path: &Path) -> Authority {
+        Authority::open(
+            path,
+            CLUSTER,
+            crate::signing_key_from_seed(&[0x21; 32]).unwrap(),
+            crate::signing_key_from_seed(&[0x12; 32]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn operator(value: &str) -> Kill {
+        Kill::operator(
+            Selector {
+                tenant: "acme".into(),
+                kind: Kind::User,
+                value: value.into(),
+            },
+            "operator-1",
+            "drill",
+        )
+    }
+
+    fn sibling_of(path: &Path, suffix: &str) -> PathBuf {
+        sibling(path, suffix).unwrap()
+    }
+
+    fn mv(from: &Path, to: &Path) {
+        rename_new(from, to).unwrap();
+    }
+
+    /// A compaction that fails after any of its renames stops the writer, and the
+    /// recovery that RS4 and [`Authority::compact`] describe for the layout it left
+    /// gives back every record the writer acknowledged.
+    #[test]
+    fn a_compaction_that_fails_part_way_stops_the_writer_and_recovery_loses_nothing() {
+        for step in 1..=4 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("kills");
+            Authority::initialize(&path).unwrap();
+            let mut authority = open(&path);
+            authority.kill(operator("alice")).unwrap();
+            // A first compaction, so that the second has an anchor to archive.
+            authority.compact().unwrap();
+            authority.kill(operator("bob")).unwrap();
+            let acknowledged = authority.head().clone();
+            let n = acknowledged.sequence;
+
+            COMPACTION_FAULT.with(|fault| fault.set(Some(step)));
+            let failed = authority.compact();
+            COMPACTION_FAULT.with(|fault| fault.set(None));
+            assert!(failed.is_err(), "step {step}");
+            // Nothing more is acknowledged, and no proof of the head is signed.
+            assert!(authority.kill(operator("carol")).is_err(), "step {step}");
+            assert!(authority.heartbeat(unix_ms().unwrap()).is_err());
+            assert!(authority.sign_snapshot(unix_ms().unwrap()).is_err());
+            drop(authority);
+
+            let anchor = anchor_path(&path).unwrap();
+            let staged_anchor = sibling_of(&path, ".anchor.tmp");
+            let staged_segment = sibling_of(&path, ".segment.tmp");
+            let archived_journal = sibling_of(&path, &format!(".archived-{n}"));
+            if step < 4 {
+                // The layout part-way never opens.
+                assert!(
+                    Authority::open(
+                        &path,
+                        CLUSTER,
+                        crate::signing_key_from_seed(&[0x21; 32]).unwrap(),
+                        crate::signing_key_from_seed(&[0x12; 32]).unwrap(),
+                    )
+                    .is_err(),
+                    "step {step}"
+                );
+            }
+            // The documented recovery for each layout.
+            if step <= 1 {
+                mv(&staged_anchor, &anchor);
+            }
+            if step <= 2 {
+                mv(&path, &archived_journal);
+            }
+            if step <= 3 {
+                mv(&staged_segment, &path);
+            }
+            let recovered = open(&path);
+            assert_eq!(recovered.head(), &acknowledged, "step {step}");
+            assert_eq!(recovered.base(), &acknowledged, "step {step}");
+            assert_eq!(recovered.in_force(unix_ms().unwrap()).total, 2);
+            assert!(
+                sibling_of(&path, &format!(".anchor.archived-{n}")).exists(),
+                "step {step}"
+            );
+            // The archived segment is complete: its last record is the anchor head.
+            let archived = std::fs::read(&archived_journal).unwrap();
+            let last_line = archived
+                .strip_suffix(b"\n")
+                .and_then(|lines| lines.rsplit(|byte| *byte == b'\n').next())
+                .unwrap();
+            let last: Record<Kill> = serde_json::from_slice(last_line).unwrap();
+            assert_eq!(Some(last.hash), acknowledged.hash, "step {step}");
+        }
+    }
+
+    /// The undo path for a stop after step 1: the previous anchor goes back.
+    #[test]
+    fn a_compaction_stopped_after_archiving_the_anchor_can_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kills");
+        Authority::initialize(&path).unwrap();
+        let mut authority = open(&path);
+        authority.kill(operator("alice")).unwrap();
+        authority.compact().unwrap();
+        authority.kill(operator("bob")).unwrap();
+        let acknowledged = authority.head().clone();
+        COMPACTION_FAULT.with(|fault| fault.set(Some(1)));
+        assert!(authority.compact().is_err());
+        COMPACTION_FAULT.with(|fault| fault.set(None));
+        drop(authority);
+        mv(
+            &sibling_of(
+                &path,
+                &format!(".anchor.archived-{}", acknowledged.sequence),
+            ),
+            &anchor_path(&path).unwrap(),
+        );
+        let mut recovered = open(&path);
+        assert_eq!(recovered.head(), &acknowledged);
+        assert_eq!(recovered.base().sequence, 1);
+        // The stale staged files do not stop the next compaction.
+        recovered.compact().unwrap();
+        assert_eq!(recovered.base(), &acknowledged);
+    }
+
+    /// A snapshot holding more than `MAX_ENTRIES` records is one no replica reads:
+    /// it is refused when signed, and compaction moves nothing.
+    #[test]
+    fn a_snapshot_with_more_entries_than_a_replica_reads_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kills");
+        Authority::initialize(&path).unwrap();
+        let mut authority = open(&path);
+        let record = authority.kill(operator("alice")).unwrap();
+        // Entries in force at once are bounded by admission at the authority's clock;
+        // more can be in force at an earlier time. Stand in for that state.
+        for index in 0..MAX_ENTRIES {
+            let mut extra = record.clone();
+            extra.body.payload.selector.value = format!("user-{index}");
+            authority.revoked.insert(
+                extra.body.payload.selector.clone(),
+                SelectorState {
+                    effective: Effective::Persistent,
+                    origin: KillOrigin::Operator,
+                    record: RecordRef::Anchored(index),
+                },
+            );
+            authority.anchored.push(extra);
+        }
+        let error = authority.sign_snapshot(unix_ms().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("more than a snapshot holds"));
+        let before = std::fs::read(&path).unwrap();
+        assert!(authority.compact().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!anchor_path(&path).unwrap().exists());
+        assert!(!sibling_of(&path, ".anchor.tmp").exists());
+        // Nothing was moved, so the writer goes on.
+        authority.heartbeat(unix_ms().unwrap()).unwrap();
     }
 }
