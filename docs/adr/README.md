@@ -38,6 +38,7 @@ that supersedes the old one and link the two.
 | [0027](0027-release-1a-is-one-qualified-path.md) | Release 1a is one qualified path on stock Envoy; its contract is the short list of falsifiable claims in `docs/release-contract.md`; two guarantees are reworded | Accepted (maintainer decision on issues #242, #243, #246, #247 and #248; amends 0026 in one respect) |
 | [0028](0028-policy-evaluation-target.md) | The policy-evaluation release gate is at most 600 µs | Accepted (maintainer decision, 2026-12-10; revises one performance target and the Phase 2 exit gate) |
 | [0029](0029-irreversible-effects-need-backend-authorization.md) | Under the highest-assurance profile, an irreversible effect is dispatched only to a backend that verifies the approval, checks the approved version and records the operation atomically; otherwise a Registry validation error | Proposed (vote V12 on issue #240; the maintainer accepts or rejects) |
+| [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A task is authorized by a signed `TaskGrant` from a trusted workflow or a human approval, recorded in the Receipt WAL; the platform floor holds any argument outside it for approval | Proposed (vote V13 on issue #238; the maintainer accepts or rejects) |
 
 ## ADR-M001 — Language follows the plane
 
