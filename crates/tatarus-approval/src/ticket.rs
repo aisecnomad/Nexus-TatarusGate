@@ -560,7 +560,9 @@ pub struct TicketSpec {
     /// None of it is in `H`, so it is fixed here (`EM-03a`): [`Ticket::register`] checks it
     /// with the signed request ([`ensure_displayable`]) and stores it, and
     /// [`crate::render_views`] shows only what was stored. Every rendering of the ticket is
-    /// therefore the same page, and a ticket that registers always renders.
+    /// therefore the same page, and a ticket that registers always renders. It is stored as
+    /// given, but for the zones of each annotation, which are stored as a set: sorted, each
+    /// zone once.
     pub display: DisplayInput,
 }
 
@@ -656,7 +658,8 @@ impl Ticket {
     /// A request that cannot be shown in full is refused here, so it never becomes a
     /// ticket (`EM-03a`, [`ensure_displayable`]): its signed fields, the annotations of
     /// [`TicketSpec::display`] and its notice are all checked, and the annotations are
-    /// stored, so the ticket returned always renders and always to the same views.
+    /// stored (the zones of each as a set), so the ticket returned always renders and always
+    /// to the same views.
     ///
     /// # Errors
     /// Returns [`ApprovalError`] if any structural, eligibility, rota, or display check fails.
@@ -718,8 +721,10 @@ impl Ticket {
         let h = spec.subject.digest()?;
         // `EM-03a`: what the approver will sign must be showable in full, with the
         // annotations it will be shown with. A request that has no page is refused here,
-        // so it never becomes a ticket and no challenge is ever issued for it.
-        ensure_displayable(&spec.subject, &spec.display)?;
+        // so it never becomes a ticket and no challenge is ever issued for it. The zones of
+        // each annotation are stored as a set, so no rendering sorts a long list again.
+        let display = spec.display.with_zone_sets();
+        ensure_displayable(&spec.subject, &display)?;
         let code_mode = effective_code_mode(&spec.action_classes, spec.effect, &spec.holds);
         let approvals_by_rule = holds_map
             .keys()
@@ -742,7 +747,7 @@ impl Ticket {
             distinct_person_across_rules: spec.distinct_person_across_rules,
             fast_decision_flagged: false,
             state: TicketState::Pending,
-            display: spec.display,
+            display,
         })
     }
 
@@ -777,7 +782,8 @@ impl Ticket {
     }
 
     /// The annotations of the signing page, as checked and stored at registration
-    /// ([`TicketSpec::display`]).
+    /// ([`TicketSpec::display`]): as given, but for the zones of each annotation, which are
+    /// a set, sorted and each zone once.
     #[must_use]
     pub const fn display_input(&self) -> &DisplayInput {
         &self.display

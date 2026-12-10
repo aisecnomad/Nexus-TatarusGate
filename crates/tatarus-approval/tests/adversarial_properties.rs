@@ -16,11 +16,12 @@ use tatarus_core::{
     ActionClass, ActionClasses, Effect, Namespace, OperationId, PersonId, SpiffeId, Subject,
     TicketId, Txn, UserHandle,
 };
-use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey, b64url_encode, sha256};
+use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey, b64url_encode};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId};
 
 use crate::common::{
-    RP_ID, T0, TestWorld, build_es256_assertion, fixed_es256_to_der, group_hold, self_hold,
+    RP_ID, T0, TestWorld, build_es256_assertion, display_witness, fixed_es256_to_der, group_hold,
+    self_hold, witnessed_key,
 };
 
 const UP_UV: u8 = 0x01 | 0x04;
@@ -314,7 +315,7 @@ fn clock_rollback_does_not_evict_hourly_rate_reservations() {
         let out = gov.admit(
             tatarus_approval::ApprovalRequest {
                 ticket_id: TicketId::from_random([i; 16]),
-                request_key: sha256(&[i]),
+                request_key: witnessed_key(&[i]),
                 txn: Txn::from_random([i; 16]),
                 agent: agent.clone(),
                 sub: sub.clone(),
@@ -322,6 +323,7 @@ fn clock_rollback_does_not_evict_hourly_rate_reservations() {
                 group: None,
                 lane: Lane::InteractivePersonal,
             },
+            &display_witness(&[i]),
             T0.plus(Duration::from_secs(600)),
         );
         assert!(matches!(out, AdmissionOutcome::Admitted { .. }));
@@ -331,7 +333,7 @@ fn clock_rollback_does_not_evict_hourly_rate_reservations() {
     let back = gov.admit(
         tatarus_approval::ApprovalRequest {
             ticket_id: TicketId::from_random([3; 16]),
-            request_key: sha256(&[3]),
+            request_key: witnessed_key(&[3]),
             txn: Txn::from_random([3; 16]),
             agent,
             sub,
@@ -339,6 +341,7 @@ fn clock_rollback_does_not_evict_hourly_rate_reservations() {
             group: None,
             lane: Lane::InteractivePersonal,
         },
+        &display_witness(&[3]),
         T0.plus(Duration::from_secs(300)),
     );
     assert!(matches!(

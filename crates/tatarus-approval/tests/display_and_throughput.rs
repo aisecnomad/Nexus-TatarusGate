@@ -12,7 +12,7 @@ use tatarus_approval::{
     ThroughputRefusal, Ticket, render_views, sanitize_display_text,
 };
 // Not re-exported at the crate root: `lib.rs` is unchanged by EM-03a.
-use tatarus_approval::display::DisplayRefusal;
+use tatarus_approval::display::{DisplayRefusal, ensure_displayable};
 use tatarus_canon::{Limits, parse};
 use tatarus_core::{
     ActionClass, ActionClasses, DataZone, Effect, GroupName, Namespace, Reason, SpiffeId, Subject,
@@ -20,7 +20,7 @@ use tatarus_core::{
 };
 use tatarus_crypto::{Secret, sha256};
 
-use crate::common::{T0, TestWorld, group_hold, self_hold};
+use crate::common::{T0, TestWorld, display_witness, group_hold, self_hold, witnessed_key};
 
 #[test]
 fn sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely() {
@@ -251,7 +251,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
         |seed: u8, key_tag: &[u8], txn: &Txn, agent: &SpiffeId, sub: &Subject, lane: Lane| {
             tatarus_approval::ApprovalRequest {
                 ticket_id: TicketId::from_random([seed; 16]),
-                request_key: sha256(key_tag),
+                request_key: witnessed_key(key_tag),
                 txn: txn.clone(),
                 agent: agent.clone(),
                 sub: sub.clone(),
@@ -264,6 +264,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
     // 1. Admit a Batch ticket, then duplicate request_key in the same `txn` joins it (`APR-110`).
     let o1 = gov.admit(
         make_req(1, b"req-1", &txn_1, &agent_a, &user_1, Lane::Batch),
+        &display_witness(b"req-1"),
         T0,
     );
     assert!(matches!(
@@ -282,6 +283,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
             &user_2,
             Lane::InteractiveGroup,
         ),
+        &display_witness(b"req-1"),
         T0.plus(Duration::from_secs(1)),
     );
     assert_eq!(
@@ -295,6 +297,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
     //    `SingleSourceDominatesQueue` (2 of 2 = 100% > 50% from `agent_a`, `APR-121`, `APR-122`)!
     let AdmissionOutcome::Admitted { alerts, .. } = gov.admit(
         make_req(2, b"req-2", &txn_1, &agent_a, &user_1, Lane::Batch),
+        &display_witness(b"req-2"),
         T0.plus(Duration::from_secs(2)),
     ) else {
         panic!("expected admit");
@@ -309,6 +312,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
         alerts: cap_alerts,
     } = gov.admit(
         make_req(3, b"req-3", &txn_2, &agent_b, &user_2, Lane::Batch),
+        &display_witness(b"req-3"),
         T0.plus(Duration::from_secs(3)),
     )
     else {
@@ -338,6 +342,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
             &user_2,
             Lane::InteractiveGroup,
         ),
+        &display_witness(b"req-4"),
         T0.plus(Duration::from_secs(4)),
     )
     else {
@@ -370,6 +375,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
                     &user_1,
                     Lane::InteractiveGroup
                 ),
+                &display_witness(b"req-2"),
                 attempt,
             ),
             AdmissionOutcome::SuppressedRecentDenial {
@@ -396,6 +402,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
     for (idx, tag) in [(10_u8, b"d2".as_slice()), (11_u8, b"d3".as_slice())] {
         let out = gov.admit(
             make_req(idx, tag, &txn_1, &agent_a, &user_1, Lane::InteractiveGroup),
+            &display_witness(tag),
             t_later,
         );
         assert!(matches!(out, AdmissionOutcome::Admitted { .. }));
@@ -415,6 +422,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
             &user_1,
             Lane::InteractivePersonal,
         ),
+        &display_witness(b"after-susp"),
         t_later.plus(Duration::from_secs(10)),
     ) else {
         panic!("expected TreeSuspended");
@@ -437,6 +445,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
                 &user_1,
                 Lane::InteractivePersonal,
             ),
+            &display_witness(b"after-unsuspend"),
             t_later.plus(Duration::from_secs(11)),
         ),
         AdmissionOutcome::Admitted { .. }
@@ -557,6 +566,7 @@ fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_ba
     let low_id = TicketId::from_random([0xA1; 16]);
     low_spec.ticket_id = low_id.clone();
     let low_key = low_spec.subject.request_key().unwrap();
+    let low_shown = ensure_displayable(&low_spec.subject, &low_spec.display).unwrap();
     let low_ticket = Ticket::register(low_spec, &world.registry, &exclusions).unwrap();
 
     // Strict origin check on pause_signal_for_ticket (#92-L1).
@@ -602,6 +612,7 @@ fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_ba
             group: Some(group.clone()),
             lane: Lane::Batch,
         },
+        &low_shown,
         &mut tickets,
         T0,
     );
@@ -618,7 +629,7 @@ fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_ba
     let out2 = gov.admit_and_void_shed(
         ApprovalRequest {
             ticket_id: high_id,
-            request_key: sha256(b"high-priority-req"),
+            request_key: witnessed_key(b"high-priority-req"),
             txn: Txn::parse("del-00000000-0000-4000-8000-0000000000a2").unwrap(),
             agent,
             sub: user,
@@ -626,6 +637,7 @@ fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_ba
             group: Some(group),
             lane: Lane::InteractiveGroup,
         },
+        &display_witness(b"high-priority-req"),
         &mut tickets,
         T0.plus(Duration::from_secs(1)),
     );
@@ -684,7 +696,7 @@ fn group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034() {
         let _ = gov.admit(
             tatarus_approval::ApprovalRequest {
                 ticket_id: TicketId::from_random([i; 16]),
-                request_key: sha256(&[i]),
+                request_key: witnessed_key(&[i]),
                 txn: Txn::from_random([i; 16]),
                 agent: flooder.clone(),
                 sub: flooder_user.clone(),
@@ -692,6 +704,7 @@ fn group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034() {
                 group: Some(group.clone()),
                 lane: Lane::Batch,
             },
+            &display_witness(&[i]),
             T0.plus(Duration::from_secs(u64::from(i))),
         );
     }
@@ -701,7 +714,7 @@ fn group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034() {
     let AdmissionOutcome::Refused { alerts, .. } = gov.admit(
         tatarus_approval::ApprovalRequest {
             ticket_id: TicketId::from_random([99; 16]),
-            request_key: sha256(b"bystander-req"),
+            request_key: witnessed_key(b"bystander-req"),
             txn: Txn::from_random([99; 16]),
             agent: bystander.clone(),
             sub: bystander_user,
@@ -709,6 +722,7 @@ fn group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034() {
             group: Some(group),
             lane: Lane::Batch,
         },
+        &display_witness(b"bystander-req"),
         T0.plus(Duration::from_secs(5)),
     ) else {
         panic!("expected GroupQueueFull");
@@ -773,6 +787,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
         )
         .unwrap();
         let req_key = spec.subject.request_key().unwrap();
+        let req_shown = ensure_displayable(&spec.subject, &spec.display).unwrap();
         let exp = spec.subject.expires_at;
         let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
         tickets.insert(tid.clone(), ticket);
@@ -788,6 +803,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
                 group: Some(group.clone()),
                 lane: Lane::InteractiveGroup,
             },
+            &req_shown,
             exp,
             T0,
         );
@@ -843,7 +859,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
     let first_admit = gov_ttl.admit(
         ApprovalRequest {
             ticket_id: TicketId::from_random([0x51; 16]),
-            request_key: sha256(b"stale-req"),
+            request_key: witnessed_key(b"stale-req"),
             txn: txn_b.clone(),
             agent: agent.clone(),
             sub: user.clone(),
@@ -851,6 +867,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
             group: Some(group.clone()),
             lane: Lane::Batch,
         },
+        &display_witness(b"stale-req"),
         T0,
     );
     assert!(matches!(first_admit, AdmissionOutcome::Admitted { .. }));
@@ -860,7 +877,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
     let blocked = gov_ttl.admit(
         ApprovalRequest {
             ticket_id: TicketId::from_random([0x52; 16]),
-            request_key: sha256(b"next-req"),
+            request_key: witnessed_key(b"next-req"),
             txn: txn_b.clone(),
             agent: agent.clone(),
             sub: user.clone(),
@@ -868,6 +885,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
             group: Some(group.clone()),
             lane: Lane::Batch,
         },
+        &display_witness(b"next-req"),
         T0.plus(Duration::from_secs(30)),
     );
     assert!(matches!(
@@ -882,7 +900,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
     let admitted_after_ttl = gov_ttl.admit(
         ApprovalRequest {
             ticket_id: TicketId::from_random([0x53; 16]),
-            request_key: sha256(b"after-ttl-req"),
+            request_key: witnessed_key(b"after-ttl-req"),
             txn: txn_b,
             agent,
             sub: user,
@@ -890,6 +908,7 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
             group: Some(group),
             lane: Lane::Batch,
         },
+        &display_witness(b"after-ttl-req"),
         T0.plus(Duration::from_secs(60)),
     );
     assert!(matches!(
@@ -1060,7 +1079,8 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
     let agent = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/agent-a").unwrap();
     let user = Subject::User(UserHandle::from_bytes([0x01; 8]));
     let team = Namespace::parse("finance").unwrap();
-    let shared_key = sha256(b"identical-logical-call");
+    let shared = display_witness(b"identical-logical-call");
+    let shared_key = *shared.request_key();
 
     let mut txn1_bytes = [0_u8; 16];
     txn1_bytes[0] = 1;
@@ -1086,6 +1106,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
                 group: None,
                 lane: Lane::InteractivePersonal,
             },
+            &shared,
             T0,
         ),
         AdmissionOutcome::Admitted { .. }
@@ -1101,7 +1122,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
                 team: team.clone(),
                 group: None,
                 lane: Lane::InteractivePersonal,
-            },
+            }, &shared,
             T0,
         ),
         AdmissionOutcome::Admitted { ticket_id, .. } if ticket_id == t2_id
@@ -1119,6 +1140,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
                 group: None,
                 lane: Lane::InteractivePersonal,
             },
+            &shared,
             T0,
         ),
         AdmissionOutcome::JoinedExisting { ticket_id: t1_id }
@@ -1148,7 +1170,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
         let _ = flood_gov.admit(
             tatarus_approval::ApprovalRequest {
                 ticket_id: tid.clone(),
-                request_key: sha256(&id_bytes),
+                request_key: witnessed_key(&id_bytes),
                 txn,
                 agent: req_agent,
                 sub: req_sub,
@@ -1156,6 +1178,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
                 group: Some(req_group),
                 lane: Lane::Batch,
             },
+            &display_witness(&id_bytes),
             now,
         );
         let _ = flood_gov.resolve(&tid, ResolutionKind::Denied, now);
@@ -1180,7 +1203,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
     let _ = flood_gov.admit(
         tatarus_approval::ApprovalRequest {
             ticket_id: TicketId::from_random([0xee; 16]),
-            request_key: sha256(b"post-ttl"),
+            request_key: witnessed_key(b"post-ttl"),
             txn: Txn::from_random([0xee; 16]),
             agent: SpiffeId::parse("spiffe://eval.example/ns/finance/sa/cleanup").unwrap(),
             sub: Subject::User(UserHandle::from_bytes([0xee; 8])),
@@ -1188,6 +1211,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
             group: None,
             lane: Lane::Batch,
         },
+        &display_witness(b"post-ttl"),
         after_ttl,
     );
     let swept = flood_gov.map_sizes();
@@ -1320,7 +1344,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
         gov.admit(
             tatarus_approval::ApprovalRequest {
                 ticket_id: victim_tid.clone(),
-                request_key: sha256(b"victim"),
+                request_key: witnessed_key(b"victim"),
                 txn: victim_txn.clone(),
                 agent: agent.clone(),
                 sub: sub.clone(),
@@ -1328,6 +1352,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
                 group: None,
                 lane: Lane::Batch,
             },
+            &display_witness(b"victim"),
             T0,
         ),
         AdmissionOutcome::Admitted { .. }
@@ -1347,7 +1372,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
             gov.admit(
                 tatarus_approval::ApprovalRequest {
                     ticket_id: tid.clone(),
-                    request_key: sha256(&bytes),
+                    request_key: witnessed_key(&bytes),
                     txn,
                     agent: agent.clone(),
                     sub: sub.clone(),
@@ -1355,6 +1380,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
                     group: None,
                     lane: Lane::Batch,
                 },
+                &display_witness(&bytes),
                 t,
             ),
             AdmissionOutcome::Admitted { .. }
@@ -1370,7 +1396,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
         gov.admit(
             tatarus_approval::ApprovalRequest {
                 ticket_id: TicketId::from_random([0xab; 16]),
-                request_key: sha256(b"victim-retry"),
+                request_key: witnessed_key(b"victim-retry"),
                 txn: victim_txn,
                 agent: agent.clone(),
                 sub: sub.clone(),
@@ -1378,6 +1404,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
                 group: None,
                 lane: Lane::Batch,
             },
+            &display_witness(b"victim-retry"),
             retry_t,
         ),
         AdmissionOutcome::Refused {
@@ -1402,7 +1429,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
             lane_gov.admit(
                 tatarus_approval::ApprovalRequest {
                     ticket_id: TicketId::from_random(bytes),
-                    request_key: sha256(&bytes),
+                    request_key: witnessed_key(&bytes),
                     txn: Txn::from_random(bytes),
                     agent: agent.clone(),
                     sub: sub.clone(),
@@ -1410,6 +1437,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
                     group: None,
                     lane: Lane::Batch,
                 },
+                &display_witness(&bytes),
                 T0.plus(Duration::from_millis(u64::from(i))),
             ),
             AdmissionOutcome::Admitted { .. }
@@ -1420,7 +1448,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
     let emergency_outcome = lane_gov.admit(
         tatarus_approval::ApprovalRequest {
             ticket_id: emergency_tid.clone(),
-            request_key: sha256(b"emergency"),
+            request_key: witnessed_key(b"emergency"),
             txn: Txn::from_random([0xf0; 16]),
             agent,
             sub,
@@ -1428,6 +1456,7 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
             group: None,
             lane: Lane::InteractivePersonal,
         },
+        &display_witness(b"emergency"),
         T0.plus(Duration::from_secs(10)),
     );
     assert!(matches!(
@@ -1469,7 +1498,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
         gov.admit_with_expiry(
             ApprovalRequest {
                 ticket_id: tid.clone(),
-                request_key: sha256(b"late-denial"),
+                request_key: witnessed_key(b"late-denial"),
                 txn: txn.clone(),
                 agent: shared_agent.clone(),
                 sub: bystander.clone(),
@@ -1477,6 +1506,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
                 group: Some(group.clone()),
                 lane: Lane::Batch,
             },
+            &display_witness(b"late-denial"),
             exp,
             T0,
         ),
@@ -1492,7 +1522,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
     let refused_expired = gov.admit_with_expiry(
         ApprovalRequest {
             ticket_id: TicketId::from_random([0xa3; 16]),
-            request_key: sha256(b"already-expired"),
+            request_key: witnessed_key(b"already-expired"),
             txn: Txn::from_random([0xa4; 16]),
             agent: shared_agent.clone(),
             sub: flooder.clone(),
@@ -1500,6 +1530,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
             group: Some(group.clone()),
             lane: Lane::Batch,
         },
+        &display_witness(b"already-expired"),
         T0,
         T0,
     );
@@ -1517,7 +1548,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
     let _ = attr_gov.admit(
         ApprovalRequest {
             ticket_id: TicketId::from_random([0xb0; 16]),
-            request_key: sha256(b"bystander-1"),
+            request_key: witnessed_key(b"bystander-1"),
             txn: Txn::from_random([0xb0; 16]),
             agent: shared_agent.clone(),
             sub: bystander,
@@ -1525,6 +1556,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
             group: Some(group.clone()),
             lane: Lane::Batch,
         },
+        &display_witness(b"bystander-1"),
         T0,
     );
     let mut last_alerts = Vec::new();
@@ -1532,7 +1564,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
         let out = attr_gov.admit(
             ApprovalRequest {
                 ticket_id: TicketId::from_random([0xc0 + i; 16]),
-                request_key: sha256(&[0xc0 + i]),
+                request_key: witnessed_key(&[0xc0 + i]),
                 txn: Txn::from_random([0xc0 + i; 16]),
                 agent: shared_agent.clone(),
                 sub: flooder.clone(),
@@ -1540,6 +1572,7 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
                 group: Some(group.clone()),
                 lane: Lane::Batch,
             },
+            &display_witness(&[0xc0 + i]),
             T0.plus(Duration::from_secs(u64::from(i))),
         );
         if let AdmissionOutcome::Admitted { alerts, .. } = out {
@@ -1574,4 +1607,123 @@ fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dom
             "bad verifier_origin accepted: {bad_origin}"
         );
     }
+}
+
+#[test]
+fn admission_holds_a_slot_only_for_a_request_shown_to_have_a_page() {
+    // Second review of EM-03a, L4 (by reading before the fix: the three admission functions
+    // took any `ApprovalRequest`, with nothing to show that its request could be displayed,
+    // so a request with no page could hold a pending slot). Admission takes the witness
+    // `ensure_displayable` gives, and refuses a request whose key is not the witness's.
+    use std::collections::BTreeMap;
+    use tatarus_approval::ApprovalRequest;
+
+    let world = TestWorld::new();
+    let spec = world.default_spec(vec![group_hold(
+        "finance::wire_hold",
+        "finance-approvers",
+        "finance-oncall",
+        tatarus_approval::ApproverCount::One,
+    )]);
+    let shown = ensure_displayable(&spec.subject, &spec.display).unwrap();
+    assert_eq!(shown.request_key(), &spec.subject.request_key().unwrap());
+    let elsewhere = display_witness(b"another request");
+    assert_ne!(elsewhere.request_key(), shown.request_key());
+
+    let group = GroupName::parse("finance-approvers").unwrap();
+    let request = |seed: u8| ApprovalRequest {
+        ticket_id: TicketId::from_random([seed; 16]),
+        request_key: *shown.request_key(),
+        txn: spec.subject.txn.clone(),
+        agent: SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap(),
+        sub: spec.subject.sub.clone(),
+        team: Namespace::parse("finance").unwrap(),
+        group: Some(group.clone()),
+        lane: Lane::InteractiveGroup,
+    };
+    let not_displayable = AdmissionOutcome::Refused {
+        refusal: ThroughputRefusal::NotDisplayable,
+        alerts: Vec::new(),
+    };
+    // A refusal, the answer registration gives a request it cannot show: not a throttle and
+    // not an outage, so nothing invites the caller to retry.
+    assert_eq!(
+        ThroughputRefusal::NotDisplayable.reason(),
+        Reason::PolicyError
+    );
+    assert_eq!(ThroughputRefusal::NotDisplayable.http_status(), 403);
+
+    // Each admission refuses the witness of another request, and records nothing.
+    let mut gov = ThroughputGovernor::new(ThroughputLimits::default());
+    let untouched = gov.map_sizes();
+    let mut tickets = BTreeMap::new();
+    assert_eq!(gov.admit(request(1), &elsewhere, T0), not_displayable);
+    assert_eq!(
+        gov.admit_with_expiry(request(2), &elsewhere, spec.subject.expires_at, T0),
+        not_displayable
+    );
+    assert_eq!(
+        gov.admit_and_void_shed(request(3), &elsewhere, &mut tickets, T0),
+        not_displayable
+    );
+    assert_eq!(gov.pending_count(), 0);
+    assert_eq!(gov.map_sizes(), untouched);
+    assert_eq!(gov.group_metrics(&group), None);
+
+    // With its own witness the same request is admitted.
+    assert!(matches!(
+        gov.admit(request(4), &shown, T0),
+        AdmissionOutcome::Admitted { .. }
+    ));
+    assert_eq!(gov.pending_count(), 1);
+}
+
+#[test]
+fn a_request_that_cannot_be_shown_has_no_witness_for_admission() {
+    // Second review of EM-03a, L4: the only way to a `Displayable` is `ensure_displayable`
+    // (its field is private, and a doctest on the type checks that it cannot be built), and
+    // that refuses every request that has no page.
+    let world = TestWorld::new();
+    let base = || world.default_spec(vec![self_hold("finance::self_hold", CodeMode::Compare)]);
+
+    // A signed value that is mostly escapes.
+    let mut escapes = base();
+    let mut members = tatarus_canon::Object::new();
+    members
+        .insert("memo", tatarus_canon::Value::from("\u{202E}".repeat(300)))
+        .unwrap();
+    escapes.subject.arguments = tatarus_canon::Value::Object(members);
+    assert_eq!(
+        ensure_displayable(&escapes.subject, &escapes.display),
+        Err(DisplayRefusal::FieldMostlyEscapes)
+    );
+
+    // An annotation that cannot be shown.
+    let mut annotated = base();
+    annotated.display.argument_metadata = vec![ArgumentMetadata {
+        name: "destination".to_owned(),
+        referenced_record_name: Some(String::new()),
+        source_label: "user_prompt".to_owned(),
+        zones: Vec::new(),
+        pasted_or_unattested: false,
+    }];
+    assert_eq!(
+        ensure_displayable(&annotated.subject, &annotated.display),
+        Err(DisplayRefusal::EmptyRecordName)
+    );
+
+    // A subject that is not valid has no request key to bind a witness to. Registration
+    // refuses it with its own error before it asks about the page.
+    let mut invalid = base();
+    invalid.subject.actor_chain.clear();
+    assert_eq!(
+        ensure_displayable(&invalid.subject, &invalid.display),
+        Err(DisplayRefusal::InvalidSubject)
+    );
+    assert_eq!(
+        Ticket::register(invalid, &world.registry, &ExclusionContext::default()),
+        Err(tatarus_approval::ApprovalError::Invalid(
+            "actor_chain must contain between 1 and 32 workloads"
+        ))
+    );
 }

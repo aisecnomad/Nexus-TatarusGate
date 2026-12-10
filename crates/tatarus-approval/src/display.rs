@@ -10,8 +10,14 @@
 //!   short, summarised or put behind a placeholder, and the text that is not signed
 //!   (record names, source labels, the preview summary) is held to the same rule.
 //! - The annotations that are not signed ([`DisplayInput`]) are fixed when the ticket is
-//!   registered ([`crate::TicketSpec::display`]) and stored on it, so every rendering of
-//!   one ticket is the same page and a ticket that registers always renders.
+//!   registered ([`crate::TicketSpec::display`]) and stored on it, the zones of each as a
+//!   set, so every rendering of one ticket is the same page and a ticket that registers
+//!   always renders.
+//! - The text of a page, and on its own of the notice, is bounded
+//!   ([`MAX_DISPLAY_TOTAL_CHARS`]). The bound counts the request and its annotations as
+//!   written, not the fixed text of the page around them (its labels, warnings and
+//!   disclosures, the ticket id, `H` and the code), which the template adds and the
+//!   approver reads as well.
 //! - [`SigningPageView`] structurally cannot hold an [`EntryCode`] (`APR-067`).
 //! - Deep-path auditor verdicts appear only when neither `Aligned` nor `Unsure`,
 //!   and only as static `&'static str` labels — auditor prose is impossible to
@@ -32,9 +38,11 @@
 //!   code point (a letter or digit of another script, a mark, a symbol, a format or
 //!   control character, a separator, a private-use, unassigned or noncharacter code
 //!   point) is written as `\uXXXX`, lower-case hexadecimal, as a surrogate pair above
-//!   `U+FFFF`. So is a space that follows another space, or that begins or ends a
-//!   plain-text field, because a page collapses a run of spaces and shows none at the
-//!   edge of a field.
+//!   `U+FFFF`. So is a space that follows another space, that begins or ends a plain-text
+//!   field, or that is next to the quotation mark opening or closing a JSON string (`" x"`
+//!   is written `"\u0020x"`): a page collapses a run of spaces and shows none at the edge
+//!   of a field, and a view drawn without the template contract below, as the notice may
+//!   be, can draw a space so thin that `"x"` and `"x "` look alike.
 //!
 //! The rule is an allowlist: nothing outside the 95 printable ASCII characters reaches a
 //! page as itself, whether or not anyone thought of it.
@@ -48,9 +56,9 @@
 //! so the writing has a left inverse and is injective: two different signed texts are
 //! written as two different strings.
 //!
-//! *Glyphs.* A written field holds only `U+0020..=U+007E`, never two spaces in a row and,
-//! in a plain-text field, no space at either end. The template must render it under this
-//! contract:
+//! *Glyphs.* A written field holds only `U+0020..=U+007E`, never two spaces in a row, no
+//! space at either end of a plain-text field, and no space next to a quotation mark that
+//! opens or closes a JSON string. The template must render it under this contract:
 //! 1. each field whole, as its own run of text, in a fixed slot of a fixed template, in
 //!    the order of the view; nothing shortened, folded, hidden or scrolled out of sight;
 //! 2. in a monospace font with ligatures and every text transformation off, in which
@@ -90,7 +98,7 @@
 //!
 //! # What the rule costs
 //!
-//! Text in any other script is shown as escapes (`José`), and right-to-left text
+//! Text in any other script is shown as escapes (`Jos\u00e9`), and right-to-left text
 //! suffers most: Hebrew and Arabic are shown wholly as escapes. That is accepted because a
 //! right-to-left letter shown as itself reorders the digits, spaces and punctuation
 //! around it with no control character present: `"אב 12 34"` and `"34 12 אב"` draw
@@ -103,7 +111,7 @@
 //! ([`MAX_DISPLAY_FIELD_ESCAPES`], [`MAX_DISPLAY_PAGE_ESCAPES`]); a longer one is a
 //! document, approved by reference to a stored record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_canon::{Value, to_canonical_string};
 use tatarus_core::{DataZone, Sha256Digest, TaintFlags};
@@ -140,9 +148,21 @@ pub const MAX_DISPLAY_FIELD_CHARS: usize = 2_048;
 /// every argument name and value, and the annotations (record names, source labels, the
 /// preview summary). A request whose signed text alone is over it is refused with
 /// [`DisplayRefusal::PageTooLong`]; one whose annotations take it over is refused with
-/// [`DisplayRefusal::AnnotationsTooLong`]. The notice (the tool, the target and one line
-/// for each argument) is held to it with [`DisplayRefusal::NoticeTooLong`]. All of it is
-/// decided when the ticket is registered, and nothing is ever shortened to fit.
+/// [`DisplayRefusal::AnnotationsTooLong`]. The notice (the backend, the tool, the target
+/// and one line for each argument) is held to it with [`DisplayRefusal::NoticeTooLong`].
+/// All of it is decided when the ticket is registered, and nothing is ever shortened to
+/// fit.
+///
+/// It counts the text of the request and its annotations as written, not the fixed text of
+/// the page around them: the template's labels, warnings and disclosures, the ticket id,
+/// `H` and the code. The approver reads those too, so the reading time below is for the
+/// request alone, and a template keeps its own text short.
+///
+/// A notice is never longer than its page: it shows what the page signs, with one `:` a
+/// line where each row of the page shows a source label of at least one character
+/// ([`DisplayRefusal::EmptySourceLabel`]). The page is checked first, so
+/// [`DisplayRefusal::NoticeTooLong`] is a backstop that keeps the notice bounded should the
+/// two views ever grow apart.
 ///
 /// The bound comes from the clocks of `ADR 0012`. The page is read and signed inside one
 /// challenge, which expires five minutes after the page loads ([`crate::CHALLENGE_TTL`]);
@@ -157,8 +177,9 @@ pub const MAX_DISPLAY_TOTAL_CHARS: usize = 4_096;
 /// Maximum arguments rendered individually on the signing page.
 pub const MAX_DISPLAY_ARGUMENTS: usize = 64;
 
-/// Most code points one field may write as `\uXXXX` escapes when those escapes take more
-/// than a quarter of the field as written (`EM-03a`, [`DisplayRefusal::FieldMostlyEscapes`]).
+/// Most code points one field may write as escapes that do not read as what they stand
+/// for (`\uXXXX`, `\b`, `\f`, `\r`) when those escapes take more than a quarter of the
+/// field as written (`EM-03a`, [`DisplayRefusal::FieldMostlyEscapes`]).
 ///
 /// A field is refused only when both hold: more than this many escapes, and escapes
 /// making up more than a quarter of its characters. Sixty-four escapes are a sentence of
@@ -169,13 +190,18 @@ pub const MAX_DISPLAY_ARGUMENTS: usize = 64;
 /// mostly escapes and long: 300 invisible characters around one token, for instance.
 ///
 /// Counted are the code points written in the `\uXXXX` form, whoever wrote them: the
-/// display, canonical JSON for a control character, or a space after a space. The
-/// two-character escapes (`\"`, `\\`, `\n`, `\t`) read as what they are and are not
-/// counted, so a JSON document carried as a string stays approvable.
+/// display, canonical JSON for a control character, or a space after a space or at the
+/// edge of a field or a string. Counted too, at two characters each, are `\b`, `\f` and
+/// `\r`: a backspace, a form feed and a carriage return show nothing on a page, so a field
+/// of them around one token is as unreadable as one of zero-width spaces. Text with Windows
+/// line ends stays approvable: a line of four characters or more and its `\r\n` are never
+/// more than a quarter escapes. The two-character escapes that read as what they are
+/// (`\"`, `\\`, `\n`, `\t`) are not counted, so a JSON document or a multi-line text
+/// carried as a string stays approvable.
 pub const MAX_DISPLAY_FIELD_ESCAPES: usize = 64;
 
-/// Most code points one signing page, or one notice, may write as `\uXXXX` escapes when
-/// those escapes take more than a quarter of its text (`EM-03a`,
+/// Most code points one signing page, or one notice, may write as escapes when those
+/// escapes take more than a quarter of its text (`EM-03a`,
 /// [`DisplayRefusal::PageMostlyEscapes`], [`DisplayRefusal::NoticeMostlyEscapes`]).
 ///
 /// Counted as [`MAX_DISPLAY_FIELD_ESCAPES`] is, over the whole view. Twice the field
@@ -213,6 +239,12 @@ pub enum DisplayRefusal {
     DuplicateArgumentMetadata,
     /// An argument name is empty: there is nothing to show for it.
     EmptyArgumentName,
+    /// A provenance entry gives a record name that is empty: there is nothing to show for
+    /// it. An entry that names no record gives `None`.
+    EmptyRecordName,
+    /// A provenance entry gives a source label that is empty: there is nothing to show for
+    /// it. An argument with no entry is shown as `unattributed`.
+    EmptySourceLabel,
     /// A provenance entry names no argument of the request. Dropping it would hide what it
     /// says; showing it would describe nothing that is signed.
     MetadataForUnknownArgument,
@@ -224,10 +256,15 @@ pub enum DisplayRefusal {
     FieldMostlyEscapes,
     /// The signing page is mostly escapes ([`MAX_DISPLAY_PAGE_ESCAPES`]).
     PageMostlyEscapes,
-    /// The notice is longer than [`MAX_DISPLAY_TOTAL_CHARS`].
+    /// The notice is longer than [`MAX_DISPLAY_TOTAL_CHARS`]. A backstop: a notice is never
+    /// longer than its page, which is checked first.
     NoticeTooLong,
     /// The notice is mostly escapes ([`MAX_DISPLAY_PAGE_ESCAPES`]).
     NoticeMostlyEscapes,
+    /// The subject fails the checks of [`ApprovalSubject::request_key`], so there is no
+    /// request to show or to sign. Only [`ensure_displayable`] gives this:
+    /// [`Ticket::register`] refuses such a subject with its own error first.
+    InvalidSubject,
 }
 
 impl DisplayRefusal {
@@ -248,6 +285,8 @@ impl DisplayRefusal {
                 "an argument has more than one provenance metadata entry"
             }
             Self::EmptyArgumentName => "an argument name is empty and cannot be shown",
+            Self::EmptyRecordName => "a record name is empty and cannot be shown",
+            Self::EmptySourceLabel => "a source label is empty and cannot be shown",
             Self::MetadataForUnknownArgument => {
                 "a provenance metadata entry names no argument of the request"
             }
@@ -261,6 +300,7 @@ impl DisplayRefusal {
                 "the notice exceeds the display bound and is never shown truncated"
             }
             Self::NoticeMostlyEscapes => "the notice is mostly escapes and cannot be read",
+            Self::InvalidSubject => "the approval subject is invalid and has nothing to show",
         }
     }
 }
@@ -291,7 +331,8 @@ pub struct SanitizedText {
     /// Characters of `text`.
     chars: usize,
     replaced_dangerous_chars: usize,
-    /// Code points written as `\uXXXX`, and the characters those escapes take.
+    /// Code points written as an escape the share counts (`\uXXXX`, `\b`, `\f`, `\r`),
+    /// and the characters those escapes take.
     escapes: usize,
     escape_chars: usize,
     right_to_left: bool,
@@ -309,7 +350,7 @@ impl SanitizedText {
     /// every character outside printable ASCII.
     ///
     /// The count does not include the escapes canonical JSON itself writes for `U+0000`
-    /// to `U+001F` inside an argument name or value, nor spaces written as ` `.
+    /// to `U+001F` inside an argument name or value, nor spaces written as `\u0020`.
     #[must_use]
     pub const fn replaced_dangerous_chars(&self) -> usize {
         self.replaced_dangerous_chars
@@ -354,7 +395,7 @@ impl std::fmt::Display for SanitizedText {
 /// quotation mark left as it is: a backslash is doubled, a control character with a short
 /// JSON escape takes it (`\b`, `\t`, `\n`, `\f`, `\r`), and every other character outside
 /// `U+0020..=U+007E` is written as `\uXXXX` (a surrogate pair above `U+FFFF`). A space
-/// that begins or ends the text, or follows another space, is written as ` `.
+/// that begins or ends the text, or follows another space, is written as `\u0020`.
 ///
 /// Nothing is replaced by a placeholder and nothing is dropped, so two different texts
 /// are never written alike, and undoing the escapes gives back `raw` exactly. Why that
@@ -371,6 +412,36 @@ pub fn sanitize_display_text(raw: &str, max_chars: usize) -> Result<SanitizedTex
     field.finish()
 }
 
+/// Proof that one request can be shown in full: what [`ensure_displayable`] gives for a
+/// request it accepts, and what nothing else can build (`EM-03a`).
+///
+/// It holds the request key of the subject it was built for
+/// ([`ApprovalSubject::request_key`]). The throughput governor's admission
+/// ([`crate::ThroughputGovernor::admit`]) takes one and refuses a request whose key is not
+/// that one ([`crate::ThroughputRefusal::NotDisplayable`]), so a request with no page never
+/// holds a pending slot.
+///
+/// The field is private and there is no constructor:
+///
+/// ```compile_fail,E0451
+/// let forged = tatarus_approval::display::Displayable {
+///     request_key: tatarus_core::Sha256Digest::from_bytes([0; 32]),
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Displayable {
+    request_key: Sha256Digest,
+}
+
+impl Displayable {
+    /// The request key of the subject this witness was built for: the key admission
+    /// compares with [`crate::ApprovalRequest::request_key`].
+    #[must_use]
+    pub const fn request_key(&self) -> &Sha256Digest {
+        &self.request_key
+    }
+}
+
 /// Checks that a request can be shown in full, exactly as [`Ticket::register`] decides
 /// it: everything an approver signs in `subject` (the backend, the tool, the target and
 /// every argument name and value), the annotations of `input`, and the notice (`EM-03a`).
@@ -379,16 +450,21 @@ pub fn sanitize_display_text(raw: &str, max_chars: usize) -> Result<SanitizedTex
 /// ticket and no challenge is ever issued for it, and [`render_views`] builds its views
 /// through the same code from what the ticket stored, so a registered ticket always
 /// renders, and always to the same views. A caller that holds approval capacity for a
-/// request before registering it (the throughput governor's admission) must call this
-/// first, so that a request with no page never takes a pending slot.
+/// request before registering it (the throughput governor's admission) needs the
+/// [`Displayable`] this returns, so a request with no page never takes a pending slot.
 ///
 /// # Errors
-/// Returns the [`DisplayRefusal`] that stops the request from being shown.
+/// Returns the [`DisplayRefusal`] that stops the request from being shown, or
+/// [`DisplayRefusal::InvalidSubject`] when `subject` has no request key.
 pub fn ensure_displayable(
     subject: &ApprovalSubject,
     input: &DisplayInput,
-) -> Result<(), DisplayRefusal> {
-    DisplayModel::build(subject, input).map(|_| ())
+) -> Result<Displayable, DisplayRefusal> {
+    DisplayModel::build(subject, input)?;
+    let request_key = subject
+        .request_key()
+        .map_err(|_| DisplayRefusal::InvalidSubject)?;
+    Ok(Displayable { request_key })
 }
 
 /// Whether `ch` is written as itself: printable ASCII. The space and the backslash are
@@ -399,21 +475,23 @@ const fn is_printable_ascii(ch: char) -> bool {
 
 /// Whether `ch` belongs to a right-to-left block (see
 /// [`SanitizedText::contains_right_to_left`]). Over-inclusive at the edges: the marks,
-/// noncharacters and unassigned code points inside these blocks count too.
+/// noncharacters and unassigned code points inside these blocks count too, among them
+/// `U+FEFD` and `U+FEFE`, unassigned with the default bidirectional class AL. The byte
+/// order mark `U+FEFF` at the end of that block is a boundary neutral and does not.
 const fn is_right_to_left(ch: char) -> bool {
     matches!(
         ch,
         '\u{0590}'..='\u{08FF}'
             | '\u{200F}'
             | '\u{FB1D}'..='\u{FDFF}'
-            | '\u{FE70}'..='\u{FEFC}'
+            | '\u{FE70}'..='\u{FEFE}'
             | '\u{10800}'..='\u{10FFF}'
             | '\u{1E800}'..='\u{1EFFF}'
     )
 }
 
-/// Whether a text of `chars` written characters with `escapes` code points in `\uXXXX`
-/// form taking `escape_chars` of them is mostly escapes, under the bound `max_escapes`.
+/// Whether a text of `chars` written characters with `escapes` counted escapes taking
+/// `escape_chars` of them is mostly escapes, under the bound `max_escapes`.
 const fn is_mostly_escapes(
     chars: usize,
     escapes: usize,
@@ -468,6 +546,22 @@ impl FieldWriter {
         self.escape_chars = self.escape_chars.saturating_add(units.saturating_mul(6));
     }
 
+    /// Counts one two-character escape already written for a control character that no
+    /// page shows: a backspace, a form feed or a carriage return (`\b`, `\f`, `\r`).
+    const fn count_control_escape(&mut self) {
+        self.escapes = self.escapes.saturating_add(1);
+        self.escape_chars = self.escape_chars.saturating_add(2);
+    }
+
+    /// Writes `\` and `letter`, the escape of a control character that no page shows
+    /// (`\b`, `\f`, `\r`), and counts it.
+    fn push_control_escape(&mut self, letter: char) -> Result<(), DisplayRefusal> {
+        self.push('\\')?;
+        self.push(letter)?;
+        self.count_control_escape();
+        Ok(())
+    }
+
     /// Writes `ch` as `\uXXXX`, one escape for each UTF-16 code unit, as JSON spells it.
     fn push_escape(&mut self, ch: char) -> Result<(), DisplayRefusal> {
         let mut units = [0_u16; 2];
@@ -486,11 +580,11 @@ impl FieldWriter {
             self.right_to_left = true;
         }
         match ch {
-            '\u{0008}' => self.push_str("\\b"),
             '\t' => self.push_str("\\t"),
             '\n' => self.push_str("\\n"),
-            '\u{000C}' => self.push_str("\\f"),
-            '\r' => self.push_str("\\r"),
+            '\u{0008}' => self.push_control_escape('b'),
+            '\u{000C}' => self.push_control_escape('f'),
+            '\r' => self.push_control_escape('r'),
             _ => self.push_escape(ch),
         }
     }
@@ -512,33 +606,48 @@ impl FieldWriter {
         Ok(())
     }
 
-    /// Writes canonical JSON text. Its own escapes are copied as they stand; every other
-    /// character outside printable ASCII, and a space after a space, which canonical JSON
-    /// writes raw and only inside strings, becomes an escape. The result is JSON for the
-    /// same value.
+    /// Writes canonical JSON text. Its own escapes are copied as they stand. Every other
+    /// character outside printable ASCII becomes an escape, and so does a space that follows
+    /// a space or that is next to the quotation mark opening or closing a string: canonical
+    /// JSON writes a space raw, and only inside a string. The result is JSON for the same
+    /// value.
     fn write_canonical_json(&mut self, canonical: &str) -> Result<(), DisplayRefusal> {
+        let mut in_string = false;
+        let mut after_opening_quote = false;
         let mut after_space = false;
         let mut after_backslash = false;
-        for ch in canonical.chars() {
+        let mut rest = canonical.chars().peekable();
+        while let Some(ch) = rest.next() {
+            let opens_string = !after_backslash && !in_string && ch == '"';
             if after_backslash {
                 // The character a canonical escape names (`\n`, `\"`, `\\`, `\u001b`).
                 self.push(ch)?;
-                if ch == 'u' {
+                match ch {
                     // Canonical JSON writes `\u00XX` for a control character: one code
                     // point, six characters, as unreadable as any other escape.
-                    self.count_escape(1);
+                    'u' => self.count_escape(1),
+                    // A backspace, a form feed or a carriage return: nothing a page shows.
+                    'b' | 'f' | 'r' => self.count_control_escape(),
+                    _ => {}
                 }
                 after_backslash = false;
             } else if ch == '\\' {
                 self.push(ch)?;
                 after_backslash = true;
-            } else if ch == ' ' && after_space {
+            } else if ch == '"' {
+                self.push(ch)?;
+                in_string = !in_string;
+            } else if ch == ' ' && (after_space || after_opening_quote || rest.peek() == Some(&'"'))
+            {
+                // A space is always inside a string, so a quotation mark after it is not
+                // escaped and closes the string.
                 self.push_escape(ch)?;
             } else if is_printable_ascii(ch) {
                 self.push(ch)?;
             } else {
                 self.push_hidden(ch)?;
             }
+            after_opening_quote = opens_string;
             after_space = ch == ' ';
         }
         Ok(())
@@ -662,22 +771,50 @@ fn notice_line(name: &SanitizedText, value: &SanitizedText) -> SanitizedText {
     }
 }
 
+/// The zones of an argument that no annotation places in any zone: the least trusted.
+const UNATTRIBUTED_ZONES: &[DataZone] = &[DataZone::LEAST_TRUSTED];
+
+/// One argument row of the signing page as the model holds it.
+struct ArgumentRow<'a> {
+    name: SanitizedText,
+    canonical_value: SanitizedText,
+    referenced_record_name: Option<SanitizedText>,
+    source_label: SanitizedText,
+    /// The zones as the annotation gives them, never empty. For a registered ticket that is
+    /// the set registration stored ([`DisplayInput::with_zone_sets`]).
+    zones: &'a [DataZone],
+    pasted_or_unattested: bool,
+}
+
+impl ArgumentRow<'_> {
+    fn into_display(self) -> ArgumentDisplay {
+        ArgumentDisplay {
+            name: self.name,
+            canonical_value: self.canonical_value,
+            referenced_record_name: self.referenced_record_name,
+            source_label: self.source_label,
+            zones: self.zones.to_vec(),
+            pasted_or_unattested: self.pasted_or_unattested,
+        }
+    }
+}
+
 /// Every text of both views, built once from a subject and its annotations.
-struct DisplayModel {
+struct DisplayModel<'a> {
     backend: SanitizedText,
     tool: SanitizedText,
     target: SanitizedText,
-    arguments: Vec<ArgumentDisplay>,
+    arguments: Vec<ArgumentRow<'a>>,
     notice_lines: Vec<SanitizedText>,
     preview: PreviewBanner,
     total_sanitized_chars: usize,
 }
 
-impl DisplayModel {
+impl<'a> DisplayModel<'a> {
     /// Builds every text of the signing page and the notice, or refuses the request.
     /// Registration and rendering both come through here, so what one accepts the other
     /// shows, and shows the same way.
-    fn build(subject: &ApprovalSubject, input: &DisplayInput) -> Result<Self, DisplayRefusal> {
+    fn build(subject: &ApprovalSubject, input: &'a DisplayInput) -> Result<Self, DisplayRefusal> {
         let Value::Object(members) = &subject.arguments else {
             return Err(DisplayRefusal::ArgumentsNotAnObject);
         };
@@ -686,10 +823,17 @@ impl DisplayModel {
         }
 
         // Each provenance entry describes exactly one argument, and no argument has two.
+        // What an entry gives to be shown is not empty.
         let mut metadata: BTreeMap<&str, &ArgumentMetadata> = BTreeMap::new();
         for entry in &input.argument_metadata {
             if !members.contains_key(&entry.name) {
                 return Err(DisplayRefusal::MetadataForUnknownArgument);
+            }
+            if entry.referenced_record_name.as_deref() == Some("") {
+                return Err(DisplayRefusal::EmptyRecordName);
+            }
+            if entry.source_label.is_empty() {
+                return Err(DisplayRefusal::EmptySourceLabel);
             }
             if metadata.insert(entry.name.as_str(), entry).is_some() {
                 return Err(DisplayRefusal::DuplicateArgumentMetadata);
@@ -726,19 +870,17 @@ impl DisplayModel {
                 .transpose()?;
             let raw_source = meta.map_or("unattributed", |m| m.source_label.as_str());
             let source_label = page.plain_text(raw_source)?;
-            let mut zones = meta.map_or_else(|| vec![DataZone::Zone3], |m| m.zones.clone());
-            if zones.is_empty() {
-                zones.push(DataZone::Zone3);
-            }
-            // The zones are a set: sorting and removing repeats loses no zone.
-            zones.sort();
-            zones.dedup();
+            // Taken as given: registration stored them as a set, at most three zones long.
+            let zones = meta
+                .map(|m| m.zones.as_slice())
+                .filter(|zones| !zones.is_empty())
+                .unwrap_or(UNATTRIBUTED_ZONES);
             // Fail closed on missing provenance metadata: mark unattributed arguments
             // unattested.
             let pasted_or_unattested = meta.is_none_or(|m| m.pasted_or_unattested);
 
             notice_lines.push(notice_line(&name, &canonical_value));
-            arguments.push(ArgumentDisplay {
+            arguments.push(ArgumentRow {
                 name,
                 canonical_value,
                 referenced_record_name: record_name,
@@ -750,12 +892,13 @@ impl DisplayModel {
         let preview = Self::preview(subject.preview, input.preview_summary.as_deref(), &mut page)?;
         page.check_escapes()?;
 
-        // The notice repeats the tool, the target and every argument: it is bounded like
-        // the page, on its own.
+        // The notice repeats the backend, the tool, the target and every argument: it is
+        // bounded like the page, on its own.
         let mut notice = ViewBudget::new(
             DisplayRefusal::NoticeTooLong,
             DisplayRefusal::NoticeMostlyEscapes,
         );
+        notice.take(&backend)?;
         notice.take(&tool)?;
         notice.take(&target)?;
         for line in &notice_lines {
@@ -869,6 +1012,9 @@ pub struct ArgumentMetadata {
     /// Verified provenance source label (for example `"user_prompt"`, `"mcp:web-search"`).
     pub source_label: String,
     /// Every [`DataZone`] in which this value was observed; empty defaults to `[Zone3]`.
+    ///
+    /// The zones are a set: [`Ticket::register`] stores them sorted and each zone once,
+    /// however long the list given, and the page shows the stored list as it is.
     pub zones: Vec<DataZone>,
     /// Whether the value arrived as pasted or unattested input (`APR-027`).
     pub pasted_or_unattested: bool,
@@ -897,11 +1043,11 @@ impl CumulativeSpendSummary {
 /// The verified context a page shows beside the signed request (`APR-026..030`).
 ///
 /// None of it is in `H`. It is given once, in [`crate::TicketSpec::display`], checked when
-/// the ticket is registered ([`ensure_displayable`]) and stored on the ticket
-/// ([`Ticket::display_input`]), so every rendering of a ticket shows the same annotations
-/// and a ticket that registers always renders (`EM-03a`). A value that changes later (a
-/// running total, a record's name) is shown as it stood at registration; showing a newer
-/// one takes a new ticket.
+/// the ticket is registered ([`ensure_displayable`]) and stored on the ticket, the zones of
+/// each annotation as a set ([`Ticket::display_input`]), so every rendering of a ticket
+/// shows the same annotations and a ticket that registers always renders (`EM-03a`). A
+/// value that changes later (a running total, a record's name) is shown as it stood at
+/// registration; showing a newer one takes a new ticket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisplayInput {
     /// Per-argument provenance, zones, and record names (`APR-026`, `APR-027`).
@@ -914,6 +1060,23 @@ pub struct DisplayInput {
     pub preview_summary: Option<String>,
     /// Optional deep-path auditor verdict (`APR-030`).
     pub auditor_verdict: Option<AuditorVerdict>,
+}
+
+impl DisplayInput {
+    /// This input with the zones of every annotation made a set: sorted, each zone once.
+    ///
+    /// [`Ticket::register`] stores the input in this form, so a list of any length given in
+    /// [`crate::TicketSpec::display`] is stored as at most the three zones there are, and
+    /// every rendering shows the stored list as it is. One pass over each list, with no
+    /// copy of it. Nothing else changes, and no zone is lost.
+    #[must_use]
+    pub(crate) fn with_zone_sets(mut self) -> Self {
+        for entry in &mut self.argument_metadata {
+            let zones: BTreeSet<DataZone> = entry.zones.iter().copied().collect();
+            entry.zones = zones.into_iter().collect();
+        }
+        self
+    }
 }
 
 /// Sanitized per-argument row rendered on the signing page.
@@ -1026,6 +1189,8 @@ pub struct IndependentNoticeView {
     pub ticket_id: String,
     /// Request digest `H` (`sha256:<hex>`).
     pub h_prefixed: String,
+    /// Sanitized backend name, as on the signing page ([`SigningPageView::backend`]).
+    pub backend: SanitizedText,
     /// Sanitized tool name.
     pub tool: SanitizedText,
     /// Sanitized target URI.
@@ -1033,8 +1198,8 @@ pub struct IndependentNoticeView {
     /// One line for every argument, `"name":canonical_value`, each part as whole as on the
     /// signing page: the member of the canonical JSON arguments object, written by the
     /// display rule. The name is a JSON string, so the separator is the `:` after its
-    /// closing quotation mark. The tool, the target and the lines are together at most
-    /// [`MAX_DISPLAY_TOTAL_CHARS`] characters.
+    /// closing quotation mark. The backend, the tool, the target and the lines are together
+    /// at most [`MAX_DISPLAY_TOTAL_CHARS`] characters.
     pub key_arguments: Vec<SanitizedText>,
     /// Confirmation code for the approver (`Compare` or `Entry`).
     pub code: NoticeCode,
@@ -1097,10 +1262,14 @@ pub fn render_views(
     let page = SigningPageView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
         h_prefixed: h_prefixed.clone(),
-        backend: model.backend,
+        backend: model.backend.clone(),
         tool: model.tool.clone(),
         target: model.target.clone(),
-        arguments: model.arguments,
+        arguments: model
+            .arguments
+            .into_iter()
+            .map(ArgumentRow::into_display)
+            .collect(),
         tree_taint: input.tree_taint,
         cumulative_spend: input.cumulative_spend,
         preview: model.preview,
@@ -1112,6 +1281,7 @@ pub fn render_views(
     let notice = IndependentNoticeView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
         h_prefixed,
+        backend: model.backend,
         tool: model.tool,
         target: model.target,
         key_arguments: model.notice_lines,

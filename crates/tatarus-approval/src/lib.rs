@@ -55,7 +55,10 @@
 //!    can construct a [`VerifiedAssertion`], only [`Ticket::verify_for_engine`]
 //!    and [`Ticket::redeem_at_mint`] construct [`VerifiedApprovals`], and
 //!    [`Ticket::redeem_at_mint`] transitions the ticket to `Redeemed` before
-//!    returning [`Redemption`], making double redemption impossible.
+//!    returning [`Redemption`], making double redemption impossible. Only
+//!    [`display::ensure_displayable`] constructs a [`display::Displayable`], and
+//!    [`ThroughputGovernor`] admits a request only with the one built for it, so
+//!    a request that has no signing page never holds a pending slot.
 //! 3. **Refusal vs outage separation.** Capacity exhaustion on an approver
 //!    group queue maps to [`Reason::ApprovalCapacity`] (HTTP 503 with
 //!    `Retry-After`), whereas policy holds, denials, expirations, voids, and

@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use tatarus_approval::display::{Displayable, ensure_displayable};
 use tatarus_approval::{
     ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
     DEFAULT_DISTINCT_PERSON_ACROSS_RULES, DisplayInput, HoldingRule, PreviewBinding, RelyingParty,
@@ -474,6 +475,41 @@ pub(crate) fn group_hold(rule: &str, group: &str, rota: &str, count: ApproverCou
         approver_count: count,
         code_mode: CodeMode::Compare,
     }
+}
+
+/// The witness admission takes for a real request (`EM-03a`): a self-approved subject whose
+/// only argument `tag` is `tag` in hexadecimal, checked by `ensure_displayable` as
+/// registration checks it. A test of the throughput governor takes the request key of a
+/// request from here ([`witnessed_key`]), so one tag gives one key and two tags give two.
+pub(crate) fn display_witness(tag: &[u8]) -> Displayable {
+    let mut arguments = Object::new();
+    arguments
+        .insert("tag", Value::from(hex::encode(tag)))
+        .unwrap();
+    let subject = ApprovalSubject {
+        backend: BackendName::parse("ledger").unwrap(),
+        tool: ToolName::parse("transfer_funds").unwrap(),
+        tool_pin: sha256(b"pinned-tool-def-v2"),
+        arguments: Value::Object(arguments),
+        idempotency_key: None,
+        target: ResourceUri::parse("https://mcp.eval.example/ledger").unwrap(),
+        sub: Subject::User(UserHandle::from_bytes([0x07; 8])),
+        actor_chain: vec![
+            SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap(),
+        ],
+        txn: Txn::from_random([0xab; 16]),
+        policy_version: "floor:v1+finance:v4".to_owned(),
+        holding_rules: [RuleId::parse("finance::self_hold").unwrap()].into(),
+        ticket_nonce: [0x5a; 32],
+        expires_at: T0.plus(SINGLE_APPROVER_TTL),
+        preview: PreviewBinding::NotRequired,
+    };
+    ensure_displayable(&subject, &DisplayInput::default()).unwrap()
+}
+
+/// The request key of the request [`display_witness`] builds for `tag`.
+pub(crate) fn witnessed_key(tag: &[u8]) -> Sha256Digest {
+    *display_witness(tag).request_key()
 }
 
 pub(crate) fn self_hold(rule: &str, mode: CodeMode) -> HoldingRule {

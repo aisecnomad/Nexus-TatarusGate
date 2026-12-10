@@ -23,7 +23,7 @@ use tatarus_approval::{
     sanitize_display_text,
 };
 use tatarus_canon::{Limits, Object, Value, parse};
-use tatarus_core::{ActionClass, ActionClasses, Effect};
+use tatarus_core::{ActionClass, ActionClasses, BackendName, DataZone, Effect};
 
 use crate::common::{TestWorld, self_hold};
 
@@ -52,7 +52,7 @@ fn render(ticket: &Ticket) -> (SigningPageView, IndependentNoticeView) {
 
 /// Whether `spec` can be shown, as registration decides it.
 fn displayable(spec: &TicketSpec) -> Result<(), DisplayRefusal> {
-    ensure_displayable(&spec.subject, &spec.display)
+    ensure_displayable(&spec.subject, &spec.display).map(|_| ())
 }
 
 /// Asserts that `spec` is refused with `refusal`, both by the check and by registration.
@@ -147,10 +147,14 @@ fn page_chars(page: &SigningPageView) -> usize {
 
 /// Characters of the text of a notice.
 fn notice_chars(notice: &IndependentNoticeView) -> usize {
-    [chars(&notice.tool), chars(&notice.target)]
-        .into_iter()
-        .chain(notice.key_arguments.iter().map(chars))
-        .sum()
+    [
+        chars(&notice.backend),
+        chars(&notice.tool),
+        chars(&notice.target),
+    ]
+    .into_iter()
+    .chain(notice.key_arguments.iter().map(chars))
+    .sum()
 }
 
 /// The name an argument row shows, read back from its JSON string.
@@ -244,7 +248,7 @@ fn right_to_left_text_cannot_reorder_digits_or_punctuation() {
     // Every right-to-left range, at both ends, is written as an escape.
     for c in concat!(
         "\u{0590}\u{05D0}\u{0600}\u{0627}\u{0660}\u{0669}\u{06F0}\u{06F9}\u{07C0}\u{0800}",
-        "\u{08FF}\u{FB1D}\u{FDFF}\u{FE70}\u{FEFC}\u{10800}\u{10FFF}\u{1E800}\u{1E900}",
+        "\u{08FF}\u{FB1D}\u{FDFF}\u{FE70}\u{FEFC}\u{FEFE}\u{10800}\u{10FFF}\u{1E800}\u{1E900}",
         "\u{1EFFF}"
     )
     .chars()
@@ -423,28 +427,28 @@ fn the_notice_is_held_to_the_page_bound() {
     let (_page, notice) = render(&ticket);
     assert!(notice_chars(&notice) <= MAX_DISPLAY_TOTAL_CHARS);
 
-    // At the bound exactly. With an empty source label on every argument the page holds no
-    // annotation, and the notice is the page without the backend and with one `:` a line,
-    // so with 64 arguments the notice is the longer view and the one that binds.
+    // At the bound exactly. The notice shows what the page signs (the backend, the tool,
+    // the target, every name and value) with one `:` a line, and the page shows a source
+    // label of at least one character on every row (an empty one is refused, second review
+    // of EM-03a, finding 5). With labels of one character and no record name the two views
+    // are the same length, and they reach the bound together.
     let arguments = MAX_DISPLAY_ARGUMENTS;
     let build = |extra: usize| {
         let mut spec = spec_with(&world, many(arguments, extra));
         spec.display.argument_metadata = (0..arguments)
-            .map(|i| metadata(&format!("k{i:02}"), None, ""))
+            .map(|i| metadata(&format!("k{i:02}"), None, "s"))
             .collect();
         spec
     };
     let (page, notice) = render(&register_spec(&world, build(0)).unwrap());
-    assert_eq!(
-        notice_chars(&notice),
-        page_chars(&page) - page.backend.as_str().len() + arguments
-    );
+    assert_eq!(notice_chars(&notice), page_chars(&page));
     let room = MAX_DISPLAY_TOTAL_CHARS - notice_chars(&notice);
     let (page, notice) = render(&register_spec(&world, build(room)).unwrap());
     assert_eq!(notice_chars(&notice), MAX_DISPLAY_TOTAL_CHARS);
-    assert!(page_chars(&page) < MAX_DISPLAY_TOTAL_CHARS);
-    // One character more: the page still fits, the notice does not.
-    refused_as(&world, build(room + 1), DisplayRefusal::NoticeTooLong);
+    assert_eq!(page_chars(&page), MAX_DISPLAY_TOTAL_CHARS);
+    // One character more is refused. The notice is never the longer view, so the page
+    // refuses first, on its annotations: the signed text alone still fits.
+    refused_as(&world, build(room + 1), DisplayRefusal::AnnotationsTooLong);
 }
 
 #[test]
@@ -572,9 +576,8 @@ fn a_page_or_a_notice_of_escapes_is_refused_on_both_sides_of_its_bounds() {
         DisplayRefusal::PageMostlyEscapes,
     );
 
-    // The notice has neither the backend nor the annotations, so it can be mostly escapes
-    // where the page is not: 129 escapes in the values, diluted on the page by two long
-    // record names in ASCII.
+    // The notice has no annotations, so it can be mostly escapes where the page is not: 129
+    // escapes in the values, diluted on the page by two long record names in ASCII.
     let notice_case = |last: usize| {
         let values = [43, 43, last].map(|count| Value::from(zero_width(count)));
         let members: Vec<(String, Value)> = values
@@ -856,6 +859,437 @@ fn the_displayability_check_is_the_registration_check() {
     );
 }
 
+/// `text` with each `@` replaced by the escape a space is written as where it cannot be
+/// written raw: a backslash, `u` and `0020`.
+fn spaced(text: &str) -> String {
+    text.replace('@', "\u{5c}u0020")
+}
+
+/// A spec whose only argument is `memo`, the string `text`.
+fn memo_spec(world: &TestWorld, text: &str) -> TicketSpec {
+    spec_with(world, object(&[("memo", Value::from(text))]))
+}
+
+/// A spec whose only argument `to` carries the annotation `entry`.
+fn annotated_spec(world: &TestWorld, entry: ArgumentMetadata) -> TicketSpec {
+    let mut spec = spec_with(world, json(r#"{"to":"acct_1"}"#));
+    spec.display.argument_metadata = vec![entry];
+    spec
+}
+
+#[test]
+fn a_space_next_to_a_quotation_mark_of_a_json_string_is_an_escape() {
+    // Second review of EM-03a, finding 1 (confirmed by running before the fix: the property
+    // `any_argument_is_written_in_printable_ascii_and_injectively` failed about once in
+    // thirty runs, on the value `""` against `" "`, which were written `""` and `" "` and
+    // differ only by a space). A space right after the opening quotation mark of a JSON
+    // string, or right before its closing one, is written as an escape, as at the edge of a
+    // plain-text field. The notice has no template contract, so without the rule `"x"` and
+    // `"x "` could differ there only by a thin gap.
+    let world = TestWorld::new();
+    // `@` stands for the escape of a space.
+    let cases = [
+        ("", r#""""#),
+        (" ", r#""@""#),
+        ("x", r#""x""#),
+        ("x ", r#""x@""#),
+        (" x", r#""@x""#),
+        ("  ", r#""@@""#),
+        ("a b", r#""a b""#),
+        ("a  b", r#""a @b""#),
+        // An escaped quotation mark or backslash is inside the string: only a space next to
+        // a delimiter is an edge.
+        ("\" a\"", r#""\" a\"""#),
+        ("a\\ ", r#""a\\@""#),
+    ]
+    .map(|(text, written)| (text, spaced(written)));
+    for (text, written) in &cases {
+        let (text, written) = (*text, written.as_str());
+        // A value, and a line of the notice.
+        let ticket = register(&world, object(&[("memo", Value::from(text))])).unwrap();
+        let (page, notice) = render(&ticket);
+        let value = page.arguments[0].canonical_value.as_str();
+        assert_eq!(value, written, "{text:?}");
+        assert_eq!(
+            notice.key_arguments[0].as_str(),
+            format!("\"memo\":{written}")
+        );
+        assert_eq!(
+            parse(value.as_bytes(), &Limits::DEFAULT).unwrap(),
+            Value::from(text)
+        );
+
+        // A string nested in an array and in an object, as a member name and a value.
+        let nested = Value::Array(vec![
+            Value::from(text),
+            object(&[(text, Value::from(text))]),
+        ]);
+        let (_, value) = only_row(&world, object(&[("memo", nested.clone())]));
+        assert_eq!(value, format!("[{written},{{{written}:{written}}}]"));
+        assert_eq!(parse(value.as_bytes(), &Limits::DEFAULT).unwrap(), nested);
+
+        // An argument name (the empty name is refused on its own).
+        if !text.is_empty() {
+            let (name, _) = only_row(&world, object(&[(text, json("1"))]));
+            assert_eq!(name, written);
+        }
+    }
+    for (i, (_, a)) in cases.iter().enumerate() {
+        for (_, b) in cases.iter().skip(i + 1) {
+            assert_visibly_different(a, b);
+        }
+    }
+}
+
+#[test]
+fn every_short_json_string_is_shown_injectively_and_a_changed_character_is_seen() {
+    // Second review of EM-03a, finding 1: the property
+    // `any_argument_is_written_in_printable_ascii_and_injectively` checked by every string of
+    // up to three characters over an alphabet of the cases that matter, so that it does not
+    // rest on a random draw: a space, a letter, a quotation mark, a backslash, a control
+    // character and a no-break space.
+    let world = TestWorld::new();
+    let alphabet = [' ', 'x', '"', '\\', '\u{0001}', '\u{00A0}'];
+    let mut texts = vec![String::new()];
+    let mut last = vec![String::new()];
+    for _ in 0..3 {
+        last = last
+            .iter()
+            .flat_map(|text| alphabet.iter().map(move |c| format!("{text}{c}")))
+            .collect();
+        texts.extend(last.iter().cloned());
+    }
+    let mut written = std::collections::BTreeMap::new();
+    for text in &texts {
+        let (_, value) = only_row(&world, object(&[("memo", Value::from(text.as_str()))]));
+        assert!(obeys_the_rule(&value), "{value:?}");
+        assert_eq!(
+            parse(value.as_bytes(), &Limits::DEFAULT).unwrap(),
+            Value::from(text.as_str())
+        );
+        assert!(written.insert(text.clone(), value).is_none());
+    }
+    let mut shown: Vec<&String> = written.values().collect();
+    shown.sort();
+    shown.dedup();
+    assert_eq!(shown.len(), texts.len(), "two strings are written alike");
+
+    // What the property compares: a text and the same text with one character changed, or
+    // the empty text and a text of one character.
+    for (text, value) in &written {
+        for at in 0..text.chars().count().max(1) {
+            for with in alphabet {
+                let other = mutate(text, at, with);
+                if &other != text {
+                    assert_ne!(
+                        visible(value),
+                        visible(&written[&other]),
+                        "{text:?} {other:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_space_at_the_edge_of_a_plain_text_field_or_after_a_space_is_an_escape() {
+    // Second review of EM-03a, finding 2: only random cases checked these rules, and a
+    // change that wrote such a space raw survived some runs. They matter for the annotations
+    // (a record name, a source label, a preview summary): the backend, the tool and the target
+    // cannot hold a space.
+    // `@` stands for the escape of a space.
+    for (text, written) in [
+        (" a", "@a"),
+        ("a ", "a@"),
+        ("a  b", "a @b"),
+        ("a b", "a b"),
+        (" ", "@"),
+    ] {
+        let shown = sanitize_display_text(text, 64).unwrap();
+        assert_eq!(shown.as_str(), spaced(written), "{text:?}");
+        assert_eq!(shown_label(shown.as_str()), text);
+    }
+
+    let world = TestWorld::new();
+    let spec = annotated_spec(
+        &world,
+        metadata("to", Some(" Supplier  Ltd "), " user_prompt"),
+    );
+    let (page, _notice) = render(&register_spec(&world, spec).unwrap());
+    let row = &page.arguments[0];
+    assert_eq!(
+        row.referenced_record_name
+            .as_ref()
+            .map(SanitizedText::as_str),
+        Some(spaced("@Supplier @Ltd@").as_str())
+    );
+    assert_eq!(row.source_label.as_str(), spaced("@user_prompt"));
+}
+
+#[test]
+fn an_escape_above_the_basic_plane_counts_its_twelve_characters() {
+    // Second review of EM-03a, finding 2: a change that counted a surrogate-pair escape as
+    // six characters survived every test. U+1F600 is written as two `\uXXXX` escapes, twelve
+    // characters, and the escape share counts all twelve.
+    let world = TestWorld::new();
+    let smile = |count: usize| "\u{1F600}".repeat(count);
+    let at = MAX_DISPLAY_FIELD_ESCAPES;
+    let max = MAX_DISPLAY_FIELD_CHARS;
+
+    // The count: 64 are allowed, 65 are refused.
+    let shown = sanitize_display_text(&smile(at), max).unwrap();
+    assert_eq!(chars(&shown), 12 * at);
+    assert_eq!(shown.replaced_dangerous_chars(), at);
+    assert_eq!(
+        sanitize_display_text(&smile(at + 1), max),
+        Err(DisplayRefusal::FieldMostlyEscapes)
+    );
+    refused_as(
+        &world,
+        memo_spec(&world, &smile(at + 1)),
+        DisplayRefusal::FieldMostlyEscapes,
+    );
+
+    // The share: among 1,200 ASCII characters, 65 escapes take 780 of 1,980 characters, more
+    // than a quarter. At six characters each they would take 390, less than a quarter.
+    let diluted = format!("{}{}", smile(at + 1), "x".repeat(1_200));
+    assert_eq!(
+        sanitize_display_text(&diluted, max),
+        Err(DisplayRefusal::FieldMostlyEscapes)
+    );
+
+    // The quarter exactly: 20 escapes of twelve characters and 45 of six take 510, a quarter
+    // of 2,040. One ASCII character less and they take more than a quarter.
+    let mixed = |ascii: usize| {
+        format!(
+            "{}{}{}",
+            smile(20),
+            "\u{200B}".repeat(45),
+            "x".repeat(ascii)
+        )
+    };
+    let shown = sanitize_display_text(&mixed(1_530), max).unwrap();
+    assert_eq!(chars(&shown), 4 * 510);
+    assert_eq!(
+        sanitize_display_text(&mixed(1_529), max),
+        Err(DisplayRefusal::FieldMostlyEscapes)
+    );
+    // A signed value has its two quotation marks too.
+    assert_eq!(displayable(&memo_spec(&world, &mixed(1_528))), Ok(()));
+    refused_as(
+        &world,
+        memo_spec(&world, &mixed(1_527)),
+        DisplayRefusal::FieldMostlyEscapes,
+    );
+}
+
+#[test]
+fn the_right_to_left_flag_reaches_the_end_of_its_ranges() {
+    // Second review of EM-03a: a change that narrowed the plane-one range to `U+10CFF`
+    // survived every test (finding 2), and the unassigned U+FEFD and U+FEFE, whose default
+    // bidirectional class is AL, were left out (finding 7). The byte order mark U+FEFF is
+    // a boundary neutral and is not flagged.
+    for (text, right_to_left) in [
+        ("\u{10D00}", true),
+        ("\u{10EC0}", true),
+        ("\u{10F30}", true),
+        ("\u{10FFF}", true),
+        ("\u{FEFD}", true),
+        ("\u{FEFE}", true),
+        ("\u{FEFF}", false),
+        ("\u{11000}", false),
+    ] {
+        let shown = sanitize_display_text(text, 64).unwrap();
+        assert_eq!(shown.contains_right_to_left(), right_to_left, "{text:?}");
+        assert!(obeys_the_rule(shown.as_str()));
+    }
+}
+
+#[test]
+fn an_invisible_control_escape_counts_toward_the_escape_share() {
+    // Second review of EM-03a, finding 3 (confirmed by running before the fix: the memo
+    // below was accepted with U+0008 around the token, and refused with U+200B). `\b`, `\f`
+    // and `\r` stand for characters no page shows, so they count toward the escape share as
+    // `\u200b` does, with their two characters each.
+    let world = TestWorld::new();
+    let around = |noise: char| {
+        let noise = noise.to_string().repeat(100);
+        format!("{noise}acct_666{noise}")
+    };
+    for control in ['\u{0008}', '\u{000C}', '\r'] {
+        let text = around(control);
+        // A signed value, where canonical JSON writes the escape.
+        refused_as(
+            &world,
+            memo_spec(&world, &text),
+            DisplayRefusal::FieldMostlyEscapes,
+        );
+        // An argument name.
+        refused_as(
+            &world,
+            spec_with(&world, object(&[(text.as_str(), json("1"))])),
+            DisplayRefusal::FieldMostlyEscapes,
+        );
+        // An annotation, where the display writes it.
+        assert_eq!(
+            sanitize_display_text(&text, MAX_DISPLAY_FIELD_CHARS),
+            Err(DisplayRefusal::FieldMostlyEscapes)
+        );
+        refused_as(
+            &world,
+            annotated_spec(&world, metadata("to", Some(&text), "user_prompt")),
+            DisplayRefusal::FieldMostlyEscapes,
+        );
+    }
+    refused_as(
+        &world,
+        memo_spec(&world, &around('\u{200B}')),
+        DisplayRefusal::FieldMostlyEscapes,
+    );
+
+    // `\n`, `\t`, `\"` and `\\` read as what they are and are still not counted.
+    for repeated in ["\n", "\t", "\"", "\\"] {
+        let text = repeated.repeat(300);
+        assert_eq!(displayable(&memo_spec(&world, &text)), Ok(()));
+        assert!(sanitize_display_text(&text, MAX_DISPLAY_FIELD_CHARS).is_ok());
+    }
+    // Multi-line text stays approvable, and so does text with Windows line ends in lines of
+    // an ordinary length: each `\r` is two characters of a line.
+    let lines: String = (0..120).map(|i| format!("line {i:03}: ok\n")).collect();
+    let crlf: String = (0..80)
+        .map(|i| format!("{i:02} pay 10.00 USD\r\n"))
+        .collect();
+    for text in [lines, crlf] {
+        assert_eq!(displayable(&memo_spec(&world, &text)), Ok(()));
+        assert!(sanitize_display_text(&text, MAX_DISPLAY_FIELD_CHARS).is_ok());
+        let spec = annotated_spec(&world, metadata("to", Some(&text), "user_prompt"));
+        assert_eq!(displayable(&spec), Ok(()));
+    }
+}
+
+#[test]
+fn the_zones_of_an_annotation_are_stored_as_a_set() {
+    // Second review of EM-03a, finding 4 (confirmed by running before the fix: 64 entries of
+    // 1,000,000 zones each were stored whole, and sorted again on every rendering). There
+    // are three zones, so the set registration stores is at most three long.
+    let world = TestWorld::new();
+    let with_zones = |zones: Vec<DataZone>| {
+        let mut spec = spec_with(&world, json(r#"{"amount":1,"to":"acct_1"}"#));
+        spec.display.argument_metadata = vec![ArgumentMetadata {
+            zones,
+            ..metadata("to", None, "user_prompt")
+        }];
+        spec
+    };
+    let huge = [DataZone::Zone3, DataZone::Zone1].repeat(500_000);
+    let ticket = register_spec(&world, with_zones(huge)).unwrap();
+    let stored = &ticket.display_input().argument_metadata[0].zones;
+    assert_eq!(stored, &vec![DataZone::Zone1, DataZone::Zone3]);
+    let (page, _notice) = render(&ticket);
+    assert_eq!(
+        page.arguments[1].zones,
+        vec![DataZone::Zone1, DataZone::Zone3]
+    );
+
+    // Ordinary input is shown as before: sorted, without repeats, `Zone3` when none.
+    for (zones, kept, shown) in [
+        (
+            vec![DataZone::Zone2],
+            vec![DataZone::Zone2],
+            vec![DataZone::Zone2],
+        ),
+        (
+            vec![DataZone::Zone3, DataZone::Zone2, DataZone::Zone3],
+            vec![DataZone::Zone2, DataZone::Zone3],
+            vec![DataZone::Zone2, DataZone::Zone3],
+        ),
+        (Vec::new(), Vec::new(), vec![DataZone::Zone3]),
+    ] {
+        let ticket = register_spec(&world, with_zones(zones)).unwrap();
+        assert_eq!(ticket.display_input().argument_metadata[0].zones, kept);
+        let (page, _notice) = render(&ticket);
+        assert_eq!(page.arguments[1].zones, shown);
+        // An argument with no annotation is in `Zone3`.
+        assert_eq!(page.arguments[0].zones, vec![DataZone::Zone3]);
+    }
+}
+
+#[test]
+fn an_empty_record_name_or_source_label_is_refused() {
+    // Second review of EM-03a, finding 5 (confirmed by running before the fix: both
+    // registered and were shown as nothing, while an empty argument name is refused because
+    // there is nothing to show).
+    let world = TestWorld::new();
+    refused_as(
+        &world,
+        annotated_spec(&world, metadata("to", Some(""), "user_prompt")),
+        DisplayRefusal::EmptyRecordName,
+    );
+    refused_as(
+        &world,
+        annotated_spec(&world, metadata("to", None, "")),
+        DisplayRefusal::EmptySourceLabel,
+    );
+    refused_as(
+        &world,
+        annotated_spec(&world, metadata("to", Some(""), "")),
+        DisplayRefusal::EmptyRecordName,
+    );
+
+    // No record name is not an empty one, and a space is not nothing: it is shown.
+    assert_eq!(
+        displayable(&annotated_spec(&world, metadata("to", None, "user_prompt"))),
+        Ok(())
+    );
+    let spec = annotated_spec(&world, metadata("to", Some(" "), " "));
+    let (page, _notice) = render(&register_spec(&world, spec).unwrap());
+    let row = &page.arguments[0];
+    assert_eq!(
+        row.referenced_record_name
+            .as_ref()
+            .map(SanitizedText::as_str),
+        Some(spaced("@").as_str())
+    );
+    assert_eq!(row.source_label.as_str(), spaced("@"));
+}
+
+#[test]
+fn two_requests_that_differ_only_in_their_backend_have_different_notices() {
+    // Second review of EM-03a, finding 6 (confirmed by running before the fix: the two
+    // notices below differed only in the ticket id, `H` and the code, because the notice
+    // left the backend out).
+    let world = TestWorld::new();
+    let views_for = |backend: &str| {
+        let mut spec = spec_with(&world, json(r#"{"amount":1,"to":"acct_1"}"#));
+        spec.subject.backend = BackendName::parse(backend).unwrap();
+        render(&register_spec(&world, spec).unwrap())
+    };
+    let (ledger_page, ledger) = views_for("ledger");
+    let (_, mut shadow) = views_for("ledger-shadow");
+    // Everything the two notices show but the identifiers of their tickets.
+    shadow.ticket_id.clone_from(&ledger.ticket_id);
+    shadow.h_prefixed.clone_from(&ledger.h_prefixed);
+    shadow.code = ledger.code.clone();
+    assert_ne!(shadow, ledger);
+
+    // The notice writes the backend as the page does.
+    assert_eq!(ledger.backend, ledger_page.backend);
+    assert_eq!(ledger.backend.as_str(), "ledger");
+    assert_eq!(shadow.backend.as_str(), "ledger-shadow");
+
+    // Its length counts the backend: it is the signed text of the page, without the source
+    // labels (`unattributed`) and with one `:` a line.
+    let (page, notice) = views_for("ledger");
+    assert_eq!(
+        notice_chars(&notice),
+        page_chars(&page)
+            - chars(&page.arguments[0].source_label)
+            - chars(&page.arguments[1].source_label)
+            + 2
+    );
+}
+
 /// Characters for the properties below: every kind the rule must handle, astral included.
 fn any_unicode_char() -> impl Strategy<Value = char> {
     prop_oneof![
@@ -866,7 +1300,7 @@ fn any_unicode_char() -> impl Strategy<Value = char> {
         1 => prop::char::range('\u{20D0}', '\u{20FF}'),
         1 => prop::char::range('\u{0590}', '\u{08FF}'),
         1 => prop::char::range('\u{FB1D}', '\u{FDFF}'),
-        1 => prop::char::range('\u{FE70}', '\u{FEFC}'),
+        1 => prop::char::range('\u{FE70}', '\u{FEFE}'),
         1 => prop::char::range('\u{10800}', '\u{10FFF}'),
         1 => prop::char::range('\u{1E800}', '\u{1EFFF}'),
         1 => prop::char::range('\u{1F300}', '\u{1FAFF}'),

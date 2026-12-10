@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc cf4e9484a73207d29deec2b2ee87211233173f771c03dddbc9e19e409a846f3b # shrinks to text = "\u{300}", at = 0, with = '\0'
+cc bd638b1866fff3a0a1f138287ce672f0f9188319d2d1277c395a7e5b92de3393 # shrinks to name = "\0", text = "", at = 0, with = ' '

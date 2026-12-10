@@ -15,6 +15,8 @@ use tatarus_core::{
     GroupName, Namespace, Reason, Sha256Digest, SpiffeId, Subject, TicketId, Txn, UnixMillis,
 };
 
+use crate::display::Displayable;
+
 const ONE_HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// Maximum concurrent pending tickets tracked by [`ThroughputGovernor`] (`AG-AUD-059`).
@@ -134,6 +136,14 @@ pub enum ThroughputRefusal {
         /// Recommended `Retry-After` header in seconds.
         retry_after_secs: u32,
     },
+    /// The [`Displayable`] given is for another request, so nothing shows that this one has
+    /// a page (`403`, [`Reason::PolicyError`], `EM-03a`).
+    ///
+    /// It is the answer [`crate::Ticket::register`] gives a request that cannot be shown
+    /// ([`crate::ApprovalError::Invalid`], which is [`Reason::PolicyError`]): a refusal, not a
+    /// throttle or an outage, since the same request is refused again however long the
+    /// caller waits. Nothing is recorded for it.
+    NotDisplayable,
 }
 
 impl ThroughputRefusal {
@@ -147,10 +157,12 @@ impl ThroughputRefusal {
             | Self::UserHourlyRate
             | Self::TeamHourlyRate => Reason::ApprovalLimit,
             Self::GroupQueueFull { .. } => Reason::ApprovalCapacity,
+            Self::NotDisplayable => Reason::PolicyError,
         }
     }
 
-    /// HTTP status code (`403` suspended, `429` requester throttle, `503` group capacity outage).
+    /// HTTP status code (`403` suspended or not displayable, `429` requester throttle,
+    /// `503` group capacity outage).
     #[must_use]
     pub const fn http_status(self) -> u16 {
         self.reason().http_status()
@@ -439,19 +451,41 @@ impl ThroughputGovernor {
 
     /// Evaluates capacity, duplicate suppression, and priority-lane shedding for `req`,
     /// binding the pending slot to `now + default_pending_ttl`.
-    pub fn admit(&mut self, req: ApprovalRequest, now: UnixMillis) -> AdmissionOutcome {
+    ///
+    /// `shown` is the witness [`crate::display::ensure_displayable`] gave for the request.
+    /// A request whose key is not the one it holds is refused with
+    /// [`ThroughputRefusal::NotDisplayable`] before anything is recorded (`EM-03a`).
+    pub fn admit(
+        &mut self,
+        req: ApprovalRequest,
+        shown: &Displayable,
+        now: UnixMillis,
+    ) -> AdmissionOutcome {
         let expires_at = now.plus(self.default_pending_ttl);
-        self.admit_with_expiry(req, expires_at, now)
+        self.admit_with_expiry(req, shown, expires_at, now)
     }
 
     /// Evaluates capacity, duplicate suppression, and priority-lane shedding for `req`,
     /// binding the pending slot's automatic expiry to `expires_at` (`CCA-035`).
+    ///
+    /// `shown` is the witness [`crate::display::ensure_displayable`] gave for the request.
+    /// A request whose key is not the one it holds is refused with
+    /// [`ThroughputRefusal::NotDisplayable`] before anything is recorded (`EM-03a`).
     pub fn admit_with_expiry(
         &mut self,
         req: ApprovalRequest,
+        shown: &Displayable,
         expires_at: UnixMillis,
         now: UnixMillis,
     ) -> AdmissionOutcome {
+        // `EM-03a`: only a request shown to have a page may hold a slot. Nothing is swept,
+        // counted or recorded for one that is not.
+        if shown.request_key() != &req.request_key {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::NotDisplayable,
+                alerts: Vec::new(),
+            };
+        }
         self.maybe_sweep(now);
         let _ = self.prune_expired_pending(now);
 
@@ -689,9 +723,15 @@ impl ThroughputGovernor {
     /// evicted ticket in `tickets` with [`crate::VoidReason::ExplicitlyVoided`]
     /// (`#92-M2`, `APR-108`, `CCA-035`) so shed tickets can never be signed or
     /// redeemed afterwards.
+    ///
+    /// `shown` is the witness [`crate::display::ensure_displayable`] gave for the request.
+    /// A request whose key is not the one it holds is refused with
+    /// [`ThroughputRefusal::NotDisplayable`] before anything is recorded or voided
+    /// (`EM-03a`).
     pub fn admit_and_void_shed(
         &mut self,
         req: ApprovalRequest,
+        shown: &Displayable,
         tickets: &mut BTreeMap<TicketId, crate::Ticket>,
         now: UnixMillis,
     ) -> AdmissionOutcome {
@@ -699,7 +739,7 @@ impl ThroughputGovernor {
             || now.plus(self.default_pending_ttl),
             |t| t.subject().expires_at,
         );
-        let outcome = self.admit_with_expiry(req, expires_at, now);
+        let outcome = self.admit_with_expiry(req, shown, expires_at, now);
         if let AdmissionOutcome::Admitted {
             shed_ticket: Some(ref victim_id),
             ..

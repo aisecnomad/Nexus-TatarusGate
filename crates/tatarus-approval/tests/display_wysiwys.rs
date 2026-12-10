@@ -509,12 +509,16 @@ fn annotation_chars(page: &tatarus_approval::SigningPageView) -> usize {
     chars_of(rows.chain(summary))
 }
 
-/// The length of the text of `notice`: the tool, the target and every line.
+/// The length of the text of `notice`: the backend, the tool, the target and every line.
 fn notice_chars(notice: &tatarus_approval::IndependentNoticeView) -> usize {
     chars_of(
-        [notice.tool.as_str(), notice.target.as_str()]
-            .into_iter()
-            .chain(notice.key_arguments.iter().map(|line| line.as_str())),
+        [
+            notice.backend.as_str(),
+            notice.tool.as_str(),
+            notice.target.as_str(),
+        ]
+        .into_iter()
+        .chain(notice.key_arguments.iter().map(|line| line.as_str())),
     )
 }
 
@@ -560,7 +564,7 @@ fn the_field_bound_is_exact_and_over_it_the_refusal_is_typed() {
     let filled = |padding: usize| format!("{}{}", "\u{200B}".repeat(escapes), "p".repeat(padding));
     let padding = MAX_DISPLAY_FIELD_CHARS - 2 - 6 * escapes;
     let spec = spec_with(&world, object(&[("body", Value::from(filled(padding)))]));
-    assert_eq!(ensure_displayable(&spec.subject, &spec.display), Ok(()));
+    assert!(ensure_displayable(&spec.subject, &spec.display).is_ok());
     let spec = spec_with(
         &world,
         object(&[("body", Value::from(filled(padding + 1)))]),
@@ -574,7 +578,7 @@ fn the_field_bound_is_exact_and_over_it_the_refusal_is_typed() {
     // JSON string, and its two quotation marks count.
     let name_at_bound = "n".repeat(MAX_DISPLAY_FIELD_CHARS - 2);
     let spec = spec_with(&world, object(&[(name_at_bound.as_str(), json("1"))]));
-    assert_eq!(ensure_displayable(&spec.subject, &spec.display), Ok(()));
+    assert!(ensure_displayable(&spec.subject, &spec.display).is_ok());
     let name_over = "n".repeat(MAX_DISPLAY_FIELD_CHARS - 1);
     let spec = spec_with(&world, object(&[(name_over.as_str(), json("1"))]));
     assert_eq!(
@@ -765,10 +769,7 @@ fn more_than_sixty_four_arguments_are_still_refused() {
     };
 
     let at_limit = spec_with(&world, arguments_of(MAX_DISPLAY_ARGUMENTS));
-    assert_eq!(
-        ensure_displayable(&at_limit.subject, &at_limit.display),
-        Ok(())
-    );
+    assert!(ensure_displayable(&at_limit.subject, &at_limit.display).is_ok());
     let ticket = Ticket::register(at_limit, &world.registry, &ExclusionContext::default()).unwrap();
     let (page, notice) = render_views(&ticket, None).unwrap();
     // Every argument has its row and its line: none is folded into a count.
@@ -806,6 +807,7 @@ fn the_backend_the_tool_and_the_target_are_shown_exactly_as_signed() {
     assert_eq!(page.backend.as_str(), subject.backend.as_str());
     assert_eq!(page.tool.as_str(), subject.tool.as_str());
     assert_eq!(page.target.as_str(), subject.target.as_str());
+    assert_eq!(notice.backend.as_str(), subject.backend.as_str());
     assert_eq!(notice.tool.as_str(), subject.tool.as_str());
     assert_eq!(notice.target.as_str(), subject.target.as_str());
     assert_eq!(page.total_sanitized_chars, 0);
