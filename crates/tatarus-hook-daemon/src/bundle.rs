@@ -182,3 +182,58 @@ mod tests {
         assert_eq!(s.staleness(UnixMillis(1001)), BundleStaleness::Aging);
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn digest_from(byte: u8) -> Sha256Digest {
+        Sha256Digest::from_bytes([byte; 32])
+    }
+
+    proptest! {
+        #[test]
+        fn no_bundle_is_always_stale(
+            now in 0i64..i64::MAX,
+            interval in 1000u64..100_000,
+        ) {
+            let state = BundleState::new(interval);
+            prop_assert_eq!(state.staleness(UnixMillis(now)), BundleStaleness::Stale);
+        }
+
+        #[test]
+        fn fresh_at_pull_time(
+            pull_time in 0i64..i64::MAX / 2,
+            interval in 1000u64..100_000,
+        ) {
+            let mut state = BundleState::new(interval);
+            state.record_pull(digest_from(1), UnixMillis(pull_time));
+            prop_assert_eq!(
+                state.staleness(UnixMillis(pull_time)),
+                BundleStaleness::Fresh
+            );
+        }
+
+        #[test]
+        fn staleness_monotonically_worsens(
+            pull_time in 0i64..1_000_000,
+            interval in 1000u64..10_000,
+        ) {
+            let mut state = BundleState::new(interval);
+            state.record_pull(digest_from(1), UnixMillis(pull_time));
+
+            let fresh = state.staleness(UnixMillis(pull_time));
+            let aging = state.staleness(UnixMillis(
+                pull_time.saturating_add(interval as i64 + 1),
+            ));
+            let stale = state.staleness(UnixMillis(
+                pull_time.saturating_add(STALENESS_LIMIT_MS as i64 + 1),
+            ));
+
+            prop_assert_eq!(fresh, BundleStaleness::Fresh);
+            prop_assert_eq!(aging, BundleStaleness::Aging);
+            prop_assert_eq!(stale, BundleStaleness::Stale);
+        }
+    }
+}

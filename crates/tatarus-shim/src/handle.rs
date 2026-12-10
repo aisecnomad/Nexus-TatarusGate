@@ -186,3 +186,57 @@ mod tests {
         assert!(h.is_expired(UnixMillis(31_001)));
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn tree() -> SpiffeId {
+        SpiffeId::parse("spiffe://test.example/tree/prop").expect("valid")
+    }
+
+    fn token() -> Sha256Digest {
+        Sha256Digest::from_bytes([99; 32])
+    }
+
+    proptest! {
+        #[test]
+        fn deadline_is_always_at_or_after_creation(
+            start in 0i64..=i64::MAX / 2,
+            deadline_ms in 0u64..=u64::MAX / 2,
+        ) {
+            let h = CallHandle::new(tree(), token(), UnixMillis(start), deadline_ms);
+            prop_assert!(h.deadline().as_millis() >= h.created_at().as_millis());
+        }
+
+        #[test]
+        fn terminal_state_is_irrevocable(
+            transition in 0u8..3,
+        ) {
+            let mut h = CallHandle::new(tree(), token(), UnixMillis(1000), 30_000);
+            match transition {
+                0 => { h.complete(); },
+                1 => { h.expire(); },
+                _ => { h.revoke(); },
+            }
+            prop_assert!(!h.is_active());
+            prop_assert!(!h.complete());
+            prop_assert!(!h.expire());
+            prop_assert!(!h.revoke());
+        }
+
+        #[test]
+        fn expired_before_deadline_is_false(
+            start in 1000i64..=i64::MAX / 2,
+            deadline_ms in 1000u64..=1_000_000,
+            offset in 0u64..1000,
+        ) {
+            let h = CallHandle::new(tree(), token(), UnixMillis(start), deadline_ms);
+            let check_time = start.saturating_add(offset as i64);
+            if (offset as u64) < deadline_ms {
+                prop_assert!(!h.is_expired(UnixMillis(check_time)));
+            }
+        }
+    }
+}

@@ -158,3 +158,58 @@ mod tests {
         assert_eq!(pool.open_connections(), 0);
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn flush_always_drains_to_zero(
+            opens in 0u32..100,
+            closes in 0u32..50,
+        ) {
+            let mut pool = PoolState::new();
+            for _ in 0..opens {
+                pool.connection_opened();
+            }
+            for _ in 0..closes.min(opens) {
+                pool.connection_closed();
+            }
+            let _ = pool.flush(UnixMillis(1000));
+            prop_assert_eq!(pool.open_connections(), 0);
+        }
+
+        #[test]
+        fn total_opened_never_decreases(
+            ops in proptest::collection::vec(prop::bool::ANY, 0..100),
+        ) {
+            let mut pool = PoolState::new();
+            let mut prev_total = 0u64;
+            for open in ops {
+                if open {
+                    pool.connection_opened();
+                } else {
+                    pool.connection_closed();
+                }
+                prop_assert!(pool.total_opened() >= prev_total);
+                prev_total = pool.total_opened();
+            }
+        }
+
+        #[test]
+        fn flush_sequence_is_monotonic(
+            flush_count in 1u32..50,
+        ) {
+            let mut pool = PoolState::new();
+            let mut prev_seq = 0u64;
+            for i in 0..flush_count {
+                pool.connection_opened();
+                let record = pool.flush(UnixMillis(i64::from(i) * 1000));
+                prop_assert!(record.flush_sequence > prev_seq);
+                prev_seq = record.flush_sequence;
+            }
+        }
+    }
+}
