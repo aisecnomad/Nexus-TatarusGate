@@ -2437,6 +2437,17 @@ impl AuditLedger {
         out
     }
 
+    pub(crate) fn iter_verified_receipts(
+        &self,
+    ) -> impl Iterator<Item = (&NodeInstanceId, &ReceiptBody)> {
+        self.nodes.iter().flat_map(|(instance, state)| {
+            state
+                .receipts
+                .iter()
+                .map(move |receipt| (instance, &receipt.payload.body))
+        })
+    }
+
     pub(crate) fn verified_receipts_with_instance(&self) -> Vec<(&NodeInstanceId, &ReceiptBody)> {
         let mut out = Vec::new();
         for (inst, state) in &self.nodes {
