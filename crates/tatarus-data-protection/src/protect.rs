@@ -671,28 +671,10 @@ impl Protector {
             *slot = slot.saturating_add(1);
         }
 
-        // A cut can leave a value of the other class where it was not seen
-        // before: text glued to the value that was cut (`jane@example.org`
-        // in front of a private key) can read as a value once what was
-        // glued to it is gone. So the check does not ask only for the
-        // classes that were found. It asks for every class that must not
-        // leave at this destination: a credential always, and personal data
-        // wherever personal data is cut or blocked.
         let boundary = Boundary::of(call.destination);
-        let at_most = decide(
-            call.direction,
-            &boundary,
-            &call.route.setting,
-            Presence {
-                personal: true,
-                secret: true,
-            },
-        );
-        let personal_stays_in = !matches!(
-            at_most.personal(),
-            Some(PersonalAction::Redact | PersonalAction::Block)
-        );
-        self.check_cut(call.clock, &cut, !personal_stays_in, true)?;
+        let (personal_guard, secret_guard) =
+            classes_that_must_not_remain(call.direction, &boundary, &call.route.setting);
+        self.check_cut(call.clock, &cut, personal_guard, secret_guard)?;
         Ok(cut)
     }
 
@@ -734,6 +716,37 @@ impl Protector {
         }
         Ok(())
     }
+}
+
+/// The classes that must not be in content after it was cut, whether or not
+/// they were found before: `(personal data, credentials)`.
+///
+/// A cut can leave a value of the other class where it was not seen before:
+/// text glued to the value that was cut (`jane@example.org` in front of a
+/// private key) can read as a value once what was glued to it is gone. So the
+/// check after a cut does not ask only for the classes that were found. A
+/// credential never leaves. Personal data does not leave where it would have
+/// been cut or blocked at this destination, which is what the setting says
+/// when personal data is present.
+fn classes_that_must_not_remain(
+    direction: Direction,
+    boundary: &Boundary,
+    setting: &Setting,
+) -> (bool, bool) {
+    let at_most = decide(
+        direction,
+        boundary,
+        setting,
+        Presence {
+            personal: true,
+            secret: true,
+        },
+    );
+    let personal = matches!(
+        at_most.personal(),
+        Some(PersonalAction::Redact | PersonalAction::Block)
+    );
+    (personal, true)
 }
 
 /// Files one span of the engine's answer under the leaves it covers.
@@ -887,6 +900,53 @@ mod tests {
     use crate::destination::Target;
     use crate::locate::locate;
     use crate::setting::Edition;
+
+    fn destination(target: Target, approved: bool, tier: u8) -> Destination {
+        Destination {
+            target,
+            domain_approved: approved,
+            tier: TrustTier::new(tier).ok(),
+        }
+    }
+
+    #[test]
+    fn a_credential_never_leaves_and_personal_data_does_not_where_it_is_cut_or_blocked() {
+        use crate::setting::{CrossingAction, InternalAction};
+        let inside = Boundary::of(&destination(Target::InternalTool, true, 1));
+        let across = Boundary::of(&destination(Target::ExternalEgress, true, 1));
+        for edition in [Edition::Core, Edition::Enterprise] {
+            let setting = Setting::defaults(edition);
+            for direction in [Direction::Request, Direction::Response] {
+                // Inside, personal data is labelled and stays: it is not asked for.
+                assert_eq!(
+                    classes_that_must_not_remain(direction, &inside, &setting),
+                    (false, true),
+                    "{edition:?} {direction:?} inside"
+                );
+                // Across, it is cut (Core) or blocks (Enterprise).
+                assert_eq!(
+                    classes_that_must_not_remain(direction, &across, &setting),
+                    (true, true),
+                    "{edition:?} {direction:?} across"
+                );
+            }
+        }
+        // A route that redacts inside, or blocks there, asks for it too.
+        for action in [InternalAction::Redact, InternalAction::Block] {
+            let setting = Setting::new(action, CrossingAction::Redact);
+            assert_eq!(
+                classes_that_must_not_remain(Direction::Request, &inside, &setting),
+                (true, true),
+                "{action:?}"
+            );
+        }
+        // A crossing set to block asks for it as well.
+        let blocking = Setting::new(InternalAction::LabelAndTaint, CrossingAction::Block);
+        assert_eq!(
+            classes_that_must_not_remain(Direction::Request, &across, &blocking),
+            (true, true)
+        );
+    }
 
     #[test]
     fn a_protector_can_be_built() {

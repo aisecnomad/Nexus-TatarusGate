@@ -66,6 +66,7 @@ fn a_credential_in_a_member_of_an_object_does_not_leave() {
         // The name and the value are two members of one object.
         json!([{ "name": "DB_PASSWORD", "value": pw }]),
         json!({ "key": "api_token", "value": pw }),
+        json!({ "variable": "DB_PASSWORD", "val": pw }),
     ] {
         never_leaves_with(&message, &pw);
         // A request with one is refused, wherever it goes.
@@ -173,6 +174,16 @@ fn a_cut_that_exposes_a_value_of_the_other_class_does_not_leave() {
     let message = json!({ "text": format!("{}{}", card(), cloud_key()) });
     never_leaves_with(&message, &card());
     never_leaves_with(&message, "IOSFODNN");
+    // A card whose digits are glued to a digit on either side is read as
+    // a longer run of digits until the credentials around it are cut. The
+    // check after the cut finds it then, and the answer is withheld.
+    let message = json!({ "text": format!("{}1{}1{}", cloud_key(), card_spaced(), cloud_key()) });
+    never_leaves_with(&message, "1111 1111");
+    // A short-prefix token (`sk-` needs a boundary in front of it) after a
+    // card: the card's last digit is the boundary until the card is cut.
+    let token = format!("sk-{}", "Ab3".repeat(10));
+    let message = json!({ "text": format!("{}{token}", card()) });
+    never_leaves_with(&message, &token);
     // Enterprise refuses what Core redacts.
     let enterprise = protector().protect_answer(
         &clock(),

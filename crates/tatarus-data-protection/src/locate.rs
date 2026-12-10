@@ -1611,6 +1611,35 @@ mod tests {
     }
 
     #[test]
+    fn an_iban_after_a_token_that_looks_like_the_start_of_one_is_found_for_every_check_digit() {
+        // `XX<digits>  <digit> <iban>` reads from its first two letters as an
+        // IBAN of a country the checker does not know. With the groups of
+        // the real one set apart by tabs, the checksum is met at the end of a
+        // group for about one pair in 97, before the real IBAN ends. Whichever
+        // pair it is, the real one is found to its end.
+        let iban = "FR14\t2004\t1010\t0505\t0001\t3M02\t606";
+        let mut early = 0usize;
+        for check in 0..100u32 {
+            for filler in 0..10u32 {
+                let text = format!("XX{check:02}  {filler} {iban}");
+                let found = locate(&text);
+                assert!(
+                    found
+                        .iter()
+                        .any(|f| f.kind == Kind::Iban && f.end == text.len()),
+                    "{text:?}: {found:?}"
+                );
+                early += usize::from(
+                    found
+                        .iter()
+                        .any(|f| f.kind == Kind::Iban && f.start == 0 && f.end < text.len()),
+                );
+            }
+        }
+        assert!(early > 0, "a pair that ends the first read early");
+    }
+
+    #[test]
     fn a_private_key_ends_at_the_footer_that_names_its_label() {
         let header = ["-----BEGIN ", "PRIVATE KEY", "-----"].concat();
         let footer = ["-----END ", "PRIVATE KEY", "-----"].concat();

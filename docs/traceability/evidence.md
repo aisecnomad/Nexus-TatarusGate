@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 424 of 3,889 requirements have an entry (376 of 2,757 security-critical): 4 full and 420 partial, over 1129 named tests.
+Branch `main`. 424 of 3,889 requirements have an entry (376 of 2,757 security-critical): 4 full and 420 partial, over 1136 named tests.
 
 ## By section
 
@@ -3178,6 +3178,12 @@ Tests:
 - `tatarus-data-protection::lib::locate::tests::an_iban_is_found_at_its_shortest_and_longest_and_across_tabs`
 - `tatarus-data-protection::lib::locate::tests::an_iban_glued_to_letters_is_not_found`
 - `tatarus-data-protection::lib::locate::tests::a_social_security_number_is_found_only_as_a_whole_number`
+- `tatarus-data-protection::lib::locate::tests::an_address_is_found_whole_whatever_follows_its_top_level_domain`
+- `tatarus-data-protection::lib::locate::tests::the_local_part_holds_the_specials_the_standard_allows`
+- `tatarus-data-protection::lib::locate::tests::a_group_of_digits_in_front_of_a_card_does_not_take_the_start_of_it`
+- `tatarus-data-protection::lib::locate::tests::a_card_in_groups_is_found_whatever_is_glued_to_its_end`
+- `tatarus-data-protection::lib::locate::tests::an_iban_that_starts_inside_what_another_was_read_from_is_found`
+- `tatarus-data-protection::lib::locate::tests::an_iban_after_a_token_that_looks_like_the_start_of_one_is_found_for_every_check_digit`
 
 ### DAT-009: The named-entity profile runs only where policy asks for it
 
@@ -3330,6 +3336,7 @@ Tests:
 - `tatarus-data-protection::lib::decide::tests::no_setting_lets_personal_data_cross_a_boundary_in_clear`
 - `tatarus-data-protection::personal_data_by_boundary::two_cards_written_together_are_never_passed_on_in_clear`
 - `tatarus-data-protection::found_in_review::a_cut_that_exposes_a_value_of_the_other_class_does_not_leave`
+- `tatarus-data-protection::lib::protect::tests::a_credential_never_leaves_and_personal_data_does_not_where_it_is_cut_or_blocked`
 - `tatarus-data-protection::found_in_review::an_address_followed_by_punctuation_or_letters_is_cut`
 - `tatarus-data-protection::found_in_review::an_address_with_the_specials_of_the_standard_is_cut_whole`
 - `tatarus-data-protection::found_in_review::a_card_after_a_group_of_digits_is_cut_whole`
