@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use serde::Serialize;
@@ -47,7 +47,8 @@ use tatarus_tokend::wire::{
     TOKEN_EXCHANGE_GRANT, TokenResponse,
 };
 use tatarus_tokend::{
-    EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation, TokenEndpoint,
+    AdmissionLimits, EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation,
+    TokenEndpoint,
 };
 use tatarus_trust::{
     Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner,
@@ -342,6 +343,18 @@ impl Harness {
         path: &str,
         body: Vec<u8>,
     ) -> (StatusCode, Bytes) {
+        let (status, _, body) = self.send_whole(who, method, path, body).await;
+        (status, body)
+    }
+
+    /// As [`Harness::send`], with the answer's headers.
+    pub(crate) async fn send_whole(
+        &self,
+        who: &Workload,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -358,8 +371,9 @@ impl Harness {
             .await
             .unwrap();
         let status = response.status();
+        let headers = response.headers().clone();
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        (status, body)
+        (status, headers, body)
     }
 
     pub(crate) async fn post<T: Serialize>(
@@ -390,6 +404,15 @@ impl Harness {
 
     /// As [`Harness::start`], with the endpoint's request deadline set to `request_timeout`.
     pub(crate) async fn start_with_timeout(request_timeout: Duration) -> Self {
+        Self::start_with(request_timeout, AdmissionLimits::default()).await
+    }
+
+    /// As [`Harness::start`], with each kind of caller held to `admission`.
+    pub(crate) async fn start_with_admission(admission: AdmissionLimits) -> Self {
+        Self::start_with(Duration::from_secs(5), admission).await
+    }
+
+    async fn start_with(request_timeout: Duration, admission: AdmissionLimits) -> Self {
         install_log();
         let dir = TempDir::new().unwrap();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
@@ -489,6 +512,7 @@ impl Harness {
             identity,
             replay: None,
             request_timeout,
+            admission,
         }));
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(tatarus_tokend::serve(
@@ -804,7 +828,15 @@ impl World {
 
     /// As [`World::start`], with the endpoint's request deadline set to `request_timeout`.
     pub(crate) async fn start_with_timeout(request_timeout: Duration) -> Self {
-        let harness = Harness::start_with_timeout(request_timeout).await;
+        Self::over(Harness::start_with_timeout(request_timeout).await)
+    }
+
+    /// As [`World::start`], with each kind of caller held to `admission`.
+    pub(crate) async fn start_with_admission(admission: AdmissionLimits) -> Self {
+        Self::over(Harness::start_with_admission(admission).await)
+    }
+
+    fn over(harness: Harness) -> Self {
         let edge = harness.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
         let egress = harness.workload(&spiffe("tatarus-system", "gateway-egress"), pod(91));
         let specialist = harness.workload(&spiffe("finance", "specialist-agent"), pod(2));

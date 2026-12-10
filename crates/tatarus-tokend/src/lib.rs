@@ -9,6 +9,8 @@
 //!
 //! What the process adds around the library, each of which fails closed:
 //!
+//! - [`admission`]: each caller has an allowance for the mints it asks for, and a request over it
+//!   is refused before its body is read and before it takes a turn at the service's lock;
 //! - [`revocation`]: the set the mint path consults is built from the verified revocation list,
 //!   and a mint is refused when the evidence that the list is current is too old for its kind;
 //! - [`mintlog`]: a mint record is durable on the Receipt WAL quorum before the token leaves;
@@ -20,6 +22,7 @@
 //! messages and a client without this crate; the endpoints are in [`server`]; [`config`] reads the
 //! process's signed and pinned inputs.
 
+pub mod admission;
 pub mod config;
 pub mod feed;
 pub mod log;
@@ -31,6 +34,7 @@ pub mod revocation;
 pub mod server;
 pub use tatarus_token_api::wire;
 
+pub use admission::{AdmissionLimits, Allowance, InvalidAllowance};
 pub use mintlog::{MintLog, MintLogUnavailable, WalMintLog};
 pub use refusals::{REFUSAL_LINES_PER_WINDOW, REFUSAL_WINDOW_SECS};
 pub use replay::MemoryReplayStore;

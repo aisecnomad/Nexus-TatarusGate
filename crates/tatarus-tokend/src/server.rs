@@ -21,16 +21,19 @@
 //!
 //! In order, each of which fails closed:
 //!
-//! 1. the request must still have time: a request that waited for the service past its deadline
+//! 1. the caller must have something left of its allowance ([`crate::admission`]): each workload
+//!    may ask for so many mints at once and so many a minute after that, and a request over the
+//!    allowance is refused before its body is read;
+//! 2. the request must still have time: a request that waited for the service past its deadline
 //!    is shed and mints nothing;
-//! 2. the service mints under its lock, which holds the tree state, so that two requests for one
+//! 3. the service mints under its lock, which holds the tree state, so that two requests for one
 //!    tree are serialised as the transactional store requires. The revocation evidence is read
 //!    and the clock is taken under that same lock, so a mint is never cleared by a verdict that
 //!    is older than the mint, and the evidence must be fresh enough for the kind of mint
 //!    ([`RevocationSource`]);
-//! 3. the mint record is made durable on the Receipt WAL quorum ([`MintLog`]) before the
+//! 4. the mint record is made durable on the Receipt WAL quorum ([`MintLog`]) before the
 //!    request's deadline. A record that is not acknowledged by then withholds the token;
-//! 4. only then does the token leave.
+//! 5. only then does the token leave.
 //!
 //! # The deadline
 //!
@@ -71,6 +74,7 @@ use tatarus_wal::wire::ReadResponse;
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 
+use crate::admission::{Admission, AdmissionLimits, Charge, Class};
 use crate::mintlog::MintLog;
 use crate::refusal::{Refused, detail_of, new_trace, refusal_for, trace_text};
 use crate::refusals::{RefusalLimiter, Verdict};
@@ -153,6 +157,7 @@ pub struct TokenEndpoint {
     replay: Option<Arc<MemoryReplayStore>>,
     request_timeout: Duration,
     refusals: RefusalLimiter,
+    admission: Admission,
 }
 
 impl std::fmt::Debug for TokenEndpoint {
@@ -184,6 +189,8 @@ pub struct EndpointParts {
     pub replay: Option<Arc<MemoryReplayStore>>,
     /// How long a request has, from the first byte, to be answered.
     pub request_timeout: Duration,
+    /// How fast each kind of caller may ask for mints.
+    pub admission: AdmissionLimits,
 }
 
 impl TokenEndpoint {
@@ -201,6 +208,7 @@ impl TokenEndpoint {
             replay: parts.replay,
             request_timeout: parts.request_timeout,
             refusals: RefusalLimiter::new(),
+            admission: Admission::new(parts.admission),
         }
     }
 
@@ -231,22 +239,38 @@ impl TokenEndpoint {
             .map_err(IntentPageError::Feed)
     }
 
-    /// Whether `caller` may use `route`: the allowlist, from the signed catalog.
-    fn admits(&self, route: Route, caller: &SpiffeId) -> Result<bool, ServiceUnavailable> {
+    /// What `caller` may do on `route`, if anything: the allowlist, from the signed catalog.
+    ///
+    /// A caller of a route that mints is given the class its allowance is kept under. A
+    /// forwarding gateway that is also a registered agent exchanges as a gateway.
+    fn admits(
+        &self,
+        route: Route,
+        caller: &SpiffeId,
+    ) -> Result<Option<Standing>, ServiceUnavailable> {
         self.with_service(|service| {
             let catalog = service.catalog();
             let edge = catalog.is_edge_initiator(caller);
-            let exchanger =
-                catalog.agent_by_spiffe(caller).is_some() || catalog.is_forwarding_gateway(caller);
+            let gateway = catalog.is_forwarding_gateway(caller);
+            let agent = catalog.agent_by_spiffe(caller).is_some();
             match route {
-                Route::Root | Route::FederatedRoot => edge,
-                Route::Exchange | Route::Renew => exchanger,
-                Route::Health => edge || exchanger,
+                Route::Root | Route::FederatedRoot => edge.then_some(Standing::Mints(Class::Edge)),
+                Route::Exchange | Route::Renew => {
+                    if gateway {
+                        Some(Standing::Mints(Class::Gateway))
+                    } else if agent {
+                        Some(Standing::Mints(Class::Agent))
+                    } else {
+                        None
+                    }
+                }
+                Route::Health => (edge || gateway || agent).then_some(Standing::Reads),
                 // The keys are public, and every workload that checks a token needs them: the
                 // backends the tokens are for as well as the callers. The catalog is still the
                 // list of who may ask.
                 Route::Keys => {
-                    edge || exchanger || catalog.backends().any(|b| &b.spiffe_id == caller)
+                    (edge || gateway || agent || catalog.backends().any(|b| &b.spiffe_id == caller))
+                        .then_some(Standing::Reads)
                 }
             }
         })
@@ -309,17 +333,33 @@ impl TokenEndpoint {
         let Some(route) = route else {
             return refuse(Reason::UnsupportedOperation, Stage::Validate, trace);
         };
-        match self.admits(route, peer.spiffe_id()) {
-            Ok(true) => {}
-            Ok(false) => return refuse(Reason::RouteForbidden, Stage::Admit, trace),
+        let standing = match self.admits(route, peer.spiffe_id()) {
+            Ok(Some(standing)) => standing,
+            Ok(None) => return refuse(Reason::RouteForbidden, Stage::Admit, trace),
             Err(ServiceUnavailable) => {
                 return refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace);
             }
-        }
-        match route {
-            Route::Health => return self.health(trace),
-            Route::Keys => return self.keys(trace),
-            Route::Exchange | Route::Renew | Route::Root | Route::FederatedRoot => {}
+        };
+        let class = match (route, standing) {
+            (Route::Health, _) => return self.health(trace),
+            (Route::Keys, _) => return self.keys(trace),
+            (
+                Route::Exchange | Route::Renew | Route::Root | Route::FederatedRoot,
+                Standing::Mints(class),
+            ) => class,
+            // The allowlist gives every caller of a minting route a class. One without would
+            // have no allowance to be charged to, and is refused, not served unmetered.
+            (
+                Route::Exchange | Route::Renew | Route::Root | Route::FederatedRoot,
+                Standing::Reads,
+            ) => return refuse(Reason::RouteForbidden, Stage::Admit, trace),
+        };
+        // The allowance is charged here: after the allowlist, so that only workloads the signed
+        // catalog names are ever counted, and before the body is read and the mint takes its
+        // turn at the lock. The caller is the connection's peer and nothing the body will say.
+        // The request stays charged whatever becomes of it.
+        if let Some(refused) = unadmitted(self.admission.charge(class, peer), class, &trace) {
+            return refused;
         }
         // Checking the allowlist waits for the service lock, which a slow Key Manager call can
         // hold. Time that ran out there is the service's own, not the caller's: it is answered
@@ -785,6 +825,15 @@ fn start_mint<S, T>(
 #[derive(Debug, Clone, Copy)]
 struct ServiceUnavailable;
 
+/// What the allowlist lets a caller do on a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Ask for what the route reports. Nothing is minted and nothing is charged.
+    Reads,
+    /// Ask for a mint, charged to its allowance as this class of caller.
+    Mints(Class),
+}
+
 /// Why a page of Receipt WAL records was not applied.
 #[derive(Debug, thiserror::Error)]
 pub enum IntentPageError {
@@ -937,6 +986,44 @@ fn shed(trace: Option<TraceId>) -> Response<Full<Bytes>> {
         refuse(Reason::Overloaded, Stage::Admit, trace),
         "the request deadline passed before the mint could start".to_owned(),
     )
+}
+
+/// The answer to a request that was not admitted, and `None` for one that was.
+///
+/// A caller whose allowance is spent is told `rate_limited` and the whole seconds until the
+/// allowance holds a request again. One the admission table has no room for cannot be metered,
+/// so it is not served: it is told `overloaded`, and may retry. Which allowance it was, and that
+/// the table was full, go on the log line and not to the caller.
+fn unadmitted(
+    charge: Charge,
+    class: Class,
+    trace: &Option<TraceId>,
+) -> Option<Response<Full<Bytes>>> {
+    match charge {
+        Charge::Admitted => None,
+        Charge::Spent { retry_after_secs } => {
+            let refusal = Refusal {
+                trace_id: trace.clone(),
+                ..Refusal::new(Reason::RateLimited, Stage::Admit)
+                    .with_retry_after_secs(retry_after_secs)
+            };
+            Some(with_detail(
+                refusal_response(&refusal),
+                format!(
+                    "the caller has spent its allowance as {}",
+                    match class {
+                        Class::Edge => "an edge initiator",
+                        Class::Agent => "an agent",
+                        Class::Gateway => "a forwarding gateway",
+                    }
+                ),
+            ))
+        }
+        Charge::Crowded => Some(with_detail(
+            refuse(Reason::Overloaded, Stage::Admit, trace.clone()),
+            "the admission table is full and this caller is not in it".to_owned(),
+        )),
+    }
 }
 
 /// `response` with `detail` on the line the endpoint logs for it. The detail is the operator's,
@@ -1134,6 +1221,63 @@ mod tests {
         assert_eq!(seen, held);
         assert_eq!(at, NOW);
         assert_eq!(source.asked(), 1);
+    }
+
+    fn refused(response: &Response<Full<Bytes>>) -> Refused {
+        response.extensions().get::<Refused>().unwrap().clone()
+    }
+
+    #[test]
+    fn a_request_that_is_admitted_has_no_refusal() {
+        for class in [Class::Edge, Class::Agent, Class::Gateway] {
+            assert!(unadmitted(Charge::Admitted, class, &new_trace()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_spent_allowance_is_a_throttle_with_the_wait_the_bucket_gave() {
+        for (class, what) in [
+            (Class::Edge, "an edge initiator"),
+            (Class::Agent, "an agent"),
+            (Class::Gateway, "a forwarding gateway"),
+        ] {
+            let trace = new_trace();
+            let response = unadmitted(
+                Charge::Spent {
+                    retry_after_secs: 37,
+                },
+                class,
+                &trace,
+            )
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            // The wait is the bucket's, and not the default a throttle has without one.
+            assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "37");
+            let refused = refused(&response);
+            assert_eq!(refused.reason, Reason::RateLimited);
+            assert_eq!(refused.stage, Stage::Admit);
+            assert_eq!(refused.trace, trace);
+            assert_eq!(
+                refused.detail.as_deref(),
+                Some(format!("the caller has spent its allowance as {what}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_caller_the_table_has_no_room_for_is_refused_and_not_served_unmetered() {
+        let trace = new_trace();
+        let response = unadmitted(Charge::Crowded, Class::Agent, &trace).unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(RETRY_AFTER));
+        let refused = refused(&response);
+        assert_eq!(refused.reason, Reason::Overloaded);
+        assert_eq!(refused.stage, Stage::Admit);
+        assert_eq!(refused.trace, trace);
+        assert_eq!(
+            refused.detail.as_deref(),
+            Some("the admission table is full and this caller is not in it")
+        );
     }
 
     #[test]

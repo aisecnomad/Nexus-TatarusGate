@@ -670,6 +670,38 @@ fn a_configuration_that_others_can_write_is_not_read() {
 }
 
 #[test]
+fn an_allowance_that_is_not_one_is_refused_when_the_configuration_is_read() {
+    let deployment = Deployment::new();
+    // Refused on load, which is what `check-config` runs, and not at the first request.
+    for admission in [
+        json!({ "edge": { "burst": 0, "per_minute": 60 } }),
+        json!({ "agent": { "burst": 60, "per_minute": 0 } }),
+        json!({ "agent": { "burst": 60, "per_minute": 6_000_001 } }),
+        json!({ "gateway": { "burst": 100_001, "per_minute": 60 } }),
+        json!({ "gateway": { "burst": 60 } }),
+        json!({ "tenant": { "burst": 60, "per_minute": 60 } }),
+        json!({ "agent": { "burst": 60, "per_minute": 60, "unlimited": true } }),
+    ] {
+        let mut config = deployment.config();
+        config["admission"] = admission.clone();
+        assert!(deployment.load(&config).is_err(), "{admission}");
+    }
+    for admission in [
+        json!({}),
+        json!({ "edge": { "burst": 1, "per_minute": 1 } }),
+        json!({
+            "edge": { "burst": 100, "per_minute": 600 },
+            "agent": { "burst": 100, "per_minute": 3000 },
+            "gateway": { "burst": 100_000, "per_minute": 6_000_000 }
+        }),
+    ] {
+        let mut config = deployment.config();
+        config["admission"] = admission.clone();
+        assert!(deployment.load(&config).is_ok(), "{admission}");
+    }
+}
+
+#[test]
 fn a_request_deadline_outside_its_range_is_refused() {
     let deployment = Deployment::new();
     for timeout in [0, 2_001, u64::MAX] {

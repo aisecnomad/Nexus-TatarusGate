@@ -109,6 +109,29 @@ The members that carry a security decision:
 | `intent_feed` | Optional. Names the Receipt WAL replica to read dispatch intents from and the workloads allowed to write which kinds of statement, as that replica holds them. Without it, no exchange that names an operation can be served. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
+How fast a caller may ask for mints is set by `admission`, which may be left
+out. Each kind of caller has a `burst`, the requests it may make at once, and a
+rate, `per_minute`. The values below are the defaults:
+
+```json
+"admission": {
+  "edge":    { "burst": 100,  "per_minute": 600 },
+  "agent":   { "burst": 100,  "per_minute": 3000 },
+  "gateway": { "burst": 2000, "per_minute": 60000 }
+}
+```
+
+| Member | Who it limits |
+| --- | --- |
+| `admission.edge` | Each pod of an edge initiator, on the two routes that open a tree. A tree lives at most eight hours, so this is also what bounds the trees one edge pod can hold open: its burst and 480 times its rate. |
+| `admission.agent` | Each pod of a registered agent, on exchange and renewal. |
+| `admission.gateway` | Each pod of a forwarding gateway, on exchange and renewal, for all the agents behind it together. A workload the catalog lists as both a gateway and an agent is limited as a gateway. |
+
+A burst is 1 to 100,000 and a rate 1 to 6,000,000 a minute. There is no way to
+write "no limit", and a kind that is left out has its default. The defaults are
+not measured against a deployment: set them from the mint rates your Receipt WAL
+shows ([TD2](../kernel/known-limits.md#tatarus-tokend)).
+
 ## Check the files without the network
 
 ```bash
@@ -188,6 +211,14 @@ The caller is whoever the mutual TLS handshake proves. Nothing in a header or
 body names the caller, and any header that claims an identity is dropped. A
 caller the catalog does not list gets `route_forbidden` before its body is read.
 
+A caller the catalog does list has an allowance on the routes that mint
+(`admission`). It is charged one request each time it asks, to the SPIFFE ID
+and pod of its certificate, before its body is read. A request that is then
+refused for another reason stays charged. A request over the allowance gets
+`rate_limited` with the seconds to wait and mints nothing. The health and keys
+routes mint nothing and are not charged, so a verifier is not cut off from the
+keys because it asked for too many tokens.
+
 A forwarding gateway may name the agent it exchanges for in the body (`actor`:
 the SPIFFE ID, the pod and the agent's certificate chain, leaf first). The name
 is a claim to be matched and never the identity: the service checks the chain
@@ -212,7 +243,8 @@ reason says where to look.
 | `route_forbidden` | 403 | The caller's SPIFFE ID against the signed catalog, and the route against its role |
 | `stale_freshness` | 503 | The Revocation service and the stream to it. Nothing is minted until a heartbeat for the verified head has arrived and it is under 5 seconds old. `GET /v1/token/health` answers the same refusal. |
 | `record_unavailable` | 503 | The Receipt WAL quorum, the node key, and the time the log was given. The token is withheld when its record is not acknowledged within the request's deadline. A root's tree and a renewal are withdrawn, so the caller may ask again at once. An exchange has charged its tree and stays charged, and its operation is marked as minted ([TD8](../kernel/known-limits.md#tatarus-tokend)). The `detail` on the log line says which. |
-| `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. |
+| `rate_limited` | 429 | The caller has spent its allowance for asking for mints (`admission`). `retry_after_secs`, and the `Retry-After` header, say when it holds a request again, 60 at most. The `detail` on the log line says which allowance. One caller that keeps seeing it is asking faster than the deployment planned for it, or is not the workload it should be. |
+| `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. The same answer is given when the table of callers is full and the caller is not in it, which the `detail` on the log line says ([TD2](../kernel/known-limits.md#tatarus-tokend)). |
 | `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). No mint in this process carries an approval today ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
 | `proof_required` | 401 | The caller must send the agent's own proof and the certificate chain, or `replay` is `"none"` |
 | `unauthenticated` | 401 | A forwarded actor's chain does not verify for the identity and pod the gateway named: another certificate, an expired one, another trust domain, or a leaf sent without the intermediate that signed it ([TD17](../kernel/known-limits.md#tatarus-tokend)) |
@@ -233,6 +265,11 @@ reason says where to look.
 - Treat every restart as a reset of the cumulative limits and of every live
   tree ([TD1](../kernel/known-limits.md#tatarus-tokend)). Alert on the
   `token service listening` line.
+- The allowances limit one workload, so that a compromised or faulty caller
+  cannot take the service from the others or open trees without end. They are
+  kept in memory, per pod and by this process alone, and a gateway's is shared
+  by the agents behind it: limit each agent at the gateway as well, and alert
+  on `rate_limited` ([TD2](../kernel/known-limits.md#tatarus-tokend)).
 - Run one replica. The state is not shared, and `"single_replica_memory"`
   protects against replayed proofs on one replica only.
 - Roll the Revocation service and this process out together: the process reads

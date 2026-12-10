@@ -53,6 +53,7 @@ use tatarus_wal::{
 };
 use tokio::net::TcpListener;
 
+use crate::admission::{AdmissionLimits, Allowance};
 use crate::feed::{IntentPump, RevocationFollower};
 use crate::mintlog::WalMintLog;
 use crate::replay::MemoryReplayStore;
@@ -253,6 +254,45 @@ struct GrantFiles {
     kinds: Vec<StatementKind>,
 }
 
+/// One kind of caller's allowance, as the file writes it.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowanceFile {
+    /// How many requests the caller may make at once.
+    burst: u32,
+    /// How many more it earns each minute.
+    per_minute: u32,
+}
+
+/// How fast each kind of caller may ask for mints. A kind that is left out has the default
+/// ([`AdmissionLimits::default`]); there is no way to write "no limit".
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionFiles {
+    #[serde(default)]
+    edge: Option<AllowanceFile>,
+    #[serde(default)]
+    agent: Option<AllowanceFile>,
+    #[serde(default)]
+    gateway: Option<AllowanceFile>,
+}
+
+impl AdmissionFiles {
+    fn limits(self) -> Result<AdmissionLimits> {
+        let defaults = AdmissionLimits::default();
+        let one = |file: Option<AllowanceFile>, default: Allowance, name: &str| match file {
+            None => Ok(default),
+            Some(file) => Allowance::new(file.burst, file.per_minute)
+                .with_context(|| format!("admission.{name} is not an allowance")),
+        };
+        Ok(AdmissionLimits {
+            edge: one(self.edge, defaults.edge, "edge")?,
+            agent: one(self.agent, defaults.agent, "agent")?,
+            gateway: one(self.gateway, defaults.gateway, "gateway")?,
+        })
+    }
+}
+
 /// Whether, and how, a proof nonce is remembered.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -294,6 +334,9 @@ pub struct Config {
     intent_feed: Option<FeedFiles>,
     #[serde(default)]
     request_timeout_ms: Option<u64>,
+    /// How fast each kind of caller may ask for mints.
+    #[serde(default)]
+    admission: AdmissionFiles,
 }
 
 /// What `check-config` found: the checks `serve` makes, and what it would run on.
@@ -439,6 +482,7 @@ impl Config {
             "request_timeout_ms must be between 1 and {MAX_REQUEST_TIMEOUT_MS}"
         );
         self.identity.validate()?;
+        self.admission.limits()?;
         ensure!(
             !self.receipt_wal.replicas.is_empty(),
             "receipt_wal needs at least one replica"
@@ -649,6 +693,7 @@ impl Config {
             identity,
             replay,
             request_timeout: timeout,
+            admission: self.admission.limits()?,
         }));
         let pump = match &self.intent_feed {
             None => None,
@@ -905,6 +950,70 @@ mod tests {
                 "{error:#}"
             );
             assert!(!refused_by_policy(&error));
+        }
+    }
+
+    fn admission(text: &str) -> Result<AdmissionLimits> {
+        let files: AdmissionFiles = parse_as(text.as_bytes(), &Limits::DEFAULT)?;
+        files.limits()
+    }
+
+    #[test]
+    fn an_allowance_that_is_left_out_is_the_default_and_one_that_is_written_is_used() {
+        assert_eq!(admission("{}").unwrap(), AdmissionLimits::default());
+        // `null` is a member that is left out, here as everywhere in the file: it is the
+        // default, which is a limit, and not the absence of one.
+        assert_eq!(
+            admission(r#"{"agent":null}"#).unwrap(),
+            AdmissionLimits::default()
+        );
+        let limits = admission(r#"{"agent":{"burst":5,"per_minute":7}}"#).unwrap();
+        assert_eq!((limits.agent.burst(), limits.agent.per_minute()), (5, 7));
+        assert_eq!(limits.edge, AdmissionLimits::DEFAULT_EDGE);
+        assert_eq!(limits.gateway, AdmissionLimits::DEFAULT_GATEWAY);
+        let limits = admission(
+            r#"{"agent":{"burst":1,"per_minute":2},"edge":{"burst":3,"per_minute":4},"gateway":{"burst":5,"per_minute":6}}"#,
+        )
+        .unwrap();
+        assert_eq!((limits.edge.burst(), limits.edge.per_minute()), (3, 4));
+        assert_eq!((limits.agent.burst(), limits.agent.per_minute()), (1, 2));
+        assert_eq!(
+            (limits.gateway.burst(), limits.gateway.per_minute()),
+            (5, 6)
+        );
+    }
+
+    #[test]
+    fn an_allowance_of_nothing_or_of_no_limit_is_refused_and_says_which() {
+        for (text, member) in [
+            (r#"{"edge":{"burst":0,"per_minute":60}}"#, "admission.edge"),
+            (
+                r#"{"agent":{"burst":60,"per_minute":0}}"#,
+                "admission.agent",
+            ),
+            (
+                r#"{"gateway":{"burst":100001,"per_minute":60}}"#,
+                "admission.gateway",
+            ),
+            (
+                r#"{"gateway":{"burst":60,"per_minute":6000001}}"#,
+                "admission.gateway",
+            ),
+        ] {
+            let error = admission(text).unwrap_err();
+            assert!(format!("{error:#}").contains(member), "{text}: {error:#}");
+        }
+        // A member this version does not know, a number that is not one, and a kind with half
+        // an allowance are not read as a default.
+        for text in [
+            r#"{"agents":{"burst":1,"per_minute":1}}"#,
+            r#"{"agent":{"burst":1,"per_minute":1,"per_second":1}}"#,
+            r#"{"agent":{"burst":1}}"#,
+            r#"{"agent":{"burst":-1,"per_minute":1}}"#,
+            r#"{"agent":{"burst":1.5,"per_minute":1}}"#,
+            r#"{"agent":{"burst":"1","per_minute":1}}"#,
+        ] {
+            assert!(admission(text).is_err(), "{text}");
         }
     }
 
