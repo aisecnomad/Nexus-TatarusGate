@@ -91,6 +91,7 @@
 
 pub mod domains;
 pub mod fast_path;
+pub mod media;
 pub mod normalize;
 pub mod router;
 pub mod spotlight;
@@ -108,6 +109,11 @@ pub use fast_path::{
     DEFAULT_CACHE_TTL, DetectorPin, FastPathError, FastPathInput, FastPathResult, Finding,
     FindingCategory, GuardrailExtension, InspectionAction, MAX_SCORE_BPS, WindowCache,
     WindowCacheKey, iban_mod97_valid, luhn_valid, screen_fast_path,
+};
+pub use media::{
+    Conversion, ConversionRequest, ConversionUnavailable, ConversionWorker, ExtractedMedia,
+    MediaError, MediaFormat, MediaInput, MediaInspection, MediaInspector, MediaPayload,
+    ProcessWorker,
 };
 pub use normalize::{
     DEFAULT_MAX_WINDOWS, DEFAULT_OVERLAP_BYTES, DEFAULT_WINDOW_BYTES, MAX_NORMALIZE_BYTES,

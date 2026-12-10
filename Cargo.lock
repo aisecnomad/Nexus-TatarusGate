@@ -2546,7 +2546,9 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "thiserror",
+ "tokio",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
