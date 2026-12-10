@@ -98,8 +98,11 @@ made on.
   (`request_digest` in `crates/tatarus-wal/src/statement.rs`, set by `DispatchRecorder::dispatch`),
   its backend and its Registry version. What is missing is the binding to the decision. Nothing
   compares that digest, or the audience, with the request the Engine decided: a `Permit` is bound
-  to the evaluated request only if the caller calls `covers`, it can be used twice, and the Envoy
-  path's `DispatchIntentRequest` carries no payload at all
+  to the evaluated request only if the caller calls `covers`, and it can be used twice. On the Envoy
+  path the intent and the credential request now carry the SHA-256 of the body still sealed in the
+  `Forward` (`request_digest`, from `Forward::payload_digest`), so the record and the credential are
+  for the bytes that are sent; nothing in this repository yet implements those two ports against the
+  Receipt WAL and the Token Service, so that digest does not reach a signed record
   ([known limit P1](kernel/known-limits.md), issues
   [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).

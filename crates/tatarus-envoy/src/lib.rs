@@ -44,6 +44,15 @@
 //!    budget the Engine-resolved target cannot spend, is refused before
 //!    either. The exchanged credential is not `Clone` and is wiped from
 //!    memory when dropped.
+//! 5. **The intent and the credential name the bytes that are sent.** The
+//!    [`DispatchIntentRequest`] and the [`TokenExchangeRequest`] carry the
+//!    digest of the Engine-authorised payload, taken from the `Forward`
+//!    itself (`Forward::payload_digest`), and it is the digest of the body
+//!    replacement [`EnvoyForward::dispatch`] releases. What a port does with
+//!    it is the port's: an implementation that writes it to the Receipt WAL
+//!    record and passes it as the Token Service's operation binding ties both
+//!    to the bytes that are sent. In this repository only test doubles
+//!    implement the two ports.
 //!
 //! # Where the specification leaves a choice
 //!

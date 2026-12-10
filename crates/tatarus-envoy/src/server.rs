@@ -116,6 +116,13 @@ pub struct ExchangeBinding {
 pub struct TokenExchangeRequest<'a> {
     /// Operation opened by the Engine.
     pub operation: &'a OperationId,
+    /// The digest of the Engine-authorised payload, the bytes
+    /// [`EnvoyForward::dispatch`] releases as the body replacement. With
+    /// `operation` it is the exchange's operation binding: the Token Service
+    /// refuses to mint for an operation whose dispatch intent names another
+    /// request (`IntentMismatch`), so a credential cannot be obtained for
+    /// bytes other than the ones recorded and sent.
+    pub request_digest: &'a Sha256Digest,
     /// Target resolved by the Engine.
     pub target: &'a Target,
     /// Canonical target audience URI (`aud`).
@@ -174,6 +181,13 @@ pub trait RouteAudiencePort {
 pub struct DispatchIntentRequest<'a> {
     /// Operation opened by the Engine.
     pub operation: &'a OperationId,
+    /// The digest of the Engine-authorised payload, the bytes
+    /// [`EnvoyForward::dispatch`] releases as the body replacement. The
+    /// Receipt WAL's `DispatchIntent::request_digest` is this value and
+    /// nothing else: the intent then names the request that is sent, and an
+    /// implementation has nothing to compute it from but what it is given
+    /// here.
+    pub request_digest: &'a Sha256Digest,
     /// Target resolved by the Engine.
     pub target: &'a Target,
     /// Canonical target audience URI (`aud`).
@@ -636,6 +650,10 @@ fn hop_budget_refusal(target: &Target, hops_left: u8) -> Option<Reason> {
 ///   and any call whose `binding.hops_left` is above the platform ceiling
 ///   (`Reason::PolicyError`). Neither the Receipt WAL nor the Token Service
 ///   is called, and `Forward` is closed `NotSent` (`CCA-011`).
+/// * Both the dispatch intent and the token exchange carry the digest of the
+///   Engine-authorised payload, taken from the [`Forward`] itself: the bytes
+///   [`EnvoyForward::dispatch`] will release. An intent or a credential for
+///   other bytes cannot be produced through these ports.
 /// * If WAL intent persistence fails, `TokenExchangePort::exchange` is NEVER
 ///   called, ZERO credentials are injected, and `Forward` is closed `NotSent`
 ///   with `Reason::RecordUnavailable` (`503`) or `Reason::PolicyError` (`403`).
@@ -654,6 +672,7 @@ pub fn process_ext_proc_request<P, D, I, T>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
+    P: AsRef<[u8]>,
     D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,
@@ -703,6 +722,15 @@ where
         }
     };
 
+    // The bytes the Engine authorised are the bytes this call sends:
+    // `EnvoyForward::dispatch` releases exactly them as the body replacement.
+    // Their digest is taken here, once, and written into the dispatch intent
+    // and the token exchange's operation binding, so the Receipt WAL record
+    // and the Token Service's `IntentMismatch` check speak about the same
+    // request as the body that goes out. Neither port is given anything else
+    // to compute it from (#244).
+    let request_digest = forward.payload_digest();
+
     // CCA-011: the credential is minted only for the audience the Registry
     // gives the route the call arrived on, never for one the adapter alone
     // vouches for.
@@ -722,6 +750,7 @@ where
     // token (`F118-1`) or forwarding the payload.
     let intent_req = DispatchIntentRequest {
         operation: forward.operation(),
+        request_digest: &request_digest,
         target: forward.target(),
         audience: &binding.audience,
         caller: call.caller.as_ref(),
@@ -742,6 +771,7 @@ where
     // HeaderMutation (after inbound Authorization was stripped by Envoy).
     let exchange_req = TokenExchangeRequest {
         operation: forward.operation(),
+        request_digest: &request_digest,
         target: forward.target(),
         audience: &binding.audience,
         caller: call.caller.as_ref(),
@@ -831,6 +861,7 @@ pub fn run_envoy_request_path<P, D, I, T>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
+    P: AsRef<[u8]>,
     D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,

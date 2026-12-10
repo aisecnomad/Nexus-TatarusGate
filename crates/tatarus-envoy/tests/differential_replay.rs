@@ -1721,3 +1721,88 @@ fn separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner() {
     let (_reply, dispatched) = fwd.dispatch();
     assert!(dispatched.not_sent().take_debt().is_some());
 }
+
+/// A Receipt WAL and a Token Service that keep what they were told the
+/// request is.
+struct RecordingIntent {
+    digests: Vec<Sha256Digest>,
+}
+
+impl DispatchIntentPort for RecordingIntent {
+    fn record_intent(&mut self, request: &DispatchIntentRequest<'_>) -> Port<()> {
+        self.digests.push(*request.request_digest);
+        Ok(())
+    }
+}
+
+struct RecordingExchange {
+    digests: Vec<(OperationId, Sha256Digest)>,
+    inner: CountingExchange,
+}
+
+impl TokenExchangePort for RecordingExchange {
+    fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
+        self.digests
+            .push((request.operation.clone(), *request.request_digest));
+        self.inner.exchange(request)
+    }
+}
+
+/// The dispatch intent and the token exchange name the request by the digest
+/// of the bytes stock Envoy forwards, which are the Engine-authorised
+/// payload, and not by anything else the client sent or a port was handed
+/// (#244). The Receipt WAL's `DispatchIntent::request_digest` and the Token
+/// Service's `(operation, request_digest)` binding are therefore the digest
+/// of the body replacement, byte for byte.
+#[test]
+fn the_intent_and_the_exchange_name_the_bytes_that_are_sent() {
+    let binding = sample_binding();
+    let call = sample_call(Some("tok"), true, true);
+    let mut ports = base_ports(true);
+    let mut intent = RecordingIntent {
+        digests: Vec::new(),
+    };
+    let mut exchange = RecordingExchange {
+        digests: Vec::new(),
+        inner: CountingExchange::ok("short-lived-backend-jwt-001"),
+    };
+
+    let outcome = run_envoy_request_path(
+        &call,
+        &inbound_headers(),
+        &valid_stream_settings(),
+        &binding,
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    );
+    let ExtProcRequestOutcome::Forward(forward) = outcome else {
+        panic!("the sample call is forwarded");
+    };
+    let operation = forward.operation().clone();
+    let (reply, dispatched) = forward.dispatch();
+    let sent = stock_envoy_upstream_body(&reply);
+    let mut refused = dispatched.not_sent();
+    drop(refused.take_debt());
+
+    let sent_digest = tatarus_crypto::sha256(&sent);
+    assert_eq!(
+        sent, CANONICAL_BODY,
+        "Envoy forwards the Engine-authorised payload"
+    );
+    assert_eq!(
+        intent.digests,
+        vec![sent_digest],
+        "the intent names the bytes that are sent"
+    );
+    assert_eq!(
+        exchange.digests,
+        vec![(operation, sent_digest)],
+        "the exchange is bound to the operation and the bytes that are sent"
+    );
+    assert_ne!(
+        sent_digest,
+        tatarus_crypto::sha256(CLIENT_BODY),
+        "the client's own body, with the fields the canonical rebuild drops, is not what is named"
+    );
+}
