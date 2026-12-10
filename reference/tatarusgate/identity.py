@@ -92,9 +92,17 @@ def authenticate(authorization, der, issuer_key, *, leaf=False):
         header = jwt.get_unverified_header(token)
         if header != {"typ": "at+jwt", "alg": "ES256", "kid": kid}:
             raise ValueError()
-        # Only the spelling the issuer writes (``low_s``). The other spelling
-        # also verifies, so taking it would give every token a second text.
-        if not _B64URL.fullmatch(signature_part) or not is_low_s(_unb64url(signature_part)):
+        # Only the text the issuer writes (``low_s``): the canonical base64url
+        # of the low-S signature. Python's decoder ignores the unused bits of
+        # the last character, so sixteen texts decode to one signature, and the
+        # other spelling of s verifies too; taking either would give every
+        # token more than one text.
+        if not _B64URL.fullmatch(signature_part):
+            raise ValueError()
+        signature = _unb64url(signature_part)
+        if base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii") != signature_part:
+            raise ValueError()
+        if not is_low_s(signature):
             raise ValueError()
         claims = jwt.decode(token, issuer_key, algorithms=["ES256"], issuer=issuer,
                             audience=audience, options={"require": REQUIRED, "strict_aud": True})

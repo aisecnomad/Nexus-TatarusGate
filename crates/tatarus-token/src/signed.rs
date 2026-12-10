@@ -875,6 +875,46 @@ mod tests {
         assert_eq!(verify(&twin, &keys, now), Err(TokenError::Signature));
     }
 
+    /// A token has one text. Its signature segment is 86 base64url characters
+    /// for 64 bytes, so the last character has four unused bits; a decoder
+    /// that ignored them would take sixteen texts for one signature. The
+    /// strict decoder takes only the canonical one.
+    #[test]
+    fn the_other_base64url_texts_of_a_signature_are_refused() {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let claims = claims();
+        let token = sign(
+            &claims,
+            &claims.iss,
+            &WorkingKey::uncertified(&key).unwrap(),
+        )
+        .unwrap();
+        let keys = IssuerKeys::uncertified(claims.iss.clone(), [(key.key_id(), key.public_key())])
+            .unwrap();
+        let now = UnixMillis(claims.iat.saturating_mul(1000).saturating_add(1));
+        assert!(verify(&token, &keys, now).is_ok());
+
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        assert_eq!(signature.len(), 86);
+        let last = signature.as_bytes()[85];
+        let index = ALPHABET.iter().position(|c| *c == last).unwrap();
+        let mut aliases = 0;
+        for low_bits in 0..16 {
+            let alias_index = (index & !0xF) | low_bits;
+            if alias_index == index {
+                continue;
+            }
+            let mut alias = signature.as_bytes()[..85].to_vec();
+            alias.push(ALPHABET[alias_index]);
+            let alias = format!("{signed}.{}", String::from_utf8(alias).unwrap());
+            assert_ne!(alias, token);
+            assert_eq!(verify(&alias, &keys, now), Err(TokenError::Malformed));
+            aliases += 1;
+        }
+        assert_eq!(aliases, 15);
+    }
+
     /// A token lies inside its key's certificate from the second the
     /// certificate starts in, because `iat` is the clock rounded down, and
     /// until the very millisecond the certificate ends, because a token never

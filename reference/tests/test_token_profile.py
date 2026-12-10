@@ -19,6 +19,15 @@ from tatarusgate.protocol import Refusal
 
 FIXTURE = Path(__file__).resolve().parents[2] / "conformance" / "vectors" / "token-profile.json"
 VALID_CASE = "valid-es256-opaque-subject"
+# The order of the P-256 base point, written out so that the test does not
+# trust the implementation's constant.
+P256_ORDER = int("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16)
+B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
 OMITTED = object()
 # Changes to the signed header and payload relative to the accepted case.
 CASE_CHANGES = {
@@ -177,21 +186,55 @@ class SignedTokenProfile(unittest.TestCase):
         key = ec.generate_private_key(ec.SECP256R1())
         pem = key.public_key().public_bytes(serialization.Encoding.PEM,
                                             serialization.PublicFormat.SubjectPublicKeyInfo)
-        # ECDSA signing is randomised, so a run of signatures has both
-        # spellings; every one normalises to a low-S token that still verifies.
-        spellings = set()
-        for _ in range(16):
-            token = jwt.encode({"sub": "x"}, key, algorithm="ES256")
-            raw = base64.urlsafe_b64decode(token.rsplit(".", 1)[1] + "==")
-            spellings.add(identity.is_low_s(raw))
-            normalised = identity.low_s(token)
-            self.assertTrue(identity.is_low_s(base64.urlsafe_b64decode(normalised.rsplit(".", 1)[1] + "==")))
-            self.assertEqual(identity.low_s(normalised), normalised)
-            self.assertEqual(jwt.decode(normalised, pem, algorithms=["ES256"]), {"sub": "x"})
-            self.assertEqual(normalised.rsplit(".", 1)[0], token.rsplit(".", 1)[0])
-        self.assertEqual(spellings, {True, False}, "sixteen random signatures should show both spellings")
+        # One signature and its twin (r, n - s) give both spellings
+        # deterministically; exactly one of the two is low.
+        token = jwt.encode({"sub": "x"}, key, algorithm="ES256")
+        signing_input, signature = token.rsplit(".", 1)
+        raw = bytes(base64.urlsafe_b64decode(signature + "=="))
+        twin = raw[:32] + (P256_ORDER - int.from_bytes(raw[32:], "big")).to_bytes(32, "big")
+        low, high = sorted((raw, twin), key=lambda sig: int.from_bytes(sig[32:], "big"))
+        self.assertTrue(identity.is_low_s(low))
+        self.assertFalse(identity.is_low_s(high))
+        low_text = signing_input + "." + b64url(low)
+        for sig in (low, high):
+            text = signing_input + "." + b64url(sig)
+            # Both spellings verify: that is the hazard low_s removes.
+            self.assertEqual(jwt.decode(text, pem, algorithms=["ES256"]), {"sub": "x"})
+            self.assertEqual(identity.low_s(text), low_text)
+        self.assertEqual(identity.low_s(low_text), low_text)
         with self.assertRaises(ValueError):
             identity.low_s("a.b.c")
+
+    def test_a_token_has_one_text(self):
+        # The signature segment is 86 base64url characters for 64 bytes, so
+        # its last character has four unused bits that the standard library's
+        # decoder ignores: fifteen other texts decode to the accepted
+        # signature. The ingress verifier takes only the canonical text, as
+        # the Rust reader's strict decoder does, and does not leave that to
+        # the JWT library (the pinned PyJWT happens to refuse them as well).
+        profile = json.loads(FIXTURE.read_bytes())
+        registration = profile["registration"]
+        certificate = base64.b64decode(registration["peer_certificate_der_base64"], validate=True)
+        pin = profile["issuer_pin"]
+        valid = next(vector for vector in profile["vectors"] if vector["id"] == VALID_CASE)
+        token = compact_jws(valid)
+        signing_input, signature = token.rsplit(".", 1)
+        self.assertEqual(len(signature), 86)
+        raw = base64.urlsafe_b64decode(signature + "==")
+        index = B64URL_ALPHABET.index(signature[-1])
+        aliases = [signature[:-1] + B64URL_ALPHABET[(index & ~0xF) | low_bits]
+                   for low_bits in range(16) if (index & ~0xF) | low_bits != index]
+        self.assertEqual(len(aliases), 15)
+        with patch("jwt.api_jwt.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromtimestamp(profile["verify_at"], timezone.utc)
+            identity.authenticate("Bearer " + token, certificate, pin["public_key_pem"])
+            for alias in aliases:
+                with self.subTest(alias=alias[-1]):
+                    self.assertEqual(base64.urlsafe_b64decode(alias + "=="), raw)
+                    alias_token = signing_input + "." + alias
+                    with self.assertRaises(Refusal) as refusal:
+                        identity.authenticate("Bearer " + alias_token, certificate, pin["public_key_pem"])
+                    self.assertEqual(refusal.exception.status, 401)
 
     def test_delegation_token_schema_matches_wire_invariants(self):
         import re
