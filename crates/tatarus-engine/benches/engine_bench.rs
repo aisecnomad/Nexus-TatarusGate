@@ -8,7 +8,7 @@
 
 //! Criterion benchmarks for `DecisionEngine::evaluate_call`.
 //!
-//! Target: p99 < 100 µs on the allow-minimal path.
+//! Target: p99 at most 600 µs on the allow-minimal path (ADR 0028).
 
 use std::collections::BTreeSet;
 
