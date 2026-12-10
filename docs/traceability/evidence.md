@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 355 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 351 partial, over 658 named tests.
 
 ## By section
 
@@ -33,7 +33,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Revocation and kill switch | REV | 151 | 0 | 17 |
 | Key management | KEY | 146 | 0 | 9 |
 | Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 27 |
+| Observability and audit | OBS | 171 | 0 | 36 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
@@ -3536,6 +3536,125 @@ Partial; security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+
+### OBS-143: A behaviour detector reads receipts and spans off the request path
+
+Partial; not security-critical; components at level library.
+
+**Shows.** An `Observation` is built from a stored `ReceiptBody` and two facts the receipt does not carry (the tool's effect and whether the call went to an agent). Token-mint, revocation and administrative receipts are not observations. By the workspace lockfile, none of `tatarus-pep`, `tatarus-engine`, `tatarus-extproc`, `tatarus-envoy`, `tatarus-token-service` and `tatarus-inspection` depends on `tatarus-behaviour`.
+
+**Does not show.** A stopped or overloaded detector beside live enforcement points, and request latency. Spans are not read: whether a call went to an agent is passed in by the caller. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::an_observation_is_read_from_a_stored_receipt_and_from_nothing_an_agent_wrote`
+- `tatarus-behaviour::detector::the_detector_cannot_reach_code_that_writes_a_revocation_and_no_request_path_crate_reaches_it`
+
+### OBS-144: The detector looks for runaway recursion
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Calls to an agent inside one tree, at the threshold within the window, raise one `RunawayRecursion` alert that names the tree. One fewer raises none, and neither do the same number spread over three trees or calls to tools.
+
+**Does not show.** A growing chain. The detector counts agent-to-agent calls in a tree, allowed or denied, because enforcement caps the depth of a chain at the hop ceiling; it does not see depth. No threshold, window or population is given for any pattern (OBS-Q21); the numbers and the key each pattern counts under are the crate's own. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::agents_of_one_tree_that_keep_calling_one_another_raise_an_alert_that_names_the_tree`
+- `tatarus-behaviour::detector::ordinary_traffic_below_every_threshold_raises_nothing`
+- `tatarus-behaviour::detector::an_alert_is_raised_exactly_when_a_key_has_its_threshold_of_events_inside_the_window`
+
+### OBS-145: The detector looks for repeated identical tool calls
+
+Partial; not security-critical; components at level library.
+
+**Shows.** One actor making the same tool call with the same keyed hash of the arguments, at the threshold within the window, raises one `RepeatedIdenticalCall` alert. Different arguments, a different tool or a different actor each time raises none.
+
+**Does not show.** Arguments. The detector compares the receipt's keyed hash and never sees an argument, so two calls are the same only if the hash key was the same. No threshold, window or population is given for any pattern (OBS-Q21); the numbers and the key each pattern counts under are the crate's own. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::one_actor_making_the_same_call_with_the_same_arguments_raises_an_alert`
+- `tatarus-behaviour::detector::ordinary_traffic_below_every_threshold_raises_nothing`
+- `tatarus-behaviour::detector::an_alert_is_raised_exactly_when_a_key_has_its_threshold_of_events_inside_the_window`
+
+### OBS-146: The detector looks for spikes in denials
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Denials of one actor's calls at the threshold within the window raise one `DenialSpike` alert that names the actor. A steady rate below the threshold raises none over 40 denials, and denials spread over three actors raise none. A spike that goes on alerts once a window. Denials delivered out of order are counted by their own time, and one already older than the window is not counted.
+
+**Does not show.** The usual rate of a deployment. The rule is a fixed count per actor, not a rise against a baseline. No threshold, window or population is given for any pattern (OBS-Q21); the numbers and the key each pattern counts under are the crate's own. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::a_spike_in_denials_of_one_actors_calls_raises_an_alert_and_proposes_nothing`
+- `tatarus-behaviour::detector::a_pattern_that_goes_on_alerts_once_a_window_and_stops_counting_what_has_aged_out`
+- `tatarus-behaviour::detector::receipts_that_arrive_late_or_out_of_order_are_counted_by_their_own_time`
+- `tatarus-behaviour::detector::an_alert_is_raised_exactly_when_a_key_has_its_threshold_of_events_inside_the_window`
+
+### OBS-147: The detector looks for bulk reads
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Allowed read-only calls under one originating identity, at the threshold within the window, raise one `BulkReads` alert that names the identity, also when they go through three agents and three trees. Writes, reads that were not allowed and reads under three identities raise none. A tool with no recorded effect is not counted as a read.
+
+**Does not show.** Records. A receipt does not say how many records a call returned, so the rule counts calls. No threshold, window or population is given for any pattern (OBS-Q21); the numbers and the key each pattern counts under are the crate's own. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::one_identity_reading_in_bulk_raises_an_alert`
+- `tatarus-behaviour::detector::ordinary_traffic_below_every_threshold_raises_nothing`
+- `tatarus-behaviour::detector::an_alert_is_raised_exactly_when_a_key_has_its_threshold_of_events_inside_the_window`
+
+### OBS-148: The detector looks for bursts of approval requests
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Calls of one actor held for approval, at the threshold within the window, raise one `ApprovalBurst` alert that names the actor. One fewer raises none.
+
+**Does not show.** No threshold, window or population is given for any pattern (OBS-Q21); the numbers and the key each pattern counts under are the crate's own. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::a_burst_of_approval_requests_from_one_actor_raises_an_alert`
+- `tatarus-behaviour::detector::ordinary_traffic_below_every_threshold_raises_nothing`
+- `tatarus-behaviour::detector::an_alert_is_raised_exactly_when_a_key_has_its_threshold_of_events_inside_the_window`
+
+### OBS-149: The detector can raise an alert and propose a revocation
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Each of the five patterns raises an alert. Runaway recursion and a repeated identical call are each followed by a `ProposedRevocation` that names the tree of the triggering call and the time it lapses. The other three raise the alert alone. Over 256 generated sequences every proposal follows its own alert and names the observation's tree.
+
+**Does not show.** A proposal reaching a person and waiting for a decision. Who receives it and how long it stands are open (OBS-Q21); the crate gives it one hour. Which patterns propose is the crate's choice. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::recursion_and_repetition_propose_revoking_the_tree_and_the_proposal_only_waits`
+- `tatarus-behaviour::detector::a_spike_in_denials_of_one_actors_calls_raises_an_alert_and_proposes_nothing`
+- `tatarus-behaviour::detector::an_alert_is_raised_exactly_when_a_key_has_its_threshold_of_events_inside_the_window`
+
+### OBS-150: The detector cannot enforce a revocation
+
+Partial; not security-critical; components at level library.
+
+**Shows.** By the workspace lockfile, `tatarus-behaviour` depends, directly or through another crate, on no `tatarus-revocation*` crate and on none of the Token Service, the Engine, the enforcement point and the Registry. Its outputs are values: an alert, a proposal and a saturation notice. After a proposal it goes on counting the flagged tree's calls and returns nothing more.
+
+**Does not show.** A revocation list that is unchanged, the flagged identity's calls still passing, and a refused write with the detector's credentials. Those need a deployed detector with a workload identity; none exists. The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::the_detector_cannot_reach_code_that_writes_a_revocation_and_no_request_path_crate_reaches_it`
+- `tatarus-behaviour::detector::recursion_and_repetition_propose_revoking_the_tree_and_the_proposal_only_waits`
+
+### OBS-151: The first release uses fixed thresholds for behaviour detection
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Every rule is a count inside a window, set by `Thresholds::RELEASE`. The same 4,000 observations give the same findings on two runs and raise each of the five patterns. Over 256 generated sequences the alerts equal those of a model that keeps every event and applies only the count and the window. A rule tracks a bounded number of keys and reports when it is full.
+
+**Does not show.** That the release ships these numbers. They are the crate's own and no signed baseline carries them (OBS-Q21). The detector is a library: no process runs it, nothing reads the Audit Ledger into it and nothing delivers an alert.
+
+Tests:
+- `tatarus-behaviour::detector::the_same_observations_give_the_same_findings_on_every_run`
+- `tatarus-behaviour::detector::the_release_thresholds_are_fixed_numbers_below_the_limits_enforcement_applies`
+- `tatarus-behaviour::detector::thresholds_that_would_alert_on_nothing_or_hold_without_bound_are_refused`
+- `tatarus-behaviour::detector::a_flood_of_keys_fills_a_rule_and_the_detector_says_so_once_a_window`
+- `tatarus-behaviour::detector::a_key_that_alerted_is_not_dropped_from_a_full_table_to_alert_again_inside_its_window`
+- `tatarus-behaviour::detector::an_alert_is_raised_exactly_when_a_key_has_its_threshold_of_events_inside_the_window`
 
 ### OBS-161: Declaring partition mode needs two people
 

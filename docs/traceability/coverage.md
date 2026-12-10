@@ -15,10 +15,10 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 
 | Class | Requirements | Security-critical |
 | --- | ---: | ---: |
-| names a component with no code on any branch | 1,604 | 949 |
+| names a component with no code on any branch | 1,591 | 948 |
 | every component has code, but at least one only on another branch | 0 | 0 |
 | every component has code on this branch, at least one only as primitives | 802 | 592 |
-| every component has a library on this branch | 1,483 | 1,216 |
+| every component has a library on this branch | 1,496 | 1,217 |
 | **All** | **3,889** | **2,757** |
 
 ## By section
@@ -41,13 +41,13 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | Supply chain and closed-loop governance | SUP | 138 | 104 | 0 | 6 | 28 |
 | Revocation and kill switch | REV | 151 | 54 | 0 | 46 | 51 |
 | Key management | KEY | 146 | 59 | 0 | 41 | 46 |
-| Threat model | THR | 218 | 87 | 0 | 51 | 80 |
-| Observability and audit | OBS | 171 | 47 | 0 | 43 | 81 |
+| Threat model | THR | 218 | 85 | 0 | 51 | 82 |
+| Observability and audit | OBS | 171 | 37 | 0 | 43 | 91 |
 | Deployment, availability and performance | DEP | 310 | 154 | 0 | 67 | 89 |
 | Operations | OPS | 122 | 89 | 0 | 13 | 20 |
 | Build and release integrity | REL | 99 | 87 | 0 | 5 | 7 |
 | Compliance and certification posture | CMP | 121 | 100 | 0 | 3 | 18 |
-| Roadmap | RMP | 171 | 114 | 0 | 22 | 35 |
+| Roadmap | RMP | 171 | 113 | 0 | 22 | 36 |
 
 ## By component
 
@@ -71,6 +71,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
 | `policy-advisor` | library | `tatarus-pap`, `tatarus-policy` | none | 38 |
 | `relationship-store` | library | `tatarus-relationship` | none | 25 |
+| `behaviour-detector` | library | `tatarus-behaviour` | none | 14 |
 | `pep` | primitives | `tatarus-pep`, `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth` | none | 948 |
 | `deep-path` | primitives | `tatarus-inspection` | none | 143 |
 | `docs` | none | none | none | 364 |
@@ -88,4 +89,3 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `shim` | none | none | none | 26 |
 | `console` | none | none | none | 23 |
 | `sdk` | none | none | none | 20 |
-| `behaviour-detector` | none | none | none | 14 |

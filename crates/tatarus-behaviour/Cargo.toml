@@ -1,0 +1,24 @@
+[package]
+name = "tatarus-behaviour"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Behaviour detection with fixed thresholds over stored receipts: runaway recursion, repeated identical calls, denial spikes, bulk reads and approval bursts. It alerts and proposes; it cannot revoke."
+
+[lints]
+workspace = true
+
+# This crate must not depend, directly or through another crate, on anything
+# that can write a revocation entry (`OBS-150`). A test reads the lockfile and
+# fails if such a dependency appears.
+[dependencies]
+tatarus-audit-ledger = { path = "../tatarus-audit-ledger", version = "0.1.0" }
+tatarus-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
