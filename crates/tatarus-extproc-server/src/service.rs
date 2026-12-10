@@ -388,24 +388,37 @@ fn continue_headers(response: EnvoyResponseKind) -> ProcessingResponse {
     })
 }
 
+/// Replaces the body, in reply to the message that ended it: Envoy expects
+/// one reply for each message it sends, of the same kind, and
+/// `CONTINUE_AND_REPLACE` may replace the body in reply to headers as well as
+/// to a body (the ext_proc v3 proto).
 fn replace_body(
     response: EnvoyResponseKind,
+    phase: Phase,
     body: Vec<u8>,
     header_mutation: Option<HeaderMutation>,
 ) -> ProcessingResponse {
-    let common = BodyResponse {
-        response: Some(CommonResponse {
-            status: response_status::CONTINUE_AND_REPLACE,
-            header_mutation,
-            body_mutation: Some(BodyMutation {
-                mutation: Some(Mutation::Body(body)),
-            }),
-            clear_route_cache: false,
+    let common = Some(CommonResponse {
+        status: response_status::CONTINUE_AND_REPLACE,
+        header_mutation,
+        body_mutation: Some(BodyMutation {
+            mutation: Some(Mutation::Body(body)),
         }),
-    };
-    ProcessingResponse::of(match response {
-        EnvoyResponseKind::Request => EnvoyResponse::RequestBody(common),
-        EnvoyResponseKind::Response => EnvoyResponse::ResponseBody(common),
+        clear_route_cache: false,
+    });
+    ProcessingResponse::of(match (response, phase) {
+        (EnvoyResponseKind::Request, Phase::Headers) => {
+            EnvoyResponse::RequestHeaders(HeadersResponse { response: common })
+        }
+        (EnvoyResponseKind::Request, Phase::Body) => {
+            EnvoyResponse::RequestBody(BodyResponse { response: common })
+        }
+        (EnvoyResponseKind::Response, Phase::Headers) => {
+            EnvoyResponse::ResponseHeaders(HeadersResponse { response: common })
+        }
+        (EnvoyResponseKind::Response, Phase::Body) => {
+            EnvoyResponse::ResponseBody(BodyResponse { response: common })
+        }
     })
 }
 
@@ -423,6 +436,16 @@ fn trailers(response: EnvoyResponseKind) -> ProcessingResponse {
 enum EnvoyResponseKind {
     Request,
     Response,
+}
+
+/// The message that completed a request or a response, which its reply
+/// must match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Headers with `end_of_stream`: there is no body.
+    Headers,
+    /// The body.
+    Body,
 }
 
 fn header_pairs(headers: Option<crate::proto::HeaderMap>) -> Vec<(String, Vec<u8>)> {
@@ -578,7 +601,7 @@ impl<G: Gateway> Stream<G> {
         }
         self.waiting = Some(waiting);
         if end_of_stream {
-            return self.run_request_path(Vec::new()).await;
+            return self.run_request_path(Vec::new(), Phase::Headers).await;
         }
         Step::Reply(continue_headers(EnvoyResponseKind::Request))
     }
@@ -592,10 +615,10 @@ impl<G: Gateway> Stream<G> {
             // Before the headers, or after the body: BUFFERED sends one.
             return Step::Last(policy_error(self.request_id.as_ref()));
         }
-        self.run_request_path(body).await
+        self.run_request_path(body, Phase::Body).await
     }
 
-    async fn run_request_path(&mut self, body: Vec<u8>) -> Step {
+    async fn run_request_path(&mut self, body: Vec<u8>, phase: Phase) -> Step {
         let Some(waiting) = self.waiting.take() else {
             return Step::Last(policy_error(None));
         };
@@ -633,6 +656,7 @@ impl<G: Gateway> Stream<G> {
                 };
                 Step::Reply(replace_body(
                     EnvoyResponseKind::Request,
+                    phase,
                     body,
                     Some(mutation),
                 ))
@@ -667,7 +691,7 @@ impl<G: Gateway> Stream<G> {
             .and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok())
             .unwrap_or(0);
         if end_of_stream {
-            return self.finish_response(Vec::new()).await;
+            return self.finish_response(Vec::new(), Phase::Headers).await;
         }
         Step::Reply(continue_headers(EnvoyResponseKind::Response))
     }
@@ -677,11 +701,12 @@ impl<G: Gateway> Stream<G> {
         if self.sent.is_none() {
             return Step::Last(policy_error(self.request_id.as_ref()));
         }
-        self.finish_response(body).await
+        self.finish_response(body, Phase::Body).await
     }
 
-    /// Gate 8 and the outcome record.
-    async fn finish_response(&mut self, body: Vec<u8>) -> Step {
+    /// Gate 8 and the outcome record, answering the message that ended the
+    /// response.
+    async fn finish_response(&mut self, body: Vec<u8>, phase: Phase) -> Step {
         let Some((sent, mut hooks)) = self.sent.take() else {
             return Step::Last(policy_error(self.request_id.as_ref()));
         };
@@ -700,6 +725,11 @@ impl<G: Gateway> Stream<G> {
         match outcome {
             tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
                 let body = delivery.into_response();
+                if phase == Phase::Headers && body.is_empty() {
+                    // No body came and none is released: the headers pass
+                    // as they are.
+                    return Step::Reply(continue_headers(EnvoyResponseKind::Response));
+                }
                 let mutation = HeaderMutation {
                     set_headers: vec![HeaderValueOption::overwrite(
                         "content-length",
@@ -709,6 +739,7 @@ impl<G: Gateway> Stream<G> {
                 };
                 Step::Reply(replace_body(
                     EnvoyResponseKind::Response,
+                    phase,
                     body,
                     Some(mutation),
                 ))

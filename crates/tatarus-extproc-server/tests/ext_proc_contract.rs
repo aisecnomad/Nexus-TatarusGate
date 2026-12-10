@@ -8,6 +8,10 @@
 //! A BUFFERED body is one message. Its `end_of_stream` is false when
 //! trailers follow it, and Envoy sends nothing more until that message is
 //! answered.
+//!
+//! Every message gets exactly one reply, of its own kind: a headers message
+//! with no body after it is answered with a headers reply, which may still
+//! replace the body (`CONTINUE_AND_REPLACE`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -17,13 +21,14 @@ use bytes::Bytes;
 use common::envoy::{
     BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Client, Harness, ROUTE, Script, caller_headers,
     check_request, eventually, request_body, request_body_with, request_headers, response_body,
-    response_body_with, response_headers, tag_of,
+    response_body_with, response_headers, response_headers_with, tag_of,
 };
 use tatarus_core::Outcome;
 use tatarus_extproc_server::GrpcLimits;
 use tatarus_extproc_server::grpc::frame;
 use tatarus_extproc_server::proto::{
-    Mutation, ProcessingResponse, Response as EnvoyResponse, response_status,
+    Mutation, ProcessingResponse, Request as EnvoyRequest, Response as EnvoyResponse,
+    response_status,
 };
 
 /// Gates 1 to 3 for one call; the tag its stream presents.
@@ -138,6 +143,55 @@ async fn a_buffered_response_body_with_trailers_after_it_is_ruled_on_at_once() {
     let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
     assert_eq!(sorted.outcomes.len(), 1);
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_with_no_body_after_it_is_answered_in_its_own_kind() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+
+    let mut stream = envoy.process().await;
+    let mut headers = request_headers(&tag, "/mcp");
+    if let Some(EnvoyRequest::RequestHeaders(h)) = &mut headers.request {
+        h.end_of_stream = true;
+    }
+    stream.send(&headers).await;
+    let reply = stream.next().await.unwrap();
+    let Some(EnvoyResponse::RequestHeaders(h)) = reply.response else {
+        panic!("a headers message is answered with a headers reply: {reply:?}");
+    };
+    let common = h.response.unwrap();
+    assert_eq!(common.status, response_status::CONTINUE_AND_REPLACE);
+    assert!(
+        common
+            .header_mutation
+            .unwrap()
+            .set_headers
+            .iter()
+            .any(|o| o.header.as_ref().is_some_and(|h| h.key == "authorization")),
+        "the credential goes on the request"
+    );
+    assert_eq!(
+        common.body_mutation.unwrap().mutation.unwrap(),
+        Mutation::Body(CANONICAL_BODY.to_vec()),
+        "the Engine's payload is the body"
+    );
+
+    // A 204: headers with no body after them.
+    stream.send(&response_headers_with("204", true)).await;
+    let reply = stream.next().await.unwrap();
+    let Some(EnvoyResponse::ResponseHeaders(h)) = reply.response else {
+        panic!("a headers message is answered with a headers reply: {reply:?}");
+    };
+    assert_eq!(h.response.unwrap().status, response_status::CONTINUE);
+    assert_eq!(stream.finish().await, 0);
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.responses.len(), 1, "Gate 8 ruled on the response");
+        assert_eq!(seen.records.len(), 1);
+    }
     harness.stop().await;
 }
 
