@@ -2819,9 +2819,13 @@ name = "tatarus-vault"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
+ "tatarus-canon",
  "tatarus-core",
+ "tatarus-crypto",
+ "tempfile",
  "thiserror",
  "zeroize",
 ]

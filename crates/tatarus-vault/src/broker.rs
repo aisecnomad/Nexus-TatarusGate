@@ -502,6 +502,16 @@ impl VaultBroker {
         vault: &mut dyn ExternalVaultPort,
         now: UnixMillis,
     ) -> ReleaseOutcome {
+        self.release_verified_with_model_lease(request, vault, now, true)
+    }
+
+    pub(crate) fn release_verified_with_model_lease(
+        &mut self,
+        request: &VerifiedCredentialReleaseRequest<'_>,
+        vault: &mut dyn ExternalVaultPort,
+        now: UnixMillis,
+        allow_model_lease: bool,
+    ) -> ReleaseOutcome {
         let inner_request = CredentialReleaseRequest {
             caller_role: request.caller_role,
             route_kind: request.route_kind,
@@ -512,7 +522,7 @@ impl VaultBroker {
             required_approval_digest: request.required_approval_digest,
             action_digest: request.action_digest,
         };
-        self.release_for_egress(&inner_request, vault, now)
+        self.release_with_model_lease(&inner_request, vault, now, allow_model_lease)
     }
 
     /// Evaluates authorization proofs and releases a short-lived third-party
@@ -522,6 +532,16 @@ impl VaultBroker {
         request: &CredentialReleaseRequest<'_>,
         vault: &mut dyn ExternalVaultPort,
         now: UnixMillis,
+    ) -> ReleaseOutcome {
+        self.release_with_model_lease(request, vault, now, true)
+    }
+
+    fn release_with_model_lease(
+        &mut self,
+        request: &CredentialReleaseRequest<'_>,
+        vault: &mut dyn ExternalVaultPort,
+        now: UnixMillis,
+        allow_model_lease: bool,
     ) -> ReleaseOutcome {
         // 1. Direct agent read is ALWAYS forbidden (`PRIN-133`, `ARCH-072`).
         if request.caller_role != CallerRole::EgressGateway {
@@ -748,7 +768,7 @@ impl VaultBroker {
                     self.max_credential_ttl,
                 )
                 .map(|mut cred| {
-                    if request.route_kind == RouteKind::ToolBackend {
+                    if request.route_kind == RouteKind::ToolBackend || !allow_model_lease {
                         cred.clamp_expiry(proof.expires_at());
                     }
                     cred
@@ -763,7 +783,7 @@ impl VaultBroker {
             Ok(cred) => {
                 self.record_consumed_proof(single_use, tracker_now);
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
-                if request.route_kind == RouteKind::ModelProvider {
+                if allow_model_lease && request.route_kind == RouteKind::ModelProvider {
                     let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
                     let lease_cred = cred.clone_for_model_lease(cred.expires_at());
@@ -792,7 +812,8 @@ impl VaultBroker {
                 ) {
                     self.model_leases.remove(secret_ref);
                 }
-                if request.route_kind == RouteKind::ModelProvider
+                if allow_model_lease
+                    && request.route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                 {
                     let lease_hit = self.model_leases.get(secret_ref).and_then(|entry| {

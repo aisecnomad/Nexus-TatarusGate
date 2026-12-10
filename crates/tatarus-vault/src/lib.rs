@@ -22,6 +22,7 @@
 pub mod auth;
 pub mod broker;
 pub mod credential;
+pub mod native;
 
 pub use auth::{
     CallHandleProof, CallerRole, DelegationTokenProof, ExternalVaultKind, MAX_REF_LEN,
