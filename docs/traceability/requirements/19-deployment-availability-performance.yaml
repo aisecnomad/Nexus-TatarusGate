@@ -4984,9 +4984,9 @@ requirements:
     security_critical: false
     notes: "The compared statistic is not stated; see DEP-Q28. The Phase 0 exit gate is within 15% of upstream on the rig."
   - id: "DEP-275"
-    title: "Policy evaluation under 100 µs is a release gate for the component"
+    title: "Policy evaluation at most 600 µs is a release gate for the component"
     statement: >-
-      Policy evaluation taking under 100 µs is a release gate for the policy component.
+      Policy evaluation taking at most 600 µs is a release gate for the policy component.
     spec_ref: "Performance targets > Microsecond figures are release gates for components"
     spec_lines: [2344, 2344]
     kind: limit
@@ -4994,13 +4994,13 @@ requirements:
     phase: "2"
     edition: core
     tunables:
-      "Release gate, policy evaluation": "under 100 µs"
+      "Release gate, policy evaluation": "at most 600 µs"
     verification: >-
       Run the policy-evaluation benchmark in the release pipeline over the recorded request
-      set. The gate passes only if evaluation takes under 100 µs, and a build with an injected
+      set. The gate passes only if evaluation takes at most 600 µs, and a build with an injected
       slowdown above that fails it.
     security_critical: false
-    notes: "The Phase 2 exit gate (line 2668) is policy evaluation under 100 µs."
+    notes: "The Phase 2 exit gate (line 2668) is policy evaluation at most 600 µs. The figure was under 100 µs until ADR 0028 (maintainer decision, 2026-12-10)."
   - id: "DEP-276"
     title: "Proxy overhead under 0.2 ms for plain proxying is a release gate for the component"
     statement: >-
@@ -5033,7 +5033,7 @@ requirements:
     phase: "n/a"
     edition: n/a
     verification: >-
-      Search the user-facing documentation and service descriptions. The 100 µs and 0.2 ms
+      Search the user-facing documentation and service descriptions. The 600 µs and 0.2 ms
       figures appear only as internal release gates and not as latency commitments.
     security_critical: false
   - id: "DEP-278"

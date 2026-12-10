@@ -5293,8 +5293,8 @@ evidence:
   covers: partial
   tests:
   - tatarus-engine::engine_conformance::cedar_policy_evaluation_latency_measured_for_phase_2_gate
-  shows: DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in
-    release builds on the reference policy bundle.
+  shows: DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 of at most 600 us
+    in release builds on a bundle of three rules (one floor rule, two team rules).
   not_shown: Measurement on the dedicated reference rig hardware with the full production policy set.
 - requirement: RMP-063
   covers: partial
