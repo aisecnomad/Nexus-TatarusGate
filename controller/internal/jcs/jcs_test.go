@@ -598,6 +598,7 @@ func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
 //     head; replayed as a drift tripwire (see also
 //     TestSharedCrateNumberVectorsAndLengthCeiling, which additionally pins
 //     the 4,096/4,097-character literal boundary)
+//
 // Refusal is asserted without a reason: the strict vectors state "the reason
 // is not part of the contract, the refusal is", and the same holds for the
 // other files. Every accepted output must read back byte for byte, as each
