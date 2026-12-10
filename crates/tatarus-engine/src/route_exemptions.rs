@@ -1,7 +1,20 @@
-//! Route-scoped rule exemptions: per-route configuration that skips
-//! specified team-level rules during policy evaluation.
+//! Route-scoped rule exemptions: a per-route record of the team-level rules
+//! that are not meant to apply on that route.
 //!
 //! Platform floor rules (owner `platform`) cannot be exempted.
+//!
+//! # What this module does not do
+//!
+//! Policy evaluation does not read a [`RouteExemptionIndex`]. Registering an
+//! exemption changes no decision: every team rule still applies on every
+//! route. The module is the record and its one guard, that a floor rule is
+//! never in it.
+//!
+//! An exemption weakens policy, so the index is policy. Before evaluation
+//! honours one, the index has to arrive the way policy does, in a signed
+//! bundle, and a decision that relied on an exemption has to say so in its
+//! receipt. Neither exists yet. [`RouteExemption::reason`] is free text for a
+//! reader and is not kept by the index.
 
 use std::collections::{BTreeMap, BTreeSet};
 

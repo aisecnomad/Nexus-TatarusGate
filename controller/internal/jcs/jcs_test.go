@@ -583,39 +583,118 @@ func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
 	}
 }
 
+// TestSharedVectors replays every shared JCS vector file the Go control plane
+// is checked against. jcs.go promises this package is "a second implementation
+// checked against the shared vectors, never the authority": the vectors are
+// the contract, and both oracles in contracts/jcs replay the same files.
+//   - tests/fixtures/contracts/jcs/vectors.json: the contract (V9 Range rule,
+//     key sorting, duplicate keys, surrogates, trailing data)
+//   - tests/fixtures/contracts/tatarus-canon/strict-json-vectors.json:
+//     hex-encoded documents, including bytes a JSON file cannot carry
+//   - tests/fixtures/contracts/tatarus-canon/number-rule-vectors.json: the V9
+//     number rule as the contract states it
+//   - crates/tatarus-canon/tests/fixtures/numbers/vectors.json: the Rust
+//     kernel's number vectors, byte-identical to the contract copy at this
+//     head; replayed as a drift tripwire (see also
+//     TestSharedCrateNumberVectorsAndLengthCeiling, which additionally pins
+//     the 4,096/4,097-character literal boundary)
+//
+// Refusal is asserted without a reason: the strict vectors state "the reason
+// is not part of the contract, the refusal is", and the same holds for the
+// other files. Every accepted output must read back byte for byte, as each
+// file's "about" requires.
 func TestSharedVectors(t *testing.T) {
-	for _, vecPath := range []string{
-		filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json"),
-		filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"),
+	for _, vec := range []struct {
+		path string
+		min  int
+	}{
+		{filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json"), 40},
+		{filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "number-rule-vectors.json"), 40},
+		{filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"), 40},
 	} {
-		raw, err := os.ReadFile(vecPath)
+		raw, err := os.ReadFile(vec.path)
 		if err != nil {
-			t.Fatalf("read shared vectors (%s): %v", vecPath, err)
+			t.Fatalf("read shared vectors (%s): %v", vec.path, err)
 		}
 		var doc struct {
 			Vectors []struct {
 				Input     string `json:"input"`
 				Accepted  bool   `json:"accepted"`
 				Canonical string `json:"canonical"`
+				Note      string `json:"note"`
 			} `json:"vectors"`
 		}
 		if err := json.Unmarshal(raw, &doc); err != nil {
-			t.Fatalf("unmarshal shared vectors (%s): %v", vecPath, err)
+			t.Fatalf("unmarshal shared vectors (%s): %v", vec.path, err)
 		}
-		if len(doc.Vectors) == 0 {
-			t.Fatalf("expected non-empty shared vectors list (%s)", vecPath)
+		if len(doc.Vectors) < vec.min {
+			t.Fatalf("expected >= %d shared vectors (%s), got %d", vec.min, vec.path, len(doc.Vectors))
 		}
-		for i, vec := range doc.Vectors {
-			out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
-			if vec.Accepted {
+		for i, v := range doc.Vectors {
+			out, err := jcs.CanonicalizeJSON([]byte(v.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
+			if v.Accepted {
 				if err != nil {
-					t.Errorf("%s vector[%d] %s: expected acceptance %q, got err=%v", vecPath, i, vec.Input, vec.Canonical, err)
-				} else if string(out) != vec.Canonical {
-					t.Errorf("%s vector[%d] %s: got %q, want %q", vecPath, i, vec.Input, string(out), vec.Canonical)
+					t.Errorf("%s vector[%d] %s (%s): expected acceptance %q, got err=%v", vec.path, i, v.Input, v.Note, v.Canonical, err)
+					continue
+				}
+				if string(out) != v.Canonical {
+					t.Errorf("%s vector[%d] %s (%s): got %q, want %q", vec.path, i, v.Input, v.Note, string(out), v.Canonical)
+					continue
+				}
+				again, err := jcs.CanonicalizeJSON(out, jcs.ParseOptions{MaxBytes: 1 << 20})
+				if err != nil || string(again) != string(out) {
+					t.Errorf("%s vector[%d] %s (%s): canonical output %q is not a fixed point (again=%q, err=%v)", vec.path, i, v.Input, v.Note, string(out), string(again), err)
 				}
 			} else if err == nil {
-				t.Errorf("%s vector[%d] %s: expected refusal, got %q", vecPath, i, vec.Input, string(out))
+				t.Errorf("%s vector[%d] %s (%s): expected refusal, got %q", vec.path, i, v.Input, v.Note, string(out))
 			}
+		}
+	}
+
+	// Strict JSON vectors: the input is the whole document as bytes, so a
+	// JSON file can carry inputs (invalid UTF-8, a BOM, raw control bytes)
+	// that tests/fixtures/contracts/jcs/vectors.json cannot.
+	strictPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "strict-json-vectors.json")
+	raw, err := os.ReadFile(strictPath)
+	if err != nil {
+		t.Fatalf("read strict shared vectors: %v", err)
+	}
+	var strictDoc struct {
+		Vectors []struct {
+			InputHex  string `json:"input_hex"`
+			Accepted  bool   `json:"accepted"`
+			Canonical string `json:"canonical"`
+			Note      string `json:"note"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &strictDoc); err != nil {
+		t.Fatalf("unmarshal strict shared vectors: %v", err)
+	}
+	if len(strictDoc.Vectors) < 30 {
+		t.Fatalf("expected >= 30 strict shared vectors, got %d", len(strictDoc.Vectors))
+	}
+	for i, v := range strictDoc.Vectors {
+		input, err := hex.DecodeString(v.InputHex)
+		if err != nil {
+			t.Errorf("strict vector[%d] %q (%s): bad input_hex: %v", i, v.InputHex, v.Note, err)
+			continue
+		}
+		out, err := jcs.CanonicalizeJSON(input, jcs.ParseOptions{MaxBytes: 1 << 20})
+		if v.Accepted {
+			if err != nil {
+				t.Errorf("strict vector[%d] %s (%s): expected acceptance %q, got err=%v", i, v.InputHex, v.Note, v.Canonical, err)
+				continue
+			}
+			if string(out) != v.Canonical {
+				t.Errorf("strict vector[%d] %s (%s): got %q, want %q", i, v.InputHex, v.Note, string(out), v.Canonical)
+				continue
+			}
+			again, err := jcs.CanonicalizeJSON(out, jcs.ParseOptions{MaxBytes: 1 << 20})
+			if err != nil || string(again) != string(out) {
+				t.Errorf("strict vector[%d] %s (%s): canonical output %q is not a fixed point (again=%q, err=%v)", i, v.InputHex, v.Note, string(out), string(again), err)
+			}
+		} else if err == nil {
+			t.Errorf("strict vector[%d] %s (%s): expected refusal, got %q", i, v.InputHex, v.Note, string(out))
 		}
 	}
 }

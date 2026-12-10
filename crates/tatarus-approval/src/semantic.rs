@@ -16,6 +16,7 @@
 //! `Deserialize`, `Debug`, `Clone`, `PartialEq`, `Eq`.
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::{ActionClass, ActionClasses, Effect};
 
 // ---------------------------------------------------------------------------
 // Blast-radius scale
@@ -170,9 +171,13 @@ pub struct SemanticApprovalPolicy {
 impl SemanticApprovalPolicy {
     /// A conservative default: auto-approve only scope-None, escalate from
     /// Tenant upward.
+    ///
+    /// The escalation threshold is exclusive (see
+    /// [`evaluate`](Self::evaluate)), so "from Tenant upward" is the value
+    /// `Team`: a scope above Team escalates.
     pub const DEFAULT: Self = Self {
         auto_approve_threshold: BlastRadiusScale::None,
-        escalation_threshold: BlastRadiusScale::Tenant,
+        escalation_threshold: BlastRadiusScale::Team,
     };
 
     /// Evaluate a request against this policy.
@@ -250,45 +255,162 @@ pub trait BlastRadiusEstimator {
     ) -> (BlastRadius, Reversibility);
 }
 
-/// A default estimator that maps action-class keywords to blast-radius
-/// heuristics.
+/// The default estimator.
+///
+/// [`DefaultEstimator::estimate_registered`] is the entry to use: it reads the
+/// action classes and the effect that the Registry signed for the tool. The
+/// [`BlastRadiusEstimator`] implementation takes class names as text, for a
+/// caller that has no more than that, and reads them in this order:
+///
+/// 1. A name spelled exactly as a Registry action class (`financial_transaction`,
+///    `external_sink`, ...) is that class, with no effect stated.
+/// 2. Any other name is read by keyword: what it says about the effect
+///    (`read`, `write`, `delete`, `admin`, `global`, ...) and about the data
+///    (`credential`, `pii`, `internal`, ...).
+/// 3. A name that says neither, and a list in which nothing states an effect,
+///    is not known to be harmless.
+///
+/// Whatever is not stated is read as the dangerous case, as everywhere else
+/// in the workspace (`tatarus_core::action`): an unstated effect is
+/// destructive, and an unrecognised class reaches a whole tenant and
+/// restricted data. An estimate
+/// is therefore never "read-only" because a name was not understood.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultEstimator;
 
+/// What one class contributes to an estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClassReading {
+    /// How far a write in this class reaches.
+    scale: BlastRadiusScale,
+    /// The data the class touches.
+    sensitivity: DataSensitivity,
+    /// What the class says the call does. `None` only for a name that
+    /// describes the data and not the effect (`pii`, `internal`): such a name
+    /// has no say in the effect.
+    effect: Option<Effect>,
+    /// Whether a write in this class leaves the system and cannot be called
+    /// back by undoing a record: money moved, a message sent, code run.
+    escapes: bool,
+}
+
+/// The reading of a class nobody described: it reaches the tenant and
+/// restricted data, and its effect, not being stated, is the most dangerous
+/// one.
+///
+/// This is no more lenient than any Registry class in any respect, because
+/// the Registry reads a tool with no recorded class as every high-impact
+/// class ([`ActionClasses::most_dangerous`]). A name this estimator does not
+/// know must not earn a lighter requirement than `code_execution` would.
+const UNRECOGNISED: ClassReading = ClassReading {
+    scale: BlastRadiusScale::Tenant,
+    sensitivity: DataSensitivity::Restricted,
+    effect: Some(Effect::MOST_DANGEROUS),
+    escapes: true,
+};
+
+/// The Registry's six classes, by the names the Registry signs.
+const REGISTRY_CLASSES: [ActionClass; 6] = [
+    ActionClass::CodeExecution,
+    ActionClass::FinancialTransaction,
+    ActionClass::ProductionFilesystem,
+    ActionClass::ProductionDatabase,
+    ActionClass::ExternalSink,
+    ActionClass::InternalRecord,
+];
+
 impl DefaultEstimator {
-    fn classify_action_classes(classes: &[String]) -> (BlastRadiusScale, DataSensitivity, bool) {
-        let mut worst_scale = BlastRadiusScale::None;
-        let mut worst_sensitivity = DataSensitivity::Public;
-        let mut is_write = false;
-
-        for class in classes {
-            let lower = class.to_ascii_lowercase();
-            if lower.contains("admin") || lower.contains("global") {
-                worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Tenant);
-                is_write = true;
-            } else if lower.contains("delete")
-                || lower.contains("destroy")
-                || lower.contains("write")
-                || lower.contains("update")
-                || lower.contains("create")
-            {
-                worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Single);
-                is_write = true;
+    /// How far a write in a Registry class reaches and what data it touches.
+    const fn registered(class: ActionClass) -> ClassReading {
+        let (scale, sensitivity, escapes) = match class {
+            // Code that runs can reach whatever its runtime can, credentials
+            // included, and cannot be un-run.
+            ActionClass::CodeExecution => {
+                (BlastRadiusScale::Tenant, DataSensitivity::Restricted, true)
             }
-
-            if lower.contains("secret") || lower.contains("credential") || lower.contains("key") {
-                worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Restricted);
-            } else if lower.contains("pii")
-                || lower.contains("personal")
-                || lower.contains("health")
-            {
-                worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Confidential);
-            } else if lower.contains("internal") {
-                worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Internal);
+            ActionClass::FinancialTransaction => (
+                BlastRadiusScale::Single,
+                DataSensitivity::Confidential,
+                true,
+            ),
+            ActionClass::ProductionFilesystem | ActionClass::ProductionDatabase => {
+                (BlastRadiusScale::Team, DataSensitivity::Confidential, false)
             }
+            ActionClass::ExternalSink => (
+                BlastRadiusScale::Single,
+                DataSensitivity::Confidential,
+                true,
+            ),
+            ActionClass::InternalRecord => {
+                (BlastRadiusScale::Single, DataSensitivity::Internal, false)
+            }
+        };
+        ClassReading {
+            scale,
+            sensitivity,
+            effect: None,
+            escapes,
         }
+    }
 
-        (worst_scale, worst_sensitivity, is_write)
+    /// Reads one class name. `None` when the name says nothing this estimator
+    /// understands.
+    fn read_name(class: &str) -> Option<ClassReading> {
+        if let Some(registered) = REGISTRY_CLASSES.iter().find(|c| c.as_str() == class) {
+            // A class name carries no effect. Not stated is destructive.
+            return Some(ClassReading {
+                effect: Some(Effect::MOST_DANGEROUS),
+                ..Self::registered(*registered)
+            });
+        }
+        let lower = class.to_ascii_lowercase();
+        // A keyword that makes the estimate stricter is matched anywhere in
+        // the name. The one that makes it laxer, `read`, must be a whole word:
+        // `thread_pool` and `spreadsheet_export` do not say "read-only".
+        let says_read = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "read" || word == "readonly");
+        let wide = lower.contains("admin") || lower.contains("global");
+        let destroys = lower.contains("delete") || lower.contains("destroy");
+        let writes =
+            lower.contains("write") || lower.contains("update") || lower.contains("create");
+        let effect = if wide || destroys {
+            Some(Effect::Destructive)
+        } else if writes {
+            Some(Effect::Additive)
+        } else if says_read {
+            Some(Effect::ReadOnly)
+        } else {
+            None
+        };
+        let sensitivity = if lower.contains("secret")
+            || lower.contains("credential")
+            || lower.contains("key")
+        {
+            Some(DataSensitivity::Restricted)
+        } else if lower.contains("pii") || lower.contains("personal") || lower.contains("health") {
+            Some(DataSensitivity::Confidential)
+        } else if lower.contains("internal") {
+            Some(DataSensitivity::Internal)
+        } else {
+            None
+        };
+        if effect.is_none() && sensitivity.is_none() {
+            return None;
+        }
+        let scale = if lower.contains("global") {
+            BlastRadiusScale::Global
+        } else if lower.contains("admin") {
+            BlastRadiusScale::Tenant
+        } else {
+            BlastRadiusScale::Single
+        };
+        Some(ClassReading {
+            scale,
+            sensitivity: sensitivity.unwrap_or(DataSensitivity::Public),
+            effect,
+            escapes: false,
+        })
     }
 
     fn estimate_scope_from_arguments(arguments: &serde_json::Value) -> BlastRadiusScale {
@@ -304,6 +426,78 @@ impl DefaultEstimator {
         }
         BlastRadiusScale::Single
     }
+
+    /// Puts the readings of a tool's classes together under one effect.
+    fn combine(
+        readings: &[ClassReading],
+        effect: Effect,
+        arguments: &serde_json::Value,
+    ) -> (BlastRadius, Reversibility) {
+        let sensitivity = readings
+            .iter()
+            .map(|r| r.sensitivity)
+            .max()
+            .unwrap_or(DataSensitivity::Restricted);
+        if !effect.is_write() {
+            return (
+                BlastRadius {
+                    affected_users: BlastRadiusScale::None,
+                    affected_resources: BlastRadiusScale::None,
+                    data_sensitivity: sensitivity,
+                },
+                Reversibility::FullyReversible {
+                    undo_mechanism: "read-only, no mutation".into(),
+                },
+            );
+        }
+        let class_scale = readings
+            .iter()
+            .map(|r| r.scale)
+            .max()
+            .unwrap_or(BlastRadiusScale::Tenant);
+        let scale = std::cmp::max(class_scale, Self::estimate_scope_from_arguments(arguments));
+        let reversibility = if effect == Effect::Destructive {
+            Reversibility::Irreversible {
+                reason: "the call removes or overwrites state, or its effect is not stated".into(),
+            }
+        } else if readings.iter().any(|r| r.escapes) {
+            Reversibility::Irreversible {
+                reason: "the effect leaves the system and cannot be called back".into(),
+            }
+        } else {
+            Reversibility::PartiallyReversible {
+                reversible_parts: vec!["data mutation".into()],
+                irreversible_parts: vec!["side effects (notifications, logs)".into()],
+            }
+        };
+        (
+            BlastRadius {
+                affected_users: scale,
+                affected_resources: scale,
+                data_sensitivity: sensitivity,
+            },
+            reversibility,
+        )
+    }
+
+    /// Estimates a call to a tool from what the Registry signed for it: its
+    /// action classes and its effect.
+    ///
+    /// Build both with [`ActionClasses::from_recorded`] and
+    /// [`Effect::from_recorded`], which read a missing value as the dangerous
+    /// one. A read-only call affects nothing and can be undone trivially. A
+    /// write reaches as far as its widest class, and is irreversible when the
+    /// effect is destructive or when one of its classes moves money, sends
+    /// data out or runs code.
+    #[must_use]
+    pub fn estimate_registered(
+        classes: &ActionClasses,
+        effect: Effect,
+        arguments: &serde_json::Value,
+    ) -> (BlastRadius, Reversibility) {
+        let readings: Vec<ClassReading> = classes.iter().map(Self::registered).collect();
+        Self::combine(&readings, effect, arguments)
+    }
 }
 
 impl BlastRadiusEstimator for DefaultEstimator {
@@ -313,50 +507,29 @@ impl BlastRadiusEstimator for DefaultEstimator {
         action_classes: &[String],
         arguments: &serde_json::Value,
     ) -> (BlastRadius, Reversibility) {
-        let (class_scale, sensitivity, is_write) = Self::classify_action_classes(action_classes);
-
-        let has_delete = action_classes.iter().any(|c| {
-            let l = c.to_ascii_lowercase();
-            l.contains("delete") || l.contains("destroy")
-        });
-        let has_admin = action_classes
-            .iter()
-            .any(|c| c.to_ascii_lowercase().contains("admin"));
-
-        // Determine user/resource scale.
-        let arg_scale = if is_write {
-            Self::estimate_scope_from_arguments(arguments)
+        let mut readings = Vec::with_capacity(action_classes.len().max(1));
+        for class in action_classes {
+            readings.push(Self::read_name(class).unwrap_or(UNRECOGNISED));
+        }
+        if readings.is_empty() {
+            // No class at all is a tool nobody classified.
+            readings.push(UNRECOGNISED);
+        }
+        // The most dangerous effect that any class states. One unrecognised
+        // name, or one Registry class (whose effect a name cannot carry),
+        // among names that say "read" is enough to make the call a write. A
+        // list in which no class states an effect is read the same way.
+        let stated = |effect: Effect| readings.iter().any(|r| r.effect == Some(effect));
+        let effect = if stated(Effect::Destructive) {
+            Effect::Destructive
+        } else if stated(Effect::Additive) {
+            Effect::Additive
+        } else if stated(Effect::ReadOnly) {
+            Effect::ReadOnly
         } else {
-            BlastRadiusScale::None
+            Effect::MOST_DANGEROUS
         };
-        let affected_scale = std::cmp::max(class_scale, arg_scale);
-
-        let blast_radius = BlastRadius {
-            affected_users: affected_scale,
-            affected_resources: affected_scale,
-            data_sensitivity: sensitivity,
-        };
-
-        let reversibility = if has_delete {
-            Reversibility::Irreversible {
-                reason: "delete operations cannot be undone".into(),
-            }
-        } else if has_admin {
-            Reversibility::Irreversible {
-                reason: "admin operations may have cascading effects".into(),
-            }
-        } else if is_write {
-            Reversibility::PartiallyReversible {
-                reversible_parts: vec!["data mutation".into()],
-                irreversible_parts: vec!["side effects (notifications, logs)".into()],
-            }
-        } else {
-            Reversibility::FullyReversible {
-                undo_mechanism: "read-only, no mutation".into(),
-            }
-        };
-
-        (blast_radius, reversibility)
+        Self::combine(&readings, effect, arguments)
     }
 }
 
@@ -671,5 +844,277 @@ mod tests {
         let json = serde_json::to_string(&policy).expect("serialize");
         let back: SemanticApprovalPolicy = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(policy, back);
+    }
+    // ----- T-013 review findings (PR #233) -----
+
+    fn names(classes: &[&str]) -> Vec<String> {
+        classes.iter().map(|c| (*c).to_owned()).collect()
+    }
+
+    fn decide(classes: &[&str]) -> ApprovalRequirement {
+        let (radius, reversibility) =
+            DefaultEstimator.estimate("tool", &names(classes), &serde_json::json!({}));
+        SemanticApprovalPolicy::DEFAULT.evaluate(&radius, &reversibility)
+    }
+
+    // The estimator matched keywords and none of the Registry's own class
+    // names contains one, so every registered tool was "read-only": a refund
+    // and an outbound message were approved with no human.
+    #[test]
+    fn no_registry_action_class_is_auto_approved_by_name() {
+        for class in REGISTRY_CLASSES {
+            let decision = decide(&[class.as_str()]);
+            assert!(
+                !matches!(decision, ApprovalRequirement::AutoApprove),
+                "{class}: {decision:?}"
+            );
+        }
+        for class in ActionClass::HIGH_IMPACT {
+            assert!(
+                matches!(
+                    decide(&[class.as_str()]),
+                    ApprovalRequirement::EscalatedApproval { .. }
+                ),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_registry_class_list_is_every_action_class() {
+        // `HIGH_IMPACT` and the one class that is not: a seventh class added
+        // to `ActionClass` must be given a reading here.
+        let mut all: Vec<ActionClass> = ActionClass::HIGH_IMPACT.to_vec();
+        all.push(ActionClass::InternalRecord);
+        all.sort();
+        let mut listed = REGISTRY_CLASSES.to_vec();
+        listed.sort();
+        assert_eq!(listed, all);
+    }
+
+    #[test]
+    fn an_unrecognised_class_or_no_class_is_never_auto_approved() {
+        for classes in [
+            &[][..],
+            &["frobnicate"],
+            &[""],
+            &["Financial_Transaction"],
+            &["read", "frobnicate"],
+            &["read", "external_sink"],
+            // Says what the data is and nothing about the effect.
+            &["pii"],
+        ] {
+            let (radius, reversibility) =
+                DefaultEstimator.estimate("tool", &names(classes), &serde_json::json!({}));
+            assert!(
+                matches!(reversibility, Reversibility::Irreversible { .. }),
+                "{classes:?}"
+            );
+            assert!(radius.scope() >= BlastRadiusScale::Single, "{classes:?}");
+            assert!(
+                matches!(
+                    SemanticApprovalPolicy::DEFAULT.evaluate(&radius, &reversibility),
+                    ApprovalRequirement::EscalatedApproval { .. }
+                ),
+                "{classes:?}"
+            );
+        }
+        let (radius, _) =
+            DefaultEstimator.estimate("tool", &names(&["frobnicate"]), &serde_json::json!({}));
+        assert_eq!(radius.scope(), BlastRadiusScale::Tenant);
+    }
+
+    /// The Registry reads a tool with no class as every high-impact class. A
+    /// name the estimator does not know is the same case reached by text, so
+    /// its reading may not be lighter than any Registry class in any respect.
+    #[test]
+    fn an_unrecognised_class_is_read_no_more_leniently_than_any_registry_class() {
+        for class in REGISTRY_CLASSES {
+            let known = DefaultEstimator::registered(class);
+            assert!(UNRECOGNISED.scale >= known.scale, "{class:?}");
+            assert!(UNRECOGNISED.sensitivity >= known.sensitivity, "{class:?}");
+            assert!(UNRECOGNISED.escapes || !known.escapes, "{class:?}");
+        }
+        assert_eq!(UNRECOGNISED.effect, Some(Effect::MOST_DANGEROUS));
+    }
+
+    /// An unknown class beside a global one is decided as `code_execution`
+    /// beside it would be: restricted data at global scope is denied, not
+    /// sent to three approvers.
+    #[test]
+    fn an_unrecognised_class_at_global_scope_is_denied_as_code_execution_is() {
+        let with_known = decide(&["global_write", "code_execution"]);
+        assert!(matches!(
+            with_known,
+            ApprovalRequirement::DenyWithoutApproval { .. }
+        ));
+        for unknown in ["frobnicate", "", "Code_Execution"] {
+            assert_eq!(
+                decide(&["global_write", unknown]),
+                with_known,
+                "{unknown:?}"
+            );
+        }
+        let (radius, _) =
+            DefaultEstimator.estimate("tool", &names(&["frobnicate"]), &serde_json::json!({}));
+        assert_eq!(radius.data_sensitivity, DataSensitivity::Restricted);
+    }
+
+    /// A name that says both how far a call reaches and that it destroys is
+    /// read as both: neither word hides the other. A policy that escalates
+    /// only above Global must still escalate these, for what cannot be
+    /// undone. The case comes from the review of PR #250, where the two
+    /// readings were first taken from one keyword match.
+    #[test]
+    fn a_name_that_is_global_and_destructive_is_read_as_both() {
+        let escalates_only_above_global = SemanticApprovalPolicy {
+            escalation_threshold: BlastRadiusScale::Global,
+            ..SemanticApprovalPolicy::DEFAULT
+        };
+        for class in ["global_delete", "destroy_global_index", "global_admin"] {
+            let (radius, reversibility) =
+                DefaultEstimator.estimate("tool", &names(&[class]), &serde_json::json!({}));
+            assert_eq!(radius.scope(), BlastRadiusScale::Global, "{class}");
+            assert!(
+                matches!(reversibility, Reversibility::Irreversible { .. }),
+                "{class}"
+            );
+            for policy in [
+                SemanticApprovalPolicy::DEFAULT,
+                escalates_only_above_global.clone(),
+            ] {
+                assert!(
+                    matches!(
+                        policy.evaluate(&radius, &reversibility),
+                        ApprovalRequirement::EscalatedApproval { .. }
+                    ),
+                    "{class}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_is_a_whole_word_and_does_not_hide_in_another() {
+        for class in ["read", "read-only", "read_only", "readonly", "db.read"] {
+            assert_eq!(
+                decide(&[class]),
+                ApprovalRequirement::AutoApprove,
+                "{class}"
+            );
+        }
+        for class in ["thread_pool", "spreadsheet_export", "breadcrumb", "already"] {
+            assert!(
+                !matches!(decide(&[class]), ApprovalRequirement::AutoApprove),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_global_class_is_global_and_restricted_data_there_is_denied() {
+        let (radius, _) = DefaultEstimator.estimate(
+            "tool",
+            &names(&["global_credential_write"]),
+            &serde_json::json!({}),
+        );
+        assert_eq!(radius.scope(), BlastRadiusScale::Global);
+        assert!(matches!(
+            decide(&["global_credential_write"]),
+            ApprovalRequirement::DenyWithoutApproval { .. }
+        ));
+        // Global without restricted data: three approvers.
+        assert!(matches!(
+            decide(&["global_config_write"]),
+            ApprovalRequirement::EscalatedApproval {
+                approvers_needed: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_default_policy_escalates_a_tenant_wide_operation() {
+        let radius = BlastRadius {
+            affected_users: BlastRadiusScale::Tenant,
+            affected_resources: BlastRadiusScale::Single,
+            data_sensitivity: DataSensitivity::Internal,
+        };
+        let reversible = Reversibility::PartiallyReversible {
+            reversible_parts: vec!["rows".into()],
+            irreversible_parts: vec![],
+        };
+        assert!(matches!(
+            SemanticApprovalPolicy::DEFAULT.evaluate(&radius, &reversible),
+            ApprovalRequirement::EscalatedApproval {
+                approvers_needed: 2,
+                ..
+            }
+        ));
+        // One step down is still one approver.
+        let team = BlastRadius {
+            affected_users: BlastRadiusScale::Team,
+            ..radius
+        };
+        assert_eq!(
+            SemanticApprovalPolicy::DEFAULT.evaluate(&team, &reversible),
+            ApprovalRequirement::StandardApproval {
+                approvers_needed: 1
+            }
+        );
+    }
+
+    #[test]
+    fn registered_metadata_is_read_as_the_registry_signed_it() {
+        let args = serde_json::json!({});
+        let one = |class: ActionClass| ActionClasses::from_recorded(Some(&[class]));
+        let decide = |classes: &ActionClasses, effect: Effect| {
+            let (radius, reversibility) =
+                DefaultEstimator::estimate_registered(classes, effect, &args);
+            SemanticApprovalPolicy::DEFAULT.evaluate(&radius, &reversibility)
+        };
+        // A read changes nothing, whatever the class.
+        assert_eq!(
+            decide(&one(ActionClass::InternalRecord), Effect::ReadOnly),
+            ApprovalRequirement::AutoApprove
+        );
+        assert_eq!(
+            decide(&one(ActionClass::ProductionDatabase), Effect::ReadOnly),
+            ApprovalRequirement::AutoApprove
+        );
+        // An ordinary internal write: one approver.
+        assert_eq!(
+            decide(&one(ActionClass::InternalRecord), Effect::Additive),
+            ApprovalRequirement::StandardApproval {
+                approvers_needed: 1
+            }
+        );
+        // Money and messages cannot be called back, even when "additive".
+        for class in [
+            ActionClass::FinancialTransaction,
+            ActionClass::ExternalSink,
+            ActionClass::CodeExecution,
+        ] {
+            let (_, reversibility) =
+                DefaultEstimator::estimate_registered(&one(class), Effect::Additive, &args);
+            assert!(
+                matches!(reversibility, Reversibility::Irreversible { .. }),
+                "{class}"
+            );
+            assert!(
+                matches!(
+                    decide(&one(class), Effect::Additive),
+                    ApprovalRequirement::EscalatedApproval { .. }
+                ),
+                "{class}"
+            );
+        }
+        // Nothing recorded: every high-impact class, destructive.
+        let unrecorded = ActionClasses::from_recorded(None);
+        let (radius, reversibility) =
+            DefaultEstimator::estimate_registered(&unrecorded, Effect::from_recorded(None), &args);
+        assert_eq!(radius.scope(), BlastRadiusScale::Tenant);
+        assert_eq!(radius.data_sensitivity, DataSensitivity::Restricted);
+        assert!(matches!(reversibility, Reversibility::Irreversible { .. }));
     }
 }

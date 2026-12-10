@@ -12,9 +12,27 @@
 //! - **Replay protection.** Every signal carries a monotonically increasing
 //!   sequence number and a unique nonce.  A signal whose sequence number is
 //!   not strictly greater than the last accepted one is rejected.
-//! - **Rate limiting.** [`KillSwitchPolicy`] enforces a minimum interval
-//!   between state changes, so an attacker who obtains a signing key cannot
-//!   rapidly toggle the switch to cause availability oscillation.
+//! - **Every field is signed.** The signature covers the sequence number,
+//!   the nonce, the issue time, the channel, the state, and for a trip its
+//!   reason, time and operator, each framed so that no two signals share
+//!   signed bytes. A relay that carries a signal cannot change who tripped
+//!   the switch, when, or why.
+//! - **Rate limiting, except for a trip.** [`KillSwitchPolicy`] enforces a
+//!   minimum interval between state changes, so a holder of a signing key
+//!   cannot toggle the switch rapidly. A trip is never held to the interval:
+//!   a kill switch that answers "too soon" to a kill has failed open, and
+//!   re-arming or disarming just before an attack would otherwise buy the
+//!   attacker that interval. The limit applies to every change that is not a
+//!   trip, so leaving the tripped state still waits.
+//!
+//! # What this module does not do
+//!
+//! Nothing in the workspace calls it yet: no component consults
+//! [`KillSwitchPolicy::is_tripped`] before serving traffic. The channel is
+//! the signer's statement of how it sent the signal, not the verifier's
+//! observation of how it arrived, and no transition is restricted by channel.
+//! The policy's state is only as durable as the caller makes it: a restart
+//! that restores an older `last_accepted_sequence` accepts old signals again.
 //! - **No ambient authority.**  Verification takes an explicit public key and
 //!   timestamp; nothing here reads a clock, file, or network socket.
 
@@ -81,29 +99,61 @@ pub struct KillSwitchSignal {
     pub signature: Vec<u8>,
 }
 
+/// The longest `reason` of a trip, in bytes.
+pub const MAX_KILL_SWITCH_REASON_LEN: usize = 1024;
+
+/// The longest `tripped_by` of a trip, in bytes.
+pub const MAX_KILL_SWITCH_OPERATOR_LEN: usize = 256;
+
+/// The domain of the signed bytes. It is `v2` because `v1` signed the state's
+/// tag and none of a trip's fields: a signature made over the `v1` bytes must
+/// not verify for a signal read under this layout.
+const SIGNING_DOMAIN: &[u8] = b"tatarusgate-kill-switch-v2\n";
+
+/// Appends `field` behind its length as eight big-endian bytes, so that where
+/// one variable-length field ends and the next begins is part of what is
+/// signed.
+fn push_framed(buf: &mut Vec<u8>, field: &[u8]) {
+    let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(field);
+}
+
 impl KillSwitchSignal {
     /// The canonical message that the signature covers.
     ///
     /// Domain-separated so a signature over another message type cannot be
-    /// replayed as a kill-switch signal.
+    /// replayed as a kill-switch signal. Every field of the signal but the
+    /// signature itself is in it. The fixed-width fields come first, then the
+    /// state's tag, then for a trip its `reason`, `tripped_at` and
+    /// `tripped_by`, the two strings each behind its length: two signals that
+    /// differ in any field have different signed bytes.
     #[must_use]
     pub fn signing_payload(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(128);
-        buf.extend_from_slice(b"tatarusgate-kill-switch-v1\n");
+        let mut buf = Vec::with_capacity(160);
+        buf.extend_from_slice(SIGNING_DOMAIN);
         buf.extend_from_slice(self.sequence.to_be_bytes().as_slice());
         buf.extend_from_slice(&self.nonce);
         buf.extend_from_slice(self.issued_at.as_millis().to_be_bytes().as_slice());
-        let state_tag: u8 = match &self.state {
-            KillSwitchState::Armed => 0,
-            KillSwitchState::Tripped { .. } => 1,
-            KillSwitchState::Disarmed => 2,
-        };
-        buf.push(state_tag);
         let channel_tag: u8 = match self.channel {
             KillSwitchChannel::OutOfBand => 0,
             KillSwitchChannel::InBand => 1,
         };
         buf.push(channel_tag);
+        match &self.state {
+            KillSwitchState::Armed => buf.push(0),
+            KillSwitchState::Tripped {
+                reason,
+                tripped_at,
+                tripped_by,
+            } => {
+                buf.push(1);
+                push_framed(&mut buf, reason.as_bytes());
+                buf.extend_from_slice(tripped_at.as_millis().to_be_bytes().as_slice());
+                push_framed(&mut buf, tripped_by.as_bytes());
+            }
+            KillSwitchState::Disarmed => buf.push(2),
+        }
         buf
     }
 }
@@ -138,6 +188,10 @@ pub enum KillSwitchError {
         /// The verifier's current time in milliseconds.
         now_ms: i64,
     },
+    /// A trip's `reason` or `tripped_by` is longer than this module accepts
+    /// ([`MAX_KILL_SWITCH_REASON_LEN`], [`MAX_KILL_SWITCH_OPERATOR_LEN`]).
+    #[error("a field of the signal is longer than the limit")]
+    FieldTooLong,
 }
 
 /// Policy governing kill-switch state transitions.
@@ -185,6 +239,17 @@ impl KillSwitchPolicy {
     ///
     /// `verify_sig` is a callback so this module stays independent of the
     /// crypto crate: the caller passes `|msg, sig| public_key.verify(msg, sig)`.
+    ///
+    /// A signal that trips the switch is not held to the minimum interval;
+    /// every other change is. Nothing is recorded unless the signature
+    /// verifies, so an unsigned signal cannot use up the interval or the
+    /// sequence number.
+    ///
+    /// # Errors
+    /// [`KillSwitchError`]: a sequence number that is not above the last one
+    /// accepted, an issue time too far ahead of `now`, an over-long field, a
+    /// change other than a trip inside the minimum interval, or a signature
+    /// that does not verify.
     pub fn accept<F>(
         &mut self,
         signal: &KillSwitchSignal,
@@ -209,7 +274,21 @@ impl KillSwitchPolicy {
             });
         }
 
-        if let Some(last_change) = self.last_state_change {
+        if let KillSwitchState::Tripped {
+            reason, tripped_by, ..
+        } = &signal.state
+            && (reason.len() > MAX_KILL_SWITCH_REASON_LEN
+                || tripped_by.len() > MAX_KILL_SWITCH_OPERATOR_LEN)
+        {
+            return Err(KillSwitchError::FieldTooLong);
+        }
+
+        // A trip is the safe direction and is never told to wait: the limit
+        // is there to stop the switch being toggled, and refusing a kill
+        // because the switch was re-armed a moment ago would turn that limit
+        // into a way to hold the gateway open.
+        let is_trip = matches!(signal.state, KillSwitchState::Tripped { .. });
+        if !is_trip && let Some(last_change) = self.last_state_change {
             let elapsed = now.since(last_change);
             if elapsed < self.min_interval {
                 return Err(KillSwitchError::TooFrequent {
@@ -370,7 +449,7 @@ mod tests {
         let p1 = signal.signing_payload();
         let p2 = signal.signing_payload();
         assert_eq!(p1, p2);
-        assert!(p1.starts_with(b"tatarusgate-kill-switch-v1\n"));
+        assert!(p1.starts_with(b"tatarusgate-kill-switch-v2\n"));
     }
 
     #[test]
@@ -409,5 +488,183 @@ mod tests {
         policy.accept(&arm, UnixMillis(2000), ok_verifier).unwrap();
         assert!(!policy.is_tripped());
         assert!(matches!(policy.current_state(), KillSwitchState::Armed));
+    }
+    /// Stands in for a signature scheme: the "signature" is the signed bytes
+    /// themselves, so the check passes exactly when the bytes the verifier
+    /// derives are the bytes the signer signed.
+    fn sign(mut signal: KillSwitchSignal) -> KillSwitchSignal {
+        signal.signature = signal.signing_payload();
+        signal
+    }
+
+    fn same_bytes(msg: &[u8], sig: &[u8]) -> Result<(), ()> {
+        if msg == sig { Ok(()) } else { Err(()) }
+    }
+
+    fn trip(seq: u64, reason: &str, at: i64, by: &str) -> KillSwitchSignal {
+        make_signal(
+            seq,
+            KillSwitchState::Tripped {
+                reason: reason.into(),
+                tripped_at: UnixMillis(at),
+                tripped_by: by.into(),
+            },
+            UnixMillis(at),
+        )
+    }
+
+    // T-012: the signature covered the tag of a trip and none of its fields,
+    // so whoever relayed a signed trip could rewrite its reason, its time and
+    // its operator, and `accept` stored the rewrite as authenticated state.
+    #[test]
+    fn a_trip_whose_reason_operator_or_time_was_changed_after_signing_is_refused() {
+        let signed = sign(trip(1, "compromise detected", 1000, "operator-a"));
+        let rewrites: [fn(&mut KillSwitchState); 3] = [
+            |state| {
+                if let KillSwitchState::Tripped { reason, .. } = state {
+                    *reason = "routine maintenance".into();
+                }
+            },
+            |state| {
+                if let KillSwitchState::Tripped { tripped_by, .. } = state {
+                    *tripped_by = "operator-b".into();
+                }
+            },
+            |state| {
+                if let KillSwitchState::Tripped { tripped_at, .. } = state {
+                    *tripped_at = UnixMillis(1);
+                }
+            },
+        ];
+        for rewrite in rewrites {
+            let mut forged = signed.clone();
+            rewrite(&mut forged.state);
+            assert_ne!(forged.state, signed.state);
+            let mut policy = KillSwitchPolicy::new(Duration::ZERO);
+            assert_eq!(
+                policy.accept(&forged, UnixMillis(1000), same_bytes),
+                Err(KillSwitchError::InvalidSignature)
+            );
+            // Nothing was recorded for the refused signal.
+            assert_eq!(policy.last_sequence(), 0);
+            assert!(!policy.is_tripped());
+        }
+        // The signal as signed is accepted, with the fields as signed.
+        let mut policy = KillSwitchPolicy::new(Duration::ZERO);
+        let state = policy
+            .accept(&signed, UnixMillis(1000), same_bytes)
+            .unwrap();
+        assert_eq!(state, &signed.state);
+    }
+
+    #[test]
+    fn every_field_of_a_signal_changes_the_signed_bytes() {
+        let base = trip(7, "reason", 5000, "operator");
+        let mut others = vec![
+            trip(8, "reason", 5000, "operator"),
+            trip(7, "reason!", 5000, "operator"),
+            trip(7, "reason", 5001, "operator"),
+            trip(7, "reason", 5000, "operator!"),
+            // The boundary between the two strings is signed too.
+            trip(7, "reasono", 5000, "perator"),
+            trip(7, "", 5000, "reasonoperator"),
+            make_signal(7, KillSwitchState::Armed, UnixMillis(5000)),
+            make_signal(7, KillSwitchState::Disarmed, UnixMillis(5000)),
+        ];
+        let mut nonce = base.clone();
+        nonce.nonce = [1u8; 32];
+        others.push(nonce);
+        let mut channel = base.clone();
+        channel.channel = KillSwitchChannel::InBand;
+        others.push(channel);
+        let mut issued = base.clone();
+        issued.issued_at = UnixMillis(5002);
+        others.push(issued);
+        let mut seen = vec![base.signing_payload()];
+        for other in &others {
+            let payload = other.signing_payload();
+            assert!(!seen.contains(&payload), "{other:?}");
+            seen.push(payload);
+        }
+    }
+
+    // A kill that is answered "too soon" is a kill that did not happen.
+    #[test]
+    fn a_trip_is_accepted_inside_the_minimum_interval() {
+        let mut policy = KillSwitchPolicy::new(Duration::from_secs(3600));
+        // Whoever holds a key disarms the switch...
+        let disarm = make_signal(1, KillSwitchState::Disarmed, UnixMillis(1000));
+        policy
+            .accept(&disarm, UnixMillis(1000), ok_verifier)
+            .unwrap();
+        // ...and the trip one second later still lands.
+        let kill = trip(2, "compromise detected", 2000, "operator-a");
+        policy.accept(&kill, UnixMillis(2000), ok_verifier).unwrap();
+        assert!(policy.is_tripped());
+    }
+
+    #[test]
+    fn leaving_the_tripped_state_waits_for_the_minimum_interval() {
+        let mut policy = KillSwitchPolicy::new(Duration::from_secs(10));
+        policy
+            .accept(
+                &trip(1, "test", 1000, "admin"),
+                UnixMillis(1000),
+                ok_verifier,
+            )
+            .unwrap();
+        for (seq, state) in [(2, KillSwitchState::Armed), (3, KillSwitchState::Disarmed)] {
+            let early = make_signal(seq, state.clone(), UnixMillis(5000));
+            assert!(matches!(
+                policy.accept(&early, UnixMillis(5000), ok_verifier),
+                Err(KillSwitchError::TooFrequent { .. })
+            ));
+            assert!(policy.is_tripped());
+        }
+        // A second trip inside the interval is accepted and restarts it.
+        policy
+            .accept(
+                &trip(4, "again", 6000, "admin"),
+                UnixMillis(6000),
+                ok_verifier,
+            )
+            .unwrap();
+        let arm = make_signal(5, KillSwitchState::Armed, UnixMillis(12_000));
+        assert!(matches!(
+            policy.accept(&arm, UnixMillis(12_000), ok_verifier),
+            Err(KillSwitchError::TooFrequent { .. })
+        ));
+        let arm = make_signal(5, KillSwitchState::Armed, UnixMillis(16_000));
+        policy
+            .accept(&arm, UnixMillis(16_000), ok_verifier)
+            .unwrap();
+        assert!(!policy.is_tripped());
+    }
+
+    #[test]
+    fn an_over_long_reason_or_operator_is_refused_before_the_signature_is_checked() {
+        let at_limit = trip(
+            1,
+            &"r".repeat(MAX_KILL_SWITCH_REASON_LEN),
+            1000,
+            &"o".repeat(MAX_KILL_SWITCH_OPERATOR_LEN),
+        );
+        let mut policy = KillSwitchPolicy::new(Duration::ZERO);
+        policy
+            .accept(&at_limit, UnixMillis(1000), ok_verifier)
+            .unwrap();
+        for signal in [
+            trip(2, &"r".repeat(MAX_KILL_SWITCH_REASON_LEN + 1), 2000, "o"),
+            trip(2, "r", 2000, &"o".repeat(MAX_KILL_SWITCH_OPERATOR_LEN + 1)),
+        ] {
+            let mut called = false;
+            let result = policy.accept(&signal, UnixMillis(2000), |_, _| {
+                called = true;
+                Ok(())
+            });
+            assert_eq!(result, Err(KillSwitchError::FieldTooLong));
+            assert!(!called);
+            assert_eq!(policy.last_sequence(), 1);
+        }
     }
 }

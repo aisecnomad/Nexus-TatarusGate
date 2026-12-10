@@ -85,7 +85,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tatarus_core::limits::delegation::{HOPS_CEILING, TOKEN_MAX_TTL};
 use tatarus_core::{KeyCustody, KeyId, Reason, Refusal, ResourceUri, SpiffeId, Stage, UnixMillis};
-use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned};
+use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned_low_s};
 use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer};
 use tatarus_trust::{CertifiedKey, WorkingKeyClass};
 
@@ -635,15 +635,19 @@ pub fn verify(
     // The unauthenticated header chooses the key and nothing else.
     let chosen = HeaderIn::parse(parts.unverified_header())?;
     let pinned = keys.keys.get(&chosen.kid).ok_or(TokenError::UnknownKey)?;
-    let verified = verify_compact_pinned(&parts, &pinned.key).map_err(|error| match error {
-        JwsError::Signature(_) | JwsError::Sign(_) => TokenError::Signature,
-        JwsError::Header | JwsError::AlgMismatch | JwsError::Critical => TokenError::Header,
-        JwsError::TooLong
-        | JwsError::SegmentCount
-        | JwsError::EmptySegment
-        | JwsError::Encoding => TokenError::Malformed,
-    })?;
-    // The same bytes, now authenticated. `verify_compact_pinned` has already
+    // The strict form: `sign` writes the low-S spelling whatever signer holds
+    // the key, so the other spelling of a delegation token is one an observer
+    // computed from a token it saw (T-001, known limit C1).
+    let verified =
+        verify_compact_pinned_low_s(&parts, &pinned.key).map_err(|error| match error {
+            JwsError::Signature(_) | JwsError::Sign(_) => TokenError::Signature,
+            JwsError::Header | JwsError::AlgMismatch | JwsError::Critical => TokenError::Header,
+            JwsError::TooLong
+            | JwsError::SegmentCount
+            | JwsError::EmptySegment
+            | JwsError::Encoding => TokenError::Malformed,
+        })?;
+    // The same bytes, now authenticated. `verify_compact_pinned_low_s` has already
     // matched `alg` to the key; it is checked here as well so that this
     // profile's rule does not rest on that function's list of spellings.
     let header = HeaderIn::parse(verified.header())?;
