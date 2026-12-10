@@ -1,0 +1,478 @@
+//! Authenticated AdmissionReview over TCP plus the durable discovery ledger.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)]
+
+#[path = "../../../tests/support/postgres.rs"]
+mod fixture;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use fixture::{DATABASE, Database, WRITER};
+use http::{Request, StatusCode, header::CONTENT_TYPE};
+use http_body_util::Full;
+use serde_json::{Value, json};
+use tatarus_canon::canonical_bytes_of;
+use tatarus_core::{Clock, Namespace, ScopeName, SpiffeId, SystemClock, TrustDomain, UnixMillis};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, dsse, sha256};
+use tatarus_devpki::DevCa;
+use tatarus_governance::admission::{Rule, Webhook};
+use tatarus_governance::discovery::{
+    self, Finding, POSTGRES_SCHEMA, PostgresAdmission, PostgresLedger, Report, ScannerPin, Snapshot,
+};
+use tatarus_governance::provenance::{BuildLevel, BuilderPin};
+use tatarus_governance::{SigningPin, inventory};
+use tatarus_net::{
+    Client, Destination, ExpectedServer, IdentitySource, ServerLimits, ServerTlsPolicy,
+    WorkloadIdentity, client_config, empty_response, read_limited, serve, server_config,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, oneshot};
+use tokio_postgres::{Config, NoTls, config::SslMode};
+
+const TTL: Duration = Duration::from_secs(180);
+const PATIENCE: Duration = Duration::from_secs(2);
+const REVISION: &str = "c91fb525e4b4bc586845e47eda12898d8d926ac5";
+const IMAGE: &str = "images.fixture.test/apps/worker";
+const PUBLISHER: &str = "system:serviceaccount:finance:publisher";
+
+fn identity(name: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://discovery.test/ns/finance/sa/{name}")).unwrap()
+}
+
+fn tenant() -> Namespace {
+    Namespace::parse("finance").unwrap()
+}
+
+fn discovery_scope() -> ScopeName {
+    ScopeName::parse("cluster:north").unwrap()
+}
+
+fn trust_domain() -> TrustDomain {
+    TrustDomain::parse("discovery.test").unwrap()
+}
+
+fn m_tls(ca: &DevCa, id: &SpiffeId, now: UnixMillis) -> Arc<IdentitySource> {
+    let cert = ca.issue_workload(id, None, TTL, now).unwrap();
+    IdentitySource::fixed(
+        WorkloadIdentity::from_pem(
+            cert.cert_chain_pem().as_bytes(),
+            cert.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap(),
+        Arc::new(SystemClock),
+    )
+}
+
+fn signing_pin(key: &SigningKey, now: UnixMillis) -> SigningPin {
+    SigningPin {
+        key_id: key.key_id(),
+        key: key.public_key(),
+        valid_from: now,
+        valid_until: now.plus(TTL),
+    }
+}
+
+fn sign<T: serde::Serialize>(typ: &str, value: &T, key: &SigningKey) -> Vec<u8> {
+    let body = canonical_bytes_of(value).unwrap();
+    canonical_bytes_of(&dsse::sign(typ, &body, &[key]).unwrap()).unwrap()
+}
+
+fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
+    let reviewer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let builder = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let actor = identity(name);
+    let image = sha256(name.as_bytes());
+    let document = canonical_bytes_of(&json!({
+        "metadata":{"spec_version":"1.1.0"},
+        "components":[{"bom_ref":"one","component_type":"agent","properties":{
+            "tatarusgate.workload_spiffe_id":actor,"tatarusgate.image_digest":image.to_prefixed()}}],
+        "dependencies":[]
+    })).unwrap();
+    let inv_statement = json!({
+        "_type":"https://in-toto.io/Statement/v1",
+        "predicateType":"https://github.com/Hunzee-VC/Nexus-Symbiote/attestation/inventory/v1",
+        "subject":[{"name":"inventory.json","digest":{"sha256":sha256(&document).to_hex()}}],
+        "predicate":{
+            "version":"1","purpose":"reviewed","signed_at":now.to_rfc3339(),
+            "subject_format":"nexus-symbiote-aibom","spec_version":"1.1.0",
+            "content_profile":"nexus-symbiote/inventory-content/v1",
+            "content_digest":sha256(&document).to_prefixed(),"source_revision":REVISION
+        }
+    });
+    let trust = inventory::InventoryPin {
+        tenant: tenant(),
+        trust_domain: trust_domain(),
+        signer: signing_pin(&reviewer, now),
+        max_age: TTL,
+        reviewed_revision: Some(REVISION.into()),
+    };
+    let signed = sign(inventory::PAYLOAD_TYPE, &inv_statement, &reviewer);
+    let compiled =
+        inventory::compile(&document, &signed, "inventory.json", &tenant(), &trust, now).unwrap();
+    let source = "git+https://fixture.test/apps.git@refs/heads/main";
+    let materials = "git+https://fixture.test/apps.git";
+    let provenance = json!({
+        "_type":"https://in-toto.io/Statement/v0.1",
+        "predicateType":"https://slsa.dev/provenance/v0.2",
+        "subject":[{"name":IMAGE,"digest":{"sha256":image.to_hex()}}],
+        "predicate":{"builder":{"id":"fixture-builder"},"buildType":"fixture-build",
+            "invocation":{"configSource":{"uri":if wrong_source {"https://fixture.test/unreviewed"} else {source},"digest":{"sha1":REVISION}}},
+            "materials":[{"uri":materials,"digest":{"sha1":REVISION}}]}
+    });
+    Rule {
+        namespace: tenant(),
+        service_account: name.into(),
+        publisher: PUBLISHER.into(),
+        identity: actor,
+        image_name: IMAGE.into(),
+        image_digest: image,
+        minimum_level: BuildLevel::Two,
+        inventory: Arc::new(compiled),
+        provenance: sign(inventory::PAYLOAD_TYPE, &provenance, &builder),
+        builder: BuilderPin {
+            tenant: tenant(),
+            signer: signing_pin(&builder, now),
+            builder_id: "fixture-builder".into(),
+            build_type: "fixture-build".into(),
+            source: source.into(),
+            revision: REVISION.into(),
+            source_material: materials.into(),
+            certified_level: BuildLevel::Two,
+        },
+        discovery_scope: discovery_scope(),
+        discovery_generation: 1,
+    }
+}
+
+async fn database_client(
+    source: Arc<IdentitySource>,
+    database: &Database,
+) -> tokio_postgres::Client {
+    let tls = client_config(source, ExpectedServer::Exact(identity("postgres"))).unwrap();
+    let (socket, _) = tls
+        .connect_with_alpn(
+            TcpStream::connect(database.address).await.unwrap(),
+            b"postgresql",
+        )
+        .await
+        .unwrap();
+    let (client, connection) = Config::new()
+        .dbname(DATABASE)
+        .user(WRITER)
+        .ssl_mode(SslMode::Disable)
+        .connect_raw(socket, NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _result = connection.await;
+    });
+    client
+}
+
+fn review(name: &str) -> Value {
+    json!({
+        "apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{
+            "uid":"evidence-1","operation":"CREATE","namespace":"finance",
+            "kind":{"group":"","version":"v1","kind":"Pod"},
+            "resource":{"group":"","version":"v1","resource":"pods"},
+            "userInfo":{"username":PUBLISHER},
+            "object":{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"finance"},
+                      "spec":{"serviceAccountName":name,"containers":[
+                         {"name":"worker","image":format!("{IMAGE}@sha256:{}",sha256(name.as_bytes()).to_hex())}
+                      ]}}
+        }
+    })
+}
+
+async fn post(
+    client: &Client,
+    destination: &Destination,
+    path: &str,
+    data: Vec<u8>,
+) -> (StatusCode, Bytes) {
+    let response = client
+        .send(
+            destination,
+            Request::post(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(data)))
+                .unwrap(),
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    (
+        response.status(),
+        read_limited(response.into_body(), 4096).await.unwrap(),
+    )
+}
+
+fn scanner_report(sequence: u64, exit_code: u8, now: UnixMillis, name: &str) -> Report {
+    Report {
+        tenant: tenant(),
+        scope: discovery_scope(),
+        inventory_generation: 1,
+        sequence,
+        issued_at: now,
+        exit_code,
+        findings: vec![Finding {
+            finding_id: ScopeName::parse(name).unwrap(),
+            in_inventory: false,
+            inside_mesh: true,
+            classified: true,
+            mesh_attested_id: identity(name).as_str().to_owned(),
+            description: "controlled fixture".into(),
+        }],
+    }
+}
+
+fn tls_policy() -> ServerTlsPolicy {
+    ServerTlsPolicy {
+        allowed_trust_domains: BTreeSet::from([trust_domain()]),
+        require_pod_uid: false,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
+async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete_findings() {
+    let now = SystemClock.now();
+    let ca = DevCa::generate(&trust_domain()).unwrap();
+    let postgres = ca
+        .issue_workload(&identity("postgres"), None, TTL, now)
+        .unwrap();
+    let database = Database::start(&postgres, &ca, &ca);
+    database.sql(DATABASE, POSTGRES_SCHEMA);
+    database.sql(DATABASE, "GRANT USAGE ON SCHEMA tatarus_discovery TO tatarus_writer;
+        GRANT SELECT ON tatarus_discovery.scope TO tatarus_writer;
+        GRANT UPDATE (last_sequence, last_seen, frozen) ON tatarus_discovery.scope TO tatarus_writer;
+        GRANT SELECT, INSERT ON tatarus_discovery.hold TO tatarus_writer;
+        INSERT INTO tatarus_discovery.scope (tenant, scope, scanner, generation, backend_count, mode)
+        VALUES ('finance', 'cluster:north', 'spiffe://discovery.test/ns/finance/sa/scanner', 1, 100, 'enforce')");
+    let db_client = m_tls(&ca, &identity("database-client"), now);
+    assert!(
+        PostgresAdmission::attach(
+            database_client(db_client.clone(), &database).await,
+            DATABASE
+        )
+        .await
+        .is_err()
+    );
+    let writer = PostgresLedger::attach(
+        database_client(db_client.clone(), &database).await,
+        DATABASE,
+    )
+    .await
+    .unwrap();
+
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let pin = Arc::new(ScannerPin {
+        identity: identity("scanner"),
+        scope: discovery_scope(),
+        signer: signing_pin(&signer, now),
+    });
+    let mesh = Arc::new(BTreeSet::from([identity("alpha"), identity("delta")]));
+    let ledger = Arc::new(Mutex::new(writer));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let findings = Destination {
+        address: listener.local_addr().unwrap().into(),
+        expected: ExpectedServer::Exact(identity("findings")),
+    };
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let tls = server_config(m_tls(&ca, &identity("findings"), now), tls_policy()).unwrap();
+    let handle = tokio::spawn(serve(
+        listener,
+        tls,
+        ServerLimits::default(),
+        move |request, peer| {
+            let (ledger, pin, mesh) = (ledger.clone(), pin.clone(), mesh.clone());
+            async move {
+                let body = read_limited(request.into_body(), 64 * 1024).await.unwrap();
+                let view = Snapshot {
+                    tenant: &tenant(),
+                    scope: &pin.scope,
+                    generation: 1,
+                    mesh_sampled_at: now,
+                    approved: &BTreeMap::new(),
+                    platform: &BTreeSet::new(),
+                    mesh: &mesh,
+                    backend_count: 100,
+                };
+                let result = ledger
+                    .lock()
+                    .await
+                    .ingest(&peer, &body, &pin, &view, SystemClock.now())
+                    .await;
+                empty_response(if result.is_ok() {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::FORBIDDEN
+                })
+            }
+        },
+        async {
+            let _shutdown = shutdown.await;
+        },
+    ));
+    let good = Client::new(m_tls(&ca, &identity("scanner"), now));
+    let wrong = Client::new(m_tls(&ca, &identity("wrong-scanner"), now));
+    let report = sign(
+        discovery::PAYLOAD_TYPE,
+        &scanner_report(1, 2, now, "alpha"),
+        &signer,
+    );
+    assert_eq!(
+        post(&wrong, &findings, "/findings", report.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&good, &findings, "/findings", report).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let incomplete = sign(
+        discovery::PAYLOAD_TYPE,
+        &scanner_report(2, 3, now, "delta"),
+        &signer,
+    );
+    assert_eq!(
+        post(&good, &findings, "/findings", incomplete).await.0,
+        StatusCode::NO_CONTENT
+    );
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+
+    // The disposable fixture uses one permitted PostgreSQL login. Reconnect
+    // after replacing its writer grants with the production reader grants.
+    database.sql(
+        DATABASE,
+        "REVOKE UPDATE (last_sequence, last_seen, frozen)
+        ON tatarus_discovery.scope FROM tatarus_writer;
+        REVOKE INSERT ON tatarus_discovery.hold FROM tatarus_writer;
+        ALTER ROLE tatarus_writer SET default_transaction_read_only = on",
+    );
+    let reader = Arc::new(
+        PostgresAdmission::attach(database_client(db_client, &database).await, DATABASE)
+            .await
+            .unwrap(),
+    );
+    let state = reader
+        .state(
+            &tenant(),
+            &discovery_scope(),
+            1,
+            &identity("delta"),
+            SystemClock.now(),
+        )
+        .await
+        .unwrap();
+    assert!(!state.held);
+    assert!(!state.promotions_open);
+
+    assert!(
+        Webhook::new(
+            identity("api-server"),
+            vec![release_rule("delta", now, true)],
+            reader.clone(),
+            SystemClock
+        )
+        .is_err()
+    );
+    let webhook = Arc::new(
+        Webhook::new(
+            identity("api-server"),
+            vec![
+                release_rule("alpha", now, false),
+                release_rule("delta", now, false),
+            ],
+            reader,
+            SystemClock,
+        )
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Destination {
+        address: listener.local_addr().unwrap().into(),
+        expected: ExpectedServer::Exact(identity("admission")),
+    };
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let tls = server_config(m_tls(&ca, &identity("admission"), now), tls_policy()).unwrap();
+    let handle = tokio::spawn(serve(
+        listener,
+        tls,
+        ServerLimits::default(),
+        move |request, peer| {
+            let webhook = webhook.clone();
+            async move { webhook.handle(request, &peer).await }
+        },
+        async {
+            let _shutdown = shutdown.await;
+        },
+    ));
+    let api = Client::new(m_tls(&ca, &identity("api-server"), now));
+    let path = "/admit/pods";
+    let submit = |request| {
+        post(
+            &api,
+            &destination,
+            path,
+            canonical_bytes_of(&request).unwrap(),
+        )
+    };
+
+    for (name, allowed) in [("alpha", false), ("delta", true), ("unreviewed", false)] {
+        let (status, body) = submit(review(name)).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply.pointer("/response/uid"), Some(&json!("evidence-1")));
+        assert_eq!(reply.pointer("/response/allowed"), Some(&json!(allowed)));
+        if name == "alpha" {
+            assert_eq!(
+                reply.pointer("/response/status/reason"),
+                Some(&json!("DiscoveryHold"))
+            );
+        }
+    }
+    for (field, value) in [
+        (
+            "/request/userInfo/username",
+            json!("system:serviceaccount:finance:wrong"),
+        ),
+        (
+            "/request/object/spec/containers/0/image",
+            json!("images.fixture.test/apps/worker:latest"),
+        ),
+        ("/request/object/metadata/namespace", json!("research")),
+    ] {
+        let mut substituted = review("delta");
+        *substituted.pointer_mut(field).unwrap() = value;
+        let (status, body) = submit(substituted).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply.pointer("/response/allowed"), Some(&json!(false)));
+    }
+    assert_eq!(
+        post(
+            &wrong,
+            &destination,
+            path,
+            canonical_bytes_of(&review("delta")).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+    );
+    database.sql(
+        DATABASE,
+        "UPDATE tatarus_discovery.scope SET generation = 2",
+    );
+    assert_eq!(
+        submit(review("delta")).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+}

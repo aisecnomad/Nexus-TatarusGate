@@ -11,19 +11,23 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
 tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
+tatarus-net.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tatarus-devpki.workspace = true
-tatarus-net.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 
