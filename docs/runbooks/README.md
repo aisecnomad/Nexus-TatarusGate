@@ -94,6 +94,9 @@ export AUTHORITY_KEY=/etc/tatarus/revocation.pub   # pinned public key of the re
 export FRESHNESS_KEY=/etc/tatarus/freshness.pub    # pinned public key for freshness heartbeats
 export REVOCATION_CHECKPOINT=/var/lib/tatarus/checkpoints/latest.json   # the cluster's last retained head
 export OPERATOR=oncall:your-name                   # recorded as the owner of each kill
+export SPIRE_NAMESPACE=spire-server                # the namespace the SPIRE server runs in
+export SPIRE_POD=spire-server-0                    # one SPIRE server pod
+spire() { kubectl exec --namespace "${SPIRE_NAMESPACE:?}" "${SPIRE_POD:?}" --container spire-server -- /opt/spire/bin/spire-server "$@"; }
 export PAGED_AT=2026-01-01T00:00:00Z               # when the page or alert fired, from the paging system
 export EVIDENCE_DIR="$HOME/incident-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$EVIDENCE_DIR" && echo "$PAGED_AT" > "$EVIDENCE_DIR/paged-at"
@@ -110,7 +113,7 @@ Every target is measured from `PAGED_AT`, the time in the paging system,
 not from when the first step ran. Where a decision rather than a page starts
 a runbook, as when the incident commander declares a region lost, `PAGED_AT`
 is the time of that decision. A runbook sets the variables of its own
-incident in its first step. `REVOCATION_CHECKPOINT` is
+incident in the step that first needs them. `REVOCATION_CHECKPOINT` is
 a copy of the head that the last incident or drill saved and stored away
 from the authority's host: fetch it from that store, not from the host
 itself, which a fault may have rolled back. A cluster that has never saved
@@ -125,6 +128,11 @@ identifier it does not accept, and `tatarusctl kill` then prints only
 authority's log. Join a value held in a variable to its flag with `=`, as in
 `--value="$VALUE"`: an identifier may start with `-` (a tool's name can), and
 clap reads such a value, standing as a word of its own, as a flag.
+
+`spire` runs the SPIRE server's command line inside its container from this
+shell, so every variable in a command expands here and the image needs no
+shell. The `pods/exec` it needs on that pod is as strong as SPIRE admin, so
+grant it for the incident rather than as a standing right.
 
 `tatarusctl` reads keys, checkpoints, receipt spools and watcher
 configurations only from regular files, not symbolic links, that are owned
@@ -151,6 +159,15 @@ runs until it is stopped, so the runbooks bound it with `timeout` and read
 the last line it wrote. A `watch` that exits with any status but 124, the
 status `timeout` gives, failed to start and wrote no last line: read its
 error output.
+
+So a runbook can run on two machines: `kubectl` and `spire` where you reach
+the cluster, and the commands above on the authority's host. On the second
+machine, set `EVIDENCE_DIR` to a directory of the same name, create it, and
+copy `paged-at` there and any file a later step reads there. Set the
+variables a step uses in the shell that runs it. A value that a second
+person checks is checked in the shell that will use it, just before the
+command that uses it, so a value typed again on the other machine cannot
+miss the check.
 
 ## Checking the runbooks
 
