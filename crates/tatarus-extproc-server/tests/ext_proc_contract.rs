@@ -12,23 +12,36 @@
 //! Every message gets exactly one reply, of its own kind: a headers message
 //! with no body after it is answered with a headers reply, which may still
 //! replace the body (`CONTINUE_AND_REPLACE`).
+//!
+//! A governed route sends trailers both ways (`tatarus-envoy` requires
+//! `SEND`), and what crosses Envoy in them is the server's to decide. A
+//! request trailer is not covered by the header removal rules, and a
+//! response trailer would reach the caller without Gate 8: every trailer is
+//! removed. A request with trailers and no body has had none of the call's
+//! header mutations and is refused. A response with trailers and no body is
+//! ruled on by Gate 8 when its trailers come; a trailers reply cannot carry
+//! a body, so a body Gate 8 releases there is withheld.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use common::envoy::{
     BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Client, Harness, ROUTE, Script, caller_headers,
-    check_request, eventually, request_body, request_body_with, request_headers, response_body,
-    response_body_with, response_headers, response_headers_with, tag_of,
+    check_request, eventually, request_body, request_body_with, request_headers, request_trailers,
+    response_body, response_body_with, response_headers, response_headers_with, response_trailers,
+    tag_of,
 };
 use tatarus_core::Outcome;
+use tatarus_dispatch_record::OutcomeRecord;
 use tatarus_extproc_server::GrpcLimits;
 use tatarus_extproc_server::grpc::frame;
 use tatarus_extproc_server::proto::{
     Mutation, ProcessingResponse, Request as EnvoyRequest, Response as EnvoyResponse,
-    response_status,
+    TrailersResponse, response_status,
 };
 
 /// Gates 1 to 3 for one call; the tag its stream presents.
@@ -91,6 +104,33 @@ fn immediate_status(reply: &ProcessingResponse) -> i32 {
         Some(EnvoyResponse::ImmediateResponse(immediate)) => immediate.status.map_or(0, |s| s.code),
         other => panic!("not an immediate response: {other:?}"),
     }
+}
+
+fn removed(trailers: TrailersResponse) -> BTreeSet<String> {
+    trailers
+        .header_mutation
+        .map(|m| m.remove_headers.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// The names a request trailers reply removes.
+fn request_trailers_removed(reply: ProcessingResponse) -> BTreeSet<String> {
+    let Some(EnvoyResponse::RequestTrailers(trailers)) = reply.response else {
+        panic!("not a request trailers reply: {reply:?}");
+    };
+    removed(trailers)
+}
+
+/// The names a response trailers reply removes.
+fn response_trailers_removed(reply: ProcessingResponse) -> BTreeSet<String> {
+    let Some(EnvoyResponse::ResponseTrailers(trailers)) = reply.response else {
+        panic!("not a response trailers reply: {reply:?}");
+    };
+    removed(trailers)
+}
+
+fn names(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
 }
 
 /// Runs an admitted call's request to its forward.
@@ -192,6 +232,147 @@ async fn a_message_with_no_body_after_it_is_answered_in_its_own_kind() {
         assert_eq!(seen.responses.len(), 1, "Gate 8 ruled on the response");
         assert_eq!(seen.records.len(), 1);
     }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_trailers_after_the_forward_are_removed() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    request_continued(stream.next().await.unwrap());
+    stream.send(&request_body_with(CALLER_BODY, false)).await;
+    forwarded(stream.next().await.unwrap());
+    // A credential, the call's own mark and anything else in a trailer
+    // would cross Envoy to the backend: all are removed.
+    stream
+        .send(&request_trailers(&[
+            ("authorization", "Bearer smuggled"),
+            ("x-tatarus-call", "0123"),
+            ("X-Other", "1"),
+        ]))
+        .await;
+    assert_eq!(
+        request_trailers_removed(stream.next().await.unwrap()),
+        names(&["authorization", "x-other", "x-tatarus-call"])
+    );
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body(BACKEND_BODY)).await;
+    released(stream.next().await.unwrap(), BACKEND_BODY);
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_trailers_with_no_body_before_them_refuse_the_call() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    request_continued(stream.next().await.unwrap());
+    // Envoy holds the headers for the body, which never comes; answered
+    // with nothing to remove, the request would go upstream with none of
+    // the call's mutations and the caller's own headers.
+    stream
+        .send(&request_trailers(&[("authorization", "Bearer caller")]))
+        .await;
+    assert_eq!(immediate_status(&stream.next().await.unwrap()), 400);
+    assert_eq!(stream.finish().await, 0);
+
+    assert!(eventually(|| harness.gateway.seen().settled.len() == 1).await);
+    {
+        let seen = harness.gateway.seen();
+        assert!(seen.bodies.is_empty(), "the Engine never saw a call");
+        assert_eq!(seen.exchanges, 0);
+        assert!(seen.records.is_empty());
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_trailers_after_the_ruling_are_removed() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body_with(BACKEND_BODY, false)).await;
+    released(stream.next().await.unwrap(), BACKEND_BODY);
+    stream
+        .send(&response_trailers(&[
+            ("x-backend-detail", "internal"),
+            ("grpc-status", "0"),
+        ]))
+        .await;
+    assert_eq!(
+        response_trailers_removed(stream.next().await.unwrap()),
+        names(&["grpc-status", "x-backend-detail"])
+    );
+    assert_eq!(stream.finish().await, 0);
+
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    assert!(!sorted.outcomes[0].statement().response_withheld);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_trailers_with_no_body_before_them_do_not_skip_gate_8() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream
+        .send(&response_trailers(&[("x-backend-detail", "internal")]))
+        .await;
+    assert_eq!(
+        response_trailers_removed(stream.next().await.unwrap()),
+        names(&["x-backend-detail"])
+    );
+    assert_eq!(stream.finish().await, 0);
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.responses.len(), 1, "Gate 8 ruled on the response");
+        assert_eq!(seen.records.len(), 1);
+        assert!(matches!(seen.records[0], OutcomeRecord::Durable(_)));
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_released_in_reply_to_trailers_is_withheld_and_recorded_so() {
+    let harness = Harness::start(Script {
+        release_body: Some(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec()),
+        ..Script::default()
+    })
+    .await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_trailers(&[("x-a", "1")])).await;
+    assert_eq!(immediate_status(&stream.next().await.unwrap()), 403);
+    assert_eq!(stream.finish().await, 0);
+
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1, "the sent call is recorded");
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    assert!(sorted.outcomes[0].statement().response_withheld);
     harness.stop().await;
 }
 
