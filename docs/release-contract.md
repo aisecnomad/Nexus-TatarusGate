@@ -32,8 +32,8 @@ Each claim has one of three states.
 
 **Progress is the number of claims shown on the path. Today that number is 0 of 10.** No binary in
 this repository puts the decision path in front of a backend
-([ADR 0018](adr/0018-the-decision-path-is-a-library.md)), no connector exists, and no floor text
-ships.
+([ADR 0018](adr/0018-the-decision-path-is-a-library.md)) and no connector exists. The floor text
+ships (`crates/tatarus-policy/floor/release-1a.cedar`) but nothing installs it on a path.
 
 ## The claims
 
@@ -56,10 +56,14 @@ permit what the shipped platform floor forbids. Any evaluation error is a deny.
 
 - Falsified by: a call the shipped floor forbids being dispatched on the path under any team
   bundle; or an evaluation error followed by a dispatch.
-- Today: `crates/tatarus-policy/tests/errors_deny.rs` and `decision_table.rs`,
-  `crates/tatarus-pap/tests/proofs_and_lint.rs`, `crates/tatarus-engine/tests/eight_gate_slice.rs`.
-  The policy crate ships no floor text; invariant vector 10.2 installs its rule as a fixture.
-- State: **Shown in a library.** Not met on the path until a floor ships.
+- Today: the floor ships as `crates/tatarus-policy/floor/release-1a.cedar`, exported as
+  `RELEASE_1A_FLOOR`. `crates/tatarus-policy/tests/shipped_floor.rs` evaluates each of its rules
+  under a team permit; `crates/tatarus-pap/tests/shipped_floor_proofs.rs` proves and signs it with
+  two policy signers on a Registry-generated schema and refuses a quietly weakened copy.
+  `errors_deny.rs`, `decision_table.rs`, `proofs_and_lint.rs` and
+  `crates/tatarus-engine/tests/eight_gate_slice.rs` cover the evaluator and the proofs in general.
+- State: **Shown in a library.** The floor exists; it is not yet installed in a running Engine on
+  the path.
 
 ### RC-3. Authority only narrows
 
