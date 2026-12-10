@@ -2361,6 +2361,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-gateway"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-engine",
+ "tatarus-envoy",
+ "tatarus-inspection",
+ "tatarus-mcp",
+ "tatarus-net",
+ "tatarus-pap",
+ "tatarus-pep",
+ "tatarus-policy",
+ "tatarus-registry",
+ "tatarus-revocation",
+ "tatarus-revocation-api",
+ "tatarus-revocation-state",
+ "tatarus-schema",
+ "tatarus-token-service",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-idp-events"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,198 @@
+# Envoy 1.40.2 in front of one governed MCP route, calling tatarus-gateway
+# through ext_authz (gates 1-3) and ext_proc (gates 1-8).
+#
+# A governed route: every part of both messages goes to the processing
+# server (headers and trailers SEND, bodies BUFFERED); both filters fail
+# closed (failure_mode_allow: false) with 503 when the gateway errs or is
+# unreachable; ext_proc treats a refused header mutation as an error; the
+# caller's Authorization header is removed by Envoy itself after ext_authz
+# has read it, so only the credential the gateway injects reaches the
+# backend. Every other path gets a 404 from Envoy and never reaches a
+# backend.
+#
+# crates/tatarus-gateway/tests/example.rs reads this file, builds the
+# tatarus_envoy::EnvoyRuntimeConfig it describes, runs audit_envoy_config on
+# it, and checks it equals the declaration in gateway.json, which the
+# gateway audits again at start-up.
+#
+# Paths are those of the deployment in README.md.
+static_resources:
+  listeners:
+    - name: governed_mcp
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 10443
+      per_connection_buffer_limit_bytes: 1048576
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              require_client_certificate: true
+              common_tls_context:
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_3
+                  tls_maximum_protocol_version: TLSv1_3
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /run/tatarus/envoy/svid.pem
+                    private_key:
+                      filename: /run/tatarus/envoy/svid-key.pem
+                validation_context:
+                  trusted_ca:
+                    filename: /run/tatarus/envoy/bundle.pem
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: governed_mcp
+                forward_client_cert_details: SANITIZE
+                route_config:
+                  name: governed_mcp
+                  virtual_hosts:
+                    - name: mcp
+                      domains: ["*"]
+                      routes:
+                        - name: payments-mcp
+                          match: {path: /mcp}
+                          route: {cluster: payments_mcp, timeout: 30s}
+                          typed_per_filter_config:
+                            envoy.filters.http.ext_authz:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                              check_settings:
+                                context_extensions:
+                                  tatarus_route: payments-mcp
+                        - name: everything-else
+                          match: {prefix: /}
+                          direct_response: {status: 404}
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      failure_mode_allow: false
+                      status_on_error: {code: ServiceUnavailable}
+                      include_peer_certificate: true
+                      grpc_service:
+                        envoy_grpc: {cluster_name: tatarus_gateway}
+                        timeout: 0.500s
+                  - name: envoy.filters.http.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                      mutations:
+                        request_mutations:
+                          - remove: authorization
+                          - remove: baggage
+                          - remove: x-forwarded-client-cert
+                          - remove: x-forwarded-for
+                          - remove: x-forwarded-host
+                          - remove: x-forwarded-proto
+                          - remove: x-forwarded-user
+                          - remove: x-forwarded-email
+                          - remove: x-tatarus-subject
+                          - remove: x-tatarus-txn
+                          - remove: x-tatarus-zone
+                          - remove: x-tatarus-taint
+                          - remove: x-tatarus-approved
+                          - remove: x-tatarus-operation-id
+                          - remove: x-tatarus-trace-id
+                  - name: envoy.filters.http.ext_proc
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+                      grpc_service:
+                        envoy_grpc: {cluster_name: tatarus_gateway}
+                      failure_mode_allow: false
+                      status_on_error: {code: ServiceUnavailable}
+                      observability_mode: false
+                      allow_mode_override: false
+                      disable_immediate_response: false
+                      message_timeout: 2s
+                      mutation_rules:
+                        allow_envoy: true
+                        disallow_is_error: true
+                      processing_mode:
+                        request_header_mode: SEND
+                        request_body_mode: BUFFERED
+                        request_trailer_mode: SEND
+                        response_header_mode: SEND
+                        response_body_mode: BUFFERED
+                        response_trailer_mode: SEND
+                      metadata_options:
+                        forwarding_namespaces:
+                          untyped:
+                            - envoy.filters.http.ext_authz
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: tatarus_gateway
+      connect_timeout: 1s
+      type: STATIC
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          common_tls_context:
+            alpn_protocols: [h2]
+            tls_params:
+              tls_minimum_protocol_version: TLSv1_3
+              tls_maximum_protocol_version: TLSv1_3
+            tls_certificates:
+              - certificate_chain:
+                  filename: /run/tatarus/envoy/svid.pem
+                private_key:
+                  filename: /run/tatarus/envoy/svid-key.pem
+            validation_context:
+              trusted_ca:
+                filename: /run/tatarus/envoy/bundle.pem
+              match_typed_subject_alt_names:
+                - san_type: URI
+                  matcher:
+                    exact: spiffe://corp.example/ns/tatarus-system/sa/gateway
+      load_assignment:
+        cluster_name: tatarus_gateway
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 9443
+    - name: payments_mcp
+      connect_timeout: 1s
+      type: STATIC
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          common_tls_context:
+            tls_params:
+              tls_minimum_protocol_version: TLSv1_3
+              tls_maximum_protocol_version: TLSv1_3
+            tls_certificates:
+              - certificate_chain:
+                  filename: /run/tatarus/envoy/egress.pem
+                private_key:
+                  filename: /run/tatarus/envoy/egress-key.pem
+            validation_context:
+              trusted_ca:
+                filename: /run/tatarus/envoy/bundle.pem
+              match_typed_subject_alt_names:
+                - san_type: URI
+                  matcher:
+                    exact: spiffe://corp.example/ns/finance/sa/payments-mcp
+      load_assignment:
+        cluster_name: payments_mcp
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 8443

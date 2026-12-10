@@ -1721,3 +1721,54 @@ fn separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner() {
     let (_reply, dispatched) = fwd.dispatch();
     assert!(dispatched.not_sent().take_debt().is_some());
 }
+
+#[test]
+fn a_bound_envoy_forward_digests_and_dispatches_exactly_the_authorised_payload() {
+    let call = sample_call(Some("tok"), true, true);
+    let binding = sample_binding();
+    let mut ports = base_ports(true);
+    ports.engine = Ok(EngineOutcome::Allow {
+        operation: OperationId::from_random([0x67; 16]),
+        target: sample_target(true),
+        payload: CANONICAL_BODY.to_vec(),
+        wrong_tag: false,
+    });
+    let mut exchange = CountingExchange::ok("backend-jwt-bound");
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy(
+        &call,
+        &valid_stream_settings(),
+        &binding,
+        &mut ports,
+        &mut exchange,
+    ) else {
+        panic!("expected Forward");
+    };
+    let operation = fwd.operation().clone();
+    // The digest function sees exactly the payload that will be sent.
+    let mut digested = Vec::new();
+    let bound = fwd.bind(tatarus_pep::IntentSeq(41), |bytes| {
+        digested = bytes.to_vec();
+        Sha256Digest::from_bytes([0xd1; 32])
+    });
+    assert_eq!(digested, CANONICAL_BODY);
+    assert_eq!(
+        bound.binding().digest(),
+        Sha256Digest::from_bytes([0xd1; 32])
+    );
+    assert_eq!(bound.binding().intent(), tatarus_pep::IntentSeq(41));
+    assert_eq!(bound.operation(), &operation);
+    assert_eq!(
+        bound.header_mutation().authorization(),
+        Some("Bearer backend-jwt-bound")
+    );
+    let shown = format!("{bound:?}");
+    assert!(!shown.contains("tools/call"), "{shown}");
+
+    let (reply, dispatched) = bound.dispatch();
+    assert_eq!(dispatched.operation(), &operation);
+    assert_eq!(stock_envoy_upstream_body(&reply), CANONICAL_BODY);
+    let length = CANONICAL_BODY.len().to_string();
+    assert_eq!(upstream_content_length(&reply), Some(length.as_str()));
+    let mut closed = dispatched.not_sent();
+    assert!(closed.take_debt().is_some());
+}

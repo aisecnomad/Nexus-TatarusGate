@@ -236,3 +236,53 @@ Each side hashed a 2,048-byte body and the same 798-byte signed ES256 access-tok
 ```sh
 cargo test --release --locked -p tatarus-exchange-proof --test exchange -- --ignored --exact high_assurance_cost --nocapture
 ```
+
+## tatarus-gateway
+
+**Target:** none. Neither the specification nor the roadmap states a figure for the gateway's share of a call, so this section reports a cost and gates nothing. It is not the reference deployment's unit cost (DEP-295) either: Envoy, the Engine, the Token Service and the network to them are not in the first line.
+
+### What is timed
+
+Two lines, from one ignored test, `crates/tatarus-gateway/tests/latency.rs`.
+
+- **Decision.** From the moment the client, playing Envoy, sends an `ext_authz` `Check` to the moment the `ext_proc` answer to the request body arrives: the `Check` (gates 1 to 3 and the handle), then one `ext_proc` stream with the request headers and the buffered body (gates 1 to 7, the dispatch intent, the exchange and the bound forward). One mutual-TLS HTTP/2 connection on loopback carries every call, with `TCP_NODELAY` on both ends, as Envoy sets it on its gRPC connections. The ports are the in-memory stand-ins of the test support, so this is the gateway's own cost (TLS, HTTP/2, gRPC framing, protobuf, the handle, `tatarus-envoy`, `tatarus-pep`, the blocking decision thread), not the Engine's, the Token Service's or the WAL's.
+- **WAL intent append.** One signed `DispatchIntent` through `WalClient` to a local replica that writes and `fdatasync`s it before it acknowledges, as the binary's WAL port does, on a blocking thread. The disk is the container's.
+
+### How to run it
+
+```bash
+cargo test --release -p tatarus-gateway --test latency -- --ignored --nocapture
+```
+
+`TATARUS_GATEWAY_ITERATIONS` sets the calls timed per line (default 2000, after a tenth as many untimed; the WAL line runs a quarter as many). The percentiles are the sorted sample at that rank, rounded down.
+
+### The run
+
+| | |
+|---|---|
+| Date | 2026-12-09 (the runs finished just after midnight UTC, 2026-12-10, by the container's clock) |
+| Commit | the uncommitted `crates/tatarus-gateway` on `f88674a`, branch `claude/epic-allen-8qr8dl` |
+| Machine | cloud container, 4 virtual CPUs, Intel Xeon at 2.10 GHz under KVM, Linux 6.18; the WAL directory on the container's ext4 disk (`/dev/vda`), shared with other builds that were running |
+| Toolchain | rustc 1.100.0, release profile of the workspace |
+| Per line | 2,000 decisions and 500 WAL appends |
+| Runs | three in a row |
+
+Times are wall-clock microseconds.
+
+| Line | Run 1 p50 / p99 / p99.9 | Run 2 p50 / p99 / p99.9 | Run 3 p50 / p99 / p99.9 |
+| --- | ---: | ---: | ---: |
+| Decision (`ext_authz` + `ext_proc`) | 766 / 1,303 / 3,480 | 730 / 1,223 / 1,828 | 697 / 1,054 / 2,211 |
+| WAL intent append (`fdatasync`) | 809 / 2,789 / 4,107 | 855 / 1,328 / 1,856 | 860 / 1,308 / 1,870 |
+
+### What the numbers say
+
+- **The gateway's own share of a call is about 0.7 ms at the median on this machine,** for two gRPC calls and three messages over TLS, with a hand-off to a blocking thread for each decision. Against the hook's 0.25 µs (the section above) nearly all of it is transport and scheduling, not the gates.
+- **The WAL append costs about as much again, and is in the decision path:** the body is not released until the replica has synced the intent. A real decision is therefore at least the sum of the two lines plus the Engine and the exchange.
+- **A first run without `TCP_NODELAY` on the client read 43.7 ms at the median,** the delayed-ACK interaction of Nagle's algorithm with a request split over two writes. The gateway sets `TCP_NODELAY` on what it accepts; a client that does not set it pays this on every call.
+- **The tails moved between runs** (decision p99.9 from 1.8 to 3.5 ms; WAL p99 from 1.3 to 2.8 ms) while other builds shared the machine and its disk. Read them as properties of this container.
+
+### What would change these numbers
+
+- Real ports. The Engine (about 55 µs per policy decision, first section of this page), the Token Service's exchange and the revocation copy run on the blocking thread and add to the decision line.
+- A networked WAL quorum instead of one local replica (known-limits GW-7), which adds a round trip to each append.
+- The reference rig and a dedicated disk.

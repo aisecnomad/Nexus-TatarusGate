@@ -1,0 +1,85 @@
+{
+  "listen": "127.0.0.1:9443",
+  "tls": {
+    "certificate_chain": "/run/tatarus/gateway/svid.pem",
+    "private_key": "/run/tatarus/gateway/svid-key.pem",
+    "trust_bundle": "/run/tatarus/gateway/bundle.pem",
+    "trust_domains": ["corp.example"]
+  },
+  "envoy": {
+    "spiffe_id": "spiffe://corp.example/ns/edge/sa/envoy",
+    "egress_certificate_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "runtime": {
+      "version": { "major": 1, "minor": 40, "patch": 2 },
+      "ext_authz": {
+        "failure_mode_allow": false,
+        "status_on_error": 503,
+        "disabled_route_overrides": []
+      },
+      "ext_proc": {
+        "failure_mode_allow": false,
+        "processing_mode": {
+          "request_header_mode": "send",
+          "request_body_mode": "buffered",
+          "request_trailer_mode": "send",
+          "response_header_mode": "send",
+          "response_body_mode": "buffered",
+          "response_trailer_mode": "send"
+        },
+        "observability_mode": false,
+        "allow_mode_override": false,
+        "disable_immediate_response": false,
+        "status_on_error": 503,
+        "mutation_rejection_is_error": true,
+        "processing_request_modifier": false,
+        "on_processing_response": false,
+        "message_timeout": { "secs": 2, "nanos": 0 },
+        "route_uses_inline_deep_path": false,
+        "route_uses_hold_mode": false,
+        "envoy_strips_inbound_authorization": true,
+        "disabled_route_overrides": [],
+        "route_overrides": []
+      }
+    }
+  },
+  "trust_roots": {
+    "path": "/etc/tatarus/trust-roots.json",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "policy_bundle": {
+    "path": "/etc/tatarus/policy-bundle.dsse.json",
+    "version_state": "/var/lib/tatarus/gateway/policy-version.json"
+  },
+  "registry": {
+    "path": "/etc/tatarus/registry.dsse.json",
+    "version_state": "/var/lib/tatarus/gateway/registry-version.json"
+  },
+  "wal": {
+    "directory": "/var/lib/tatarus/gateway/wal",
+    "node_spiffe_id": "spiffe://corp.example/ns/tatarus-system/sa/gateway",
+    "node_key_pkcs8": "/run/tatarus/gateway/audit-key.p8",
+    "node_chain": "/run/tatarus/gateway/audit-chain.json"
+  },
+  "token_service": {
+    "spiffe_id": "spiffe://corp.example/ns/tatarus-system/sa/token-service",
+    "issuer": "https://tokens.corp.example",
+    "key_store": "/var/lib/tatarus/gateway/token-keys",
+    "entry_catalog": "/etc/tatarus/entry-catalog.dsse.json"
+  },
+  "revocation": {
+    "authority": "revocation.tatarus-system.svc:8443",
+    "authority_spiffe_id": "spiffe://corp.example/ns/tatarus-system/sa/revocation",
+    "cluster": "local",
+    "tenant": "corp",
+    "entry_key_jwk": "/etc/tatarus/revocation-entry.jwk",
+    "freshness_key_jwk": "/etc/tatarus/revocation-freshness.jwk",
+    "poll_interval_ms": 1000
+  },
+  "engine": { "tenant": "corp", "trust_tier": 1, "autonomy_level": "L3" },
+  "limits": {
+    "max_message_bytes": 1048576,
+    "check_deadline_ms": 400,
+    "decision_deadline_ms": 1500,
+    "wal_deadline_ms": 500
+  }
+}

@@ -36,7 +36,7 @@
 //! 4. **Nothing on the request path is opt-in (`CCA-047`, `CCA-054`,
 //!    `CCA-011`).** Every request-path entry point takes the
 //!    [`DispatchIntentPort`] and the [`InboundHeaderNames`], so the Receipt
-//!    WAL intent is always recorded before the token exchange (`INV-03`) and
+//!    WAL intent is always recorded before the token exchange (`INV-07`) and
 //!    the inbound prefixes and separator or CGI spellings are always
 //!    stripped. The
 //!    `Ports` object must also be a [`RouteAudiencePort`], and a binding
@@ -104,7 +104,7 @@ pub use headers::{
     MissingInboundHeaders, STRIPPED_UNTRUSTED_HEADERS, STRIPPED_UNTRUSTED_PREFIXES,
 };
 pub use server::{
-    DispatchIntentPort, DispatchIntentRequest, EnvoyForward, EnvoyImmediateResponse,
+    DispatchIntentPort, DispatchIntentRequest, EnvoyBound, EnvoyForward, EnvoyImmediateResponse,
     ExchangeBinding, ExtAuthzOutcome, ExtProcRequestOutcome, ExtProcResponseOutcome,
     RouteAudiencePort, TokenExchangePort, TokenExchangeRefusal, TokenExchangeRequest,
     check_ext_authz, process_ext_proc_request, process_ext_proc_response, run_envoy_request_path,

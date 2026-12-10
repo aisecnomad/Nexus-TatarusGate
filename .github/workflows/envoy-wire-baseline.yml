@@ -5,11 +5,17 @@ on:
     paths:
       - '.github/workflows/envoy-wire-baseline.yml'
       - 'examples/envoy-baseline/**'
+      - 'examples/gateway/**'
+      - 'crates/tatarus-gateway/**'
+      - 'crates/tatarus-envoy/**'
   push:
     branches: [main]
     paths:
       - '.github/workflows/envoy-wire-baseline.yml'
       - 'examples/envoy-baseline/**'
+      - 'examples/gateway/**'
+      - 'crates/tatarus-gateway/**'
+      - 'crates/tatarus-envoy/**'
 
 permissions:
   contents: read
@@ -65,3 +71,52 @@ jobs:
           path: ${{ runner.temp }}/envoy-wire-baseline.json
           if-no-files-found: error
           retention-days: 14
+
+  gateway:
+    # examples/gateway/envoy.yaml, pointed at loopback, in front of
+    # tatarus-gateway: an allowed tools/call, a policy denial, a request
+    # without a token, a path with no governed route and the gateway down.
+    # The gateway's ports are the test's scripted ones (README.md in
+    # examples/gateway says why the binary cannot allow a call yet).
+    name: Stock Envoy in front of tatarus-gateway
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the pinned release
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            --output "$RUNNER_TEMP/envoy-linux-amd64" \
+            https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          # The digest the baseline harness pins (examples/envoy-baseline/main.go).
+          envoy_digest=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
+          [[ "$envoy_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "main.go pins no Envoy digest" >&2; exit 1; }
+          printf '%s  %s\n' "$envoy_digest" "$RUNNER_TEMP/envoy-linux-amd64" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/envoy-linux-amd64"
+      - name: Envoy accepts the example configuration
+        run: |
+          set -euo pipefail
+          # Point the certificate paths at a throwaway certificate: validate
+          # mode loads the files it names.
+          dir="$RUNNER_TEMP/validate"
+          mkdir -p "$dir"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+            -subj /CN=validate -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+          sed -e "s|/run/tatarus/envoy/[a-z-]*-key\.pem|$dir/key.pem|g" \
+              -e "s|/run/tatarus/envoy/[a-z-]*\.pem|$dir/cert.pem|g" \
+              examples/gateway/envoy.yaml > "$dir/envoy.yaml"
+          "$RUNNER_TEMP/envoy-linux-amd64" --mode validate -c "$dir/envoy.yaml"
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - run: rustup show active-toolchain && cargo --version
+      - name: The example passes the conformance audit
+        run: cargo test --locked -p tatarus-gateway --test example
+      - name: Allowed and denied calls through stock Envoy
+        env:
+          TATARUS_ENVOY: ${{ runner.temp }}/envoy-linux-amd64
+        run: cargo test --locked -p tatarus-gateway --test envoy -- --ignored --nocapture

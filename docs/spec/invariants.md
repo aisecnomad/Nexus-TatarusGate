@@ -63,7 +63,7 @@ Twenty invariants. Every one has at least one named test. Four have a clause mar
 - **Enforced in.** `crates/tatarus-pep/src/verdict.rs` (`Forward::bind`); `crates/tatarus-egress/src/gateway.rs` (`EgressRequest::forward`, refusal `EgressDenyReason::BodyNotAuthorised`); `crates/tatarus-canon`.
 - **Test that fails if it breaks.** `tatarus-pep::bound::the_binding_digests_exactly_the_bytes_that_are_dispatched`; `tatarus-egress::egress_security::a_body_that_is_not_the_bound_body_is_refused_before_approval`; `tatarus-canon::differential::integers_beyond_two_to_the_53_are_refused_unless_they_are_the_canonical_spelling`; `tatarus-canon::contract_vectors::the_shared_jcs_contract_vectors_and_number_spelling_bounds_hold`.
 - **Subsumes.** LIFE-038, LIFE-092, LIFE-132, APR-037, APR-042, INS-179, THR-143.
-- **Limits.** EG2: one approval can send the same authorised bytes more than once. Some code comments in `crates/tatarus-envoy` cite `INV-03` for writing the WAL intent before the token exchange; that ordering is INV-07 on this page.
+- **Limits.** EG2: one approval can send the same authorised bytes more than once.
 
 ### INV-04. An outage is never an allow, and a refusal is never an outage
 

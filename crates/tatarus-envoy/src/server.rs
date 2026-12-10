@@ -22,8 +22,9 @@ use tatarus_core::{
     OperationId, Outcome, Reason, Refusal, ResourceUri, RouteId, Sha256Digest, Stage, TraceId,
 };
 use tatarus_pep::{
-    Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, OrphanSink, Paused,
-    Port, PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling, Target, TokenFacts,
+    Admitted, Binding, Bound, Call, Caller, Completion, Delivery, Dispatched, Forward, IntentSeq,
+    Orphan, OrphanSink, Paused, Port, PortFailure, Ports, PresentedToken, Refused, ResponseReply,
+    Ruling, Target, TokenFacts,
 };
 
 use crate::config::{ConfigViolation, StreamSettings, audit_stream_settings};
@@ -168,7 +169,7 @@ pub trait RouteAudiencePort {
 }
 
 /// Durable dispatch-intent parameters committed to the Receipt WAL after Gate 6
-/// second-look revocation and strictly BEFORE Gate 7 token exchange (`INV-03`,
+/// second-look revocation and strictly BEFORE Gate 7 token exchange (`INV-07`,
 /// `TG-AUD-070`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchIntentRequest<'a> {
@@ -187,7 +188,7 @@ pub struct DispatchIntentRequest<'a> {
 }
 
 /// Port recording the durable dispatch intent in the Receipt WAL prior to
-/// Gate 7 token exchange (`INV-03`, `TG-AUD-070`).
+/// Gate 7 token exchange (`INV-07`, `TG-AUD-070`).
 pub trait DispatchIntentPort {
     /// Writes the signed dispatch intent to a WAL quorum before any token is
     /// minted or credential is injected.
@@ -407,32 +408,136 @@ impl<P: AsRef<[u8]>> EnvoyForward<P> {
     pub fn dispatch(self) -> (EnvoyUpstreamRequest<P>, Dispatched) {
         let Self {
             forward,
-            mut header_mutation,
+            header_mutation,
         } = self;
         let (payload, dispatched) = forward.dispatch();
-        // Envoy keeps the client's `content-length` on a buffered body unless
-        // the reply sets one; it rejects a body replacement whose length does
-        // not match. Remove `transfer-encoding` alongside setting
-        // `content-length` so a chunked inbound request cannot reach upstream
-        // with both framing headers (RFC 9112 §6.3). The name and a decimal
-        // length are always accepted.
-        if !header_mutation
-            .remove_headers
-            .iter()
-            .any(|h| h == "transfer-encoding")
-        {
-            header_mutation
-                .remove_headers
-                .push("transfer-encoding".to_owned());
+        (upstream_request(payload, header_mutation), dispatched)
+    }
+
+    /// Ties the call to the bytes it will send, as [`Forward::bind`] does:
+    /// `sha256` digests the Engine-authorised payload and `intent` names the
+    /// dispatch-intent record written for it (CR-13). The bound value
+    /// releases exactly the bytes its [`EnvoyBound::binding`] digests, so a
+    /// transport adapter can check the body it puts on the wire against the
+    /// digest before the reply leaves (the byte-exact mutation check of
+    /// `docs/agentgateway-patches.md`).
+    #[must_use = "a bound forward must be dispatched and then ended"]
+    pub fn bind(
+        self,
+        intent: IntentSeq,
+        sha256: impl FnOnce(&[u8]) -> Sha256Digest,
+    ) -> EnvoyBound<P> {
+        let Self {
+            forward,
+            header_mutation,
+        } = self;
+        EnvoyBound {
+            bound: forward.bind(intent, sha256),
+            header_mutation,
         }
-        let _ = header_mutation.set_header("content-length", &payload.as_ref().len().to_string());
-        (
-            EnvoyUpstreamRequest {
-                body_replacement: payload,
-                header_mutation,
-            },
-            dispatched,
-        )
+    }
+}
+
+/// Builds the release reply around `payload`.
+///
+/// Envoy keeps the client's `content-length` on a buffered body unless the
+/// reply sets one; it rejects a body replacement whose length does not
+/// match. Remove `transfer-encoding` alongside setting `content-length` so a
+/// chunked inbound request cannot reach upstream with both framing headers
+/// (RFC 9112 §6.3). The name and a decimal length are always accepted.
+fn upstream_request<P: AsRef<[u8]>>(
+    payload: P,
+    mut header_mutation: HeaderMutation,
+) -> EnvoyUpstreamRequest<P> {
+    if !header_mutation
+        .remove_headers
+        .iter()
+        .any(|h| h == "transfer-encoding")
+    {
+        header_mutation
+            .remove_headers
+            .push("transfer-encoding".to_owned());
+    }
+    let _ = header_mutation.set_header("content-length", &payload.as_ref().len().to_string());
+    EnvoyUpstreamRequest {
+        body_replacement: payload,
+        header_mutation,
+    }
+}
+
+/// A cleared Envoy upstream dispatch tied to the bytes it sends
+/// ([`EnvoyForward::bind`]).
+///
+/// It carries the `tatarus-pep` [`Bound`] value and the Gate 7 header
+/// mutation. The payload leaves only through [`EnvoyBound::dispatch`], which
+/// returns the very bytes [`EnvoyBound::binding`] digests.
+pub struct EnvoyBound<P> {
+    /// `tatarus-pep` bound forward (unforgeable outside `tatarus-pep`).
+    bound: Bound<P>,
+    /// Header mutations setting the Gate 7 exchanged `Authorization` header
+    /// and stripping untrusted headers.
+    header_mutation: HeaderMutation,
+}
+
+impl<P> EnvoyBound<P> {
+    /// The digest of the payload and the dispatch-intent record it is tied
+    /// to.
+    #[must_use]
+    pub const fn binding(&self) -> Binding {
+        self.bound.binding()
+    }
+
+    /// The operation this call is recorded under.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        self.bound.operation()
+    }
+
+    /// What the call is addressed to, as the Engine resolved it.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        self.bound.target()
+    }
+
+    /// The header mutation the release reply will carry, before
+    /// `content-length` and `transfer-encoding` are set.
+    #[must_use]
+    pub const fn header_mutation(&self) -> &HeaderMutation {
+        &self.header_mutation
+    }
+
+    /// Names who is told if this call is dropped before it has ended
+    /// (see [`Forward::watched`]).
+    #[must_use = "a bound forward must be dispatched and then ended"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        Self {
+            bound: self.bound.watched(sink),
+            header_mutation: self.header_mutation,
+        }
+    }
+}
+
+impl<P: AsRef<[u8]>> EnvoyBound<P> {
+    /// Hands over the `ext_proc` reply that releases the call upstream, as
+    /// [`EnvoyForward::dispatch`] does, carrying the very bytes
+    /// [`EnvoyBound::binding`] digests.
+    #[must_use = "the dispatched call must be ended"]
+    pub fn dispatch(self) -> (EnvoyUpstreamRequest<P>, Dispatched) {
+        let Self {
+            bound,
+            header_mutation,
+        } = self;
+        let (payload, dispatched) = bound.dispatch();
+        (upstream_request(payload, header_mutation), dispatched)
+    }
+}
+
+impl<P> fmt::Debug for EnvoyBound<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvoyBound")
+            .field("bound", &self.bound)
+            .field("header_mutation", &self.header_mutation)
+            .finish()
     }
 }
 
@@ -615,7 +720,7 @@ fn hop_budget_refusal(target: &Target, hops_left: u8) -> Option<Reason> {
 
 /// Runs Envoy `ext_proc` request processing: the per-stream self-audit,
 /// Gates 4–6, the durable dispatch intent and the Gate 7 token exchange
-/// (`MODE-076`, `MODE-084`, `MODE-086..088`, `INV-03`, `TG-AUD-070`,
+/// (`MODE-076`, `MODE-084`, `MODE-086..088`, `INV-07`, `TG-AUD-070`,
 /// `TG-AUD-002`, `NTG-SWARM-006`).
 ///
 /// This is the only `ext_proc` request entry point. It takes the dispatch
@@ -717,7 +822,7 @@ where
         return close_exchange_failure(forward, reason, call.trace_id.clone());
     }
 
-    // INV-03 & TG-AUD-070: commit durable dispatch intent to the Receipt WAL
+    // INV-07 & TG-AUD-070: commit durable dispatch intent to the Receipt WAL
     // strictly BEFORE calling the Token Service to mint an operation-bound
     // token (`F118-1`) or forwarding the payload.
     let intent_req = DispatchIntentRequest {
@@ -816,7 +921,7 @@ pub fn process_ext_proc_response<R>(
 /// 1–7) for cross-data-plane differential conformance replay (`MODE-093`,
 /// `MODE-097`). It strips untrusted headers and prefixes across both filters
 /// and records the durable dispatch intent before the Gate 7 token exchange
-/// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-03`, `TG-AUD-070`).
+/// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-07`, `TG-AUD-070`).
 ///
 /// This is the only full request-path entry point. It takes the dispatch
 /// intent port and the inbound header names (`CCA-047`, `CCA-054`), and
