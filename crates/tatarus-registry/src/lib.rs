@@ -109,7 +109,7 @@ pub use review::{
     ReviewPolicy, ReviewRenewalError, ReviewRenewalPayload, ReviewStatus,
     WRITE_APPROVAL_AFTER_DAYS, verify_review_renewal,
 };
-pub use rules::validate;
+pub use rules::{validate, validate_assurance_migration};
 pub use sign::{SignRegistryError, sign_registry};
 pub use spire::{
     CONTAINER_IMAGE_SELECTOR_PREFIX, ImageRepository, ImageRepositoryError,

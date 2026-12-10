@@ -3,7 +3,7 @@
 use tatarus_core::{ActionClass, Effect, PostKillExecution, RevocationCheck, Sha256Digest};
 use tatarus_registry::{
     AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, RemoteSaasMcpEntry,
-    ReviewPolicy, RouteEntry, UndoEvidence, lint, validate,
+    ReviewPolicy, RouteEntry, UndoEvidence, lint, validate, validate_assurance_migration,
 };
 
 use crate::common::{
@@ -69,6 +69,23 @@ fn missing_profile_is_highest_and_missing_commitment_denies_only_irreversible_ca
     assert!(lint(&file, T0).iter().any(|finding| finding.code
         == FindingCode::AssuranceGap(AssuranceDeny::MissingCommitment)
         && finding.subject == "reconciler/ledger-route/ledger/transfer_funds"));
+}
+
+#[test]
+fn next_release_validation_reports_and_refuses_unmigrated_grants() {
+    let mut file = valid_file();
+    assert_eq!(validate(&file), Ok(()));
+    assert_eq!(
+        validate_assurance_migration(&file, T0),
+        Err(tatarus_registry::ValidationError::AssuranceGrant {
+            subject: "reconciler/ledger-route/ledger/add_note".to_owned(),
+            reason: AssuranceDeny::MissingCommitment,
+        })
+    );
+    file.agents[0].grants[0]
+        .scopes
+        .retain(|scope| scope.as_str() == "ledger:read");
+    assert_eq!(validate_assurance_migration(&file, T0), Ok(()));
 }
 
 #[test]
