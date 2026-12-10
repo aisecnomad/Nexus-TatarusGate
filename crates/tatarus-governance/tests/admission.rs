@@ -4,6 +4,8 @@
 
 #[path = "../../../tests/support/postgres.rs"]
 mod fixture;
+#[path = "../../../tests/support/kube_apiserver.rs"]
+mod kubernetes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use serde_json::{Value, json};
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{Clock, Namespace, ScopeName, SpiffeId, SystemClock, TrustDomain, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, dsse, sha256};
-use tatarus_devpki::DevCa;
+use tatarus_devpki::{DevCa, LeafTemplate};
 use tatarus_governance::admission::{Rule, Webhook};
 use tatarus_governance::discovery::{
     self, Finding, POSTGRES_SCHEMA, PostgresAdmission, PostgresLedger, Report, ScannerPin, Snapshot,
@@ -244,7 +246,7 @@ fn tls_policy() -> ServerTlsPolicy {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
 async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete_findings() {
     let now = SystemClock.now();
@@ -395,7 +397,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
                 release_rule("alpha", now, false),
                 release_rule("delta", now, false),
             ],
-            reader,
+            reader.clone(),
             SystemClock,
         )
         .unwrap(),
@@ -481,6 +483,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         .0,
         StatusCode::FORBIDDEN,
     );
+    qualify_kube_apiserver(&database, &ca, reader).await;
     database.sql(
         DATABASE,
         "UPDATE tatarus_discovery.scope SET generation = 2",
@@ -488,6 +491,117 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     assert_eq!(
         submit(review("delta")).await.0,
         StatusCode::SERVICE_UNAVAILABLE
+    );
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+async fn qualify_kube_apiserver(database: &Database, ca: &DevCa, reader: Arc<PostgresAdmission>) {
+    use kubernetes::Kube;
+    use std::time::Instant;
+    use tatarus_governance::admission::pod_template_digest;
+
+    if std::env::var_os("TATARUS_KUBE_FIXTURES").is_none() {
+        return;
+    }
+    let now = SystemClock.now();
+    let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = address.local_addr().unwrap().port();
+    let mut template = LeafTemplate::workload(&identity("admission"), None, TTL, now);
+    template.dns_names.push("localhost".into());
+    let cert = ca.issue_unchecked(&template).unwrap();
+    let kube_client = ca
+        .issue_workload(&identity("api-server"), None, TTL, now)
+        .unwrap();
+    let kube = Kube::from_environment(ca, &cert, &kube_client, port, PUBLISHER).unwrap();
+    let endpoint = "/api/v1/namespaces/finance/pods";
+
+    let mut rules = Vec::new();
+    let mut pods = BTreeMap::new();
+    for name in ["alpha", "delta"] {
+        let mut pod = review(name).pointer("/request/object").unwrap().clone();
+        pod.pointer_mut("/metadata")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("name".into(), json!(name));
+        pod.pointer_mut("/spec")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("automountServiceAccountToken".into(), json!(false));
+        let normalized = kube.assert_status(&format!("{endpoint}?dryRun=All"), Some(&pod), 201);
+        let mut rule = release_rule(name, now, false);
+        rule.template_digest = pod_template_digest(&normalized).unwrap();
+        rules.push(rule);
+        pods.insert(name, pod);
+    }
+
+    let webhook =
+        Arc::new(Webhook::new(identity("api-server"), rules, reader, SystemClock).unwrap());
+    let identity = IdentitySource::fixed(
+        WorkloadIdentity::from_pem(
+            cert.cert_chain_pem().as_bytes(),
+            cert.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap(),
+        Arc::new(SystemClock),
+    );
+    let tls = server_config(identity, tls_policy()).unwrap();
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let handle = tokio::spawn(serve(
+        address,
+        tls,
+        ServerLimits::default(),
+        move |request, peer| {
+            let webhook = webhook.clone();
+            async move { webhook.handle(request, &peer).await }
+        },
+        async {
+            let _shutdown = shutdown.await;
+        },
+    ));
+    kube.register(port);
+
+    let alpha = pods.get("alpha").unwrap();
+    let dry_run = format!("{endpoint}?dryRun=All");
+    let start = Instant::now();
+    loop {
+        let (status, response) = kube.call(&dry_run, Some(alpha));
+        if status == 403 && String::from_utf8_lossy(&response).contains("DiscoveryHold") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(25),
+            "webhook never applied the hold: {status} {}",
+            String::from_utf8_lossy(&response)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let denial = kube.assert_status(endpoint, Some(alpha), 403);
+    assert!(String::from_utf8_lossy(&denial).contains("DiscoveryHold"));
+    kube.assert_status(&format!("{endpoint}/alpha"), None, 404);
+    let delta = pods.get("delta").unwrap();
+    let mut substituted = delta.clone();
+    *substituted
+        .pointer_mut("/spec/terminationGracePeriodSeconds")
+        .unwrap() = json!(31);
+    kube.assert_status(endpoint, Some(&substituted), 403);
+    kube.assert_status(&format!("{endpoint}/delta"), None, 404);
+    kube.assert_status(endpoint, Some(delta), 201);
+
+    database.sql(
+        DATABASE,
+        "UPDATE tatarus_discovery.scope SET generation = 2",
+    );
+    let mut unavailable = delta.clone();
+    *unavailable.pointer_mut("/metadata/name").unwrap() = json!("outage");
+    kube.assert_status(endpoint, Some(&unavailable), 500);
+    kube.assert_status(&format!("{endpoint}/outage"), None, 404);
+    database.sql(
+        DATABASE,
+        "UPDATE tatarus_discovery.scope SET generation = 1",
     );
     stop.send(()).unwrap();
     handle.await.unwrap();

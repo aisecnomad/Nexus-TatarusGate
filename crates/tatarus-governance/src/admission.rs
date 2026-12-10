@@ -186,9 +186,9 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         if peer.spiffe_id() != &self.api_server || peer.is_expired_at(self.clock.now()) {
             return empty_response(StatusCode::FORBIDDEN);
         }
-        if request.method() != Method::POST
-            || request.uri().path_and_query().map(|value| value.as_str()) != Some(PATH)
-        {
+        // The Kubernetes REST client adds a timeout query parameter. Only the
+        // server's configured deadline controls local work.
+        if request.method() != Method::POST || request.uri().path() != PATH {
             return empty_response(StatusCode::NOT_FOUND);
         }
         if request

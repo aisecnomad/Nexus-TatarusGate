@@ -42,6 +42,12 @@ Drain the old writer and rebind to the qualified primary during failover.
 cargo test --locked -p tatarus-governance --test admission -- --ignored
 ```
 
-The test runs real TLS endpoints and disposable PostgreSQL. Deployment
-qualification still requires the Kubernetes API server's webhook call path,
-the protected Registry publisher and Engine dispatch consumers.
+The test runs real TLS endpoints and disposable PostgreSQL. For the API
+server path, put checksum-verified `kube-apiserver` and `etcd` executables in a
+directory and rerun the same test with `TATARUS_KUBE_FIXTURES` set to that
+directory. The fixture uses local `openssl` and `curl` and starts a
+loopback-only Kubernetes API server and etcd. It verifies that an approved
+Pod is persisted, that a changed template and a held workload are denied
+without persisting either Pod, and that the API server rejects creation when
+discovery state is unavailable. Deployment qualification still needs the
+protected Registry publisher and Engine dispatch consumers.
