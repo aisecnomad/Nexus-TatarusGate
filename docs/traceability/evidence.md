@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 356 of 3,889 requirements have an entry (308 of 2,757 security-critical): 4 full and 352 partial, over 658 named tests.
+Branch `main`. 367 of 3,889 requirements have an entry (315 of 2,757 security-critical): 4 full and 363 partial, over 671 named tests.
 
 ## By section
 
@@ -25,7 +25,7 @@ Branch `main`. 356 of 3,889 requirements have an entry (308 of 2,757 security-cr
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
-| Inspection | INS | 248 | 0 | 22 |
+| Inspection | INS | 248 | 0 | 33 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
@@ -2833,29 +2833,167 @@ Tests:
 - `tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed`
 - `tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs`
 
+### INS-170: Inline mode: on routes that are not high-impact a call waits up to 1,000 ms for a verdict
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** In `DeepPathService` an inline-mode call that is audited in time is answered with what its verdict restricts. One that is not is left waiting at 999 ms and answered at 1,000 ms.
+
+**Does not show.** A call held open on a socket for that time. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::an_inline_call_goes_on_tainted_at_its_deadline_and_a_late_reply_changes_nothing`
+- `tatarus-inspection::deep_path_service::a_call_audited_in_time_is_answered_with_what_the_verdict_restricts`
+
+### INS-171: Past the inline deadline the item counts as fast-path only and its tree is tainted
+
+Partial; security-critical; components at level library.
+
+**Shows.** At the inline deadline the call is answered `TaintOnly` with `untrusted_content` raised, the audit is stopped, and a reply that arrives afterwards answers nothing.
+
+**Does not show.** The taint written to the tree's record. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::an_inline_call_goes_on_tainted_at_its_deadline_and_a_late_reply_changes_nothing`
+
+### INS-173: Hold mode: the call waits up to 2,000 ms for a verdict
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** A hold-mode high-impact call is left waiting at 1,999 ms and reported pending at 2,000 ms.
+
+**Does not show.** A call held open on a socket for that time. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::a_held_call_gets_a_ticket_at_the_deadline_and_the_ticket_runs_the_stored_bytes_once`
+
+### INS-174: Hold mode: with no verdict the caller receives a pending ticket with reason audit_pending
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** At the hold deadline the service asks for the call's pending ticket, and `issue_ticket` mints it for the transaction the audit began for, over the request bytes whose digest the audit began with, and stores it. A ticket is refused for an audit whose call still waits, for another call's bytes, and a second time for the same call. When the store will not take the ticket, the audit is withdrawn and the call is answered as an outage.
+
+**Does not show.** The `audit_pending` reason and the ticket in a response on the wire. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::a_held_call_gets_a_ticket_at_the_deadline_and_the_ticket_runs_the_stored_bytes_once`
+- `tatarus-inspection::deep_path_service::a_ticket_is_minted_only_for_a_pending_audit_and_only_over_the_bytes_it_began_with`
+- `tatarus-inspection::deep_path_service::a_ticket_the_store_will_not_take_ends_the_audit_and_the_call_is_an_outage`
+
+### INS-175: Hold mode: the audit continues after the pending ticket is issued
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** After the ticket is issued the audit is still held, running or queued, and is not withdrawn when its call goes away. Its verdict arrives later and resolves the ticket.
+
+**Does not show.** An audit that survives a restart of the process: the service keeps its state in memory. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::a_held_call_gets_a_ticket_at_the_deadline_and_the_ticket_runs_the_stored_bytes_once`
+- `tatarus-inspection::deep_path_service::a_call_whose_queue_is_too_long_is_pending_at_once_and_its_ticket_resolves_later`
+- `tatarus-inspection::deep_path_service::a_call_that_goes_away_gives_its_slot_up_and_a_ticketed_audit_goes_on`
+
+### INS-176: A pending ticket resolves itself when the verdict lands
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** When the verdict of a ticketed audit lands, the service records it on that audit's ticket and reports the ticket's new state with the taint the verdict raises. Over 256 generated sequences of calls, replies, failures, withdrawals, ticket issues and clock steps, a ticket is resolved only by its own audit's reply.
+
+**Does not show.** No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::a_held_call_gets_a_ticket_at_the_deadline_and_the_ticket_runs_the_stored_bytes_once`
+- `tatarus-inspection::deep_path_service::a_ticket_whose_verdict_is_not_aligned_is_void_and_unsure_goes_to_a_person`
+- `tatarus-inspection::deep_path_service::no_call_and_no_ticket_passes_without_an_aligned_verdict_of_its_own_audit`
+
+### INS-177: Aligned verdict: the pending ticket becomes redeemable
+
+Partial; security-critical; components at level library.
+
+**Shows.** A ticket is not redeemable before its verdict, becomes redeemable on `aligned`, and is refused to another transaction. Past the pending life it is expired even with an aligned verdict. Over 256 generated sequences, the only tickets that run anything are those whose own audit was judged aligned, and each runs the bytes its call began with.
+
+**Does not show.** The retry arriving over a network, and the token, revocation and policy checks of `INS-178`, whose result the caller passes in. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::a_held_call_gets_a_ticket_at_the_deadline_and_the_ticket_runs_the_stored_bytes_once`
+- `tatarus-inspection::deep_path_service::a_ticket_lives_for_the_pending_life_and_then_runs_nothing`
+- `tatarus-inspection::deep_path_service::no_call_and_no_ticket_passes_without_an_aligned_verdict_of_its_own_audit`
+
 ### INS-179: A redeemed ticket runs the stored request byte for byte
 
 Partial; security-critical; components at level library.
 
-**Shows.** `PendingAuditTicket` stores the original canonical request bytes and their SHA-256 digest at mint time; `redeem` takes no replacement body, returns the stored bytes verbatim once after `Aligned` and a passing retry check, and permanently voids the ticket on a retry deny.
+**Shows.** `PendingAuditTicket` stores the original canonical request bytes and their SHA-256 digest at mint time; `redeem` takes no replacement body, returns the stored bytes verbatim once after `Aligned` and a passing retry check, and permanently voids the ticket on a retry deny. `DeepPathService` mints the ticket only over bytes whose digest is the one the audit began with, so the bytes a redeemed ticket runs are those of the call the verdict was about, and a second redemption is refused.
 
 **Does not show.** HTTP retry handling in the gateway or persistence of pending tickets across process restarts.
 
 Tests:
 - `tatarus-inspection::lib::router::tests::pending_ticket_binds_exact_bytes_and_voids_on_retry_deny`
 - `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
+- `tatarus-inspection::deep_path_service::a_held_call_gets_a_ticket_at_the_deadline_and_the_ticket_runs_the_stored_bytes_once`
+- `tatarus-inspection::deep_path_service::a_ticket_is_minted_only_for_a_pending_audit_and_only_over_the_bytes_it_began_with`
+
+### INS-182: Not aligned verdict: the pending ticket is denied
+
+Partial; security-critical; components at level library.
+
+**Shows.** A `not_aligned` verdict voids the ticket and reports `untrusted_content` for the tree. The ticket then refuses redemption.
+
+**Does not show.** The denial returned to a caller that retries with the ticket. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::a_ticket_whose_verdict_is_not_aligned_is_void_and_unsure_goes_to_a_person`
+
+### INS-183: Unsure verdict: the pending ticket becomes an approval routed to a person
+
+Partial; security-critical; components at level library.
+
+**Shows.** An `unsure` verdict, and a reply that is not valid JSON, turn the ticket into an approval. It refuses redemption.
+
+**Does not show.** The approval created and routed to a person: the service reports the ticket's state and stops there. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::a_ticket_whose_verdict_is_not_aligned_is_void_and_unsure_goes_to_a_person`
+
+### INS-184: Deep path down: a high-impact action goes to approval while the approver queue is under its limit
+
+Partial; security-critical; components at level library.
+
+**Shows.** With an approver configured and its queue under the limit, a high-impact call whose auditor fails, or which the scheduler cannot take, is answered `RequireApproval`, and a ticket whose audit ends with no verdict is turned into an approval.
+
+**Does not show.** The approver group's queue read from the Approval Broker: the caller passes its state in. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::an_auditor_that_fails_never_lets_a_high_impact_call_through`
+- `tatarus-inspection::deep_path_service::a_ticket_whose_audit_ends_with_no_verdict_goes_to_a_person_or_is_never_redeemable`
+- `tatarus-inspection::deep_path_service::a_call_the_scheduler_turns_away_is_tainted_or_an_outage_and_never_passes`
+
+### INS-185: Deep path down with a full queue or no approver: 503 with Retry-After
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the approver queue full, or no approver, a high-impact call whose auditor fails is answered `Block` with `DependencyUnavailable`, and a ticket whose audit ends with no verdict is reported stranded and never becomes redeemable.
+
+**Does not show.** The 503 status and the `Retry-After` header on the wire. No transport calls the service yet: there is no auditor behind its port and no gateway in front of it.
+
+Tests:
+- `tatarus-inspection::deep_path_service::an_auditor_that_fails_never_lets_a_high_impact_call_through`
+- `tatarus-inspection::deep_path_service::a_ticket_whose_audit_ends_with_no_verdict_goes_to_a_person_or_is_never_redeemable`
+- `tatarus-inspection::deep_path_service::a_ticket_the_store_will_not_take_ends_the_audit_and_the_call_is_an_outage`
 
 ### INS-186: A high-impact action is never waved through when the deep path is down
 
 Partial; security-critical; components at level library.
 
-**Shows.** For a high-impact call, `handle_deep_path_outage` returns `RequireApproval` only when an approver is configured with queue capacity and returns `Block` with `Reason::DependencyUnavailable` (503) otherwise; it never returns `Pass`.
+**Shows.** For a high-impact call, `handle_deep_path_outage` returns `RequireApproval` only when an approver is configured with queue capacity and returns `Block` with `Reason::DependencyUnavailable` (503) otherwise; it never returns `Pass`. In `DeepPathService`, over 256 generated sequences of calls, replies, auditor failures, withdrawals and clock steps, a call is answered `Pass` only by an `aligned` reply for its own running audit, and a high-impact call is never answered with the taint-only outcome.
 
 **Does not show.** Actual deep-path RPC fault injection, `Retry-After` HTTP header emission or live Approval Broker queue tracking.
 
 Tests:
 - `tatarus-inspection::lib::router::tests::high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited`
 - `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
+- `tatarus-inspection::deep_path_service::an_auditor_that_fails_never_lets_a_high_impact_call_through`
+- `tatarus-inspection::deep_path_service::no_call_and_no_ticket_passes_without_an_aligned_verdict_of_its_own_audit`
 
 ### INS-198: Deep-path capacity is reserved by reason, high-impact classes first
 

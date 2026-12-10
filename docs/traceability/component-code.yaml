@@ -140,8 +140,9 @@ components:
     note: Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family
       check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules,
       multimodal policy, and the capacity scheduler (reservation by reason, reserved concurrency per tenant,
-      weighted sharing, admission control). No auditor model inference service yet, and nothing calls
-      the scheduler.
+      weighted sharing, admission control), joined with the ticket store into the inline and hold flows
+      by `DeepPathService`, with the auditor behind a port of values. No auditor model inference service
+      yet, and no transport calls the service.
   approval-broker:
     level: library
     crates:

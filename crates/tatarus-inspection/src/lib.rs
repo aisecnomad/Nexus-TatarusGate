@@ -20,6 +20,7 @@
 //! | [`fast_path`] | Pinned detector bundles, 15-minute TTL content-addressed window cache, deterministic linear-time secrets/PII/injection scanners and opt-in cloud-guardrail gating |
 //! | [`router`] | Risk router, structured [`AuditorView`] without raw traces, distinct model-family check, byte-bound [`PendingAuditTicket`]s, outage rules and multimodal policy |
 //! | [`capacity`] | Deep-path slots: reservation by reason, per-tenant reserved concurrency with reclaim, weighted fair queueing, admission control and the `audit_pending` share |
+//! | [`deep_path`] | The inline and hold flows as one state machine over the scheduler and the ticket store, with the auditor behind a port of values |
 //! | [`streaming`] | 512-byte trailing prose hold-back window, cross-chunk Markdown/HTML link-exfiltration tracker and complete tool-call delta buffering |
 //!
 //! # Rules the crate keeps
@@ -91,6 +92,7 @@
 //! types and state machines defined here.
 
 pub mod capacity;
+pub mod deep_path;
 pub mod domains;
 pub mod fast_path;
 pub mod normalize;
@@ -103,6 +105,10 @@ pub use capacity::{
     Admission, AuditId, AuditPhase, AuditReason, CapacityConfig, CapacityConfigError,
     CapacityError, CapacityEvent, DeepPathCapacity, PerReason, RefuseCause, Released, ShedCause,
     Submitted, TenantAuditStats, TenantShare,
+};
+pub use deep_path::{
+    ApproverState, AuditCall, Begun, CallState, DeepPathService, Effect as DeepPathEffect,
+    IssueError, TicketAnswer,
 };
 pub use domains::{
     BarrierSide, BarrierViolation, ComplianceList, ComplianceListError, ComplianceMatchOutcome,
