@@ -4,7 +4,7 @@
 //! settle, release, close) and checks that the engine's internal bookkeeping
 //! satisfies its invariants at any point in time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use tatarus_core::OperationId;
@@ -16,7 +16,10 @@ use crate::engine::RecordedOutcome;
 pub enum EngineStateInvariant {
     /// Every open operation was recorded via an evaluation.
     OperationsConsistent,
-    /// No reservation outlives its operation.
+    /// Every live budget reservation belongs to an operation that is open.
+    /// Checked by [`EngineStateVerifier::check_invariants_with_reservations`],
+    /// which is handed the live set; [`EngineStateVerifier::check_invariants`]
+    /// cannot see reservations and does not check this.
     NoOrphanReservations,
     /// Every evaluation produced exactly one outcome classification.
     OutcomeExhaustive,
@@ -44,6 +47,10 @@ pub struct InvariantViolation {
 pub enum OperationPhase {
     /// Evaluation recorded; operation is open and awaiting settlement or release.
     Open,
+    /// Evaluation returned `Hold`: the request waits for approval. The engine
+    /// answers `Hold` before it reserves budget, so a held operation holds no
+    /// reservation and can only be closed, never settled or released.
+    Held,
     /// Budget settled at Gate 8.
     Settled,
     /// Budget released because the call was rejected before dispatch.
@@ -71,6 +78,10 @@ pub enum TransitionError {
     /// The operation was never recorded via an evaluation.
     #[error("operation was never recorded")]
     UnknownOperation,
+    /// The operation was already evaluated; a second evaluation under the
+    /// same id would overwrite the first, so it is refused and nothing moves.
+    #[error("operation was already evaluated")]
+    DuplicateEvaluation,
     /// The operation was already settled.
     #[error("operation was already settled")]
     AlreadySettled,
@@ -92,9 +103,11 @@ pub enum TransitionError {
 
 /// Tracks operation state transitions and checks engine-level invariants.
 ///
-/// Each operation moves through: `Open -> Settled | Released | Closed`.
-/// The verifier rejects illegal transitions (double settlement, settlement
-/// after release, etc.) and can check all invariants on demand.
+/// Each operation moves through `Open -> Settled | Released | Closed`, or
+/// `Held -> Closed` when the evaluation held it for approval. The verifier
+/// rejects illegal transitions (double settlement, settlement after release,
+/// settlement of a held operation, etc.) and can check all invariants on
+/// demand.
 #[derive(Debug, Clone)]
 pub struct EngineStateVerifier {
     operations: BTreeMap<OperationId, OperationPhase>,
@@ -123,20 +136,34 @@ impl EngineStateVerifier {
 
     /// Records a new evaluation for `op` with the given `outcome`.
     ///
-    /// The operation enters the [`OperationPhase::Open`] phase for
-    /// `Allow` and `Hold` outcomes (which acquire budget reservations),
-    /// or [`OperationPhase::Released`] for `Deny`, `BudgetExhausted`
-    /// and `Outage` (which never dispatch).
-    pub fn record_evaluation(&mut self, op: &OperationId, outcome: RecordedOutcome) {
+    /// The operation enters the [`OperationPhase::Open`] phase for `Allow`
+    /// (which acquires a budget reservation), [`OperationPhase::Held`] for
+    /// `Hold` (the engine holds before it reserves, so nothing is reserved),
+    /// or [`OperationPhase::Released`] for `Deny`, `BudgetExhausted` and
+    /// `Outage` (which never dispatch).
+    ///
+    /// # Errors
+    /// Returns [`TransitionError::DuplicateEvaluation`] if `op` was already
+    /// evaluated; the first record stands.
+    pub fn record_evaluation(
+        &mut self,
+        op: &OperationId,
+        outcome: RecordedOutcome,
+    ) -> Result<StateTransition, TransitionError> {
+        if self.operations.contains_key(op) || self.outcomes.contains_key(op) {
+            return Err(TransitionError::DuplicateEvaluation);
+        }
         self.evaluation_count = self.evaluation_count.saturating_add(1);
         self.outcomes.insert(op.clone(), outcome);
         let phase = match outcome {
-            RecordedOutcome::Allow | RecordedOutcome::Hold => OperationPhase::Open,
+            RecordedOutcome::Allow => OperationPhase::Open,
+            RecordedOutcome::Hold => OperationPhase::Held,
             RecordedOutcome::Deny | RecordedOutcome::BudgetExhausted | RecordedOutcome::Outage => {
                 OperationPhase::Released
             }
         };
         self.operations.insert(op.clone(), phase);
+        Ok(StateTransition::Evaluated)
     }
 
     /// Records that `op` was settled at Gate 8.
@@ -228,6 +255,37 @@ impl EngineStateVerifier {
         violations
     }
 
+    /// Checks all invariants, including [`EngineStateInvariant::NoOrphanReservations`]
+    /// against the budget reservations that are live now: every live
+    /// reservation must belong to an operation in the [`OperationPhase::Open`]
+    /// phase. A reservation on a held, settled, released, closed or unknown
+    /// operation is an orphan.
+    #[must_use]
+    pub fn check_invariants_with_reservations(
+        &self,
+        live_reservations: &BTreeSet<OperationId>,
+    ) -> Vec<InvariantViolation> {
+        let mut violations = self.check_invariants();
+        for op in live_reservations {
+            let phase = self.operations.get(op).copied();
+            if phase == Some(OperationPhase::Open) {
+                continue;
+            }
+            let mut ctx = BTreeMap::new();
+            ctx.insert("operation_id".to_owned(), op.as_ref().to_owned());
+            ctx.insert(
+                "phase".to_owned(),
+                phase.map_or("unknown", phase_name).to_owned(),
+            );
+            violations.push(InvariantViolation {
+                invariant: EngineStateInvariant::NoOrphanReservations,
+                detail: "live budget reservation on an operation that is not open".to_owned(),
+                context: ctx,
+            });
+        }
+        violations
+    }
+
     /// Returns `true` if no invariant violations are detected.
     #[must_use]
     pub fn is_consistent(&self) -> bool {
@@ -307,6 +365,10 @@ impl EngineStateVerifier {
                 self.operations.insert(op.clone(), OperationPhase::Closed);
                 Ok(StateTransition::Closed)
             }
+            (OperationPhase::Held, OperationPhase::Closed) => {
+                self.operations.insert(op.clone(), OperationPhase::Closed);
+                Ok(StateTransition::Closed)
+            }
             (OperationPhase::Settled, OperationPhase::Settled) => {
                 Err(TransitionError::AlreadySettled)
             }
@@ -326,6 +388,7 @@ impl EngineStateVerifier {
 fn phase_name(phase: OperationPhase) -> &'static str {
     match phase {
         OperationPhase::Open => "Open",
+        OperationPhase::Held => "Held",
         OperationPhase::Settled => "Settled",
         OperationPhase::Released => "Released",
         OperationPhase::Closed => "Closed",
@@ -364,7 +427,7 @@ mod tests {
     fn record_allow_marks_open() {
         let mut v = EngineStateVerifier::new();
         let id = op(1);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         assert_eq!(v.evaluation_count(), 1);
         assert_eq!(v.open_operations(), 1);
         assert_eq!(v.phase_of(&id), Some(OperationPhase::Open));
@@ -375,26 +438,97 @@ mod tests {
     fn record_deny_marks_released() {
         let mut v = EngineStateVerifier::new();
         let id = op(2);
-        v.record_evaluation(&id, RecordedOutcome::Deny);
+        v.record_evaluation(&id, RecordedOutcome::Deny).unwrap();
         assert_eq!(v.open_operations(), 0);
         assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
         assert!(v.is_consistent());
     }
 
+    /// The engine answers `Hold` before it reserves budget (`engine.rs`, the
+    /// hold return precedes `budgets.reserve`), so a held operation is not
+    /// open: it holds nothing to settle or release.
     #[test]
-    fn record_hold_marks_open() {
+    fn record_hold_marks_held_not_open() {
         let mut v = EngineStateVerifier::new();
         let id = op(3);
-        v.record_evaluation(&id, RecordedOutcome::Hold);
-        assert_eq!(v.open_operations(), 1);
-        assert_eq!(v.phase_of(&id), Some(OperationPhase::Open));
+        v.record_evaluation(&id, RecordedOutcome::Hold).unwrap();
+        assert_eq!(v.open_operations(), 0);
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Held));
+        assert!(matches!(
+            v.record_settlement(&id).unwrap_err(),
+            TransitionError::InvalidTransition { from: "Held", .. }
+        ));
+        assert!(matches!(
+            v.record_release(&id).unwrap_err(),
+            TransitionError::InvalidTransition { from: "Held", .. }
+        ));
+        assert_eq!(v.record_close(&id).unwrap(), StateTransition::Closed);
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Closed));
+        assert!(v.is_consistent());
+    }
+
+    /// A second evaluation under an id that was already evaluated is refused
+    /// and changes nothing: the first record stands.
+    #[test]
+    fn a_duplicate_evaluation_is_refused_and_changes_nothing() {
+        let mut v = EngineStateVerifier::new();
+        let id = op(6);
+        assert_eq!(
+            v.record_evaluation(&id, RecordedOutcome::Allow).unwrap(),
+            StateTransition::Evaluated
+        );
+        v.record_settlement(&id).unwrap();
+        assert_eq!(
+            v.record_evaluation(&id, RecordedOutcome::Deny).unwrap_err(),
+            TransitionError::DuplicateEvaluation
+        );
+        assert_eq!(v.evaluation_count(), 1);
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Settled));
+        assert!(v.is_consistent());
+    }
+
+    /// A live reservation belongs to an open operation. One on a held,
+    /// settled, released or unknown operation is an orphan, and only the check
+    /// that is handed the live set can see it.
+    #[test]
+    fn orphan_reservations_are_detected_against_the_live_set() {
+        let mut v = EngineStateVerifier::new();
+        let open = op(60);
+        let held = op(61);
+        let settled = op(62);
+        let unknown = op(63);
+        v.record_evaluation(&open, RecordedOutcome::Allow).unwrap();
+        v.record_evaluation(&held, RecordedOutcome::Hold).unwrap();
+        v.record_evaluation(&settled, RecordedOutcome::Allow)
+            .unwrap();
+        v.record_settlement(&settled).unwrap();
+
+        let fine: BTreeSet<OperationId> = [open.clone()].into_iter().collect();
+        assert!(v.check_invariants_with_reservations(&fine).is_empty());
+
+        let live: BTreeSet<OperationId> = [open, held, settled, unknown].into_iter().collect();
+        let violations = v.check_invariants_with_reservations(&live);
+        assert_eq!(violations.len(), 3);
+        assert!(
+            violations
+                .iter()
+                .all(|vi| vi.invariant == EngineStateInvariant::NoOrphanReservations)
+        );
+        let phases: BTreeSet<&str> = violations
+            .iter()
+            .map(|vi| vi.context.get("phase").map_or("", String::as_str))
+            .collect();
+        assert_eq!(phases, ["Held", "Settled", "unknown"].into_iter().collect());
+        // Without the live set the verifier cannot see them.
+        assert!(v.check_invariants().is_empty());
     }
 
     #[test]
     fn record_budget_exhausted_marks_released() {
         let mut v = EngineStateVerifier::new();
         let id = op(4);
-        v.record_evaluation(&id, RecordedOutcome::BudgetExhausted);
+        v.record_evaluation(&id, RecordedOutcome::BudgetExhausted)
+            .unwrap();
         assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
     }
 
@@ -402,7 +536,7 @@ mod tests {
     fn record_outage_marks_released() {
         let mut v = EngineStateVerifier::new();
         let id = op(5);
-        v.record_evaluation(&id, RecordedOutcome::Outage);
+        v.record_evaluation(&id, RecordedOutcome::Outage).unwrap();
         assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
     }
 
@@ -410,7 +544,7 @@ mod tests {
     fn settlement_closes_open_operation() {
         let mut v = EngineStateVerifier::new();
         let id = op(10);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         let t = v.record_settlement(&id);
         assert!(t.is_ok());
         assert_eq!(t.unwrap(), StateTransition::Settled);
@@ -423,7 +557,7 @@ mod tests {
     fn double_settlement_is_error() {
         let mut v = EngineStateVerifier::new();
         let id = op(11);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         v.record_settlement(&id).unwrap();
         let err = v.record_settlement(&id).unwrap_err();
         assert_eq!(err, TransitionError::AlreadySettled);
@@ -433,7 +567,7 @@ mod tests {
     fn release_on_open_operation() {
         let mut v = EngineStateVerifier::new();
         let id = op(12);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         let t = v.record_release(&id).unwrap();
         assert_eq!(t, StateTransition::Released);
         assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
@@ -443,7 +577,7 @@ mod tests {
     fn close_on_settled_operation() {
         let mut v = EngineStateVerifier::new();
         let id = op(13);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         v.record_settlement(&id).unwrap();
         let t = v.record_close(&id).unwrap();
         assert_eq!(t, StateTransition::Closed);
@@ -454,7 +588,7 @@ mod tests {
     fn close_on_released_operation() {
         let mut v = EngineStateVerifier::new();
         let id = op(14);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         v.record_release(&id).unwrap();
         let t = v.record_close(&id).unwrap();
         assert_eq!(t, StateTransition::Closed);
@@ -488,7 +622,7 @@ mod tests {
     fn settled_then_settled_is_error() {
         let mut v = EngineStateVerifier::new();
         let id = op(30);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         v.record_settlement(&id).unwrap();
         assert_eq!(
             v.record_settlement(&id).unwrap_err(),
@@ -500,7 +634,7 @@ mod tests {
     fn released_then_settled_is_error() {
         let mut v = EngineStateVerifier::new();
         let id = op(31);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         v.record_release(&id).unwrap();
         let err = v.record_settlement(&id).unwrap_err();
         assert!(matches!(err, TransitionError::InvalidTransition { .. }));
@@ -510,7 +644,7 @@ mod tests {
     fn closed_then_anything_is_error() {
         let mut v = EngineStateVerifier::new();
         let id = op(32);
-        v.record_evaluation(&id, RecordedOutcome::Allow);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
         v.record_settlement(&id).unwrap();
         v.record_close(&id).unwrap();
         assert_eq!(
@@ -533,12 +667,13 @@ mod tests {
         let a = op(40);
         let b = op(41);
         let c = op(42);
-        v.record_evaluation(&a, RecordedOutcome::Allow);
-        v.record_evaluation(&b, RecordedOutcome::Deny);
-        v.record_evaluation(&c, RecordedOutcome::Hold);
+        v.record_evaluation(&a, RecordedOutcome::Allow).unwrap();
+        v.record_evaluation(&b, RecordedOutcome::Deny).unwrap();
+        v.record_evaluation(&c, RecordedOutcome::Hold).unwrap();
         assert_eq!(v.evaluation_count(), 3);
         assert_eq!(v.total_tracked(), 3);
-        assert_eq!(v.open_operations(), 2); // a (Allow) and c (Hold)
+        assert_eq!(v.open_operations(), 1); // a (Allow); c (Hold) holds no reservation
+        assert_eq!(v.phase_of(&c), Some(OperationPhase::Held));
         assert!(v.is_consistent());
     }
 
@@ -546,7 +681,7 @@ mod tests {
     fn evaluation_count_accurate_across_many() {
         let mut v = EngineStateVerifier::new();
         for i in 0..50u8 {
-            v.record_evaluation(&op(i), RecordedOutcome::Allow);
+            v.record_evaluation(&op(i), RecordedOutcome::Allow).unwrap();
         }
         assert_eq!(v.evaluation_count(), 50);
     }
@@ -566,7 +701,7 @@ mod tests {
         let id = op(50);
         // Force an inconsistent state: record as Deny (which auto-releases),
         // but then manually check settlement invariant.
-        v.record_evaluation(&id, RecordedOutcome::Deny);
+        v.record_evaluation(&id, RecordedOutcome::Deny).unwrap();
         // Manually tamper to test invariant detection.
         v.operations.insert(id.clone(), OperationPhase::Settled);
         let viols = v.check_invariants();
