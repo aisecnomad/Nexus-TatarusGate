@@ -36,6 +36,7 @@ that supersedes the old one and link the two.
 | [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP | Accepted, pending confirmation of decision 5 (merged in PR #143 at `953f604`; IDN-Q13 open) |
 | [0026](0026-phase2-fork-retention.md) | Phase 2 decision on thin fork retention vs unmodified upstream (`RMP-060`) | Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 PR #150 at `0fdda1d`) |
 | [0027](0027-release-1a-is-one-qualified-path.md) | Release 1a is one qualified path on stock Envoy; its contract is the short list of falsifiable claims in `docs/release-contract.md`; two guarantees are reworded | Accepted (maintainer decision on issues #242, #243, #246, #247 and #248; amends 0026 in one respect) |
+| [0028](0028-policy-evaluation-target.md) | The policy-evaluation release gate is at most 600 µs | Accepted (maintainer decision, 2026-12-10; revises one performance target and the Phase 2 exit gate) |
 | [0029](0029-irreversible-effects-need-backend-authorization.md) | Under the highest-assurance profile, an irreversible effect is dispatched only to a backend that verifies the approval, checks the approved version and records the operation atomically; otherwise a Registry validation error | Proposed (vote V12 on issue #240; the maintainer accepts or rejects) |
 
 ## ADR-M001 — Language follows the plane
