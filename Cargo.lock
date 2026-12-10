@@ -2503,6 +2503,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-governance"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-idp-events"
 version = "0.1.0"
 dependencies = [
@@ -2559,6 +2571,25 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "thiserror",
+]
+
+[[package]]
+name = "tatarus-memory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-inspection",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
 ]
 
 [[package]]
