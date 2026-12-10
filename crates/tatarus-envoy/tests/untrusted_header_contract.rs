@@ -64,13 +64,15 @@ fn indent_of(line: &str) -> usize {
 
 /// `start` and every following line that stays at its indent or deeper.
 fn fields_from<'a>(lines: &[&'a str], start: &str) -> Vec<&'a str> {
-    let index = lines
+    let (index, line) = lines
         .iter()
-        .position(|line| line.trim() == start)
+        .enumerate()
+        .find(|(_, line)| line.trim() == start)
         .unwrap_or_else(|| panic!("envoy.yaml.tmpl has no `{start}`"));
-    let indent = indent_of(lines[index]);
-    lines[index..]
+    let indent = indent_of(line);
+    lines
         .iter()
+        .skip(index)
         .take_while(|line| line.trim().is_empty() || indent_of(line) >= indent)
         .copied()
         .collect()
@@ -90,8 +92,9 @@ fn block_under<'a>(lines: &[&'a str], header: &str) -> Vec<&'a str> {
         "`{header}` appears more than once in envoy.yaml.tmpl"
     );
     let header_indent = indent_of(line);
-    lines[index + 1..]
+    lines
         .iter()
+        .skip(index.saturating_add(1))
         .take_while(|line| line.trim().is_empty() || indent_of(line) > header_indent)
         .copied()
         .collect()
