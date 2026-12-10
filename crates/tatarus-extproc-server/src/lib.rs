@@ -34,6 +34,8 @@
 //! [`Gateway`]: crate::gateway::Gateway
 
 pub mod deployment;
+pub mod feed;
+pub mod files;
 pub mod gateway;
 pub mod grpc;
 pub mod path;

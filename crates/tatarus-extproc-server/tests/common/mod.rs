@@ -244,6 +244,35 @@ impl Pki {
         Node { key, chain }
     }
 
+    /// A chain that certifies `key`, a key held elsewhere, as the audit key
+    /// of `subject`.
+    pub fn chain_for(&self, subject: &SpiffeId, key: PublicKey) -> NodeChain {
+        self.chain_for_pod(subject, None, key)
+    }
+
+    /// A chain that certifies `key` as the audit key of `subject` in `pod`,
+    /// or in no pod in particular.
+    pub fn chain_for_pod(
+        &self,
+        subject: &SpiffeId,
+        pod: Option<&PodUid>,
+        key: PublicKey,
+    ) -> NodeChain {
+        issue_node_certificate(
+            &self.enrolment_key,
+            &self.enrolment_cert,
+            NodeCertificateRequest {
+                key,
+                subject: subject.clone(),
+                pod_uid: pod.cloned(),
+                issued_at: NOW.minus(HOUR),
+                not_before: NOW.minus(HOUR),
+                not_after: NOW.plus(HOUR.saturating_mul(9)),
+            },
+        )
+        .unwrap()
+    }
+
     pub fn signer(&self, node: &Node) -> NodeSigner {
         let key: Arc<dyn Signer> = node.key.clone();
         NodeSigner::new(key, node.chain.clone(), &self.roots, NOW).unwrap()

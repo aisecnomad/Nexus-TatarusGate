@@ -124,9 +124,16 @@ made on.
   team bundle, and the signed WAL recorder: a governed read is authorised, forwarded in canonical
   form, recorded and released, and a foreign credential, a killed workload, an unlisted tool, a
   call no policy permits, a route at its rate and an unreadable answer are each refused or
-  withheld. The token-exchange port has no implementation against the Token Service (`NoExchange`
-  refuses every call), no running Envoy has consulted the server, no binary loads the inputs from
-  files, and nothing compares the digest with the decision
+  withheld. The `tatarus-extproc-server serve` binary builds that deployment from files and serves
+  nothing until each has verified: in `crates/tatarus-extproc-server/tests/service_binary.rs` it
+  starts from a signed Registry, trust roots, working certificates, platform bundle and audit key on
+  disk, follows a revocation authority over mutual TLS, answers a client playing Envoy, reloads on
+  `SIGHUP` and stops on `SIGTERM`, and it refuses to start on roots other than the pinned document
+  or an audit key certified for another workload. `tests/inputs.rs` covers the other refusals,
+  among them a bundle proved against another Cedar schema than the one the Registry generates. The
+  token-exchange port has no implementation against the Token Service (`NoExchange` refuses every
+  call), no running Envoy has consulted the server, and nothing compares the digest with the
+  decision
   ([known limit P1](kernel/known-limits.md), issues
   [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).

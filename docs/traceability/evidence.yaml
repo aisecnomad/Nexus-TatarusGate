@@ -276,6 +276,24 @@ evidence:
   - tatarus-extproc-server::deployment_path::a_route_at_its_rate_refuses_the_next_call_at_check
   - tatarus-extproc-server::ext_authz_contract::the_tag_and_a_refusals_headers_are_in_the_field_envoys_authorizer_reads
   - tatarus-extproc-server::ext_authz_contract::check_is_one_message_and_nothing_after_it
+  - tatarus-extproc-server::service_binary::the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm
+  - tatarus-extproc-server::service_binary::the_binary_refuses_trust_roots_other_than_the_pinned_document_and_moves_no_guard
+  - tatarus-extproc-server::service_binary::the_binary_refuses_an_audit_key_certified_for_another_workload
+  - tatarus-extproc-server::service_binary::the_binary_refuses_an_audit_key_that_others_can_read
+  - tatarus-extproc-server::inputs::the_signed_state_loads_from_files_and_the_guards_record_it
+  - tatarus-extproc-server::inputs::trust_roots_other_than_the_pinned_document_are_refused_before_any_guard_is_opened
+  - tatarus-extproc-server::inputs::roots_for_another_trust_domain_are_refused
+  - tatarus-extproc-server::inputs::an_older_registry_is_refused_after_a_newer_one
+  - tatarus-extproc-server::inputs::an_empty_working_certificate_set_is_refused
+  - tatarus-extproc-server::inputs::a_seed_that_others_can_read_is_refused_and_one_only_its_owner_can_read_is_taken
+  - tatarus-extproc-server::inputs::a_seed_with_a_second_name_is_refused
+  - tatarus-extproc-server::inputs::key_files_of_any_other_length_or_kind_are_refused
+  - tatarus-extproc-server::inputs::a_named_pipe_at_an_input_path_is_refused_without_waiting_for_a_writer
+  - tatarus-extproc-server::inputs::a_file_key_is_taken_under_evaluation_custody_and_refused_under_hardware_custody
+  - tatarus-extproc-server::inputs::a_node_key_certified_for_another_workload_or_pod_than_this_one_is_refused
+  - tatarus-extproc-server::inputs::the_feed_makes_the_replica_fresh_and_applies_a_kill_as_it_is_committed
+  - tatarus-extproc-server::inputs::an_authority_that_refuses_the_gateway_voids_the_proof_it_held
+  - tatarus-extproc-server::inputs::an_unreachable_authority_lets_the_held_proof_age
   shows: '`check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy
     and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns
     identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide`
@@ -305,11 +323,30 @@ evidence:
     (the next call at the rate is refused `429` while the first still waits). Binding a constant
     instead of the peer thumbprint, asking with no selectors or without the workload selector, and
     ignoring the route rate each make a test fail.
+    The `tatarus-extproc-server serve` binary builds this deployment from files and serves nothing
+    until each has verified. It refuses trust roots that are not the pinned document (before any
+    version guard is opened), roots of another trust domain, a Registry older than one the node
+    accepted, an empty working-certificate set, an audit key that group or others can read or that
+    has a second name, a path that names a pipe or device (refused without waiting on it), a chain
+    that claims hardware custody for a key read from a file, and a chain
+    that certifies the key for another workload or pod than the node''s own certificate names, which
+    every write-ahead log replica would refuse. Until the revocation feed has verified a heartbeat
+    for the replica''s head, every call is refused: the feed applies a kill as the authority commits
+    it, an authority that refuses the node voids the proof the replica held, and an unreachable one
+    lets the held proof age through the freshness ladder. Over the wire the binary answers a
+    configured Envoy identity whose certificate names its pod, answers another workload
+    `PERMISSION_DENIED`, and turns away an Envoy certificate that names no pod at TLS. `SIGHUP`
+    reloads the trust roots, Registry and working certificates as one unit, the audit key and the
+    workload identity, which stays pinned to the SPIFFE ID it started with; a reload that fails
+    keeps what is in use. Removing any of these start-up or reload checks, the proof void, the pod
+    requirement, the node identity check or the identity pin makes a test fail.
 
     '
-  not_shown: 'A live Envoy consulting the server over the network, the service binary that loads the
-    signed Registry, trust roots and policy bundle from files, and CEL route rules (the deployment
-    passes a route the Registry names).
+  not_shown: 'A live Envoy consulting the server over the network, CEL route rules (the deployment passes a
+    route the Registry names), a Token Service client (`NoExchange` refuses every call that reaches
+    the exchange), a policy bundle changed while the binary runs (it takes effect at the next start,
+    because replacing the Engine would discard its in-memory budget ledger), and a write-ahead log
+    replica reached by the binary (its test makes no call that reaches the dispatch intent).
 
     '
 - requirement: MODE-076
@@ -346,6 +383,8 @@ evidence:
   - tatarus-extproc-server::ext_proc_contract::a_body_released_in_reply_to_trailers_is_withheld_and_recorded_so
   - tatarus-extproc-server::ext_proc_contract::a_full_duplex_streamed_body_is_refused_before_the_engine
   - tatarus-extproc-server::ext_proc_contract::an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway
+  - tatarus-extproc-server::inputs::a_bundle_proved_against_another_schema_is_refused_before_the_policy_guard_accepts_it
+  - tatarus-extproc-server::inputs::an_older_policy_bundle_is_refused_after_a_newer_one
   shows: '`process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8
     over `tatarus-pep`''s typestate transitions: request-path allow/deny/pause, dispatch-time revocation
     recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome
@@ -392,10 +431,16 @@ evidence:
     scripted: `NoExchange` refuses every call until the service exists. Five mutations (a tool error
     recorded committed, an unreadable 2xx recorded rejected, an unreadable body released, a refused
     call keeping its slot, the Engine seeing no scopes) each make a test fail.
+    The service binary builds the Engine''s `PolicyStore` from a platform bundle signed by two
+    reviewers, and only after the bundle verifies, was proved against the schema the Registry
+    generates, and its floor and team policies load strictly does the policy version guard and floor
+    record advance: a refused bundle leaves no version accepted, and a bundle older than one the
+    node ran is refused.
 
     '
   not_shown: 'A live Envoy `ext_proc` stream from a running Envoy, a Token Service client over the
-    wire (R1a-4), the service binary, the taint view (every call is evaluated with
+    wire (R1a-4), an `ext_proc` stream through the service binary (its test runs `Check` only),
+    the taint view (every call is evaluated with
     `TaintView::Unknown`, the most restrictive), approvals (a hold is refused), and the argument-zone
     index, which is empty. Whether Envoy sends a body the server puts on a request
     that came with none (`CONTINUE_AND_REPLACE` in reply to end-of-stream headers) is not exercised
@@ -2756,9 +2801,17 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::proofs_and_lint::schema_generation_captures_approved_tool_types_and_rejects_conflicts
+  - tatarus-extproc-server::inputs::a_bundle_proved_against_another_schema_is_refused_before_the_policy_guard_accepts_it
+  - tatarus-extproc-server::inputs::reload_refuses_a_registry_whose_tools_need_another_schema_and_takes_one_that_does_not
+  - tatarus-extproc-server::service_binary::the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm
   shows: '`generate_policy_schema_from_backends` synthesizes a strict Cedar `PolicySchema` from approved
     Registry tool `inputSchema` definitions, rejects conflicting cross-tool argument types, and causes
     policies referencing undeclared attributes to fail validation.
+    The processing server serves a platform bundle only when the schema it was proved against is the
+    one `generate_policy_schema` derives from the Registry being served, at start and at every trust
+    reload: a bundle proved against another schema is refused before the policy version guard
+    accepts it, and a Registry whose tools would change the schema is refused on `SIGHUP` while the
+    loaded trust stays in use.
 
     '
   not_shown: 'End-to-end controller build pipeline invoking `generate_policy_schema` on Registry updates.

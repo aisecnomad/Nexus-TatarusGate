@@ -11,10 +11,11 @@ use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
     ActionClass, BackendName, DataZone, Effect, KeyCustody, ManualClock, Namespace, PersonId,
     PodUid, ResourceUri, RouteId, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain,
-    TrustTier,
+    TrustTier, UnixMillis,
 };
+use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
+    AccessPolicy, KeyManager, PublicKey, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
     SoftwareKeyStore, sha256,
 };
 use tatarus_devpki::DevCa;
@@ -23,9 +24,12 @@ use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
 use tatarus_extproc_server::deployment::{Deployment, DeploymentConfig, TrustState};
 use tatarus_mcp::Implementation;
+use tatarus_pap::bundle::SignPlatformRequest;
+use tatarus_pap::{TeamBundleEntry, TeamInventory, generate_policy_schema, sign_platform_bundle};
 use tatarus_pep::{Port, PortFailure};
 use tatarus_policy::{
-    ANNOTATION_SEMANTICS, BundleSource, BundleVersion, PlatformFloor, PolicyStore, TeamPolicy,
+    ANNOTATION_SEMANTICS, BundleSource, BundleVersion, PlatformFloor, PolicySchema, PolicyStore,
+    TeamPolicy,
 };
 use tatarus_registry::pin::pin_tool_definition;
 use tatarus_registry::{
@@ -40,7 +44,9 @@ use tatarus_token_service::{
     RevocationSet, RootMintRequest, SignedEntryCatalog, TokenService, sign_minimal_entry_catalog,
 };
 use tatarus_trust::{
-    Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard,
+    CertificateRequest, NodeCertificateRequest, NodeChain, Role, TRUST_ROOTS_SCHEMA, TrustRoot,
+    TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard, WorkingKeyClass,
+    issue_key_certificate, issue_node_certificate,
 };
 use tempfile::TempDir;
 
@@ -63,6 +69,38 @@ pub const SESSION: &str = "sess-0001";
 pub const PROTOCOL: &str = "2025-11-25";
 const ENTRY_SEED: [u8; 32] = [21; 32];
 const FRESHNESS_SEED: [u8; 32] = [22; 32];
+
+/// The platform floor of the deployment's policy: no financial transaction.
+pub const FLOOR_POLICY: &str = r#"
+@id("platform.floor-no-financial-transactions")
+forbid (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    resource.classes.contains("financial_transaction")
+};
+"#;
+
+/// The finance team's policy: internal-record tools, to a caller whose
+/// credential carries the agent's own scope. It names its own namespace on
+/// both axes, as the signer's confinement proof requires of a team rule.
+pub const TEAM_POLICY: &str = r#"
+@id("finance.team-permit-records")
+permit (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    principal.namespace == "finance" &&
+    resource.namespace == "finance" &&
+    context.scope.contains("a2a:invoke") &&
+    resource.classes.contains("internal_record") &&
+    resource.name != "delete_record"
+};
+"#;
 
 pub fn agent() -> SpiffeId {
     spiffe("finance", AGENT_NAME)
@@ -149,10 +187,20 @@ impl TokenExchangePort for StubExchange {
 }
 
 fn definition(name: &str) -> Value {
-    let mut id = Object::new();
-    id.insert("type", Value::from("string")).unwrap();
+    definition_with(name, &[])
+}
+
+/// A tool definition whose input is `id` and each of `extra`, an argument
+/// name and its JSON Schema type.
+fn definition_with(name: &str, extra: &[(&str, &str)]) -> Value {
     let mut properties = Object::new();
-    properties.insert("id", Value::Object(id)).unwrap();
+    for (argument, json_type) in std::iter::once(&("id", "string")).chain(extra) {
+        let mut property = Object::new();
+        property.insert("type", Value::from(*json_type)).unwrap();
+        properties
+            .insert(*argument, Value::Object(property))
+            .unwrap();
+    }
     let mut schema = Object::new();
     schema.insert("type", Value::from("object")).unwrap();
     schema
@@ -173,12 +221,38 @@ fn definition(name: &str) -> Value {
     Value::Object(object)
 }
 
-fn tool(name: &str, scope_name: &str, effect: Effect) -> ToolEntry {
+pub fn tool(name: &str, scope_name: &str, effect: Effect) -> ToolEntry {
     tool_in_class(name, scope_name, effect, ActionClass::InternalRecord)
 }
 
+/// A tool whose input carries `argument`, a string, beside `id`: a Registry
+/// with it generates a wider Cedar schema than one without.
+pub fn tool_with_argument(
+    name: &str,
+    scope_name: &str,
+    effect: Effect,
+    argument: &str,
+) -> ToolEntry {
+    entry(
+        name,
+        definition_with(name, &[(argument, "string")]),
+        scope_name,
+        effect,
+        ActionClass::InternalRecord,
+    )
+}
+
 fn tool_in_class(name: &str, scope_name: &str, effect: Effect, class: ActionClass) -> ToolEntry {
-    let definition = definition(name);
+    entry(name, definition(name), scope_name, effect, class)
+}
+
+fn entry(
+    name: &str,
+    definition: Value,
+    scope_name: &str,
+    effect: Effect,
+    class: ActionClass,
+) -> ToolEntry {
     let pin = pin_tool_definition(&definition).unwrap();
     ToolEntry::new(
         tatarus_core::ToolName::parse(name).unwrap(),
@@ -198,6 +272,8 @@ fn tool_in_class(name: &str, scope_name: &str, effect: Effect, class: ActionClas
 pub struct World {
     _dir: TempDir,
     pub roots: TrustRoots,
+    /// The trust-roots document the roots were loaded from.
+    pub roots_bytes: Vec<u8>,
     pub km: SoftwareKeyStore,
     pub reviewer_a: SigningKey,
     pub reviewer_b: SigningKey,
@@ -250,7 +326,8 @@ impl World {
         let signer = |key: &SigningKey, id: &str| TrustSigner {
             subject: PersonId::parse(id).unwrap(),
             key: key.public_key(),
-            roles: BTreeSet::from([Role::RegistryReviewer]),
+            // The reviewers sign the Registry and the policy bundle.
+            roles: BTreeSet::from([Role::RegistryReviewer, Role::PolicySigner]),
             not_after: NOW.plus(days_100),
         };
         let doc = TrustRootsDocument {
@@ -264,8 +341,8 @@ impl World {
                 signer(&reviewer_b, "person:7f3a9c02"),
             ],
         };
-        let bytes = canonical_bytes_of(&doc).unwrap();
-        let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
+        let roots_bytes = canonical_bytes_of(&doc).unwrap();
+        let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
 
         // The Token Service with its signed entry catalog.
         let catalog = {
@@ -367,6 +444,7 @@ impl World {
         Self {
             _dir: dir,
             roots,
+            roots_bytes,
             km,
             reviewer_a,
             reviewer_b,
@@ -387,7 +465,7 @@ impl World {
         }
     }
 
-    fn registry_file(&self, rate: Option<u32>) -> RegistryFile {
+    pub fn registry_file(&self, rate: Option<u32>) -> RegistryFile {
         let finance = Namespace::parse("finance").unwrap();
         let mut backend = BackendEntry::new(
             BackendName::parse(CONNECTOR_NAME).unwrap(),
@@ -468,17 +546,7 @@ impl World {
             annotation_semantics: ANNOTATION_SEMANTICS,
             version: BundleVersion(1),
             schema: &schema,
-            policies: r#"
-@id("platform.floor-no-financial-transactions")
-forbid (
-    principal is Tatarus::Agent,
-    action == Tatarus::Action::"tools/call",
-    resource is Tatarus::Tool
-)
-when {
-    resource.classes.contains("financial_transaction")
-};
-"#,
+            policies: FLOOR_POLICY,
         })
         .unwrap();
         let team = TeamPolicy::load(
@@ -487,23 +555,114 @@ when {
                 annotation_semantics: ANNOTATION_SEMANTICS,
                 version: BundleVersion(1),
                 schema: &schema,
-                policies: r#"
-@id("finance.team-permit-records")
-permit (
-    principal is Tatarus::Agent,
-    action == Tatarus::Action::"tools/call",
-    resource is Tatarus::Tool
-)
-when {
-    context.scope.contains("a2a:invoke") &&
-    resource.classes.contains("internal_record") &&
-    resource.name != "delete_record"
-};
-"#,
+                policies: TEAM_POLICY,
             },
         )
         .unwrap();
         PolicyStore::new(domain(), floor, [team]).unwrap()
+    }
+
+    /// The Registry file at `version`.
+    pub fn registry_file_at(&self, version: u64) -> RegistryFile {
+        let mut file = self.registry_file(None);
+        file.version = version;
+        file
+    }
+
+    /// The Registry file at `version`, with one more tool behind the
+    /// connector. The tool takes an argument no other tool takes, so the
+    /// Cedar schema the file generates is another: a tool with only the
+    /// shared `id` argument would leave it as it is.
+    pub fn registry_file_with_more_tools(&self, version: u64) -> RegistryFile {
+        let mut file = self.registry_file_at(version);
+        file.backends
+            .first_mut()
+            .unwrap()
+            .tools
+            .push(tool_with_argument(
+                "archive_record",
+                "records:write",
+                Effect::Additive,
+                "reason",
+            ));
+        file
+    }
+
+    /// The Cedar schema `file` generates, through the loaded Registry.
+    pub fn schema_of(&self, file: &RegistryFile) -> PolicySchema {
+        let dir = TempDir::new().unwrap();
+        let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
+        let registry =
+            Registry::load(&self.signed_registry(file), &self.roots, &guard, NOW).unwrap();
+        generate_policy_schema(&registry).unwrap()
+    }
+
+    /// `file` signed by both reviewers: the bytes of its envelope, as a
+    /// Registry file on disk holds them.
+    pub fn signed_registry(&self, file: &RegistryFile) -> Vec<u8> {
+        let signers: [&dyn Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
+        canonical_bytes_of(&sign_registry(file, &signers).unwrap()).unwrap()
+    }
+
+    /// The platform policy bundle of `version`: the floor and the finance
+    /// team, proved against `schema` and signed by both reviewers.
+    pub fn policy_bundle(&self, schema: &PolicySchema, version: u64) -> Envelope {
+        let signers: [&dyn Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
+        let (envelope, _report, _signers) = sign_platform_bundle(SignPlatformRequest {
+            trust_domain: domain(),
+            version: BundleVersion(version),
+            schema,
+            floor_cedar: FLOOR_POLICY.to_owned(),
+            teams: vec![TeamBundleEntry {
+                namespace: Namespace::parse("finance").unwrap(),
+                cedar: TEAM_POLICY.to_owned(),
+            }],
+            previous_floor: None,
+            floor_exceptions: Vec::new(),
+            inventory: &TeamInventory::default(),
+            recorded_corpus: &[],
+            roots: &self.roots,
+            signers: &signers,
+            as_of: NOW,
+        })
+        .unwrap();
+        envelope
+    }
+
+    /// A chain that certifies `key` as the audit key of `subject`, from the
+    /// deployment's enrolment root, valid for some hours around `at`.
+    pub fn node_chain(&self, subject: &SpiffeId, key: PublicKey, at: UnixMillis) -> NodeChain {
+        let hour = Duration::from_secs(60 * 60);
+        let enrolment_id = spiffe("tatarus-system", "enrolment");
+        let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let enrolment_certificate = issue_key_certificate(
+            &self.km,
+            RootKeyClass::Enrolment,
+            &enrolment_id,
+            CertificateRequest {
+                class: WorkingKeyClass::EnrolmentSigning,
+                key: enrolment_key.public_key(),
+                subject: enrolment_id.clone(),
+                pod_uid: None,
+                issued_at: at.minus(hour.saturating_mul(2)),
+                not_before: at.minus(hour.saturating_mul(2)),
+                not_after: at.plus(hour.saturating_mul(10)),
+            },
+        )
+        .unwrap();
+        issue_node_certificate(
+            &enrolment_key,
+            &enrolment_certificate,
+            NodeCertificateRequest {
+                key,
+                subject: subject.clone(),
+                pod_uid: None,
+                issued_at: at.minus(hour),
+                not_before: at.minus(hour),
+                not_after: at.plus(hour.saturating_mul(9)),
+            },
+        )
+        .unwrap()
     }
 
     pub fn engine(registry: &Registry) -> DecisionEngine {
