@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import hashlib
 import hmac
@@ -23,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from tatarusgate import evidence, lab
 from tatarusgate.gateway import Node, Server
 from tatarusgate.backend import CatalogServer
-from tatarusgate.identity import AUDIENCE, SERVICE_SUBJECT
+from tatarusgate.identity import AUDIENCE, SERVICE_SUBJECT, low_s
 from tatarusgate.policy import Policy
 from tatarusgate.protocol import MAX_BODY, TOOL, Refusal, admission_pin, descriptor_pin, digest, parse
 
@@ -173,12 +174,24 @@ class Gateway(unittest.TestCase):
                        {"client_id": None}, {"act": {"sub": "unregistered"}}, {"pod_uid": "other"},
                        {"hops_left": True}, {"exp": str(claims["exp"])}):
             with self.subTest(change=change):
-                token = jwt.encode({**claims, **change}, (self.client / "issuer.key").read_bytes(),
-                                   algorithm="ES256", headers=jwt.get_unverified_header(original))
+                # Signed as the issuer signs, so that each change is refused
+                # for itself and not for the spelling of its signature.
+                token = low_s(jwt.encode({**claims, **change}, (self.client / "issuer.key").read_bytes(),
+                                         algorithm="ES256", headers=jwt.get_unverified_header(original)))
                 self.assertEqual(self.post(token=token)[0], 401)
-        for token in ("", "a.b.c", jwt.encode(claims, (self.client / "issuer.key").read_bytes(),
-                                             algorithm="ES256")):
+        for token in ("", "a.b.c", low_s(jwt.encode(claims, (self.client / "issuer.key").read_bytes(),
+                                                    algorithm="ES256"))):
             self.assertEqual(self.post(token=token)[0], 401)
+        # The other spelling of the accepted token's signature: valid under the
+        # issuer's key, but not the text the issuer wrote.
+        signing_input, signature = original.rsplit(".", 1)
+        raw = bytearray(base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4)))
+        order = int("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16)
+        raw[32:] = (order - int.from_bytes(raw[32:], "big")).to_bytes(32, "big")
+        twin = signing_input + "." + base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode("ascii")
+        self.assertNotEqual(twin, original)
+        self.assertEqual(self.post(token=original)[0], 200)
+        self.assertEqual(self.post(token=twin)[0], 401)
 
     def test_cedar_layers(self):
         self.assertEqual(self.post(token=lab.issue(self.client, self.txn, scope="other"))[1],
@@ -592,8 +605,8 @@ class Gateway(unittest.TestCase):
         )
         for change in non_v4_cases:
             with self.subTest(change=change):
-                token = jwt.encode({**claims, **change}, (self.client / "issuer.key").read_bytes(),
-                                   algorithm="ES256", headers=jwt.get_unverified_header(original))
+                token = low_s(jwt.encode({**claims, **change}, (self.client / "issuer.key").read_bytes(),
+                                         algorithm="ES256", headers=jwt.get_unverified_header(original)))
                 self.assertEqual(self.post(token=token)[0], 401)
 
 

@@ -26,10 +26,43 @@ _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _JTI = re.compile(_UUID)
 _TXN = re.compile("del-" + _UUID)
 _USER_SUBJECT = re.compile(r"usr_[0-9a-f]{16}")
+_B64URL = re.compile("[A-Za-z0-9_-]*")
+# The order of the P-256 base point. An ECDSA signature (r, s) has a twin
+# (r, n - s) that verifies under the same key; s is "low" when it is at most
+# (n - 1) / 2, and exactly one of the two values is.
+_P256_ORDER = int("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16)
+_P256_HALF_ORDER = (_P256_ORDER - 1) // 2
 
 
 def thumbprint(der):
     return base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+
+
+def _unb64url(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def is_low_s(signature: bytes) -> bool:
+    """Whether a raw 64-byte ES256 signature carries the lower of its two values of s."""
+    return len(signature) == 64 and int.from_bytes(signature[32:], "big") <= _P256_HALF_ORDER
+
+
+def low_s(token: str) -> str:
+    """The low-S spelling of a compact ES256 JWS.
+
+    Every issuer here writes this spelling after ``jwt.encode`` and
+    :func:`authenticate` takes only this spelling, as the Rust Token Service
+    does (known limit C1), so a token has one text: nobody who holds a token
+    can write a second one that a reader of the product's tokens accepts.
+    """
+    signing_input, signature = token.rsplit(".", 1)
+    raw = bytearray(_unb64url(signature))
+    if len(raw) != 64:
+        raise ValueError("not a raw ES256 signature")
+    s = int.from_bytes(raw[32:], "big")
+    if s > _P256_HALF_ORDER:
+        raw[32:] = (_P256_ORDER - s).to_bytes(32, "big")
+    return signing_input + "." + base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode("ascii")
 
 
 def is_canonical_txn(value: object) -> bool:
@@ -51,13 +84,25 @@ def authenticate(authorization, der, issuer_key, *, leaf=False):
         scheme, token = authorization.split(" ", 1)
         if scheme.lower() != "bearer" or len(token) > 8192:
             raise ValueError()
-        header_part, claims_part, _ = token.split(".")
+        header_part, claims_part, signature_part = token.split(".")
         for part in (header_part, claims_part):
             if not re.fullmatch("[A-Za-z0-9_-]+", part):
                 raise ValueError()
-            parse(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+            parse(_unb64url(part))
         header = jwt.get_unverified_header(token)
         if header != {"typ": "at+jwt", "alg": "ES256", "kid": kid}:
+            raise ValueError()
+        # Only the text the issuer writes (``low_s``): the canonical base64url
+        # of the low-S signature. Python's decoder ignores the unused bits of
+        # the last character, so sixteen texts decode to one signature, and the
+        # other spelling of s verifies too; taking either would give every
+        # token more than one text.
+        if not _B64URL.fullmatch(signature_part):
+            raise ValueError()
+        signature = _unb64url(signature_part)
+        if base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii") != signature_part:
+            raise ValueError()
+        if not is_low_s(signature):
             raise ValueError()
         claims = jwt.decode(token, issuer_key, algorithms=["ES256"], issuer=issuer,
                             audience=audience, options={"require": REQUIRED, "strict_aud": True})

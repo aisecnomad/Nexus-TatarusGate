@@ -922,7 +922,7 @@ fn compact(vector: &Value) -> String {
 /// `verify` accepts it. The corpus expects 401 for it because the client is
 /// not registered, and that check is the resource's, after `verify`; this
 /// crate does not make it.
-const CORPUS: [(&str, u16, Result<(), TokenError>); 19] = [
+const CORPUS: [(&str, u16, Result<(), TokenError>); 20] = [
     ("valid-es256-opaque-subject", 200, Ok(())),
     (
         "missing-client-id",
@@ -965,6 +965,9 @@ const CORPUS: [(&str, u16, Result<(), TokenError>); 19] = [
     ("wrong-pod-uid", 401, Ok(())),
     ("alg-none", 401, Err(TokenError::Malformed)),
     ("hs256-alg-confusion", 401, Err(TokenError::Signature)),
+    // The valid token's bytes with the high-S spelling of its signature. The
+    // issuer never writes it (`sign_compact` normalises), so the reader refuses it.
+    ("high-s-spelling", 401, Err(TokenError::Signature)),
 ];
 
 #[test]

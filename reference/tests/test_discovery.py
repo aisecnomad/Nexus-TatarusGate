@@ -17,7 +17,7 @@ import jwt
 from tatarusgate import evidence, lab
 from tatarusgate.backend import CatalogServer
 from tatarusgate.gateway import Server
-from tatarusgate.identity import AUDIENCE, ISSUER, LEAF_AUDIENCE, LEAF_ISSUER, authenticate
+from tatarusgate.identity import AUDIENCE, ISSUER, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, low_s
 from tatarusgate.policy import Policy
 from tatarusgate.protocol import MAX_BODY, VERSION
 
@@ -203,8 +203,8 @@ class Discovery(unittest.TestCase):
         claims = jwt.decode(leaf, self.backend.issuer, algorithms=["ES256"], audience=LEAF_AUDIENCE)
         for scope, error in (("different", "insufficient_scope"), ("catalog:read extra", "leaf_scope_mismatch")):
             with self.subTest(scope=scope):
-                token = jwt.encode(dict(claims, scope=scope), self.server.node.egress.signer, algorithm="ES256",
-                                   headers=jwt.get_unverified_header(leaf))
+                token = low_s(jwt.encode(dict(claims, scope=scope), self.server.node.egress.signer,
+                                         algorithm="ES256", headers=jwt.get_unverified_header(leaf)))
                 status, headers, body = self.oauth_request(LEAF_AUDIENCE, self.backend.server_port,
                     self.node / "egress", "POST", headers={"Authorization": "Bearer " + token})
                 self.assertEqual((status, json.loads(body)["error"]), (403, error))
