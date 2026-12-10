@@ -3,10 +3,20 @@
 Status: **Proposed.** Recorded from vote V12 on the
 [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1) for issue
 [#240](https://github.com/aisecnomad/Nexus-TatarusGate/issues/240). The one vote cast accepted it
-as a proposed record; the maintainer accepts or rejects it, and its merge is not that acceptance.
-Builds on [0012](0012-human-approval.md) and depends on the approval claim of issue
+as a proposed record. On 10 December 2026 the maintainer decided the three questions the first draft
+left open, as recorded on the ledger in
+[7592612327](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592612327)
+and [7592653967](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592653967):
+a route that declares no profile is `highest`, an additive write that cannot practically be undone is
+irreversible under it, and a revocation check ordered with the backend's commit is a fourth required
+commitment. This text carries those decisions. The maintainer accepts or rejects the record; its
+merge is not that acceptance. Builds on [0012](0012-human-approval.md) and depends on the approval
+claim of issue
 [#245](https://github.com/aisecnomad/Nexus-TatarusGate/issues/245) (the Token Service redeems the
-ticket and the token carries `H`). Nothing in this record is built.
+ticket and the token carries `H`) and on the backend revocation check of issue
+[#241](https://github.com/aisecnomad/Nexus-TatarusGate/issues/241)
+([PR #261](https://github.com/aisecnomad/Nexus-TatarusGate/pull/261)).
+Nothing in this record is built.
 
 ## Context
 
@@ -37,25 +47,39 @@ The design already reaches toward a commit-time check, and stops short of requir
 
 The question is a product one: does the platform support a backend that cannot check anything at
 commit for irreversible operations, or not? The architecture leaves it implicit. This record makes it
-explicit for one profile and leaves the default alone.
+explicit, and by the maintainer's decision the stronger answer is the default: a route that says
+nothing is held to it.
 
 ## Decision
 
-1. **An assurance profile is a property of a route.** `RouteEntry` gains an optional member
-   `assurance_profile` with the values `standard` and `highest`. A route that records none is
-   `standard`. This is the one place the Registry's "not recorded reads as the most dangerous value"
-   rule is not followed, deliberately: the profile is a tenant's choice of how much it demands of its
-   backends, not a reading of a tool's risk, and reading every undeclared route as `highest` would make
-   every signed file in existence invalid at once. The maintainer may decide otherwise; the choice is
-   recorded here so that it is a choice.
+1. **An assurance profile is a property of a route, and `highest` is the default.** `RouteEntry`
+   gains an optional member `assurance_profile` with the values `standard` and `highest`. A route
+   that records none is `highest`, by the Registry's rule that a value not recorded reads as the most
+   dangerous one. A route is `standard` only where a file the reviewers sign declares it, and on such
+   a route a compromised Token Service stays "detected, not contained" for the irreversible tools
+   behind it. The first draft made `standard` the default so that no signed file would change; the
+   maintainer chose the default that fails closed, with every signed file migrated explicitly
+   (Decision 7).
 
-2. **An irreversible tool** is one whose effect is `destructive` or whose action classes include
-   `financial_transaction`, as the Registry records them (an unrecorded effect is destructive, as
-   today). An additive write is not irreversible for this record.
+2. **An irreversible tool** is one of these, as the Registry records it:
+   - its effect is `destructive` (an unrecorded effect is destructive, as today);
+   - its action classes include `financial_transaction` (a tool with no recorded classes is in
+     every high-impact class, as today);
+   - its effect is `additive` and its real-world effect cannot practically be undone: its action
+     classes include `external_sink`, because what reached a third party (an e-mail, a message, a
+     webhook, an upload) is not recalled by a later call, or its entry names no `undo_tool`, a tool of
+     the same backend that the reviewers accepted as undoing the effect. That an effect can be undone
+     is stated, never implied, as with a preview.
 
-3. **Under `highest`, an irreversible tool is grantable only at a backend that authorizes the commit
-   for itself.** `BackendEntry` gains an optional member `commit_authorization` with three required
-   booleans, each stating what the reviewers verified about the backend:
+   The third kind is the maintainer's decision; the first draft counted no additive write. The
+   classification matters only under `highest`: on a route declared `standard` this record refuses
+   nothing.
+
+3. **Under `highest`, an irreversible tool is grantable only at a backend that keeps four
+   commitments at its commit, each proven.** `BackendEntry` gains an optional member
+   `commit_authorization` with three required booleans, each stating what the reviewers verified about
+   the backend, and the digest of the report that proves them; the fourth commitment is the member
+   issue #241 adds:
    - `verifies_approval`: the backend verifies the sender-bound token and, separately, the *approval*
      carried with the call, not one signature of it. `tatarus-approval::verify_assertion` verifies a
      single assertion; the quorum, the approvers' eligibility, the exclusions and the distinct-person
@@ -75,12 +99,23 @@ explicit for one profile and leaves the default alone.
    - `records_operation`: the backend records the operation identifier atomically with the effect,
      so a second call under the same operation is a no-op and reconciliation can match effect to
      intent.
+   - The revocation check ordered with the commit: `BackendEntry::revocation_check` recorded as
+     `ordered_with_commit` ([PR #261](https://github.com/aisecnomad/Nexus-TatarusGate/pull/261)).
+     The backend refuses to commit a call whose identity was revoked before the commit, whatever the
+     gateway saw when it dispatched, so a kill reaches work the backend accepted and has not yet done.
+     One member records it, and this record adds no second one. PR #261 reports a missing ordered
+     check as a lint, for a tool whose effect may not outlive a kill; under `highest` it is part of
+     the validation rule below, because a declaration and a lint alone do not stop a commit.
+   - `conformance_report`: the SHA-256 digest of the report that shows the backend passing the cases
+     of Decision 6. The reviewers read the report before they record the commitments.
 
    Validation of the Registry file (`crates/tatarus-registry/src/rules.rs`) refuses a file in which an
-   agent's grant reaches an irreversible tool of a backend that lacks `commit_authorization` with all
-   three true, through any route whose profile is `highest`. The error is a `ValidationError`, not a
-   lint: such a file is not signed. A backend that cannot do this stays supported for every other tool,
-   on every profile, and for its irreversible tools on `standard` routes.
+   agent's grant reaches an irreversible tool, through a route whose profile is `highest` (declared or
+   by default), at a backend that lacks any of the four: `commit_authorization` with all three
+   booleans true, and `revocation_check` ordered with the commit. The error is a `ValidationError`, not
+   a lint: from the second step of Decision 7, such a file is neither signed nor loaded. A backend that
+   cannot keep the commitments stays supported for every other tool, on every profile, and for its
+   irreversible tools on routes declared `standard`.
 
 4. **The call carries what the backend needs.** Under `highest`, the dispatched request carries in
    `_meta.tatarus.approval` the approval ticket's subject and, for each assertion, the raw assertion
@@ -101,48 +136,109 @@ explicit for one profile and leaves the default alone.
 
 5. **Specification text changes with the record.** "Preview and change control" states the refusal
    under `highest` where today it states the warning. The compromise table's Token Service row states
-   that under `highest` a compromised Token Service alone cannot cause an irreversible effect, and that
-   on `standard` it remains "detected, not contained". `THR-126`'s verification names the backend-side
-   check.
+   that under `highest`, the default, a compromised Token Service alone cannot cause an irreversible
+   effect, and that on a route declared `standard` it remains "detected, not contained". "Measuring
+   the kill" states that under `highest` a kill reaches an irreversible call up to the backend's
+   commit. `THR-126`'s verification names the backend-side check.
+
+6. **A commitment is proven, not declared.** The reviewers record the four commitments only after
+   the backend has refused each of these calls, and they record the report's digest in
+   `conformance_report`:
+   - for `verifies_approval`: one valid assertion of a two-person approval; an assertion by a signer
+     the Registry does not hold as eligible for the rule; a subject past its `expires_at`; an `H` that
+     is not the digest of the request to be executed; an operation identifier the backend has already
+     recorded;
+   - for `checks_version`: a commit whose `expectedPreviewDigest` no longer matches the resource;
+   - for `records_operation`: a second call under an operation identifier already committed, which
+     must have no second effect;
+   - for the ordered revocation check: a call whose caller is revoked after the gateway dispatched it
+     and before the backend commits.
+
+   The cases join the conformance suite (`conformance/`), so a backend's author runs the calls the
+   reviewers will run.
+
+7. **The migration fails closed, in two steps.** The Registry loader runs every validation rule
+   (`Registry::load`, step 5). If the rule were an error in the same release that changes the default,
+   an unmigrated file would be refused at load, and a gateway would stop serving its reads along with
+   its irreversible writes. The maintainer's decision denies the irreversible writes, so the rule
+   arrives in two steps:
+   - **First step.** A route that declares no profile reads as `highest`. The Engine and every
+     enforcement point refuse an irreversible tool on a `highest` route at a backend that lacks any of
+     the four commitments, before a credential is minted for the call. Irreversible writes are denied
+     from this release on, and every other call continues. The Registry lint names each grant the
+     rule will refuse, with its route, its tool and the missing commitment, so the reviewers get the
+     migration list from the files they sign.
+   - **Second step.** The rule becomes a `ValidationError`, and a file that still carries a refused
+     grant is neither signed nor loaded.
+
+   Between the two steps the reviewers migrate each listed grant explicitly in a signed file. They
+   record the backend's four commitments on a passing report, declare the route `standard` and accept
+   "detected, not contained" for it, or remove the grant. Nothing is migrated by default.
 
 ## What changes if accepted
 
-- `tatarus-registry`: `RouteEntry::assurance_profile`, `BackendEntry::commit_authorization`, one
-  validation rule, builders, tests with a signed fixture that fails and one that passes.
+- `tatarus-registry`: `RouteEntry::assurance_profile` (unrecorded reads as `highest`),
+  `BackendEntry::commit_authorization` (three booleans and the report digest), `ToolEntry::undo_tool`
+  (it must name a write tool of the same backend), the validation rule over the four commitments with
+  PR #261's `revocation_check`, the migration lint of Decision 7's first step, builders, and for each
+  commitment a signed fixture that fails and one that passes.
 - `tatarus-approval`: a stateless verifier that takes a subject, the assertions with their challenge
   identifiers, `&Registry`, an `ExclusionContext` and `now`, rebuilds the rules the operation requires,
   and returns the verified approval or an error; `Ticket::redeem_at_mint` and `verify_for_engine` are
   made to call the same code so the three verifiers cannot drift.
 - `tatarus-token-service` (`OAuthResourceServer`) or a new `tatarus-backend-auth` crate: the verifier a
-  backend links, which calls that function and adds the clock check and the operation record.
-- `tatarus-engine` and the enforcement points: refuse a dispatch of an irreversible tool on a `highest`
-  route whose Registry entry does not carry the authorization (defence in depth behind validation), and
-  attach the approval evidence to the call.
-- `docs/spec/architecture.md` at the two places above; `THR-126` evidence; the conformance suite's
-  decision vectors for the refusal.
-- Every Registry file in the repository's tests that grants an irreversible tool at a backend without
-  the authorization, through a `highest` route, fails validation and is updated. Today no file declares
-  a route `highest`, so the first such file is written with the rule.
+  backend links, which calls that function and adds the clock check and the operation record, and the
+  revocation check a backend makes inside its commit.
+- `tatarus-engine` and the enforcement points: from Decision 7's first step, refuse a dispatch of an
+  irreversible tool on a `highest` route at a backend that lacks any of the four commitments (defence
+  in depth behind validation once the second step lands), and attach the approval evidence to the
+  call.
+- `conformance/`: the backend cases of Decision 6, and decision vectors for the refusal.
+- `docs/spec/architecture.md` at the three places above, and `THR-126` evidence.
+- Every Registry file in the repository's tests reads as `highest` once the default changes. Each one
+  that grants an irreversible tool at a backend without the four commitments (now including every
+  `external_sink` write and every additive tool with no undo tool) is migrated in the first step. A
+  test about something else declares its route `standard`, and the fixtures for this record carry the
+  commitments.
 
 ## Consequences
 
-- The threat model's weakest row is bounded for the operations where it matters, by a check the
-  attacker in that row cannot pass. This is the only item of the vote that changes what a compromised
-  Token Service can do.
+- The threat model's weakest row is bounded, by default, for the operations where it matters, by a
+  check the attacker in that row cannot pass. This is the only item of the vote that changes what a
+  compromised Token Service can do.
 - The cost falls on backend authors: a verifier library to link, a Registry lookup for approver keys,
-  and an atomic write that records the operation. A backend that will not pay it keeps its irreversible
-  tools off `highest` routes.
-- The platform gives up nothing on `standard` routes. Deployers who want the stronger property have to
-  ask for it, route by route, and the Registry shows where it is in force.
+  an atomic write that records the operation, and a revocation check ordered with the commit. It also
+  falls on every deployment: each signed Registry is migrated, and until a backend's commitments are
+  proven, its irreversible tools are refused on routes that declare no profile.
+- The weaker property is asked for, route by route, in a signed file, and the Registry shows every
+  route where it is in force. On such a route an irreversible effect is detected, not contained.
+- Some backends of additive writes to third parties cannot keep the commitments: a backend that sends
+  an e-mail cannot record the operation atomically with the recipient's copy. Their tools are refused
+  under `highest` and move to routes declared `standard`, where the Registry says what is not
+  contained.
+
+## Decided
+
+The maintainer decided the first draft's three open questions on 10 December 2026, as recorded on
+the ledger in
+[7592612327](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592612327)
+and [7592653967](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592653967):
+
+1. A route that declares no profile is `highest`, not `standard`. Signed files are migrated
+   explicitly, and irreversible writes are denied until the backend's commit-time approval,
+   approved-version and atomic operation-identifier checks are proven (Decisions 1, 6 and 7).
+2. Under `highest`, an additive write whose real-world effect cannot practically be undone is
+   irreversible (Decision 2).
+3. Under `highest`, such an effect needs a revocation check ordered with the backend's commit, a
+   fourth required commitment. Issue #241's declaration and lint alone do not satisfy it
+   (Decision 3).
 
 ## Open questions for the maintainer
 
-1. Is the default of an undeclared route `standard` (this record) or `highest` (the house rule, at the
-   cost of every existing file)?
-2. Does an additive write that cannot be undone in practice (sending an email, posting a message to a
-   third party) count as irreversible? This record says no and relies on the `external_sink` class and
-   taint for those; the maintainer may widen the definition.
-3. Does the ordered revocation check of issue
-   [#241](https://github.com/aisecnomad/Nexus-TatarusGate/issues/241) (`revocation_check:
-   ordered_with_commit`) become a fourth required boolean under `highest`? This record keeps them
-   separate: one is about authorization, the other about a kill.
+1. Does a route declared `standard` remain available for irreversible tools? This record keeps it:
+   the decision is about the default, and without it a backend that cannot keep the commitments could
+   not offer its irreversible tools at all.
+2. When are a backend's commitments proven again: at each scheduled review (`BackendEntry::review`),
+   at each new release of the backend, or both?
+3. How long is the window between the two steps of Decision 7: one release, or until a date the
+   maintainer sets?
