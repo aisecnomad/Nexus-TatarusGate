@@ -9,7 +9,7 @@ fix the page.
 **Current workspace snapshot (`main@202b2b2`, pinned Rust `1.100.0` via
 `rust-toolchain.toml`, MSRV `1.97.0`):**
 
-- **38 Rust crates** under `crates/` (expanded from the original 11 foundation
+- **39 Rust crates** under `crates/` (expanded from the original 11 foundation
   crates across Phases 0–2 and early Phases 3a/3b), passing **`2,549`** tests
   (`0` failed, `7` ignored) across `170` test and doctest suites via
   `cargo test --workspace --locked`.
@@ -210,12 +210,12 @@ named component on `main`.
 
 Each crate is implemented against its specification/ADR contract and reviewed
 with adversarial negative tests; unfixed findings remain recorded in
-[known limits](known-limits.md). The workspace on `main@202b2b2` contains **38
-Rust crates** under `crates/` (grouped below), plus the Go stdlib off-path
+[known limits](known-limits.md). The workspace contains **39
+Rust crates** under `crates/` (grouped below; 38 at `main@202b2b2`), plus the Go stdlib off-path
 reconciler under `controller/` and the Python reference gateway under
 `reference/`:
 
-| Group | Crates on `main` (`38` total) | Reference Ledger |
+| Group | Crates on `main` (`39` total) | Reference Ledger |
 | --- | --- | --- |
 | **Foundation kernel (`11`)** | `tatarus-core`, `tatarus-canon`, `tatarus-crypto`, `tatarus-trust`, `tatarus-net`, `tatarus-devpki`, `tatarus-policy`, `tatarus-schema`, `tatarus-mcp`, `tatarus-wal`, `tatarus-registry` | Original foundation kernel (historically 1,688 tests at `6a14391`) |
 | **Phase 0 revocation & CLI (`4`)** | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarusctl` | [Phase 0](../phase-0.md) |
@@ -223,7 +223,9 @@ reconciler under `controller/` and the Python reference gateway under
 | **Phase 2 policy, Envoy, egress, adapters & global revocation (`9`)** | `tatarus-engine`, `tatarus-pap`, `tatarus-pep`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global` | [Phase 2](../phase-2.md) |
 | **Phase 3a / 3b kernels (`2`)** | `tatarus-approval` (WebAuthn/lanes/rotas kernel), `tatarus-inspection` (deterministic zones, spotlighting, PII/secrets/injection/MNPI scanners, risk router, streaming hold-back) | [Roadmap](../roadmap.md) |
 
-*(Count check: `11 + 4 + 12 + 9 + 2 = 38` crates matching `crates/*` in `Cargo.toml`.)*
+| **Release 1a path assembly (`1`)** | `tatarus-extproc` (the Envoy `ext_proc` request path with its dispatch intent on the signed Receipt WAL; a library with no socket yet) | [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md), [release contract](../release-contract.md) |
+
+*(Count check: `11 + 4 + 12 + 9 + 2 + 1 = 39` crates matching `crates/*` in `Cargo.toml`.)*
 
 ## What is not built yet
 
@@ -237,9 +239,11 @@ service binaries, Helm packaging, and GPU/auditor inference services).
 - **Reference-rig performance:** Shared-runner measurements for Cedar policy
   evaluation (`tatarus-policy`) and local high-assurance SVID proofs
   (`tatarus-exchange-proof`) are recorded in [measurements](measurements.md).
-  No number has been collected on the dedicated 8-vCPU / 3-AZ reference rig,
-  and Cedar evaluation remains above the `< 100 µs` Phase 2 p99 target on
-  typical bundles.
+  No number has been collected on the dedicated 8-vCPU / 3-AZ reference rig.
+  Cedar evaluation is at or under the `<= 600 µs` Phase 2 target
+  ([ADR 0028](../adr/0028-policy-evaluation-target.md)) at the 99th percentile
+  on small and typical bundles in three shared-container runs, the worst line
+  within 3% of it, and is over it on the large bundle.
 - **Hardware key custody:** No KMS or HSM backend is connected in CI. The
   software key store reports `Evaluation` custody so high-impact calls fail
   closed by design.

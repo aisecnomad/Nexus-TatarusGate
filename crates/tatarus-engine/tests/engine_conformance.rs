@@ -545,11 +545,15 @@ fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
     }
     samples_us.sort_unstable();
     let p50 = samples_us.get(50).copied().unwrap_or(u64::MAX);
-    // In optimized (--release) builds, enforce the RMP-062 < 100 us gate strictly.
+    // In optimized (--release) builds, enforce the RMP-062 gate: at most
+    // 600 us (ADR 0028; the figure was under 100 us before it). The Engine
+    // records whole microseconds, rounded down, so a recorded 600 is any
+    // median from 600 up to 601. Only a recorded value below 600 is known to
+    // be within the gate, and that is what is asserted.
     #[cfg(not(debug_assertions))]
     assert!(
-        p50 < 100,
-        "RMP-062 policy evaluation p50 was {p50} us (limit < 100 us)"
+        p50 < 600,
+        "RMP-062 policy evaluation p50 was {p50} us, rounded down (limit 600 us)"
     );
     // In debug builds, assert evaluation succeeded and produced bounded latency readings.
     #[cfg(debug_assertions)]
