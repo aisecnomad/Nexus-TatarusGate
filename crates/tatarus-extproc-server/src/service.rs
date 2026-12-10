@@ -192,6 +192,20 @@ impl<G: Gateway> ProcessingServer<G> {
             }
             Err(error) => return status_response(error.status()),
         };
+        // `Check` is unary: its request is the whole stream. Reading to the
+        // end before admitting anything means a stream that carries more,
+        // or ends inside another message, admits no call. Envoy sends the
+        // request with the end of the stream, so this costs it no wait.
+        match reader.next::<CheckRequest>().await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return status_response(Status::new(
+                    Code::INVALID_ARGUMENT,
+                    "more than one request",
+                ));
+            }
+            Err(error) => return status_response(error.status()),
+        }
         let outcome = self.run_check(request).await;
         unary_response(&check_response(outcome))
     }

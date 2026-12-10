@@ -3,14 +3,18 @@
 //! The client copies a header's string `value` into the request it lets
 //! through, or into the reply it denies with, and never reads `raw_value`
 //! (`ext_authz_grpc_impl.cc`, `copyHeaderFieldIntoResponse`): a header the
-//! server writes only to `raw_value` reaches the request empty.
+//! server writes only to `raw_value` reaches the request empty. `Check` is
+//! a unary call: one request message, then the end of the stream.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use bytes::Bytes;
 use common::envoy::{Harness, ROUTE, Script, caller_headers, check_request, ext_authz_value};
-use tatarus_extproc_server::proto::HttpResponse;
+use tatarus_extproc_server::Code;
+use tatarus_extproc_server::grpc::frame;
+use tatarus_extproc_server::proto::{CHECK_PATH, HttpResponse};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tag_and_a_refusals_headers_are_in_the_field_envoys_authorizer_reads() {
@@ -64,5 +68,37 @@ async fn the_tag_and_a_refusals_headers_are_in_the_field_envoys_authorizer_reads
         .find(|o| o.header.as_ref().is_some_and(|h| h.key == "retry-after"))
         .expect("a Retry-After header");
     assert_eq!(ext_authz_value(retry_after), "1");
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_is_one_message_and_nothing_after_it() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let one = frame(&check_request(
+        Some(harness.caller_certificate()),
+        Some(ROUTE),
+        &caller_headers(),
+    ));
+
+    // Two requests on one unary call.
+    let mut two = one.to_vec();
+    two.extend_from_slice(&one);
+    let (_http, status) = envoy.raw(CHECK_PATH, Bytes::from(two)).await;
+    assert_eq!(status, i32::from(Code::INVALID_ARGUMENT.value()));
+
+    // A whole request, then a stream that ends inside the next prefix.
+    let mut truncated = one.to_vec();
+    truncated.extend_from_slice(&[0, 0, 0]);
+    let (_http, status) = envoy.raw(CHECK_PATH, Bytes::from(truncated)).await;
+    assert_eq!(status, i32::from(Code::INVALID_ARGUMENT.value()));
+
+    assert_eq!(harness.server.waiting(), 0, "neither admitted a call");
+    assert!(harness.gateway.seen().settled.is_empty());
+
+    // The same request alone is admitted.
+    let (_http, status) = envoy.raw(CHECK_PATH, one).await;
+    assert_eq!(status, 0);
+    assert_eq!(harness.server.waiting(), 1);
     harness.stop().await;
 }
