@@ -2503,6 +2503,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-fetch"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "proptest",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tatarus-egress",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "tatarus-idp-events"
 version = "0.1.0"
 dependencies = [

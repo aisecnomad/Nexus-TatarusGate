@@ -1,0 +1,33 @@
+[package]
+name = "tatarus-fetch"
+description = "The one hardened client Nexus TatarusGate uses for outbound HTTPS fetches: an allowed set of destinations, a check of every resolved address, a connection to the checked address only, no redirect followed, and bounded time and size."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-egress = { path = "../tatarus-egress", version = "0.1.0" }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rcgen.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

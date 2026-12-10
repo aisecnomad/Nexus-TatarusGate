@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 354 of 3,889 requirements have an entry (315 of 2,757 security-critical): 4 full and 350 partial, over 670 named tests.
 
 ## By section
 
@@ -24,7 +24,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 15 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
@@ -38,7 +38,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 39 |
+| Roadmap | RMP | 171 | 0 | 40 |
 
 ## The entries
 
@@ -2715,6 +2715,104 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 
+### MED-096: Outbound fetches use one hardened client
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** The crate `tatarus-fetch` is a client for outbound HTTPS fetches, and a test that runs with the workspace lists by file every source under `crates/*/src` that names an interface able to open a network connection, resolve a host name or drive HTTP from the client side. A file that is not on the reviewed list fails the test, and so does a general HTTP client crate in the lock file.
+
+**Does not show.** That any feature fetches through the client. No crate depends on `tatarus-fetch` yet, and the features that fetch are not listed by the specification (MED-Q16). The check reads source text, so a connection opened through a name it does not watch, a macro, a re-export or a file outside `crates/*/src` is not seen, and it does not run the server-side request forgery suite against a feature because there is none to run it against.
+
+Tests:
+- `tatarus-fetch::one_client::every_file_that_can_open_a_connection_is_on_the_reviewed_list`
+- `tatarus-fetch::one_client::the_check_sees_a_dial_and_ignores_a_comment`
+- `tatarus-fetch::one_client::no_general_http_client_crate_is_in_the_lock_file`
+- `tatarus-fetch::lib::tests::the_request_carries_only_what_the_client_put_there`
+
+### MED-097: The hardened client blocks private, link-local and cloud-metadata addresses
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** A fetch whose host resolves to 10.0.0.1, 192.168.1.1, 169.254.1.1, fe80::1, 169.254.169.254 or any other address that is not globally routable is refused, and the dialer is never asked for a connection. A server with a valid certificate stands at each address in the test, so only the address check stops the fetch. One such address anywhere in a reply refuses the whole reply.
+
+**Does not show.** The client against a real name server and a real TCP peer. The tests replace the resolver with a script and the dialer with an in-memory pipe, because the loopback address a local test server needs is one the client refuses by design. The system resolver and the TCP dialer are each tested alone.
+
+Tests:
+- `tatarus-fetch::lib::tests::private_link_local_and_metadata_addresses_are_refused_before_a_connection`
+- `tatarus-fetch::lib::tests::a_reply_that_mixes_public_and_private_addresses_is_refused_whole`
+- `tatarus-fetch::lib::tests::an_empty_or_oversized_reply_is_refused`
+- `tatarus-fetch::lib::tests::no_reply_holding_a_non_public_address_is_admitted_as_public`
+- `tatarus-fetch::lib::tests::the_system_resolver_returns_addresses_that_are_then_checked`
+
+### MED-098: The address block covers IPv4 addresses mapped into IPv6
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** A private or metadata IPv4 address carried inside IPv6 is refused before a connection, as a resolved address (mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`) and as a URL host (`[::ffff:10.0.0.1]`, `[::ffff:169.254.169.254]`), which the URL type does not read at all.
+
+**Does not show.** As for MED-097, nothing runs against a real network stack.
+
+Tests:
+- `tatarus-fetch::lib::tests::the_same_addresses_carried_inside_ipv6_are_refused`
+- `tatarus-fetch::lib::tests::no_reply_holding_a_non_public_address_is_admitted_as_public`
+- `tatarus-fetch::lib::tests::an_address_written_as_the_host_is_not_a_url_the_client_reads`
+
+### MED-099: The address block covers address literals in non-canonical forms
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** A URL whose host is an address written as one decimal number, in octal, in hexadecimal, with shortened dotted parts or as an IPv6 literal does not parse, at run time or from configuration, and cannot be placed on the allowed set. The client never hands a host name to a connect call, so no resolver library gets to read such a spelling as an address.
+
+**Does not show.** A fetch attempt for each spelling against a live stack. The refusal is at the URL type, before the client is involved.
+
+Tests:
+- `tatarus-fetch::lib::tests::an_address_written_as_the_host_is_not_a_url_the_client_reads`
+- `tatarus-fetch::lib::tests::only_a_plain_https_url_with_a_dns_name_is_read`
+- `tatarus-fetch::lib::tests::a_url_in_configuration_passes_the_same_checks`
+- `tatarus-fetch::lib::tests::whatever_parses_names_a_dns_host_and_reads_back_the_same`
+
+### MED-100: A blocked address is reachable only when its host is listed in the Registry or the platform floor
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A host the policy marks as listed is fetched at a private address, and the same fetch is refused once the listing is removed. The listing covers its own origin and no other. It does not lift the block on loopback, link-local, multicast or cloud metadata addresses, which is the reading this crate takes of MED-Q16.
+
+**Does not show.** The listing read from the Registry or from the platform floor. The policy is a value its caller builds, and nothing builds it from either source, so the two listings the verification names are one kind of entry here. The listing is keyed on the origin, not on the host alone.
+
+Tests:
+- `tatarus-fetch::lib::tests::a_listed_host_is_fetched_at_a_private_address_and_refused_once_unlisted`
+- `tatarus-fetch::lib::tests::a_listing_does_not_reach_loopback_link_local_or_metadata_addresses`
+- `tatarus-fetch::lib::tests::a_listing_covers_its_own_origin_and_no_other`
+- `tatarus-fetch::lib::tests::no_listing_admits_a_loopback_link_local_or_metadata_address`
+- `tatarus-fetch::lib::tests::a_policy_refuses_a_destination_listed_twice`
+
+### MED-101: The hardened client connects to the address it resolved and checked
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** With a name server that answers the first query with a public address and every later query with a private one, the fetch makes one lookup and one connection, to the public address, and the next fetch is refused on the private answer with no connection made. A retry on a failed connection goes to the next checked address without a new lookup. The dialer is sealed inside the crate and connects to the socket address it is given.
+
+**Does not show.** The same against a real DNS server and real sockets. The operating system resolver may complete a name with a search suffix before it is looked up, which the address check and the certificate check bound but do not prevent.
+
+Tests:
+- `tatarus-fetch::lib::tests::a_name_server_that_changes_its_answer_cannot_move_the_connection`
+- `tatarus-fetch::lib::tests::a_failed_connection_moves_to_the_next_checked_address_without_a_new_lookup`
+- `tatarus-fetch::lib::tests::the_client_gives_up_after_a_bounded_number_of_addresses`
+- `tatarus-fetch::lib::tests::the_tcp_dialer_connects_to_the_address_it_is_given`
+- `tatarus-fetch::lib::tests::an_allowed_public_url_is_fetched_from_the_address_that_was_checked`
+
+### MED-102: The hardened client does not follow redirects
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** A 300, 301, 302, 303, 307 or 308 answer, toward a metadata address, toward another allowed public host with a live server, or toward a relative target, is returned as the response it is. One name was looked up, one connection opened and one request sent, and the body of a redirect is not handed out as a document.
+
+**Does not show.** A caller that reads Location from the response and fetches it. The client has no such code, and nothing stops a caller from writing it.
+
+Tests:
+- `tatarus-fetch::lib::tests::a_redirect_is_returned_and_neither_target_is_requested`
+- `tatarus-fetch::lib::tests::an_error_status_is_a_response_and_not_a_document`
+
 ### MED-166: A stream that crosses the remaining budget is cut
 
 Partial; security-critical; components at level library, primitives.
@@ -4529,6 +4627,19 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-070: Phase 3a delivers sandbox pods with call handles, operation templates and the hardened fetch client
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The fetch client part only. A fetch to a destination outside the allowed set (another host, another port on an allowed host, a subdomain, a look-alike suffix) is refused by the fetch client before a name is looked up or a connection opened, and a client with an empty policy fetches nothing.
+
+**Does not show.** Sandbox pods, call handles and operation templates, which are other crates and branches. Nothing runs agent-written code, and no sandbox component holds or uses this client.
+
+Tests:
+- `tatarus-fetch::lib::tests::a_destination_outside_the_allowed_set_is_refused_before_any_lookup`
+- `tatarus-fetch::lib::tests::an_empty_policy_fetches_nothing`
+- `tatarus-fetch::lib::tests::a_port_other_than_443_is_dialed_and_named_in_the_host_header`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
