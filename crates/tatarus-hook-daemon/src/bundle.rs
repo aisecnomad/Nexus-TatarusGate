@@ -90,7 +90,7 @@ impl BundleState {
         if age_ms < 0 {
             return BundleStaleness::Stale;
         }
-        let age = age_ms as u64;
+        let age = u64::try_from(age_ms).unwrap_or(0);
         if age <= self.pull_interval_ms {
             BundleStaleness::Fresh
         } else if age <= STALENESS_LIMIT_MS {
@@ -150,7 +150,7 @@ mod tests {
         let mut state = BundleState::new(DEFAULT_PULL_INTERVAL_MS);
         state.record_pull(digest(1), UnixMillis(100_000));
         // 15 minutes + 1 ms later.
-        let stale_time = 100_000 + STALENESS_LIMIT_MS as i64 + 1;
+        let stale_time = 100_000 + i64::try_from(STALENESS_LIMIT_MS).unwrap_or(i64::MAX) + 1;
         assert_eq!(state.staleness(UnixMillis(stale_time)), BundleStaleness::Stale);
     }
 
@@ -158,7 +158,7 @@ mod tests {
     fn at_exactly_staleness_limit_is_still_aging() {
         let mut state = BundleState::new(DEFAULT_PULL_INTERVAL_MS);
         state.record_pull(digest(1), UnixMillis(100_000));
-        let at_limit = 100_000 + STALENESS_LIMIT_MS as i64;
+        let at_limit = 100_000 + i64::try_from(STALENESS_LIMIT_MS).unwrap_or(i64::MAX);
         assert_eq!(state.staleness(UnixMillis(at_limit)), BundleStaleness::Aging);
     }
 
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn pull_interval_has_one_second_floor() {
         let state = BundleState::new(500);
-        let _ = state.staleness(UnixMillis(0)); // should not panic
+        let _staleness = state.staleness(UnixMillis(0));
         // The internal interval should be clamped to 1000.
         let mut s = BundleState::new(500);
         s.record_pull(digest(1), UnixMillis(0));
@@ -225,10 +225,14 @@ mod property_tests {
 
             let fresh = state.staleness(UnixMillis(pull_time));
             let aging = state.staleness(UnixMillis(
-                pull_time.saturating_add(interval as i64 + 1),
+                pull_time.saturating_add(
+                    i64::try_from(interval).unwrap_or(i64::MAX).saturating_add(1),
+                ),
             ));
             let stale = state.staleness(UnixMillis(
-                pull_time.saturating_add(STALENESS_LIMIT_MS as i64 + 1),
+                pull_time.saturating_add(
+                    i64::try_from(STALENESS_LIMIT_MS).unwrap_or(i64::MAX).saturating_add(1),
+                ),
             ));
 
             prop_assert_eq!(fresh, BundleStaleness::Fresh);

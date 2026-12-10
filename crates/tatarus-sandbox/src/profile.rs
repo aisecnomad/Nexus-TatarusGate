@@ -24,21 +24,16 @@ pub enum RuntimeClass {
 }
 
 /// How the call handle reaches the upstream origin (SBX-068 through SBX-073).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PropagationMode {
     /// A shim in the pod presents the handle in `Proxy-Authorization` (SBX-069).
+    #[default]
     ProxyShim,
     /// The server receives the handle and swaps it for the upstream credential (SBX-070).
     BearerSwap,
     /// The server holds the upstream credential natively (SBX-071).
     Native,
-}
-
-impl Default for PropagationMode {
-    fn default() -> Self {
-        Self::ProxyShim
-    }
 }
 
 /// The classification that drives runtime-class selection (SBX-Q5).

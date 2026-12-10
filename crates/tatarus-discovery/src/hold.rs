@@ -93,7 +93,7 @@ impl Hold {
         let deadline = self
             .created_at
             .as_millis()
-            .saturating_add(HOLD_EXPIRY_MS as i64);
+            .saturating_add(i64::try_from(HOLD_EXPIRY_MS).unwrap_or(i64::MAX));
         now.as_millis() >= deadline
     }
 
@@ -158,9 +158,10 @@ mod tests {
     #[test]
     fn hold_expires_after_one_hour() {
         let mut h = Hold::new(identity(), UnixMillis(100_000), false);
-        let before = 100_000 + HOLD_EXPIRY_MS as i64 - 1;
+        let expiry = i64::try_from(HOLD_EXPIRY_MS).unwrap_or(i64::MAX);
+        let before = 100_000 + expiry - 1;
         assert!(!h.is_expired(UnixMillis(before)));
-        let at = 100_000 + HOLD_EXPIRY_MS as i64;
+        let at = 100_000 + expiry;
         assert!(h.is_expired(UnixMillis(at)));
         assert!(h.check_expiry(UnixMillis(at)));
         assert_eq!(h.state(), HoldState::Expired);
@@ -170,7 +171,8 @@ mod tests {
     fn confirmed_hold_does_not_expire() {
         let mut h = Hold::new(identity(), UnixMillis(100_000), false);
         assert!(h.confirm());
-        let far_future = 100_000 + HOLD_EXPIRY_MS as i64 * 10;
+        let expiry = i64::try_from(HOLD_EXPIRY_MS).unwrap_or(i64::MAX);
+        let far_future = 100_000 + expiry * 10;
         assert!(!h.is_expired(UnixMillis(far_future)));
         assert!(h.is_enforced());
     }
@@ -178,7 +180,8 @@ mod tests {
     #[test]
     fn confirm_only_from_pending() {
         let mut h = Hold::new(identity(), UnixMillis(100_000), false);
-        h.check_expiry(UnixMillis(100_000 + HOLD_EXPIRY_MS as i64));
+        let expiry = i64::try_from(HOLD_EXPIRY_MS).unwrap_or(i64::MAX);
+        h.check_expiry(UnixMillis(100_000 + expiry));
         assert!(!h.confirm());
     }
 
@@ -198,7 +201,8 @@ mod tests {
     #[test]
     fn release_from_expired_fails() {
         let mut h = Hold::new(identity(), UnixMillis(100_000), false);
-        h.check_expiry(UnixMillis(100_000 + HOLD_EXPIRY_MS as i64));
+        let expiry = i64::try_from(HOLD_EXPIRY_MS).unwrap_or(i64::MAX);
+        h.check_expiry(UnixMillis(100_000 + expiry));
         assert!(!h.release());
     }
 }

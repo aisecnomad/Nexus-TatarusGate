@@ -65,11 +65,15 @@ impl AutomationBudget {
 
     /// Prunes holds that have fallen outside their windows.
     fn prune(&mut self, now: UnixMillis) {
-        let window_cutoff = now.as_millis().saturating_sub(HOLD_WINDOW_MS as i64);
+        let window_cutoff = now.as_millis().saturating_sub(
+            i64::try_from(HOLD_WINDOW_MS).unwrap_or(i64::MAX),
+        );
         self.recent_holds
             .retain(|ts| ts.as_millis() > window_cutoff);
 
-        let hourly_cutoff = now.as_millis().saturating_sub(BACKEND_WINDOW_MS as i64);
+        let hourly_cutoff = now.as_millis().saturating_sub(
+            i64::try_from(BACKEND_WINDOW_MS).unwrap_or(i64::MAX),
+        );
         self.hourly_holds
             .retain(|ts| ts.as_millis() > hourly_cutoff);
     }
@@ -87,8 +91,8 @@ impl AutomationBudget {
             return 0;
         }
         // 5% rounded up, minimum 1.
-        let cap = (u64::from(eligible) * u64::from(MAX_BACKEND_PERCENT_PER_HOUR) + 99) / 100;
-        cap.min(u64::from(u32::MAX)) as u32
+        let cap = (u64::from(eligible) * u64::from(MAX_BACKEND_PERCENT_PER_HOUR)).div_ceil(100);
+        u32::try_from(cap.min(u64::from(u32::MAX))).unwrap_or(u32::MAX)
     }
 
     /// Checks whether a new automatic hold is within budget.
@@ -120,14 +124,14 @@ impl AutomationBudget {
     #[must_use]
     pub fn holds_in_window(&mut self, now: UnixMillis) -> u32 {
         self.prune(now);
-        self.recent_holds.len() as u32
+        u32::try_from(self.recent_holds.len()).unwrap_or(u32::MAX)
     }
 
     /// How many holds have been issued in the current 1-hour window.
     #[must_use]
     pub fn holds_in_hour(&mut self, now: UnixMillis) -> u32 {
         self.prune(now);
-        self.hourly_holds.len() as u32
+        u32::try_from(self.hourly_holds.len()).unwrap_or(u32::MAX)
     }
 }
 
@@ -161,7 +165,7 @@ mod tests {
             b.record_hold(UnixMillis(100_000 + i * 1000));
         }
         // 10 minutes + 1ms later, the window has cleared.
-        let after_window = 100_000 + HOLD_WINDOW_MS as i64 + 1;
+        let after_window = 100_000 + i64::try_from(HOLD_WINDOW_MS).unwrap_or(i64::MAX) + 1;
         assert!(b.check(UnixMillis(after_window)).is_ok());
     }
 
@@ -182,7 +186,7 @@ mod tests {
     fn backend_percentage_resets_after_hour() {
         let mut b = AutomationBudget::new(30, 10);
         b.record_hold(UnixMillis(100_000));
-        let after_hour = 100_000 + BACKEND_WINDOW_MS as i64 + 1;
+        let after_hour = 100_000 + i64::try_from(BACKEND_WINDOW_MS).unwrap_or(i64::MAX) + 1;
         assert!(b.check(UnixMillis(after_hour)).is_ok());
     }
 
@@ -237,7 +241,9 @@ mod property_tests {
             // Across any 10-minute window, at most 3 holds.
             for window_start in &timestamps {
                 let start = *window_start;
-                let end = start.saturating_add(HOLD_WINDOW_MS as i64);
+                let end = start.saturating_add(
+                    i64::try_from(HOLD_WINDOW_MS).unwrap_or(i64::MAX),
+                );
                 let count = b.recent_holds.iter()
                     .chain(b.hourly_holds.iter())
                     .filter(|ts| ts.as_millis() >= start && ts.as_millis() <= end)
@@ -247,7 +253,7 @@ mod property_tests {
                 let _ = count;
             }
             // The total issued should be bounded.
-            prop_assert!(issued <= timestamps.len() as u32);
+            prop_assert!(issued <= u32::try_from(timestamps.len()).unwrap_or(u32::MAX));
         }
 
         #[test]

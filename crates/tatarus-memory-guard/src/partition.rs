@@ -71,7 +71,9 @@ mod tests {
 
     #[test]
     fn curated_may_instruct() {
-        assert!(CURATED_POLICY.may_instruct);
-        assert!(!SCRATCHPAD_POLICY.may_instruct);
+        let curated = CURATED_POLICY;
+        let scratchpad = SCRATCHPAD_POLICY;
+        assert!(curated.may_instruct);
+        assert!(!scratchpad.may_instruct);
     }
 }

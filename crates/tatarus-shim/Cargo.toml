@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 tatarus-core = { path = "../tatarus-core" }
 tatarus-sandbox = { path = "../tatarus-sandbox" }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -50,7 +50,8 @@ impl CallHandle {
         now: UnixMillis,
         deadline_ms: u64,
     ) -> Self {
-        let deadline_offset = deadline_ms.min(i64::MAX as u64) as i64;
+        let deadline_offset = i64::try_from(deadline_ms.min(i64::MAX as u64))
+            .unwrap_or(i64::MAX);
         Self {
             tree_id,
             credential_token,
@@ -233,8 +234,10 @@ mod property_tests {
             offset in 0u64..1000,
         ) {
             let h = CallHandle::new(tree(), token(), UnixMillis(start), deadline_ms);
-            let check_time = start.saturating_add(offset as i64);
-            if (offset as u64) < deadline_ms {
+            let check_time = start.saturating_add(
+                i64::try_from(offset).unwrap_or(i64::MAX),
+            );
+            if offset < deadline_ms {
                 prop_assert!(!h.is_expired(UnixMillis(check_time)));
             }
         }

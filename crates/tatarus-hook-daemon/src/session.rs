@@ -203,7 +203,7 @@ mod tests {
     fn skill_digest_is_set_once() {
         let mut session = SessionState::new(config(), UnixMillis(100_000));
         let d = Sha256Digest::from_bytes([7; 32]);
-        session.set_skill_digest(d.clone());
+        session.set_skill_digest(d);
         assert_eq!(session.skill_digest(), Some(&d));
     }
 }

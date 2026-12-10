@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 tatarus-core = { path = "../tatarus-core" }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

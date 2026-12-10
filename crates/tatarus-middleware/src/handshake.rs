@@ -161,7 +161,7 @@ impl HandshakeState {
     pub fn accept_ack(self, ack: &RegistrationAck) -> Self {
         match self {
             Self::Pending { .. } => Self::Active {
-                session_token: ack.session_token().clone(),
+                session_token: *ack.session_token(),
                 expires_at: ack.expires_at(),
             },
             other => other,

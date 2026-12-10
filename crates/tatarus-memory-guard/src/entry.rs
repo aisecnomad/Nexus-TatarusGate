@@ -107,10 +107,8 @@ impl MemoryEntry {
             }
         }
         // TTL floor of 60 seconds.
-        if let Some(ttl) = ttl_ms {
-            if ttl < 60_000 {
-                return Err(MemoryEntryError::TtlTooShort(ttl));
-            }
+        if ttl_ms.is_some_and(|ttl| ttl < 60_000) {
+            return Err(MemoryEntryError::TtlTooShort(ttl_ms.unwrap_or(0)));
         }
         Ok(Self { digest, partition, scope, provenance, ttl_ms })
     }
@@ -146,7 +144,9 @@ impl MemoryEntry {
             None => false,
             Some(ttl) => {
                 let written = self.provenance.written_at.as_millis();
-                let deadline = written.saturating_add(ttl as i64);
+                let deadline = written.saturating_add(
+                    i64::try_from(ttl).unwrap_or(i64::MAX),
+                );
                 now.as_millis() >= deadline
             }
         }
@@ -157,7 +157,9 @@ impl MemoryEntry {
     pub fn expires_at(&self) -> Option<UnixMillis> {
         self.ttl_ms.map(|ttl| {
             let written = self.provenance.written_at.as_millis();
-            UnixMillis(written.saturating_add(ttl as i64))
+            UnixMillis(written.saturating_add(
+                i64::try_from(ttl).unwrap_or(i64::MAX),
+            ))
         })
     }
 }

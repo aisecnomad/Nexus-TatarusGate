@@ -227,10 +227,8 @@ pub fn check_read(
     }
 
     // Digest integrity check.
-    if let Some(stored) = stored_digest {
-        if stored != entry.digest() {
-            return ReadVerdict::Deny(ReadDeny::DigestMismatch);
-        }
+    if stored_digest.is_some_and(|stored| stored != entry.digest()) {
+        return ReadVerdict::Deny(ReadDeny::DigestMismatch);
     }
 
     // Zone labelling: scratchpad is always Zone 3. Curated carries the
@@ -423,7 +421,9 @@ mod tests {
         );
         match v {
             WriteVerdict::Accept { entry, .. } => {
-                let expected_expiry = 100_000_i64.saturating_add(DEFAULT_SCRATCHPAD_TTL_MS as i64);
+                let expected_expiry = 100_000_i64.saturating_add(
+                    i64::try_from(DEFAULT_SCRATCHPAD_TTL_MS).unwrap_or(i64::MAX),
+                );
                 assert_eq!(entry.expires_at(), Some(UnixMillis(expected_expiry)));
             }
             WriteVerdict::Deny(d) => panic!("unexpected deny: {d}"),
