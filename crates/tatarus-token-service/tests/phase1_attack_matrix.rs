@@ -232,6 +232,7 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
             agentic: Some(false), // Deterministic tool server -> spends 0 hops!
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
+            destructive_scopes: BTreeSet::new(),
         };
 
         let ledger_mcp = MinimalBackendEntry {
@@ -241,6 +242,7 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
             agentic: Some(false),
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
+            destructive_scopes: BTreeSet::new(),
         };
 
         let specialist_agent = MinimalAgentEntry {
@@ -762,6 +764,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         resource_uri: ResourceUri::parse("https://support.internal/mcp").unwrap(),
         agentic: Some(false),
         supported_scopes: BTreeSet::from([ticket_scope.clone()]),
+        destructive_scopes: BTreeSet::new(),
     });
     doc.agents.push(MinimalAgentEntry {
         name: BackendName::parse("support-agent").unwrap(),
@@ -2380,6 +2383,7 @@ fn register_attested(world: &Phase1World, svc: &mut TokenService, intent: &tatar
         request_digest: intent.request,
         high_impact: intent.high_impact,
         call_deadline: intent.call_deadline,
+        approval_h: intent.approval,
         ..wal::intent(&wal::engine(), 0, T0)
     };
     assert_eq!(
@@ -2471,6 +2475,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             request: digest,
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval: None,
         },
     );
     let minted = exchange(&world, &mut svc, &root.compact_jws).unwrap();
@@ -2522,6 +2527,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             request: sha256(b"a different request"),
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval: None,
         },
     );
     assert!(matches!(
@@ -2583,6 +2589,14 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             IntentField::HighImpact,
             |intent| {
                 intent.high_impact = false;
+            },
+            T0,
+        ),
+        (
+            "approval",
+            IntentField::Approval,
+            |intent| {
+                intent.approval = Some(sha256(b"an approval the service never verified"));
             },
             T0,
         ),
@@ -2649,6 +2663,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             request: digest,
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval: None,
         };
         mutate(&mut intent);
         register_attested(&world, &mut svc, &intent);
