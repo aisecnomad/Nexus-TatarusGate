@@ -28,8 +28,9 @@ pub enum AssuranceDeny {
     ApprovalNotVerified,
     /// The backend has not committed to checking the approved version at commit.
     VersionNotChecked,
-    /// The backend has not committed to recording the operation with the effect.
-    OperationNotRecorded,
+    /// The backend has not committed to consuming both operation and approval
+    /// digest atomically with the effect.
+    OperationOrApprovalNotRecorded,
     /// The backend release differs from the one that passed conformance.
     ReleaseNotProven,
     /// No current scheduled review and assurance re-proof is available.
@@ -51,7 +52,7 @@ impl AssuranceDeny {
             Self::MissingCommitment => "missing_commitment",
             Self::ApprovalNotVerified => "approval_not_verified",
             Self::VersionNotChecked => "version_not_checked",
-            Self::OperationNotRecorded => "operation_not_recorded",
+            Self::OperationOrApprovalNotRecorded => "operation_or_approval_not_recorded",
             Self::ReleaseNotProven => "release_not_proven",
             Self::ReviewNotProven => "review_not_proven",
             Self::RevocationNotOrdered => "revocation_not_ordered",
@@ -89,8 +90,8 @@ pub(crate) fn preflight(
     if !proof.checks_version || !tool.backend_enforces_preview_digest {
         return Err(AssuranceDeny::VersionNotChecked);
     }
-    if !proof.records_operation {
-        return Err(AssuranceDeny::OperationNotRecorded);
+    if !proof.records_operation_and_approval {
+        return Err(AssuranceDeny::OperationOrApprovalNotRecorded);
     }
     if backend.image_digest.as_ref() != Some(&proof.image_digest) {
         return Err(AssuranceDeny::ReleaseNotProven);

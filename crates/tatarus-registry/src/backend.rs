@@ -309,8 +309,10 @@ pub struct CommitAuthorization {
     pub verifies_approval: bool,
     /// Backend rejects a changed approved resource version at commit.
     pub checks_version: bool,
-    /// Backend atomically records the operation ID with its effect.
-    pub records_operation: bool,
+    /// Backend atomically records the operation ID and consumes the single-use
+    /// approval digest with its effect. Deduplicating only the operation ID does
+    /// not stop a compromised issuer from replaying one approval under a new ID.
+    pub records_operation_and_approval: bool,
     /// Digest of the concrete negative-case conformance report reviewed by signers.
     pub conformance_report: tatarus_core::Sha256Digest,
     /// OCI image digest against which the report was run. Any new release requires

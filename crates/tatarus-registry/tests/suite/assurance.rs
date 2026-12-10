@@ -15,7 +15,7 @@ fn proof() -> CommitAuthorization {
     CommitAuthorization {
         verifies_approval: true,
         checks_version: true,
-        records_operation: true,
+        records_operation_and_approval: true,
         conformance_report: Sha256Digest::from_bytes([0xA1; 32]),
         image_digest: Sha256Digest::from_bytes([0xB2; 32]),
         review_due_at: T0.plus(HOUR),
@@ -121,7 +121,10 @@ fn each_commitment_and_tool_digest_check_is_required() {
     for (change, expected) in [
         (Change::Approval, AssuranceDeny::ApprovalNotVerified),
         (Change::Version, AssuranceDeny::VersionNotChecked),
-        (Change::Operation, AssuranceDeny::OperationNotRecorded),
+        (
+            Change::Operation,
+            AssuranceDeny::OperationOrApprovalNotRecorded,
+        ),
         (Change::Revocation, AssuranceDeny::RevocationNotOrdered),
         (Change::PreviewDigest, AssuranceDeny::VersionNotChecked),
     ] {
@@ -140,7 +143,7 @@ fn each_commitment_and_tool_digest_check_is_required() {
             }
             Change::Operation => {
                 let mut p = proof();
-                p.records_operation = false;
+                p.records_operation_and_approval = false;
                 *backend = backend.clone().with_commit_authorization(p);
             }
             Change::Revocation => {
