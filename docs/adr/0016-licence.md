@@ -1,6 +1,6 @@
 # 0016. The licence is MIT
 
-Status: Accepted, pending the maintainer's confirmation
+Status: Accepted
 
 ## Context
 
@@ -18,6 +18,12 @@ Third-party crates are accepted only under the permissive allowlist enforced in
 `deny.toml`: Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CC0-1.0,
 ISC, MIT, MIT-0, Unicode-3.0, Unlicense, or Zlib. Test vectors copied from other
 projects keep their own licence files next to them.
+
+Confirmed by the maintainer (Hunzee) on 2026-12-03: MIT is the licence for
+TatarusGate's own code. The specification's "TatarusGate's own code is
+Apache-2.0" sentence is superseded; the capability table's "Core (MIT)" and
+the repository's MIT `LICENSE` file stand. Recorded on the coordination
+ledger (issue #1).
 
 ## Consequences
 
