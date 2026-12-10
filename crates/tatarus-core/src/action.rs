@@ -183,6 +183,103 @@ impl fmt::Display for Effect {
     }
 }
 
+/// Whether a call that the backend accepted before a kill may still run to its
+/// effect after the kill.
+///
+/// A kill stops the platform from issuing authority: no token is minted and no
+/// dispatch intent is written for the revoked identity (Architecture
+/// specification, "Measuring the kill"). It does not reach work a backend has
+/// already accepted. The reviewers declare per tool whether that is acceptable.
+/// Where it is not, the backend has to check the revocation list in order with
+/// its commit ([`RevocationCheck::OrderedWithCommit`]), or the call is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostKillExecution {
+    /// An accepted call may finish after the kill: its effect is additive, reversible,
+    /// or bounded in a way the reviewers accepted.
+    Acceptable,
+    /// An accepted call must not take effect after the kill.
+    Unacceptable,
+}
+
+impl PostKillExecution {
+    /// The reading of a tool that records nothing: an effect nobody said may outlive a
+    /// kill may not.
+    pub const MOST_DANGEROUS: Self = Self::Unacceptable;
+
+    /// Reads a recorded value, taking "not recorded" as unacceptable.
+    #[must_use]
+    pub fn from_recorded(recorded: Option<Self>) -> Self {
+        recorded.unwrap_or(Self::MOST_DANGEROUS)
+    }
+
+    /// The name used in the Registry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acceptable => "acceptable",
+            Self::Unacceptable => "unacceptable",
+        }
+    }
+}
+
+impl fmt::Display for PostKillExecution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Whether a backend checks the revocation list in order with its commit.
+///
+/// A backend that orders the check refuses to commit a call whose identity was
+/// revoked before the commit, whatever the gateway saw when it dispatched. It is
+/// what lets a tool whose post-kill execution is [`PostKillExecution::Unacceptable`]
+/// be called at all. The protocol of the check is the backend's; the Registry
+/// records only that the reviewers accepted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevocationCheck {
+    /// The backend commits without consulting the revocation list, or consults it at
+    /// a moment that is not ordered with the commit.
+    NotOrdered,
+    /// The backend checks the revocation list in order with its commit and refuses the
+    /// commit for a revoked identity.
+    OrderedWithCommit,
+}
+
+impl RevocationCheck {
+    /// The reading of a backend that records nothing: a check nobody declared is not
+    /// relied on.
+    pub const WEAKEST: Self = Self::NotOrdered;
+
+    /// Reads a recorded value, taking "not recorded" as not ordered.
+    #[must_use]
+    pub fn from_recorded(recorded: Option<Self>) -> Self {
+        recorded.unwrap_or(Self::WEAKEST)
+    }
+
+    /// Whether the check is ordered with the commit.
+    #[must_use]
+    pub const fn is_ordered(self) -> bool {
+        matches!(self, Self::OrderedWithCommit)
+    }
+
+    /// The name used in the Registry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotOrdered => "not_ordered",
+            Self::OrderedWithCommit => "ordered_with_commit",
+        }
+    }
+}
+
+impl fmt::Display for RevocationCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// How far a component is trusted: tiers 0 and 1 are internal, tier 2 is a
 /// partner and tier 3 is untrusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -333,6 +430,15 @@ mod tests {
     #[test]
     fn unknown_effect_is_destructive_and_unknown_agent_is_powerless() {
         assert_eq!(Effect::from_recorded(None), Effect::Destructive);
+        assert_eq!(
+            PostKillExecution::from_recorded(None),
+            PostKillExecution::Unacceptable
+        );
+        assert_eq!(
+            RevocationCheck::from_recorded(None),
+            RevocationCheck::NotOrdered
+        );
+        assert!(!RevocationCheck::from_recorded(None).is_ordered());
         assert_eq!(AutonomyLevel::from_recorded(None), AutonomyLevel::L1);
         assert_eq!(TrustTier::from_recorded(None).get(), 3);
         assert!(TrustTier::new(4).is_err());
