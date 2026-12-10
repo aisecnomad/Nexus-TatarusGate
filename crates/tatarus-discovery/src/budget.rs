@@ -91,12 +91,12 @@ impl AutomationBudget {
             return 0;
         }
         // 5% rounded up, minimum 1.
-        let cap = (u64::from(eligible) * u64::from(MAX_BACKEND_PERCENT_PER_HOUR)).div_ceil(100);
+        let product = u64::from(eligible).saturating_mul(u64::from(MAX_BACKEND_PERCENT_PER_HOUR));
+        let cap = product.div_ceil(100);
         u32::try_from(cap.min(u64::from(u32::MAX))).unwrap_or(u32::MAX)
     }
 
     /// Checks whether a new automatic hold is within budget.
-    #[must_use]
     pub fn check(&mut self, now: UnixMillis) -> Result<(), BudgetDeny> {
         self.prune(now);
 

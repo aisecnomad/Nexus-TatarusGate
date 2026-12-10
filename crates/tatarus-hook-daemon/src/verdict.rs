@@ -83,7 +83,7 @@ pub fn resolve_headless(verdict: HookVerdict) -> HookVerdict {
         HookVerdict::Ask { question } => HookVerdict::Deny(HookDenyReason::PolicyDenied {
             rule_id: format!("headless_promotion:{question}"),
         }),
-        other => other,
+        other @ (HookVerdict::Allow | HookVerdict::Deny(_) | HookVerdict::Modify { .. }) => other,
     }
 }
 
