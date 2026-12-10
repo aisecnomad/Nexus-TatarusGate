@@ -15,9 +15,9 @@ This document expands the ten core invariants with concrete test vectors (or pro
 
 ## INV-02: Authority only narrows
 
-**Formal property:** The child names one authorized target. The Token Service derives its scopes for that audience and bounds expiry by the parent deadline and 60 seconds. A registered agent or agentic tool server spends one hop. Ordinary tools and models retain the remaining budget.
+**Formal property:** The child names one authorized target. The Token Service derives its scopes for that audience and bounds expiry by the parent deadline, the tree's end and 60 seconds. A registered agent or agentic tool server spends one hop. Ordinary tools and models retain the remaining budget.
 
-- Vector 2.1. The child expires by the earlier of the parent expiry and the 60-second limit.
+- Vector 2.1. The child expires by the earliest of the parent expiry, the tree's end and the 60-second limit. A parent with 1 second left yields a child that expires with it. A parent with less than a second left is refused.
 - Vector 2.2. Reject a target outside the grant or a scope outside the authority granted for that target.
 - Vector 2.3. At zero hops refuse another agentic delegation. An otherwise authorized ordinary tool call can proceed.
 

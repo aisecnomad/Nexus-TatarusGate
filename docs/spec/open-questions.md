@@ -4,7 +4,7 @@ The specification depends on material it names and does not contain, and it leav
 
 ## Resolved
 
-**C-2. Licence.** The source says "Core (MIT)" in the capability table and "TatarusGate's own code is Apache-2.0" in the licence section. The repository `LICENSE` is MIT, and the licence section of the published specification now says MIT (recorded in [ADR 0016](../adr/0016-licence.md), pending maintainer confirmation). Model weights stay as the source describes them: the default bundle may contain Apache-2.0 and MIT models, and Llama or Gemma weights are opt-in.
+**C-2. Licence.** The source says "Core (MIT)" in the capability table and "TatarusGate's own code is Apache-2.0" in the licence section. The repository `LICENSE` is MIT, and the licence section of the published specification now says MIT (recorded in [ADR 0016](../adr/0016-licence.md), confirmed by the maintainer). Model weights stay as the source describes them: the default bundle may contain Apache-2.0 and MIT models, and Llama or Gemma weights are opt-in.
 
 ## Open, because the source does not contain the answer
 

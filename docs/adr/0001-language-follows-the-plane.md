@@ -97,7 +97,7 @@ The historical Dec-4 ballot text above is preserved verbatim as the record of th
   - **V7 (`Library`):** Settled in [ADR 0018](0018-the-decision-path-is-a-library.md) — `tatarus-pep` holds the shared decision path across both the thin `agentgateway` fork ([ADR 0026](0026-phase2-fork-retention.md)) and Envoy `ext_authz`/`ext_proc` (`tatarus-envoy`).
   - **V9 (`Range` numeric profile):** Settled across `tatarus-canon`, Go (`controller/internal/jcs`, `contracts/jcs/go`), and Python (`contracts/jcs/python`, `reference/`); see [`tests/fixtures/contracts/jcs/README.md`](../../tests/fixtures/contracts/jcs/README.md).
   - **Tool-descriptor pins & workspace lints:** Settled in [ADR 0019](0019-unsupported-tool-members.md) and [ADR 0020](0020-rust-workspace-and-lints.md).
-  - **Licence:** Repository `LICENSE` is MIT; [ADR 0016](0016-licence.md) records the MIT choice (pending maintainer confirmation).
+  - **Licence:** Repository `LICENSE` is MIT; [ADR 0016](0016-licence.md) records the MIT choice, confirmed by the maintainer.
 - **Go canonical-JSON differential oracle (`Rule 1`):** `contracts/jcs/go` and `controller/internal/jcs` operate solely as verify-only differential oracles replaying the shared `tests/fixtures/contracts/jcs/vectors.json` corpus; `tools/ci/check_go_differential.py` verifies no production Go package imports `controller/internal/...`.
 - **Superseded historical branch references:** The pre-merge `claude/zealous-bardeen-biriqv` commits (`2531328`, `d9b5bfa`) cited in the Dec-4 snapshot above are historical only; single-use approval consumption and durable Receipt WAL intents are now implemented directly in the merged Rust workspace (`crates/tatarus-token`, `crates/tatarus-wal`, `crates/tatarus-dispatch-record`, `crates/tatarus-pep`).
 

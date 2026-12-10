@@ -1283,3 +1283,107 @@ fn verify_reads_exactly_the_limit() {
         Some(TokenError::Malformed)
     );
 }
+
+/// The order of the P-256 base point, big-endian (SEC 2, section 2.4.2).
+const P256_ORDER: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
+];
+
+/// Replaces `s` with `n - s` in a 64-byte `r || s` signature. The result
+/// verifies for the same message and key, and anyone can compute it from a
+/// signature they have seen, without the private key.
+fn negate_s(signature: &mut [u8]) {
+    assert_eq!(signature.len(), 64);
+    let mut borrow = 0u16;
+    for (n, s) in P256_ORDER
+        .iter()
+        .rev()
+        .zip(signature[32..].iter_mut().rev())
+    {
+        let have = u16::from(*n);
+        let need = u16::from(*s) + borrow;
+        if have >= need {
+            *s = u8::try_from(have - need).unwrap();
+            borrow = 0;
+        } else {
+            *s = u8::try_from(have + 256 - need).unwrap();
+            borrow = 1;
+        }
+    }
+    assert_eq!(borrow, 0, "s was not below the group order");
+}
+
+/// The other spelling of an ES256 token: the same header and payload under
+/// the signature `(r, n - s)`.
+fn other_spelling(token: &str) -> String {
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    let mut signature = b64url_decode_strict(signature).unwrap();
+    negate_s(&mut signature);
+    format!("{signed}.{}", b64url_encode(&signature))
+}
+
+/// A signer that hands back the high spelling of every signature, as a key
+/// manager or an HSM is free to do: ECDSA does not say which of the two a
+/// signer returns.
+struct HighSpelling<'a>(&'a SigningKey);
+
+impl Signer for HighSpelling<'_> {
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.0.algorithm()
+    }
+
+    fn key_id(&self) -> KeyId {
+        self.0.key_id()
+    }
+
+    fn public_key(&self) -> PublicKey {
+        self.0.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+        // `SigningKey` returns the low spelling, so its negation is the high one.
+        let mut signature = self.0.sign(message)?;
+        negate_s(&mut signature);
+        Ok(signature)
+    }
+}
+
+// T-001 (known limit C1). A delegation token is minted by this product, so it
+// has one spelling: the verifier refuses the second, which an observer can
+// compute from a token it has seen.
+#[test]
+fn the_second_spelling_of_a_minted_tokens_signature_is_refused() {
+    let key = issuer_key();
+    let keys = pinned(&[key]);
+    let token = sign(&example(), &uri(ISSUER), key).unwrap();
+    verify(&token, &keys, NOW).unwrap();
+
+    let twin = other_spelling(&token);
+    assert_ne!(twin, token);
+    // The twin is a valid ECDSA signature over the same bytes: only the rule
+    // on the spelling stands between it and acceptance.
+    let (signed, signature) = twin.rsplit_once('.').unwrap();
+    key.public_key()
+        .verify(signed.as_bytes(), &b64url_decode_strict(signature).unwrap())
+        .unwrap();
+    assert_eq!(verify(&twin, &keys, NOW), Err(TokenError::Signature));
+}
+
+// The rule above is only safe if every token the product mints carries the
+// low spelling, whichever `Signer` made the signature. Without that, about
+// half the tokens of a key held in a key manager would be refused.
+#[test]
+fn a_signer_that_returns_the_high_spelling_still_mints_a_token_that_verifies() {
+    let key = issuer_key();
+    let keys = pinned(&[key]);
+    for _ in 0..8 {
+        let token = sign(&example(), &uri(ISSUER), &HighSpelling(key)).unwrap();
+        verify(&token, &keys, NOW).unwrap();
+        // And its other spelling is the one that is refused.
+        assert_eq!(
+            verify(&other_spelling(&token), &keys, NOW),
+            Err(TokenError::Signature)
+        );
+    }
+}
