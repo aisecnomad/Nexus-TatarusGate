@@ -93,11 +93,14 @@ stops all of the tenant's traffic, for good.
    confirm with them the date the tenant's remaining data is deleted.
 
 8. If step 3 ran, save the verified revocation head, and store a copy away
-   from the authority's host.
+   from the authority's host. The journal must still hold the cluster's last
+   retained head (`REVOCATION_CHECKPOINT`), so a journal that lost kills it
+   held before cannot pass.
 
    ```bash
    tatarusctl revocation-checkpoint --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" \
-     --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" > "$EVIDENCE_DIR/revocation-head.json"
+     --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
+     --checkpoint "$REVOCATION_CHECKPOINT" > "$EVIDENCE_DIR/revocation-head.json"
    ```
 
 ## Exit check

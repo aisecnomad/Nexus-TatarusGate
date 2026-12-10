@@ -3,7 +3,7 @@
 > **Today:** this is a Phase 4 procedure, and almost none of it is built: no
 > global load balancing, no cross-region restore and no global revocation tier
 > ([Read this first](README.md#read-this-first)). Without the global tier a
-> kill lives only in the journal of the cluster that took it, so step 4
+> kill lives only in the journal of the cluster that took it, so step 3
 > re-issues in the surviving cluster the kills that must still hold.
 
 ## Trigger
@@ -49,11 +49,7 @@ Calls in flight have an unknown outcome until resolved from receipts.
    processed only in the lost region waits for that region. The matrix
    decides, never the load balancer. Record the decision per tenant.
 
-3. Not yet available: moving traffic through TatarusGate. Instead, change the
-   global load balancer or DNS for the tenants allowed to move, by its own
-   procedure, and record the time.
-
-4. Re-issue, in the surviving cluster, the kills that must still hold there.
+3. Re-issue, in the surviving cluster, the kills that must still hold there.
    Each cluster's authority holds only its own list, so a kill issued in the
    lost cluster does not reach this one. `CLUSTER`, `AUTHORITY_DIR` and
    `AUTHORITY_KEY` stay those of the surviving cluster.
@@ -86,10 +82,18 @@ Calls in flight have an unknown outcome until resolved from receipts.
 
    A refusal means nothing in that copy is used. "record hash mismatch" or
    "signature verification failed" means the copy was altered or came from
-   another authority; "journal does not include the retained revocation
-   checkpoint" means it is older than the retained head and lacks later
-   kills. Find a better copy and run the block again, or fall back to the
+   another authority. "journal does not include the retained revocation
+   checkpoint" means no record of the copy matches the head: the copy is
+   older than the head, or the head comes from another journal, such as
+   another cluster's, so check where the head came from before you discard
+   the copy. Find a better copy and run the block again, or fall back to the
    incident records below.
+
+   A verified copy holds the lost cluster's kills up to the head in its
+   `verified.json`, and none after it: a kill the lost authority took after
+   the copy was made is missing. When several copies verify, use the one
+   with the highest head. The review below also lists the records of the
+   lost cluster above that head that earlier incidents kept.
 
    If no copy of the journal can be verified, the `kills.jsonl` files of
    earlier incidents are what remains. Not yet available: verifying the
@@ -123,10 +127,22 @@ Calls in flight have an unknown outcome until resolved from receipts.
      && wc -l "$EVIDENCE_DIR/retained.tsv" "$EVIDENCE_DIR/reissue.tsv" "$EVIDENCE_DIR/not-reissued.tsv"
    ```
 
-   Manual: the incident commander reviews both lists before going on, since
-   a kill wider than one namespace needs that role
+   On the verified path, list the lost cluster's records that earlier
+   incidents kept from after the copy's head:
+
+   ```bash
+   jq -r --arg cluster "$LOST_CLUSTER" --argjson head "$(jq '.head.sequence' "$(dirname "${RETAINED_KILLS:?}")/verified.json")" \
+     'select(.body.stream == $cluster and .body.sequence > $head) | [.body.sequence, .body.payload.selector.tenant, (.body.payload.selector.kind | gsub("_"; "-")), .body.payload.selector.value, .body.payload.reason_code] | @tsv' \
+     /path/to/earlier-incidents/*/kills.jsonl | sort -u > "$EVIDENCE_DIR/after-copy.tsv"
+   ```
+
+   Manual: the incident commander reviews these lists before going on,
+   since a kill wider than one namespace needs that role
    ([Who may kill](../spec/architecture.md#who-may-kill)). Remove from
-   `reissue.tsv` any line you cannot account for, and record why. Not yet
+   `reissue.tsv` any line you cannot account for, and record why. A line of
+   `after-copy.tsv` is unverified: add its tenant, kind, value and reason to
+   `reissue.tsv`, tab-separated, only if its incident's record accounts for
+   it. Not yet
    available: re-issuing a session cutoff. Instead, for each
    `session-cutoff` line, end that user's sessions at the identity provider
    by its own procedure, and record the time.
@@ -172,6 +188,20 @@ Calls in flight have an unknown outcome until resolved from receipts.
    done < "$EVIDENCE_DIR/reissue.tsv"
    ```
 
+   Manual: no gateway or Token Service refuses a request because of a kill
+   yet ([Read this first](README.md#read-this-first)). For each line
+   re-issued, also stop what it names in this cluster, and record the move:
+   for a workload, agent, tool or backend, one of the moves that section
+   lists; for a user, disable the account at the identity provider; for a
+   tenant, a deny network policy on its namespaces.
+
+4. Not yet available: moving traffic through TatarusGate. Instead, change the
+   global load balancer or DNS for the tenants allowed to move, by its own
+   procedure, and record the time. Move a tenant only once step 3 has
+   re-issued its lines of `reissue.tsv` here, or recorded them as not
+   re-issued: until then a user, workload or agent killed in the lost
+   cluster is not killed here. A tenant with no line can move at once.
+
 5. Not yet available: restoring the lost region's stores in another region:
    PostgreSQL from its asynchronous replica and point-in-time backups (up to 5
    minutes of data can be lost), the Token Vault, and the Registry, policy
@@ -191,18 +221,28 @@ Calls in flight have an unknown outcome until resolved from receipts.
    safely.
 
 8. Save the verified revocation head of the surviving cluster, and store a
-   copy away from its authority's host.
+   copy away from its authority's host. The journal must still hold the
+   cluster's last retained head, so a journal that lost kills it held before
+   cannot pass.
 
    ```bash
    tatarusctl revocation-checkpoint --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" \
-     --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" > "$EVIDENCE_DIR/revocation-head.json"
+     --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
+     --checkpoint "$REVOCATION_CHECKPOINT" > "$EVIDENCE_DIR/revocation-head.json"
    ```
+
+9. Manual: before the lost region takes traffic again, check each of its
+   journals against its last retained head, then re-issue there every kill
+   the surviving clusters took from `declared-at` on, by step 3's
+   procedure with the surviving cluster as the source. Until then a user or
+   workload killed during the outage is not killed there.
 
 ## Exit check
 
 - The tenants allowed to move are served from another region, within 15
   minutes of the declaration.
 - Every restored store accepts writes, within 30 minutes of the declaration.
+- Each re-issued line has its stopping move recorded (step 3).
 - Every line of `reissue.tsv` has a signed kill record from the surviving
   cluster, and the journal holds the last of them in its place. The `comm`
   line prints each line left without a record, so it must print nothing.

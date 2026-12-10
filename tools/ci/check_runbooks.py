@@ -28,8 +28,8 @@ The check fails when:
   subcommand requires, or gives a kill or a watch a tenant, value, owner or
   reason code that the revocation authority refuses;
 * a number it quotes from the code, such as the journal capacity that a
-  capacity check computes with, differs from the constant in the code, or
-  that constant cannot be read;
+  capacity check computes with or the heartbeat skew bound, differs from the
+  constant in the code, or that constant cannot be read;
 * its drill record does not open with ``Unconfirmed:`` or ``Confirmed:``
   (``OPS-046``: a target no drill has measured is reported as unconfirmed),
   or has no table whose columns include the date, who ran the drill and the
@@ -94,9 +94,11 @@ REVOCATION_STATE = Path("crates") / "tatarus-revocation-state" / "src"
 # checks in regional-failover.md and suspected-compromise-of-an-enforcement-
 # point.md compute with these, so a limit that changes in the code without
 # the runbooks would let a kill list overrun the journal, or refuse one that
-# fits. Patterns match the runbook with its whitespace made single spaces,
-# so a quote may wrap over lines; TheRepository's tests check that each still
-# finds one.
+# fits. The skew bound is how clock-fault.md and revocation-partition.md tell
+# a wrong clock from a cut path, so a bound that changed in the code alone
+# would send the on-call engineer to the wrong runbook. Patterns match the
+# runbook with its whitespace made single spaces, so a quote may wrap over
+# lines; TheRepository's tests check that each still finds one.
 NUMBER = r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"  # 10,000 or 10000, never a trailing comma
 QUOTED_NUMBERS = (
     (r"holds at most " + NUMBER + r" entries", REVOCATION_STATE / "revocation.rs", "MAX_ENTRIES"),
@@ -107,6 +109,11 @@ QUOTED_NUMBERS = (
     (r"must print at least " + NUMBER, REVOCATION_STATE / "revocation.rs", "DEFAULT_OPERATOR_RESERVE"),
     (r"If it is below " + NUMBER, REVOCATION_STATE / "revocation.rs", "DEFAULT_OPERATOR_RESERVE"),
     (r"name up to " + NUMBER + r" receipts", REVOCATION_STATE / "receipt.rs", "MAX_RECEIPTS"),
+    # Not the Trigger's "skew above 500 ms": that is the specification's text,
+    # pinned to its table, and a deviation from it is recorded, not linted.
+    (r"more than " + NUMBER + r" ms (?:from|late)", REVOCATION_STATE / "revocation.rs", "MAX_CLOCK_SKEW_MS"),
+    (r"Past " + NUMBER + r" ms it marks itself stale", REVOCATION_STATE / "revocation.rs", "MAX_CLOCK_SKEW_MS"),
+    (r"clock is within " + NUMBER + r" ms", REVOCATION_STATE / "revocation.rs", "MAX_CLOCK_SKEW_MS"),
 )
 
 

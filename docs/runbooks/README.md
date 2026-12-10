@@ -88,13 +88,19 @@ export AUTHORITY_DIR=/var/lib/tatarus/revocation   # the directory `tatarusctl s
 export CLUSTER=cluster-a                           # the cluster that authority serves
 export AUTHORITY_KEY=/etc/tatarus/revocation.pub   # pinned public key of the revocation authority
 export FRESHNESS_KEY=/etc/tatarus/freshness.pub    # pinned public key for freshness heartbeats
+export REVOCATION_CHECKPOINT=/var/lib/tatarus/checkpoints/latest.json   # the cluster's last retained head
 export OPERATOR=oncall:your-name                   # recorded as the owner of each kill
 export EVIDENCE_DIR="$HOME/incident-$(date -u +%Y%m%dT%H%MZ)"
 mkdir -p "$EVIDENCE_DIR"
 ```
 
 The values above are examples; use your deployment's. A runbook sets the
-variables of its own incident in its first step. `OPERATOR`, tenants,
+variables of its own incident in its first step. `REVOCATION_CHECKPOINT` is
+a copy of the head that the last incident or drill saved and stored away
+from the authority's host: fetch it from that store, not from the host
+itself, which a fault may have rolled back. A cluster that has never saved
+a head has nothing to pin: leave `--checkpoint` out that once, and record
+that the head was not pinned. `OPERATOR`, tenants,
 selector values and reason codes must be identifiers the revocation authority
 accepts: 1 to 256 letters, digits and the characters `._:/-`. A SPIFFE ID
 passes.

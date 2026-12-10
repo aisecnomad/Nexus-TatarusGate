@@ -598,6 +598,8 @@ QUOTING = (
     "   ```\n\n"
     "   The line must print at least 2000. If it is below 2,000, stop. An\n"
     "   empty journal means none are in use, so 10,000 less the lines stay free.\n"
+    "   A heartbeat that arrives more than\n"
+    "   500 ms late is refused.\n"
 )
 
 
@@ -611,10 +613,11 @@ class TheQuotedNumbers(Fixture):
         self.limits(entries="10_000", reserve="2_000", receipts="100_000")
         self.write("node-compromise.md", runbook(steps=QUOTING))
 
-    def limits(self, entries, reserve, receipts):
+    def limits(self, entries, reserve, receipts, skew="500"):
         (self.source / "revocation.rs").write_text(
             f"pub const MAX_ENTRIES: usize = {entries};\n"
-            f"pub const DEFAULT_OPERATOR_RESERVE: usize = {reserve};\n",
+            f"pub const DEFAULT_OPERATOR_RESERVE: usize = {reserve};\n"
+            f"const MAX_CLOCK_SKEW_MS: u64 = {skew};\n",
             encoding="utf-8",
         )
         (self.source / "receipt.rs").write_text(
@@ -641,10 +644,14 @@ class TheQuotedNumbers(Fixture):
         self.assertEqual(sum("DEFAULT_OPERATOR_RESERVE" in error for error in errors), 3)
         self.assertEqual(sum("MAX_RECEIPTS" in error for error in errors), 1)
 
+    def test_a_skew_bound_changed_in_the_code_is_reported(self):
+        self.limits(entries="10_000", reserve="2_000", receipts="100_000", skew="400")
+        self.assertOneError("quotes 500 for MAX_CLOCK_SKEW_MS", "sets it to 400")
+
     def test_a_constant_that_cannot_be_read_fails_closed(self):
         (self.source / "revocation.rs").unlink()
         errors = self.errors()
-        self.assertEqual(len(errors), 6, errors)
+        self.assertEqual(len(errors), 7, errors)
         self.assertTrue(all("does not define once" in error for error in errors), errors)
 
     def test_a_constant_defined_twice_fails_closed(self):

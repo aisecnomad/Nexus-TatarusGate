@@ -88,11 +88,14 @@ groups keep working.
    requests, which the pause in step 2 already holds.
 
 7. Save the verified revocation head, and store a copy away from the
-   authority's host.
+   authority's host. The journal must still hold the cluster's last retained
+   head (`REVOCATION_CHECKPOINT`), so a journal that lost kills it held before
+   cannot pass.
 
    ```bash
    tatarusctl revocation-checkpoint --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" \
-     --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" > "$EVIDENCE_DIR/revocation-head.json"
+     --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
+     --checkpoint "$REVOCATION_CHECKPOINT" > "$EVIDENCE_DIR/revocation-head.json"
    ```
 
 8. Manual: once the source is stopped and its requests are denied, tell the

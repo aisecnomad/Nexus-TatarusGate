@@ -253,11 +253,15 @@ never clear one. Other nodes keep serving.
    made it, and any tree left without a kill.
 
 10. Save the verified revocation head now that the kills are in. Store a copy
-    away from the authority's host: it proves the kills were retained.
+    away from the authority's host: it proves the kills were retained. The
+    journal must still hold the cluster's last retained head
+    (`REVOCATION_CHECKPOINT`), so a journal that lost kills it held before
+    cannot pass.
 
     ```bash
     tatarusctl revocation-checkpoint --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" \
-      --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" > "$EVIDENCE_DIR/revocation-head.json"
+      --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
+      --checkpoint "$REVOCATION_CHECKPOINT" > "$EVIDENCE_DIR/revocation-head.json"
     ```
 
 11. When the incident lead agrees that the evidence in `$EVIDENCE_DIR` is

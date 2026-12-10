@@ -43,16 +43,32 @@ revocation authority's journal does not live in this database.
    ```bash
    export DB_HOSTS=pg-0.pg,pg-1.pg,pg-2.pg     # every member of the cluster, comma-separated
    export DB_NAME=tatarus
+   export PGUSER=postgres                      # may promote, ALTER SYSTEM and reload, and reads every session (pg_read_all_stats)
+   export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/tatarus/postgres-ca.pem
+   export PRIMARY_LOST_AT=2026-01-01T00:00:00Z # when the primary was lost: from monitoring, or its last log line
+   echo "$PRIMARY_LOST_AT" > "$EVIDENCE_DIR/primary-lost-at"
    date -u +%Y-%m-%dT%H:%M:%SZ > "$EVIDENCE_DIR/started-at"
    ```
 
-2. Find out whether any member accepts writes. A row ending in `f` names a
-   writable primary; go to step 7. No row means there is no primary: go on.
+   The role must read every session's state: to any other role, the
+   commits that wait for a standby in step 7 and the exit check look like
+   none. Verifying the server's certificate matters because the members'
+   answers choose the new primary, and a forged answer chooses wrong.
+
+2. Find out whether any member accepts writes. Each member answers on its
+   own, so a failure on your side cannot pass for a lost primary.
 
    ```bash
-   psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5" \
-     -Atc 'SELECT inet_server_addr(), pg_is_in_recovery()'
+   for HOST in ${DB_HOSTS//,/ }; do
+     psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery()" || echo "$HOST: no answer"
+   done
    ```
+
+   A row ending in `f` names a writable primary: go to step 7. There is no
+   primary only when every member that answers prints `t` and every member
+   that does not is lost, its host or zone down. An authentication, name or
+   database error is a fault on your side: fix it and run the check again.
+   Fencing a primary that still serves stops every write for nothing.
 
 3. Not yet available: automatic failover with fencing, in under 60 seconds.
    Instead, the platform on-call fences, promotes and repoints by hand
@@ -62,8 +78,11 @@ revocation authority's journal does not live in this database.
 4. Manual: fence the old primary first. Stop it, isolate its host or detach
    its storage, and confirm that it cannot accept a write. Promoting a standby
    while the old primary can still accept writes splits the database, and
-   writes to one side are lost. Keep it fenced, and never start it on its old
-   data again: it may hold commits that no standby received. Rebuild it as a
+   writes to one side are lost. The fence must hold when a supervisor or a
+   controller restarts the server: on Kubernetes a StatefulSet recreates a
+   deleted pod on its old volume, so use your PostgreSQL operator's fencing,
+   or keep the volume from attaching. Keep it fenced, and never start it on
+   its old data again: it may hold commits that no standby received. Rebuild it as a
    standby of the new primary, with `pg_rewind` if the cluster runs with data
    checksums or `wal_log_hints = on`, otherwise from a fresh base backup, and
    keep the old data directory until the incident is closed.
@@ -76,6 +95,13 @@ revocation authority's journal does not live in this database.
    holds, and its position grows until it has. Once no position changes,
    choose the member with the highest one: promoting another loses the
    commits only it holds.
+
+   Promote only when the members that answered must hold every
+   acknowledged commit. With `ANY k` or `FIRST k` of the old primary's `n`
+   synchronous standbys, at least `n - k + 1` of those `n` must have
+   answered the listing; otherwise a commit acknowledged only by members
+   that did not answer may be on none that did. Wait for them, or have the
+   incident commander accept that loss, and record the decision.
 
    Set the new primary's synchronous standbys while it is still a standby,
    then promote it. In that order no commit after the promotion is
@@ -146,12 +172,11 @@ revocation authority's journal does not live in this database.
    `SYNC_STANDBYS` do not match the standbys' `application_name`: correct
    the setting as in step 5.
 
-8. Not yet available: counting live trees as tainted and rebuilding the
-   volatile caches after the failover, which gateways do on their own in the
-   specification. The rebuild exists as a library function
-   (`VolatileReplayCache::rebuild_after_failover` in `tatarus-state-store`),
-   and no gateway runs yet. Instead, record this as open in the incident
-   record so that the drill checks it once gateways exist.
+8. Not yet available: counting live trees as tainted while the primary is
+   failed over, which gateways do on their own in the specification
+   ([When a dependency is down](../spec/architecture.md#when-a-dependency-is-down)).
+   No gateway runs yet. Instead, record this as open in the incident record
+   so that the drill checks it once gateways exist.
 
 9. Manual: if the database was restored from a backup rather than failed
    over, apply every revocation entry recorded after the backup was taken
@@ -184,8 +209,8 @@ The loop prints `f` for the new primary only: every other member prints
 primary; fence it at once (step 4). The probe prints `SELECT 1`. The next
 command names at least one synchronous standby: with none, the new primary
 acknowledges commits without a standby, and the probe proves nothing. The
-last prints `0`. Record the time from the loss of the primary to the first
-line of `$EVIDENCE_DIR/writes-completed-at`.
+last prints `0`. Record the time from `$EVIDENCE_DIR/primary-lost-at` to
+the first line of `$EVIDENCE_DIR/writes-completed-at`.
 
 ## Drill record
 
