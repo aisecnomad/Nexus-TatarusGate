@@ -2614,6 +2614,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-middleware"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-net"
 version = "0.1.0"
 dependencies = [
@@ -2821,6 +2831,15 @@ dependencies = [
  "serde",
  "tatarus-core",
  "tatarus-sandbox",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-sidecar"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
  "thiserror",
 ]
 

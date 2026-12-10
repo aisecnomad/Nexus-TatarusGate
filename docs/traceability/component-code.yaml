@@ -218,9 +218,13 @@ components:
       headless promotion and offline resolution. 23 tests. Live Unix socket
       listener, Engine integration, and policy evaluation are separate.'
   middleware-adapter:
-    level: none
+    level: library
+    crate: tatarus-middleware
+    modules: [config, intercept, label]
   sidecar:
-    level: none
+    level: library
+    crate: tatarus-sidecar
+    modules: [boundary, config, netfilter]
   memory-guard:
     level: library
     crate: tatarus-memory-guard
