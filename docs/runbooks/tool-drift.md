@@ -56,23 +56,36 @@ changed description is treated as a possible attack until it is triaged.
 
 2. Not yet available: hiding and denying the changed tool at the gateway,
    which the pin check does on its own in the specification. No gateway runs
-   it yet. Instead, keep the tool out of use until the triage decision, with
-   a second approver. An MCP server takes every tool call at one endpoint, so
+   it yet (`check_tools_list_at` in `tatarus-registry` is library code).
+   Instead, keep the tool out of use, and out of the model's sight, until
+   the triage decision, with a second approver. Denying calls to it is not
+   enough: its changed description still reaches the model in every
+   `tools/list` result, where it can steer calls to the backend's other
+   tools.
+
+   An MCP server takes every tool call at one endpoint, so
    a route on host and path cannot remove one tool, and a rule on the
    `Mcp-Name` header alone misses requests that leave it out, as clients of
    revisions before 2026-07-28 do. Use a rule that denies the one tool by the
    name in the request body if your gateway has one. The rule must parse the
    body as JSON and compare `params.name` of a `tools/call` request: a match
    on the raw bytes misses a name written with JSON escapes, such as
-   `delete` for `delete`. It must also refuse a body that does not
+   `\u0064elete` for `delete`. It must also refuse a body that does not
    parse, a batch (a JSON array), and an object with a duplicate key, as
    `tatarus-mcp` does, because each of those can carry a call the rule did
-   not read. Otherwise ask the backend's owner to remove the tool from the
-   server. If neither can be done
-   within the target, choose between leaving the tool reachable and stopping
-   the whole backend (step 6), and record the choice with both names. Do not
-   kill the tool: a re-pinned tool must come back, and no command lifts a
-   kill.
+   not read. The same gateway must also take the tool out of every
+   `tools/list` result, or put the approved definition from the Registry in
+   its place: in a result sent as a server-sent event stream as well as in
+   a JSON body, and under the name clients see on an aggregated endpoint,
+   with its prefix. A gateway that cannot rewrite responses can only deny the
+   call, which leaves the changed description in front of the model.
+
+   Where no gateway rule does both, the stopgaps that hold are the backend's
+   owner removing the tool from the server, or stopping the whole backend
+   (step 6). Record which one was used, with both names. If none can be done
+   within the target, choose between leaving the tool in use and stopping
+   the whole backend, and record the choice with both names. Do not kill the
+   tool: a re-pinned tool must come back, and no command lifts a kill.
 
 3. Manual: record the finding: the tenant whose Registry entry pins the tool,
    the backend, the tool, the kind of drift, the pinned digest, and the
@@ -93,33 +106,37 @@ changed description is treated as a possible attack until it is triaged.
    digest. The specification gives that to CI, which signs it with the
    AgentBOM, under the scheme `rfc8785-jcs-v2`; the AgentBOM compiler is not
    built, and the Registry's pin code (`pin_tool_definition` in
-   `tatarus-registry`) is library code that no command runs. Do not compute
-   the digest by hand or with another implementation: the reference
-   gateway's `descriptor_pin`, for one, accepts a `null` description that the
-   Registry refuses. The Registry refuses to load a file whose pin is not the
-   digest of the definition stored beside it (`PinMismatch`), so a wrong
-   digest fails the change rather than pinning the wrong definition. Until
-   CI computes it, re-pinning waits for the Registry's owners to compute it
-   with the Registry's own code, and the tool stays out of use.
+   `tatarus-registry`) is library code that no command runs. Nothing checks
+   the pin when the file changes today. The Registry's code refuses a file
+   whose pin is not the digest of the definition stored beside it
+   (`PinMismatch`) only when it loads the file, and no command, service or
+   CI check loads it, so a wrong digest would pass the change unseen. Do not
+   compute the digest by hand or with another implementation: the reference
+   gateway's `descriptor_pin`, for one, hashes a `null` description that the
+   Registry refuses. Until CI computes it, re-pinning waits for the
+   Registry's owners to compute it with the Registry's own code, and the
+   tool stays out of use.
 
 6. Not yet available: quarantining the backend after repeated drift, or after
    a change of its identity or signature. No drift counter exists, and the
    controller's backend quarantine is library code. Instead, stop the backend
-   at the platform as [Vulnerable component sweep](vulnerable-component-sweep.md)
-   does in its steps 3 to 6. First create `stop.tsv`, `stop-checks.tsv` and
-   `routes-removed.tsv` in `$EVIDENCE_DIR`, as its step 2 does, and write
-   one line of `stop.tsv` for each cluster this backend runs in: its name,
-   the `kubectl` context of that cluster, its namespace and its Deployment,
-   separated by tabs. For a backend you do not run, remove its routes as that
-   runbook's step 5 says. Restore the backend only as its step 8 says: two
-   people agree, and both names are recorded.
+   at the platform as
+   [Vulnerable component sweep](vulnerable-component-sweep.md) does in its
+   steps 3 to 6. First create `stop.tsv`, `stop-checks.tsv` and
+   `routes-removed.tsv` in `$EVIDENCE_DIR`, as its step 2 does, and write one
+   line of `stop.tsv` for each workload that runs this backend in each
+   cluster, as its step 2 says: its name, the `kubectl` context of that
+   cluster, its namespace, and the workload as `kubectl` names it, such as
+   `deployment/billing`, separated by tabs. For a backend you do not run,
+   remove its routes as that runbook's step 5 says. Restore the backend only
+   as its step 8 says: two people agree, and both names are recorded.
 
 ## Exit check
 
 The triage decision is recorded with both names, within one working day of
 `PAGED_AT`. The tool is either re-pinned and back in use, or still out of
-use with the reason recorded, or the backend is stopped, with both names and
-the reason.
+use and out of every `tools/list` result, with the stopgap and the reason
+recorded, or the backend is stopped, with both names and the reason.
 
 ## Drill record
 
