@@ -25,17 +25,18 @@ use tatarus_dispatch_record::{
 };
 use tatarus_envoy::config::ProcessingMode;
 use tatarus_envoy::{
-    ExchangeBinding, ExchangedCredential, ExtAuthzOutcome, ExtProcRequestOutcome,
-    InboundHeaderNames, RouteAudiencePort, StreamSettings, TokenExchangePort, TokenExchangeRequest,
-    check_ext_authz,
+    EnvoyImmediateResponse, ExchangeBinding, ExchangedCredential, ExtAuthzOutcome,
+    ExtProcRequestOutcome, ExtProcResponseOutcome, InboundHeaderNames, RouteAudiencePort,
+    StreamSettings, TokenExchangePort, TokenExchangeRequest, check_ext_authz,
 };
 use tatarus_extproc::{
-    FactsSlot, IntentFailure, RequestOutcome, Stopped, WalIntentPort, process_request,
+    AnsweredCall, FactsSlot, IntentFailure, RequestOutcome, SentCall, Stopped, WalIntentPort,
+    process_request,
 };
 use tatarus_pep::{
-    AdmissionAnswer, Admitted, Allowed, Call, Caller, Completion, EchoedTag, EngineAnswer,
-    EngineReply, Port, PortFailure, Ports, PresentedToken, Reservation, ResponseAnswer,
-    ResponseReply, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
+    AdmissionAnswer, Admitted, Allowed, Call, Caller, EchoedTag, EngineAnswer, EngineReply, Port,
+    PortFailure, Ports, PresentedToken, Refused, Reservation, ResponseAnswer, ResponseReply,
+    RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
 };
 use tatarus_revocation::Freshness;
 use tatarus_wal::statement::BundleVersions;
@@ -427,6 +428,65 @@ fn settle(stopped: Stopped<Vec<u8>>) {
     }
 }
 
+/// The sample call forwarded with every replica up: Envoy has the reply
+/// that releases it, and the adapter holds the sent call.
+fn forwarded(rig: &Rig) -> SentCall {
+    let mut exchange = Exchange::new(&rig.replicas, false);
+    let outcome = run(rig, Deposit::Facts(facts()), GENEROUS, &mut exchange);
+    let RequestOutcome::Forward(recorded) = outcome else {
+        panic!("the sample call is forwarded: {outcome:?}");
+    };
+    let (reply, sent) = recorded.dispatch();
+    assert_eq!(reply.body_replacement(), CANONICAL_BODY);
+    assert_eq!(sent.operation(), &operation());
+    sent
+}
+
+const BACKEND_RESPONSE: &[u8] = b"{\"status\":\"ok\"}";
+
+fn committed() -> BackendResult {
+    BackendResult {
+        outcome: BackendOutcome::Committed,
+        reference: None,
+    }
+}
+
+/// The Engine's reply on the response of `answered`, with `answer`.
+fn engine_says(
+    answered: &AnsweredCall,
+    answer: ResponseAnswer<Vec<u8>>,
+) -> Port<ResponseReply<Vec<u8>>> {
+    Ok(ResponseReply {
+        tag: EchoedTag::from_wire(answered.tag().wire()),
+        operation: operation(),
+        answer,
+    })
+}
+
+/// The status and reason Envoy is told for a refusal, with its debt settled.
+fn told_for(mut refused: Refused) -> (u16, Reason) {
+    let response = EnvoyImmediateResponse::from_pep_refused(&refused);
+    drop(refused.take_debt());
+    (response.http_status, response.refusal.reason)
+}
+
+/// What reconciliation reports for the records on the replicas, an hour on.
+fn findings(rig: &Rig) -> Vec<FindingKind> {
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    reconcile(
+        &sorted.intents,
+        &sorted.outcomes,
+        &[],
+        &[],
+        &ReceiptSummary::new([]),
+        &[],
+        NOW.plus(HOUR),
+    )
+    .into_iter()
+    .map(|finding| finding.kind)
+    .collect()
+}
+
 #[test]
 fn the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential() {
     let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
@@ -438,8 +498,7 @@ fn the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_cr
     };
     assert_eq!(recorded.forward().operation(), &operation());
     assert_eq!(recorded.intent().operation(), &operation());
-    let (forward, intent) = recorded.into_parts();
-    let (reply, dispatched) = forward.dispatch();
+    let (reply, call) = recorded.dispatch();
     let sent = reply.body_replacement().clone();
     assert_eq!(sent, CANONICAL_BODY);
 
@@ -470,30 +529,39 @@ fn the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_cr
     );
 
     // The adapter ends the call: the backend committed and gate 8 released
-    // the response.
-    let answered = dispatched.answered();
-    let reply = Ok(ResponseReply {
-        tag: EchoedTag::from_wire(answered.tag().wire()),
-        operation: operation(),
-        answer: ResponseAnswer::Release(b"{\"status\":\"ok\"}".to_vec()),
-    });
-    let Completion::Deliver(delivery) = answered.record(reply) else {
-        panic!("gate 8 releases the response");
-    };
-    assert_eq!(delivery.into_response(), b"{\"status\":\"ok\"}");
-    let record = rig.runtime.block_on(intent.answered(
-        BackendResult {
-            outcome: BackendOutcome::Committed,
-            reference: None,
-        },
-        false,
-    ));
-    assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
+    // the response. The outcome is on the replicas when the response is
+    // handed back.
+    let answered = call.answered();
+    let reply = engine_says(
+        &answered,
+        ResponseAnswer::Release(BACKEND_RESPONSE.to_vec()),
+    );
+    let ended = rig.runtime.block_on(answered.record(committed(), reply));
     let sorted = rig.replicas.sorted(&rig.pki.roots);
     assert_eq!(sorted.outcomes.len(), 1);
     let outcome = sorted.outcomes[0].statement();
     assert_eq!(outcome.operation_id, operation());
     assert_eq!(outcome.outcome, Outcome::Committed);
+    assert!(!outcome.response_withheld);
+    let (response, record) = ended.into_parts();
+    assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
+    let ExtProcResponseOutcome::Deliver(delivery) = response else {
+        panic!("gate 8 releases the response: {response:?}");
+    };
+    assert_eq!(delivery.into_response(), BACKEND_RESPONSE);
+
+    // The intent has its outcome. What reconciliation still reports for
+    // this approved, high-impact, committed call is the rest of the path,
+    // which is scripted here: no Token Service wrote a mint record, nothing
+    // recorded the approval's use, and no receipt was written.
+    assert_eq!(
+        findings(&rig),
+        vec![
+            FindingKind::HighImpactWithoutMint,
+            FindingKind::ApprovedWithoutApprovalUse,
+            FindingKind::CommittedWithoutReceipt,
+        ]
+    );
     for answer in rig
         .runtime
         .block_on(rig.replicas.stored_by_a_real_replica(&rig.pki.roots))
@@ -762,10 +830,10 @@ fn a_call_the_recorder_policy_would_leave_unrecorded_is_not_forwarded() {
     };
     assert!(recorded.intent().intent().is_some());
     assert_eq!(rig.replicas.sorted(&rig.pki.roots).intents.len(), 1);
-    let (forward, intent) = recorded.into_parts();
-    let (_reply, dispatched) = forward.dispatch();
-    drop(dispatched.not_sent());
-    let record = rig.runtime.block_on(intent.not_sent());
+    let (_reply, call) = recorded.dispatch();
+    let (refused, record) = rig.runtime.block_on(call.not_sent()).into_parts();
+    // Nothing left the node, so the caller may retry.
+    assert_eq!(told_for(refused), (503, Reason::BackendUnavailable));
     assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
 }
 
@@ -815,6 +883,115 @@ fn a_close_that_lost_its_quorum_is_handed_over_whole_with_the_refusal() {
         NOW.plus(HOUR),
     );
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_committed_action_whose_response_gate_8_withholds_is_recorded_as_both() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let answered = forwarded(&rig).answered();
+    let reply = engine_says(&answered, ResponseAnswer::Withhold);
+    let ended = rig.runtime.block_on(answered.record(committed(), reply));
+
+    let (response, record) = ended.into_parts();
+    assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
+    let ExtProcResponseOutcome::Withhold { response, refused } = response else {
+        panic!("gate 8 withholds the response: {response:?}");
+    };
+    assert_eq!(response.refusal.reason, Reason::ResponseWithheld);
+    assert_eq!(told_for(refused).1, Reason::ResponseWithheld);
+
+    // The backend did the work and the caller was not shown the answer. The
+    // record says both, so a later reader does not take the refund as undone.
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.outcome, Outcome::Committed);
+    assert!(outcome.response_withheld);
+}
+
+#[test]
+fn a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let ended = rig.runtime.block_on(forwarded(&rig).no_answer());
+    let (refused, record) = ended.into_parts();
+    assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
+    // A destructive, financial call: the backend may have acted.
+    assert_eq!(told_for(refused).1, Reason::OutcomeUnknown);
+
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.operation_id, operation());
+    assert_eq!(outcome.outcome, Outcome::Unknown);
+}
+
+#[test]
+fn a_reply_that_never_reached_envoy_is_recorded_not_sent() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let ended = rig.runtime.block_on(forwarded(&rig).not_sent());
+    let (refused, record) = ended.into_parts();
+    assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
+    // Nothing left the node, so the caller may retry.
+    assert_eq!(told_for(refused), (503, Reason::BackendUnavailable));
+
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::NotSent);
+    assert!(findings(&rig).is_empty(), "{:?}", findings(&rig));
+}
+
+#[test]
+fn a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let answered = forwarded(&rig).answered();
+    // The backend has acted. Then the WAL loses its replicas.
+    rig.replicas.set_all(Mode::Refuse);
+    let reply = engine_says(
+        &answered,
+        ResponseAnswer::Release(BACKEND_RESPONSE.to_vec()),
+    );
+    let ended = rig.runtime.block_on(answered.record(committed(), reply));
+    let (response, record) = ended.into_parts();
+
+    // Withholding the answer would not undo the refund, so it is delivered.
+    let ExtProcResponseOutcome::Deliver(delivery) = response else {
+        panic!("gate 8 releases the response: {response:?}");
+    };
+    assert_eq!(delivery.into_response(), BACKEND_RESPONSE);
+
+    // The outcome is not durable, and the log says so until it is.
+    let OutcomeRecord::Unrecorded(pending) = record else {
+        panic!("no quorum acknowledged the outcome: {record:?}");
+    };
+    assert!(rig.replicas.sorted(&rig.pki.roots).outcomes.is_empty());
+    assert!(
+        findings(&rig).contains(&FindingKind::IntentWithoutOutcome),
+        "{:?}",
+        findings(&rig)
+    );
+
+    rig.replicas.set_all(Mode::Ack);
+    rig.runtime
+        .block_on(rig.recorder.retry(&pending))
+        .expect("the WAL is back");
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    assert!(
+        !findings(&rig).contains(&FindingKind::IntentWithoutOutcome),
+        "{:?}",
+        findings(&rig)
+    );
+}
+
+#[test]
+fn a_sent_call_that_is_dropped_leaves_its_intent_for_reconciliation_to_report() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    drop(forwarded(&rig));
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert!(sorted.outcomes.is_empty());
+    assert_eq!(findings(&rig), vec![FindingKind::IntentWithoutOutcome]);
 }
 
 #[test]
