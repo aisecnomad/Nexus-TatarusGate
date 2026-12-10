@@ -68,8 +68,8 @@ affected.
    authority runs as. That account reaches the authority's sockets and owns
    its journal, and `tatarusctl` reads keys and the retained head only from
    files owned by the account running it. If this cluster has never saved a
-   head, leave `--checkpoint` out of steps 3, 7, 8 and 10, and record that
-   the head was not pinned.
+   head, leave `--checkpoint` out of steps 3, 8 and 10, give step 7 the
+   stand-in it builds, and record that the head was not pinned.
 
 2. Probe freshness from the affected side, from a workload whose watcher
    configuration ([Phase 0](../phase-0.md)) names an identity on the
@@ -161,11 +161,13 @@ affected.
    - `replay has not reached the retained revocation checkpoint` or `entry
      differs from the retained revocation checkpoint`: run step 3 again
      without `--checkpoint`. If that prints a head, the cluster and keys are
-     right and the journal disagrees with the retained head. If that head is
-     this cluster's, fetched from the store it was saved to, the journal was
-     rolled back or rewritten: go to step 6, and treat the journal as
-     suspect. If you are not sure where the head came from, find the right
-     one before you stop anything.
+     right and the journal disagrees with the retained head. If it refuses
+     with `journal has no revocation entries`, the journal holds no kill,
+     though the retained head records some. Either way, if the retained head
+     is this cluster's, fetched from the store it was saved to, the journal
+     was rolled back or rewritten: go to step 6, and treat the journal as
+     suspect. If you are not sure where the retained head came from, find
+     the right one before you stop anything.
    - Anything else, such as `heartbeat head does not match verified replay`,
      another record error, or a timeout: go to step 6, and treat the journal
      as suspect.
@@ -213,8 +215,8 @@ affected.
    fault to paper over.
 
    ```bash
-   { flock -n 9 && cp -p "$JOURNAL" "$EVIDENCE_DIR/journal-$(date -u +%Y%m%dT%H%M%SZ).copy" \
-       && echo "journal free and copied"; } 9< "$JOURNAL"
+   COPY="$EVIDENCE_DIR/journal-$(date -u +%Y%m%dT%H%M%SZ).copy"
+   { flock -n 9 && cp -p "$JOURNAL" "$COPY" && echo "journal free and copied"; } 9< "$JOURNAL"
    ```
 
    Go on only when it prints `journal free and copied`. If it prints
@@ -230,11 +232,30 @@ affected.
      > "$EVIDENCE_DIR/repair-report-$(date -u +%Y%m%dT%H%M%SZ).json"
    ```
 
+   The repair needs a head even on a cluster that has never saved one, and
+   the empty head passes only when the torn line is the journal's only
+   line. On such a cluster, run this instead. It gives the repair a stand-in
+   built from the copy step 6 made: the head of its last complete record,
+   or the empty head when it has none. A stand-in pins nothing: the repair
+   still verifies every record, but cannot tell whether the journal lost
+   kills.
+
+   ```bash
+   STANDIN="$EVIDENCE_DIR/unpinned-head-$(date -u +%Y%m%dT%H%M%SZ).json"
+   [ -f "${COPY:?run step 6 first}" ] \
+     && sed '$d' "$COPY" | tail -n 1 | jq -c '{sequence: .body.sequence, hash}' > "$STANDIN" \
+     && { [ -s "$STANDIN" ] || echo '{"sequence":0,"hash":null}' > "$STANDIN"; } \
+     && tatarusctl repair-journal --journal "$JOURNAL" --cluster "$CLUSTER" \
+       --key "$AUTHORITY_KEY" --checkpoint "$STANDIN" \
+       > "$EVIDENCE_DIR/repair-report-$(date -u +%Y%m%dT%H%M%SZ).json"
+   ```
+
    The report gives the verified head and the number of bytes removed; the
    copy from step 6 keeps the bytes themselves. `journal already in use`
    means a process still holds the journal: go back to step 6. If the
-   repair refuses for any other reason, do not restart the authority: the
-   journal is suspect (step 8 says where to go).
+   repair refuses for any other reason, or an unpinned repair's head is
+   below the sequence of a kill your records show on this cluster, do not
+   restart the authority: the journal is suspect (step 8 says where to go).
 
 8. Remove the sockets the stopped authority left behind. The command holds
    the journal's lock while it removes them, so no authority can start on
@@ -248,11 +269,24 @@ affected.
    Manual: restart the authority through its supervisor, with the command
    line it ran with: the same journal, the same private signing keys, and
    `--checkpoint` naming its copy of the retained head, so that it refuses a
-   journal rolled back past that head. Never give it `$AUTHORITY_KEY` or
-   `$FRESHNESS_KEY`: they are public keys, and `serve` accepts any 32-byte
-   file as a signing key. With a public key it refuses an existing journal
-   with `signature verification failed`, so check the key paths before you
-   read that message as tampering. Then repeat step 2.
+   journal rolled back past that head. That copy is on the host a fault may
+   have rolled back, so first keep it as evidence and give it the head you
+   fetched in step 1. If `cmp` reports a difference, record it: either a
+   head was saved and not stored away, or the copy was changed. On a cluster
+   that has never saved a head, skip this and restart without
+   `--checkpoint`.
+
+   ```bash
+   export AUTHORITY_CHECKPOINT=/var/lib/tatarus/revocation/checkpoint.json   # the file its supervisor passes to --checkpoint
+   cp -p "$AUTHORITY_CHECKPOINT" "$EVIDENCE_DIR/authority-checkpoint-$(date -u +%Y%m%dT%H%M%SZ).json"
+   cmp "$REVOCATION_CHECKPOINT" "$AUTHORITY_CHECKPOINT" || cp "$REVOCATION_CHECKPOINT" "$AUTHORITY_CHECKPOINT"
+   ```
+
+   Never give the authority `$AUTHORITY_KEY` or `$FRESHNESS_KEY`: they are
+   public keys, and `serve` accepts any 32-byte file as a signing key. With
+   a public key it refuses an existing journal with `signature verification
+   failed`, so check the key paths before you read that message as
+   tampering. Then repeat step 2.
 
    The authority verifies its journal before it opens its sockets. If the
    restart is refused, route it by its first line:
@@ -293,13 +327,15 @@ affected.
 
     On a cluster with no kill yet, it refuses with `journal has no
     revocation entries`: there is no head to save until the first kill.
-    Record that, and save the first head after the first kill.
+    Record that, and save the first head after the first kill. Route any
+    other refusal as in step 3.
 
 ## Exit check
 
 The decision and its time are in the incident record, within 15 minutes of
-the page. On each host recorded in step 2, a probe from the affected side
-ends on `clear`:
+the page. On each host recorded in step 2, with that host's watcher
+configuration in `WATCH_CONFIG`, a probe from the affected side ends on
+`clear`:
 
 ```bash
 AFTER="$EVIDENCE_DIR/probe-after-$(hostname)-$(date -u +%Y%m%dT%H%M%SZ)"

@@ -125,7 +125,9 @@ a copy of the head that the last incident or drill saved and stored away
 from the authority's host: fetch it from that store, not from the host
 itself, which a fault may have rolled back. A cluster that has never saved
 a head has nothing to pin: leave `--checkpoint` out that once, and record
-that the head was not pinned. The cluster, `OPERATOR`, tenants,
+that the head was not pinned. `repair-journal` cannot leave it out:
+[Revocation partition](revocation-partition.md) step 7 builds the stand-in
+it takes instead. The cluster, `OPERATOR`, tenants,
 selector values and reason codes must be identifiers the revocation authority
 accepts: 1 to 256 letters, digits and the characters `._:/-`. A SPIFFE ID
 passes if it is at most 256 bytes long. Check a tenant or a value you set
