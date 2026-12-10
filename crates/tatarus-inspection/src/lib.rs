@@ -21,6 +21,7 @@
 //! | [`router`] | Risk router, structured [`AuditorView`] without raw traces, distinct model-family check, byte-bound [`PendingAuditTicket`]s, outage rules and multimodal policy |
 //! | [`capacity`] | Deep-path slots: reservation by reason, per-tenant reserved concurrency with reclaim, weighted fair queueing, admission control and the `audit_pending` share |
 //! | [`deep_path`] | The inline and hold flows as one state machine over the scheduler and the ticket store, with the auditor behind a port of values |
+//! | [`hosted`] | Provider-hosted tools: which leave with a model request, which are stripped, what the response that follows one owes, and the hold on the next tool call |
 //! | [`streaming`] | 512-byte trailing prose hold-back window, cross-chunk Markdown/HTML link-exfiltration tracker and complete tool-call delta buffering |
 //!
 //! # Rules the crate keeps
@@ -95,6 +96,7 @@ pub mod capacity;
 pub mod deep_path;
 pub mod domains;
 pub mod fast_path;
+pub mod hosted;
 pub mod normalize;
 pub mod router;
 pub mod spotlight;
@@ -120,6 +122,13 @@ pub use fast_path::{
     DEFAULT_CACHE_TTL, DetectorPin, FastPathError, FastPathInput, FastPathResult, Finding,
     FindingCategory, GuardrailExtension, InspectionAction, MAX_SCORE_BPS, WindowCache,
     WindowCacheKey, iban_mod97_valid, luhn_valid, screen_fast_path,
+};
+pub use hosted::{
+    ApprovalCause, ApprovalChoice, HOSTED_SOURCE_PREFIX, HoldTableFull, HostedDisposition,
+    HostedHoldTable, HostedPlan, HostedPolicyAnswer, HostedRefusal, HostedResultDuty,
+    HostedToolKind, HostedToolQuestion, HostedToolRecord, HostedToolResults, HostedUse,
+    MAX_HOSTED_HOLDS, MAX_HOSTED_TOOLS_PER_REQUEST, NextToolCall, RequestedHostedTool, StripReason,
+    StrippedTool,
 };
 pub use normalize::{
     DEFAULT_MAX_WINDOWS, DEFAULT_OVERLAP_BYTES, DEFAULT_WINDOW_BYTES, MAX_NORMALIZE_BYTES,

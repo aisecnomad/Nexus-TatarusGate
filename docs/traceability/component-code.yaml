@@ -142,7 +142,9 @@ components:
       multimodal policy, and the capacity scheduler (reservation by reason, reserved concurrency per tenant,
       weighted sharing, admission control), joined with the ticket store into the inline and hold flows
       by `DeepPathService`, with the auditor behind a port of values. No auditor model inference service
-      yet, and no transport calls the service.
+      yet, and no transport calls the service. `HostedPlan` (`MED-189..206`) settles which provider-hosted
+      tools leave with a model request and what the response that follows one owes; no model route calls
+      it.
   approval-broker:
     level: library
     crates:

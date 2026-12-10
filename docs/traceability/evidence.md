@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 367 of 3,889 requirements have an entry (315 of 2,757 security-critical): 4 full and 363 partial, over 671 named tests.
+Branch `main`. 381 of 3,889 requirements have an entry (327 of 2,757 security-critical): 4 full and 377 partial, over 688 named tests.
 
 ## By section
 
@@ -24,7 +24,7 @@ Branch `main`. 367 of 3,889 requirements have an entry (315 of 2,757 security-cr
 | Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 22 |
 | Inspection | INS | 248 | 0 | 33 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
@@ -2736,6 +2736,174 @@ Partial; not security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
+
+### MED-189: The model route removes every hosted tool that is not in the Registry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Given a request that names one registered hosted tool and one the Registry does not hold, the plan lists the unregistered tool as stripped, asks policy about the registered tool only, and the registered tool alone is among those that leave. A request that names one registered tool twice, or more than 64 hosted tools, is refused.
+
+**Does not show.** The request the provider receives. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent. The caller says which tools are registered; no test covers web search, URL fetch, code execution and file search in each provider format.
+
+Tests:
+- `tatarus-inspection::hosted_tools::a_hosted_tool_that_is_not_in_the_registry_is_removed_and_the_registered_one_stays`
+- `tatarus-inspection::hosted_tools::an_ambiguous_or_oversized_tool_list_is_refused`
+
+### MED-190: A model request that names an unregistered remote server is denied
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A request whose connector names a remote server that is not registered is refused as a whole, with a registered hosted tool beside it and with a policy rule that names the server. MED-Q36 is open on whether such a connector is removed or the request denied; the code denies.
+
+**Does not show.** That nothing reaches the provider. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::a_request_that_names_an_unregistered_remote_server_is_denied_as_a_whole`
+
+### MED-192: Naming a remote MCP server as a provider-side connector is refused unless policy allows it by name
+
+Partial; security-critical; components at level library.
+
+**Shows.** A registered server named as a provider-side connector is refused when the caller reports no rule that allows it by name. With such a rule and a hosted-tool record the connector goes to policy as an external sink, whatever kind its record gives it. With the rule and no record the request is refused, which is the code's reading of MED-Q36.
+
+**Does not show.** The policy rule. Whether policy allows the server by name is a boolean the caller passes; no Cedar policy is evaluated, and the case of a rule that names a different server is the caller's to get right. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::a_registered_server_named_as_a_provider_side_connector_is_refused_unless_policy_allows_it_by_name`
+
+### MED-194: A hosted fetch or connector counts as an external sink
+
+Partial; security-critical; components at level library.
+
+**Shows.** A hosted URL fetch and a hosted connector whose records leave out `external_sink` are put to policy with that class added and marked as external sinks. A web search or a code runner is a sink only when its record says so.
+
+**Does not show.** The Registry refusing such a record or adding the label. This is the decision side only. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::a_hosted_fetch_is_decided_as_an_external_sink_even_when_its_record_leaves_the_class_out`
+- `tatarus-inspection::hosted_tools::a_registered_server_named_as_a_provider_side_connector_is_refused_unless_policy_allows_it_by_name`
+
+### MED-195: The rules for a hosted tool apply to the request that enables it
+
+Partial; security-critical; components at level library.
+
+**Shows.** Policy is asked once about every registered hosted tool of the request. A tool it denies is stripped with the reason `PolicyDenied` under either route choice, and the request does not wait for approval on its account. Over 512 generated requests no denied tool leaves.
+
+**Does not show.** A receipt that names the tool and the rule. Policy is a closure the caller supplies, not Cedar. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::a_hosted_tool_that_policy_denies_never_leaves_with_the_request_whatever_the_route_chooses`
+- `tatarus-inspection::hosted_tools::no_hosted_tool_leaves_unless_policy_allowed_it_or_the_request_waits_for_approval`
+
+### MED-197: Where a hosted tool's class would need approval, the tool is stripped or the whole request needs approval
+
+Partial; security-critical; components at level library.
+
+**Shows.** On a tree with untrusted content, a hosted fetch that policy says needs approval is stripped under the default route choice, and under `ApproveRequest` it stays while the whole request is marked as needing approval with the tool named as the cause. Over 512 generated requests a tool that needed approval leaves only with the request held.
+
+**Does not show.** A request that waits and is released on approval. The disposition says the request needs approval; no approval flow is behind it. What selects between stripping and approval is open (MED-Q30); the code makes it a route choice that defaults to stripping. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::a_hosted_tool_that_would_need_approval_is_stripped_or_holds_the_whole_request`
+- `tatarus-inspection::hosted_tools::no_hosted_tool_leaves_unless_policy_allowed_it_or_the_request_waits_for_approval`
+
+### MED-198: A request that enables a hosted Zone 3 source is decided as if the tree had already taken in Zone 3
+
+Partial; security-critical; components at level library.
+
+**Shows.** On an untainted tree, a request that enables a hosted web search registered as a Zone 3 source has every hosted tool in it put to policy with `untrusted_content` set, so a rule that holds a sink in a tainted tree strips the hosted fetch beside it. With no Zone 3 source in the request nothing is added. A tree whose record could not be read stays assumed or unknown. The code also counts a hosted tool's sensitive-data label before the read, which the requirement does not ask for.
+
+**Does not show.** The decision itself. The taint is handed to a closure that stands in for policy. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::enabling_a_hosted_zone_3_source_decides_every_hosted_tool_as_if_the_tree_were_tainted`
+- `tatarus-inspection::hosted_tools::a_hosted_tool_labelled_sensitive_is_counted_before_it_reads_as_zone_3_intake_is`
+- `tatarus-inspection::hosted_tools::no_hosted_tool_leaves_unless_policy_allowed_it_or_the_request_waits_for_approval`
+
+### MED-199: On a tree that holds sensitive data, each hosted external sink is stripped or the request needs approval
+
+Partial; security-critical; components at level library.
+
+**Shows.** On a tree that holds sensitive data and no Zone 3 content, with policy allowing every tool, a hosted fetch enabled beside a hosted web search is stripped with the reason `SinkOnSensitiveTree`, or under `ApproveRequest` holds the whole request. A sink with no Zone 3 source in the request, and the same pair on a tree with no sensitive data, are left to policy.
+
+**Does not show.** The request the provider receives, and an approval. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::on_a_tree_with_sensitive_data_a_hosted_sink_does_not_leave_beside_a_zone_3_source`
+- `tatarus-inspection::hosted_tools::no_hosted_tool_leaves_unless_policy_allowed_it_or_the_request_waits_for_approval`
+
+### MED-200: The model call itself is decided on the tree's flags as they stand
+
+Partial; not security-critical; components at level library.
+
+**Shows.** For a request that enables a hosted Zone 3 source on an untainted tree, the plan gives the untainted view as the taint for the model call and the tainted view for the hosted tools. Over 512 generated requests the model-call taint equals the tree's view as read.
+
+**Does not show.** A model route that policy allows on the one view and holds on the other. Nothing decides the model call with this value. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::enabling_a_hosted_zone_3_source_decides_every_hosted_tool_as_if_the_tree_were_tainted`
+- `tatarus-inspection::hosted_tools::no_hosted_tool_leaves_unless_policy_allowed_it_or_the_request_waits_for_approval`
+
+### MED-202: The response that follows a hosted tool is scanned as Zone 3
+
+Partial; security-critical; components at level library.
+
+**Shows.** When a hosted tool ran, the duty for the response gives Zone 3 as the zone to scan under. A model answer that repeats an injected instruction, scanned by the fast path under that zone, does not pass and raises `untrusted_content`.
+
+**Does not show.** A response scanned on a model route, and a receipt that labels it Zone 3. The test calls the scanner itself with the duty's zone. Whether a hosted tool ran is the provider's own report, or `CannotTell`, which counts every tool that was sent. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::the_response_that_follows_a_hosted_tool_is_zone_3_taints_the_tree_and_lists_the_tool`
+- `tatarus-inspection::hosted_tools::an_instruction_a_hosted_fetch_brought_in_is_caught_when_the_answer_is_scanned_as_zone_3`
+
+### MED-203: The response that follows a hosted tool taints the tree
+
+Partial; security-critical; components at level library.
+
+**Shows.** The duty for a response that followed a hosted tool always raises `untrusted_content`, and the sensitive-data flag as well when a tool that ran is labelled so. A tool the provider reports that never left with the request raises both flags. When no hosted tool ran there is no duty.
+
+**Does not show.** The write to the tree's record before the response is released, and a later call held under the taint rules. The duty is a value; nothing writes it. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::the_response_that_follows_a_hosted_tool_is_zone_3_taints_the_tree_and_lists_the_tool`
+- `tatarus-inspection::hosted_tools::a_response_that_does_not_say_which_hosted_tools_ran_counts_every_tool_that_was_sent`
+- `tatarus-inspection::hosted_tools::a_hosted_tool_the_provider_reports_that_was_never_sent_is_still_counted_and_raises_everything`
+- `tatarus-inspection::hosted_tools::no_hosted_tool_leaves_unless_policy_allowed_it_or_the_request_waits_for_approval`
+
+### MED-204: A used hosted tool is listed for the auditor among what the agent has read
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The duty lists each hosted tool that ran as a `ReadSourceSummary` named `hosted:<tool>` in Zone 3, once each and in a stable order, in the type the auditor's view takes for what the agent has read.
+
+**Does not show.** An audit whose input lists the tool. Nothing stores the list on the tree or passes it to `prepare_auditor_view`. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::the_response_that_follows_a_hosted_tool_is_zone_3_taints_the_tree_and_lists_the_tool`
+- `tatarus-inspection::hosted_tools::a_response_that_does_not_say_which_hosted_tools_ran_counts_every_tool_that_was_sent`
+
+### MED-205: With hostedToolResults: hold_next_call, the first tool call after such a response needs approval
+
+Partial; security-critical; components at level library.
+
+**Shows.** With `HoldNextCall`, the duty for a response that followed a hosted tool asks for a hold. Once armed in `HostedHoldTable`, the tree's first tool call is answered `NeedsApproval` and its second is not held; another tree is not held. A full table refuses to arm rather than drop a hold.
+
+**Does not show.** A tool call that waits for approval. The table is one process, so a call that arrives at another node is not held; MED-Q30 leaves the scope and the storage of the hold open. Nothing arms the table or asks it at a gate. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::with_hold_next_call_the_first_tool_call_after_the_response_needs_approval_and_only_that_one`
+- `tatarus-inspection::hosted_tools::a_hold_that_cannot_be_armed_is_an_error_and_ended_trees_make_room`
+
+### MED-206: hostedToolResults defaults to taint, which relies on the taint rules
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `HostedToolResults` defaults to `Taint`, and under it the duty for a response that followed a hosted tool asks for no hold.
+
+**Does not show.** A route that reads the option. `HostedPlan` is a library that no model route calls: nothing parses a provider's request format, looks a hosted tool up in the Registry, asks Cedar or rewrites the request that is sent.
+
+Tests:
+- `tatarus-inspection::hosted_tools::the_response_that_follows_a_hosted_tool_is_zone_3_taints_the_tree_and_lists_the_tool`
 
 ### INS-003: An inspection verdict can only restrict a decision
 
