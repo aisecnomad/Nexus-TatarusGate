@@ -15,8 +15,10 @@
 //! - **Approvals at the mint (`ADR 0012`, `DEL-069`, `THR-125`):** The service holds the
 //!   [`tatarus_approval::Ticket`] the approvers signed, recomputes `H` from the subject the
 //!   exchange carries, re-checks the approvers in its own Registry and redeems the ticket in the
-//!   same step as the mint of the token that carries `H` ([`approvals`]). A destructive scope is
-//!   minted only so.
+//!   same step as the mint of the token that carries `H` ([`approvals`]). A destructive scope,
+//!   and any scope toward a backend the entry file marks an external sink, is minted only so:
+//!   the service reads no taint record, and a tree whose taint it cannot read is fully tainted
+//!   toward a sink (`DEL-068`).
 //! - **Service & Forwarding-Gateway Egress Binding (`ADR 0006`, `RMP-031`):** Supports direct actor
 //!   mTLS, endpoint-vouched gateway forwarding within the 15-minute renewal window, and
 //!   request-bound SVID proof exchange via [`tatarus_exchange_proof`].

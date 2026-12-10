@@ -95,15 +95,21 @@ struct Approved {
 
 impl Approved {
     fn new() -> Self {
-        Self::build(true)
+        Self::build(true, false)
     }
 
     /// The same, but the service was given no Registry to check approvers against.
     fn without_approver_registry() -> Self {
-        Self::build(false)
+        Self::build(false, false)
     }
 
-    fn build(with_registry: bool) -> Self {
+    /// The same, but the file marks `payments-mcp` an external sink and the refund not
+    /// destructive, so rule 11 holds the call for its taint clause alone.
+    fn toward_an_external_sink() -> Self {
+        Self::build(true, true)
+    }
+
+    fn build(with_registry: bool, sink: bool) -> Self {
         let world = Phase1World::new();
         let wal = ReceiptWal::new(&world);
         let user = UserHandle::parse("usr_0123456789abcdef").unwrap();
@@ -118,7 +124,11 @@ impl Approved {
             .iter_mut()
             .find(|backend| backend.name == name("payments-mcp"))
             .unwrap();
-        backend.destructive_scopes = scopes(&["payments:refund"]);
+        if sink {
+            backend.external_sink = true;
+        } else {
+            backend.destructive_scopes = scopes(&["payments:refund"]);
+        }
         svc.update_catalog(world.sign_and_load_catalog(&doc).1)
             .unwrap();
         if with_registry {
@@ -524,6 +534,39 @@ fn without_a_redeemed_approval_the_destructive_scope_is_refused_as_before() {
         )))
     );
     assert_eq!(world.charged(), before);
+}
+
+#[test]
+fn an_approval_admits_the_external_sink_the_service_cannot_see_the_taint_toward() {
+    let mut world = Approved::toward_an_external_sink();
+    let before = world.charged();
+
+    // The service reads no taint record, and a tree whose taint is not known is fully tainted
+    // toward a sink: without an approval the call is refused (`DEL-068`), as the destructive
+    // scope is.
+    world.write_intent(1, None);
+    assert_eq!(
+        world.exchange(1, None).err(),
+        Some(MintError::CoreMint(CoreMintError::Refused(
+            ExchangeError::ApprovalRequired
+        )))
+    );
+    assert_eq!(world.charged(), before);
+
+    // With the approval the service redeemed, the token toward the sink is minted and carries
+    // `H`, under the same unknown taint.
+    let subject = world.subject();
+    let ticket = world.approved_ticket(subject.clone(), 0x47);
+    let h = *ticket.h();
+    let ticket_id = ticket.ticket_id().clone();
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    world.write_intent(2, Some(h));
+    let minted = world
+        .exchange(2, Some(evidence_for(&ticket_id, subject)))
+        .unwrap();
+    assert_eq!(minted.claims.approval, Some(h));
+    assert_eq!(minted.claims.aud, payments());
+    assert_eq!(world.charged(), before + 1);
 }
 
 #[test]
