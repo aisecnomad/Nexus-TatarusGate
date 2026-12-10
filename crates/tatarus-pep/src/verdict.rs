@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use tatarus_core::{OperationId, Outcome, Reason, Refusal, Stage, TicketId, TraceId};
+use tatarus_core::{OperationId, Outcome, Reason, Refusal, Sha256Digest, Stage, TicketId, TraceId};
 
 use crate::call::{CallTag, Target};
 use crate::obligation::{Debt, Debtor, Duty, Handoff, Orphan, OrphanSink};
@@ -493,6 +493,23 @@ impl<P> Forward<P> {
     #[must_use]
     pub const fn target(&self) -> &Target {
         &self.target
+    }
+
+    /// The SHA-256 digest of what will be sent, taken here so that the bytes
+    /// themselves never leave this value before [`Forward::dispatch`].
+    ///
+    /// The dispatch intent names the call by the digest of the request it
+    /// will send, and the Token Service holds an operation-bound exchange to
+    /// that same digest. An adapter takes the digest from here, from the
+    /// bytes `dispatch` will release, so the record and the credential speak
+    /// about the bytes that go out and not about a value the adapter was
+    /// handed separately.
+    #[must_use]
+    pub fn payload_digest(&self) -> Sha256Digest
+    where
+        P: AsRef<[u8]>,
+    {
+        tatarus_crypto::sha256(self.payload.as_ref())
     }
 
     /// Hands over what to send. The [`Dispatched`] value that comes with it

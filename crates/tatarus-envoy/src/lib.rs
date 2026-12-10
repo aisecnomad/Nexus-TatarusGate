@@ -44,6 +44,13 @@
 //!    budget the Engine-resolved target cannot spend, is refused before
 //!    either. The exchanged credential is not `Clone` and is wiped from
 //!    memory when dropped.
+//! 5. **The intent and the credential name the bytes that are sent.** The
+//!    [`DispatchIntentRequest`] and the [`TokenExchangeRequest`] carry the
+//!    digest of the Engine-authorised payload, taken from the `Forward`
+//!    itself (`Forward::payload_digest`). The Receipt WAL record and the
+//!    Token Service's operation binding are keyed on that digest, so neither
+//!    can be made for a request other than the body replacement
+//!    [`EnvoyForward::dispatch`] releases.
 //!
 //! # Where the specification leaves a choice
 //!

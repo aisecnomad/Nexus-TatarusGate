@@ -371,6 +371,7 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Dispatched::operation",
         "verdict::Forward::dispatch",
         "verdict::Forward::operation",
+        "verdict::Forward::payload_digest",
         "verdict::Forward::target",
         "verdict::Forward::watched",
         "verdict::Paused::refusal",
