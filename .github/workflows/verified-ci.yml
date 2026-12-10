@@ -563,6 +563,28 @@ jobs:
       - name: Fuzz workspace advisories, bans, licences and sources against fuzz/deny.toml
         run: cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml --all-features check advisories bans licenses sources
 
+  middleware:
+    name: Framework middleware (native runners and Unix peers)
+    needs: inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-locked external framework test dependencies
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r sdk/python/framework_tests/requirements.txt
+      - name: Cooperative client and native framework tests
+        env:
+          PYTHONPATH: sdk/python:sdk/python/tests
+        run: |
+          python -W error::ResourceWarning -m unittest discover -s sdk/python/tests -p 'test_middleware*.py' -v
+          python -W error::ResourceWarning -m unittest discover -s sdk/python/framework_tests -v
+
   msrv:
     name: Builds on the declared rust-version
     needs: inventory
@@ -594,7 +616,7 @@ jobs:
   verified-ci:
     name: Verified CI
     if: always()
-    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability, fork]
+    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability, fork, middleware]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
