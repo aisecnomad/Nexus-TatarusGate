@@ -2,7 +2,7 @@
 
 > TatarusGate is in active pre-Release 1a development. This guide describes the target onboarding experience as of Release 1a. Steps marked **[future]** are not yet available as packaged Helm charts or `tatarusctl` cluster subcommands.
 >
-> **What runs today on `main`:** Build and test all 38 Rust crates (`cargo test --workspace --locked`), test the Go off-path controller (`(cd controller && go test -race ./...)`), run the local revocation authority/watcher drills (`python3 examples/local_drill.py` — see [Phase 0 Foundations](phase-0.md#run-the-local-drill)), and run existing `tatarusctl` subcommands (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
+> **What runs today on `main`:** Build and test all 39 Rust crates (`cargo test --workspace --locked`), test the Go off-path controller (`(cd controller && go test -race ./...)`), run the local revocation authority/watcher drills (`python3 examples/local_drill.py` — see [Phase 0 Foundations](phase-0.md#run-the-local-drill)), and run existing `tatarusctl` subcommands (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
 
 ## Prerequisites
 

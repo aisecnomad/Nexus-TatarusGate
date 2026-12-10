@@ -101,8 +101,13 @@ made on.
   to the evaluated request only if the caller calls `covers`, and it can be used twice. On the Envoy
   path the intent and the credential request now carry the SHA-256 of the body still sealed in the
   `Forward` (`request_digest`, from `Forward::payload_digest`), so the record and the credential are
-  for the bytes that are sent; nothing in this repository yet implements those two ports against the
-  Receipt WAL and the Token Service, so that digest does not reach a signed record
+  for the bytes that are sent. The intent port is implemented against the Receipt WAL
+  (`WalIntentPort` in `crates/tatarus-extproc`): in
+  `crates/tatarus-extproc/tests/wal_intent.rs` the gates run in process and the signed, verified
+  `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward, acknowledged by a
+  quorum before the credential is asked for. That is one port in a library test. The
+  token-exchange port has no implementation against the Token Service, no server puts the path
+  behind Envoy, and nothing compares the digest with the decision
   ([known limit P1](kernel/known-limits.md), issues
   [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).

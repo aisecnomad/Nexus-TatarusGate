@@ -1,0 +1,446 @@
+//! Scaffolding: a certificate authority for node audit keys and scripted WAL
+//! replicas that keep what they acknowledge and log when. It is the
+//! authority and the replicas of `tatarus-dispatch-record`'s tests.
+
+#![allow(
+    dead_code,
+    unreachable_pub,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tatarus_core::{KeyCustody, PodUid, Sha256Digest, SpiffeId, TrustDomain, UnixMillis};
+use tatarus_crypto::{
+    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
+    SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore,
+};
+use tatarus_net::Address;
+use tatarus_trust::{
+    CertificateRequest, NodeCertificateRequest, NodeChain, TrustRoot, TrustRoots,
+    TrustRootsDocument, WorkingKeyClass, issue_key_certificate, issue_node_certificate,
+};
+use tatarus_wal::client::{BoxFuture, ReplicaSpec};
+use tatarus_wal::reconcile::VerifiedRecords;
+use tatarus_wal::store::{Appended, default_log_options};
+use tatarus_wal::{
+    NodeSigner, ReplicaAck, Replication, StatementKind, StoreError, Transport, TransportError,
+    VerifiedRecord, WalAccess, WalClient, WalRecord, WalStore,
+};
+use tempfile::TempDir;
+use tokio::time::Instant;
+
+/// The time every test starts at.
+pub const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
+pub const HOUR: Duration = Duration::from_secs(60 * 60);
+pub const DOMAIN: &str = "dev.example";
+
+pub fn spiffe(namespace: &str, account: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/{namespace}/sa/{account}")).unwrap()
+}
+
+/// The enforcement point that writes intents and outcomes.
+pub fn engine() -> SpiffeId {
+    spiffe("gateway", "engine")
+}
+
+pub fn token_service() -> SpiffeId {
+    spiffe("tatarus-system", "token-service")
+}
+
+/// Which workload may write which kind of statement: what the replicas are
+/// configured with, and what a reader holds each record's signer to.
+pub fn writers() -> WalAccess {
+    WalAccess::new()
+        .allow_writer(
+            engine(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+        .allow_writer(
+            token_service(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        )
+}
+
+/// Sorts verified records as a reader does. Every record in these tests is
+/// one its writer may write.
+pub fn sort(records: impl IntoIterator<Item = VerifiedRecord>) -> VerifiedRecords {
+    let (sorted, refused) = VerifiedRecords::from_verified(records, &writers());
+    assert!(refused.is_empty(), "a writer has no grant: {refused:?}");
+    sorted
+}
+
+// ---- The authority ------------------------------------------------------------
+
+/// A key manager that holds the same keys as a software store and reports
+/// hardware custody. Only tests can build one.
+struct HardwareManager<'a>(&'a SoftwareKeyStore);
+
+impl KeyManager for HardwareManager<'_> {
+    fn custody(&self) -> KeyCustody {
+        KeyCustody::Hardware
+    }
+    fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+        self.0.root_public_key(class)
+    }
+    fn sign_with_root(
+        &self,
+        class: RootKeyClass,
+        caller: &SpiffeId,
+        message: &[u8],
+    ) -> Result<Vec<u8>, KeyManagerError> {
+        self.0.sign_with_root(class, caller, message)
+    }
+    fn derive(
+        &self,
+        master: DerivationMaster,
+        caller: &SpiffeId,
+        info: &[&[u8]],
+    ) -> Result<Secret<32>, KeyManagerError> {
+        self.0.derive(master, caller, info)
+    }
+}
+
+fn access_policy() -> AccessPolicy {
+    let named = |name: &str| spiffe("tatarus-system", name);
+    AccessPolicy {
+        issuer: named("issuer"),
+        revocation: named("revocation"),
+        freshness: named("freshness"),
+        enrolment: named("enrolment"),
+        ledger_checkpoint: named("ledger"),
+        agent_card: named("registry"),
+        argument_hash: named("gateway-hash"),
+        session_seal: named("gateway-session"),
+        approval_code: named("approvals"),
+        subject_map: named("subject-map"),
+    }
+}
+
+pub struct Pki {
+    _dir: TempDir,
+    pub roots: Arc<TrustRoots>,
+    enrolment_key: SigningKey,
+    enrolment_cert: tatarus_crypto::dsse::Envelope,
+}
+
+pub struct Node {
+    pub key: Arc<SigningKey>,
+    pub chain: NodeChain,
+}
+
+impl Pki {
+    pub fn new(custody: KeyCustody) -> Self {
+        let dir = TempDir::new().unwrap();
+        let policy = access_policy();
+        let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
+        let hardware = HardwareManager(&store);
+        let manager: &dyn KeyManager = match custody {
+            KeyCustody::Hardware => &hardware,
+            _ => &store,
+        };
+        let day = Duration::from_secs(24 * 60 * 60);
+        let roots: Vec<TrustRoot> = [
+            RootKeyClass::Issuer,
+            RootKeyClass::Revocation,
+            RootKeyClass::Freshness,
+            RootKeyClass::Enrolment,
+        ]
+        .into_iter()
+        .map(|class| TrustRoot {
+            class,
+            key: manager.root_public_key(class).unwrap(),
+            not_before: NOW.minus(day),
+            not_after: NOW.plus(day.saturating_mul(100)),
+        })
+        .collect();
+        let domain = TrustDomain::parse(DOMAIN).unwrap();
+        let document = TrustRootsDocument::new(domain, 1, custody, roots, Vec::new());
+        let bytes = document.to_canonical_bytes().unwrap();
+        let roots = Arc::new(TrustRoots::load(&bytes, &tatarus_crypto::sha256(&bytes)).unwrap());
+        let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let enrolment_cert = issue_key_certificate(
+            manager,
+            RootKeyClass::Enrolment,
+            &policy.enrolment,
+            CertificateRequest {
+                class: WorkingKeyClass::EnrolmentSigning,
+                key: enrolment_key.public_key(),
+                subject: spiffe("tatarus-system", "enrolment"),
+                pod_uid: None,
+                issued_at: NOW.minus(HOUR.saturating_mul(2)),
+                not_before: NOW.minus(HOUR.saturating_mul(2)),
+                not_after: NOW.plus(HOUR.saturating_mul(10)),
+            },
+        )
+        .unwrap();
+        Self {
+            _dir: dir,
+            roots,
+            enrolment_key,
+            enrolment_cert,
+        }
+    }
+
+    pub fn node(&self, subject: &SpiffeId) -> Node {
+        self.node_with_window(subject, NOW.minus(HOUR), NOW.plus(HOUR.saturating_mul(9)))
+    }
+
+    /// A node audit key whose certificate names no pod.
+    pub fn node_with_window(
+        &self,
+        subject: &SpiffeId,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
+        self.certify(subject, None, not_before, not_after)
+    }
+
+    /// A node audit key certified for the pod `pod`.
+    pub fn node_for_pod(
+        &self,
+        subject: &SpiffeId,
+        pod: &PodUid,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
+        self.certify(subject, Some(pod.clone()), not_before, not_after)
+    }
+
+    fn certify(
+        &self,
+        subject: &SpiffeId,
+        pod_uid: Option<PodUid>,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
+        let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+        let chain = issue_node_certificate(
+            &self.enrolment_key,
+            &self.enrolment_cert,
+            NodeCertificateRequest {
+                key: key.public_key(),
+                subject: subject.clone(),
+                pod_uid,
+                issued_at: not_before,
+                not_before,
+                not_after,
+            },
+        )
+        .unwrap();
+        Node { key, chain }
+    }
+
+    pub fn signer(&self, node: &Node) -> NodeSigner {
+        let key: Arc<dyn Signer> = node.key.clone();
+        NodeSigner::new(key, node.chain.clone(), &self.roots, NOW).unwrap()
+    }
+
+    pub fn signer_at(&self, node: &Node, at: UnixMillis) -> NodeSigner {
+        let key: Arc<dyn Signer> = node.key.clone();
+        NodeSigner::new(key, node.chain.clone(), &self.roots, at).unwrap()
+    }
+}
+
+// ---- Scripted replicas ----------------------------------------------------------
+
+/// What a scripted replica does with the next record it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Ack,
+    /// Acknowledges after this long.
+    Slow(Duration),
+    Refuse,
+    Silent,
+}
+
+/// Something that happened, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Replica `replica` acknowledged the record with `digest`.
+    Acked {
+        replica: usize,
+        digest: Sha256Digest,
+    },
+    /// The test sent the payload to the backend.
+    PayloadSent(Vec<u8>),
+}
+
+pub struct Replicas {
+    identities: Vec<SpiffeId>,
+    modes: Mutex<Vec<Mode>>,
+    /// Records each replica holds, by digest: a replica holds a digest once.
+    held: Mutex<Vec<BTreeMap<Sha256Digest, WalRecord>>>,
+    pub timeline: Arc<Mutex<Vec<Event>>>,
+    sent: Mutex<usize>,
+}
+
+impl Replicas {
+    pub fn new(modes: Vec<Mode>) -> Arc<Self> {
+        let count = modes.len();
+        Arc::new(Self {
+            identities: (0..count).map(replica_id).collect(),
+            modes: Mutex::new(modes),
+            held: Mutex::new(vec![BTreeMap::new(); count]),
+            timeline: Arc::new(Mutex::new(Vec::new())),
+            sent: Mutex::new(0),
+        })
+    }
+
+    pub fn set_all(&self, mode: Mode) {
+        for slot in self.modes.lock().unwrap().iter_mut() {
+            *slot = mode;
+        }
+    }
+
+    pub fn set(&self, modes: &[Mode]) {
+        self.modes.lock().unwrap().copy_from_slice(modes);
+    }
+
+    /// How many appends any replica was asked for.
+    pub fn appends_attempted(&self) -> usize {
+        *self.sent.lock().unwrap()
+    }
+
+    /// How many replicas hold `digest`.
+    pub fn holders(&self, digest: &Sha256Digest) -> usize {
+        self.held
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|held| held.contains_key(digest))
+            .count()
+    }
+
+    /// Every record any replica holds, once, verified under `roots`.
+    pub fn verified(&self, roots: &TrustRoots) -> Vec<VerifiedRecord> {
+        let mut all: BTreeMap<Sha256Digest, WalRecord> = BTreeMap::new();
+        for held in self.held.lock().unwrap().iter() {
+            for (digest, record) in held {
+                all.insert(*digest, record.clone());
+            }
+        }
+        all.into_values()
+            .map(|record| {
+                let chain = record.chain().unwrap().clone();
+                record.verify_with_chain(&chain, roots, NOW).unwrap()
+            })
+            .collect()
+    }
+
+    pub fn sorted(&self, roots: &TrustRoots) -> VerifiedRecords {
+        sort(self.verified(roots))
+    }
+
+    /// What a replica's own store answers for each record the first replica
+    /// acknowledged, in the order it acknowledged them.
+    ///
+    /// The scripted replicas hold whatever they are sent. A real store
+    /// holds an operation to one instance of its writer, so this is the
+    /// check that a record a recorder signed is one a replica keeps.
+    pub async fn stored_by_a_real_replica(
+        &self,
+        roots: &TrustRoots,
+    ) -> Vec<Result<Appended, StoreError>> {
+        let acknowledged: Vec<WalRecord> = {
+            let held = self.held.lock().unwrap();
+            self.timeline
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Acked { replica: 0, digest } => held[0].get(digest).cloned(),
+                    Event::Acked { .. } | Event::PayloadSent(_) => None,
+                })
+                .collect()
+        };
+        let dir = TempDir::new().unwrap();
+        let (store, _) = WalStore::open(&dir.path().join("wal"), default_log_options()).unwrap();
+        let mut answers = Vec::new();
+        for record in acknowledged {
+            let chain = record.chain().unwrap().clone();
+            let verified = record.verify_with_chain(&chain, roots, NOW).unwrap();
+            answers.push(store.append(&verified).await);
+        }
+        answers
+    }
+
+    pub fn client(self: &Arc<Self>, quorum: usize, deadline: Duration) -> WalClient {
+        let specs: Vec<ReplicaSpec> = (0..self.identities.len()).map(spec).collect();
+        WalClient::with_deadline(
+            Replication::quorum(specs, quorum).unwrap(),
+            self.clone(),
+            deadline,
+        )
+    }
+}
+
+fn replica_id(n: usize) -> SpiffeId {
+    spiffe("wal", &format!("replica-{n}"))
+}
+
+fn spec(n: usize) -> ReplicaSpec {
+    ReplicaSpec {
+        address: Address::new(
+            "127.0.0.1",
+            7000_u16.saturating_add(u16::try_from(n).unwrap()),
+        )
+        .unwrap(),
+        identity: replica_id(n),
+    }
+}
+
+impl Transport for Replicas {
+    fn append<'a>(
+        &'a self,
+        replica: &'a ReplicaSpec,
+        record: &'a WalRecord,
+        _deadline: Instant,
+    ) -> BoxFuture<'a, Result<ReplicaAck, TransportError>> {
+        Box::pin(async move {
+            {
+                let mut sent = self.sent.lock().unwrap();
+                *sent = sent.saturating_add(1);
+            }
+            let slot = self
+                .identities
+                .iter()
+                .position(|id| *id == replica.identity)
+                .unwrap();
+            let mode = self.modes.lock().unwrap()[slot];
+            if let Mode::Slow(delay) = mode {
+                tokio::time::sleep(delay).await;
+            }
+            match mode {
+                Mode::Ack | Mode::Slow(_) => {
+                    let digest = record.digest();
+                    self.held.lock().unwrap()[slot].insert(digest, record.clone());
+                    self.timeline.lock().unwrap().push(Event::Acked {
+                        replica: slot,
+                        digest,
+                    });
+                    Ok(ReplicaAck {
+                        replica: replica_id(slot),
+                        digest,
+                        position: 1,
+                    })
+                }
+                Mode::Refuse => Err(TransportError::Refused(
+                    tatarus_core::Reason::RecordUnavailable,
+                )),
+                Mode::Silent => {
+                    std::future::pending::<()>().await;
+                    Err(TransportError::Deadline)
+                }
+            }
+        })
+    }
+}

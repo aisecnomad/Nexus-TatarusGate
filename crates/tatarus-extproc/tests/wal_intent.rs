@@ -1,0 +1,671 @@
+//! The Envoy `ext_proc` request path with its dispatch intent on the signed
+//! Receipt WAL: what the signed record says about a call that is forwarded,
+//! and what is written, and not written, for one that is stopped.
+//!
+//! The gates run for real (`tatarus_envoy`, `tatarus_pep`). The node key, its
+//! certificate chain and the signed records are real. The WAL replicas, the
+//! Engine and the Token Service are scripted.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{Event, HOUR, Mode, NOW, Pki, Replicas, engine, spiffe};
+use tatarus_core::{
+    ActionClass, ActionClasses, BackendName, Effect, KeyCustody, ManualClock, Namespace,
+    OperationId, Outcome, Reason, ResourceUri, RouteId, Sha256Digest, SpiffeId, Subject, ToolName,
+    TraceId, Txn,
+};
+use tatarus_dispatch_record::{
+    BackendOutcome, BackendResult, DispatchRecorder, IntentFacts, OutcomeRecord, RecorderConfig,
+};
+use tatarus_envoy::config::ProcessingMode;
+use tatarus_envoy::{
+    ExchangeBinding, ExchangedCredential, ExtAuthzOutcome, ExtProcRequestOutcome,
+    InboundHeaderNames, RouteAudiencePort, StreamSettings, TokenExchangePort, TokenExchangeRequest,
+    check_ext_authz,
+};
+use tatarus_extproc::{
+    FactsSlot, IntentFailure, RequestOutcome, Stopped, WalIntentPort, process_request,
+};
+use tatarus_pep::{
+    AdmissionAnswer, Admitted, Allowed, Call, Caller, Completion, EchoedTag, EngineAnswer,
+    EngineReply, Port, PortFailure, Ports, PresentedToken, Reservation, ResponseAnswer,
+    ResponseReply, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
+};
+use tatarus_revocation::Freshness;
+use tatarus_wal::statement::BundleVersions;
+use tatarus_wal::{FindingKind, ReceiptSummary, reconcile};
+
+/// What the Engine authorised, and so what stock Envoy forwards: 46 bytes.
+const CANONICAL_BODY: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":1}"#;
+
+/// `sha256sum` of those 46 bytes, taken outside this repository's code.
+const CANONICAL_BODY_SHA256: &str =
+    "3f3dca55529983621da877754735bb77fbab7a9862c9f1a0fc2f2bc4854089b1";
+
+const GENEROUS: Duration = Duration::from_secs(2);
+
+fn operation() -> OperationId {
+    OperationId::from_random([0x33; 16])
+}
+
+fn txn() -> Txn {
+    Txn::from_random([0x22; 16])
+}
+
+fn subject() -> Subject {
+    Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap()
+}
+
+fn agent() -> SpiffeId {
+    spiffe("payments", "agent")
+}
+
+fn audience() -> ResourceUri {
+    ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap()
+}
+
+fn refund_tool() -> Target {
+    Target {
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction])),
+        effect: Effect::Destructive,
+    }
+}
+
+fn digest(n: u8) -> Sha256Digest {
+    Sha256Digest::from_bytes([n; 32])
+}
+
+/// What the Engine knows of the call and the adapter does not.
+fn facts() -> IntentFacts {
+    let platform = Namespace::parse("platform").unwrap();
+    IntentFacts {
+        txn: txn(),
+        sub: subject(),
+        actor: agent(),
+        backend: BackendName::parse("payments").unwrap(),
+        tool: ToolName::parse("pay.refund").unwrap(),
+        target: ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap(),
+        idempotency_key_digest: Some(digest(9)),
+        tool_pin: digest(50),
+        registry_version: 3,
+        policy_bundle_versions: BundleVersions::new(std::iter::once((platform, 4)).collect())
+            .unwrap(),
+        revocation_seq: 12,
+        call_deadline: NOW.plus(Duration::from_secs(60)),
+        approval_h: Some(digest(200)),
+    }
+}
+
+fn call() -> Call<'static> {
+    Call {
+        trace_id: TraceId::parse("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+        route: RouteId::parse("payments-v1").unwrap(),
+        caller: Some(Caller::Workload {
+            id: agent(),
+            instance: None,
+        }),
+        token: Some(PresentedToken::new("delegation-token.for-tests")),
+        target: refund_tool(),
+    }
+}
+
+fn binding() -> ExchangeBinding {
+    ExchangeBinding {
+        audience: audience(),
+        sender_cnf_thumbprint: Sha256Digest::from_bytes([0xEE; 32]),
+        hops_left: 2,
+    }
+}
+
+fn inbound_headers() -> InboundHeaderNames {
+    InboundHeaderNames::new([
+        ":authority",
+        ":method",
+        ":path",
+        ":scheme",
+        "content-type",
+        "authorization",
+        "x-request-id",
+    ])
+    .unwrap()
+}
+
+fn stream() -> StreamSettings {
+    StreamSettings {
+        processing_mode: ProcessingMode::buffered(),
+        observability_mode: false,
+        allow_mode_override: false,
+        failure_mode_allow: false,
+        message_timeout: Some(Duration::from_millis(1_600)),
+        route_uses_inline_deep_path: true,
+        route_uses_hold_mode: false,
+        inbound_authorization_stripped: true,
+        route_bypass_detected: false,
+    }
+}
+
+fn fresh() -> Port<RevocationView> {
+    Ok(RevocationView {
+        listed: false,
+        freshness: Freshness::Fresh,
+        tree_predates_heartbeat: true,
+    })
+}
+
+/// What the scripted Engine leaves in the call's slot when it allows.
+#[derive(Clone)]
+enum Deposit {
+    /// The facts of the operation it allowed.
+    Facts(IntentFacts),
+    /// Facts filed under another operation than the one it allowed.
+    UnderAnotherOperation(IntentFacts),
+    /// Nothing.
+    Nothing,
+}
+
+/// Gates 1 to 6 scripted to pass, with an Engine that allows the canonical
+/// body and leaves its facts in the call's slot.
+struct Gates {
+    slot: FactsSlot,
+    deposit: Deposit,
+}
+
+impl Ports<Vec<u8>> for Gates {
+    fn verify_token(&mut self, _call: &Call<'_>) -> Port<TokenAnswer> {
+        Ok(TokenAnswer::Valid(TokenFacts::new(txn(), subject())))
+    }
+
+    fn revocation(
+        &mut self,
+        _call: &Call<'_>,
+        _token: Option<&TokenFacts>,
+    ) -> Port<RevocationView> {
+        fresh()
+    }
+
+    fn admit(&mut self, _call: &Call<'_>, _token: Option<&TokenFacts>) -> Port<AdmissionAnswer> {
+        Ok(AdmissionAnswer::Admitted(Reservation(7)))
+    }
+
+    fn route_rules(&mut self, _call: &Call<'_>) -> Port<RouteRules> {
+        Ok(RouteRules::Pass)
+    }
+
+    fn engine(&mut self, _call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<Vec<u8>>> {
+        match self.deposit.clone() {
+            Deposit::Facts(facts) => self.slot.put(operation(), facts).unwrap(),
+            Deposit::UnderAnotherOperation(facts) => self
+                .slot
+                .put(OperationId::from_random([0x44; 16]), facts)
+                .unwrap(),
+            Deposit::Nothing => {}
+        }
+        Ok(EngineReply {
+            tag: EchoedTag::from_wire(admitted.tag().wire()),
+            answer: EngineAnswer::Allow(Allowed {
+                operation: operation(),
+                target: refund_tool(),
+                payload: CANONICAL_BODY.to_vec(),
+            }),
+        })
+    }
+
+    fn revocation_at_dispatch(
+        &mut self,
+        _call: &Call<'_>,
+        _token: Option<&TokenFacts>,
+        _operation: &OperationId,
+        _target: &Target,
+    ) -> Port<RevocationView> {
+        fresh()
+    }
+}
+
+impl RouteAudiencePort for Gates {
+    fn route_audience(&mut self, route: &RouteId) -> Option<ResourceUri> {
+        (*route == RouteId::parse("payments-v1").unwrap()).then(audience)
+    }
+}
+
+/// A Token Service that mints a credential bound as asked, or is down. It
+/// notes what the replicas had acknowledged when it was asked.
+struct Exchange {
+    down: bool,
+    calls: usize,
+    replicas: Arc<Replicas>,
+    acknowledged_when_asked: Vec<usize>,
+    digests: Vec<Sha256Digest>,
+}
+
+impl Exchange {
+    fn new(replicas: &Arc<Replicas>, down: bool) -> Self {
+        Self {
+            down,
+            calls: 0,
+            replicas: Arc::clone(replicas),
+            acknowledged_when_asked: Vec::new(),
+            digests: Vec::new(),
+        }
+    }
+}
+
+impl TokenExchangePort for Exchange {
+    fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
+        self.calls = self.calls.saturating_add(1);
+        let acknowledged = self
+            .replicas
+            .timeline
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::Acked { .. }))
+            .count();
+        self.acknowledged_when_asked.push(acknowledged);
+        self.digests.push(*request.request_digest);
+        if self.down {
+            return Err(PortFailure::Unavailable);
+        }
+        Ok(ExchangedCredential::bound(
+            "short-lived-backend-jwt-001",
+            request.audience.clone(),
+            request.token.map(|facts| facts.txn.clone()),
+            *request.sender_cnf_thumbprint,
+        )
+        .unwrap())
+    }
+}
+
+/// A node, its recorder, three replicas and a runtime for the appends.
+struct Rig {
+    pki: Pki,
+    replicas: Arc<Replicas>,
+    recorder: DispatchRecorder,
+    runtime: tokio::runtime::Runtime,
+}
+
+fn rig(custody: KeyCustody, modes: Vec<Mode>, wal_deadline: Duration) -> Rig {
+    let pki = Pki::new(custody);
+    let node = pki.node(&engine());
+    let replicas = Replicas::new(modes);
+    let recorder = DispatchRecorder::new(
+        replicas.client(2, wal_deadline),
+        pki.signer(&node),
+        Arc::new(ManualClock::new(NOW)),
+        RecorderConfig::default(),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    Rig {
+        pki,
+        replicas,
+        recorder,
+        runtime,
+    }
+}
+
+/// Runs both filters for the sample call, as the test's own thread: it is
+/// not a runtime thread, so it may block.
+fn run(
+    rig: &Rig,
+    deposit: Deposit,
+    wait: Duration,
+    exchange: &mut Exchange,
+) -> RequestOutcome<Vec<u8>> {
+    let slot = FactsSlot::new();
+    let mut gates = Gates {
+        slot: slot.clone(),
+        deposit,
+    };
+    let call = call();
+    let headers = inbound_headers();
+    let ExtAuthzOutcome::Allow { admitted, .. } = check_ext_authz(&call, &headers, &mut gates)
+    else {
+        panic!("gates 1 to 3 pass for the sample call");
+    };
+    let intent = WalIntentPort::new(
+        rig.recorder.clone(),
+        rig.runtime.handle().clone(),
+        wait,
+        slot,
+    );
+    process_request(
+        &call,
+        admitted,
+        &headers,
+        &stream(),
+        &binding(),
+        &mut gates,
+        intent,
+        exchange,
+    )
+}
+
+fn stopped(outcome: RequestOutcome<Vec<u8>>) -> Stopped<Vec<u8>> {
+    match outcome {
+        RequestOutcome::Stopped(stopped) => *stopped,
+        RequestOutcome::Forward(forward) => panic!("forwarded: {forward:?}"),
+    }
+}
+
+/// The status and reason Envoy is told for a call stopped at gate 7.
+fn told(stopped: &Stopped<Vec<u8>>) -> (u16, Reason) {
+    match stopped.outcome() {
+        ExtProcRequestOutcome::TokenExchangeFailed { response, .. } => {
+            (response.http_status, response.refusal.reason)
+        }
+        other @ (ExtProcRequestOutcome::Forward(_)
+        | ExtProcRequestOutcome::Pause { .. }
+        | ExtProcRequestOutcome::Deny { .. }
+        | ExtProcRequestOutcome::MisconfiguredStream { .. }) => {
+            panic!("not stopped at gate 7: {other:?}")
+        }
+    }
+}
+
+/// Settles what a stopped call still owes, as an adapter would.
+fn settle(stopped: Stopped<Vec<u8>>) {
+    match stopped.into_outcome() {
+        ExtProcRequestOutcome::TokenExchangeFailed {
+            mut exchange_refusal,
+            ..
+        } => drop(exchange_refusal.take_debt()),
+        other @ (ExtProcRequestOutcome::Forward(_)
+        | ExtProcRequestOutcome::Pause { .. }
+        | ExtProcRequestOutcome::Deny { .. }
+        | ExtProcRequestOutcome::MisconfiguredStream { .. }) => {
+            panic!("not stopped at gate 7: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let mut exchange = Exchange::new(&rig.replicas, false);
+
+    let outcome = run(&rig, Deposit::Facts(facts()), GENEROUS, &mut exchange);
+    let RequestOutcome::Forward(recorded) = outcome else {
+        panic!("the sample call is forwarded: {outcome:?}");
+    };
+    assert_eq!(recorded.forward().operation(), &operation());
+    assert_eq!(recorded.intent().operation(), &operation());
+    let (forward, intent) = recorded.into_parts();
+    let (reply, dispatched) = forward.dispatch();
+    let sent = reply.body_replacement().clone();
+    assert_eq!(sent, CANONICAL_BODY);
+
+    // The record on the replicas, verified under the trust roots.
+    let expected = Sha256Digest::from_hex(CANONICAL_BODY_SHA256).unwrap();
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    let signed = sorted.intents[0].statement();
+    assert_eq!(signed.request_digest, expected, "the bytes that are sent");
+    assert_eq!(signed.request_digest, tatarus_crypto::sha256(&sent));
+    assert_eq!(signed.operation_id, operation());
+    assert_eq!(signed.node, engine());
+    assert!(signed.high_impact, "a financial, destructive tool");
+    assert_eq!(signed.txn, txn());
+    assert_eq!(signed.sub, subject());
+    assert_eq!(signed.actor, agent());
+    assert_eq!(signed.tool_pin, digest(50));
+    assert_eq!(signed.approval_h, Some(digest(200)));
+
+    // The Token Service was asked once, for the same bytes, and only after
+    // a quorum of two had acknowledged the intent.
+    assert_eq!(exchange.calls, 1);
+    assert_eq!(exchange.digests, vec![expected]);
+    assert!(
+        exchange.acknowledged_when_asked[0] >= 2,
+        "acknowledgements before the exchange: {:?}",
+        exchange.acknowledged_when_asked
+    );
+
+    // The adapter ends the call: the backend committed and gate 8 released
+    // the response.
+    let answered = dispatched.answered();
+    let reply = Ok(ResponseReply {
+        tag: EchoedTag::from_wire(answered.tag().wire()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"{\"status\":\"ok\"}".to_vec()),
+    });
+    let Completion::Deliver(delivery) = answered.record(reply) else {
+        panic!("gate 8 releases the response");
+    };
+    assert_eq!(delivery.into_response(), b"{\"status\":\"ok\"}");
+    let record = rig.runtime.block_on(intent.answered(
+        BackendResult {
+            outcome: BackendOutcome::Committed,
+            reference: None,
+        },
+        false,
+    ));
+    assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.operation_id, operation());
+    assert_eq!(outcome.outcome, Outcome::Committed);
+    for answer in rig
+        .runtime
+        .block_on(rig.replicas.stored_by_a_real_replica(&rig.pki.roots))
+    {
+        answer.expect("a real replica stores both records");
+    }
+}
+
+#[test]
+fn a_wal_without_quorum_stops_the_call_and_no_credential_is_asked_for() {
+    let rig = rig(
+        KeyCustody::Hardware,
+        vec![Mode::Ack, Mode::Refuse, Mode::Refuse],
+        GENEROUS,
+    );
+    let mut exchange = Exchange::new(&rig.replicas, false);
+
+    let mut stopped = stopped(run(&rig, Deposit::Facts(facts()), GENEROUS, &mut exchange));
+    assert_eq!(told(&stopped), (503, Reason::RecordUnavailable));
+    assert_eq!(exchange.calls, 0, "no credential without a durable intent");
+    assert!(stopped.closed().is_none(), "no intent was durable");
+
+    // One replica holds the intent. The signed close clears it once the WAL
+    // is back, so the log does not report an unknown outcome.
+    let Some(IntentFailure::Refused(refused)) = stopped.intent_failure() else {
+        panic!("the recorder refused");
+    };
+    assert_eq!(refused.reason(), Reason::RecordUnavailable);
+    let close = refused.take_close().expect("a signed not_sent outcome");
+    rig.replicas.set_all(Mode::Ack);
+    rig.runtime
+        .block_on(rig.recorder.retry(&close))
+        .expect("the WAL is back");
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    let findings = reconcile(
+        &sorted.intents,
+        &sorted.outcomes,
+        &[],
+        &[],
+        &ReceiptSummary::new([]),
+        &[],
+        NOW.plus(HOUR),
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+    settle(stopped);
+}
+
+#[test]
+fn a_token_service_outage_after_the_intent_closes_the_intent_as_not_sent() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let mut exchange = Exchange::new(&rig.replicas, true);
+
+    let mut stopped = stopped(run(&rig, Deposit::Facts(facts()), GENEROUS, &mut exchange));
+    assert_eq!(told(&stopped), (503, Reason::DependencyUnavailable));
+    assert_eq!(exchange.calls, 1);
+    assert!(
+        stopped.intent_failure().is_none(),
+        "the intent was recorded"
+    );
+    assert!(
+        matches!(stopped.closed(), Some(OutcomeRecord::Durable(_))),
+        "{:?}",
+        stopped.closed()
+    );
+
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.operation_id, operation());
+    assert_eq!(outcome.outcome, Outcome::NotSent);
+    let findings = reconcile(
+        &sorted.intents,
+        &sorted.outcomes,
+        &[],
+        &[],
+        &ReceiptSummary::new([]),
+        &[],
+        NOW.plus(HOUR),
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.kind == FindingKind::IntentWithoutOutcome),
+        "{findings:?}"
+    );
+    settle(stopped);
+}
+
+#[test]
+fn replicas_that_never_answer_stop_the_call_at_the_wal_deadline() {
+    let rig = rig(
+        KeyCustody::Hardware,
+        vec![Mode::Silent; 3],
+        Duration::from_millis(40),
+    );
+    let mut exchange = Exchange::new(&rig.replicas, false);
+    let mut stopped = stopped(run(&rig, Deposit::Facts(facts()), GENEROUS, &mut exchange));
+    assert_eq!(told(&stopped), (503, Reason::RecordUnavailable));
+    assert_eq!(exchange.calls, 0);
+    assert!(matches!(
+        stopped.intent_failure(),
+        Some(IntentFailure::Refused(_))
+    ));
+    settle(stopped);
+}
+
+#[test]
+fn an_intent_that_becomes_durable_after_the_port_gave_up_is_closed_not_sent() {
+    // The replicas acknowledge after 150 ms. The port waits 30 ms.
+    let rig = rig(
+        KeyCustody::Hardware,
+        vec![Mode::Slow(Duration::from_millis(150)); 3],
+        GENEROUS,
+    );
+    let mut exchange = Exchange::new(&rig.replicas, false);
+    let mut stopped = stopped(run(
+        &rig,
+        Deposit::Facts(facts()),
+        Duration::from_millis(30),
+        &mut exchange,
+    ));
+    assert_eq!(told(&stopped), (503, Reason::RecordUnavailable));
+    assert_eq!(
+        exchange.calls, 0,
+        "the call was refused before any credential"
+    );
+    assert!(matches!(
+        stopped.intent_failure(),
+        Some(IntentFailure::NoAnswer)
+    ));
+    settle(stopped);
+
+    // The append finishes on the runtime. Nobody will send the call, so the
+    // task that wrote the intent writes its `not_sent` outcome.
+    let until = Instant::now() + Duration::from_secs(10);
+    let sorted = loop {
+        let sorted = rig.replicas.sorted(&rig.pki.roots);
+        if !sorted.outcomes.is_empty() {
+            break sorted;
+        }
+        assert!(Instant::now() < until, "the late intent was never closed");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.operation_id, operation());
+    assert_eq!(outcome.outcome, Outcome::NotSent);
+}
+
+#[test]
+fn facts_that_are_missing_or_describe_another_call_write_nothing() {
+    let another_tree = IntentFacts {
+        txn: Txn::from_random([0x99; 16]),
+        ..facts()
+    };
+    let another_subject = IntentFacts {
+        sub: Subject::parse("usr_0000000000000001").unwrap(),
+        ..facts()
+    };
+    let another_actor = IntentFacts {
+        actor: spiffe("payments", "someone-else"),
+        ..facts()
+    };
+    type Check = fn(Option<&mut IntentFailure>) -> bool;
+    let mismatch: Check = |failure| matches!(failure, Some(IntentFailure::FactsMismatch));
+    let no_facts: Check = |failure| matches!(failure, Some(IntentFailure::NoFacts));
+    for (name, deposit, expected) in [
+        ("another tree", Deposit::Facts(another_tree), mismatch),
+        ("another subject", Deposit::Facts(another_subject), mismatch),
+        ("another actor", Deposit::Facts(another_actor), mismatch),
+        (
+            "another operation",
+            Deposit::UnderAnotherOperation(facts()),
+            no_facts,
+        ),
+        ("no facts", Deposit::Nothing, no_facts),
+    ] {
+        let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+        let mut exchange = Exchange::new(&rig.replicas, false);
+        let mut stopped = stopped(run(&rig, deposit, GENEROUS, &mut exchange));
+        assert_eq!(told(&stopped), (403, Reason::PolicyError), "{name}");
+        assert!(expected(stopped.intent_failure()), "{name}");
+        assert_eq!(rig.replicas.appends_attempted(), 0, "{name}");
+        assert_eq!(exchange.calls, 0, "{name}");
+        settle(stopped);
+    }
+}
+
+#[test]
+fn an_evaluation_key_stops_a_high_impact_call_and_the_reason_is_kept() {
+    let rig = rig(KeyCustody::Evaluation, vec![Mode::Ack; 3], GENEROUS);
+    let mut exchange = Exchange::new(&rig.replicas, false);
+    let mut stopped = stopped(run(&rig, Deposit::Facts(facts()), GENEROUS, &mut exchange));
+    // The Envoy intent port cannot carry the reason, so the caller is told
+    // 503. The call is refused and the true reason is kept for the adapter.
+    assert_eq!(told(&stopped), (503, Reason::RecordUnavailable));
+    let Some(IntentFailure::Refused(refused)) = stopped.intent_failure() else {
+        panic!("the recorder refused");
+    };
+    assert_eq!(refused.reason(), Reason::EvaluationKeyCustody);
+    assert_eq!(rig.replicas.appends_attempted(), 0);
+    assert_eq!(exchange.calls, 0);
+    settle(stopped);
+}
+
+#[test]
+fn a_slot_given_facts_twice_is_emptied_and_the_call_has_none() {
+    let slot = FactsSlot::new();
+    slot.put(operation(), facts()).unwrap();
+    assert!(slot.put(operation(), facts()).is_err());
+    // Emptied: a third deposit is the first again.
+    slot.put(operation(), facts()).unwrap();
+}

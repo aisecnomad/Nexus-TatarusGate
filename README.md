@@ -58,7 +58,7 @@ Principles: deterministic policy evaluation, cryptographic delegation, hardware-
 
 ## Current Implementation Status
 
-> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **38 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, a TypeScript conformance suite under `conformance/`, five `cargo-fuzz` parse targets under `fuzz/`, and **2,990+ automated checks** (`2,549` passed, `7` ignored across `170` Rust workspace test/doctest suites, `114` Go `-race` test runs, `25` TypeScript conformance tests, `123` Python reference tests, `158` CI Python tests, and `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
+> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **39 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, a TypeScript conformance suite under `conformance/`, five `cargo-fuzz` parse targets under `fuzz/`, and **2,990+ automated checks** (`2,549` passed, `7` ignored across `170` Rust workspace test/doctest suites, `114` Go `-race` test runs, `25` TypeScript conformance tests, `123` Python reference tests, `158` CI Python tests, and `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
 
 | Phase | Scope | Code / Library Status | Operational Exit Gate | Details |
 |-------|-------|-----------------------|-----------------------|---------|
@@ -163,7 +163,7 @@ Every dependency is a supply-chain decision. TatarusGate enforces this in CI:
 | Control | Enforcement |
 |---------|-------------|
 | **Exact version pins** | Every third-party dependency in `Cargo.toml` uses `=` prefix — no semver ranges; toolchain pinned via `rust-toolchain.toml` (`1.100.0`) |
-| **`forbid(unsafe_code)`** | Enforced across all 38 workspace crates under `crates/` (standalone `libFuzzer` harness `fuzz/` excluded) |
+| **`forbid(unsafe_code)`** | Enforced across all 39 workspace crates under `crates/` (standalone `libFuzzer` harness `fuzz/` excluded) |
 | **Crypto provider** | Single provider (`aws-lc-rs`); `ring`, `openssl`, `native-tls` banned |
 | **Network** | `reqwest` and ambient trust banned; all HTTP goes through `tatarus-net` |
 | **`deny.toml`** | Advisory audits, license allowlist, source restrictions (enforced in `Verified CI`) |
