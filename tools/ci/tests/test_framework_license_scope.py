@@ -84,6 +84,13 @@ class FrameworkLicenseScope(unittest.TestCase):
                 )
             )
 
+    def test_crewai_reuses_only_the_exact_existing_certifi_grant(self):
+        manifest = "sdk/python/crewai_tests/requirements.txt"
+        scope.check_changes(json.dumps([change(manifest=manifest)]))
+        with self.assertRaises(ValueError):
+            scope.check_changes(json.dumps([change("orjson", manifest=manifest)]))
+        self.assertNotIn("tqdm", scope.APPROVED)
+
     def test_malformed_missing_or_truncated_action_output_fails_closed(self):
         for raw in ("", "null", "{}", "[", "[{}]", "[1]", "[]" + " " * 1_048_576):
             with self.subTest(raw=raw[:30]), self.assertRaises(ValueError):
@@ -185,6 +192,15 @@ class FrameworkLicenseScope(unittest.TestCase):
         )
         self.assertIn(
             '"$RUNNER_TEMP/adk-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/adk_tests -v',
+            job,
+        )
+        self.assertIn('python -m venv "$RUNNER_TEMP/crewai-env"', job)
+        self.assertIn(
+            '"$RUNNER_TEMP/crewai-env/bin/python" -m pip install --only-binary=:all: --require-hashes -r sdk/python/crewai_tests/requirements.txt',
+            job,
+        )
+        self.assertIn(
+            '"$RUNNER_TEMP/crewai-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/crewai_tests -v',
             job,
         )
         for bypass in (

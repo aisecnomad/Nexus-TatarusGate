@@ -18,6 +18,7 @@ MANIFEST = "sdk/python/framework_tests/requirements.txt"
 MANIFEST_GRANTS = {
     MANIFEST: {"certifi", "orjson"},
     "sdk/python/adk_tests/requirements.txt": {"certifi"},
+    "sdk/python/crewai_tests/requirements.txt": {"certifi"},
 }
 APPROVED = {
     "certifi": (
