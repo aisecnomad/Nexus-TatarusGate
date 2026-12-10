@@ -15,9 +15,9 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 
 | Class | Requirements | Security-critical |
 | --- | ---: | ---: |
-| names a component with no code on any branch | 1,604 | 949 |
+| names a component with no code on any branch | 1,537 | 892 |
 | every component has code, but at least one only on another branch | 0 | 0 |
-| every component has code on this branch, at least one only as primitives | 802 | 592 |
+| every component has code on this branch, at least one only as primitives | 869 | 649 |
 | every component has a library on this branch | 1,483 | 1,216 |
 | **All** | **3,889** | **2,757** |
 
@@ -25,29 +25,29 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 
 | Section | Prefix | Total | No code anywhere | Other branch | Primitives | Library |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 41 | 0 | 42 | 71 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 94 | 0 | 61 | 111 |
-| Enforcement modes | MODE | 182 | 147 | 0 | 12 | 23 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 38 | 0 | 45 | 71 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 86 | 0 | 69 | 111 |
+| Enforcement modes | MODE | 182 | 145 | 0 | 14 | 23 |
 | Request lifecycle | LIFE | 236 | 24 | 0 | 92 | 120 |
-| Identity and trust | IDN | 152 | 29 | 0 | 50 | 73 |
+| Identity and trust | IDN | 152 | 28 | 0 | 51 | 73 |
 | Delegation | DEL | 124 | 11 | 0 | 25 | 88 |
-| Authorization and policy | POL | 142 | 24 | 0 | 16 | 102 |
+| Authorization and policy | POL | 142 | 19 | 0 | 21 | 102 |
 | Human approval | APR | 129 | 14 | 0 | 18 | 97 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 47 | 0 | 103 | 59 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 44 | 0 | 106 | 59 |
 | Inspection | INS | 248 | 51 | 0 | 69 | 128 |
 | Data protection | DAT | 172 | 48 | 0 | 9 | 115 |
 | Persistent memory | MEM | 144 | 130 | 0 | 1 | 13 |
-| Sandboxed execution | SBX | 84 | 49 | 0 | 7 | 28 |
-| Supply chain and closed-loop governance | SUP | 138 | 104 | 0 | 6 | 28 |
-| Revocation and kill switch | REV | 151 | 54 | 0 | 46 | 51 |
+| Sandboxed execution | SBX | 84 | 19 | 0 | 37 | 28 |
+| Supply chain and closed-loop governance | SUP | 138 | 102 | 0 | 8 | 28 |
+| Revocation and kill switch | REV | 151 | 51 | 0 | 49 | 51 |
 | Key management | KEY | 146 | 59 | 0 | 41 | 46 |
-| Threat model | THR | 218 | 87 | 0 | 51 | 80 |
+| Threat model | THR | 218 | 80 | 0 | 58 | 80 |
 | Observability and audit | OBS | 171 | 47 | 0 | 43 | 81 |
-| Deployment, availability and performance | DEP | 310 | 154 | 0 | 67 | 89 |
+| Deployment, availability and performance | DEP | 310 | 153 | 0 | 68 | 89 |
 | Operations | OPS | 122 | 89 | 0 | 13 | 20 |
 | Build and release integrity | REL | 99 | 87 | 0 | 5 | 7 |
 | Compliance and certification posture | CMP | 121 | 100 | 0 | 3 | 18 |
-| Roadmap | RMP | 171 | 114 | 0 | 22 | 35 |
+| Roadmap | RMP | 171 | 112 | 0 | 24 | 35 |
 
 ## By component
 
@@ -73,6 +73,8 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `relationship-store` | library | `tatarus-relationship` | none | 25 |
 | `pep` | primitives | `tatarus-pep`, `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth` | none | 948 |
 | `deep-path` | primitives | `tatarus-inspection` | none | 143 |
+| `sandbox` | primitives | `tatarus-sandbox` | none | 87 |
+| `shim` | primitives | `tatarus-sandbox` | none | 26 |
 | `docs` | none | none | none | 364 |
 | `operations` | none | none | none | 347 |
 | `deployment` | none | none | none | 246 |
@@ -81,11 +83,9 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `memory-guard` | none | none | none | 161 |
 | `hook-daemon` | none | none | none | 142 |
 | `sidecar` | none | none | none | 95 |
-| `sandbox` | none | none | none | 87 |
 | `middleware-adapter` | none | none | none | 85 |
 | `agentbom-compiler` | none | none | none | 57 |
 | `discovery-scanner` | none | none | none | 38 |
-| `shim` | none | none | none | 26 |
 | `console` | none | none | none | 23 |
 | `sdk` | none | none | none | 20 |
 | `behaviour-detector` | none | none | none | 14 |

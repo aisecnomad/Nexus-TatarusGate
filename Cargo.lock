@@ -2741,6 +2741,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-sandbox"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-egress",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-schema"
 version = "0.1.0"
 dependencies = [

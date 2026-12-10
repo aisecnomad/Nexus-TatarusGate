@@ -191,9 +191,22 @@ components:
       Registry admission & quarantine, policy canary rollback & Engine convergence). Held at
       level: none in this Rust crate map until coverage.py indexes Go packages alongside crates.'
   sandbox:
-    level: none
+    level: primitives
+    crates:
+    - tatarus-sandbox
+    note: tatarus-sandbox holds the admission check for a sandbox pod (an allow-list over the pod
+      object), the signed call handle with its mint and its verifier, and the open-call table an egress
+      point would consult before it attaches a credential. Nothing calls any of it. No admission webhook,
+      no Token Service path that mints a handle and no egress adapter exists, and nothing has run under
+      Kata or gVisor. The level stays primitives until one of those callers does.
   shim:
-    level: none
+    level: primitives
+    crates:
+    - tatarus-sandbox
+    note: tatarus-sandbox holds the proxy_shim call binding as a state machine (one call at a time,
+      outbound connections tied to the call that opened them, the pool flushed when a call ends) and the
+      framing between an HTTP body and a stdio server's lines. No shim process exists. Nothing starts a
+      server, relays a byte or speaks Streamable HTTP.
   hook-daemon:
     level: none
   middleware-adapter:

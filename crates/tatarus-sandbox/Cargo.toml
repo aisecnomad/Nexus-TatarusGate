@@ -1,0 +1,25 @@
+[package]
+name = "tatarus-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Sandbox pod admission rules, signed call handles and the proxy shim's call binding for Nexus TatarusGate"
+
+[lints]
+workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+tatarus-egress = { path = "../tatarus-egress", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

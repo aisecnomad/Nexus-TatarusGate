@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bae12c743e6804844505ade41f121c7b8f5ac53100783593eaf6f0f2ffb1ab81 # shrinks to lifetime_ms = 1, offset_ms = 0, right_pod = false, right_origin = false
+cc 8afb13637282b357cf0be07288242c2eace8b13d5801219e29b739cc9c5e2487 # shrinks to lifetime_ms = 1, offset_ms = -5001, right_pod = true, right_origin = true
+cc 5565797d656d6494a05cff733635bc7df1aaae2aef7b8455d97123260e9a6a71 # shrinks to lifetime_ms = 1, offset_ms = 1, right_pod = true, right_origin = true
+cc 9e0499890f5abe0dbdcdcd656843a53c0b1835f16eb179f8827f2638b8295144 # shrinks to lifetime_ms = 21414, offset_ms = 0, right_pod = false, right_origin = true
+cc 0c9c9e9e2e3e77e3d6b811806324b0a970a4f1782293930913ae3e0affceff0f # shrinks to lifetime_ms = 298043, offset_ms = 0, right_pod = true, right_origin = false
+cc ee3cb6b58d2766c7e74139e2b82ffb7629343cf852fb8ea27ad4bb44ed85524e # shrinks to lifetime_ms = 278265, offset_ms = 0, right_pod = true, right_origin = true

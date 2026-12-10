@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8ea0ce6abf1552c3c0b4cc5b3d7b1f156eec04a6c7b9f692355964f1c127fbea # shrinks to members = {"": Null}, pretty = true
+cc ae4b99f3b916a39f8a86f131fd84cf0b385cd43049ace7896739eeafbebc3322 # shrinks to values = [{"a": Object {"‧": Null, "\u{2028}": Null}}], cuts = []

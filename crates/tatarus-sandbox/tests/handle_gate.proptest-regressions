@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 62e94b638a32065082c404d3b5cb165609eb2531fa1e6f03ab553c78f4885599 # shrinks to steps = [KillTree(4), Ask(4)], capacity = 1
+cc 964a6a20c4d86110e189f561fcd839dc57fd28fd916666c4fe93c1a9894bb075 # shrinks to steps = [Close(2), Advance(17), Close(5), Ask(1), Advance(15), Ask(4), Close(3), Advance(14), Advance(19), Advance(3), Ask(3)], capacity = 3
+cc 80d5057562a5fc00726b0b577d5e8eb4aa272651d6231da95dccc8bb6a8e81ae # shrinks to steps = [Ask(3), Ask(3), Ask(3), Ask(3), Ask(3)], capacity = 1

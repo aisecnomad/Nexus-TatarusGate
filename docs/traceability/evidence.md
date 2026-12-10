@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 383 of 3,889 requirements have an entry (341 of 2,757 security-critical): 4 full and 379 partial, over 704 named tests.
 
 ## By section
 
@@ -28,7 +28,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
-| Sandboxed execution | SBX | 84 | 0 | 0 |
+| Sandboxed execution | SBX | 84 | 0 | 37 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
 | Revocation and kill switch | REV | 151 | 0 | 17 |
 | Key management | KEY | 146 | 0 | 9 |
@@ -108,7 +108,7 @@ Tests:
 
 ### ARCH-072: Agents never read third-party credentials
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A canary credential planted in `InMemoryExternalVault` is released only to `CallerRole::EgressGateway`, refused to `CallerRole::AgentWorkload`, omitted from `Debug` output, and scrubbed from upstream error text before delivery to an agent.
 
@@ -2880,6 +2880,472 @@ Partial; security-critical; components at level library, primitives.
 Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
+
+### SBX-007: Each MCP server runs in one pod under a hardened runtime class
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `admit_pod` admits a pod only when it names the runtime class its server needs and holds exactly one server container (and, under `proxy_shim`, exactly one shim container that runs the profile's shim image). A pod with no runtime class, another class, two servers or no server is refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the named runtime class is in fact a hardened one: the class name comes from the profile, and its handler is the cluster's.
+
+Tests:
+- `tatarus-sandbox::pod_admission::the_pod_must_name_the_runtime_class_its_code_needs`
+- `tatarus-sandbox::pod_admission::under_proxy_shim_the_pod_is_one_server_and_the_profiles_shim`
+- `tatarus-sandbox::pod_admission::the_reference_pod_is_admitted_with_its_verified_images`
+
+### SBX-008: Third-party code runs under Kata Containers, a microVM
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Third-party code, interpreted or native, is assigned the Kata runtime class wherever the profile has one, and a pod for it that names any other class is refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the class runs Kata Containers. That a Registry entry records who wrote the code: the Registry has no such field yet, and the caller supplies it.
+
+Tests:
+- `tatarus-sandbox::pod_admission::the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers`
+- `tatarus-sandbox::pod_admission::the_pod_must_name_the_runtime_class_its_code_needs`
+
+### SBX-009: First-party code runs under gVisor, a user-space kernel
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** First-party code is assigned the gVisor runtime class, with or without a Kata pool, and a first-party pod that names the Kata class is refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the class runs gVisor.
+
+Tests:
+- `tatarus-sandbox::pod_admission::the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers`
+- `tatarus-sandbox::pod_admission::the_pod_must_name_the_runtime_class_its_code_needs`
+
+### SBX-010: A shim turns stdio into Streamable HTTP
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** The framing between HTTP and a stdio server, in both directions. Towards the server, a request body becomes exactly one line: it must be one strict JSON object, raw line breaks are dropped, and U+0085, U+2028 and U+2029 are written as escapes, so the line parses to the same value and holds no character a line reader splits on (512 generated objects). A body that holds two messages is refused. From the server, output is cut at line feeds however it is chunked (512 generated streams), a line is never buffered past the limit, and the first line that is too long or not a JSON object stops the framer for good.
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. No shim exists: nothing starts a server process, reads its output or serves HTTP. The Streamable HTTP side (sessions, server-sent events, the handshake) is not built.
+
+Tests:
+- `tatarus-sandbox::stdio_framing::a_pretty_printed_request_becomes_one_line_that_means_the_same`
+- `tatarus-sandbox::stdio_framing::two_messages_in_one_body_are_refused_not_relayed`
+- `tatarus-sandbox::stdio_framing::line_separators_inside_a_string_are_escaped_and_the_string_is_unchanged`
+- `tatarus-sandbox::stdio_framing::any_object_becomes_exactly_one_line_with_the_same_meaning`
+- `tatarus-sandbox::stdio_framing::a_line_is_never_buffered_past_the_limit`
+- `tatarus-sandbox::stdio_framing::a_line_that_is_not_a_message_stops_the_framer_for_good`
+- `tatarus-sandbox::stdio_framing::the_messages_do_not_depend_on_how_the_output_is_chunked`
+
+### SBX-011: Fallback profile: gVisor with user namespaces, AppArmor and seccomp on dedicated, tainted nodes
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** Where the profile has no Kata class, a third-party interpreted server is admitted only under the gVisor class with `hostUsers: false`, a confining AppArmor profile on every container, a confining seccomp profile, and the node selector of the dedicated pool. Taking any one of the first, second or last away refuses the pod for that reason alone.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the dedicated nodes are tainted, or that nothing else is scheduled on them: taints are a property of the nodes, which the pod does not show.
+
+Tests:
+- `tatarus-sandbox::pod_admission::the_fallback_profile_needs_user_namespaces_apparmor_and_the_dedicated_nodes`
+- `tatarus-sandbox::pod_admission::the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers`
+
+### SBX-012: The fallback profile is accepted only for third-party servers written in interpreted languages
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The fallback isolation is given only to third-party code the caller describes as interpreted. First-party code never gets it, and third-party native code is refused where there is no Kata class.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the code is interpreted: the caller says so, and nothing inspects the image.
+
+Tests:
+- `tatarus-sandbox::pod_admission::the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers`
+- `tatarus-sandbox::pod_admission::the_fallback_profile_needs_user_namespaces_apparmor_and_the_dedicated_nodes`
+
+### SBX-013: Native binaries and untrusted code stay on Kata pools
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** With no Kata class in the profile, third-party native code is refused with `NativeCodeNeedsKata`, whatever the pod looks like.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing.
+
+Tests:
+- `tatarus-sandbox::pod_admission::the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers`
+
+### SBX-015: A sandbox pod has a read-only root filesystem
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every container, the shim included, must set `readOnlyRootFilesystem: true`. `false` and a missing member are both refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. Writable `emptyDir` mounts are allowed when they carry a size limit.
+
+Tests:
+- `tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named`
+
+### SBX-016: A sandbox pod has no Linux capabilities
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every container must drop `ALL` capabilities and add none, must not be privileged, and must switch privilege escalation off explicitly. A drop list without `ALL` (or with `all` in lower case), any added capability including `NET_BIND_SERVICE`, and a missing `allowPrivilegeEscalation` are each refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing.
+
+Tests:
+- `tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named`
+- `tatarus-sandbox::pod_admission::a_field_a_sandbox_pod_may_not_have_is_refused_whatever_it_holds`
+
+### SBX-017: A sandbox pod has no service-account token
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A pod is refused unless `automountServiceAccountToken` is `false`: `true` and a missing member are both refused. A projected volume, which is how a token is mounted by hand, is refused as well.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing.
+
+Tests:
+- `tatarus-sandbox::pod_admission::pod_level_escapes_are_each_refused_by_name`
+- `tatarus-sandbox::pod_admission::a_volume_that_can_carry_a_credential_or_reach_the_node_is_refused`
+
+### SBX-018: A sandbox pod runs under a seccomp profile
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every container must be under a seccomp profile of type `RuntimeDefault`, or `Localhost` with a profile named, set on the container or inherited from the pod. `Unconfined`, `Localhost` with no profile, an unknown type and no profile at either level are refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. What the profile filters: its content is the runtime's or the node's.
+
+Tests:
+- `tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named`
+- `tatarus-sandbox::pod_admission::hardening_set_only_at_the_pod_level_counts_and_the_container_level_overrides_it`
+
+### SBX-019: A sandbox pod has quotas on CPU, memory and processes
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** Every container must carry a CPU limit and a memory limit that parse as quantities greater than zero. The process limit cannot be stated by a pod, so the profile must record the one the node pool is configured with, and nothing is admitted under a profile that records none.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the kubelet applies the recorded process limit: the number is the owner's statement. How large the limits are: any positive quantity passes.
+
+Tests:
+- `tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named`
+- `tatarus-sandbox::pod_admission::nothing_is_admitted_under_a_profile_that_is_not_filled_in`
+- `tatarus-sandbox::lib::profile::tests::a_limit_is_a_plain_quantity_greater_than_zero`
+
+### SBX-020: Each call to a sandboxed server has a 30-second deadline by default
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** A call's deadline is 30 seconds after the handle is issued unless a configured deadline is given, and no deadline may be longer than 300 seconds. At the shim, the open call ends at its deadline: from that instant no outbound connection is allowed or honoured, and `expire` returns the connections to close.
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. That a gateway applies the deadline to a forwarded call. That the Registry entry carries a deadline: the configured value is an argument.
+
+Tests:
+- `tatarus-sandbox::proxy_shim::the_deadline_ends_the_call`
+- `tatarus-sandbox::proxy_shim::a_deadline_that_has_passed_or_is_too_far_away_is_refused`
+- `tatarus-sandbox::call_handles::the_deadline_is_thirty_seconds_unless_the_entry_sets_one`
+
+### SBX-023: The egress enforcement point is the sandbox pod's only DNS resolver
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** A pod is admitted only with `dnsPolicy: None` and name servers that are exactly the profile's egress resolver addresses. The cluster default policy, a missing or shorter list, an added cluster resolver and an entry that is not an address are each refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That those addresses are the egress enforcement point, or that it resolves a name only after the egress rule allows it.
+
+Tests:
+- `tatarus-sandbox::pod_admission::pod_level_escapes_are_each_refused_by_name`
+
+### SBX-026: Sandbox images are pulled by digest
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** Every container image must be a reference pinned by digest: a name, `@sha256:` and 64 lowercase hexadecimal characters. A tag alone, an upper-case digest and a digest with no name are refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the kubelet pulls what the reference names.
+
+Tests:
+- `tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named`
+- `tatarus-sandbox::pod_admission::an_image_digest_is_sha256_and_sixty_four_lowercase_hex_characters`
+
+### SBX-027: A sandbox image's Sigstore signature is checked before scheduling
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** A pod is refused when the image verifier does not report a verified signature for the digest of any of its containers, including a digest the verifier has never seen.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That a signature is verified: the verifier is a trait, and the test supplies its answers. No Sigstore verification exists in this crate.
+
+Tests:
+- `tatarus-sandbox::pod_admission::an_image_needs_both_a_verified_signature_and_verified_provenance`
+
+### SBX-028: A sandbox image's build provenance is checked before scheduling
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** A pod is refused when the image verifier does not report verified build provenance for the digest of any of its containers. A verified signature does not stand in for it.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That provenance is verified: the verifier is a trait, and the test supplies its answers.
+
+Tests:
+- `tatarus-sandbox::pod_admission::an_image_needs_both_a_verified_signature_and_verified_provenance`
+
+### SBX-029: No credentials exist inside a sandbox
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A sandbox pod may have three kinds of volume: a size-limited `emptyDir`, a `configMap` and the read-only CSI volume of the profile's SVID driver. A secret, projected or `hostPath` volume, any other CSI driver and every other kind are refused. A container whose environment is filled from a secret is refused. Under `proxy_shim` only the shim may mount the SVID, and the shim names the inbound headers it withholds from the server: the call handle, `Authorization` and `Proxy-Authorization`.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That a literal environment value or a config map holds no credential: neither is scanned. That the shim strips the headers: the list is data, and no adapter uses it.
+
+Tests:
+- `tatarus-sandbox::pod_admission::a_volume_that_can_carry_a_credential_or_reach_the_node_is_refused`
+- `tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named`
+- `tatarus-sandbox::pod_admission::under_proxy_shim_only_the_shim_holds_the_pods_identity`
+- `tatarus-sandbox::proxy_shim::the_handle_and_the_inbound_tokens_are_withheld_from_the_server`
+
+### SBX-034: A sandbox pod cannot reach cluster DNS
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** A pod whose DNS policy is the cluster default, or whose resolver list holds any address beyond the egress resolver's, is refused.
+
+**Does not show.** That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against a pod from a real API server, so a member the server adds by default and this list does not name would be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That the pod cannot reach cluster DNS by address: that is the network policy, which this check does not read.
+
+Tests:
+- `tatarus-sandbox::pod_admission::pod_level_escapes_are_each_refused_by_name`
+
+### SBX-039: Revoking a txn voids its call handles
+
+Partial; security-critical; components at level library.
+
+**Shows.** At the gate a handle whose delegation tree is reported killed gets no credential from the next request on, while another tree's handle is untouched. Over 256 generated sequences of requests, closures, kills and time, no request is granted after its tree was killed.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate. That a kill reaches the gate: the kill state is read through a trait, and no adapter to the signed revocation state exists.
+
+Tests:
+- `tatarus-sandbox::handle_gate::killing_the_tree_voids_its_handles_at_once`
+- `tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_or_deadline`
+
+### SBX-040: Revoking a txn ends its open calls
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** At the shim, a kill ends the open call, returns every outbound connection for closing, and leaves the shim refusing all further calls and outbound connections.
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. That a revocation reaches the shim or the enforcement point's open calls: nothing delivers one.
+
+Tests:
+- `tatarus-sandbox::proxy_shim::a_kill_ends_the_open_call_and_the_shim_takes_no_more`
+
+### SBX-042: A credential is injected only for a live call
+
+Partial; security-critical; components at level library.
+
+**Shows.** The gate grants a credential only for a call that is open: not after the gateway reports it closed, not after its deadline, and not after a kill. A call closed before it made any request stays closed.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate. That a gateway reports the end of a call: `close_call` has no caller. That a credential is injected at all: the gate returns a grant and injects nothing.
+
+Tests:
+- `tatarus-sandbox::handle_gate::a_closed_call_gets_no_credential_though_its_deadline_has_not_passed`
+- `tatarus-sandbox::handle_gate::a_call_closed_before_its_first_outbound_request_stays_closed`
+- `tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_or_deadline`
+
+### SBX-044: A call handle is a token for one pinned origin
+
+Partial; security-critical; components at level library.
+
+**Shows.** A handle names one origin, in the canonical form the egress crate pins origins in, and verifies only for a request to exactly that origin: another host, another port and a subdomain are refused. A handle whose origin is plain HTTP, an address literal or carries a path does not parse.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate.
+
+Tests:
+- `tatarus-sandbox::call_handles::a_handle_is_good_for_its_one_origin_only`
+- `tatarus-sandbox::call_handles::verification_agrees_with_the_model`
+- `tatarus-sandbox::call_handles::claims_with_a_missing_unknown_or_malformed_member_are_refused`
+
+### SBX-045: A call handle is bound to the server pod's SVID
+
+Partial; security-critical; components at level library.
+
+**Shows.** A handle names the SPIFFE ID of the pod it was given to and is refused when the presenting peer is any other identity.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate.
+
+Tests:
+- `tatarus-sandbox::call_handles::a_handle_presented_by_another_pod_is_refused`
+- `tatarus-sandbox::call_handles::verification_agrees_with_the_model`
+
+### SBX-046: A call handle names the txn, the user, the tool and the scope
+
+Partial; security-critical; components at level library.
+
+**Shows.** A handle carries the call, the tree (`txn`), the subject, the tenant, the backend, the tool and the scope, each in its own typed form. Every one is under the signature: replacing any member of a signed handle makes it fail. A handle with a member missing, unknown, malformed or repeated is refused.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate.
+
+Tests:
+- `tatarus-sandbox::call_handles::a_minted_handle_verifies_under_both_algorithms_and_returns_every_claim`
+- `tatarus-sandbox::call_handles::every_claim_is_under_the_signature`
+- `tatarus-sandbox::call_handles::claims_with_a_missing_unknown_or_malformed_member_are_refused`
+- `tatarus-sandbox::call_handles::a_repeated_claim_is_refused_whichever_copy_a_parser_would_keep`
+
+### SBX-047: The call handle of an approved call names the approval digest H
+
+Partial; security-critical; components at level library.
+
+**Shows.** A handle can carry the approval digest `H`, returns it on verification, and a signed handle whose digest is replaced fails.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate. That the handle of an approved call carries the digest: whoever mints decides, and nothing mints.
+
+Tests:
+- `tatarus-sandbox::call_handles::a_minted_handle_verifies_under_both_algorithms_and_returns_every_claim`
+- `tatarus-sandbox::call_handles::every_claim_is_under_the_signature`
+
+### SBX-048: A call handle expires at the call's deadline, 30 seconds by default
+
+Partial; security-critical; components at level library.
+
+**Shows.** A handle verifies until the millisecond before its deadline and never from the deadline on, with no leeway. One issued more than 5 seconds ahead of the verifier's clock is refused. A lifetime that is empty, negative or longer than 300 seconds is refused at the mint and again at verification, even when signed. The default deadline is 30 seconds.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate.
+
+Tests:
+- `tatarus-sandbox::call_handles::a_handle_dies_at_its_deadline_and_not_a_millisecond_before`
+- `tatarus-sandbox::call_handles::mint_refuses_a_lifetime_no_call_may_have`
+- `tatarus-sandbox::call_handles::verify_refuses_a_signed_handle_whose_lifetime_no_call_may_have`
+- `tatarus-sandbox::call_handles::the_deadline_is_thirty_seconds_unless_the_entry_sets_one`
+- `tatarus-sandbox::call_handles::verification_agrees_with_the_model`
+
+### SBX-049: The egress enforcement point checks the Token Service's signature on a call handle
+
+Partial; security-critical; components at level library.
+
+**Shows.** A handle verifies only under a key the verifier pinned, chosen by `kid` and never supplied by the handle. A signature by another key under a header naming a pinned one fails. The high-S spelling of an ES256 signature is refused. A token with any `typ` but the handle's, including `at+jwt`, is refused under the same key, as is a header with an extra member, `crit`, `none` or `HS256`. Unpinning a key voids every handle it signed.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate. That the pinned keys are the Token Service's: the caller pins them. That the delegation-token verifier refuses a call handle is that verifier's rule (`typ` must be `at+jwt`) and is not tested here.
+
+Tests:
+- `tatarus-sandbox::call_handles::a_handle_signed_by_a_key_that_is_not_pinned_is_refused`
+- `tatarus-sandbox::call_handles::a_header_that_names_a_pinned_key_does_not_make_another_keys_signature_verify`
+- `tatarus-sandbox::call_handles::the_second_spelling_of_an_es256_signature_is_refused`
+- `tatarus-sandbox::call_handles::a_token_of_another_kind_under_the_same_key_is_not_a_handle`
+- `tatarus-sandbox::call_handles::a_header_with_anything_but_the_three_members_is_refused`
+- `tatarus-sandbox::call_handles::an_ed25519_handle_has_one_spelling_of_its_algorithm`
+- `tatarus-sandbox::call_handles::text_that_is_not_a_token_is_refused_before_anything_is_checked`
+
+### SBX-050: The egress enforcement point injects only the credential of the user named in the handle
+
+Partial; security-critical; components at level library.
+
+**Shows.** A grant carries the verified handle, and so names the one subject and tenant whose credential the request may receive.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate. That only that subject's credential is injected: no credential broker consumes a grant.
+
+Tests:
+- `tatarus-sandbox::handle_gate::each_request_under_a_handle_is_counted_and_recorded_under_its_tree`
+
+### SBX-051: The egress enforcement point injects a credential only while the handle's call is open
+
+Partial; security-critical; components at level library.
+
+**Shows.** Once a call is reported closed the gate grants nothing for it, for as long as any handle for it could verify, including a second handle the gate had not seen. When the table is full and a closure cannot be stored, the gate refuses every handle it has no record of that was issued up to that moment, until those handles expire. Over 256 generated sequences with a table of one to four entries, no request is granted after its call was closed.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate. That a gateway reports the end of a call.
+
+Tests:
+- `tatarus-sandbox::handle_gate::a_closed_call_gets_no_credential_though_its_deadline_has_not_passed`
+- `tatarus-sandbox::handle_gate::a_closure_is_remembered_for_as_long_as_any_handle_for_the_call_could_verify`
+- `tatarus-sandbox::handle_gate::closing_a_call_closes_a_handle_for_it_that_the_gate_has_not_seen`
+- `tatarus-sandbox::handle_gate::a_closure_that_cannot_be_recorded_is_never_forgotten_in_the_unsafe_direction`
+- `tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_or_deadline`
+
+### SBX-052: The egress enforcement point records each outbound request under the handle's txn
+
+Partial; security-critical; components at level library.
+
+**Shows.** Each grant comes with a record naming the tree, the call, the subject, the tool, the pod, the origin, the time and which request under the handle it is, counted from 1.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate. That the record is written anywhere: it is returned to the caller.
+
+Tests:
+- `tatarus-sandbox::handle_gate::each_request_under_a_handle_is_counted_and_recorded_under_its_tree`
+
+### SBX-053: An outbound request with no valid call handle gets no credential
+
+Partial; security-critical; components at level library.
+
+**Shows.** A request with no handle, a malformed one or one signed by a key no longer pinned gets no grant. A handle is also bounded: after its request budget is spent it gets no further grant, and a full table refuses new calls and does not evict live ones.
+
+**Does not show.** That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate. That the peer identity given to `verify` came from a verified client certificate.
+
+Tests:
+- `tatarus-sandbox::handle_gate::a_request_with_no_handle_or_a_bad_one_gets_no_credential`
+- `tatarus-sandbox::handle_gate::a_handle_carries_a_bounded_number_of_requests`
+- `tatarus-sandbox::handle_gate::a_full_table_refuses_new_calls_until_old_ones_expire`
+- `tatarus-sandbox::handle_gate::rotating_out_the_signing_key_voids_handles_at_the_gate`
+
+### SBX-067: proxy_shim: the shim presents the handle in Proxy-Authorization on outbound connections
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The shim state machine accepts a call and its handle only from the gateway's SPIFFE ID, and for each outbound connection of the open call returns the `Proxy-Authorization` value `Bearer` and that call's handle. `Debug` output of the shim and of the value does not contain the handle.
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. No shim process exists, so nothing presents the value to an egress proxy, and the scheme has not been agreed with one.
+
+Tests:
+- `tatarus-sandbox::proxy_shim::a_second_call_is_refused_while_one_is_open_and_the_first_is_untouched`
+- `tatarus-sandbox::proxy_shim::a_connection_from_one_users_call_cannot_carry_the_next_users_request`
+- `tatarus-sandbox::proxy_shim::only_the_gateway_can_open_a_call`
+- `tatarus-sandbox::proxy_shim::nothing_prints_the_handle`
+
+### SBX-068: proxy_shim: the shim closes the outbound connection pool when the call ends
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** When a call ends, by completion, deadline or kill, the shim returns every outbound connection opened during it that was not already closed, and honours none of them afterwards (512 generated sequences against a model).
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. That the connections are closed: the list is returned to an adapter that does not exist.
+
+Tests:
+- `tatarus-sandbox::proxy_shim::ending_a_call_lists_every_connection_it_opened`
+- `tatarus-sandbox::proxy_shim::outside_a_call_the_server_has_no_way_out`
+- `tatarus-sandbox::proxy_shim::a_connection_carries_bytes_only_inside_the_call_that_opened_it`
+
+### SBX-069: proxy_shim: one call at a time per pod (maxConcurrency: 1)
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** While a call is open the shim refuses every other call as busy and leaves the open call and its handle untouched; over 512 generated sequences, calls never overlap.
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. That a pod is scheduled with `maxConcurrency: 1` or that a gateway sends it one call at a time.
+
+Tests:
+- `tatarus-sandbox::proxy_shim::a_second_call_is_refused_while_one_is_open_and_the_first_is_untouched`
+- `tatarus-sandbox::proxy_shim::a_connection_carries_bytes_only_inside_the_call_that_opened_it`
+
+### SBX-076: Under proxy_shim every outbound request from the pod belongs to the one open call
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The shim allows an outbound connection only while a call is open and before its deadline. Before the first call, between calls, after the deadline and after a kill, it allows none and honours none.
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. That the shim is the server's only way out of the pod: that is the network policy and the egress proxy.
+
+Tests:
+- `tatarus-sandbox::proxy_shim::outside_a_call_the_server_has_no_way_out`
+- `tatarus-sandbox::proxy_shim::the_deadline_ends_the_call`
+- `tatarus-sandbox::proxy_shim::a_connection_carries_bytes_only_inside_the_call_that_opened_it`
+
+### SBX-077: Under proxy_shim two users' calls never share an upstream connection
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A connection opened during one call is refused during the next, even when the adapter did not close it, and no connection number is ever handed out twice (512 generated sequences).
+
+**Does not show.** `tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process or Token Service path uses it, and nothing here has run in a cluster. That an adapter asks before it relays on a pooled connection.
+
+Tests:
+- `tatarus-sandbox::proxy_shim::a_connection_from_one_users_call_cannot_carry_the_next_users_request`
+- `tatarus-sandbox::proxy_shim::a_connection_carries_bytes_only_inside_the_call_that_opened_it`
 
 ### SUP-022: Grants carry a version number that only rises
 
