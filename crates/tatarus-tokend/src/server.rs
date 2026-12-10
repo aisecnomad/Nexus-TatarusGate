@@ -574,6 +574,13 @@ fn confirmation(body: ConfirmationBody) -> Confirmation {
     }
 }
 
+fn confirmation_body(cnf: Confirmation) -> ConfirmationBody {
+    match cnf {
+        Confirmation::SvidThumbprint(digest) => ConfirmationBody::X5tS256(digest),
+        Confirmation::DpopThumbprint(digest) => ConfirmationBody::Jkt(digest),
+    }
+}
+
 fn provider(body: ProviderBody) -> ProviderKind {
     match body {
         ProviderBody::Keycloak => ProviderKind::Keycloak,
@@ -625,6 +632,8 @@ fn token_response(minted: &MintedToken, now: UnixMillis) -> TokenResponse {
         token_type: "Bearer".to_owned(),
         expires_in: u64::try_from(claims.exp.saturating_sub(now.as_secs())).unwrap_or(0),
         scope,
+        audience: claims.aud.clone(),
+        cnf: confirmation_body(claims.cnf),
         txn: claims.txn.clone(),
         jti: claims.jti.clone(),
         hops_left: claims.hops_left,

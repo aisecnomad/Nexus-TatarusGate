@@ -16,7 +16,8 @@
 //!   service, so that an exchange for a high-impact call is held to the intent on record;
 //! - [`replay`]: the nonce store of the high-assurance exchange, for a deployment of one replica.
 //!
-//! The wire messages are in [`wire`]; the endpoints are in [`server`]; [`config`] reads the
+//! The wire messages are in [`wire`], which is `tatarus-token-api`'s, so that a caller needs the
+//! messages and a client without this crate; the endpoints are in [`server`]; [`config`] reads the
 //! process's signed and pinned inputs.
 
 pub mod config;
@@ -27,7 +28,7 @@ pub(crate) mod refusal;
 pub mod replay;
 pub mod revocation;
 pub mod server;
-pub mod wire;
+pub use tatarus_token_api::wire;
 
 pub use mintlog::{MintLog, MintLogUnavailable, WalMintLog};
 pub use replay::MemoryReplayStore;

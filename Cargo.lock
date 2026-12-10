@@ -2477,13 +2477,16 @@ dependencies = [
 name = "tatarus-extproc"
 version = "0.1.0"
 dependencies = [
+ "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-dispatch-record",
  "tatarus-envoy",
  "tatarus-net",
  "tatarus-pep",
+ "tatarus-registry",
  "tatarus-revocation",
+ "tatarus-token-api",
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",
@@ -2777,6 +2780,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-token-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-net",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-token-service"
 version = "0.1.0"
 dependencies = [
@@ -2821,13 +2841,18 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
+ "tatarus-dispatch-record",
+ "tatarus-envoy",
  "tatarus-exchange-proof",
+ "tatarus-extproc",
  "tatarus-net",
+ "tatarus-pep",
  "tatarus-registry",
  "tatarus-revocation",
  "tatarus-revocation-api",
  "tatarus-revocation-state",
  "tatarus-token",
+ "tatarus-token-api",
  "tatarus-token-service",
  "tatarus-trust",
  "tatarus-wal",

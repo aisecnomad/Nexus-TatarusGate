@@ -14,8 +14,15 @@
 //!   [`tatarus_dispatch_record::DispatchRecorder`]: the dispatch intent is
 //!   signed by the node's audit key and acknowledged by a WAL quorum before
 //!   the token exchange is asked for a credential.
+//! - [`TokenServicePort`] answers [`tatarus_envoy::TokenExchangePort`] with
+//!   the Token Service's exchange endpoint (`tatarus-token-api`): it asks for
+//!   one token, for the backend, tool and scope the Registry gives, as the
+//!   agent whose certificate chain the gateway forwards, and returns it only
+//!   as a credential bound to what the service says it is bound to.
+//!   [`RegistryRoutes`] is the lookup it uses over a loaded Registry, and
+//!   [`ForwardedActor`] is the agent and chain.
 //! - [`FactsSlot`] carries the Engine's facts for the operation from the
-//!   call's Engine port to its intent port.
+//!   call's Engine port to its intent port and to its exchange port.
 //! - [`process_request`] runs `tatarus_envoy::process_ext_proc_request` with
 //!   that port and ties the recorded intent to what the request path decided.
 //! - [`SentCall`] and [`AnsweredCall`] are the response half: the call that
@@ -56,14 +63,34 @@
 //!
 //! # What this crate does not do yet
 //!
-//! It opens no socket: the gRPC server for `ext_authz` and `ext_proc`, the
-//! Token Service client behind [`tatarus_envoy::TokenExchangePort`], the
-//! Engine behind [`tatarus_pep::Ports`], the connector and the shipped floor
-//! are the increments that follow. Until they exist no release-contract
-//! claim is shown on a deployed path, and the contract says so.
+//! It opens no socket of its own: the gRPC server for `ext_authz` and
+//! `ext_proc`, the Engine behind [`tatarus_pep::Ports`], the connector and the
+//! shipped floor are the increments that follow. Until they exist no
+//! release-contract claim is shown on a deployed path, and the contract says
+//! so.
 //!
-//! Five limits are worth knowing:
+//! Nine limits are worth knowing:
 //!
+//! - The token exchange serves a call to a tool on a plain backend that is not
+//!   high-impact, which is the Release 1a path. A call to an agent is a
+//!   delegation and needs the agent's own proof. A high-impact call is
+//!   exchanged under its operation and, under a cumulative limit, with the
+//!   canonical request, and the service requires the agent's request-bound
+//!   proof for it: [`tatarus_envoy::TokenExchangeRequest`] carries the digest
+//!   of the request and not its bytes, and no header of the call reaches the
+//!   port. Both are refused here ([`ExchangeFailure::NotExchangeable`],
+//!   [`ExchangeFailure::HighImpactNotServed`]) and are not silently
+//!   downgraded.
+//! - A token the service minted that the request path did not wait for is
+//!   dropped and wiped, and its mint record stands. The call was refused, so
+//!   a mint with no call behind it is what the log shows.
+//! - The token the exchange sends (the agent's own delegation token) and the
+//!   buffers of the answer are not wiped. The token returned in the
+//!   credential is.
+//! - The backend name and the tool in the exchange are the Engine's word,
+//!   cross-checked against the Registry for the audience the call goes to. A
+//!   tool the Registry does not scope, or whose backend is quarantined, gets
+//!   no exchange.
 //! - A refusal for evaluation key custody reaches the caller as
 //!   `503 record_unavailable`, because the Envoy intent port can say only
 //!   "unavailable", "deadline" or "malformed". The call is refused either
@@ -79,6 +106,8 @@
 //!   crate does not reach yet, so reconciliation reports them as missing
 //!   for a committed high-impact call.
 
+mod blocking;
+mod exchange;
 mod intent;
 mod sent;
 
@@ -90,6 +119,10 @@ use tatarus_envoy::{
 };
 use tatarus_pep::{Admitted, Call, OrphanSink, Ports};
 
+pub use exchange::{
+    ActorError, BindingFault, ExchangeFailure, ExchangeRoutes, ForwardedActor,
+    MAX_CERTIFICATE_BYTES, RegistryRoutes, TokenServicePort,
+};
 pub use intent::{FactsSlot, IntentFailure, SlotOccupied, WalIntentPort};
 pub use sent::{AnsweredCall, Ended, SentCall};
 pub use tatarus_dispatch_record::{BackendOutcome, BackendResult, IntentByDigest, OutcomeRecord};

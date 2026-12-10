@@ -1,0 +1,677 @@
+#![allow(dead_code)]
+//! The deterministic world the Token Service's integration tests share: a development
+//! authority, workloads issued by it, a signed entry catalog and the endpoint on a loopback
+//! socket.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use serde::Serialize;
+use serde_json::Value;
+use tatarus_core::{
+    BackendName, KeyCustody, ManualClock, Namespace, PersonId, PodUid, Refusal, ResourceUri,
+    ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain, UnixMillis,
+};
+use tatarus_crypto::{
+    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
+    b64_encode, sha256,
+};
+use tatarus_devpki::DevCa;
+use tatarus_net::{
+    Address, Client, Destination, ExpectedServer, IdentitySource, PeerIdentity, ServerLimits,
+    ServerTls, ServerTlsPolicy, WorkloadIdentity, server_config,
+};
+use tatarus_registry::StateIsolation;
+use tatarus_token_api::TokenServiceClient;
+use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
+use tatarus_token_service::{
+    MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc, RevocationSelector,
+    RevocationSet, SignedEntryCatalog, TokenService, sign_minimal_entry_catalog,
+};
+use tatarus_tokend::mintlog::BoxFuture;
+use tatarus_tokend::wire::{
+    ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, ExchangeBody, ROOT_PATH, RootBody,
+    TOKEN_EXCHANGE_GRANT, TokenResponse,
+};
+use tatarus_tokend::{
+    EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation, TokenEndpoint,
+};
+use tatarus_trust::{
+    Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner,
+};
+use tatarus_wal::statement::MintRecord;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+pub(crate) const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+pub(crate) const DOMAIN: &str = "prod.tatarus.internal";
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+
+pub(crate) fn spiffe(ns: &str, sa: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/{ns}/sa/{sa}")).unwrap()
+}
+
+pub(crate) fn pod(n: u32) -> PodUid {
+    PodUid::parse(&format!("pod-00000000-0000-4000-8000-{n:012}")).unwrap()
+}
+
+pub(crate) fn name(text: &str) -> BackendName {
+    BackendName::parse(text).unwrap()
+}
+
+pub(crate) fn scopes(names: &[&str]) -> BTreeSet<ScopeName> {
+    names
+        .iter()
+        .map(|text| ScopeName::parse(text).unwrap())
+        .collect()
+}
+
+// ---- Test doubles for what the process is wired to ------------------------------------------
+
+/// A revocation source whose set and freshness a test sets.
+pub(crate) struct FixedRevocation {
+    pub(crate) set: Mutex<RevocationSet>,
+    pub(crate) fresh: AtomicBool,
+}
+
+impl RevocationSource for FixedRevocation {
+    fn current(&self) -> Result<Arc<RevocationSet>, StaleRevocation> {
+        if self.fresh.load(Ordering::SeqCst) {
+            Ok(Arc::new(self.set.lock().unwrap().clone()))
+        } else {
+            Err(StaleRevocation)
+        }
+    }
+}
+
+/// A mint log that keeps what it was given, or refuses it.
+#[derive(Default)]
+pub(crate) struct RecordingLog {
+    pub(crate) records: Mutex<Vec<MintRecord>>,
+    pub(crate) refuse: AtomicBool,
+}
+
+impl MintLog for RecordingLog {
+    fn record<'a>(
+        &'a self,
+        record: &'a MintRecord,
+    ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
+        Box::pin(async move {
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(MintLogUnavailable::outage());
+            }
+            self.records.lock().unwrap().push(record.clone());
+            Ok(())
+        })
+    }
+}
+
+// ---- The world --------------------------------------------------------------------------------
+
+/// A workload that can call the endpoint: its identity, its client, its certificate.
+pub(crate) struct Workload {
+    pub(crate) id: SpiffeId,
+    pub(crate) pod: PodUid,
+    pub(crate) client: Client,
+    pub(crate) leaf_der: Vec<u8>,
+    pub(crate) thumbprint: Sha256Digest,
+}
+
+pub(crate) struct Harness {
+    pub(crate) ca: DevCa,
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) address: Address,
+    pub(crate) server_id: SpiffeId,
+    pub(crate) revocation: Arc<FixedRevocation>,
+    pub(crate) log: Arc<RecordingLog>,
+    pub(crate) stop: Option<oneshot::Sender<()>>,
+    pub(crate) _dir: TempDir,
+}
+
+impl Harness {
+    pub(crate) fn workload(&self, id: &SpiffeId, pod: PodUid) -> Workload {
+        let issued = self
+            .ca
+            .issue_workload(id, Some(&pod), Duration::from_secs(3_600), T0)
+            .unwrap();
+        let identity = WorkloadIdentity::from_pem(
+            issued.cert_chain_pem().as_bytes(),
+            issued.private_key_pem().as_bytes(),
+            self.ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let thumbprint = *identity.certificate_thumbprint();
+        let source = IdentitySource::fixed(identity, self.clock.clone());
+        Workload {
+            id: id.clone(),
+            pod,
+            client: Client::new(source),
+            leaf_der: issued.certificate_der().to_vec(),
+            thumbprint,
+        }
+    }
+
+    /// One request, as `who`, with the whole answer read.
+    pub(crate) async fn send(
+        &self,
+        who: &Workload,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Bytes) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let destination = Destination {
+            address: self.address.clone(),
+            expected: ExpectedServer::Exact(self.server_id.clone()),
+        };
+        let response = who
+            .client
+            .send(&destination, request, PATIENCE)
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    }
+
+    pub(crate) async fn post<T: Serialize>(
+        &self,
+        who: &Workload,
+        path: &str,
+        body: &T,
+    ) -> (StatusCode, Bytes) {
+        self.send(who, Method::POST, path, serde_json::to_vec(body).unwrap())
+            .await
+    }
+
+    pub(crate) fn records(&self) -> Vec<MintRecord> {
+        self.log.records.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_fresh(&self, fresh: bool) {
+        self.revocation.fresh.store(fresh, Ordering::SeqCst);
+    }
+
+    pub(crate) fn revoke(&self, selector: RevocationSelector) {
+        self.revocation.set.lock().unwrap().insert(selector);
+    }
+
+    pub(crate) async fn start() -> Self {
+        let dir = TempDir::new().unwrap();
+        let domain = TrustDomain::parse(DOMAIN).unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+        let clock = Arc::new(ManualClock::new(T0));
+        let server_id = spiffe("tatarus-system", "token-service");
+
+        // Keys and trust roots, as the deployment's signed files would hold them.
+        let km = Arc::new(
+            SoftwareKeyStore::create(
+                &dir.path().join("km"),
+                AccessPolicy {
+                    issuer: server_id.clone(),
+                    revocation: spiffe("tatarus-system", "revocation"),
+                    freshness: spiffe("tatarus-system", "freshness"),
+                    enrolment: spiffe("tatarus-system", "enrolment"),
+                    ledger_checkpoint: spiffe("tatarus-system", "audit-ledger"),
+                    agent_card: spiffe("tatarus-system", "registry"),
+                    argument_hash: spiffe("tatarus-system", "gateway-hash"),
+                    session_seal: spiffe("tatarus-system", "gateway-session"),
+                    approval_code: spiffe("tatarus-system", "approval-verifier"),
+                    subject_map: server_id.clone(),
+                },
+            )
+            .unwrap(),
+        );
+        let lifetime = Duration::from_secs(100 * 24 * 60 * 60);
+        let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let reviewer_b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let document = TrustRootsDocument {
+            schema: TRUST_ROOTS_SCHEMA.to_owned(),
+            version: 1,
+            trust_domain: domain.clone(),
+            custody: KeyCustody::Evaluation,
+            roots: RootKeyClass::ALL
+                .into_iter()
+                .map(|class| TrustRoot {
+                    class,
+                    key: km.root_public_key(class).unwrap(),
+                    not_before: T0,
+                    not_after: T0.plus(lifetime),
+                })
+                .collect(),
+            signers: [
+                (&reviewer_a, "person:7f3a9c01"),
+                (&reviewer_b, "person:7f3a9c02"),
+            ]
+            .into_iter()
+            .map(|(key, person)| TrustSigner {
+                subject: PersonId::parse(person).unwrap(),
+                key: key.public_key(),
+                roles: BTreeSet::from([Role::RegistryReviewer]),
+                not_after: T0.plus(lifetime),
+            })
+            .collect(),
+        };
+        let bytes = tatarus_canon::canonical_bytes_of(&document).unwrap();
+        let roots = Arc::new(TrustRoots::load(&bytes, &sha256(&bytes)).unwrap());
+
+        let signers: [&dyn tatarus_crypto::Signer; 2] = [&reviewer_a, &reviewer_b];
+        let signed = sign_minimal_entry_catalog(&catalog_doc(), &roots, &signers, 2, T0).unwrap();
+        let catalog = SignedEntryCatalog::load_from_bytes(&signed, &roots, 2, T0).unwrap();
+        let service = TokenService::new(
+            server_id.clone(),
+            ResourceUri::parse("https://tokens.tatarus.internal").unwrap(),
+            SignatureAlgorithm::Es256,
+            km.as_ref(),
+            catalog,
+            T0,
+        )
+        .unwrap();
+
+        // The server's own identity and listener.
+        let (identity, tls) = server_side(&ca, &clock, &server_id);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+
+        let revocation = Arc::new(FixedRevocation {
+            set: Mutex::new(RevocationSet::new()),
+            fresh: AtomicBool::new(true),
+        });
+        let log = Arc::new(RecordingLog::default());
+        let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
+            service,
+            roots,
+            revocation: revocation.clone(),
+            log: log.clone(),
+            key_manager: km,
+            clock: clock.clone(),
+            identity,
+            replay: None,
+            request_timeout: Duration::from_secs(5),
+        }));
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(tatarus_tokend::serve(
+            listener,
+            tls,
+            ServerLimits::default(),
+            endpoint,
+            async {
+                stopped.await.ok();
+            },
+        ));
+        Self {
+            ca,
+            clock,
+            address,
+            server_id,
+            revocation,
+            log,
+            stop: Some(stop),
+            _dir: dir,
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+    }
+}
+
+/// A server's identity and TLS settings, as the development authority issues them.
+pub(crate) fn server_side(
+    ca: &DevCa,
+    clock: &Arc<ManualClock>,
+    id: &SpiffeId,
+) -> (Arc<IdentitySource>, ServerTls) {
+    let issued = ca
+        .issue_workload(id, None, Duration::from_secs(3_600), T0)
+        .unwrap();
+    let identity = IdentitySource::fixed(
+        WorkloadIdentity::from_pem(
+            issued.cert_chain_pem().as_bytes(),
+            issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap(),
+        clock.clone(),
+    );
+    let tls = server_config(
+        identity.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([TrustDomain::parse(DOMAIN).unwrap()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    (identity, tls)
+}
+
+/// What a scripted service answers every request with.
+#[derive(Clone)]
+pub(crate) struct Canned {
+    pub(crate) status: StatusCode,
+    pub(crate) content_type: Option<&'static str>,
+    pub(crate) body: Vec<u8>,
+    /// How long the service takes before it answers.
+    pub(crate) delay: Duration,
+}
+
+impl Canned {
+    pub(crate) fn json(status: StatusCode, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: Some("application/json"),
+            body,
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+/// One request a scripted service received.
+pub(crate) struct Received {
+    pub(crate) path: String,
+    pub(crate) body: Vec<u8>,
+}
+
+/// A server that has the Token Service's identity and says whatever a test tells it to, so that a
+/// client can be shown answers the real endpoint would never give. It keeps every request it
+/// received, as a path and a body.
+pub(crate) struct Scripted {
+    pub(crate) address: Address,
+    pub(crate) answer: Arc<Mutex<Canned>>,
+    pub(crate) seen: Arc<Mutex<Vec<Received>>>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl Scripted {
+    pub(crate) fn say(&self, canned: Canned) {
+        *self.answer.lock().unwrap() = canned;
+    }
+
+    pub(crate) fn requests(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+    }
+}
+
+impl Harness {
+    /// A scripted service with the same identity as the real one.
+    pub(crate) async fn scripted(&self, first: Canned) -> Scripted {
+        let (_identity, tls) = server_side(&self.ca, &self.clock, &self.server_id);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let answer = Arc::new(Mutex::new(first));
+        let seen: Arc<Mutex<Vec<Received>>> = Arc::default();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let handler = {
+            let answer = answer.clone();
+            let seen = seen.clone();
+            move |request: Request<Incoming>, _peer: Arc<PeerIdentity>| {
+                let answer = answer.clone();
+                let seen = seen.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let bytes = body
+                        .collect()
+                        .await
+                        .map(|c| c.to_bytes())
+                        .unwrap_or_default();
+                    seen.lock().unwrap().push(Received {
+                        path: parts.uri.path().to_owned(),
+                        body: bytes.to_vec(),
+                    });
+                    let canned = answer.lock().unwrap().clone();
+                    tokio::time::sleep(canned.delay).await;
+                    let mut response = Response::builder().status(canned.status);
+                    if let Some(content_type) = canned.content_type {
+                        response = response.header("content-type", content_type);
+                    }
+                    response.body(Full::new(Bytes::from(canned.body))).unwrap()
+                }
+            }
+        };
+        tokio::spawn(tatarus_net::serve(
+            listener,
+            tls,
+            ServerLimits::default(),
+            handler,
+            async {
+                stopped.await.ok();
+            },
+        ));
+        Scripted {
+            address,
+            answer,
+            seen,
+            stop: Some(stop),
+        }
+    }
+
+    /// A client of the real endpoint, as `who`.
+    pub(crate) fn token_client(&self, who: &Workload) -> TokenServiceClient {
+        TokenServiceClient::new(
+            who.client.clone(),
+            self.address.clone(),
+            self.server_id.clone(),
+        )
+    }
+}
+
+/// The entry catalog: one edge initiator, one forwarding gateway, a planner that starts trees, a
+/// specialist that is called by it, and the payments backend the specialist calls.
+pub(crate) fn catalog_doc() -> MinimalEntryCatalogDoc {
+    let finance = Namespace::parse("finance").unwrap();
+    let invoke = ScopeName::parse("a2a:invoke").unwrap();
+    let refund = ScopeName::parse("payments:refund").unwrap();
+    MinimalEntryCatalogDoc {
+        schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
+        version: 1,
+        trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
+        edge_initiators: BTreeSet::from([spiffe("tatarus-system", "gateway-edge")]),
+        forwarding_gateways: BTreeSet::from([spiffe("tatarus-system", "gateway-egress")]),
+        agents: vec![
+            MinimalAgentEntry {
+                name: name("planner-agent"),
+                namespace: finance.clone(),
+                spiffe_id: spiffe("finance", "planner-agent"),
+                resource_uri: Some(ResourceUri::parse("https://planner.internal/a2a").unwrap()),
+                image_digest: sha256(b"planner-image-v1"),
+                state_isolation: Some(StateIsolation::PerTxnPod),
+                max_hops: Some(2),
+                supported_scopes: BTreeSet::new(),
+                allowed_targets: BTreeMap::from([(
+                    name("specialist-agent"),
+                    BTreeSet::from([invoke.clone()]),
+                )]),
+            },
+            MinimalAgentEntry {
+                name: name("specialist-agent"),
+                namespace: finance.clone(),
+                spiffe_id: spiffe("finance", "specialist-agent"),
+                resource_uri: Some(ResourceUri::parse("https://specialist.internal/a2a").unwrap()),
+                image_digest: sha256(b"specialist-image-v1"),
+                state_isolation: Some(StateIsolation::SingleUser),
+                max_hops: Some(2),
+                supported_scopes: BTreeSet::from([invoke.clone()]),
+                allowed_targets: BTreeMap::from([
+                    (name("payments-mcp"), BTreeSet::from([refund.clone()])),
+                    // A root addressed to the agent it is bound to, the first hop of a tree.
+                    (name("specialist-agent"), BTreeSet::from([invoke.clone()])),
+                ]),
+            },
+        ],
+        backends: vec![MinimalBackendEntry {
+            name: name("payments-mcp"),
+            namespace: finance,
+            spiffe_id: spiffe("finance", "payments-mcp"),
+            resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
+            agentic: Some(false),
+            supported_scopes: BTreeSet::from([refund]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
+        }],
+    }
+}
+
+// ---- Requests ---------------------------------------------------------------------------------
+
+pub(crate) fn root_body(planner_cnf: Sha256Digest, planner_pod: u32) -> RootBody {
+    RootBody {
+        client_id: "edge-web".to_owned(),
+        sub: Subject::Service(spiffe("finance", "scheduler")),
+        session_started_at: None,
+        session_ends_at: None,
+        entry_agent: name("planner-agent"),
+        agent_pod_uid: pod(planner_pod),
+        agent_cnf: ConfirmationBody::X5tS256(planner_cnf),
+        audience: name("specialist-agent"),
+        tool: None,
+        scope: scopes(&["a2a:invoke"]),
+        requested_hops: Some(2),
+        requested_tree_ttl_secs: None,
+        high_assurance: false,
+        advisory_label: None,
+        session: None,
+    }
+}
+
+pub(crate) fn exchange_body(subject_token: String, actor: Option<ActorBody>) -> ExchangeBody {
+    ExchangeBody {
+        grant_type: TOKEN_EXCHANGE_GRANT.to_owned(),
+        subject_token,
+        subject_token_type: ACCESS_TOKEN_TYPE.to_owned(),
+        requested_token_type: None,
+        audience: name("payments-mcp"),
+        tool: None,
+        scope: scopes(&["payments:refund"]),
+        operation: None,
+        canonical_request: None,
+        actor,
+    }
+}
+
+pub(crate) fn refusal(body: &Bytes) -> Refusal {
+    serde_json::from_slice(body).unwrap_or_else(|_| panic!("not a refusal: {body:?}"))
+}
+
+/// A refusal carries a fixed set of members and nothing a caller could read free text from.
+pub(crate) fn assert_fixed_refusal(body: &Bytes) {
+    let value: Value = serde_json::from_slice(body).unwrap();
+    let members: BTreeSet<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let allowed = BTreeSet::from([
+        "reason",
+        "stage",
+        "trace_id",
+        "retry_after_secs",
+        "operation_id",
+    ]);
+    assert!(
+        members.is_subset(&allowed),
+        "unexpected members: {members:?}"
+    );
+}
+
+pub(crate) struct World {
+    pub(crate) harness: Harness,
+    pub(crate) edge: Workload,
+    pub(crate) egress: Workload,
+    pub(crate) specialist: Workload,
+    pub(crate) stranger: Workload,
+}
+
+impl World {
+    pub(crate) async fn start() -> Self {
+        let harness = Harness::start().await;
+        let edge = harness.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
+        let egress = harness.workload(&spiffe("tatarus-system", "gateway-egress"), pod(91));
+        let specialist = harness.workload(&spiffe("finance", "specialist-agent"), pod(2));
+        let stranger = harness.workload(&spiffe("finance", "stranger"), pod(3));
+        Self {
+            harness,
+            edge,
+            egress,
+            specialist,
+            stranger,
+        }
+    }
+
+    /// The edge starts a tree from the planner on pod 1; the answer's token is addressed to the
+    /// specialist.
+    pub(crate) async fn root(&self) -> TokenResponse {
+        self.root_on(1).await
+    }
+
+    /// As [`World::root`], with the planner on pod `planner_pod`. The planner is under
+    /// `PerTxnPod` isolation, so each tree needs a pod of its own.
+    pub(crate) async fn root_on(&self, planner_pod: u32) -> TokenResponse {
+        let (status, body) = self
+            .harness
+            .post(
+                &self.edge,
+                ROOT_PATH,
+                &root_body(sha256(b"planner"), planner_pod),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// The edge starts a tree whose entry agent is the specialist itself, bound to the
+    /// specialist's own certificate: the first hop, the only one a forwarding gateway can vouch
+    /// for.
+    pub(crate) async fn self_root(&self) -> TokenResponse {
+        let mut body = root_body(self.specialist.thumbprint, 1);
+        body.entry_agent = name("specialist-agent");
+        body.agent_pod_uid = self.specialist.pod.clone();
+        let (status, answer) = self.harness.post(&self.edge, ROOT_PATH, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        serde_json::from_slice(&answer).unwrap()
+    }
+
+    pub(crate) fn actor_for(&self, workload: &Workload) -> ActorBody {
+        ActorBody {
+            spiffe_id: workload.id.clone(),
+            pod_uid: workload.pod.clone(),
+            certificate_chain: vec![b64_encode(&workload.leaf_der)],
+            proof: None,
+        }
+    }
+}

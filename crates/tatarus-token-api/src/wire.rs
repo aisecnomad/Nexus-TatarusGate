@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use tatarus_canon::Limits;
 use tatarus_core::{
-    BackendName, Jti, Namespace, OperationId, PodUid, ScopeName, Sha256Digest, SpiffeId, Subject,
-    ToolName, Txn, UnixMillis,
+    BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
+    SpiffeId, Subject, ToolName, Txn, UnixMillis,
 };
 
 /// `POST`: exchange a token held by an agent for one for the next hop.
@@ -44,7 +44,7 @@ pub const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_tok
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
 /// The limits for reading a request body.
-pub(crate) const REQUEST_LIMITS: Limits = Limits::new(MAX_REQUEST_BYTES, 8, 4096);
+pub const REQUEST_LIMITS: Limits = Limits::new(MAX_REQUEST_BYTES, 8, 4096);
 
 /// The most certificates in a forwarded chain. The same bound [`tatarus_net`] holds a chain to.
 pub const MAX_CHAIN_CERTIFICATES: usize = 4;
@@ -336,6 +336,14 @@ pub struct TokenResponse {
     pub expires_in: u64,
     /// What the token allows at its audience, space delimited.
     pub scope: String,
+    /// The resource the token is for: the token's `aud`. A client that asked for one backend
+    /// checks that this is that backend's resource before it sends the token anywhere, so a
+    /// service that minted for a different audience than the one asked for is caught at the
+    /// client and not at the backend.
+    pub audience: ResourceUri,
+    /// The key the token is bound to: the token's `cnf`. A client checks that it is the key it
+    /// will present the token with.
+    pub cnf: ConfirmationBody,
     /// The delegation tree.
     pub txn: Txn,
     /// The token's identifier.
@@ -350,6 +358,8 @@ impl std::fmt::Debug for TokenResponse {
             .field("access_token", &"<redacted>")
             .field("expires_in", &self.expires_in)
             .field("scope", &self.scope)
+            .field("audience", &self.audience)
+            .field("cnf", &self.cnf)
             .field("txn", &self.txn)
             .field("jti", &self.jti)
             .field("hops_left", &self.hops_left)

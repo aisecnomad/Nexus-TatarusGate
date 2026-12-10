@@ -1,16 +1,18 @@
 //! The Envoy adapter's dispatch-intent port over the signed Receipt WAL.
 
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tatarus_core::{OperationId, Reason};
+use tatarus_core::{BackendName, OperationId, Reason, ResourceUri, ToolName};
 use tatarus_dispatch_record::{
     CallByDigest, DispatchRecorder, IntentByDigest, IntentFacts, IntentRefused, OutcomeRecord,
 };
 use tatarus_envoy::{DispatchIntentPort, DispatchIntentRequest};
 use tatarus_pep::{Caller, Port, PortFailure};
 use tokio::runtime::Handle;
+
+use crate::blocking::run_within;
 
 // ---- The Engine's facts for one call ------------------------------------------
 
@@ -28,6 +30,19 @@ use tokio::runtime::Handle;
 #[derive(Clone, Default)]
 pub struct FactsSlot {
     held: Arc<Mutex<Option<(OperationId, IntentFacts)>>>,
+    exchange: Arc<Mutex<Option<(OperationId, ExchangeFacts)>>>,
+}
+
+/// What the token exchange of one call needs of the Engine's facts: which backend and tool the
+/// Engine resolved the call to, and the destination it resolved them to.
+///
+/// The intent port and the exchange port of a call each draw from the slot once, so one cannot
+/// take what the other is waiting for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExchangeFacts {
+    pub(crate) backend: BackendName,
+    pub(crate) tool: ToolName,
+    pub(crate) target: ResourceUri,
 }
 
 impl fmt::Debug for FactsSlot {
@@ -55,11 +70,31 @@ impl FactsSlot {
     /// finds the slot empty.
     pub fn put(&self, operation: OperationId, facts: IntentFacts) -> Result<(), SlotOccupied> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.take().is_some() {
+        let mut exchange = self.exchange.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.take().is_some() | exchange.take().is_some() {
             return Err(SlotOccupied);
         }
+        *exchange = Some((
+            operation.clone(),
+            ExchangeFacts {
+                backend: facts.backend.clone(),
+                tool: facts.tool.clone(),
+                target: facts.target.clone(),
+            },
+        ));
         *held = Some((operation, facts));
         Ok(())
+    }
+
+    /// The facts the token exchange needs for `operation`, once. Facts left for another
+    /// operation are dropped and `None` is returned.
+    pub(crate) fn take_exchange_for(&self, operation: &OperationId) -> Option<ExchangeFacts> {
+        let (held_for, facts) = self
+            .exchange
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        (held_for == *operation).then_some(facts)
     }
 
     /// The facts left for `operation`, once. Facts left for another
@@ -85,25 +120,6 @@ impl fmt::Display for SlotOccupied {
 }
 
 impl std::error::Error for SlotOccupied {}
-
-// ---- Waiting on the runtime from the synchronous request path -------------------
-
-/// What the request path and the task that writes the intent agree on.
-enum Handoff {
-    /// The request path is waiting for the task.
-    Waiting,
-    /// The request path gave up. The task closes whatever it wrote.
-    Abandoned,
-    /// The task finished and the request path has not collected the result.
-    Done(Result<IntentByDigest, IntentRefused>),
-    /// The request path collected the result.
-    Collected,
-}
-
-struct Shared {
-    state: Mutex<Handoff>,
-    woken: Condvar,
-}
 
 // ---- The port ---------------------------------------------------------------------
 
@@ -258,55 +274,35 @@ impl WalIntentPort {
         request_digest: tatarus_core::Sha256Digest,
         facts: IntentFacts,
     ) -> Result<IntentByDigest, IntentFailure> {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(Handoff::Waiting),
-            woken: Condvar::new(),
-        });
         let recorder = self.recorder.clone();
-        let task = Arc::clone(&shared);
-        drop(self.runtime.spawn(async move {
-            let result = recorder
-                .record_by_digest(
-                    CallByDigest {
-                        operation: &operation,
-                        target: &target,
-                        request_digest: &request_digest,
-                    },
-                    facts,
-                )
-                .await;
-            // Decided under the lock, so the request path either collects
-            // this result or has already given up, never both.
-            let abandoned = {
-                let mut state = task.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if matches!(*state, Handoff::Abandoned) {
-                    Some(result)
-                } else {
-                    *state = Handoff::Done(result);
-                    task.woken.notify_all();
-                    None
+        let outcome = run_within(
+            &self.runtime,
+            self.wait,
+            async move {
+                recorder
+                    .record_by_digest(
+                        CallByDigest {
+                            operation: &operation,
+                            target: &target,
+                            request_digest: &request_digest,
+                        },
+                        facts,
+                    )
+                    .await
+            },
+            // Nobody will send this call. An intent that became durable after the request path
+            // stopped waiting is closed here, so it is not left for reconciliation to report as
+            // unknown.
+            |late: Result<IntentByDigest, IntentRefused>| async move {
+                if let Ok(open) = late {
+                    drop(open.not_sent().await);
                 }
-            };
-            // Nobody will send this call. An intent that became durable
-            // after the request path stopped waiting is closed here, so it
-            // is not left for reconciliation to report as unknown.
-            if let Some(Ok(open)) = abandoned {
-                let _ = open.not_sent().await;
-            }
-        }));
-
-        let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut state, _) = shared
-            .woken
-            .wait_timeout_while(state, self.wait, |state| matches!(state, Handoff::Waiting))
-            .unwrap_or_else(PoisonError::into_inner);
-        match std::mem::replace(&mut *state, Handoff::Collected) {
-            Handoff::Done(Ok(open)) => Ok(open),
-            Handoff::Done(Err(refused)) => Err(IntentFailure::Refused(refused)),
-            Handoff::Waiting | Handoff::Abandoned | Handoff::Collected => {
-                *state = Handoff::Abandoned;
-                Err(IntentFailure::NoAnswer)
-            }
+            },
+        );
+        match outcome {
+            Some(Ok(open)) => Ok(open),
+            Some(Err(refused)) => Err(IntentFailure::Refused(refused)),
+            None => Err(IntentFailure::NoAnswer),
         }
     }
 }

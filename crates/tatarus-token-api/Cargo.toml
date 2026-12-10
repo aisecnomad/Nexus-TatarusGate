@@ -1,0 +1,27 @@
+[package]
+name = "tatarus-token-api"
+description = "The Token Service's wire messages and the mutual TLS client a gateway calls them with"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+serde.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-net.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
