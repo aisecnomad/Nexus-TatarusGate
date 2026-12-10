@@ -20,7 +20,8 @@ use tatarus_core::{
     TraceId, Txn,
 };
 use tatarus_dispatch_record::{
-    BackendOutcome, BackendResult, DispatchRecorder, IntentFacts, OutcomeRecord, RecorderConfig,
+    BackendOutcome, BackendResult, DispatchRecorder, IntentFacts, OutcomeRecord, RecordPolicy,
+    RecorderConfig,
 };
 use tatarus_envoy::config::ProcessingMode;
 use tatarus_envoy::{
@@ -77,6 +78,16 @@ fn refund_tool() -> Target {
     }
 }
 
+/// A read with no high-impact class: the one kind of call that
+/// `RecordPolicy::StateChangingOrHighImpact` leaves unrecorded.
+fn lookup_tool() -> Target {
+    Target {
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+        effect: Effect::ReadOnly,
+    }
+}
+
 fn digest(n: u8) -> Sha256Digest {
     Sha256Digest::from_bytes([n; 32])
 }
@@ -102,7 +113,7 @@ fn facts() -> IntentFacts {
     }
 }
 
-fn call() -> Call<'static> {
+fn call(target: Target) -> Call<'static> {
     Call {
         trace_id: TraceId::parse("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
         route: RouteId::parse("payments-v1").unwrap(),
@@ -111,7 +122,7 @@ fn call() -> Call<'static> {
             instance: None,
         }),
         token: Some(PresentedToken::new("delegation-token.for-tests")),
-        target: refund_tool(),
+        target,
     }
 }
 
@@ -174,6 +185,7 @@ enum Deposit {
 struct Gates {
     slot: FactsSlot,
     deposit: Deposit,
+    target: Target,
 }
 
 impl Ports<Vec<u8>> for Gates {
@@ -210,7 +222,7 @@ impl Ports<Vec<u8>> for Gates {
             tag: EchoedTag::from_wire(admitted.tag().wire()),
             answer: EngineAnswer::Allow(Allowed {
                 operation: operation(),
-                target: refund_tool(),
+                target: self.target.clone(),
                 payload: CANONICAL_BODY.to_vec(),
             }),
         })
@@ -237,6 +249,9 @@ impl RouteAudiencePort for Gates {
 /// notes what the replicas had acknowledged when it was asked.
 struct Exchange {
     down: bool,
+    /// Whether the WAL loses its replicas while the Token Service is asked,
+    /// which is after the intent and before any close.
+    wal_fails_when_asked: bool,
     calls: usize,
     replicas: Arc<Replicas>,
     acknowledged_when_asked: Vec<usize>,
@@ -247,6 +262,7 @@ impl Exchange {
     fn new(replicas: &Arc<Replicas>, down: bool) -> Self {
         Self {
             down,
+            wal_fails_when_asked: false,
             calls: 0,
             replicas: Arc::clone(replicas),
             acknowledged_when_asked: Vec::new(),
@@ -268,6 +284,9 @@ impl TokenExchangePort for Exchange {
             .count();
         self.acknowledged_when_asked.push(acknowledged);
         self.digests.push(*request.request_digest);
+        if self.wal_fails_when_asked {
+            self.replicas.set_all(Mode::Refuse);
+        }
         if self.down {
             return Err(PortFailure::Unavailable);
         }
@@ -290,6 +309,15 @@ struct Rig {
 }
 
 fn rig(custody: KeyCustody, modes: Vec<Mode>, wal_deadline: Duration) -> Rig {
+    rig_with(custody, modes, wal_deadline, RecorderConfig::default())
+}
+
+fn rig_with(
+    custody: KeyCustody,
+    modes: Vec<Mode>,
+    wal_deadline: Duration,
+    config: RecorderConfig,
+) -> Rig {
     let pki = Pki::new(custody);
     let node = pki.node(&engine());
     let replicas = Replicas::new(modes);
@@ -297,7 +325,7 @@ fn rig(custody: KeyCustody, modes: Vec<Mode>, wal_deadline: Duration) -> Rig {
         replicas.client(2, wal_deadline),
         pki.signer(&node),
         Arc::new(ManualClock::new(NOW)),
-        RecorderConfig::default(),
+        config,
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -320,12 +348,24 @@ fn run(
     wait: Duration,
     exchange: &mut Exchange,
 ) -> RequestOutcome<Vec<u8>> {
+    run_to(rig, refund_tool(), deposit, wait, exchange)
+}
+
+/// [`run`] for a call to `target`.
+fn run_to(
+    rig: &Rig,
+    target: Target,
+    deposit: Deposit,
+    wait: Duration,
+    exchange: &mut Exchange,
+) -> RequestOutcome<Vec<u8>> {
     let slot = FactsSlot::new();
     let mut gates = Gates {
         slot: slot.clone(),
         deposit,
+        target: target.clone(),
     };
-    let call = call();
+    let call = call(target);
     let headers = inbound_headers();
     let ExtAuthzOutcome::Allow { admitted, .. } = check_ext_authz(&call, &headers, &mut gates)
     else {
@@ -619,6 +659,13 @@ fn facts_that_are_missing_or_describe_another_call_write_nothing() {
         actor: spiffe("payments", "someone-else"),
         ..facts()
     };
+    // Everything names this call except where it goes. The credential and
+    // the request go to the route's audience, so a record naming any other
+    // destination would be signed for a call that was never made there.
+    let another_destination = IntentFacts {
+        target: ResourceUri::parse("https://ledger.tools.corp.example/mcp").unwrap(),
+        ..facts()
+    };
     type Check = fn(Option<&mut IntentFailure>) -> bool;
     let mismatch: Check = |failure| matches!(failure, Some(IntentFailure::FactsMismatch));
     let no_facts: Check = |failure| matches!(failure, Some(IntentFailure::NoFacts));
@@ -626,6 +673,11 @@ fn facts_that_are_missing_or_describe_another_call_write_nothing() {
         ("another tree", Deposit::Facts(another_tree), mismatch),
         ("another subject", Deposit::Facts(another_subject), mismatch),
         ("another actor", Deposit::Facts(another_actor), mismatch),
+        (
+            "another destination",
+            Deposit::Facts(another_destination),
+            mismatch,
+        ),
         (
             "another operation",
             Deposit::UnderAnotherOperation(facts()),
@@ -642,6 +694,127 @@ fn facts_that_are_missing_or_describe_another_call_write_nothing() {
         assert_eq!(exchange.calls, 0, "{name}");
         settle(stopped);
     }
+}
+
+#[test]
+fn a_call_the_recorder_policy_would_leave_unrecorded_is_not_forwarded() {
+    let policy = RecorderConfig::new(RecordPolicy::StateChangingOrHighImpact, HOUR).unwrap();
+
+    // Every replica is down and the policy does not record a harmless read.
+    // The recorder answers `Ok` with nothing written. The call still stops:
+    // nothing is forwarded on this path without an acknowledged intent.
+    let rig = rig_with(
+        KeyCustody::Hardware,
+        vec![Mode::Refuse; 3],
+        GENEROUS,
+        policy,
+    );
+    let mut exchange = Exchange::new(&rig.replicas, false);
+    let mut with_wal_down = stopped(run_to(
+        &rig,
+        lookup_tool(),
+        Deposit::Facts(facts()),
+        GENEROUS,
+        &mut exchange,
+    ));
+    assert_eq!(told(&with_wal_down), (503, Reason::RecordUnavailable));
+    assert!(
+        matches!(
+            with_wal_down.intent_failure(),
+            Some(IntentFailure::NotRecorded)
+        ),
+        "{:?}",
+        with_wal_down.intent_failure()
+    );
+    assert_eq!(exchange.calls, 0, "no credential without a record");
+    assert_eq!(rig.replicas.appends_attempted(), 0);
+    assert!(
+        with_wal_down.closed().is_none(),
+        "there is no intent to close"
+    );
+    settle(with_wal_down);
+
+    // The same holds with the WAL up: the refusal is for the missing record,
+    // not for the outage.
+    let rig = rig_with(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS, policy);
+    let mut exchange = Exchange::new(&rig.replicas, false);
+    let mut with_wal_up = stopped(run_to(
+        &rig,
+        lookup_tool(),
+        Deposit::Facts(facts()),
+        GENEROUS,
+        &mut exchange,
+    ));
+    assert!(matches!(
+        with_wal_up.intent_failure(),
+        Some(IntentFailure::NotRecorded)
+    ));
+    assert_eq!(exchange.calls, 0);
+    assert_eq!(rig.replicas.appends_attempted(), 0);
+    settle(with_wal_up);
+
+    // A call the policy does record is forwarded under it, with its intent.
+    let rig = rig_with(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS, policy);
+    let mut exchange = Exchange::new(&rig.replicas, false);
+    let outcome = run(&rig, Deposit::Facts(facts()), GENEROUS, &mut exchange);
+    let RequestOutcome::Forward(recorded) = outcome else {
+        panic!("a recorded call is forwarded: {outcome:?}");
+    };
+    assert!(recorded.intent().intent().is_some());
+    assert_eq!(rig.replicas.sorted(&rig.pki.roots).intents.len(), 1);
+    let (forward, intent) = recorded.into_parts();
+    let (_reply, dispatched) = forward.dispatch();
+    drop(dispatched.not_sent());
+    let record = rig.runtime.block_on(intent.not_sent());
+    assert!(matches!(record, OutcomeRecord::Durable(_)), "{record:?}");
+}
+
+#[test]
+fn a_close_that_lost_its_quorum_is_handed_over_whole_with_the_refusal() {
+    // The intent is acknowledged. Then the WAL loses its replicas and the
+    // Token Service is down, so the `not_sent` close finds no quorum.
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let mut exchange = Exchange::new(&rig.replicas, true);
+    exchange.wal_fails_when_asked = true;
+
+    let mut stopped = stopped(run(&rig, Deposit::Facts(facts()), GENEROUS, &mut exchange));
+    assert_eq!(told(&stopped), (503, Reason::DependencyUnavailable));
+    assert!(
+        stopped.intent_failure().is_none(),
+        "the intent was recorded"
+    );
+
+    // The adapter keeps the signed close and, separately, settles the
+    // refusal. Neither obligation costs it the other.
+    let Some(OutcomeRecord::Unrecorded(pending)) = stopped.take_closed() else {
+        panic!("the close found no quorum");
+    };
+    assert!(stopped.closed().is_none(), "taken once");
+    settle(stopped);
+
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert!(sorted.outcomes.is_empty(), "the close is not durable yet");
+
+    // A retry worker makes it durable once the WAL is back, and the log
+    // reports nothing for the call.
+    rig.replicas.set_all(Mode::Ack);
+    rig.runtime
+        .block_on(rig.recorder.retry(&pending))
+        .expect("the WAL is back");
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::NotSent);
+    let findings = reconcile(
+        &sorted.intents,
+        &sorted.outcomes,
+        &[],
+        &[],
+        &ReceiptSummary::new([]),
+        &[],
+        NOW.plus(HOUR),
+    );
+    assert!(findings.is_empty(), "{findings:?}");
 }
 
 #[test]

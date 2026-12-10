@@ -24,7 +24,9 @@
 //! - **A forward leaves with its intent.** [`process_request`] returns
 //!   [`RequestOutcome::Forward`] only with the [`IntentByDigest`] the WAL
 //!   quorum acknowledged for that operation. There is no way to obtain the
-//!   forward from it without the intent.
+//!   forward from it without the intent. This holds under every recorder
+//!   policy: a call that the recorder's policy would leave unrecorded is
+//!   refused, not forwarded without a record.
 //! - **A call that is stopped after its intent was written is closed.** When
 //!   the token exchange fails, or anything else stops the call once the
 //!   intent is durable, the intent gets a signed `not_sent` outcome before
@@ -34,9 +36,13 @@
 //!   `process_ext_proc_request` takes from the forward itself
 //!   ([`tatarus_pep::Forward::payload_digest`]). The port adds nothing to it
 //!   and computes nothing in its place.
-//! - **The record names the caller the adapter authenticated.** The Engine's
-//!   facts are refused when their tree, subject or actor differ from the
-//!   verified token and the mutual-TLS peer.
+//! - **The record names the caller the adapter authenticated and the
+//!   destination the call is forwarded to.** The Engine's facts are refused
+//!   when their tree, subject or actor differ from the verified token and
+//!   the mutual-TLS peer, or when their target is not the audience the
+//!   Registry gives the route, which is where the credential and the request
+//!   go. The backend name and the tool in the record are the Engine's word:
+//!   the request path has nothing to check them against.
 //!
 //! # What this crate does not do yet
 //!
@@ -123,6 +129,10 @@ pub struct Stopped<P> {
 impl<P> Stopped<P> {
     /// What the request path decided. It is never
     /// [`ExtProcRequestOutcome::Forward`].
+    ///
+    /// This drops the intent failure and the close. Where either holds a
+    /// signed record to retry, take it first: [`Stopped::take_closed`], and
+    /// `take_close` on the refusal inside [`Stopped::intent_failure`].
     pub fn into_outcome(self) -> ExtProcRequestOutcome<P> {
         self.outcome
     }
@@ -146,6 +156,18 @@ impl<P> Stopped<P> {
     #[must_use]
     pub const fn closed(&self) -> Option<&OutcomeRecord> {
         self.closed.as_ref()
+    }
+
+    /// Takes what [`Stopped::closed`] shows, leaving `None`.
+    ///
+    /// An outcome that no quorum acknowledged is
+    /// [`OutcomeRecord::Unrecorded`], and the signed record inside it is the
+    /// only copy. Take it before [`Stopped::into_outcome`], which drops what
+    /// is left, so that it can be retried with
+    /// [`DispatchRecorder::retry`](tatarus_dispatch_record::DispatchRecorder::retry)
+    /// while the refusal is returned to Envoy.
+    pub const fn take_closed(&mut self) -> Option<OutcomeRecord> {
+        self.closed.take()
     }
 }
 

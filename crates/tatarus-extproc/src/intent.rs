@@ -118,8 +118,15 @@ pub enum IntentFailure {
     /// and no subject to record it under.
     NoToken,
     /// The Engine's facts name another tree, subject or actor than the one
-    /// the adapter authenticated.
+    /// the adapter authenticated, or another destination than the audience
+    /// the call is forwarded to.
     FactsMismatch,
+    /// The recorder's [`RecordPolicy`](tatarus_dispatch_record::RecordPolicy)
+    /// does not record a call to this target, so it wrote nothing. On this
+    /// path a call is forwarded only with an intent a WAL quorum
+    /// acknowledged, so the call is refused. Give the port a recorder whose
+    /// policy is `EveryCall`.
+    NotRecorded,
     /// The recorder refused: the deadline was unusable, the node key would
     /// not sign, or no WAL quorum acknowledged the intent.
     Refused(IntentRefused),
@@ -138,6 +145,12 @@ pub enum IntentFailure {
 ///
 /// One port serves one call. It records at most one intent and keeps the
 /// open [`IntentByDigest`] until [`crate::process_request`] collects it.
+///
+/// Give it a recorder whose policy is
+/// [`RecordPolicy::EveryCall`](tatarus_dispatch_record::RecordPolicy), the
+/// default. Under a policy that records only some calls, a call the policy
+/// skips is refused with [`IntentFailure::NotRecorded`], because this path
+/// forwards nothing without an acknowledged intent.
 ///
 /// The request path is synchronous and the recorder is not. The port starts
 /// the append on the runtime it is given and blocks its own thread for at
@@ -227,6 +240,10 @@ impl WalIntentPort {
                     PortFailure::Unavailable
                 }
             }
+            // No record exists and no retry will make one, but the port has
+            // no value for a recorder that is configured not to record. The
+            // caller is told the record is unavailable, which is true.
+            IntentFailure::NotRecorded => PortFailure::Unavailable,
             IntentFailure::NoAnswer => PortFailure::DeadlineExceeded,
         };
         self.failure = Some(failure);
@@ -313,7 +330,16 @@ impl DispatchIntentPort for WalIntentPort {
             Some(Caller::Workload { id, .. }) => *id == facts.actor,
             Some(Caller::EdgeUser { .. }) | None => false,
         };
-        if facts.txn != token.txn || facts.sub != token.subject || !actor_matches {
+        // Where the call goes was checked against the Registry before this
+        // port was asked (`CCA-011`): `request.audience` is the audience the
+        // credential is minted for and the request is forwarded to. The
+        // signed `target` must be that destination and no other.
+        let destination_matches = facts.target == *request.audience;
+        if facts.txn != token.txn
+            || facts.sub != token.subject
+            || !actor_matches
+            || !destination_matches
+        {
             return Err(self.refuse(IntentFailure::FactsMismatch));
         }
         match self.record(
@@ -322,10 +348,15 @@ impl DispatchIntentPort for WalIntentPort {
             *request.request_digest,
             facts,
         ) {
-            Ok(open) => {
+            // A recorder whose policy skips this target answers `Ok` with
+            // nothing written. Accepting that would forward a call with no
+            // record while every replica may be down, so only a quorum
+            // acknowledgement counts.
+            Ok(open) if open.intent().is_some() => {
                 self.open = Some(open);
                 Ok(())
             }
+            Ok(_unwritten) => Err(self.refuse(IntentFailure::NotRecorded)),
             Err(failure) => Err(self.refuse(failure)),
         }
     }

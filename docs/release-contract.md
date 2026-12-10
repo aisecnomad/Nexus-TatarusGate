@@ -105,7 +105,9 @@ made on.
   (`WalIntentPort` in `crates/tatarus-extproc`): in
   `crates/tatarus-extproc/tests/wal_intent.rs` the gates run in process and the signed, verified
   `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward, acknowledged by a
-  quorum before the credential is asked for. That is one port in a library test. The
+  quorum before the credential is asked for. The port refuses facts whose `target` is not the
+  audience the Registry gives the route, so the destination in the signed record is the one the
+  credential and the request go to. That is one port in a library test. The
   token-exchange port has no implementation against the Token Service, no server puts the path
   behind Envoy, and nothing compares the digest with the decision
   ([known limit P1](kernel/known-limits.md), issues
