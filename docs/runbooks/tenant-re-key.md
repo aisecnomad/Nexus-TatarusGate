@@ -65,8 +65,8 @@ stops all of the tenant's traffic, for good.
 
    ```bash
    tatarusctl kill --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-     --tenant "$TENANT" --kind tenant --value "$TENANT" \
-     --owner "$OPERATOR" --reason-code tenant-offboarding \
+     --tenant="$TENANT" --kind tenant --value="$TENANT" \
+     --owner="$OPERATOR" --reason-code tenant-offboarding \
      >> "$EVIDENCE_DIR/kills.jsonl"
    ```
 
@@ -114,7 +114,7 @@ stops all of the tenant's traffic, for good.
 
   ```bash
   timeout 15 tatarusctl watch --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-    --freshness-key "$FRESHNESS_KEY" --tenant "$TENANT" --kind tenant --value "$TENANT" > "$EVIDENCE_DIR/watch.jsonl"
+    --freshness-key "$FRESHNESS_KEY" --tenant="$TENANT" --kind tenant --value="$TENANT" > "$EVIDENCE_DIR/watch.jsonl"
   tail -n 1 "$EVIDENCE_DIR/watch.jsonl"
   ```
 

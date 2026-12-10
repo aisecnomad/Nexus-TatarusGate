@@ -28,13 +28,15 @@ Two facts limit what these runbooks can do today. Each runbook repeats the
 part that applies to it.
 
 **Only `tatarusctl` is built, and no request path reads the kill list yet.**
-`tatarusctl` is the one program in the repository. The decision path that
-would refuse a revoked request is a library (`tatarus-pep`, which
-`tatarus-envoy` adapts for Envoy): it checks a revocation view it is given,
-but no deployed gateway runs it yet, and nothing but `tatarusctl` reads the
-authority's list (deviation D1). The Token Service, the Audit Ledger, the
-Approval Broker and Verifier, and the Kubernetes packaging are not built
-either ([deviations](../kernel/deviations.md)). A `tatarusctl kill` writes a
+`tatarusctl` is the only program built from this repository that talks to
+the revocation authority. The decision path that would refuse a revoked
+request is a library (`tatarus-pep`, which `tatarus-envoy` adapts for Envoy;
+deviation D1): it checks a revocation view it is given, but no deployed
+gateway runs it yet. The reference gateway in `reference/tatarusgate` keeps
+a revocation table of its own and does not read the authority. The Token
+Service, the Audit Ledger and the Approval Broker and Verifier exist as
+libraries but do not run as services, and the Kubernetes packaging is not
+built ([deviations](../kernel/deviations.md)). A `tatarusctl kill` writes a
 signed, numbered entry that `tatarusctl watch` sees, but no gateway or Token
 Service refuses a request because of it. The runbooks
 still issue kills, because the list is the record that enforcement will read.
@@ -79,8 +81,10 @@ Every runbook has these sections, in this order:
 
 ## Before you run a command
 
-The commands use shell variables for values that change per incident and per
-deployment. Set them in the shell you run the runbook from:
+The commands are written for bash with the GNU tools of a Linux host, such
+as `timeout`, `date -d` and `head -c -N`. They use shell variables for values
+that change per incident and per deployment. Set them in the shell you run
+the runbook from:
 
 ```bash
 umask 077                                          # files saved below stay readable by the tool
@@ -90,33 +94,63 @@ export AUTHORITY_KEY=/etc/tatarus/revocation.pub   # pinned public key of the re
 export FRESHNESS_KEY=/etc/tatarus/freshness.pub    # pinned public key for freshness heartbeats
 export REVOCATION_CHECKPOINT=/var/lib/tatarus/checkpoints/latest.json   # the cluster's last retained head
 export OPERATOR=oncall:your-name                   # recorded as the owner of each kill
-export EVIDENCE_DIR="$HOME/incident-$(date -u +%Y%m%dT%H%MZ)"
-mkdir -p "$EVIDENCE_DIR"
+export PAGED_AT=2026-01-01T00:00:00Z               # when the page or alert fired, from the paging system
+export EVIDENCE_DIR="$HOME/incident-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir "$EVIDENCE_DIR" && echo "$PAGED_AT" > "$EVIDENCE_DIR/paged-at"
+for id in "$CLUSTER" "$OPERATOR"; do
+  [[ $id =~ ^[A-Za-z0-9._:/-]{1,256}$ ]] || echo "the revocation authority refuses: $id"
+done
 ```
 
-The values above are examples; use your deployment's. A runbook sets the
-variables of its own incident in its first step. `REVOCATION_CHECKPOINT` is
+The values above are examples; use your deployment's. Give each runbook you
+run its own `EVIDENCE_DIR`: set it again and create it before you start
+another, even in the same shell. The `mkdir` has no `-p`, so it fails rather
+than share a directory, and one runbook cannot overwrite another's records.
+Every target is measured from `PAGED_AT`, the time in the paging system,
+not from when the first step ran. Where a decision rather than a page starts
+a runbook, as when the incident commander declares a region lost, `PAGED_AT`
+is the time of that decision. A runbook sets the variables of its own
+incident in its first step. `REVOCATION_CHECKPOINT` is
 a copy of the head that the last incident or drill saved and stored away
 from the authority's host: fetch it from that store, not from the host
 itself, which a fault may have rolled back. A cluster that has never saved
 a head has nothing to pin: leave `--checkpoint` out that once, and record
-that the head was not pinned. `OPERATOR`, tenants,
+that the head was not pinned. The cluster, `OPERATOR`, tenants,
 selector values and reason codes must be identifiers the revocation authority
 accepts: 1 to 256 letters, digits and the characters `._:/-`. A SPIFFE ID
-passes.
+passes if it is at most 256 bytes long. Check a tenant or a value you set
+with the loop above before you kill with it: the authority refuses an
+identifier it does not accept, and `tatarusctl kill` then prints only
+`authority did not acknowledge a commit`, with the reason in the
+authority's log. Join a value held in a variable to its flag with `=`, as in
+`--value="$VALUE"`: an identifier may start with `-` (a tool's name can), and
+clap reads such a value, standing as a word of its own, as a flag.
 
-`tatarusctl` refuses to read a key, a checkpoint or a receipt spool that is
-not owned by the account running it, or that group or others can write. A
-public key is the raw 32 bytes. That is why the shell above sets `umask 077`,
-and why the runbooks copy a spool with `install -m 0600` before verifying it.
+`tatarusctl` reads keys, checkpoints, receipt spools and watcher
+configurations only from regular files, not symbolic links, that are owned
+by the account running it, root included, and that group and others cannot
+write. A public key is the raw 32 bytes. That is why the shell above sets
+`umask 077`, why the runbooks copy a spool with `install -m 0600` before
+verifying it, and why anything mounted from a Kubernetes Secret or ConfigMap
+(a symbolic link into its data directory) must be copied to such a file
+first. Run every command of a runbook as one account.
 
 `tatarusctl kill`, `revocation-checkpoint` and `watch --dir` talk to the
 authority over its private Unix sockets in `$AUTHORITY_DIR`, so they run on
-the authority's host, as a user that can reach that directory. `watch
---network-config` runs from anywhere that has a watcher configuration
-([Phase 0](../phase-0.md)). Every kill names one tenant: a kill that must
-cover several tenants is issued once per tenant. `watch` never exits on its
-own, so the runbooks bound it with `timeout` and read the last line it wrote.
+the authority's host, as the account that runs `tatarusctl serve` and owns
+that directory ([Phase 0](../phase-0.md)); `repair-journal` and `serve` must
+run as that account too. Root can reach the sockets, but it is not exempt
+from the ownership rule above: as root, pass copies of the public keys and
+the checkpoint made with `install -m 0600`. `watch --network-config` runs
+away from the authority's host, but only where three things hold: a watcher
+configuration, an SVID bound to the pod it runs in whose SPIFFE ID is in the
+authority's signed reader policy, and keys and configuration that are files
+as above ([Phase 0](../phase-0.md)). Every kill names one tenant: a kill that
+must cover several tenants is issued once per tenant. Once started, `watch`
+runs until it is stopped, so the runbooks bound it with `timeout` and read
+the last line it wrote. A `watch` that exits with any status but 124, the
+status `timeout` gives, failed to start and wrote no last line: read its
+error output.
 
 ## Checking the runbooks
 
@@ -126,10 +160,19 @@ python3 tools/ci/check_runbooks.py
 
 It fails when a runbook drifts from the specification's table, lacks a
 section, has a step that is neither a command nor marked, or names a
-`tatarusctl` subcommand, flag, selector kind or identifier the tool or the
-revocation authority would refuse. It checks a `tatarusctl` command wherever
-it stands in a line, including after `&&` or behind `timeout`. Verified CI
-runs the same check through `python3 -m unittest discover -s tools/ci/tests`.
+`tatarusctl` subcommand, flag or selector kind the tool does not have, or a
+literal identifier the revocation authority would refuse, in a runbook or in
+this index. It reads a `tatarusctl` command after
+`&&`, `;`, `|` or a keyword such as `do`, or behind `timeout`, `sudo` or
+`env`, and fails on a `tatarusctl` it cannot read: inside `$(...)` or
+backticks, in a subshell, a function or a here-document, behind `ssh`,
+`xargs` or `bash -c`, or in a block that is not a bash block. It also fails
+when the tool's source uses a clap setting it does not model, so that a
+constraint added to the tool cannot pass unseen. It does not run anything: a
+value held in a variable, and a rule the tool checks only after parsing, are
+left to the run, except the one choice `policy rollback` needs (`--current`
+or `--no-current`). Verified CI runs the same check through
+`python3 -m unittest discover -s tools/ci/tests`.
 
 ## Security considerations
 
@@ -144,6 +187,12 @@ runs the same check through `python3 -m unittest discover -s tools/ci/tests`.
   its receipt spool against its enrolled key before the pod is removed. Every
   runbook that kills keeps each signed kill record and then the verified
   revocation head in `$EVIDENCE_DIR`. A deleted pod cannot be examined.
+- **The kill list is finite.** An authority's journal holds at most 10,000
+  entries, and none is ever reclaimed; when it is full, every later kill is
+  refused. Re-running a kill on the same selector uses no new entry: the
+  authority returns the record it already holds. Before a kill loop, count
+  its distinct selectors against what is left: `revocation-checkpoint`
+  prints the head, and 10,000 less its `sequence` is what remains.
 - **Keys stay where they are.** Never copy a private key into the incident
   directory, a ticket or a chat. The commands here take public keys; the only
   signing keys named are the authority's own, used on its own host to restart

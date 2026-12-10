@@ -63,8 +63,8 @@ a user stops too if step 4 runs.
 
    ```bash
    tatarusctl kill --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-     --tenant "$TENANT" --kind user --value "$APPROVER_SUB" \
-     --owner "$OPERATOR" --reason-code approver-compromise \
+     --tenant="$TENANT" --kind user --value="$APPROVER_SUB" \
+     --owner="$OPERATOR" --reason-code approver-compromise \
      >> "$EVIDENCE_DIR/kills.jsonl"
    ```
 
@@ -90,7 +90,7 @@ a user stops too if step 4 runs.
 
   ```bash
   timeout 15 tatarusctl watch --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-    --freshness-key "$FRESHNESS_KEY" --tenant "$TENANT" --kind user --value "$APPROVER_SUB" > "$EVIDENCE_DIR/watch.jsonl"
+    --freshness-key "$FRESHNESS_KEY" --tenant="$TENANT" --kind user --value="$APPROVER_SUB" > "$EVIDENCE_DIR/watch.jsonl"
   tail -n 1 "$EVIDENCE_DIR/watch.jsonl"
   ```
 

@@ -89,8 +89,9 @@ revocation authority's journal does not live in this database.
 
 5. Promote the standby that holds the most WAL. A standby can have received
    more WAL than it has replayed, and an acknowledged commit may exist only
-   in the WAL a standby has received, so the listing compares the greater of
-   the two, as a byte position in its last column. Run the listing twice, a
+   in the WAL a standby has received, so the listing shows both and compares
+   the greater of the two, as a byte position in its last column. Run the
+   listing twice, a
    few seconds apart: a standby that restarted may still be replaying WAL it
    holds, and its position grows until it has. Once no position changes,
    choose the member with the highest one: promoting another loses the
@@ -112,7 +113,7 @@ revocation authority's journal does not live in this database.
 
    ```bash
    for HOST in ${DB_HOSTS//,/ }; do
-     psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery(), pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0')"
+     psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery(), pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0')"
    done
    export NEW_PRIMARY=pg-1.pg                          # the standby with the highest position
    export SYNC_STANDBYS='ANY 1 (pg_2)'                 # the remaining synchronous standbys, by application_name
@@ -193,8 +194,10 @@ synchronous standby has applied it, and no session waits in `SyncRep`:
 
 ```bash
 for HOST in ${DB_HOSTS//,/ }; do
-  psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery()"
-done
+  psql "host=$HOST dbname=$DB_NAME connect_timeout=5" -Atc "SELECT '$HOST', pg_is_in_recovery()" || echo "$HOST|no answer"
+done | tee "$EVIDENCE_DIR/members-at-exit.txt"
+[ "$(grep -c '|f$' "$EVIDENCE_DIR/members-at-exit.txt")" = 1 ] && grep -qxF "$NEW_PRIMARY|f" "$EVIDENCE_DIR/members-at-exit.txt" \
+  && echo "one primary: $NEW_PRIMARY" || echo "NOT ONE PRIMARY"
 timeout 10 psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_timeout=5 options='-c synchronous_commit=remote_apply'" \
   -Atc 'CREATE TEMP TABLE failover_probe AS SELECT now() AS at' \
   && date -u +%Y-%m-%dT%H:%M:%SZ >> "$EVIDENCE_DIR/writes-completed-at"
@@ -205,8 +208,11 @@ psql "host=$DB_HOSTS dbname=$DB_NAME target_session_attrs=read-write connect_tim
 ```
 
 The loop prints `f` for the new primary only: every other member prints
-`t`, or a connection error while it stays fenced. A second `f` is a second
-primary; fence it at once (step 4). The probe prints `SELECT 1`. The next
+`t`, or `no answer` while it stays fenced, and the line after it prints
+`one primary:` and the new primary's name. A second `f` is a second
+primary; fence it at once (step 4). A member you cannot reach may still
+answer clients, so its fence is the one step 4 confirmed, not this check.
+The probe prints `SELECT 1`. The next
 command names at least one synchronous standby: with none, the new primary
 acknowledges commits without a standby, and the probe proves nothing. The
 last prints `0`. Record the time from `$EVIDENCE_DIR/primary-lost-at` to

@@ -209,8 +209,8 @@ never clear one. Other nodes keep serving.
    while IFS=$'\t' read -r TENANT TXN || [ -n "$TENANT" ]; do
      TXN=${TXN%$'\r'}
      tatarusctl kill --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-       --tenant "$TENANT" --kind transaction --value "$TXN" \
-       --owner "$OPERATOR" --reason-code node-compromise \
+       --tenant="$TENANT" --kind transaction --value="$TXN" \
+       --owner="$OPERATOR" --reason-code node-compromise \
        >> "$EVIDENCE_DIR/kills.jsonl" \
        || printf 'not killed: %s\t%s\n' "$TENANT" "$TXN" >&2
    done < "$EVIDENCE_DIR/kill-list.tsv"
@@ -311,7 +311,7 @@ Then confirm that a watcher sees one of the kills. The last line must say
 ```bash
 read -r TENANT TXN < "$EVIDENCE_DIR/kill-list.tsv"
 timeout 15 tatarusctl watch --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-  --freshness-key "$FRESHNESS_KEY" --tenant "$TENANT" --kind transaction --value "$TXN" > "$EVIDENCE_DIR/watch.jsonl"
+  --freshness-key "$FRESHNESS_KEY" --tenant="$TENANT" --kind transaction --value="$TXN" > "$EVIDENCE_DIR/watch.jsonl"
 tail -n 1 "$EVIDENCE_DIR/watch.jsonl"
 ```
 

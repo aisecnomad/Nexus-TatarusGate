@@ -24,7 +24,8 @@ The incident commander cannot be the second signer on their own action.
 
 Traffic moved within 15 minutes. Stores restored within 30 minutes
 
-Both clocks start when the incident commander declares the region lost. The
+Both clocks start when the incident commander declares the region lost, so
+here `PAGED_AT` is the time of the declaration, not of a page. The
 specification does not say when the 30 minutes start (`OPS-Q13`); this
 runbook uses the declaration.
 
@@ -38,10 +39,10 @@ Calls in flight have an unknown outcome until resolved from receipts.
 
 ## Steps
 
-1. Record the declaration.
+1. Record the declaration, which `PAGED_AT` holds in this runbook.
 
    ```bash
-   date -u +%Y-%m-%dT%H:%M:%SZ > "$EVIDENCE_DIR/declared-at"
+   echo "${PAGED_AT:?set PAGED_AT to the time the region was declared lost}" > "$EVIDENCE_DIR/declared-at"
    ```
 
 2. Manual: list the lost region's tenants and decide, for each, from the
@@ -109,7 +110,8 @@ Calls in flight have an unknown outcome until resolved from receipts.
    Sort the records. The lost cluster's persistent kills go to `reissue.tsv`,
    with the `_` a record spells in a kind turned into the `-` the command
    line takes. Every other record goes to `not-reissued.tsv`, under the
-   reason it is left out:
+   reason it is left out. `retained.tsv` keeps every record with its owner
+   and origin, for the review below:
 
    - `transaction`: the lost cluster's trees end anyway.
    - `session-cutoff`: the record ends the sessions a user started before a
@@ -120,7 +122,7 @@ Calls in flight have an unknown outcome until resolved from receipts.
 
    ```bash
    rm -f "$EVIDENCE_DIR/retained.tsv" "$EVIDENCE_DIR/reissue.tsv" "$EVIDENCE_DIR/not-reissued.tsv"
-   jq -r -s --arg cluster "${LOST_CLUSTER:?set LOST_CLUSTER to the lost cluster}" '.[] | (if .body.domain != "nexus-tatarusgate/revocation-entry/v1" or .body.stream != $cluster then "other-record" elif .body.payload.selector.kind == "transaction" then "transaction" elif .body.payload.session_cutoff_unix_ms != null then "session-cutoff" else "reissue" end) as $why | .body.payload | [$why, .selector.tenant, ((.selector.kind // "") | gsub("_"; "-")), .selector.value, .reason_code, .session_cutoff_unix_ms] | @tsv' \
+   jq -r -s --arg cluster "${LOST_CLUSTER:?set LOST_CLUSTER to the lost cluster}" '.[] | (if .body.domain != "nexus-tatarusgate/revocation-entry/v1" or .body.stream != $cluster then "other-record" elif .body.payload.selector.kind == "transaction" then "transaction" elif .body.payload.session_cutoff_unix_ms != null then "session-cutoff" else "reissue" end) as $why | .body.payload | [$why, .selector.tenant, ((.selector.kind // "") | gsub("_"; "-")), .selector.value, .reason_code, .session_cutoff_unix_ms, .owner, (.origin // "operator")] | @tsv' \
      "${RETAINED_KILLS:?no verified journal copy and no accounted-for kills file}" > "$EVIDENCE_DIR/retained.tsv" \
      && awk -F '\t' '$1 == "reissue"' "$EVIDENCE_DIR/retained.tsv" | cut -f 2-5 | sort -u > "$EVIDENCE_DIR/reissue.tsv" \
      && awk -F '\t' '$1 != "reissue"' "$EVIDENCE_DIR/retained.tsv" > "$EVIDENCE_DIR/not-reissued.tsv" \
@@ -139,7 +141,10 @@ Calls in flight have an unknown outcome until resolved from receipts.
    Manual: the incident commander reviews these lists before going on,
    since a kill wider than one namespace needs that role
    ([Who may kill](../spec/architecture.md#who-may-kill)). Remove from
-   `reissue.tsv` any line you cannot account for, and record why. A line of
+   `reissue.tsv` any line you cannot account for, and record why. A record
+   whose origin is `automated` came from an identity-provider event or
+   another automatic source, not from a person: re-issued, it becomes an
+   operator kill, so check it against its source first. A line of
    `after-copy.tsv` is unverified: add its tenant, kind, value and reason to
    `reissue.tsv`, tab-separated, only if its incident's record accounts for
    it. Not yet
@@ -179,14 +184,18 @@ Calls in flight have an unknown outcome until resolved from receipts.
    verified copy keeps the original.
 
    ```bash
-   while IFS=$'\t' read -r TENANT KIND VALUE REASON || [ -n "$TENANT" ]; do
+   while IFS=$'\t' read -r TENANT KIND VALUE REASON <&3 || [ -n "$TENANT" ]; do
      tatarusctl kill --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-       --tenant "$TENANT" --kind "$KIND" --value "$VALUE" \
-       --owner "$OPERATOR" --reason-code "$REASON" \
+       --tenant="$TENANT" --kind "$KIND" --value="$VALUE" \
+       --owner="$OPERATOR" --reason-code="$REASON" \
        >> "$EVIDENCE_DIR/kills.jsonl" \
-       || printf 'not re-issued: %s\t%s\t%s\t%s\n' "$TENANT" "$KIND" "$VALUE" "$REASON" >&2
-   done < "$EVIDENCE_DIR/reissue.tsv"
+       || printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%H:%M:%SZ)" "$TENANT" "$KIND" "$VALUE" "$REASON" | tee -a "$EVIDENCE_DIR/kills-failed.tsv" >&2
+   done 3< "$EVIDENCE_DIR/reissue.tsv"
    ```
+
+   `kills-failed.tsv` keeps each failed attempt with its time, as a record:
+   a line in it that a later run re-issued has a record in `kills.jsonl`,
+   which the exit check reads.
 
    Manual: no gateway or Token Service refuses a request because of a kill
    yet ([Read this first](README.md#read-this-first)). For each line

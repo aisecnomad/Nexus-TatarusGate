@@ -83,7 +83,7 @@ affected.
    PROBE="$EVIDENCE_DIR/partition-probe-$(date -u +%Y%m%dT%H%M%SZ)"
    timeout 15 tatarusctl watch --network-config "$WATCH_CONFIG" --cluster "$CLUSTER" \
      --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
-     --tenant "$PROBE_TENANT" --kind transaction --value partition-probe \
+     --tenant="$PROBE_TENANT" --kind transaction --value=partition-probe \
      > "$PROBE.jsonl" 2> "$PROBE.err"
    tail -n 1 "$PROBE.jsonl"
    awk '!seen[$0]++' "$PROBE.err"   # each error line once, in the order it first came
@@ -149,10 +149,30 @@ affected.
      `--checkpoint`: the authority serves an empty journal, as healthy as a
      printed head, unless your records show a kill on this cluster. Then
      the journal was rolled back: go to step 6.
-   - Anything else, such as `replay has not reached the retained revocation
-     checkpoint`, `entry differs from the retained revocation checkpoint`,
-     `heartbeat head does not match verified replay`, a record or signature
-     error, or a timeout: go to step 6, and treat the journal as suspect.
+   - `wrong record domain or stream`: `CLUSTER` names a cluster other than
+     the one this authority serves, which writes only its own. Fix it and
+     run step 3 again.
+   - `signature verification failed`: a key is not this authority's.
+     Compare `AUTHORITY_KEY` and `FRESHNESS_KEY` with your record of this
+     cluster's keys (`sha256sum` of each, against the fingerprints you
+     keep). If one differs, fix it and run step 3 again. If both match, the
+     authority signs with a key you did not pin: go to step 6, treat the
+     journal as suspect, and tell security operations.
+   - `replay has not reached the retained revocation checkpoint` or `entry
+     differs from the retained revocation checkpoint`: run step 3 again
+     without `--checkpoint`. If that prints a head, the cluster and keys are
+     right and the journal disagrees with the retained head. If that head is
+     this cluster's, fetched from the store it was saved to, the journal was
+     rolled back or rewritten: go to step 6, and treat the journal as
+     suspect. If you are not sure where the head came from, find the right
+     one before you stop anything.
+   - Anything else, such as `heartbeat head does not match verified replay`,
+     another record error, or a timeout: go to step 6, and treat the journal
+     as suspect.
+
+   A wrong cluster, key or retained head reads like a damaged journal, and
+   step 6 stops the authority, which takes no kill while it is stopped. So
+   only a refusal that the bullets above send there leads to it.
 
    A printed head does not test the network listener that the affected side
    uses. To tell a listener fault from a path fault, run step 2 from a
@@ -285,10 +305,14 @@ ends on `clear`:
 AFTER="$EVIDENCE_DIR/probe-after-$(hostname)-$(date -u +%Y%m%dT%H%M%SZ)"
 timeout 15 tatarusctl watch --network-config "$WATCH_CONFIG" --cluster "$CLUSTER" \
   --key "$AUTHORITY_KEY" --freshness-key "$FRESHNESS_KEY" \
-  --tenant "$PROBE_TENANT" --kind transaction --value partition-probe \
-  > "$AFTER.jsonl" 2> "$AFTER.err"
-tail -n 1 "$AFTER.jsonl"
+  --tenant="$PROBE_TENANT" --kind transaction --value=partition-probe \
+  > "$AFTER.jsonl" 2> "$AFTER.err"; rc=$?
+if [ "$rc" -eq 124 ] && tail -n 1 "$AFTER.jsonl" | grep -q '"status":"clear"'; then echo FRESH; else echo "NOT FRESH (exit $rc)"; fi \
+  | tee "$AFTER.verdict"
 ```
+
+It prints `FRESH` only when the watcher ran until `timeout` stopped it and
+its last line is `clear`.
 
 And `$EVIDENCE_DIR/new-checkpoint.json` is stored away from the authority's
 host, or, on a cluster with no kill yet, the incident record says that no

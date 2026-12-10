@@ -67,8 +67,8 @@ groups keep working.
 
    ```bash
    tatarusctl kill --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-     --tenant "$TENANT" --kind workload --value "$SOURCE_WORKLOAD" \
-     --owner "$OPERATOR" --reason-code approval-flood \
+     --tenant="$TENANT" --kind workload --value="$SOURCE_WORKLOAD" \
+     --owner="$OPERATOR" --reason-code approval-flood \
      >> "$EVIDENCE_DIR/kills.jsonl"
    ```
 
@@ -109,7 +109,7 @@ told:
 ```bash
 kubectl get deployment "$SOURCE_DEPLOYMENT" --namespace "$TENANT" --output jsonpath='{.status.replicas}'   # empty or 0
 timeout 15 tatarusctl watch --dir "$AUTHORITY_DIR" --cluster "$CLUSTER" --key "$AUTHORITY_KEY" \
-  --freshness-key "$FRESHNESS_KEY" --tenant "$TENANT" --kind workload --value "$SOURCE_WORKLOAD" > "$EVIDENCE_DIR/watch.jsonl"
+  --freshness-key "$FRESHNESS_KEY" --tenant="$TENANT" --kind workload --value="$SOURCE_WORKLOAD" > "$EVIDENCE_DIR/watch.jsonl"
 tail -n 1 "$EVIDENCE_DIR/watch.jsonl"
 ```
 
