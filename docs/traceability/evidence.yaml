@@ -3716,6 +3716,57 @@ evidence:
     Broker queue tracking.
 
     '
+- requirement: INS-225
+  covers: partial
+  tests:
+  - tatarus-inspection::conversion::wrong_or_forbidden_domains_send_no_source_bytes
+  - tatarus-inspection::conversion::newly_detected_classes_are_checked_against_the_worker_domain
+  shows: The conversion bridge checks the configured worker domain against the request domain and known data classes before invoking the worker port. A mismatch invokes it zero times. Classes discovered by the real text scanner are checked again before returning the result.
+  not_shown: No live worker is authenticated or deployed. The tests use a scripted port. The transport must authenticate the configured SPIFFE identity before sending bytes. Discovery after conversion cannot undo processing already performed in the request domain.
+- requirement: INS-226
+  covers: partial
+  tests:
+  - tatarus-inspection::conversion::every_recorded_modality_keeps_its_zone_and_uses_the_text_scanner
+  - tatarus-inspection::conversion::wrong_operation_source_revision_or_modality_never_reaches_screening
+  - tatarus-inspection::conversion::normal_window_and_compliance_errors_cannot_be_bypassed
+  - tatarus-inspection::conversion::converted_text_uses_the_existing_tenant_and_policy_scoped_cache
+  shows: Image, recorded audio and recorded video conversion replies preserve each source zone, bind to exact source bytes, operation, modality and converter revision, and enter ordinary text windowing and screening. Scanner errors fail closed. Cache entries remain tenant and policy scoped.
+  not_shown: The worker is scripted, not an OCR, speech or video implementation. The gateway does not yet call this bridge, publish its receipts or apply the result to the authoritative taint watermark. Decoder accuracy and coverage of nontext content are not measured.
+- requirement: INS-227
+  covers: partial
+  tests:
+  - tatarus-inspection::conversion::deadline_cancels_the_worker_and_never_reports_clean_content
+  - tatarus-inspection::conversion::a_worker_which_blocks_the_executor_cannot_return_a_late_clean_reply
+  - tatarus-inspection::conversion::invalid_route_limits_and_plaintext_debug_are_refused
+  shows: A positive per-route duration within a 30-second ceiling bounds the asynchronous worker future. Its cancellation drops that future. The bridge also rejects a result returned after the deadline by a blocking worker, even when the timeout future returns it as ready.
+  not_shown: No route configuration loader or remote decoder cancellation is exercised. A worker that blocks the executor can still delay the caller; production CPU work needs a separately isolated worker. No specification default is invented for INS-Q20.
+- requirement: INS-228
+  covers: partial
+  tests:
+  - tatarus-inspection::conversion::deadline_cancels_the_worker_and_never_reports_clean_content
+  - tatarus-inspection::conversion::unavailable_and_partial_conversions_are_explicitly_uninspected
+  shows: Late, unavailable and incomplete conversions return explicit uninspected outcomes with no clean text. The existing modality policy blocks high-impact and tainted or unknown trees; a clean low-impact tree receives untrusted-content taint.
+  not_shown: These are component outcomes. A deployed enforcement point must consume them, record the uninspected label and update the authoritative tree before forwarding anything.
+- requirement: INS-229
+  covers: partial
+  tests:
+  - tatarus-inspection::conversion::personal_data_blocks_all_media_even_from_zone_one
+  - tatarus-inspection::conversion::restricted_terms_are_blocked_and_not_returned_as_redacted_media
+  shows: Detected personal data and restricted terms block converted media. The result exposes no extracted text, and this API does not alter or redact source media bytes.
+  not_shown: No deployed redaction route or decoder is exercised. The caller still owns the source bytes and must enforce the returned refusal before destination dispatch.
+- requirement: INS-230
+  covers: partial
+  tests:
+  - tatarus-inspection::conversion::personal_data_blocks_all_media_even_from_zone_one
+  shows: Email-containing conversion output is detected by the ordinary scanner and blocks images, recorded audio and recorded video, including Zone 1 sources without any system-prompt exemption. Extracted text is withheld.
+  not_shown: OCR or speech accuracy and a real destination observing zero bytes are not shown. The test supplies the worker output directly; gateway wiring remains open.
+- requirement: INS-231
+  covers: partial
+  tests:
+  - tatarus-inspection::conversion::restricted_terms_are_blocked_and_not_returned_as_redacted_media
+  - tatarus-inspection::conversion::empty_or_unclassified_sources_never_dispatch_and_approval_withholds_text
+  shows: A restricted-list term in converted video text blocks the result. An ambiguous term in converted image text requires approval, and neither result exposes extracted text through the permitted-text accessor.
+  not_shown: A live decoder, signed compliance-list ingestion, deployment barriers, approval ceremony and destination enforcement are not exercised by these component tests.
 - requirement: INS-238
   covers: partial
   tests:

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 353 of 3,889 requirements have an entry (312 of 2,757 security-critical): 4 full and 349 partial, over 654 named tests.
 
 ## By section
 
@@ -25,7 +25,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
-| Inspection | INS | 248 | 0 | 12 |
+| Inspection | INS | 248 | 0 | 19 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
@@ -2856,6 +2856,92 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-inspection::lib::router::tests::high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited`
 - `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
+
+### INS-225: A conversion worker runs in the same processing domain as the request
+
+Partial; security-critical; components at level library.
+
+**Shows.** The conversion bridge checks the configured worker domain against the request domain and known data classes before invoking the worker port. A mismatch invokes it zero times. Classes discovered by the real text scanner are checked again before returning the result.
+
+**Does not show.** No live worker is authenticated or deployed. The tests use a scripted port. The transport must authenticate the configured SPIFFE identity before sending bytes. Discovery after conversion cannot undo processing already performed in the request domain.
+
+Tests:
+- `tatarus-inspection::conversion::wrong_or_forbidden_domains_send_no_source_bytes`
+- `tatarus-inspection::conversion::newly_detected_classes_are_checked_against_the_worker_domain`
+
+### INS-226: Converted text keeps its source's zone and goes through the normal fast path
+
+Partial; security-critical; components at level library.
+
+**Shows.** Image, recorded audio and recorded video conversion replies preserve each source zone, bind to exact source bytes, operation, modality and converter revision, and enter ordinary text windowing and screening. Scanner errors fail closed. Cache entries remain tenant and policy scoped.
+
+**Does not show.** The worker is scripted, not an OCR, speech or video implementation. The gateway does not yet call this bridge, publish its receipts or apply the result to the authoritative taint watermark. Decoder accuracy and coverage of nontext content are not measured.
+
+Tests:
+- `tatarus-inspection::conversion::every_recorded_modality_keeps_its_zone_and_uses_the_text_scanner`
+- `tatarus-inspection::conversion::wrong_operation_source_revision_or_modality_never_reaches_screening`
+- `tatarus-inspection::conversion::normal_window_and_compliance_errors_cannot_be_bypassed`
+- `tatarus-inspection::conversion::converted_text_uses_the_existing_tenant_and_policy_scoped_cache`
+
+### INS-227: A request waits for conversion up to a per-route deadline
+
+Partial; not security-critical; components at level library.
+
+**Shows.** A positive per-route duration within a 30-second ceiling bounds the asynchronous worker future. Its cancellation drops that future. The bridge also rejects a result returned after the deadline by a blocking worker, even when the timeout future returns it as ready.
+
+**Does not show.** No route configuration loader or remote decoder cancellation is exercised. A worker that blocks the executor can still delay the caller; production CPU work needs a separately isolated worker. No specification default is invented for INS-Q20.
+
+Tests:
+- `tatarus-inspection::conversion::deadline_cancels_the_worker_and_never_reports_clean_content`
+- `tatarus-inspection::conversion::a_worker_which_blocks_the_executor_cannot_return_a_late_clean_reply`
+- `tatarus-inspection::conversion::invalid_route_limits_and_plaintext_debug_are_refused`
+
+### INS-228: Past the conversion deadline the content counts as uninspected
+
+Partial; security-critical; components at level library.
+
+**Shows.** Late, unavailable and incomplete conversions return explicit uninspected outcomes with no clean text. The existing modality policy blocks high-impact and tainted or unknown trees; a clean low-impact tree receives untrusted-content taint.
+
+**Does not show.** These are component outcomes. A deployed enforcement point must consume them, record the uninspected label and update the authoritative tree before forwarding anything.
+
+Tests:
+- `tatarus-inspection::conversion::deadline_cancels_the_worker_and_never_reports_clean_content`
+- `tatarus-inspection::conversion::unavailable_and_partial_conversions_are_explicitly_uninspected`
+
+### INS-229: Redaction and tokenisation apply to text only
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Detected personal data and restricted terms block converted media. The result exposes no extracted text, and this API does not alter or redact source media bytes.
+
+**Does not show.** No deployed redaction route or decoder is exercised. The caller still owns the source bytes and must enforce the returned refusal before destination dispatch.
+
+Tests:
+- `tatarus-inspection::conversion::personal_data_blocks_all_media_even_from_zone_one`
+- `tatarus-inspection::conversion::restricted_terms_are_blocked_and_not_returned_as_redacted_media`
+
+### INS-230: Personal data found in an image, audio or video is blocked
+
+Partial; security-critical; components at level library.
+
+**Shows.** Email-containing conversion output is detected by the ordinary scanner and blocks images, recorded audio and recorded video, including Zone 1 sources without any system-prompt exemption. Extracted text is withheld.
+
+**Does not show.** OCR or speech accuracy and a real destination observing zero bytes are not shown. The test supplies the worker output directly; gateway wiring remains open.
+
+Tests:
+- `tatarus-inspection::conversion::personal_data_blocks_all_media_even_from_zone_one`
+
+### INS-231: A restricted-list term found in an image, audio or video is blocked
+
+Partial; security-critical; components at level library.
+
+**Shows.** A restricted-list term in converted video text blocks the result. An ambiguous term in converted image text requires approval, and neither result exposes extracted text through the permitted-text accessor.
+
+**Does not show.** A live decoder, signed compliance-list ingestion, deployment barriers, approval ceremony and destination enforcement are not exercised by these component tests.
+
+Tests:
+- `tatarus-inspection::conversion::restricted_terms_are_blocked_and_not_returned_as_redacted_media`
+- `tatarus-inspection::conversion::empty_or_unclassified_sources_never_dispatch_and_approval_withholds_text`
 
 ### INS-238: The hold-back window on prose is 512 bytes by default
 
