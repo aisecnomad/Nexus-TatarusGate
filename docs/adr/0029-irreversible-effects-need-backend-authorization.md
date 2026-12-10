@@ -9,8 +9,13 @@ left open, as recorded on the ledger in
 and [7592653967](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592653967):
 a route that declares no profile is `highest`, an additive write that cannot practically be undone is
 irreversible under it, and a revocation check ordered with the backend's commit is a fourth required
-commitment. This text carries those decisions. The maintainer accepts or rejects the record; its
-merge is not that acceptance. Builds on [0012](0012-human-approval.md) and depends on the approval
+commitment. Later the same day the maintainer decided the three questions the amended text left
+open, as recorded in
+[7593663308](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7593663308):
+a route declared `standard` carries no irreversible tool and nothing bypasses that, the commitments
+are proven again at every backend release and every scheduled review, and the migration window is
+one release cycle. This text carries those decisions. The maintainer accepts or rejects the record;
+its merge is not that acceptance. Builds on [0012](0012-human-approval.md) and depends on the approval
 claim of issue
 [#245](https://github.com/aisecnomad/Nexus-TatarusGate/issues/245) (the Token Service redeems the
 ticket and the token carries `H`) and on the backend revocation check of issue
@@ -47,19 +52,21 @@ The design already reaches toward a commit-time check, and stops short of requir
 
 The question is a product one: does the platform support a backend that cannot check anything at
 commit for irreversible operations, or not? The architecture leaves it implicit. This record makes it
-explicit, and by the maintainer's decision the stronger answer is the default: a route that says
-nothing is held to it.
+explicit, and by the maintainer's decisions the answer is no: no route carries an irreversible tool to
+such a backend, and a route that says nothing is held to the stronger profile.
 
 ## Decision
 
 1. **An assurance profile is a property of a route, and `highest` is the default.** `RouteEntry`
    gains an optional member `assurance_profile` with the values `standard` and `highest`. A route
    that records none is `highest`, by the Registry's rule that a value not recorded reads as the most
-   dangerous one. A route is `standard` only where a file the reviewers sign declares it, and on such
-   a route a compromised Token Service stays "detected, not contained" for the irreversible tools
-   behind it. The first draft made `standard` the default so that no signed file would change; the
-   maintainer chose the default that fails closed, with every signed file migrated explicitly
-   (Decision 7).
+   dangerous one. A route is `standard` only where a file the reviewers sign declares it, and a
+   `standard` route carries no irreversible tool (Decision 3). No profile, declaration or accepted
+   risk lets an irreversible tool through to a backend that does not keep the commitments of
+   Decision 3. The first draft made `standard` the default so that no signed file would change, and a
+   later draft kept `standard` open to irreversible tools with the risk accepted; the maintainer chose
+   the default that fails closed, with every signed file migrated explicitly (Decision 7), and no
+   bypass.
 
 2. **An irreversible tool** is one of these, as the Registry records it:
    - its effect is `destructive` (an unrecorded effect is destructive, as today);
@@ -72,14 +79,16 @@ nothing is held to it.
      is stated, never implied, as with a preview.
 
    The third kind is the maintainer's decision; the first draft counted no additive write. The
-   classification matters only under `highest`: on a route declared `standard` this record refuses
-   nothing.
+   classification decides what each profile carries: a route declared `standard` carries no
+   irreversible tool, and a `highest` route carries one only to a backend that keeps the commitments
+   of Decision 3.
 
-3. **Under `highest`, an irreversible tool is grantable only at a backend that keeps four
-   commitments at its commit, each proven.** `BackendEntry` gains an optional member
-   `commit_authorization` with three required booleans, each stating what the reviewers verified about
-   the backend, and the digest of the report that proves them; the fourth commitment is the member
-   issue #241 adds:
+3. **An irreversible tool is grantable only on a `highest` route, to a backend that keeps four
+   commitments at its commit, each proven for the backend's current release and review.**
+   `BackendEntry` gains an optional member `commit_authorization` with three required booleans, each
+   stating what the reviewers verified about the backend, the digest of the report that proves them,
+   and the release and review period the proof is for (Decision 6); the fourth commitment is the
+   member issue #241 adds:
    - `verifies_approval`: the backend verifies the sender-bound token and, separately, the *approval*
      carried with the call, not one signature of it. `tatarus-approval::verify_assertion` verifies a
      single assertion; the quorum, the approvers' eligibility, the exclusions and the distinct-person
@@ -108,14 +117,19 @@ nothing is held to it.
      the validation rule below, because a declaration and a lint alone do not stop a commit.
    - `conformance_report`: the SHA-256 digest of the report that shows the backend passing the cases
      of Decision 6. The reviewers read the report before they record the commitments.
+   - `image_digest` and `review_due_at`: the backend release the report was run against and the
+     review period it was made for. They must equal the backend entry's own `image_digest` and its
+     review's `review_due_at` (Decision 6), so a backend entry that records neither cannot carry an
+     irreversible tool.
 
    Validation of the Registry file (`crates/tatarus-registry/src/rules.rs`) refuses a file in which an
-   agent's grant reaches an irreversible tool, through a route whose profile is `highest` (declared or
-   by default), at a backend that lacks any of the four: `commit_authorization` with all three
-   booleans true, and `revocation_check` ordered with the commit. The error is a `ValidationError`, not
-   a lint: from the second step of Decision 7, such a file is neither signed nor loaded. A backend that
-   cannot keep the commitments stays supported for every other tool, on every profile, and for its
-   irreversible tools on routes declared `standard`.
+   agent's grant reaches an irreversible tool through a route declared `standard`, or through a route
+   whose profile is `highest` (declared or by default) to a backend that lacks any of the four:
+   `commit_authorization` with all three booleans true and its release and review equal to the
+   entry's, and `revocation_check` ordered with the commit. The error is a `ValidationError`, not a
+   lint: from the second step of Decision 7, such a file is neither signed nor loaded. A backend that
+   cannot keep the commitments stays supported for every other tool, on every profile; its
+   irreversible tools are granted on no route.
 
 4. **The call carries what the backend needs.** Under `highest`, the dispatched request carries in
    `_meta.tatarus.approval` the approval ticket's subject and, for each assertion, the raw assertion
@@ -135,11 +149,12 @@ nothing is held to it.
    tree should have excluded count, never fewer approvers than the rule requires.
 
 5. **Specification text changes with the record.** "Preview and change control" states the refusal
-   under `highest` where today it states the warning. The compromise table's Token Service row states
-   that under `highest`, the default, a compromised Token Service alone cannot cause an irreversible
-   effect, and that on a route declared `standard` it remains "detected, not contained". "Measuring
-   the kill" states that under `highest` a kill reaches an irreversible call up to the backend's
-   commit. `THR-126`'s verification names the backend-side check.
+   under `highest` where today it states the warning, and that a route declared `standard` carries no
+   irreversible tool. The compromise table's Token Service row states that a compromised Token Service
+   alone cannot cause an irreversible effect on any route: a `highest` route, the default, carries one
+   only to a backend that verifies the approval for itself, and a `standard` route carries none.
+   "Measuring the kill" states that a kill reaches an irreversible call up to the backend's commit.
+   `THR-126`'s verification names the backend-side check.
 
 6. **A commitment is proven, not declared.** The reviewers record the four commitments only after
    the backend has refused each of these calls, and they record the report's digest in
@@ -157,6 +172,14 @@ nothing is held to it.
    The cases join the conformance suite (`conformance/`), so a backend's author runs the calls the
    reviewers will run.
 
+   The proof is made again at every release of the backend and at every scheduled review, by the
+   maintainer's decision. `commit_authorization` records the `image_digest` the report was run
+   against and the `review_due_at` of the review it was made for, and validation requires both to
+   equal the backend entry's current values. A new release, or a review renewed under `MED-025`,
+   therefore lapses the commitments in the same signed file that records the change, and the
+   backend's irreversible tools are refused until the reviewers record a passing report for the new
+   release or review period. No clock is involved: the check compares signed values.
+
 7. **The migration fails closed, in two steps.** The Registry loader runs every validation rule
    (`Registry::load`, step 5). If the rule were an error in the same release that changes the default,
    an unmigrated file would be refused at load, and a gateway would stop serving its reads along with
@@ -168,20 +191,23 @@ nothing is held to it.
      from this release on, and every other call continues. The Registry lint names each grant the
      rule will refuse, with its route, its tool and the missing commitment, so the reviewers get the
      migration list from the files they sign.
-   - **Second step.** The rule becomes a `ValidationError`, and a file that still carries a refused
-     grant is neither signed nor loaded.
+   - **Second step.** One release cycle after the first, as the maintainer decided, the rule becomes
+     a `ValidationError`, and a file that still carries a refused grant is neither signed nor loaded.
 
    Between the two steps the reviewers migrate each listed grant explicitly in a signed file. They
-   record the backend's four commitments on a passing report, declare the route `standard` and accept
-   "detected, not contained" for it, or remove the grant. Nothing is migrated by default.
+   record the backend's four commitments on a passing report for its current release and review, or
+   remove the grant. Declaring the route `standard` is not a migration for an irreversible tool: such
+   a route carries none. Nothing is migrated by default.
 
 ## What changes if accepted
 
-- `tatarus-registry`: `RouteEntry::assurance_profile` (unrecorded reads as `highest`),
-  `BackendEntry::commit_authorization` (three booleans and the report digest), `ToolEntry::undo_tool`
-  (it must name a write tool of the same backend), the validation rule over the four commitments with
-  PR #261's `revocation_check`, the migration lint of Decision 7's first step, builders, and for each
-  commitment a signed fixture that fails and one that passes.
+- `tatarus-registry`: `RouteEntry::assurance_profile` (unrecorded reads as `highest`; `standard`
+  carries no irreversible tool), `BackendEntry::commit_authorization` (three booleans, the report
+  digest, and the `image_digest` and `review_due_at` the proof is for), `ToolEntry::undo_tool` (it
+  must name a write tool of the same backend), the validation rule over the four commitments with PR #261's
+  `revocation_check` and the release and review match, the migration lint of Decision 7's first step,
+  builders, and for each commitment, and for a lapsed release and a lapsed review, a signed fixture
+  that fails and one that passes.
 - `tatarus-approval`: a stateless verifier that takes a subject, the assertions with their challenge
   identifiers, `&Registry`, an `ExclusionContext` and `now`, rebuilds the rules the operation requires,
   and returns the verified approval or an error; `Ticket::redeem_at_mint` and `verify_for_engine` are
@@ -190,32 +216,35 @@ nothing is held to it.
   backend links, which calls that function and adds the clock check and the operation record, and the
   revocation check a backend makes inside its commit.
 - `tatarus-engine` and the enforcement points: from Decision 7's first step, refuse a dispatch of an
-  irreversible tool on a `highest` route at a backend that lacks any of the four commitments (defence
-  in depth behind validation once the second step lands), and attach the approval evidence to the
-  call.
+  irreversible tool on a route declared `standard`, and on a `highest` route to a backend that lacks
+  any of the four commitments for its current release and review (defence in depth behind validation
+  once the second step lands), and attach the approval evidence to the call.
 - `conformance/`: the backend cases of Decision 6, and decision vectors for the refusal.
 - `docs/spec/architecture.md` at the three places above, and `THR-126` evidence.
 - Every Registry file in the repository's tests reads as `highest` once the default changes. Each one
   that grants an irreversible tool at a backend without the four commitments (now including every
   `external_sink` write and every additive tool with no undo tool) is migrated in the first step. A
-  test about something else declares its route `standard`, and the fixtures for this record carry the
-  commitments.
+  test about something else either grants only reversible tools or gives its backend fixture
+  commitments for its release and review, and the fixtures for this record carry the commitments.
 
 ## Consequences
 
-- The threat model's weakest row is bounded, by default, for the operations where it matters, by a
+- The threat model's weakest row is bounded on every route, for the operations where it matters, by a
   check the attacker in that row cannot pass. This is the only item of the vote that changes what a
   compromised Token Service can do.
 - The cost falls on backend authors: a verifier library to link, a Registry lookup for approver keys,
-  an atomic write that records the operation, and a revocation check ordered with the commit. It also
-  falls on every deployment: each signed Registry is migrated, and until a backend's commitments are
-  proven, its irreversible tools are refused on routes that declare no profile.
-- The weaker property is asked for, route by route, in a signed file, and the Registry shows every
-  route where it is in force. On such a route an irreversible effect is detected, not contained.
+  an atomic write that records the operation, a revocation check ordered with the commit, and the
+  conformance cases run again for every release and every review. It also falls on every deployment:
+  each signed Registry is migrated, a backend release or a review renewal is not complete for its
+  irreversible tools until a passing report is recorded, and until then those tools are refused.
+- There is no weaker property to ask for. A route either carries no irreversible tool or carries
+  them to backends that keep the commitments, and the Registry shows which.
 - Some backends of additive writes to third parties cannot keep the commitments: a backend that sends
-  an e-mail cannot record the operation atomically with the recipient's copy. Their tools are refused
-  under `highest` and move to routes declared `standard`, where the Registry says what is not
-  contained.
+  an e-mail cannot record the operation atomically with the recipient's copy. Their tools are granted
+  on no route, so the platform offers no effect that it can neither undo nor contain. A deployment
+  that needs such a tool needs a backend that keeps the commitments for it: for example, one that
+  commits each send to its own outbox under the operation identifier, after the checks of Decision 3,
+  and sends only what it committed.
 
 ## Decided
 
@@ -233,12 +262,14 @@ and [7592653967](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuec
    fourth required commitment. Issue #241's declaration and lint alone do not satisfy it
    (Decision 3).
 
-## Open questions for the maintainer
+The maintainer decided the amended text's three open questions the same day, as recorded in
+[7593663308](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7593663308):
 
-1. Does a route declared `standard` remain available for irreversible tools? This record keeps it:
-   the decision is about the default, and without it a backend that cannot keep the commitments could
-   not offer its irreversible tools at all.
-2. When are a backend's commitments proven again: at each scheduled review (`BackendEntry::review`),
-   at each new release of the backend, or both?
-3. How long is the window between the two steps of Decision 7: one release, or until a date the
-   maintainer sets?
+4. A route declared `standard` carries no irreversible tool. There is no accepted-risk bypass
+   (Decisions 1, 2 and 3).
+5. A backend's four commitments are proven again at every backend release and every scheduled
+   review (Decision 6).
+6. The window between the two migration steps is one release cycle; after it, a missing commitment
+   is a Registry validation error (Decision 7).
+
+No question is open.
