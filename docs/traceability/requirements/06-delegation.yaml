@@ -1205,11 +1205,12 @@ requirements:
       confirm the new bound applies.
     security_critical: true
   - id: "DEL-074"
-    title: "Rejected alternative: child tokens are not capped at the parent's remaining lifetime"
+    title: "Rejected alternative: no 120-second tree-wide ceiling; a child expires no later than its parent"
     statement: >-
-      The design does not cap each child token at its parent's remaining lifetime with a ceiling of 120
-      seconds, because that would end every tree within two minutes and no workflow with a model call can
-      meet it. The tree lifetime is set by the txn record and each token stays short.
+      The design does not end a tree at a 120-second ceiling, because that would end every tree within two
+      minutes and no workflow with a model call can meet it. The tree lifetime is set by the txn record and
+      each token stays short. A child token expires at the earliest of now plus its requested lifetime (60
+      seconds at most), its parent's expiry and the tree's end, and long work continues by renewal.
     spec_ref: "Delegation > Exchange rules > rejected alternative"
     spec_lines: [629, 629]
     kind: non_goal
@@ -1218,7 +1219,9 @@ requirements:
     edition: n/a
     verification: >-
       Run a workflow of 5 minutes with a model call in a tree with a 15 minute record. The tree is not cut
-      off at 2 minutes, and no token exceeds 60 seconds.
+      off at 2 minutes because the workload renews, no token exceeds 60 seconds and no child token expires
+      after its parent. Exchange a parent that has 1 second left and confirm the child's expiry is the
+      parent's; exchange one with under a second left and confirm it is refused.
     security_critical: false
   - id: "DEL-075"
     title: "Hop spending follows what the callee is, never how it is reached"

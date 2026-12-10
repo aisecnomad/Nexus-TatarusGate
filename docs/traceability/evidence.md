@@ -1696,7 +1696,7 @@ Tests:
 - `tatarus-token::mint_transaction::a_mint_that_loses_every_race_is_an_outage_and_charges_nothing`
 - `tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice`
 
-### DEL-074: Rejected alternative: child tokens are not capped at the parent's remaining lifetime
+### DEL-074: Rejected alternative: no 120-second tree-wide ceiling; a child expires no later than its parent
 
 Partial; not security-critical; components at level library.
 
