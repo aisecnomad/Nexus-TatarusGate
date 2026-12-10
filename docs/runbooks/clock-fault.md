@@ -132,7 +132,10 @@ stops.
    authenticated source, or several hosts report skew at once, the fault is
    the authority's clock or the path to it: tell the incident commander,
    uncordon the host, and do not drain it or any other host for it.
-   Otherwise the fault is the host's clock, and the next steps apply.
+   Otherwise the fault is the host's clock, and the next steps apply. If
+   your node access was `kubectl debug node/...`, delete its pod once the
+   report is saved: no controller owns it, so step 5's drain refuses the
+   host while it is there.
 
 4. Not yet available: knowing that each enforcement point's receipt spool on
    the host has drained to the Audit Ledger, which is not built. A spool on

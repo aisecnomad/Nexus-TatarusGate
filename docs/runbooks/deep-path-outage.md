@@ -41,7 +41,12 @@ High-impact calls beyond the approval fallback
 While the deep path is down, a high-impact call goes to human approval as
 long as the approver group's queue is under its limit, and gets 503 with
 `Retry-After` after that or where no approver is configured. It is never
-waved through because the deep path is unavailable. While the deep path is
+waved through because the deep path is unavailable. Approval works as it
+always does ([Who may approve](../spec/architecture.md#who-may-approve)):
+an action on a user's own data goes to that user, not to a group; the
+per-agent, per-user and per-team request limits refuse a call before a
+group's queue fills; and a call that no one on the rota may approve is
+refused at once with `approver_unavailable`. While the deep path is
 only slow, a high-impact call is held for 2,000 ms and then gets a pending
 ticket, which resolves when the verdict lands or expires and is denied.
 
