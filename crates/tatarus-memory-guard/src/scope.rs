@@ -1,0 +1,155 @@
+//! Memory scoping and cross-user read grants.
+//!
+//! Every memory entry is owned by exactly one subject. Reading another
+//! user's entries requires an explicit [`ReadGrant`] that names both the
+//! reader and the owner. This enforces document permissions at retrieval
+//! time, preventing the index from leaking across users.
+
+use serde::{Deserialize, Serialize};
+use tatarus_core::Subject;
+
+/// Who owns a memory entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryScope {
+    /// The owning subject.
+    owner: Subject,
+    /// Optional tenant boundary. When set, only subjects in the same
+    /// tenant may receive a read grant.
+    tenant_id: Option<String>,
+}
+
+impl MemoryScope {
+    /// A scope owned by a single user with no tenant boundary.
+    #[must_use]
+    pub fn user(owner: Subject) -> Self {
+        Self { owner, tenant_id: None }
+    }
+
+    /// A scope owned by a single user within a tenant.
+    #[must_use]
+    pub fn tenant_user(owner: Subject, tenant_id: String) -> Self {
+        Self { owner, tenant_id: Some(tenant_id) }
+    }
+
+    /// The owning subject.
+    #[must_use]
+    pub fn owner(&self) -> &Subject {
+        &self.owner
+    }
+
+    /// The tenant boundary, if any.
+    #[must_use]
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
+}
+
+/// A grant that allows one subject to read another's memory entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadGrant {
+    /// Who may read.
+    reader: Subject,
+    /// Whose entries they may read.
+    owner: Subject,
+}
+
+impl ReadGrant {
+    /// Creates a new read grant.
+    #[must_use]
+    pub fn new(reader: Subject, owner: Subject) -> Self {
+        Self { reader, owner }
+    }
+
+    /// The reader.
+    #[must_use]
+    pub fn reader(&self) -> &Subject {
+        &self.reader
+    }
+
+    /// Whose entries the reader may access.
+    #[must_use]
+    pub fn owner(&self) -> &Subject {
+        &self.owner
+    }
+}
+
+/// Checks whether a subject may read an entry in the given scope.
+///
+/// Returns `true` if the subject owns the entry, or if a matching
+/// [`ReadGrant`] exists in the provided grant set. Cross-tenant reads
+/// are always denied.
+#[must_use]
+pub fn check_read_access(
+    reader: &Subject,
+    scope: &MemoryScope,
+    reader_tenant: Option<&str>,
+    grants: &[ReadGrant],
+) -> bool {
+    // Owner can always read their own entries.
+    if reader == scope.owner() {
+        return true;
+    }
+    // Cross-tenant reads are denied.
+    if let Some(entry_tenant) = scope.tenant_id() {
+        match reader_tenant {
+            None => return false,
+            Some(rt) if rt != entry_tenant => return false,
+            _ => {}
+        }
+    }
+    // Check for a matching grant.
+    grants.iter().any(|g| g.reader() == reader && g.owner() == scope.owner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alice() -> Subject {
+        Subject::parse("usr_000000000000aa01").expect("valid")
+    }
+
+    fn bob() -> Subject {
+        Subject::parse("usr_000000000000bb02").expect("valid")
+    }
+
+    #[test]
+    fn owner_can_always_read() {
+        let scope = MemoryScope::user(alice());
+        assert!(check_read_access(&alice(), &scope, None, &[]));
+    }
+
+    #[test]
+    fn non_owner_without_grant_is_denied() {
+        let scope = MemoryScope::user(alice());
+        assert!(!check_read_access(&bob(), &scope, None, &[]));
+    }
+
+    #[test]
+    fn grant_allows_cross_user_read() {
+        let scope = MemoryScope::user(alice());
+        let grant = ReadGrant::new(bob(), alice());
+        assert!(check_read_access(&bob(), &scope, None, &[grant]));
+    }
+
+    #[test]
+    fn cross_tenant_read_is_always_denied() {
+        let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
+        let grant = ReadGrant::new(bob(), alice());
+        assert!(!check_read_access(&bob(), &scope, Some("tenant-b"), &[grant]));
+    }
+
+    #[test]
+    fn same_tenant_grant_works() {
+        let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
+        let grant = ReadGrant::new(bob(), alice());
+        assert!(check_read_access(&bob(), &scope, Some("tenant-a"), &[grant]));
+    }
+
+    #[test]
+    fn no_tenant_reader_cannot_read_tenant_scoped_entry() {
+        let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
+        let grant = ReadGrant::new(bob(), alice());
+        assert!(!check_read_access(&bob(), &scope, None, &[grant]));
+    }
+}

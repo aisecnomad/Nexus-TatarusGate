@@ -2582,6 +2582,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-memory-guard"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-net"
 version = "0.1.0"
 dependencies = [
