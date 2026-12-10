@@ -486,6 +486,16 @@ const DIGIT_ZEROS: &[(&str, char)] = &[
     ("mathematical bold", '\u{1D7CE}'),
     ("mathematical monospace", '\u{1D7F6}'),
     ("segmented", '\u{1FBF0}'),
+    // Sets added in Unicode 16.0 and 17.0.
+    ("garay", '\u{10D40}'),
+    ("myanmar pao", '\u{116D0}'),
+    ("myanmar eastern pwo karen", '\u{116DA}'),
+    ("sunuwar", '\u{11BF0}'),
+    ("tolong siki", '\u{11DE0}'),
+    ("gurung khema", '\u{16130}'),
+    ("kirat rai", '\u{16D70}'),
+    ("outlined", '\u{1CCF0}'),
+    ("ol onal", '\u{1E5F1}'),
 ];
 
 /// `ascii` with every ASCII digit replaced by the digit of the set whose zero
