@@ -529,10 +529,36 @@ pub struct RouteEntry {
     /// A missing declaration is highest assurance; standard never admits an
     /// irreversible tool, even if the backend has all four commitments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assurance_profile: Option<AssuranceProfile>,
+    assurance_profile: Option<AssuranceProfile>,
 }
 
 impl RouteEntry {
+    /// Constructs a route whose undeclared profile reads as highest assurance.
+    #[must_use]
+    pub fn new(
+        id: RouteId,
+        namespace: Namespace,
+        backend: BackendName,
+        asynchronous: bool,
+    ) -> Self {
+        Self {
+            id,
+            namespace,
+            backend,
+            asynchronous,
+            rate_per_minute: None,
+            assurance_profile: None,
+        }
+    }
+
+    /// Records a reviewer-approved profile. Standard still prohibits every
+    /// irreversible tool; it is never an accepted-risk escape hatch.
+    #[must_use]
+    pub fn with_assurance_profile(mut self, profile: AssuranceProfile) -> Self {
+        self.assurance_profile = Some(profile);
+        self
+    }
+
     /// Signed profile, defaulting to the restrictive value.
     #[must_use]
     pub fn assurance_profile(&self) -> AssuranceProfile {

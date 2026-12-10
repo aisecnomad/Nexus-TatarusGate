@@ -64,7 +64,9 @@ fn missing_profile_is_highest_and_missing_commitment_denies_only_irreversible_ca
 #[test]
 fn standard_route_never_admits_irreversible_tool_even_with_all_commitments() {
     let mut file = fully_reviewed();
-    file.routes[0].assurance_profile = Some(AssuranceProfile::Standard);
+    file.routes[0] = file.routes[0]
+        .clone()
+        .with_assurance_profile(AssuranceProfile::Standard);
     assert_eq!(decision(&file, "get_balance"), Ok(()));
     assert_eq!(
         decision(&file, "transfer_funds"),
@@ -267,14 +269,12 @@ fn remote_write_cannot_hide_a_missing_ordered_kill_check_or_backend_commit_verif
             .with_effect(Effect::Additive)
             .with_action_classes(vec![ActionClass::ExternalSink]),
     );
-    file.routes.push(RouteEntry {
-        id: route_id("crm-route"),
-        namespace: namespace("tenant-a"),
-        backend: backend_name("saas-crm"),
-        asynchronous: false,
-        rate_per_minute: None,
-        assurance_profile: None,
-    });
+    file.routes.push(RouteEntry::new(
+        route_id("crm-route"),
+        namespace("tenant-a"),
+        backend_name("saas-crm"),
+        false,
+    ));
     file.remote_saas_mcp.push(remote.clone());
     let world = World::new();
     let registry = world.load_file(&file).unwrap();

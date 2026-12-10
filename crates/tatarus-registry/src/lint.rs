@@ -196,7 +196,9 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
                     {
                         let result = match (backend, remote) {
                             (Some(backend), _) => assurance::preflight(route, backend, tool, now),
-                            (None, Some(remote)) => assurance::preflight_remote(route, remote, tool),
+                            (None, Some(remote)) => {
+                                assurance::preflight_remote(route, remote, tool)
+                            }
                             (None, None) => continue,
                         };
                         if let Err(reason) = result {

@@ -273,13 +273,15 @@ pub(crate) fn valid_file() -> RegistryFile {
     edge.client_ids = vec!["web-app".to_owned()];
     edge.may_start = vec![backend_name("reconciler")];
 
-    let route = |id: &str, backend: &str| RouteEntry {
-        id: route_id(id),
-        namespace: namespace("tenant-a"),
-        backend: backend_name(backend),
-        asynchronous: false,
-        rate_per_minute: Some(600),
-        assurance_profile: None,
+    let route = |id: &str, backend: &str| {
+        let mut entry = RouteEntry::new(
+            route_id(id),
+            namespace("tenant-a"),
+            backend_name(backend),
+            false,
+        );
+        entry.rate_per_minute = Some(600);
+        entry
     };
 
     let mut dave = approver("person:dave", 4, 3);

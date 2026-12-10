@@ -39,6 +39,10 @@
 //! | `autonomy_level` | L1, which may use read-only tools only |
 //! | `state_isolation` | `shared_mutable` |
 //! | `agentic` of a backend | agentic, so calling it spends a hop |
+//! | `assurance_profile` of a route | highest, requiring independent backend commit checks for irreversible effects |
+//! | `post_kill_execution` of a tool | unacceptable, so a write requires an ordered backend revocation check |
+//! | `revocation_check` of a backend | not ordered with its commit |
+//! | `undo_evidence` of a tool | no reviewed, release-bound proof of practical reversibility |
 //!
 //! A tool that records nothing is therefore destructive, so it needs a scope of its own, and
 //! it is in every high-impact class, so it needs a stated preview. A file that leaves these

@@ -287,13 +287,15 @@ impl TestWorld {
             .with_agent(reconciler)
             .with_agent(linked_worker)
             .with_edge(edge)
-            .with_route(RouteEntry {
-                id: RouteId::parse("ledger-route").unwrap(),
-                namespace: Namespace::parse("finance").unwrap(),
-                backend: BackendName::parse("ledger").unwrap(),
-                asynchronous: false,
-                rate_per_minute: Some(600),
-                assurance_profile: None,
+            .with_route({
+                let mut route = RouteEntry::new(
+                    RouteId::parse("ledger-route").unwrap(),
+                    Namespace::parse("finance").unwrap(),
+                    BackendName::parse("ledger").unwrap(),
+                    false,
+                );
+                route.rate_per_minute = Some(600);
+                route
             })
             .with_approver(requester_entry)
             .with_approver(alice_entry)
