@@ -21,7 +21,7 @@ import rfc8785
 from . import evidence
 from .config import sign
 from .identity import (ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, LEAF_AUDIENCE, POD,
-                       is_canonical_txn, is_reference_subject, thumbprint)
+                       is_canonical_txn, is_reference_subject, low_s, thumbprint)
 from .oauth import CATALOG_SCOPE
 from .policy import FLOOR, TEAM
 from .protocol import TOOL, VERSION, admission_pin, digest
@@ -132,8 +132,8 @@ def issue(client, txn, scope=CATALOG_SCOPE, *, subject=SUBJECT, expires_at=None)
               "client_id": CLIENT, "iat": now, "exp": expires, "jti": str(uuid.uuid4()),
               "txn": txn, "scope": scope, "hops_left": 0, "pod_uid": POD, "act": {"sub": ACTOR},
               "cnf": {"x5t#S256": thumbprint(cert.public_bytes(serialization.Encoding.DER))}}
-    return jwt.encode(claims, (client / "issuer.key").read_bytes(), algorithm="ES256",
-                      headers={"typ": "at+jwt", "kid": "reference-issuer"})
+    return low_s(jwt.encode(claims, (client / "issuer.key").read_bytes(), algorithm="ES256",
+                            headers={"typ": "at+jwt", "kid": "reference-issuer"}))
 
 
 def post(client, port, token, body, headers=None):

@@ -56,7 +56,12 @@ algorithm check independently. All signing keys were disposable. The reference
 gateway CI lane checks each case's signature and intended change before replay
 through the ingress verifier. The untrusted signer case supplies
 `fixture_signer_public_key_pem` for fixture signature verification. The ingress
-verifier uses the issuer pin.
+verifier uses the issuer pin. Every ES256 signature in the corpus carries the
+low-S spelling (`s` at most `(n - 1) / 2`), which is the only spelling the
+issuer writes and the only one a reader of the product's tokens accepts; an
+ECDSA signature has a second spelling `(r, n - s)` under the same key, and a
+reader that took both would give every token two texts. `high-s-spelling` is
+the accepted token with that second spelling and must be refused.
 
 The Rust workspace also verifies each accepted token against the pinned issuer
 and decodes its signed `jti`, `txn` and `sub` with the kernel's identifier types.
