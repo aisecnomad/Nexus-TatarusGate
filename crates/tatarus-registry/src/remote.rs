@@ -14,7 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    BackendName, DataZone, Namespace, ResourceUri, Sha256Digest, TrustTier, UnixMillis,
+    BackendName, DataZone, Namespace, ResourceUri, RevocationCheck, Sha256Digest, TrustTier,
+    UnixMillis,
 };
 
 use crate::backend::ToolEntry;
@@ -48,6 +49,8 @@ pub struct RemoteSaasMcpEntry {
     /// Trust tier granted by reviewers; must be Tier 2 or Tier 3 (`SUP-050`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trust_tier: Option<TrustTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revocation_check: Option<RevocationCheck>,
     /// Optional `rfc8785-jcs-v2` pin of the server's instruction block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_pin: Option<Pin>,
@@ -76,10 +79,26 @@ impl RemoteSaasMcpEntry {
             pinned_tls_spki_sha256: None,
             pinned_oauth_issuer: None,
             trust_tier: None,
+            revocation_check: None,
             instructions_pin: None,
             review: None,
             tools: Vec::new(),
         }
+    }
+
+    /// Records whether the hosted server checks the revocation list in order with its
+    /// commit.
+    #[must_use]
+    pub const fn with_revocation_check(mut self, check: RevocationCheck) -> Self {
+        self.revocation_check = Some(check);
+        self
+    }
+
+    /// Whether the hosted server checks the revocation list in order with its commit. An
+    /// entry that records nothing orders no check.
+    #[must_use]
+    pub fn revocation_check(&self) -> RevocationCheck {
+        RevocationCheck::from_recorded(self.revocation_check)
     }
 
     /// Sets the pinned TLS SPKI SHA-256 digest (`SUP-046`).
