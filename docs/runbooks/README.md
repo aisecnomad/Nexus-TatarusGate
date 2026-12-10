@@ -97,9 +97,13 @@ export OPERATOR=oncall:your-name                   # recorded as the owner of ea
 export SPIRE_NAMESPACE=spire-server                # the namespace the SPIRE server runs in
 export SPIRE_POD=spire-server-0                    # one SPIRE server pod
 spire() { kubectl exec --namespace "${SPIRE_NAMESPACE:?}" "${SPIRE_POD:?}" --container spire-server -- /opt/spire/bin/spire-server "$@"; }
-export PAGED_AT=2026-01-01T00:00:00Z               # when the page or alert fired, from the paging system
+export PAGED_AT=                                   # set: when the target's clock starts, in UTC, like 2026-12-10T09:58:00Z
 export EVIDENCE_DIR="$HOME/incident-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir "$EVIDENCE_DIR" && echo "$PAGED_AT" > "$EVIDENCE_DIR/paged-at"
+if [[ ${PAGED_AT:?set PAGED_AT} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [ "$(date -u -d "$PAGED_AT" +%s)" -le "$(date -u +%s)" ]; then
+  mkdir "$EVIDENCE_DIR" && echo "$PAGED_AT" > "$EVIDENCE_DIR/paged-at"
+else
+  echo "PAGED_AT must be a UTC time like 2026-12-10T09:58:00Z, and not in the future"
+fi
 for id in "$CLUSTER" "$OPERATOR"; do
   [[ $id =~ ^[A-Za-z0-9._:/-]{1,256}$ ]] || echo "the revocation authority refuses: $id"
 done
@@ -109,11 +113,14 @@ The values above are examples; use your deployment's. Give each runbook you
 run its own `EVIDENCE_DIR`: set it again and create it before you start
 another, even in the same shell. The `mkdir` has no `-p`, so it fails rather
 than share a directory, and one runbook cannot overwrite another's records.
-Every target is measured from `PAGED_AT`, the time in the paging system,
-not from when the first step ran. Where a decision rather than a page starts
-a runbook, as when the incident commander declares a region lost, `PAGED_AT`
-is the time of that decision. A runbook sets the variables of its own
-incident in the step that first needs them. `REVOCATION_CHECKPOINT` is
+A target is measured from the event its Target section names, not from
+when the first step ran. `PAGED_AT` holds the time of that event: the page
+or alert in the paging system, a report, an advisory, or a decision, as when
+the incident commander declares a region lost. Where the target starts at an
+event before anyone was paged, such as the loss of a database primary or a
+key's first failed renewal, `PAGED_AT` is still the page: the runbook
+records the earlier time in its first step and measures from it. A runbook
+sets the variables of its own incident in the step that first needs them. `REVOCATION_CHECKPOINT` is
 a copy of the head that the last incident or drill saved and stored away
 from the authority's host: fetch it from that store, not from the host
 itself, which a fault may have rolled back. A cluster that has never saved
