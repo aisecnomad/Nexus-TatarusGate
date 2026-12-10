@@ -80,7 +80,7 @@
 //!   produces for the same input (vectors in `tests/golden/`, regenerated with the Go program in
 //!   `interop/`).
 //! - **A real gRPC client.** `interop/` holds a `grpc-go` client that drives the live server over
-//!   mutual TLS with ten adversarial checks. It runs from a test that needs a Go toolchain:
+//!   mutual TLS with eleven adversarial checks. It runs from a test that needs a Go toolchain:
 //!   `cargo test -p tatarus-envoy-grpc --lib interop -- --ignored`.
 //! - **Stock Envoy 1.40.2.** The live tests in `path/tests/wire/envoy_live.rs` start the Envoy
 //!   executable whose SHA-256 the stock-Envoy rehearsal in `examples/envoy-baseline` pins

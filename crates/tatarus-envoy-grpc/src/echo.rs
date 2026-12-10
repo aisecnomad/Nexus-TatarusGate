@@ -483,4 +483,42 @@ mod tests {
             one.mint_at(1_000, &envoy(), 429, BODY)
         );
     }
+
+    #[test]
+    fn a_tag_over_the_same_fields_for_another_purpose_is_not_a_token() {
+        // The key is this server's alone today. The domain is what keeps a tag made over the same
+        // fields for some other use of it from passing for an echo, so a token is built here the
+        // way the server builds one, once with the domain and once without.
+        let echoes = echoes();
+        let holder = envoy();
+        let (id, instance) = holder.parts();
+        let (status, digest, expires) = (403_u16.to_be_bytes(), sha256(BODY), 11_000_u64);
+        let fields = |domain: &'static [u8]| {
+            let expires = expires.to_be_bytes();
+            let tag = hmac_sha256_fields(
+                &echoes.key,
+                &[
+                    domain,
+                    id.as_bytes(),
+                    instance.as_bytes(),
+                    &status,
+                    digest.as_bytes(),
+                    &expires,
+                ],
+            );
+            format!("{PREFIX}{}.{}", to_hex(&expires), to_hex(&tag))
+        };
+        let read = |text: &str| echoes.open_at(1_000, text).unwrap();
+        // The control: with the domain, it is the token the server would make.
+        assert!(echoes.verify_at(1_000, &read(&fields(DOMAIN)), &holder, 403, BODY));
+        // Without it, or under another, it is not.
+        assert!(!echoes.verify_at(1_000, &read(&fields(b"")), &holder, 403, BODY));
+        assert!(!echoes.verify_at(
+            1_000,
+            &read(&fields(b"tatarus-envoy-grpc/echo/v2")),
+            &holder,
+            403,
+            BODY
+        ));
+    }
 }
