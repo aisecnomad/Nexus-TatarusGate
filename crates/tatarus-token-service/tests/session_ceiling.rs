@@ -26,7 +26,7 @@ use tatarus_token_service::{
     ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
     IntrospectionReply, Introspector, IssuerName, MintError, MintedToken, NoAnswer, RenewalRequest,
     RevocationSet, RootMintRequest, SessionKey, SessionPolicy, SessionRefusal, SessionSweep,
-    Signals, TokenService, TreeEnding, TreeRevocationSink,
+    Signals, TokenService, TreeEnding, TreeRevocationSink, Withdrawn,
 };
 
 const IDP: &str = "https://idp.example.com";
@@ -612,4 +612,44 @@ fn an_edge_session_debugs_without_its_key_or_subject() {
     assert!(!text.contains("sid-secret-1"), "{text}");
     assert!(!text.contains("alice"), "{text}");
     assert!(text.contains("okta-prod"), "{text}");
+}
+
+#[test]
+fn a_root_taken_back_leaves_no_session_and_no_live_tree_behind() {
+    // A root whose record could not be written is taken back. The session it registered with its
+    // tree goes with it when no other tree holds it, and stays, with the other tree, when one does.
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let ends = T0.plus(HOUR);
+    let alice = edge_session("sid-alice", "alice");
+    let first = edge
+        .mint(edge.user_root("alice", 1, ends, Some(alice.clone())), T0)
+        .unwrap();
+    assert_eq!(edge.svc.store_size().sessions, 1);
+    assert!(edge.svc.next_session_check(T0).is_some());
+
+    assert_eq!(edge.svc.withdraw(&first, T0), Withdrawn::Root);
+    assert_eq!(edge.svc.store_size().sessions, 0);
+    assert_eq!(edge.svc.store_size().trees, 0);
+    // Nothing is left to poll, and the sweep has nothing to end for it.
+    assert_eq!(edge.svc.next_session_check(T0), None);
+
+    // Two trees under one session: taking one back leaves the session with the other.
+    let kept = edge
+        .mint(edge.user_root("alice", 2, ends, Some(alice.clone())), T0)
+        .unwrap();
+    let taken = edge
+        .mint(edge.user_root("alice", 3, ends, Some(alice)), T0)
+        .unwrap();
+    assert_eq!(edge.svc.store_size().sessions, 1);
+    assert_eq!(edge.svc.withdraw(&taken, T0), Withdrawn::Root);
+    assert_eq!(edge.svc.store_size().sessions, 1);
+    assert_eq!(edge.svc.store_size().trees, 1);
+    assert!(edge.svc.txn_record(&kept.claims.txn).is_some());
+
+    // The session still ends the tree that is left, which the provider ending it must do.
+    let provider = Provider::answering([Ok(inactive())]);
+    let swept = edge.sweep(&provider, T0.plus(Duration::from_secs(10 * 60)));
+    assert_eq!(swept.trees_ended, 1, "{swept:?}");
+    assert_eq!(edge.endings().len(), 1);
+    assert_eq!(edge.endings()[0].trees, vec![kept.claims.txn]);
 }

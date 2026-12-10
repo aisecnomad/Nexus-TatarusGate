@@ -201,4 +201,12 @@ async fn a_mint_that_overruns_the_deadline_before_its_record_starts_is_withheld(
         line.contains("the request deadline passed before the mint record could be written"),
         "{line}"
     );
+    // The mint was made, and nobody holds its token: the tree it opened is taken back with the
+    // pod bound to it, so the same pod opens one when the service is quick again.
+    assert!(
+        line.contains("the root and its tree were withdrawn"),
+        "{line}"
+    );
+    let (status, body) = mint(&world, 10).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 }

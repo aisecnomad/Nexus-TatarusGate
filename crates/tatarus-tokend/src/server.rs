@@ -64,7 +64,7 @@ use tatarus_token_service::{
     AuthFlow, Confirmation, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
     FederatedRootMintRequest, FeedError, FeedReport, ForwardedProof, IntentFeed, IssuerName,
     MintError, MintedToken, ProviderKind, RenewalRequest, RevocationSet, RootMintRequest,
-    SessionKey, TokenService,
+    SessionKey, TokenService, Withdrawn,
 };
 use tatarus_trust::TrustRoots;
 use tatarus_wal::wire::ReadResponse;
@@ -371,22 +371,58 @@ impl TokenEndpoint {
         // written is one for a token nobody holds. The future is dropped, not finished in the
         // background, so a slow log cannot make the process hold work for requests that are over.
         if Instant::now() >= deadline {
-            return with_detail(
-                refuse(Reason::RecordUnavailable, Stage::Dispatch, trace),
-                "the request deadline passed before the mint record could be written".to_owned(),
+            return self.withhold(
+                &minted,
+                Reason::RecordUnavailable,
+                "the request deadline passed before the mint record could be written",
+                trace,
             );
         }
         match tokio::time::timeout_at(deadline, self.log.record(&minted.token.mint_record)).await {
             Ok(Ok(())) => {}
-            Ok(Err(unavailable)) => return refuse(unavailable.reason(), Stage::Dispatch, trace),
+            Ok(Err(unavailable)) => {
+                return self.withhold(
+                    &minted,
+                    unavailable.reason(),
+                    "the mint record could not be written",
+                    trace,
+                );
+            }
             Err(_elapsed) => {
-                return with_detail(
-                    refuse(Reason::RecordUnavailable, Stage::Dispatch, trace),
-                    "the mint record was not acknowledged before the request deadline".to_owned(),
+                return self.withhold(
+                    &minted,
+                    Reason::RecordUnavailable,
+                    "the mint record was not acknowledged before the request deadline",
+                    trace,
                 );
             }
         }
         ok_response(&token_response(&minted.token, minted.at))
+    }
+
+    /// Refuses a request whose mint has no record behind it, after taking the mint back as far
+    /// as it can be taken back ([`TokenService::withdraw`]).
+    ///
+    /// The token is dropped here and nobody holds it. What the mint committed to the service is
+    /// the part that would stay: a root's tree and the pod bound to it would refuse that pod's
+    /// next root for as long as the process runs, and a renewal would refuse the renewal of the
+    /// token it replaced. An exchange is charged to its tree and stays so. What was done is in
+    /// the detail on the log line, with `why`, and not in the answer: the caller is told only
+    /// that the record is unavailable, and that it may ask again.
+    fn withhold(
+        &self,
+        minted: &Minted,
+        reason: Reason,
+        why: &str,
+        trace: Option<TraceId>,
+    ) -> Response<Full<Bytes>> {
+        let done = self
+            .with_service(|service| service.withdraw(&minted.token, self.clock.now()))
+            .map_or("the service lock is poisoned", Withdrawn::describe);
+        with_detail(
+            refuse(reason, Stage::Dispatch, trace),
+            format!("{why}; {done}"),
+        )
     }
 
     fn health(&self, trace: Option<TraceId>) -> Response<Full<Bytes>> {

@@ -730,6 +730,52 @@ pub struct MintedToken {
     pub claims: DelegationClaims,
     /// Ready-to-persist [`MintRecord`] for the Receipt WAL (`OBS-007`, `OBS-048`, `OBS-076`).
     pub mint_record: MintRecord,
+    /// What it would take to take the mint back ([`TokenService::withdraw`]).
+    takeback: Takeback,
+}
+
+/// What it takes to take a mint back, noted when the mint is made.
+#[derive(Clone)]
+enum Takeback {
+    /// An exchange charged its tree, and may have reserved against cumulative limits and marked
+    /// its operation as minted. Other mints of the tree may have been admitted against that
+    /// state since, so it is not taken back.
+    Exchange,
+    /// A root opened its tree. `pod` is the pod it bound to that tree and no other, if it did.
+    Root { pod: Option<(SpiffeId, PodUid)> },
+    /// A renewal replaced `replaced`.
+    Renewal { replaced: Jti },
+}
+
+/// What [`TokenService::withdraw`] took back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdrawn {
+    /// A root: its tree and the lineage record of its token are gone, and so is the binding of
+    /// a pod to that tree, so the pod may open another.
+    Root,
+    /// A renewal: its token's lineage record is gone, and the token it replaced may be renewed
+    /// again.
+    Renewal,
+    /// Nothing: an exchange has charged its tree, and may have reserved against a cumulative
+    /// limit and marked its operation as minted, and other mints may have been admitted
+    /// against that state since. It stands until its tree ends.
+    Charged,
+    /// Nothing: the service holds no such mint any more. Its tree ended and was dropped, it was
+    /// withdrawn already, or the tree holds more than the mint made.
+    NotHeld,
+}
+
+impl Withdrawn {
+    /// What was taken back, as fixed text for a log line.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Root => "the root and its tree were withdrawn",
+            Self::Renewal => "the renewal was withdrawn",
+            Self::Charged => "the exchange stays charged to its tree",
+            Self::NotHeld => "the service holds no such mint",
+        }
+    }
 }
 
 impl std::fmt::Debug for MintedToken {
@@ -1220,6 +1266,17 @@ impl TransactionalStore {
         self.lineages.insert(root, (lineage, meta));
     }
 
+    /// Drops one tree with the lineage records of its tokens. Reservations and the operations
+    /// that made them are not the tree's and stay, as they do when a tree ends.
+    fn drop_tree(&mut self, txn: &Txn) {
+        if let Some((_, _, record)) = self.trees.remove(txn) {
+            self.ends.remove(&(record.expires_at, txn.clone()));
+        }
+        for jti in self.tokens.remove(txn).unwrap_or_default() {
+            self.lineages.remove(&jti);
+        }
+    }
+
     /// Stores the lineage record of a token minted in `txn`.
     fn add_token(&mut self, txn: &Txn, jti: Jti, lineage: Lineage, meta: IssuedTokenMeta) {
         self.tokens
@@ -1631,7 +1688,9 @@ pub struct StoreSize {
     /// most [`MAX_INTENTS_ON_RECORD`].
     pub intents: usize,
     /// Pods bound to a tree or to a user. A binding is kept for the life of the process:
-    /// dropping one would let a pod that held one tree's state serve another.
+    /// dropping one would let a pod that held one tree's state serve another. The one
+    /// exception is a pod bound to a tree whose root was withdrawn
+    /// ([`TokenService::withdraw`]) before its token left the service, which held no state.
     pub pod_bindings: usize,
     /// Reservations against running totals that still count: each call under a cumulative
     /// limit reserves once under its user's total and once under its agent's, and a
@@ -1902,6 +1961,78 @@ impl TokenService {
         }
         self.prune_sessions(now);
         dropped.len()
+    }
+
+    /// Takes back a mint whose record could not be made durable, so that a token that was never
+    /// handed out leaves nothing behind that would refuse the next honest request.
+    ///
+    /// A token goes out only after its record is on the Receipt WAL. When the record cannot be
+    /// written the host refuses the request and drops the token, and the state the mint
+    /// committed stays unless it is taken back: a root's tree, with the pod it bound to it,
+    /// would refuse that pod's next root for the life of the process
+    /// ([`MintError::StateIsolationViolation`]), and a renewal would refuse the next renewal of
+    /// the token it replaced ([`MintError::TokenAlreadyRenewed`]).
+    ///
+    /// Only what can be taken back exactly is. A root and a renewal were secret until now, so no
+    /// other mint can have been built on them, and they are taken back whole. An exchange is not
+    /// ([`Withdrawn::Charged`]): it charged its tree, and may have reserved against a cumulative
+    /// limit and marked its operation as minted, and other mints may have been admitted against
+    /// that state since. That stands until the tree ends (`TD8`).
+    ///
+    /// `now` is the time of the call, for dropping a session left with no tree.
+    ///
+    /// The token must not have been handed to anyone. Withdrawing one that was removes its tree
+    /// from under its holder and frees a pod that has held the tree's state.
+    pub fn withdraw(&mut self, minted: &MintedToken, now: UnixMillis) -> Withdrawn {
+        let txn = &minted.claims.txn;
+        let jti = &minted.claims.jti;
+        match &minted.takeback {
+            Takeback::Exchange => Withdrawn::Charged,
+            Takeback::Root { pod } => {
+                // The tree of this root holds this token and no other: nothing was built on it.
+                // A tree that holds more is not what the mint made.
+                let only_this = self.store.tokens.get(txn).map(Vec::as_slice)
+                    == Some(std::slice::from_ref(jti));
+                if !only_this {
+                    return Withdrawn::NotHeld;
+                }
+                self.store.drop_tree(txn);
+                if let Some(key) = self.tree_sessions.remove(txn)
+                    && let Some(session) = self.sessions.get_mut(&key)
+                {
+                    session.end_tree(txn);
+                }
+                // Checked again here, so that this rule does not rest on the mint alone: only a
+                // pod bound to this tree is freed, and a pod bound to a user never is.
+                if let Some(key) = pod
+                    && self.pod_isolation.get(key) == Some(&PodBindingState::PerTxn(txn.clone()))
+                {
+                    self.pod_isolation.remove(key);
+                }
+                self.prune_sessions(now);
+                Withdrawn::Root
+            }
+            Takeback::Renewal { replaced } => {
+                let was_held = self.store.tokens.get_mut(txn).is_some_and(|tokens| {
+                    let before = tokens.len();
+                    tokens.retain(|token| token != jti);
+                    tokens.len() != before
+                });
+                if !was_held {
+                    return Withdrawn::NotHeld;
+                }
+                self.store.lineages.remove(jti);
+                if let Some((_, meta)) = self.store.lineages.get_mut(replaced) {
+                    meta.renewed = false;
+                }
+                // The tree's version stays where the renewal moved it: a version only moves
+                // forward, and a mint that read the tree meanwhile reads again.
+                if let Some((_, _, record)) = self.store.trees.get_mut(txn) {
+                    record.calls_minted = record.calls_minted.saturating_sub(1);
+                }
+                Withdrawn::Renewal
+            }
+        }
     }
 
     /// Configures the session rules of the identity provider named `issuer`: whether it
@@ -2761,7 +2892,16 @@ impl TokenService {
             self.sessions
                 .insert(session.identity().key.clone(), session);
         }
+        // A pod bound to this tree and no other can be set free again if the token is
+        // withdrawn: no other mint can have found the binding already there, because it would
+        // have been refused, and the token never left. A pod bound to a user is not: another
+        // mint for that user may since have found the binding there, been admitted by it, and
+        // handed out a token.
+        let mut bound_to_this_tree = None;
         if let Some((pod, state)) = pod_binding {
+            if matches!(state, PodBindingState::PerTxn(_)) {
+                bound_to_this_tree = Some(pod.clone());
+            }
             self.pod_isolation.insert(pod, state);
         }
         self.store.open_tree(tree, record, jti, lineage, meta);
@@ -2770,6 +2910,9 @@ impl TokenService {
             compact_jws,
             claims,
             mint_record,
+            takeback: Takeback::Root {
+                pod: bound_to_this_tree,
+            },
         })
     }
 
@@ -3580,6 +3723,7 @@ impl TokenService {
             compact_jws: issued.token,
             claims: issued.claims,
             mint_record,
+            takeback: Takeback::Exchange,
         })
     }
 
@@ -3845,6 +3989,7 @@ impl TokenService {
             compact_jws,
             claims,
             mint_record,
+            takeback: Takeback::Renewal { replaced: prev.jti },
         })
     }
 }
