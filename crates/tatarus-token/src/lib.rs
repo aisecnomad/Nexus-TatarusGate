@@ -67,11 +67,14 @@
 //! - **RS256.** The specification lets the Token Service also sign with RS256
 //!   for a backend that can verify nothing else. Only ES256 is built: [`sign`]
 //!   refuses any other key and [`IssuerKeys`] pins no other.
-//! - **Approvals at the mint.** No approval verifier exists yet, so a scope the
-//!   Registry marks destructive is refused, and so is a mint toward an external
-//!   sink for a tree that holds both untrusted content and sensitive data.
-//!   Both refusals carry [`Reason::ApprovalRequired`](tatarus_core::Reason).
-//!   The `approval` claim is never set.
+//! - **Approvals at the mint.** This crate carries an approval the Token
+//!   Service has verified ([`ExchangeContext::approval`]) into the `approval`
+//!   claim, and only with one does rule 11 issue a scope the Registry marks
+//!   destructive, or mint toward an external sink for a tree that holds both
+//!   untrusted content and sensitive data. Verifying the approvers' signatures
+//!   and redeeming the ticket are the Token Service's work, and it does not do
+//!   them yet, so nothing sets the field and both mints are refused with
+//!   [`Reason::ApprovalRequired`](tatarus_core::Reason).
 //! - **Linked roots** (exchange rule 10), renewal without a live parent token,
 //!   the root token the edge asks for, and the namespaces an enforcement point
 //!   may exchange for. Nothing here mints any of them.
