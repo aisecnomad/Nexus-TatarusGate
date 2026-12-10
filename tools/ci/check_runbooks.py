@@ -1485,6 +1485,7 @@ def check(root: Path) -> tuple[list[str], int]:
         for path in files:
             if path.name not in linked:
                 errors.append(f"{RUNBOOKS / INDEX}: does not link {path.name}")
+        errors.extend(f"{RUNBOOKS / INDEX}: {problem}" for problem in index_table_problems(text, rows))
         # The index holds commands too (how to reach the authority), which an
         # on-call engineer copies as readily as a runbook's.
         errors.extend(
@@ -1492,6 +1493,58 @@ def check(root: Path) -> tuple[list[str], int]:
         )
         errors.extend(f"{RUNBOOKS / INDEX}: {problem}" for problem in quoted_numbers(text, root))
     return errors, len(files)
+
+
+INDEX_COLUMNS = ["Runbook", "Owner", "Target"]
+INDEX_LINK = re.compile(r"\[([^\]]+)\]\(([^)#\s]+\.md)\)")
+
+
+def index_table_problems(text: str, rows: dict[str, dict[str, str]]) -> list[str]:
+    """Where the index's own table disagrees with the specification's.
+
+    The index repeats each runbook's owner and target in a table that an
+    on-call engineer reads first, so a drift there misstates who acts and by
+    when as surely as a drift in the runbook. An index with no such table has
+    nothing to drift.
+    """
+    lines = text.splitlines()
+    header: list[str] | None = None
+    listed: set[str] = set()
+    problems: list[str] = []
+    for line in lines:
+        if not line.startswith("|"):
+            if header is not None:
+                break
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if header is None:
+            if cells[: len(INDEX_COLUMNS)] != INDEX_COLUMNS:
+                continue
+            header = cells
+            continue
+        if all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+            continue
+        row = dict(zip(header, cells))
+        link = INDEX_LINK.fullmatch(row.get("Runbook", ""))
+        name = link.group(1) if link else row.get("Runbook", "")
+        spec = rows.get(name)
+        if spec is None:
+            problems.append(f"its table lists {name!r}, which is not a row of the specification's table")
+            continue
+        listed.add(name)
+        if link and link.group(2) != f"{slug(name)}.md":
+            problems.append(f"its table links {name!r} to {link.group(2)}, not {slug(name)}.md")
+        for column in INDEX_COLUMNS[1:]:
+            if normalise(row.get(column, "")) != normalise(spec[column]):
+                problems.append(
+                    f"its table gives {name!r} the {column.lower()} {row.get(column, '')!r}; "
+                    f"the specification says {spec[column]!r}"
+                )
+    if header is not None:
+        for name in rows:
+            if name not in listed:
+                problems.append(f"its table has no row for {name!r}")
+    return problems
 
 
 def main(argv: list[str]) -> int:

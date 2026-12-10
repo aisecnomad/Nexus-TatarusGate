@@ -11,10 +11,17 @@
 A pin mismatch
 
 A tool's definition, as its backend now serves it, no longer matches the
-digest pinned in the Registry: its description, input schema or name changed,
-a tool appeared that is not registered, or a registered one is missing. The
-pin check reports each as a finding (`DriftFinding` in
-`tatarus-dataplane-diff`), but nothing raises a finding to a person yet.
+digest pinned in the Registry. The digest covers the tool's name, title,
+description, input and output schemas, annotations and `_meta`, so a change
+to any of them is drift. The pin check reports each changed tool as a finding
+(`DriftFinding` in `tatarus-dataplane-diff`), and also a tool that is not
+registered, a registered one that is missing, and a malformed or duplicate
+definition, which includes one with a member outside those seven. A
+`BackendQuarantined` finding means the backend's review is overdue or
+missing, not that a tool changed. A changed instruction block fails the
+server's handshake instead (`InstructionsPinMismatch` in `tatarus-mcp`). The
+specification also pins prompt templates, which no code does yet. Nothing
+raises a finding to a person yet.
 
 ## Owner
 
@@ -27,20 +34,21 @@ specification's roles table (`OPS-Q5`).
 
 Triage within one working day
 
-From the finding to a recorded triage decision. The specification does not
-say whose working day (`OPS-Q9`); use the tool owner's.
+From `PAGED_AT`, when the finding reached the tool's owner or the security
+reviewer, to a recorded triage decision. The specification does not say
+whose working day (`OPS-Q9`); use the tool owner's.
 
 ## What stops while it runs
 
 Only the changed tool, which is hidden and denied
 
-The backend's other tools keep working. A tool description is an instruction
-to the model, so a changed description is treated as a possible attack until
-it is triaged.
+The backend's other tools keep working, unless the whole backend is stopped
+(steps 2 and 6). A tool description is an instruction to the model, so a
+changed description is treated as a possible attack until it is triaged.
 
 ## Steps
 
-1. Record the start.
+1. Record when work starts. The target runs from `PAGED_AT`.
 
    ```bash
    date -u +%Y-%m-%dT%H:%M:%SZ > "$EVIDENCE_DIR/started-at"
@@ -48,8 +56,21 @@ it is triaged.
 
 2. Not yet available: hiding and denying the changed tool at the gateway,
    which the pin check does on its own in the specification. No gateway runs
-   it yet. Instead, remove the tool from use through your deployment's route
-   configuration, with a second approver, until the triage decision. Do not
+   it yet. Instead, keep the tool out of use until the triage decision, with
+   a second approver. An MCP server takes every tool call at one endpoint, so
+   a route on host and path cannot remove one tool, and a rule on the
+   `Mcp-Name` header alone misses requests that leave it out, as clients of
+   revisions before 2026-07-28 do. Use a rule that denies the one tool by the
+   name in the request body if your gateway has one. The rule must parse the
+   body as JSON and compare `params.name` of a `tools/call` request: a match
+   on the raw bytes misses a name written with JSON escapes, such as
+   `delete` for `delete`. It must also refuse a body that does not
+   parse, a batch (a JSON array), and an object with a duplicate key, as
+   `tatarus-mcp` does, because each of those can carry a call the rule did
+   not read. Otherwise ask the backend's owner to remove the tool from the
+   server. If neither can be done
+   within the target, choose between leaving the tool reachable and stopping
+   the whole backend (step 6), and record the choice with both names. Do not
    kill the tool: a re-pinned tool must come back, and no command lifts a
    kill.
 
@@ -61,23 +82,44 @@ it is triaged.
 4. Manual: triage, within one working day, and record the decision with both
    names and the time. Expected change: re-pin it (step 5). Unexplained
    change: keep the tool out of use and ask the backend's owner why. Malicious
-   or repeated change: quarantine the backend (step 6).
+   or repeated change, or a change of the backend's identity or signature:
+   quarantine the backend (step 6).
 
 5. Not yet available: re-pinning with fresh evidence and a second approver
    (`tatarusctl registry submit` and `registry approve` are planned, not
    built). Instead, change the Registry entry through its own change process,
-   with the new digest, the evidence for the change, and a second approver.
+   with the approved definition, its new digest, the evidence for the change,
+   and a second approver. Not yet available: a command that computes the
+   digest. The specification gives that to CI, which signs it with the
+   AgentBOM, under the scheme `rfc8785-jcs-v2`; the AgentBOM compiler is not
+   built, and the Registry's pin code (`pin_tool_definition` in
+   `tatarus-registry`) is library code that no command runs. Do not compute
+   the digest by hand or with another implementation: the reference
+   gateway's `descriptor_pin`, for one, accepts a `null` description that the
+   Registry refuses. The Registry refuses to load a file whose pin is not the
+   digest of the definition stored beside it (`PinMismatch`), so a wrong
+   digest fails the change rather than pinning the wrong definition. Until
+   CI computes it, re-pinning waits for the Registry's owners to compute it
+   with the Registry's own code, and the tool stays out of use.
 
-6. Not yet available: quarantining the backend after repeated drift. No drift
-   counter exists, and the controller's backend quarantine is library code.
-   Instead, follow [Vulnerable component sweep](vulnerable-component-sweep.md)
-   from its step 3 to stop the backend at the platform.
+6. Not yet available: quarantining the backend after repeated drift, or after
+   a change of its identity or signature. No drift counter exists, and the
+   controller's backend quarantine is library code. Instead, stop the backend
+   at the platform as [Vulnerable component sweep](vulnerable-component-sweep.md)
+   does in its steps 3 to 6. First create `stop.tsv`, `stop-checks.tsv` and
+   `routes-removed.tsv` in `$EVIDENCE_DIR`, as its step 2 does, and write
+   one line of `stop.tsv` for each cluster this backend runs in: its name,
+   the `kubectl` context of that cluster, its namespace and its Deployment,
+   separated by tabs. For a backend you do not run, remove its routes as that
+   runbook's step 5 says. Restore the backend only as its step 8 says: two
+   people agree, and both names are recorded.
 
 ## Exit check
 
 The triage decision is recorded with both names, within one working day of
-the finding. The tool is either re-pinned and back in use, or still out of
-use with the reason recorded.
+`PAGED_AT`. The tool is either re-pinned and back in use, or still out of
+use with the reason recorded, or the backend is stopped, with both names and
+the reason.
 
 ## Drill record
 

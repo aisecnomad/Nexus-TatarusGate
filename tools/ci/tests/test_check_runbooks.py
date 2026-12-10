@@ -1188,6 +1188,53 @@ class TheIndex(Fixture):
         self.assertOneError("README.md: quotes 10,000 for MAX_ENTRIES")
 
 
+INDEX_TABLE = (
+    "| Runbook | Owner | Target | Requirements |\n"
+    "|---|---|---|---|\n"
+    "| [Node compromise](node-compromise.md) | Platform security on-call | Contained in 5 minutes | `OPS-048` |\n"
+    "| [Clock fault](clock-fault.md) | Platform on-call | Node drained in 5 minutes | `OPS-080` |\n"
+)
+
+
+class TheIndexTable(Fixture):
+    """The index's table repeats each row's owner and target, and must not drift from the specification."""
+
+    def test_a_table_that_matches_passes(self):
+        self.write("README.md", INDEX_TABLE)
+        self.assertEqual(self.errors(), [])
+
+    def test_a_cell_may_be_spaced_differently(self):
+        self.write("README.md", INDEX_TABLE.replace("| Node drained in 5 minutes |", "|  Node drained  in 5 minutes |"))
+        self.assertEqual(self.errors(), [])
+
+    def test_a_shortened_target_is_reported(self):
+        self.write("README.md", INDEX_TABLE.replace("Node drained in 5 minutes", "Drained in 5 minutes"))
+        self.assertOneError("README.md", "'Clock fault' the target 'Drained in 5 minutes'", "Node drained in 5 minutes")
+
+    def test_another_owner_is_reported(self):
+        self.write("README.md", INDEX_TABLE.replace("| Platform on-call |", "| Security operations |"))
+        self.assertOneError("README.md", "'Clock fault' the owner 'Security operations'")
+
+    def test_a_row_the_specification_lacks_is_reported(self):
+        self.write("README.md", INDEX_TABLE + "| [Clock drift](clock-fault.md) | Platform on-call | Soon | - |\n")
+        self.assertOneError("README.md", "'Clock drift', which is not a row")
+
+    def test_a_missing_row_is_reported(self):
+        table = "\n".join(line for line in INDEX_TABLE.splitlines() if "Node compromise" not in line)
+        self.write("README.md", table + "\n\n[Node compromise](node-compromise.md)\n")
+        self.assertOneError("README.md", "no row for 'Node compromise'")
+
+    def test_a_row_linking_another_file_is_reported(self):
+        self.write("README.md", INDEX_TABLE.replace("[Clock fault](clock-fault.md)", "[Clock fault](node-compromise.md)")
+                   + "\n[c](clock-fault.md)\n")
+        self.assertOneError("README.md", "links 'Clock fault' to node-compromise.md")
+
+    def test_an_index_with_no_such_table_has_nothing_to_compare(self):
+        self.write("README.md", "| Term | Meaning |\n|---|---|\n| Kill | A signed entry |\n\n"
+                                "- [Node compromise](node-compromise.md)\n- [Clock fault](clock-fault.md)\n")
+        self.assertEqual(self.errors(), [])
+
+
 class TheFences(Fixture):
     """Every reader of fenced blocks uses one rule, Markdown's."""
 

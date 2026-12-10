@@ -7,18 +7,18 @@ exit check (`OPS-045`, `OPS-082`).
 
 | Runbook | Owner | Target | Requirements |
 |---|---|---|---|
-| [Suspected compromise of an enforcement point](suspected-compromise-of-an-enforcement-point.md) | Platform security on-call | Contained in 5 minutes; state re-signed in 15 minutes per tenant | `OPS-048` to `OPS-052` |
+| [Suspected compromise of an enforcement point](suspected-compromise-of-an-enforcement-point.md) | Platform security on-call | Contained in 5 minutes: the node's SVID and audit key are revoked and the node is drained. State re-signed in 15 minutes per tenant | `OPS-048` to `OPS-052` |
 | [Tenant re-key](tenant-re-key.md) | Two key custodians and platform security | 1 hour | `OPS-053` to `OPS-055` |
 | [Emergency issuer re-key](emergency-issuer-re-key.md) | Two key custodians and the incident commander | 1 hour | `OPS-056`, `OPS-057` |
-| [Revocation partition](revocation-partition.md) | Platform on-call | A decision within 15 minutes | `OPS-058`, `OPS-059` |
-| [Key manager outage](key-manager-outage.md) | Platform on-call and a key custodian | Second region serving within 15 minutes | `OPS-060`, `OPS-061` |
+| [Revocation partition](revocation-partition.md) | Platform on-call | A decision within 15 minutes: repair, fail over, or ask two administrators for partition mode | `OPS-058`, `OPS-059` |
+| [Key manager outage](key-manager-outage.md) | Platform on-call and a key custodian | Service from the second region's replica within 15 minutes | `OPS-060`, `OPS-061` |
 | [Database failover](database-failover.md) | Automatic, then platform on-call | 60 seconds | `OPS-062`, `OPS-063` |
-| [Regional failover](regional-failover.md) | Incident commander | Traffic moved in 15 minutes; stores restored in 30 minutes | `OPS-064` to `OPS-066` |
+| [Regional failover](regional-failover.md) | Incident commander | Traffic moved within 15 minutes. Stores restored within 30 minutes | `OPS-064` to `OPS-066` |
 | [Approval flood](approval-flood.md) | Security operations with the rota lead | Source identified and quarantined in 10 minutes | `OPS-067`, `OPS-068` |
 | [Approver compromise or lost authenticator](approver-compromise-or-lost-authenticator.md) | Platform security on-call | Pending approvals voided in 5 minutes | `OPS-069`, `OPS-070` |
 | [Tool drift](tool-drift.md) | The tool's owner and a security reviewer | Triage within one working day | `OPS-071`, `OPS-072` |
-| [Vulnerable component sweep](vulnerable-component-sweep.md) | Supply-chain security | Affected backends listed and quarantined in 30 minutes | `OPS-073`, `OPS-074` |
-| [Release-pipeline compromise, upstream or own](release-pipeline-compromise-upstream-or-own.md) | Release engineering and platform security | Running fleet verified in 1 hour | `OPS-075` to `OPS-077` |
+| [Vulnerable component sweep](vulnerable-component-sweep.md) | Supply-chain security | Every affected backend listed and quarantined in 30 minutes | `OPS-073`, `OPS-074` |
+| [Release-pipeline compromise, upstream or own](release-pipeline-compromise-upstream-or-own.md) | Release engineering and platform security | Running fleet verified against known-good digests in 1 hour | `OPS-075` to `OPS-077` |
 | [Deep-path outage](deep-path-outage.md) | Platform on-call | Capacity restored or auditor swapped in 30 minutes | `OPS-078`, `OPS-079` |
 | [Clock fault](clock-fault.md) | Platform on-call | Node drained in 5 minutes | `OPS-080`, `OPS-081` |
 
