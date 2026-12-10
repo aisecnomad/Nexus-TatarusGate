@@ -166,21 +166,94 @@ impl FrameError {
     }
 }
 
+/// Splits the bytes of a gRPC body into messages.
+///
+/// The limit is on each message. An HTTP/2 DATA frame may hold several
+/// whole messages and the start of another, so what one frame adds says
+/// nothing about any one message. Every prefix is checked against the limit
+/// as soon as its five bytes arrive, wherever it is in the frame. The buffer
+/// therefore holds at most the whole messages of the frame just added and one
+/// incomplete message within the limit: a peer that never finishes a message
+/// cannot grow it past one message, a prefix and one frame.
+#[derive(Debug)]
+struct Deframer {
+    buffer: BytesMut,
+    limits: GrpcLimits,
+}
+
+impl Deframer {
+    fn new(limits: GrpcLimits) -> Self {
+        Self {
+            buffer: BytesMut::new(),
+            limits,
+        }
+    }
+
+    /// Adds the bytes of one DATA frame.
+    fn push(&mut self, data: &[u8]) -> Result<(), FrameError> {
+        self.buffer.put_slice(data);
+        let mut rest: &[u8] = &self.buffer;
+        while let Some(prefix) = rest.get(..PREFIX_LEN) {
+            let len = self.claim(prefix)?;
+            // `len` is within the limit, so the sum does not overflow.
+            match rest.get(len.saturating_add(PREFIX_LEN)..) {
+                Some(after) => rest = after,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// The length a prefix claims, when it is within the limit.
+    fn claim(&self, prefix: &[u8]) -> Result<usize, FrameError> {
+        let claimed = prefix
+            .get(1..PREFIX_LEN)
+            .and_then(|len| <[u8; 4]>::try_from(len).ok())
+            .map_or(0, u32::from_be_bytes);
+        match usize::try_from(claimed) {
+            Ok(len) if len <= self.limits.max_message_bytes => Ok(len),
+            _ => Err(FrameError::TooLarge {
+                claimed,
+                limit: self.limits.max_message_bytes,
+            }),
+        }
+    }
+
+    /// The next whole message, or `None` until all of it has arrived.
+    fn take(&mut self) -> Result<Option<Bytes>, FrameError> {
+        let Some(prefix) = self.buffer.get(..PREFIX_LEN) else {
+            return Ok(None);
+        };
+        if prefix.first().copied().unwrap_or(0) != 0 {
+            return Err(FrameError::Compressed);
+        }
+        let len = self.claim(prefix)?;
+        if self.buffer.len() < len.saturating_add(PREFIX_LEN) {
+            return Ok(None);
+        }
+        self.buffer.advance(PREFIX_LEN);
+        Ok(Some(self.buffer.split_to(len).freeze()))
+    }
+
+    fn len(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
 /// Reads length-prefixed messages from a request body.
 pub struct MessageReader {
     body: Incoming,
-    buffer: BytesMut,
+    messages: Deframer,
     ended: bool,
-    limits: GrpcLimits,
     trailers: Option<HeaderMap>,
 }
 
 impl fmt::Debug for MessageReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MessageReader")
-            .field("buffered", &self.buffer.len())
+            .field("buffered", &self.messages.len())
             .field("ended", &self.ended)
-            .field("limits", &self.limits)
+            .field("limits", &self.messages.limits)
             .finish_non_exhaustive()
     }
 }
@@ -191,9 +264,8 @@ impl MessageReader {
     pub fn new(body: Incoming, limits: GrpcLimits) -> Self {
         Self {
             body,
-            buffer: BytesMut::new(),
+            messages: Deframer::new(limits),
             ended: false,
-            limits,
             trailers: None,
         }
     }
@@ -219,11 +291,11 @@ impl MessageReader {
 
     async fn next_payload(&mut self) -> Result<Option<Bytes>, FrameError> {
         loop {
-            if let Some(payload) = self.take_payload()? {
+            if let Some(payload) = self.messages.take()? {
                 return Ok(Some(payload));
             }
             if self.ended {
-                return if self.buffer.is_empty() {
+                return if self.messages.len() == 0 {
                     Ok(None)
                 } else {
                     Err(FrameError::Truncated)
@@ -238,56 +310,13 @@ impl MessageReader {
                         self.trailers = Some(trailers.clone());
                     }
                     if let Ok(data) = frame {
-                        // The limit bounds what is buffered, not only what
-                        // a complete prefix claims: a peer that never
-                        // completes a message cannot grow the buffer past
-                        // one message and a prefix.
-                        let would_hold = self.buffer.len().saturating_add(data.len());
-                        if would_hold > self.limits.max_message_bytes.saturating_add(PREFIX_LEN) {
-                            return Err(FrameError::TooLarge {
-                                claimed: u32::try_from(would_hold).unwrap_or(u32::MAX),
-                                limit: self.limits.max_message_bytes,
-                            });
-                        }
-                        self.buffer.put(data);
+                        self.messages.push(&data)?;
                     }
                 }
                 Some(Err(error)) => return Err(FrameError::Body(error)),
                 None => self.ended = true,
             }
         }
-    }
-
-    fn take_payload(&mut self) -> Result<Option<Bytes>, FrameError> {
-        if self.buffer.len() < PREFIX_LEN {
-            return Ok(None);
-        }
-        let Some(prefix) = self.buffer.get(..PREFIX_LEN) else {
-            return Ok(None);
-        };
-        let compressed = prefix.first().copied().unwrap_or(0) != 0;
-        if compressed {
-            return Err(FrameError::Compressed);
-        }
-        let claimed = prefix.get(1..).map_or(0, |len| (&*len).get_u32());
-        let len = usize::try_from(claimed).unwrap_or(usize::MAX);
-        if len > self.limits.max_message_bytes {
-            return Err(FrameError::TooLarge {
-                claimed,
-                limit: self.limits.max_message_bytes,
-            });
-        }
-        let Some(total) = len.checked_add(PREFIX_LEN) else {
-            return Err(FrameError::TooLarge {
-                claimed,
-                limit: self.limits.max_message_bytes,
-            });
-        };
-        if self.buffer.len() < total {
-            return Ok(None);
-        }
-        self.buffer.advance(PREFIX_LEN);
-        Ok(Some(self.buffer.split_to(len).freeze()))
     }
 }
 
@@ -518,6 +547,111 @@ mod tests {
         let len = framed.get(1..5).map_or(0, |len| (&*len).get_u32());
         assert_eq!(usize::try_from(len).unwrap_or(0), message.encoded_len());
         assert_eq!(framed.len(), PREFIX_LEN + message.encoded_len());
+    }
+
+    fn framed(flag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![flag];
+        out.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(0).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn deframer(max_message_bytes: usize) -> Deframer {
+        Deframer::new(GrpcLimits { max_message_bytes })
+    }
+
+    #[test]
+    fn whole_messages_in_one_frame_are_taken_one_by_one() {
+        let mut messages = deframer(10);
+        let mut frame = framed(0, b"12345678");
+        frame.extend_from_slice(&framed(0, b"abcdefgh"));
+        frame.extend_from_slice(&framed(0, b""));
+        // 31 bytes: more than one message and its prefix, and allowed.
+        assert!(messages.push(&frame).is_ok());
+        assert_eq!(
+            messages.take().ok().flatten().as_deref(),
+            Some(&b"12345678"[..])
+        );
+        assert_eq!(
+            messages.take().ok().flatten().as_deref(),
+            Some(&b"abcdefgh"[..])
+        );
+        assert_eq!(messages.take().ok().flatten().as_deref(), Some(&b""[..]));
+        assert!(matches!(messages.take(), Ok(None)));
+        assert_eq!(messages.len(), 0);
+    }
+
+    #[test]
+    fn a_message_split_across_frames_is_taken_once_whole() {
+        let mut messages = deframer(10);
+        let whole = framed(0, b"0123456789");
+        let (first, second) = whole.split_at(3);
+        assert!(messages.push(first).is_ok());
+        assert!(matches!(messages.take(), Ok(None)), "a part of a prefix");
+        let (second, third) = second.split_at(5);
+        assert!(messages.push(second).is_ok());
+        assert!(matches!(messages.take(), Ok(None)), "a part of the message");
+        assert!(messages.push(third).is_ok());
+        assert_eq!(
+            messages.take().ok().flatten().as_deref(),
+            Some(&b"0123456789"[..])
+        );
+    }
+
+    #[test]
+    fn a_claim_over_the_limit_is_refused_wherever_it_arrives() {
+        // After a whole message in the same frame.
+        let mut messages = deframer(10);
+        let mut frame = framed(0, b"12345678");
+        frame.extend_from_slice(&[0, 0, 0, 0, 11]);
+        assert!(matches!(
+            messages.push(&frame),
+            Err(FrameError::TooLarge {
+                claimed: 11,
+                limit: 10
+            })
+        ));
+
+        // A prefix that a later frame completes.
+        let mut messages = deframer(10);
+        let mut frame = framed(0, b"12345678");
+        frame.extend_from_slice(&[0, 0]);
+        assert!(messages.push(&frame).is_ok());
+        assert!(matches!(
+            messages.push(&[0xff, 0xff, 0xff]),
+            Err(FrameError::TooLarge { .. })
+        ));
+
+        // A message of exactly the limit is whole and within it.
+        let mut messages = deframer(10);
+        assert!(messages.push(&framed(0, b"0123456789")).is_ok());
+        assert!(matches!(messages.take(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn what_is_held_is_one_incomplete_message_within_the_limit() {
+        let mut messages = deframer(10);
+        let whole = framed(0, b"0123456789");
+        let (all_but_one, last) = whole.split_at(whole.len() - 1);
+        assert!(messages.push(all_but_one).is_ok());
+        assert!(matches!(messages.take(), Ok(None)));
+        assert_eq!(messages.len(), 10 + PREFIX_LEN - 1);
+        assert!(messages.push(last).is_ok());
+        assert!(matches!(messages.take(), Ok(Some(_))));
+        assert_eq!(messages.len(), 0);
+    }
+
+    #[test]
+    fn a_compressed_message_is_refused_when_it_is_reached() {
+        let mut messages = deframer(10);
+        let mut frame = framed(0, b"plain");
+        frame.extend_from_slice(&framed(1, b"zipped"));
+        assert!(messages.push(&frame).is_ok());
+        assert_eq!(
+            messages.take().ok().flatten().as_deref(),
+            Some(&b"plain"[..])
+        );
+        assert!(matches!(messages.take(), Err(FrameError::Compressed)));
     }
 
     #[test]
