@@ -130,12 +130,28 @@ Calls in flight have an unknown outcome until resolved from receipts.
    ```
 
    On the verified path, list the lost cluster's records that earlier
-   incidents kept from after the copy's head:
+   incidents kept from after the copy's head. `EARLIER_INCIDENTS` is a
+   directory holding a copy of each earlier incident's evidence directory.
+   Each line of `after-copy.tsv` gives a record's sequence, the same reason
+   column as `retained.tsv`, then its tenant, kind, value and reason code.
+   The block prints `NOT LISTED` and writes no list when the copy was not
+   verified or no `kills.jsonl` is found; when no earlier incident kept one,
+   there is nothing to add, so record that. `awk 1` ends each file's last
+   line, so a file cut off mid-line cannot join the first record of the
+   next. The block's last line prints each line of those files that is not
+   a whole record: such a line was not read, so check it by hand.
 
    ```bash
-   jq -r --arg cluster "$LOST_CLUSTER" --argjson head "$(jq '.head.sequence' "$(dirname "${RETAINED_KILLS:?}")/verified.json")" \
-     'select(.body.stream == $cluster and .body.sequence > $head) | [.body.sequence, .body.payload.selector.tenant, (.body.payload.selector.kind | gsub("_"; "-")), .body.payload.selector.value, .body.payload.reason_code] | @tsv' \
-     /path/to/earlier-incidents/*/kills.jsonl | sort -u > "$EVIDENCE_DIR/after-copy.tsv"
+   export EARLIER_INCIDENTS=/path/to/earlier-incidents   # a copy of each earlier incident's evidence directory
+   rm -f "${EVIDENCE_DIR:?}/after-copy.tsv"
+   EARLIER=("${EARLIER_INCIDENTS:?}"/*/kills.jsonl)
+   HEAD_SEQ=$(jq -e '.head.sequence' "$(dirname "${RETAINED_KILLS:?}")/verified.json") && [ -f "${EARLIER[0]}" ] \
+     && awk 1 "${EARLIER[@]}" > "$EVIDENCE_DIR/after-copy.lines" \
+     && jq -R -r --arg cluster "${LOST_CLUSTER:?}" --argjson head "$HEAD_SEQ" 'fromjson? | select(.body.domain == "nexus-tatarusgate/revocation-entry/v1" and .body.stream == $cluster and .body.sequence > $head) | (if .body.payload.selector.kind == "transaction" then "transaction" elif .body.payload.session_cutoff_unix_ms != null then "session-cutoff" else "reissue" end) as $why | [.body.sequence, $why, .body.payload.selector.tenant, (.body.payload.selector.kind | gsub("_"; "-")), .body.payload.selector.value, .body.payload.reason_code] | @tsv' \
+       "$EVIDENCE_DIR/after-copy.lines" > "$EVIDENCE_DIR/after-copy.raw" \
+     && sort -u "$EVIDENCE_DIR/after-copy.raw" > "$EVIDENCE_DIR/after-copy.tsv"
+   wc -l "$EVIDENCE_DIR/after-copy.tsv" || echo "NOT LISTED: no verified copy, or no kills.jsonl under $EARLIER_INCIDENTS"
+   grep -H -n -v -x '{.*}' "${EARLIER[@]}"
    ```
 
    Manual: the incident commander reviews these lists before going on,
@@ -145,9 +161,10 @@ Calls in flight have an unknown outcome until resolved from receipts.
    whose origin is `automated` came from an identity-provider event or
    another automatic source, not from a person: re-issued, it becomes an
    operator kill, so check it against its source first. A line of
-   `after-copy.tsv` is unverified: add its tenant, kind, value and reason to
-   `reissue.tsv`, tab-separated, only if its incident's record accounts for
-   it. Not yet
+   `after-copy.tsv` is unverified. For a `reissue` line, add its last four
+   columns, tab-separated, to `reissue.tsv` only if its incident's record
+   accounts for it; leave a `transaction` line out, and treat a
+   `session-cutoff` line as the next sentences say. Not yet
    available: re-issuing a session cutoff. Instead, for each
    `session-cutoff` line, end that user's sessions at the identity provider
    by its own procedure, and record the time.
