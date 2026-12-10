@@ -3746,6 +3746,42 @@ evidence:
     stream reset frames on the wire.
 
     '
+- requirement: MEM-036
+  covers: partial
+  tests:
+  - tatarus-memory::guard::tenant_domain_and_personal_scope_are_checked_before_storage
+  shows: Cross-tenant, cross-domain and different-subject calls reach neither read nor write. The owning subject can read the original entry.
+  not_shown: Enforcement over a deployed framework adapter or memory server.
+- requirement: MEM-041
+  covers: partial
+  tests:
+  - tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint
+  shows: A session with unverified taint is refused a curated write. It may write the same text to the authorized scratchpad.
+  not_shown: Authoritative taint leases held through a live provider write.
+- requirement: MEM-044
+  covers: partial
+  tests:
+  - tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint
+  shows: Scratchpad reads call the taint port before exposing spotlighted Zone 3 text. An unavailable taint port withholds the text.
+  not_shown: A committed taint update read back from a deployed Token Service.
+- requirement: MEM-048
+  covers: partial
+  tests:
+  - tatarus-memory::guard::team_membership_allows_scratch_access_without_direct_curated_writes
+  shows: Owning group membership cannot authorize a direct curated write. A member can write the scratchpad and a nonmember cannot read it.
+  not_shown: An independently approved promotion and receipt in a deployed service.
+- requirement: MEM-062
+  covers: partial
+  tests:
+  - tatarus-memory::guard::automatic_reads_do_not_reingest_a_trees_own_output
+  shows: Automatic retrieval hides agent output written by the current tree and allows the same authorized entry in a different tree.
+  not_shown: Invocation by a framework's automatic retriever.
+- requirement: MEM-075
+  covers: partial
+  tests:
+  - tatarus-memory::guard::search_drops_altered_and_wrong_store_chunks_and_labels_the_remainder
+  shows: The guard drops an altered stored value and a missing cross-store entry. The remaining scratchpad record labels the result Zone 3.
+  not_shown: An MCP or vector store response mapped to exact entry IDs on the wire.
 - requirement: SUP-022
   covers: partial
   tests:
@@ -3765,6 +3801,12 @@ evidence:
     holds for different content only.
 
     '
+- requirement: SUP-037
+  covers: partial
+  tests:
+  - tatarus-governance::contracts::compiled_workloads_bind_the_exact_identity_and_image
+  shows: A reviewed inventory binds the exact identity and image. A pinned builder signature over the wrong source repository is refused.
+  not_shown: Image admission through a deployed controller using Sigstore and independently issued provenance.
 - requirement: SUP-056
   covers: partial
   tests:
@@ -3794,6 +3836,24 @@ evidence:
     the pinned host as SNI is a documented duty on `ApprovedEgressRequest`, not shown.
 
     '
+- requirement: SUP-084
+  covers: partial
+  tests:
+  - tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities
+  shows: A candidate named in a validly signed report receives no hold without an independent mesh observation.
+  not_shown: A fresh SPIRE observation consumed by a deployed findings API.
+- requirement: SUP-090
+  covers: partial
+  tests:
+  - tatarus-governance::contracts::signed_shadow_scan_contract_uses_the_controller_mesh_as_its_authority
+  shows: The incomplete fixture freezes promotions and yields zero holds when the report signature and scope verify.
+  not_shown: HTTP intake and an independent read of the deployed hold and revocation state.
+- requirement: SUP-092
+  covers: partial
+  tests:
+  - tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities
+  shows: The first report can produce at most three holds. A later report remains subject to the hourly limit.
+  not_shown: Hold enforcement with a durable scope budget shared by replicas of the deployed findings service.
 - requirement: SUP-108
   covers: partial
   tests:

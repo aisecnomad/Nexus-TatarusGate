@@ -1,0 +1,31 @@
+[package]
+name = "tatarus-governance"
+description = "Verified AgentBOM admission evidence and bounded discovery response for Nexus TatarusGate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tatarus-devpki.workspace = true
+tatarus-net.workspace = true
+tempfile.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
