@@ -199,12 +199,14 @@ impl<P> Stopped<P> {
 
     /// Takes what [`Stopped::closed`] shows, leaving `None`.
     ///
-    /// An outcome that no quorum acknowledged is
-    /// [`OutcomeRecord::Unrecorded`], and the signed record inside it is the
+    /// An outcome that is not durable is [`OutcomeRecord::Unrecorded`].
+    /// When no quorum acknowledged it, the signed record inside it is the
     /// only copy. Take it before [`Stopped::into_outcome`], which drops what
     /// is left, so that it can be retried with
     /// [`DispatchRecorder::retry`](tatarus_dispatch_record::DispatchRecorder::retry)
-    /// while the refusal is returned to Envoy.
+    /// while the refusal is returned to Envoy. When the node key would not
+    /// sign it there is nothing to retry (`is_retryable()` is false), and
+    /// reconciliation reports the intent.
     pub const fn take_closed(&mut self) -> Option<OutcomeRecord> {
         self.closed.take()
     }

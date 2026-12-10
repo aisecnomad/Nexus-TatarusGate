@@ -111,10 +111,12 @@ impl AnsweredCall {
     /// recorded as withheld whenever gate 8 did not deliver it, so a
     /// committed action whose response was withheld is recorded as both.
     ///
-    /// The response is handed back even when the outcome found no quorum:
+    /// The response is handed back even when the outcome is not durable:
     /// the backend has already acted, and keeping its answer from the caller
-    /// would not undo that. [`Ended::record`] then holds the signed outcome
-    /// to retry, and until it is durable reconciliation reports the intent.
+    /// would not undo that. [`Ended::record`] is then
+    /// [`OutcomeRecord::Unrecorded`], and until an outcome is durable
+    /// reconciliation reports the intent. See [`Ended::into_parts`] for what
+    /// can and cannot be retried.
     pub async fn record<R>(
         self,
         backend: BackendResult,
@@ -156,10 +158,19 @@ impl<T> Ended<T> {
         &self.record
     }
 
-    /// The result and the outcome record. An
-    /// [`OutcomeRecord::Unrecorded`] holds the only copy of the signed
-    /// outcome: retry it with
-    /// [`DispatchRecorder::retry`](tatarus_dispatch_record::DispatchRecorder::retry).
+    /// The result and the outcome record.
+    ///
+    /// An [`OutcomeRecord::Unrecorded`] is not always something to retry.
+    /// Read its `cause()` or `is_retryable()` first:
+    ///
+    /// - When no quorum acknowledged it, it holds the only copy of the
+    ///   signed outcome. Retry it with
+    ///   [`DispatchRecorder::retry`](tatarus_dispatch_record::DispatchRecorder::retry).
+    /// - When the node key would not sign it (the key went out of force
+    ///   while the call was open, for example), nothing was signed and a
+    ///   retry returns `NotSigned`. Nothing on this node can close the
+    ///   intent: reconciliation reports it after the call's deadline, and a
+    ///   person resolves it.
     pub fn into_parts(self) -> (T, OutcomeRecord) {
         (self.value, self.record)
     }

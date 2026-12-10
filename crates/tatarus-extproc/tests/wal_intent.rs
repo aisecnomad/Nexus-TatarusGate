@@ -21,7 +21,7 @@ use tatarus_core::{
 };
 use tatarus_dispatch_record::{
     BackendOutcome, BackendResult, DispatchRecorder, IntentFacts, OutcomeRecord, RecordPolicy,
-    RecorderConfig,
+    RecorderConfig, RetryError, UnrecordedCause,
 };
 use tatarus_envoy::config::ProcessingMode;
 use tatarus_envoy::{
@@ -306,6 +306,7 @@ struct Rig {
     pki: Pki,
     replicas: Arc<Replicas>,
     recorder: DispatchRecorder,
+    clock: Arc<ManualClock>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -322,10 +323,11 @@ fn rig_with(
     let pki = Pki::new(custody);
     let node = pki.node(&engine());
     let replicas = Replicas::new(modes);
+    let clock = Arc::new(ManualClock::new(NOW));
     let recorder = DispatchRecorder::new(
         replicas.client(2, wal_deadline),
         pki.signer(&node),
-        Arc::new(ManualClock::new(NOW)),
+        clock.clone(),
         config,
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -337,6 +339,7 @@ fn rig_with(
         pki,
         replicas,
         recorder,
+        clock,
         runtime,
     }
 }
@@ -982,6 +985,45 @@ fn a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry
         "{:?}",
         findings(&rig)
     );
+}
+
+#[test]
+fn an_outcome_the_node_key_will_not_sign_is_reported_and_is_not_retryable() {
+    let rig = rig(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS);
+    let answered = forwarded(&rig).answered();
+    // The node's certificate runs for nine hours. The call is still open
+    // when it ends, so nothing on this node can sign the outcome.
+    rig.clock.advance(HOUR.saturating_mul(10));
+    let reply = engine_says(
+        &answered,
+        ResponseAnswer::Release(BACKEND_RESPONSE.to_vec()),
+    );
+    let ended = rig.runtime.block_on(answered.record(committed(), reply));
+    let (response, record) = ended.into_parts();
+
+    // The backend acted, so its answer is still delivered.
+    assert!(
+        matches!(response, ExtProcResponseOutcome::Deliver(_)),
+        "{response:?}"
+    );
+
+    // There is no signed outcome to send, now or later.
+    let OutcomeRecord::Unrecorded(pending) = record else {
+        panic!("an outcome was recorded under a key not in force: {record:?}");
+    };
+    assert!(
+        matches!(pending.cause(), UnrecordedCause::Signing(_)),
+        "{:?}",
+        pending.cause()
+    );
+    assert!(!pending.is_retryable());
+    assert!(matches!(
+        rig.runtime.block_on(rig.recorder.retry(&pending)),
+        Err(RetryError::NotSigned)
+    ));
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert!(sorted.outcomes.is_empty(), "only the intent was written");
 }
 
 #[test]
