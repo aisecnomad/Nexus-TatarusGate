@@ -506,6 +506,13 @@ impl BackendEntry {
         self
     }
 
+    /// Removes the signed commitment, returning the entry to its pre-review state.
+    #[must_use]
+    pub fn without_commit_authorization(mut self) -> Self {
+        self.commit_authorization = None;
+        self
+    }
+
     /// The signed commitment, if one was reviewed. Callers must also compare its
     /// image, review deadline, and ordered revocation check before relying on it.
     #[must_use]

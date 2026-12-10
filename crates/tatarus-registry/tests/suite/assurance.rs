@@ -34,16 +34,7 @@ fn reversal_proof(file: &mut tatarus_registry::RegistryFile) -> UndoEvidence {
 }
 
 fn fully_reviewed() -> tatarus_registry::RegistryFile {
-    let mut file = valid_file();
-    let backend = backend_mut(&mut file, "ledger");
-    backend.image_repository = Some(ImageRepository::parse("ghcr.io/aisecnomad/ledger").unwrap());
-    backend.image_digest = Some(proof().image_digest);
-    backend.review = Some(ReviewPolicy::new(
-        person("person:owner-1"),
-        proof().review_due_at,
-    ));
-    *backend = backend.clone().with_commit_authorization(proof());
-    file
+    valid_file()
 }
 
 fn decision(file: &tatarus_registry::RegistryFile, name: &str) -> Result<(), AssuranceDeny> {
@@ -54,7 +45,12 @@ fn decision(file: &tatarus_registry::RegistryFile, name: &str) -> Result<(), Ass
 
 #[test]
 fn missing_profile_is_highest_and_missing_commitment_denies_only_irreversible_calls() {
-    let file = valid_file();
+    let mut file = valid_file();
+    let backend = backend_mut(&mut file, "ledger");
+    *backend = backend.clone().without_commit_authorization();
+    backend.image_repository = None;
+    backend.image_digest = None;
+    backend.review = None;
     assert_eq!(
         file.routes[0].assurance_profile(),
         AssuranceProfile::Highest
@@ -76,6 +72,11 @@ fn missing_profile_is_highest_and_missing_commitment_denies_only_irreversible_ca
 #[test]
 fn next_release_validation_reports_and_refuses_unmigrated_grants() {
     let mut file = valid_file();
+    let backend = backend_mut(&mut file, "ledger");
+    *backend = backend.clone().without_commit_authorization();
+    backend.image_repository = None;
+    backend.image_digest = None;
+    backend.review = None;
     assert_eq!(validate(&file), Ok(()));
     assert_eq!(
         validate_assurance_migration(&file, T0),
@@ -206,6 +207,7 @@ fn additive_external_sink_is_irreversible_even_with_an_undo_tool() {
     );
     let note = tool_mut(&mut file, "ledger", "add_note");
     note.undo_tool = Some(tool_name("undo_note"));
+    note.backend_enforces_preview_digest = false;
     assert_eq!(
         decision(&file, "add_note"),
         Err(AssuranceDeny::VersionNotChecked)
@@ -233,6 +235,7 @@ fn stale_undo_evidence_cannot_make_an_additive_tool_reversible() {
     );
     let note = tool_mut(&mut file, "ledger", "add_note");
     note.undo_tool = Some(tool_name("undo_note"));
+    note.backend_enforces_preview_digest = false;
     let mut evidence = reversal_proof(&mut file);
     evidence.image_digest = Sha256Digest::from_bytes([0xE5; 32]);
     tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(evidence);
@@ -251,7 +254,9 @@ fn reversal_report_must_bind_both_approved_tool_definitions() {
                 .with_effect(Effect::Destructive)
                 .with_action_classes(vec![ActionClass::InternalRecord]),
         );
-        tool_mut(&mut file, "ledger", "add_note").undo_tool = Some(tool_name("undo_note"));
+        let note = tool_mut(&mut file, "ledger", "add_note");
+        note.undo_tool = Some(tool_name("undo_note"));
+        note.backend_enforces_preview_digest = false;
         let mut evidence = reversal_proof(&mut file);
         if change_forward {
             evidence.forward_pin.digest = Sha256Digest::from_bytes([0xE5; 32]);
