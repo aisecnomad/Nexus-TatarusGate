@@ -1333,7 +1333,9 @@ impl TokenService {
     ///
     /// **What does not.** An exchange that names no operation reads no intent, and neither
     /// does `renew`, which refuses a token minted for an operation. The intent's approval
-    /// digest is not read: no token minted through [`TokenService`] carries an approval. No
+    /// digest is held with the intent and must be absent: the service verifies no approval
+    /// yet, so no token it mints carries one, and an intent written under an approval is
+    /// refused with [`CoreMintError::IntentMismatch`] rather than minted for without it. No
     /// mint through [`TokenService`] is under cumulative limits yet: its entry catalog
     /// carries none, so no running total is reserved against the intent.
     ///
@@ -1401,6 +1403,7 @@ impl TokenService {
                 request: statement.request_digest,
                 high_impact: statement.high_impact,
                 call_deadline: statement.call_deadline,
+                approval: statement.approval_h,
             },
             backend: statement.backend.clone(),
             tool: statement.tool.clone(),
@@ -2151,6 +2154,10 @@ impl TokenService {
                         time_left >= MIN_TIME_BEFORE_CALL_DEADLINE,
                         IntentField::Deadline,
                     ),
+                    // The intent must name the approval the service verified, and the service
+                    // verifies none yet: an intent written under one names an approval this
+                    // token would not carry, so the call is not minted for.
+                    (intent.approval.is_none(), IntentField::Approval),
                 ];
                 if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
                     return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
@@ -2178,6 +2185,10 @@ impl TokenService {
             target: Some(&core_target),
             taint: TaintView::Known(TaintFlags::default()),
             revoked: false,
+            // The service verifies no approval yet (#245), so no token it mints carries one and
+            // the core mint refuses a scope that needs one. Never the intent's `approval_h`: that
+            // is a node's claim, and only a digest the service verified for itself goes here.
+            approval: None,
             limits: &limits,
             spend: None::<Spend<'_>>,
         };
@@ -2751,6 +2762,7 @@ mod intent_store_tests {
                 request: Sha256Digest::from_bytes([n; 32]),
                 high_impact: true,
                 call_deadline: deadline,
+                approval: None,
             },
             backend: BackendName::parse("payments-mcp").unwrap_or_else(|error| parse(&error)),
             tool: ToolName::parse("refund.create").unwrap_or_else(|error| parse(&error)),
