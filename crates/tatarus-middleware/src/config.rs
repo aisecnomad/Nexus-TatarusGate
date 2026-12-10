@@ -158,4 +158,89 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AdapterConfigError::TimeoutTooShort(99)));
     }
+
+    // --- Adversarial tests ---
+
+    #[test]
+    fn zero_timeout_is_rejected() {
+        let err = AdapterConfig::new(
+            "/var/run/engine.sock".to_string(),
+            AssuranceLevel::Cooperative,
+            0,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AdapterConfigError::TimeoutTooShort(0)));
+    }
+
+    #[test]
+    fn boundary_fail_closed_is_accepted() {
+        let cfg = AdapterConfig::new(
+            "/var/run/engine.sock".to_string(),
+            AssuranceLevel::Boundary,
+            100,
+            false,
+        );
+        assert!(cfg.is_ok());
+        assert!(!cfg.expect("valid").fail_open());
+    }
+
+    #[test]
+    fn cooperative_fail_open_is_accepted() {
+        let cfg = AdapterConfig::new(
+            "/var/run/engine.sock".to_string(),
+            AssuranceLevel::Cooperative,
+            100,
+            true,
+        );
+        assert!(cfg.is_ok());
+        assert!(cfg.expect("valid").fail_open());
+    }
+
+    #[test]
+    fn cooperative_fail_closed_is_accepted() {
+        let cfg = AdapterConfig::new(
+            "/var/run/engine.sock".to_string(),
+            AssuranceLevel::Cooperative,
+            100,
+            false,
+        );
+        assert!(cfg.is_ok());
+    }
+
+    #[test]
+    fn boundary_fail_open_always_rejected() {
+        let err = AdapterConfig::new(
+            "/var/run/engine.sock".to_string(),
+            AssuranceLevel::Boundary,
+            5000,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err, AdapterConfigError::FailOpenInBoundary);
+    }
+
+    #[test]
+    fn exact_min_timeout_is_accepted() {
+        let cfg = AdapterConfig::new(
+            "/var/run/engine.sock".to_string(),
+            AssuranceLevel::Cooperative,
+            MIN_ENGINE_TIMEOUT_MS,
+            false,
+        );
+        assert!(cfg.is_ok());
+        assert_eq!(cfg.expect("valid").engine_timeout_ms(), MIN_ENGINE_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn one_below_min_timeout_is_rejected() {
+        let err = AdapterConfig::new(
+            "/var/run/engine.sock".to_string(),
+            AssuranceLevel::Cooperative,
+            MIN_ENGINE_TIMEOUT_MS - 1,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AdapterConfigError::TimeoutTooShort(_)));
+    }
 }

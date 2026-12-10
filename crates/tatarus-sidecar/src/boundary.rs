@@ -124,4 +124,55 @@ mod tests {
         assert_eq!(verdict.met(), &[BoundaryCondition::SeparateIdentity]);
         assert_eq!(verdict.unmet().len(), 2);
     }
+
+    // --- Adversarial: exhaustive 8 combinations ---
+
+    #[test]
+    fn exhaustive_boundary_combinations() {
+        let cases: &[(bool, bool, bool, bool)] = &[
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, true, true),
+        ];
+        for &(id, net, cred, expect_boundary) in cases {
+            let v = check_boundary_conditions(id, net, cred);
+            assert_eq!(
+                v.is_boundary(),
+                expect_boundary,
+                "({id}, {net}, {cred}) => expected boundary={expect_boundary}",
+            );
+            if expect_boundary {
+                assert!(v.unmet().is_empty());
+                assert_eq!(v.met().len(), 3);
+            } else {
+                assert!(!v.unmet().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_only_credentials_is_not_boundary() {
+        let v = check_boundary_conditions(true, true, false);
+        assert!(!v.is_boundary());
+        assert_eq!(v.unmet(), &[BoundaryCondition::ExclusiveCredentials]);
+    }
+
+    #[test]
+    fn missing_only_network_is_not_boundary() {
+        let v = check_boundary_conditions(true, false, true);
+        assert!(!v.is_boundary());
+        assert_eq!(v.unmet(), &[BoundaryCondition::NetworkIsolation]);
+    }
+
+    #[test]
+    fn missing_only_identity_is_not_boundary() {
+        let v = check_boundary_conditions(false, true, true);
+        assert!(!v.is_boundary());
+        assert_eq!(v.unmet(), &[BoundaryCondition::SeparateIdentity]);
+    }
 }

@@ -130,4 +130,98 @@ mod tests {
             EgressVerdict::Deny,
         );
     }
+
+    // --- Adversarial tests ---
+
+    #[test]
+    fn empty_rules_deny_all_ports() {
+        for port in [80, 443, 8080, 8443, 0, u16::MAX] {
+            assert_eq!(
+                EgressVerdict::check(&[], "any.host.com", port),
+                EgressVerdict::Deny,
+            );
+        }
+    }
+
+    #[test]
+    fn subdomain_does_not_match_parent() {
+        let rules = vec![EgressRule::new("example.com".to_string(), None)];
+        assert_eq!(
+            EgressVerdict::check(&rules, "sub.example.com", 443),
+            EgressVerdict::Deny,
+        );
+    }
+
+    #[test]
+    fn parent_does_not_match_subdomain() {
+        let rules = vec![EgressRule::new("api.example.com".to_string(), None)];
+        assert_eq!(
+            EgressVerdict::check(&rules, "example.com", 443),
+            EgressVerdict::Deny,
+        );
+    }
+
+    #[test]
+    fn wildcard_star_treated_literally() {
+        let rules = vec![EgressRule::new("*.example.com".to_string(), None)];
+        assert_eq!(
+            EgressVerdict::check(&rules, "api.example.com", 443),
+            EgressVerdict::Deny,
+        );
+        assert_eq!(
+            EgressVerdict::check(&rules, "*.example.com", 443),
+            EgressVerdict::Allow,
+        );
+    }
+
+    #[test]
+    fn case_sensitive_domain() {
+        let rules = vec![EgressRule::new("API.example.com".to_string(), None)];
+        assert_eq!(
+            EgressVerdict::check(&rules, "api.example.com", 443),
+            EgressVerdict::Deny,
+        );
+        assert_eq!(
+            EgressVerdict::check(&rules, "API.example.com", 443),
+            EgressVerdict::Allow,
+        );
+    }
+
+    #[test]
+    fn port_zero_is_valid() {
+        let rules = vec![EgressRule::new("host.com".to_string(), Some(0))];
+        assert_eq!(
+            EgressVerdict::check(&rules, "host.com", 0),
+            EgressVerdict::Allow,
+        );
+        assert_eq!(
+            EgressVerdict::check(&rules, "host.com", 1),
+            EgressVerdict::Deny,
+        );
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn empty_rules_always_deny(
+            domain in "[a-z]{1,10}\\.[a-z]{2,4}",
+            port in any::<u16>(),
+        ) {
+            prop_assert_eq!(EgressVerdict::check(&[], &domain, port), EgressVerdict::Deny);
+        }
+
+        #[test]
+        fn exact_match_always_allows(
+            domain in "[a-z]{1,10}\\.[a-z]{2,4}",
+            port in any::<u16>(),
+        ) {
+            let rules = vec![EgressRule::new(domain.clone(), Some(port))];
+            prop_assert_eq!(EgressVerdict::check(&rules, &domain, port), EgressVerdict::Allow);
+        }
+    }
 }

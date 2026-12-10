@@ -181,4 +181,61 @@ mod tests {
         assert!(s.contains("Refusal"), "got: {s}");
         assert!(s.contains("denied by floor policy"), "got: {s}");
     }
+
+    // --- Adversarial: exhaustive classify_status boundaries ---
+
+    #[test]
+    fn classify_status_boundary_values() {
+        let cases: &[(u16, GatewayErrorKind)] = &[
+            (399, GatewayErrorKind::ServerError),
+            (400, GatewayErrorKind::ClientError),
+            (401, GatewayErrorKind::ClientError),
+            (402, GatewayErrorKind::ClientError),
+            (403, GatewayErrorKind::Refusal),
+            (404, GatewayErrorKind::ClientError),
+            (429, GatewayErrorKind::Outage),
+            (499, GatewayErrorKind::ClientError),
+            (500, GatewayErrorKind::ServerError),
+            (501, GatewayErrorKind::ServerError),
+            (502, GatewayErrorKind::Outage),
+            (503, GatewayErrorKind::Outage),
+            (504, GatewayErrorKind::Outage),
+            (505, GatewayErrorKind::ServerError),
+            (599, GatewayErrorKind::ServerError),
+            (600, GatewayErrorKind::ServerError),
+            (200, GatewayErrorKind::ServerError),
+            (0, GatewayErrorKind::ServerError),
+        ];
+        for &(status, expected) in cases {
+            assert_eq!(
+                classify_status(status),
+                expected,
+                "classify_status({status})",
+            );
+        }
+    }
+
+    #[test]
+    fn should_retry_matrix() {
+        assert!(!GatewayErrorKind::Refusal.should_retry());
+        assert!(GatewayErrorKind::Outage.should_retry());
+        assert!(!GatewayErrorKind::ClientError.should_retry());
+        assert!(GatewayErrorKind::ServerError.should_retry());
+    }
+
+    #[test]
+    fn refusal_never_retryable() {
+        let err = GatewayError::refusal("denied".into());
+        assert!(!err.should_retry());
+        assert_eq!(err.status_code(), Some(403));
+    }
+
+    #[test]
+    fn all_outage_codes_retryable() {
+        for status in [429, 502, 503, 504] {
+            let kind = classify_status(status);
+            assert_eq!(kind, GatewayErrorKind::Outage, "status {status}");
+            assert!(kind.should_retry(), "status {status} should retry");
+        }
+    }
 }

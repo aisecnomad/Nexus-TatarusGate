@@ -121,4 +121,107 @@ mod tests {
             .expect("valid");
         assert_eq!(label.origin(), "user upload");
     }
+
+    // --- Adversarial tests ---
+
+    #[test]
+    fn zone3_to_zone1_is_raise_rejected() {
+        let err = label_content(DataZone::Zone3, DataZone::Zone1, "attempt".into()).unwrap_err();
+        assert!(matches!(
+            err,
+            LabelError::CannotRaiseZone {
+                current: 3,
+                requested: 1,
+            }
+        ));
+    }
+
+    #[test]
+    fn zone3_to_zone2_is_raise_rejected() {
+        let err = label_content(DataZone::Zone3, DataZone::Zone2, "attempt".into()).unwrap_err();
+        assert!(matches!(
+            err,
+            LabelError::CannotRaiseZone {
+                current: 3,
+                requested: 2,
+            }
+        ));
+    }
+
+    #[test]
+    fn zone1_to_zone3_lowering_is_allowed() {
+        let label = label_content(DataZone::Zone1, DataZone::Zone3, "untrusted doc".into());
+        assert!(label.is_ok());
+        assert_eq!(label.expect("valid").zone(), DataZone::Zone3);
+    }
+
+    #[test]
+    fn zone1_to_zone2_lowering_is_allowed() {
+        let label = label_content(DataZone::Zone1, DataZone::Zone2, "user prompt".into());
+        assert!(label.is_ok());
+        assert_eq!(label.expect("valid").zone(), DataZone::Zone2);
+    }
+
+    #[test]
+    fn all_same_zone_transitions_allowed() {
+        for zone in [DataZone::Zone1, DataZone::Zone2, DataZone::Zone3] {
+            assert!(label_content(zone, zone, "same".into()).is_ok());
+        }
+    }
+
+    #[test]
+    fn all_lowering_transitions_allowed() {
+        assert!(label_content(DataZone::Zone1, DataZone::Zone2, "".into()).is_ok());
+        assert!(label_content(DataZone::Zone1, DataZone::Zone3, "".into()).is_ok());
+        assert!(label_content(DataZone::Zone2, DataZone::Zone3, "".into()).is_ok());
+    }
+
+    #[test]
+    fn all_raising_transitions_rejected() {
+        assert!(label_content(DataZone::Zone2, DataZone::Zone1, "".into()).is_err());
+        assert!(label_content(DataZone::Zone3, DataZone::Zone1, "".into()).is_err());
+        assert!(label_content(DataZone::Zone3, DataZone::Zone2, "".into()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_zone() -> impl Strategy<Value = DataZone> {
+        prop_oneof![
+            Just(DataZone::Zone1),
+            Just(DataZone::Zone2),
+            Just(DataZone::Zone3),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn zone_only_worsens_or_stays(
+            current in arb_zone(),
+            new in arb_zone(),
+        ) {
+            match label_content(current, new, "test".into()) {
+                Ok(label) => prop_assert!(label.zone() >= current),
+                Err(_) => prop_assert!(new < current),
+            }
+        }
+
+        #[test]
+        fn sequential_labels_monotonically_worsen(
+            z1 in arb_zone(),
+            z2 in arb_zone(),
+            z3 in arb_zone(),
+        ) {
+            let mut current = z1;
+            for next in [z2, z3] {
+                if let Ok(label) = label_content(current, next, "step".into()) {
+                    prop_assert!(label.zone() >= current);
+                    current = label.zone();
+                }
+            }
+        }
+    }
 }

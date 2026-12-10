@@ -147,4 +147,41 @@ mod tests {
         assert!(intercept.tool_digest().is_none());
         assert_eq!(intercept.assurance(), AssuranceLevel::Cooperative);
     }
+
+    // --- Adversarial: exhaustive may_proceed/lower_assurance matrix ---
+
+    #[test]
+    fn all_results_may_proceed_matrix() {
+        let cases: &[(InterceptResult, bool, bool)] = &[
+            (InterceptResult::Allow, true, false),
+            (InterceptResult::Deny, false, false),
+            (InterceptResult::Hold, false, false),
+            (InterceptResult::FailedOpen, true, true),
+            (InterceptResult::FailedClosed, false, false),
+        ];
+        for (result, expect_proceed, expect_lower) in cases {
+            assert_eq!(
+                result.may_proceed(),
+                *expect_proceed,
+                "{result:?}.may_proceed()",
+            );
+            assert_eq!(
+                result.lower_assurance(),
+                *expect_lower,
+                "{result:?}.lower_assurance()",
+            );
+        }
+    }
+
+    #[test]
+    fn failed_open_always_lowers_assurance() {
+        assert!(InterceptResult::FailedOpen.may_proceed());
+        assert!(InterceptResult::FailedOpen.lower_assurance());
+    }
+
+    #[test]
+    fn allow_does_not_lower_assurance() {
+        assert!(InterceptResult::Allow.may_proceed());
+        assert!(!InterceptResult::Allow.lower_assurance());
+    }
 }

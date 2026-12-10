@@ -206,4 +206,61 @@ mod tests {
         );
         assert_eq!(req.tool_name().as_str(), "read_file");
     }
+
+    // --- Adversarial tests ---
+
+    #[test]
+    fn interpret_500_is_server_error() {
+        let err = interpret_http_response(500, "internal error").unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::ServerError);
+        assert!(err.should_retry());
+    }
+
+    #[test]
+    fn interpret_502_is_outage() {
+        let err = interpret_http_response(502, "bad gateway").unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::Outage);
+        assert!(err.should_retry());
+    }
+
+    #[test]
+    fn interpret_504_is_outage() {
+        let err = interpret_http_response(504, "timeout").unwrap_err();
+        assert_eq!(err.kind(), GatewayErrorKind::Outage);
+    }
+
+    #[test]
+    fn held_response_has_receipt_id() {
+        let resp = GatewayResponse::held("rcpt-hold".to_string(), "tkt-1".to_string());
+        assert_eq!(resp.receipt_id(), Some("rcpt-hold"));
+        assert_eq!(resp.approval_ticket_id(), Some("tkt-1"));
+        assert!(!resp.may_proceed());
+    }
+
+    #[test]
+    fn allowed_response_has_receipt_id() {
+        let resp = GatewayResponse::allowed("rcpt-allow".to_string());
+        assert_eq!(resp.receipt_id(), Some("rcpt-allow"));
+        assert!(resp.may_proceed());
+    }
+
+    #[test]
+    fn denied_response_has_receipt_id() {
+        let resp = GatewayResponse::denied("rcpt-deny".to_string());
+        assert_eq!(resp.receipt_id(), Some("rcpt-deny"));
+        assert!(!resp.may_proceed());
+    }
+
+    #[test]
+    fn all_error_statuses_are_errors() {
+        for status in [400, 401, 403, 404, 429, 500, 502, 503, 504] {
+            assert!(interpret_http_response(status, "err").is_err());
+        }
+    }
+
+    #[test]
+    fn interpret_preserves_body_in_error() {
+        let err = interpret_http_response(403, "policy: floor denies").unwrap_err();
+        assert_eq!(err.message(), "policy: floor denies");
+    }
 }

@@ -241,4 +241,94 @@ mod tests {
         let err = env.extract_predicate().unwrap_err();
         assert_eq!(err, EnvelopeError::InvalidBase64);
     }
+
+    // --- Adversarial tests ---
+
+    #[test]
+    fn empty_signatures_is_rejected() {
+        let json = serde_json::to_vec(&serde_json::json!({
+            "payloadType": INTOTO_PAYLOAD_TYPE,
+            "payload": encode_b64("{}"),
+            "signatures": [],
+        }))
+        .expect("json");
+        let err = Envelope::from_json(&json).unwrap_err();
+        assert_eq!(err, EnvelopeError::NoSignatures);
+    }
+
+    #[test]
+    fn multiple_signatures_accepted() {
+        let statement = make_statement(CYCLONEDX_PREDICATE_TYPE);
+        let json = serde_json::to_vec(&serde_json::json!({
+            "payloadType": INTOTO_PAYLOAD_TYPE,
+            "payload": encode_b64(&statement),
+            "signatures": [
+                {"keyid": "key-1", "sig": "AAAA"},
+                {"keyid": "key-2", "sig": "BBBB"},
+                {"sig": "CCCC"},
+            ],
+        }))
+        .expect("json");
+        let env = Envelope::from_json(&json).expect("valid");
+        assert_eq!(env.signature_count(), 3);
+        let predicate = env.extract_predicate().expect("valid predicate");
+        assert_eq!(predicate["bomFormat"], "CycloneDX");
+    }
+
+    #[test]
+    fn missing_predicate_in_statement_is_rejected() {
+        let statement = serde_json::json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "predicateType": CYCLONEDX_PREDICATE_TYPE,
+            "subject": [],
+        })
+        .to_string();
+        let json = serde_json::to_vec(&serde_json::json!({
+            "payloadType": INTOTO_PAYLOAD_TYPE,
+            "payload": encode_b64(&statement),
+            "signatures": [{"sig": "AA"}],
+        }))
+        .expect("json");
+        let env = Envelope::from_json(&json).expect("valid envelope");
+        let err = env.extract_predicate().unwrap_err();
+        assert_eq!(err, EnvelopeError::MissingPredicate);
+    }
+
+    #[test]
+    fn missing_predicate_type_is_rejected() {
+        let statement = serde_json::json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [],
+            "predicate": {},
+        })
+        .to_string();
+        let json = serde_json::to_vec(&serde_json::json!({
+            "payloadType": INTOTO_PAYLOAD_TYPE,
+            "payload": encode_b64(&statement),
+            "signatures": [{"sig": "AA"}],
+        }))
+        .expect("json");
+        let env = Envelope::from_json(&json).expect("valid envelope");
+        let err = env.extract_predicate().unwrap_err();
+        assert_eq!(err, EnvelopeError::MissingPredicateType);
+    }
+
+    #[test]
+    fn not_json_envelope_is_rejected() {
+        let err = Envelope::from_json(b"this is not json").unwrap_err();
+        assert_eq!(err, EnvelopeError::InvalidJson);
+    }
+
+    #[test]
+    fn payload_not_json_is_rejected() {
+        let json = serde_json::to_vec(&serde_json::json!({
+            "payloadType": INTOTO_PAYLOAD_TYPE,
+            "payload": encode_b64("not json at all"),
+            "signatures": [{"sig": "AA"}],
+        }))
+        .expect("json");
+        let env = Envelope::from_json(&json).expect("valid envelope");
+        let err = env.extract_predicate().unwrap_err();
+        assert_eq!(err, EnvelopeError::InvalidJson);
+    }
 }

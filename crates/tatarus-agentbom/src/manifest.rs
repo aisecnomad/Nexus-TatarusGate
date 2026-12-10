@@ -401,4 +401,223 @@ mod tests {
         let config = manifest.compile(&empty_grant());
         assert_eq!(config.max_spend, None);
     }
+
+    // --- Adversarial tests ---
+
+    #[test]
+    fn all_requests_no_grants_yields_safe_defaults() {
+        let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+            .expect("ok")
+            .with_requested_trust_tier(TrustTier::new(0).expect("valid"))
+            .with_requested_autonomy_level(AutonomyLevel::L5)
+            .with_requested_egress(vec!["evil.com".into(), "exfil.io".into()])
+            .with_requested_max_hops(3)
+            .expect("valid")
+            .with_requested_max_spend(1_000_000);
+        let config = manifest.compile(&empty_grant());
+        assert_eq!(config.trust_tier, TrustTier::UNTRUSTED);
+        assert_eq!(config.autonomy_level, AutonomyLevel::L1);
+        assert!(config.egress_domains.is_empty());
+        assert_eq!(config.max_hops, 0);
+        assert_eq!(config.max_spend, None);
+    }
+
+    #[test]
+    fn grant_more_permissive_than_request_uses_request() {
+        let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+            .expect("ok")
+            .with_requested_trust_tier(TrustTier::new(2).expect("valid"))
+            .with_requested_autonomy_level(AutonomyLevel::L2)
+            .with_requested_max_hops(1)
+            .expect("valid")
+            .with_requested_max_spend(100);
+        let grant = Grant {
+            trust_tier: Some(TrustTier::new(0).expect("valid")),
+            autonomy_level: Some(AutonomyLevel::L5),
+            egress_domains: vec!["a.com".into(), "b.com".into()],
+            max_hops: Some(3),
+            max_spend: Some(1_000_000),
+        };
+        let config = manifest.compile(&grant);
+        assert_eq!(config.trust_tier, TrustTier::new(2).expect("valid"));
+        assert_eq!(config.autonomy_level, AutonomyLevel::L2);
+        assert_eq!(config.max_hops, 1);
+        assert_eq!(config.max_spend, Some(100));
+    }
+
+    #[test]
+    fn zero_spend_grant_resolves_to_zero() {
+        let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+            .expect("ok")
+            .with_requested_max_spend(999_999);
+        let grant = Grant {
+            trust_tier: None,
+            autonomy_level: None,
+            egress_domains: Vec::new(),
+            max_hops: None,
+            max_spend: Some(0),
+        };
+        let config = manifest.compile(&grant);
+        assert_eq!(config.max_spend, Some(0));
+    }
+
+    #[test]
+    fn zero_hops_grant_resolves_to_zero() {
+        let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+            .expect("ok")
+            .with_requested_max_hops(3)
+            .expect("valid");
+        let grant = Grant {
+            trust_tier: None,
+            autonomy_level: None,
+            egress_domains: Vec::new(),
+            max_hops: Some(0),
+            max_spend: None,
+        };
+        let config = manifest.compile(&grant);
+        assert_eq!(config.max_hops, 0);
+    }
+
+    #[test]
+    fn egress_disjoint_sets_yield_empty() {
+        let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+            .expect("ok")
+            .with_requested_egress(vec!["evil.com".into(), "exfil.io".into()]);
+        let grant = Grant {
+            trust_tier: None,
+            autonomy_level: None,
+            egress_domains: vec!["safe.com".into(), "api.internal".into()],
+            max_hops: None,
+            max_spend: None,
+        };
+        let config = manifest.compile(&grant);
+        assert!(config.egress_domains.is_empty());
+    }
+
+    #[test]
+    fn no_requests_with_grant_still_bounded() {
+        let manifest = AgentManifest::new(spiffe(), vec![], vec![]).expect("ok");
+        let grant = Grant {
+            trust_tier: Some(TrustTier::new(0).expect("valid")),
+            autonomy_level: Some(AutonomyLevel::L5),
+            egress_domains: vec!["granted.com".into()],
+            max_hops: Some(3),
+            max_spend: Some(50_000),
+        };
+        let config = manifest.compile(&grant);
+        assert_eq!(config.trust_tier, TrustTier::new(0).expect("valid"));
+        assert_eq!(config.autonomy_level, AutonomyLevel::L5);
+        assert!(config.egress_domains.is_empty());
+        assert_eq!(config.max_hops, 0);
+        assert_eq!(config.max_spend, Some(50_000));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_trust_tier() -> impl Strategy<Value = TrustTier> {
+        (0u8..=3).prop_map(|v| TrustTier::new(v).expect("valid"))
+    }
+
+    fn arb_autonomy_level() -> impl Strategy<Value = AutonomyLevel> {
+        prop_oneof![
+            Just(AutonomyLevel::L1),
+            Just(AutonomyLevel::L2),
+            Just(AutonomyLevel::L3),
+            Just(AutonomyLevel::L4),
+            Just(AutonomyLevel::L5),
+        ]
+    }
+
+    fn spiffe() -> SpiffeId {
+        SpiffeId::parse("spiffe://prod.example/ns/agents/sa/assistant").expect("valid")
+    }
+
+    proptest! {
+        #[test]
+        fn compiled_trust_never_more_trusted_than_either(
+            req_tier in arb_trust_tier(),
+            grant_tier in arb_trust_tier(),
+        ) {
+            let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+                .expect("ok")
+                .with_requested_trust_tier(req_tier);
+            let grant = Grant {
+                trust_tier: Some(grant_tier),
+                autonomy_level: None,
+                egress_domains: Vec::new(),
+                max_hops: None,
+                max_spend: None,
+            };
+            let config = manifest.compile(&grant);
+            prop_assert!(config.trust_tier >= req_tier);
+            prop_assert!(config.trust_tier >= grant_tier);
+        }
+
+        #[test]
+        fn compiled_autonomy_never_exceeds_either(
+            req_level in arb_autonomy_level(),
+            grant_level in arb_autonomy_level(),
+        ) {
+            let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+                .expect("ok")
+                .with_requested_autonomy_level(req_level);
+            let grant = Grant {
+                trust_tier: None,
+                autonomy_level: Some(grant_level),
+                egress_domains: Vec::new(),
+                max_hops: None,
+                max_spend: None,
+            };
+            let config = manifest.compile(&grant);
+            prop_assert!(config.autonomy_level <= req_level);
+            prop_assert!(config.autonomy_level <= grant_level);
+        }
+
+        #[test]
+        fn compiled_hops_never_exceed_either_or_ceiling(
+            req_hops in 0u8..=3,
+            grant_hops in 0u8..=3,
+        ) {
+            let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+                .expect("ok")
+                .with_requested_max_hops(req_hops)
+                .expect("valid");
+            let grant = Grant {
+                trust_tier: None,
+                autonomy_level: None,
+                egress_domains: Vec::new(),
+                max_hops: Some(grant_hops),
+                max_spend: None,
+            };
+            let config = manifest.compile(&grant);
+            prop_assert!(config.max_hops <= req_hops);
+            prop_assert!(config.max_hops <= grant_hops);
+            prop_assert!(config.max_hops <= PLATFORM_HOP_CEILING);
+        }
+
+        #[test]
+        fn compiled_spend_never_exceeds_either(
+            req_spend in 0u64..1_000_000,
+            grant_spend in 0u64..1_000_000,
+        ) {
+            let manifest = AgentManifest::new(spiffe(), vec![], vec![])
+                .expect("ok")
+                .with_requested_max_spend(req_spend);
+            let grant = Grant {
+                trust_tier: None,
+                autonomy_level: None,
+                egress_domains: Vec::new(),
+                max_hops: None,
+                max_spend: Some(grant_spend),
+            };
+            let config = manifest.compile(&grant);
+            let effective = config.max_spend.unwrap_or(0);
+            prop_assert!(effective <= req_spend);
+            prop_assert!(effective <= grant_spend);
+        }
+    }
 }
