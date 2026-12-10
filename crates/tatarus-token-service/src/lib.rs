@@ -30,10 +30,19 @@ pub use entry_file::{
     MinimalBackendEntry, MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
 };
 pub use service::{
-    ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
+    ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller, ExchangeRequest, FederatedMint,
+    FederatedRootMintRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
     MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken, OutcomeRegistration,
     RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE,
-    StoreSize, TokenService, TxnRecord, measure_assurance_cost,
+    SessionSweep, StoreSize, TokenService, TxnRecord, measure_assurance_cost,
+};
+pub use tatarus_federation::{
+    AuthFlow, FederatedIdentity, FederationError, FederationRouter, ProviderKind,
+};
+pub use tatarus_idp_events::IssuerName;
+pub use tatarus_idp_session::{
+    Ceiling, Expectation, IntrospectionReply, Introspector, NoAnswer, Refusal as SessionRefusal,
+    SessionKey, SessionPolicy, Signals, TreeEnding, TreeRevocationSink,
 };
 pub use tatarus_registry::CumulativeLimit;
 pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};

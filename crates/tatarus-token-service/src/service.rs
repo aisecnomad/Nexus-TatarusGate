@@ -39,6 +39,14 @@ use tatarus_crypto::{
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ProofError, ReplayStore, verify_and_consume,
 };
+use tatarus_federation::{
+    AuthFlow, FederatedIdentity, FederationError, FederationRouter, ProviderKind,
+};
+use tatarus_idp_events::IssuerName;
+use tatarus_idp_session::{
+    Ceiling, Expectation, Introspector, MAX_LIVE_TREES, Refusal as SessionRefusal, Session,
+    SessionIdentity, SessionKey, SessionPolicy, TreeRevocationSink, check_session, retry_ending,
+};
 use tatarus_net::{IdentitySource, PeerIdentity};
 use tatarus_registry::StateIsolation;
 use tatarus_token::{
@@ -425,6 +433,150 @@ pub struct RootMintRequest {
     /// high-impact call comes from [`TokenService::exchange`], which is held to the call's
     /// intent.
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
+    /// The identity-provider session the edge verified for a user's tree (`RMP-033`,
+    /// ADR 0024). The service keeps the session, bounds the tree's tokens by its
+    /// [`Ceiling`], polls its provider while it has a live tree
+    /// ([`TokenService::check_due_sessions`]) and ends its trees when the provider ends
+    /// it. `None` for a scheduled service's tree, and, until
+    /// [`TokenService::require_edge_sessions`] is set, for a user's tree whose edge
+    /// records no session: the tree is then bounded by `session_ends_at` alone.
+    pub session: Option<EdgeSession>,
+}
+
+/// The identity-provider session an edge verified for a root mint, as the edge saw it.
+#[derive(Clone)]
+pub struct EdgeSession {
+    /// The Token Service's key for the session, opaque here: the edge derives it from the
+    /// session (`sid`) or, failing one, the token it verified.
+    pub key: SessionKey,
+    /// The identity provider, by the name its [`SessionPolicy`] is configured under
+    /// ([`TokenService::set_session_policy`]).
+    pub issuer: IssuerName,
+    /// What an `active` introspection answer about the session must agree with: the
+    /// provider's issuer, the person's subject at the provider, this service's client id,
+    /// and the `sid` and `jti` of the edge token when it carries them.
+    pub expect: Expectation,
+}
+
+impl std::fmt::Debug for EdgeSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeSession")
+            .field("key", &self.key)
+            .field("issuer", &self.issuer)
+            .field("expect", &self.expect)
+            .finish()
+    }
+}
+
+/// What one sweep of the sessions did ([`TokenService::check_due_sessions`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionSweep {
+    /// Sessions whose check was due and was made.
+    pub checked: usize,
+    /// Sessions the provider ended in this sweep.
+    pub sessions_ended: usize,
+    /// Trees of those sessions ended here: no token of theirs is minted or renewed from now.
+    pub trees_ended: usize,
+    /// Ended sessions whose trees the revocation list has not yet taken. The next sweep
+    /// writes them again; the sessions refuse every mint meanwhile.
+    pub endings_pending: usize,
+    /// Sessions dropped from memory: those with no live tree, and ended ones kept
+    /// [`ENDED_SESSION_RETENTION`] past their end.
+    pub sessions_dropped: usize,
+}
+
+/// How long an ended session is remembered after the provider ended it, so that an edge
+/// token of the ended session presented again in that time opens no tree. As long as a
+/// tree may live: the longest an edge token this service accepts is expected to outlive
+/// its session.
+pub const ENDED_SESSION_RETENTION: Duration = TREE_MAX_TTL;
+
+/// A root mint from a federated credential (`RMP-032`, `RMP-034`): the edge presents the
+/// credential a person or workload got from a configured identity provider or cloud STS, the
+/// service verifies it through its [`FederationRouter`] and opens the tree for the subject it
+/// names, under the session it names.
+#[derive(Clone)]
+pub struct FederatedRootMintRequest {
+    /// Verified mTLS SPIFFE ID of the edge initiator submitting the request.
+    pub edge_caller: SpiffeId,
+    /// OAuth `client_id` of the edge application (`RMP-020`).
+    pub client_id: String,
+    /// The provider the credential is from, as the edge says. The adapter configured for the
+    /// provider and `tenant` verifies it; a credential from another provider fails there.
+    pub provider: ProviderKind,
+    /// Whether the credential is a person's (three-legged) or a workload's (two-legged).
+    pub flow: AuthFlow,
+    /// The tenant the tree runs in: the entry agent's namespace, and the namespace the
+    /// provider's adapter is configured for.
+    pub tenant: Namespace,
+    /// The federated credential, compact. Verified, never stored: receipts carry
+    /// [`FederatedIdentity::credential_digest`].
+    pub credential: String,
+    /// When the person's session at the provider started, if the edge knows (`auth_time`).
+    /// The tree records the earlier of this and the credential's issue time.
+    pub session_started_at: Option<UnixMillis>,
+    /// The configured name of the provider's session policy
+    /// ([`TokenService::set_session_policy`]), when the service is to keep the person's
+    /// session and poll the provider for it (ADR 0024). `None` opens the tree bounded by the
+    /// credential's expiry alone, which [`TokenService::require_edge_sessions`] refuses.
+    pub session_issuer: Option<IssuerName>,
+    /// First agent workload receiving the root delegation.
+    pub entry_agent: BackendName,
+    /// Verified pod UID of the first agent instance (`RMP-029`).
+    pub agent_pod_uid: PodUid,
+    /// Sender-constrained confirmation thumbprint for the first agent (`RMP-029`).
+    pub agent_cnf: Confirmation,
+    /// Target backend or A2A agent for the initial token.
+    pub target_backend: BackendName,
+    /// Optional target tool.
+    pub target_tool: Option<ToolName>,
+    /// Requested scopes for `target_backend`, held to the entry agent's grants in the entry
+    /// file as every root's are. The credential's own scopes are the provider's and are
+    /// returned in [`FederatedMint::identity`] for the receipt, not mapped onto these.
+    pub requested_scopes: BTreeSet<ScopeName>,
+    /// Requested hop budget.
+    pub requested_hops: Option<u8>,
+    /// Requested tree lifetime.
+    pub requested_tree_ttl: Option<Duration>,
+    /// Enable High-Assurance Mode on this tree (`RMP-031`).
+    pub high_assurance: bool,
+    /// Optional logical agent label (`REV-022`).
+    pub advisory_label: Option<String>,
+}
+
+impl std::fmt::Debug for FederatedRootMintRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederatedRootMintRequest")
+            .field("edge_caller", &self.edge_caller)
+            .field("client_id", &self.client_id)
+            .field("provider", &self.provider)
+            .field("flow", &self.flow)
+            .field("tenant", &self.tenant)
+            .field("credential_len", &self.credential.len())
+            .field("session_started_at", &self.session_started_at)
+            .field("session_issuer", &self.session_issuer)
+            .field("entry_agent", &self.entry_agent)
+            .field("agent_pod_uid", &self.agent_pod_uid)
+            .field("target_backend", &self.target_backend)
+            .field("target_tool", &self.target_tool)
+            .field("requested_scopes", &self.requested_scopes)
+            .field("requested_hops", &self.requested_hops)
+            .field("requested_tree_ttl", &self.requested_tree_ttl)
+            .field("high_assurance", &self.high_assurance)
+            .field("advisory_label", &self.advisory_label)
+            .finish()
+    }
+}
+
+/// What a federated root mint produced.
+#[derive(Debug, Clone)]
+pub struct FederatedMint {
+    /// The root token and its mint record.
+    pub token: MintedToken,
+    /// The verified identity the tree was opened for, for the receipt: the provider, the
+    /// pinned key that verified the credential and the credential's digest, never the
+    /// credential.
+    pub identity: FederatedIdentity,
 }
 
 /// Request-bound SVID proof bundle verified via [`tatarus_exchange_proof::verify_and_consume`] (`ADR 0006`).
@@ -697,6 +849,50 @@ pub enum MintError {
     /// request (`RMP-037`). A call whose spend is unknown is never minted for.
     #[error("the amount the call spends could not be read: {0}")]
     Spend(#[from] SpendError),
+    /// A user's root mint names an identity provider no [`SessionPolicy`] is configured for
+    /// ([`TokenService::set_session_policy`]). Without one the service would not know whether
+    /// to poll the provider, so no session of it is taken.
+    #[error("no session policy is configured for identity provider `{0}`")]
+    UnknownSessionIssuer(IssuerName),
+    /// The session key the root mint names is on record for another person, tenant, provider
+    /// or expectation. One session belongs to one person; a mint that says otherwise is
+    /// refused rather than merged.
+    #[error("the session key is on record for another person, tenant or identity provider")]
+    SessionIdentityMismatch,
+    /// The service requires a user's root mint to name the session the edge verified
+    /// ([`TokenService::require_edge_sessions`]) and this one names none.
+    #[error("a user's root mint must name the identity-provider session the edge verified")]
+    SessionRequired,
+    /// The identity-provider session allows no tree now: the provider ended it, its last edge
+    /// token has expired with no check proving it alive, or it holds as many live trees as it
+    /// may (`RMP-033`, ADR 0024). The refusal names the failed check for the receipt.
+    #[error("the identity-provider session allows no token: {0}")]
+    SessionRefused(#[from] SessionRefusal),
+    /// A federated root mint reached a service with no [`FederationRouter`]
+    /// ([`TokenService::set_federation_router`]).
+    #[error("no federation router is configured")]
+    FederationNotConfigured,
+    /// The federated credential was refused by the provider's adapter, or no adapter is
+    /// configured for the provider and tenant (`RMP-032`, `RMP-034`).
+    #[error("federated credential refused: {0}")]
+    Federation(#[from] FederationError),
+    /// A two-legged federated credential names a workload outside the trust domain, and a
+    /// delegation tree's subject is a person's handle or a workload SPIFFE ID. No tree is
+    /// opened for it until the subject form carries a federated workload (known limit FED4).
+    #[error("a federated workload credential opens no delegation tree")]
+    FederatedWorkloadUnsupported,
+    /// The entry agent is not in the tenant the federated credential is for, or the
+    /// credential's adapter is configured for another tenant. A tenant's credential opens
+    /// trees in that tenant alone.
+    #[error(
+        "federated credential for tenant `{credential}` cannot open a tree for an agent in `{agent}`"
+    )]
+    FederatedTenantMismatch {
+        /// The tenant the credential and its adapter are for.
+        credential: Namespace,
+        /// The entry agent's namespace.
+        agent: Namespace,
+    },
     /// Invalid `client_id` or tree TTL parameter.
     #[error("invalid mint request parameter: {0}")]
     InvalidParameter(&'static str),
@@ -925,8 +1121,8 @@ impl TransactionalStore {
     ///
     /// Reservations against cumulative limits are kept, with the operations that made them:
     /// their windows outlast a tree, and an operation that reserved once must not reserve again.
-    fn drop_ended_trees(&mut self, now: UnixMillis) -> usize {
-        let mut dropped = 0_usize;
+    fn drop_ended_trees(&mut self, now: UnixMillis) -> Vec<Txn> {
+        let mut dropped = Vec::new();
         while self
             .ends
             .first()
@@ -939,9 +1135,31 @@ impl TransactionalStore {
             for jti in self.tokens.remove(&txn).unwrap_or_default() {
                 self.lineages.remove(&jti);
             }
-            dropped = dropped.saturating_add(1);
+            dropped.push(txn);
         }
         dropped
+    }
+
+    /// The identity provider ended the session of these trees at `at`: each ends then, or
+    /// at its own end if that is earlier, and nothing more is minted for it. A tree not on
+    /// record is already gone.
+    fn end_session_trees(&mut self, txns: &[Txn], at: UnixMillis) -> usize {
+        let mut ended = 0_usize;
+        for txn in txns {
+            let Some((tree, version, record)) = self.trees.get_mut(txn) else {
+                continue;
+            };
+            if tree.ends_at() <= at {
+                continue;
+            }
+            self.ends.remove(&(record.expires_at, txn.clone()));
+            tree.end_session(at);
+            record.expires_at = tree.ends_at();
+            *version = Version(version.0.saturating_add(1));
+            self.ends.insert((record.expires_at, txn.clone()));
+            ended = ended.saturating_add(1);
+        }
+        ended
     }
 }
 
@@ -1187,6 +1405,9 @@ pub struct StoreSize {
     /// ([`TokenService::register_durable_outcome`]). One that is never released is kept for
     /// the life of the process.
     pub reservations: usize,
+    /// Identity-provider sessions on record: those with a live tree, and ended ones kept
+    /// [`ENDED_SESSION_RETENTION`] past their end.
+    pub sessions: usize,
 }
 
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
@@ -1204,6 +1425,16 @@ pub struct TokenService {
     /// How many dispatch intents are kept on record at once.
     intent_capacity: usize,
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodBindingState>,
+    /// The session rules of each identity provider, by configured name.
+    session_policies: BTreeMap<IssuerName, SessionPolicy>,
+    /// The identity-provider sessions with a live tree, and the ended ones still remembered.
+    sessions: BTreeMap<SessionKey, Session>,
+    /// The session each user tree opened under one belongs to.
+    tree_sessions: BTreeMap<Txn, SessionKey>,
+    /// Whether a user's root mint without a session is refused.
+    edge_sessions_required: bool,
+    /// The adapters that verify federated credentials, by tenant and provider.
+    federation: Option<FederationRouter>,
 }
 
 impl TokenService {
@@ -1257,6 +1488,11 @@ impl TokenService {
             store: TransactionalStore::default(),
             intent_capacity: MAX_INTENTS_ON_RECORD,
             pod_isolation: BTreeMap::new(),
+            session_policies: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            tree_sessions: BTreeMap::new(),
+            edge_sessions_required: false,
+            federation: None,
         })
     }
 
@@ -1382,7 +1618,235 @@ impl TokenService {
     /// `now` is taken as given. A time ahead of the real one drops trees that are still live,
     /// and their tokens are refused from then on: pass the clock the mints are given.
     pub fn drop_ended_trees(&mut self, now: UnixMillis) -> usize {
-        self.store.drop_ended_trees(now)
+        let dropped = self.store.drop_ended_trees(now);
+        for txn in &dropped {
+            if let Some(key) = self.tree_sessions.remove(txn)
+                && let Some(session) = self.sessions.get_mut(&key)
+            {
+                session.end_tree(txn);
+            }
+        }
+        self.prune_sessions(now);
+        dropped.len()
+    }
+
+    /// Configures the session rules of the identity provider named `issuer`: whether it
+    /// pushes session events, whether it is polled, and how often (ADR 0024). A user's root
+    /// mint that names a provider with no policy is refused
+    /// ([`MintError::UnknownSessionIssuer`]). Returns the policy replaced, if any; sessions
+    /// on record follow the new one from the next check.
+    pub fn set_session_policy(
+        &mut self,
+        issuer: IssuerName,
+        policy: SessionPolicy,
+    ) -> Option<SessionPolicy> {
+        self.session_policies.insert(issuer, policy)
+    }
+
+    /// Whether a user's root mint must name the identity-provider session the edge verified
+    /// ([`RootMintRequest::session`]). Off for a new service, so that an edge that records no
+    /// session keeps minting under `session_ends_at` alone; a deployment whose edges all
+    /// record sessions turns it on, and from then a user's root without one is refused
+    /// ([`MintError::SessionRequired`]).
+    pub fn require_edge_sessions(&mut self, required: bool) {
+        self.edge_sessions_required = required;
+    }
+
+    /// When the next session check is due, for the host's scheduler: `None` when no session
+    /// is polled. `now` when an ended session still owes the revocation list the end of its
+    /// trees, so that the host sweeps again at once.
+    #[must_use]
+    pub fn next_session_check(&self, now: UnixMillis) -> Option<UnixMillis> {
+        self.sessions
+            .values()
+            .filter_map(|session| {
+                if !session.trees_to_end().is_empty() {
+                    return Some(now);
+                }
+                let policy = self.session_policies.get(&session.identity().issuer)?;
+                session.next_check(policy)
+            })
+            .min()
+    }
+
+    /// Checks every session whose check is due at `now` against its provider through
+    /// `introspector`, and writes the end of the trees of each session the provider ended
+    /// to the revocation list through `sink` (ADR 0024). A session the provider ended has
+    /// its trees ended here too, so that no token of theirs is minted or renewed whether or
+    /// not the list took them yet; a session whose check failed or got no answer is under
+    /// the expiry rule from now, which [`TokenService::exchange`] and [`TokenService::renew`]
+    /// apply. Sessions with no live tree, and ended sessions past
+    /// [`ENDED_SESSION_RETENTION`], are dropped.
+    ///
+    /// The host calls this when [`TokenService::next_session_check`] falls due. One
+    /// introspection call is made per due session, each taking at most the policy's check
+    /// timeout, so the host runs it off the request path.
+    pub fn check_due_sessions(
+        &mut self,
+        introspector: &dyn Introspector,
+        sink: &dyn TreeRevocationSink,
+        now: UnixMillis,
+    ) -> SessionSweep {
+        let mut sweep = SessionSweep::default();
+        let mut ended_now: Vec<(SessionKey, UnixMillis)> = Vec::new();
+        for (key, session) in &mut self.sessions {
+            let Some(policy) = self.session_policies.get(&session.identity().issuer) else {
+                continue;
+            };
+            let was_ended = session.is_ended();
+            if session.next_check(policy).is_some_and(|due| due <= now) {
+                let report = check_session(session, introspector, sink, now);
+                sweep.checked = sweep.checked.saturating_add(1);
+                if report.ending_pending {
+                    sweep.endings_pending = sweep.endings_pending.saturating_add(1);
+                }
+            } else if retry_ending(session, sink) {
+                sweep.endings_pending = sweep.endings_pending.saturating_add(1);
+            }
+            if !was_ended && session.is_ended() {
+                sweep.sessions_ended = sweep.sessions_ended.saturating_add(1);
+                if let Err(SessionRefusal::SessionEnded { at }) = session.ceiling(now, policy) {
+                    ended_now.push((key.clone(), at));
+                }
+            }
+        }
+        for (key, at) in ended_now {
+            let trees: Vec<Txn> = self
+                .tree_sessions
+                .iter()
+                .filter(|(_, session_key)| **session_key == key)
+                .map(|(txn, _)| txn.clone())
+                .collect();
+            sweep.trees_ended = sweep
+                .trees_ended
+                .saturating_add(self.store.end_session_trees(&trees, at));
+        }
+        sweep.sessions_dropped = self.prune_sessions(now);
+        sweep
+    }
+
+    /// Drops the sessions with no live tree that have not ended, which a later root mint
+    /// recreates from the edge's claims with nothing lost, and the ended ones past
+    /// [`ENDED_SESSION_RETENTION`] whose trees the list has taken.
+    fn prune_sessions(&mut self, now: UnixMillis) -> usize {
+        let before = self.sessions.len();
+        let policies = &self.session_policies;
+        self.sessions.retain(|_, session| {
+            if !session.trees_to_end().is_empty() {
+                return true;
+            }
+            if !session.is_ended() {
+                return !session.live_trees().is_empty();
+            }
+            let Some(policy) = policies.get(&session.identity().issuer) else {
+                return false;
+            };
+            match session.ceiling(now, policy) {
+                Err(SessionRefusal::SessionEnded { at }) => now < at.plus(ENDED_SESSION_RETENTION),
+                Ok(_) | Err(_) => false,
+            }
+        });
+        before.saturating_sub(self.sessions.len())
+    }
+
+    /// The bound the identity-provider session of `txn` puts on a token minted at `now`, or
+    /// `None` for a tree under no session or a session whose rules set no bound.
+    ///
+    /// # Errors
+    /// [`MintError::SessionRefused`] when the session allows no token, and
+    /// [`MintError::TreeExpiredOrExhausted`] when the tree names a session or policy no
+    /// longer on record, which no live tree does.
+    fn session_bound(&self, txn: &Txn, now: UnixMillis) -> Result<Option<UnixMillis>, MintError> {
+        let Some(key) = self.tree_sessions.get(txn) else {
+            return Ok(None);
+        };
+        let session = self
+            .sessions
+            .get(key)
+            .ok_or(MintError::TreeExpiredOrExhausted)?;
+        let policy = self
+            .session_policies
+            .get(&session.identity().issuer)
+            .ok_or(MintError::TreeExpiredOrExhausted)?;
+        match session.ceiling(now, policy)? {
+            Ceiling::Unbounded => Ok(None),
+            Ceiling::Until { at, .. } => Ok(Some(at)),
+        }
+    }
+
+    /// Takes the session a user's root mint names, without recording it: the session as it
+    /// will stand once the mint succeeds, and the ceiling it puts on the tree.
+    ///
+    /// # Errors
+    /// The session refusals of [`MintError`]; `Ok(None)` when the mint names no session and
+    /// none is required.
+    fn plan_edge_session(
+        &self,
+        req: &RootMintRequest,
+        tenant: &Namespace,
+        edge_token_expires: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<Option<(Session, Ceiling)>, MintError> {
+        let (user, edge) = match (&req.sub, &req.session) {
+            (Subject::User(user), Some(edge)) => (user, edge),
+            (Subject::User(_), None) if self.edge_sessions_required => {
+                return Err(MintError::SessionRequired);
+            }
+            (Subject::User(_), None) => return Ok(None),
+            (Subject::Service(_), Some(_)) => {
+                return Err(MintError::InvalidParameter(
+                    "a scheduled service's tree has no identity-provider session",
+                ));
+            }
+            (Subject::Service(_), None) => return Ok(None),
+        };
+        let policy = self
+            .session_policies
+            .get(&edge.issuer)
+            .ok_or_else(|| MintError::UnknownSessionIssuer(edge.issuer.clone()))?;
+        let session = match self.sessions.get(&edge.key) {
+            Some(held) => {
+                let identity = held.identity();
+                let same = identity.tenant == *tenant
+                    && identity.user == *user
+                    && identity.issuer == edge.issuer
+                    && identity.expect.issuer() == edge.expect.issuer()
+                    && identity.expect.subject() == edge.expect.subject()
+                    && identity.expect.client_id() == edge.expect.client_id();
+                if !same {
+                    return Err(MintError::SessionIdentityMismatch);
+                }
+                let mut session = held.clone();
+                session
+                    .present_edge_token_claims(
+                        edge_token_expires,
+                        edge.expect.sid(),
+                        edge.expect.jti(),
+                    )
+                    .map_err(|_| {
+                        MintError::InvalidParameter(
+                            "the session's sid or jti is not the one on record",
+                        )
+                    })?;
+                session
+            }
+            None => Session::new(
+                SessionIdentity {
+                    key: edge.key.clone(),
+                    tenant: tenant.clone(),
+                    user: user.clone(),
+                    issuer: edge.issuer.clone(),
+                    expect: edge.expect.clone(),
+                },
+                edge_token_expires,
+                now,
+            ),
+        };
+        let ceiling = session.ceiling(now, policy)?;
+        if session.live_trees().len() >= MAX_LIVE_TREES {
+            return Err(MintError::SessionRefused(SessionRefusal::TooManyTrees));
+        }
+        Ok(Some((session, ceiling)))
     }
 
     /// Sets how many dispatch intents the service keeps on record at once, and says the
@@ -1411,6 +1875,7 @@ impl TokenService {
                 .values()
                 .map(|(reservations, _)| reservations.len())
                 .sum(),
+            sessions: self.sessions.len(),
         }
     }
 
@@ -1810,6 +2275,22 @@ impl TokenService {
             .ok_or_else(|| MintError::UnregisteredEntry(req.entry_agent.as_str().to_owned()))?
             .clone();
 
+        // The session the edge verified bounds the tree too: no token, and no txn record,
+        // outlives the session's ceiling (ADR 0024). `session_ends_at` is the earliest end the
+        // edge knows, so it stands for the edge token's expiry under the expiry rule.
+        let planned_session = match req.session_ends_at {
+            Some(edge_token_expires) => {
+                self.plan_edge_session(&req, &agent.namespace, edge_token_expires, now)?
+            }
+            None => self.plan_edge_session(&req, &agent.namespace, now, now)?,
+        };
+        let session_ends_at = match &planned_session {
+            Some((_, Ceiling::Until { at, .. })) => {
+                Some(session_ends_at.map_or(*at, |end| end.min(*at)))
+            }
+            Some((_, Ceiling::Unbounded)) | None => session_ends_at,
+        };
+
         let (target_ns, target_spiffe, target_uri, target_is_agentic) = self
             .catalog
             .resolve_target(&req.target_backend)
@@ -1981,6 +2462,19 @@ impl TokenService {
             request_digest: None,
         };
 
+        if let Some((mut session, _)) = planned_session {
+            let policy = self
+                .session_policies
+                .get(&session.identity().issuer)
+                .ok_or_else(|| {
+                    MintError::UnknownSessionIssuer(session.identity().issuer.clone())
+                })?;
+            session.start_tree(txn.clone(), now, policy)?;
+            self.tree_sessions
+                .insert(txn.clone(), session.identity().key.clone());
+            self.sessions
+                .insert(session.identity().key.clone(), session);
+        }
         if let Some((pod, state)) = pod_binding {
             self.pod_isolation.insert(pod, state);
         }
@@ -1991,6 +2485,159 @@ impl TokenService {
             claims,
             mint_record,
         })
+    }
+
+    /// Gives the service the adapters that verify federated credentials
+    /// ([`TokenService::mint_root_federated`]). Returns the router replaced, if any.
+    pub fn set_federation_router(&mut self, router: FederationRouter) -> Option<FederationRouter> {
+        self.federation.replace(router)
+    }
+
+    /// Opens a delegation tree from a federated credential (`RMP-032`, `RMP-034`).
+    ///
+    /// The edge is checked first, then the tenant and the session policy the request names,
+    /// so that a caller the service does not trust gets no credential verified and consumes
+    /// nothing in the adapter's replay guard. The credential is then verified through the
+    /// [`FederationRouter`] for `tenant` and `provider`, and the tree is opened by
+    /// [`TokenService::mint_root`] for the subject it names: a person's handle derived from
+    /// the provider's issuer and the credential's subject, so that the same person has the same
+    /// handle whichever path verified them. The tree ends no later than the credential expires,
+    /// and when `session_issuer` is set it runs under the provider's session, keyed by the
+    /// credential's `sid`, which the service polls as ADR 0024 fixes.
+    ///
+    /// # Errors
+    /// [`MintError::FederationNotConfigured`] with no router, [`MintError::Federation`] for a
+    /// credential the adapter refuses or a provider with no adapter for the tenant,
+    /// [`MintError::FederatedTenantMismatch`] for an entry agent outside the tenant,
+    /// [`MintError::FederatedWorkloadUnsupported`] for a two-legged credential, and the
+    /// errors of [`TokenService::mint_root`].
+    pub fn mint_root_federated(
+        &mut self,
+        req: FederatedRootMintRequest,
+        key_manager: &dyn KeyManager,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<FederatedMint, MintError> {
+        if !self.catalog.is_edge_initiator(&req.edge_caller) {
+            return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
+        }
+        let router = self
+            .federation
+            .as_ref()
+            .ok_or(MintError::FederationNotConfigured)?;
+        let agent_namespace = self
+            .catalog
+            .agent_by_name(&req.entry_agent)
+            .ok_or_else(|| MintError::UnregisteredEntry(req.entry_agent.as_str().to_owned()))?
+            .namespace
+            .clone();
+        if agent_namespace != req.tenant {
+            return Err(MintError::FederatedTenantMismatch {
+                credential: req.tenant,
+                agent: agent_namespace,
+            });
+        }
+        if let Some(issuer) = &req.session_issuer
+            && !self.session_policies.contains_key(issuer)
+        {
+            return Err(MintError::UnknownSessionIssuer(issuer.clone()));
+        }
+        let (_, _, target_uri, _) = self
+            .catalog
+            .resolve_target(&req.target_backend)
+            .ok_or_else(|| MintError::UnregisteredEntry(req.target_backend.as_str().to_owned()))?;
+
+        let bootstrap = router.bootstrap_exchange(
+            req.provider,
+            req.flow,
+            &req.tenant,
+            target_uri,
+            &req.credential,
+            now,
+        )?;
+        let identity = bootstrap.identity;
+        if identity.tenant != req.tenant {
+            return Err(MintError::FederatedTenantMismatch {
+                credential: identity.tenant,
+                agent: req.tenant,
+            });
+        }
+        if bootstrap.max_tree_ends_at <= now {
+            return Err(MintError::TreeExpiredOrExhausted);
+        }
+        let sub = match identity.flow {
+            AuthFlow::ThreeLegged => Subject::User(self.derive_user_handle(
+                key_manager,
+                &identity.tenant,
+                &identity.issuer,
+                &identity.subject,
+            )?),
+            AuthFlow::TwoLegged => return Err(MintError::FederatedWorkloadUnsupported),
+        };
+        let session = match (&req.session_issuer, &identity.session_id) {
+            (None, _) => None,
+            (Some(_), None) => {
+                return Err(MintError::InvalidParameter(
+                    "the federated credential names no session",
+                ));
+            }
+            (Some(issuer), Some(sid)) => {
+                let client_id =
+                    identity
+                        .client_id
+                        .as_deref()
+                        .ok_or(MintError::InvalidParameter(
+                            "the federated credential names no client",
+                        ))?;
+                let expect = Expectation::new(&identity.issuer, &identity.subject, client_id)
+                    .and_then(|expect| expect.with_sid(sid))
+                    .map_err(|_| {
+                        MintError::InvalidParameter(
+                            "the federated credential's issuer, subject, client or sid is not an introspection member",
+                        )
+                    })?;
+                Some(EdgeSession {
+                    key: SessionKey::parse(sid).map_err(|_| {
+                        MintError::InvalidParameter(
+                            "the federated credential's sid is not a session key",
+                        )
+                    })?,
+                    issuer: issuer.clone(),
+                    expect,
+                })
+            }
+        };
+        let session_started_at = req
+            .session_started_at
+            .map_or(identity.issued_at, |started| {
+                started.min(identity.issued_at)
+            });
+        let token = self.mint_root(
+            RootMintRequest {
+                edge_caller: req.edge_caller,
+                client_id: req.client_id,
+                sub,
+                session_started_at: Some(session_started_at),
+                session_ends_at: Some(bootstrap.max_tree_ends_at),
+                entry_agent: req.entry_agent,
+                agent_pod_uid: req.agent_pod_uid,
+                agent_cnf: req.agent_cnf,
+                target_backend: req.target_backend,
+                target_tool: req.target_tool,
+                requested_scopes: req.requested_scopes,
+                requested_hops: req.requested_hops,
+                requested_tree_ttl: req.requested_tree_ttl,
+                high_assurance: req.high_assurance,
+                advisory_label: req.advisory_label,
+                operation_binding: None,
+                session,
+            },
+            roots,
+            revocations,
+            now,
+        )?;
+        Ok(FederatedMint { token, identity })
     }
 
     /// Performs an RFC 8693 on-behalf-of Token Exchange by delegating directly to
@@ -2176,6 +2823,9 @@ impl TokenService {
             .get(&parent.txn)
             .cloned()
             .ok_or(MintError::TreeExpiredOrExhausted)?;
+        // The identity-provider session of a user's tree bounds every token of it (ADR 0024).
+        // Checked first, so that a tree the provider ended is refused by that name.
+        let session_bound = self.session_bound(&parent.txn, now)?;
         if txn_snapshot.calls_minted >= CALLS_PER_TREE || now >= txn_snapshot.expires_at {
             return Err(MintError::TreeExpiredOrExhausted);
         }
@@ -2389,6 +3039,16 @@ impl TokenService {
             }
             None => None,
         };
+        let lifetime = match session_bound {
+            Some(at) => {
+                let left = at.since(now);
+                if left < MIN_TOKEN_LIFETIME {
+                    return Err(MintError::TreeExpiredOrExhausted);
+                }
+                Some(lifetime.unwrap_or(TOKEN_MAX_TTL).min(left))
+            }
+            None => lifetime,
+        };
         let bound_operation = req
             .operation_binding
             .as_ref()
@@ -2583,6 +3243,9 @@ impl TokenService {
             .get(&prev.txn)
             .cloned()
             .ok_or(MintError::TreeExpiredOrExhausted)?;
+        // A renewal never goes past the last proof that the session was alive (ADR 0024).
+        // Checked first, so that a tree the provider ended is refused by that name.
+        let session_bound = self.session_bound(&prev.txn, now)?;
         if !tree_snapshot.is_live(now) || txn_rec.calls_minted >= CALLS_PER_TREE {
             return Err(MintError::TreeExpiredOrExhausted);
         }
@@ -2644,10 +3307,10 @@ impl TokenService {
         }
 
         let iat = now.as_secs();
-        let exp = now
-            .plus(TOKEN_MAX_TTL)
-            .min(tree_snapshot.ends_at())
-            .as_secs();
+        let tree_end = session_bound.map_or(tree_snapshot.ends_at(), |at| {
+            at.min(tree_snapshot.ends_at())
+        });
+        let exp = now.plus(TOKEN_MAX_TTL).min(tree_end).as_secs();
         if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
             return Err(MintError::TreeExpiredOrExhausted);
         }

@@ -360,6 +360,8 @@ pub(crate) fn service_root(
         high_assurance: false,
         advisory_label: None,
         operation_binding: None,
+
+        session: None,
     }
 }
 

@@ -20,6 +20,9 @@ tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 tatarus-exchange-proof = { path = "../tatarus-exchange-proof", version = "0.1.0" }
+tatarus-federation = { path = "../tatarus-federation", version = "0.1.0" }
+tatarus-idp-events.workspace = true
+tatarus-idp-session = { path = "../tatarus-idp-session", version = "0.1.0" }
 tatarus-net.workspace = true
 tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
 tatarus-token = { path = "../tatarus-token", version = "0.1.0" }

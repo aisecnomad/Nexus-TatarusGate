@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 647 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 658 named tests.
 
 ## By section
 
@@ -4111,23 +4111,34 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** Every cell of the 6-cell Phase 1 matrix (`{TwoLegged, ThreeLegged}` x `{Keycloak, Entra, Okta}`) verifies pinned ES256/EdDSA JWS assertions with strict `tatarus-canon` JSON parsing, enforces flow discrimination (rejecting cross-flow replay between 2-legged and 3-legged credentials), and produces tenant-bound `ExchangeBootstrap` outputs.
+**Shows.** Every cell of the 6-cell Phase 1 matrix (`{TwoLegged, ThreeLegged}` x `{Keycloak, Entra, Okta}`) verifies pinned ES256/EdDSA JWS assertions with strict `tatarus-canon` JSON parsing, enforces flow discrimination (rejecting cross-flow replay between 2-legged and 3-legged credentials), and produces tenant-bound `ExchangeBootstrap` outputs. Through `TokenService::mint_root_federated`, a Keycloak user's credential opens a delegation tree for the handle the edge path derives for the same person, bounded by the credential's expiry and under the provider's session keyed by its `sid`, whose introspection answers are judged against the credential's issuer, subject and client; a replayed, expired or forged credential, a provider with no adapter for the tenant, an entry agent outside the tenant, and an edge the entry file does not name are each refused, the last before the credential is verified or its replay guard consumed.
 
-**Does not show.** Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants and end-to-end Token Service delegation-token minting.
+**Does not show.** Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants; the networked endpoint that exposes the federated root mint; two-legged credentials as tree subjects (known limit FED4).
 
 Tests:
 - `tatarus-federation::federation_matrix::six_cell_matrix_two_legged_and_three_legged_across_keycloak_entra_and_okta`
+- `tatarus-token-service::federated_root::a_persons_credential_opens_a_tree_for_their_handle_under_their_session`
+- `tatarus-token-service::federated_root::a_credential_opens_trees_in_its_own_tenant_alone`
+- `tatarus-token-service::federated_root::an_edge_the_file_does_not_name_gets_no_credential_verified`
+- `tatarus-token-service::federated_root::an_expired_or_foreign_credential_is_refused`
+- `tatarus-token-service::federated_root::the_providers_answer_about_the_session_is_judged_against_the_credential`
 
 ### RMP-033: Phase 1 delivers the identity-provider revocation endpoint, the session check and the expiry rule
 
 Partial; security-critical; components at level library.
 
-**Shows.** Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused.
+**Shows.** Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused. Through `TokenService`, a user's root mint names the identity-provider session the edge verified: the service checks a new session at once and then every interval of its provider's policy, an `inactive` answer ends the session's trees at once and writes them to the revocation list as transaction entries (written again when the list could not take them, with every mint refused meanwhile), no token of an ended session is minted or renewed, a new tree under it is refused for as long as it is remembered, a failed or disagreeing check is not proof of life, every tree of a session stops at the last edge token the session presented, and one session key belongs to one person, tenant and provider.
 
-**Does not show.** HTTP `POST /v1/revocations/idp-events` Shared Signals parser and periodic RFC 7662 introspection poller (covered in `tatarus-idp-events` and `tatarus-idp-session`).
+**Does not show.** HTTP `POST /v1/revocations/idp-events` Shared Signals parser and the RFC 7662 introspection transport (covered in `tatarus-idp-events` and `tatarus-idp-session`); the host scheduler that calls `check_due_sessions` when `next_session_check` falls due, which the networked Token Service process supplies.
 
 Tests:
 - `tatarus-token-service::phase1_attack_matrix::idp_termination`
+- `tatarus-token-service::session_ceiling::an_ended_session_ends_its_trees_at_once`
+- `tatarus-token-service::session_ceiling::an_ending_the_list_cannot_take_is_written_again`
+- `tatarus-token-service::session_ceiling::the_last_edge_token_presented_bounds_every_tree_of_the_session`
+- `tatarus-token-service::session_ceiling::a_failed_check_is_not_proof_of_life`
+- `tatarus-token-service::session_ceiling::a_new_session_is_checked_at_once_and_then_every_interval`
+- `tatarus-token-service::session_ceiling::a_session_key_belongs_to_one_person`
 
 ### RMP-034: Phase 1 delivers the Entra, Okta and cloud STS adapters
 
@@ -4135,7 +4146,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** With each adapter enabled in `FederationRouter` (Entra ID, Okta/Ping, AWS STS, Google Cloud STS), verified federated credentials bootstrap a tenant-scoped token exchange while rogue accounts, wrong Entra tenants, sibling/traversal GCP workload pool prefixes, rogue signing keys, future `nbf`, expired credentials, duplicate JSON claim keys, and cross-tenant requests fail closed.
 
-**Does not show.** Live AWS STS SigV4 `GetCallerIdentity` / Google Cloud STS network calls and live Token Service mint wiring.
+**Does not show.** Live AWS STS SigV4 `GetCallerIdentity` / Google Cloud STS network calls. The Token Service reaches these adapters through `mint_root_federated`, but their credentials are two-legged and open no tree until a subject form carries a federated workload (known limit FED4).
 
 Tests:
 - `tatarus-federation::federation_matrix::cloud_sts_adapters_bootstrap_exchange_and_reject_rogue_account_tenant_or_expired_credentials`

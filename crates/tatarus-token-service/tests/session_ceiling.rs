@@ -1,0 +1,615 @@
+//! `RMP-033` / ADR 0024: the identity-provider session the edge verified bounds a user's
+//! trees. The Token Service keeps the session, polls its provider while it has a live tree,
+//! ends its trees when the provider ends it, writes their end to the revocation list, and
+//! never mints or renews past the last access token the session presented at the edge.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+mod support;
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use support::{
+    Phase1World, T0, cnf_for, edge_peer, name, pod, scopes, service_root, spiffe, tls_peer,
+};
+use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
+use tatarus_core::{Namespace, Subject, UnixMillis, UserHandle};
+use tatarus_idp_events::Unavailable;
+use tatarus_token_service::{
+    ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
+    IntrospectionReply, Introspector, IssuerName, MintError, MintedToken, NoAnswer, RenewalRequest,
+    RevocationSet, RootMintRequest, SessionKey, SessionPolicy, SessionRefusal, SessionSweep,
+    Signals, TokenService, TreeEnding, TreeRevocationSink,
+};
+
+const IDP: &str = "https://idp.example.com";
+const CLIENT: &str = "tatarus-token-service";
+const ISSUER: &str = "okta-prod";
+const HOUR: Duration = Duration::from_secs(3600);
+const MINUTE: Duration = Duration::from_secs(60);
+
+fn issuer() -> IssuerName {
+    IssuerName::parse(ISSUER).unwrap()
+}
+
+fn finance() -> Namespace {
+    Namespace::parse("finance").unwrap()
+}
+
+/// The edge's view of `person`'s session `key`.
+fn edge_session(key: &str, person: &str) -> EdgeSession {
+    EdgeSession {
+        key: SessionKey::parse(key).unwrap(),
+        issuer: issuer(),
+        expect: Expectation::new(IDP, person, CLIENT).unwrap(),
+    }
+}
+
+fn reply(status: u16, body: &str) -> IntrospectionReply {
+    IntrospectionReply {
+        status,
+        content_type: Some("application/json".to_owned()),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn active(person: &str) -> IntrospectionReply {
+    reply(
+        200,
+        &format!(r#"{{"active":true,"sub":"{person}","iss":"{IDP}","client_id":"{CLIENT}"}}"#),
+    )
+}
+
+fn inactive() -> IntrospectionReply {
+    reply(200, r#"{"active":false}"#)
+}
+
+/// A provider whose answers are scripted; past the script it does not answer.
+#[derive(Default)]
+struct Provider {
+    script: Mutex<VecDeque<Result<IntrospectionReply, NoAnswer>>>,
+}
+
+impl Provider {
+    fn answering(replies: impl IntoIterator<Item = Result<IntrospectionReply, NoAnswer>>) -> Self {
+        Self {
+            script: Mutex::new(replies.into_iter().collect()),
+        }
+    }
+}
+
+impl Introspector for Provider {
+    fn introspect(&self, _session: &SessionKey) -> Result<IntrospectionReply, NoAnswer> {
+        self.script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err(NoAnswer))
+    }
+}
+
+/// A revocation list that records what it is given, and can be made to refuse.
+#[derive(Default)]
+struct List {
+    refuse: AtomicBool,
+    endings: Mutex<Vec<TreeEnding>>,
+}
+
+impl TreeRevocationSink for List {
+    fn end_trees(&self, ending: &TreeEnding) -> Result<(), Unavailable> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(Unavailable);
+        }
+        self.endings.lock().unwrap().push(ending.clone());
+        Ok(())
+    }
+}
+
+/// A service whose provider `okta-prod` is polled, with no pushed events, at the default
+/// interval.
+struct Edge {
+    world: Phase1World,
+    svc: TokenService,
+    list: List,
+}
+
+impl Edge {
+    fn new(signals: Signals) -> Self {
+        let world = Phase1World::new();
+        let mut svc = world.new_service();
+        svc.set_session_policy(issuer(), SessionPolicy::with_defaults(signals));
+        Self {
+            world,
+            svc,
+            list: List::default(),
+        }
+    }
+
+    fn user(&self, person: &str) -> UserHandle {
+        self.svc
+            .derive_user_handle(&self.world.km, &finance(), IDP, person)
+            .unwrap()
+    }
+
+    /// A root request for `person` from the planner on pod `planner_pod`, toward the
+    /// specialist, whose edge token expires at `ends_at`, under `session`.
+    fn user_root(
+        &self,
+        person: &str,
+        planner_pod: u32,
+        ends_at: UnixMillis,
+        session: Option<EdgeSession>,
+    ) -> RootMintRequest {
+        RootMintRequest {
+            sub: Subject::User(self.user(person)),
+            session_started_at: Some(T0),
+            session_ends_at: Some(ends_at),
+            session,
+            ..service_root(
+                &self.world,
+                "planner-agent",
+                &pod(planner_pod),
+                cnf_for(b"planner"),
+                "specialist-agent",
+                &["a2a:invoke"],
+            )
+        }
+    }
+
+    fn mint(
+        &mut self,
+        request: RootMintRequest,
+        now: UnixMillis,
+    ) -> Result<MintedToken, MintError> {
+        self.svc
+            .mint_root(request, &self.world.roots, &RevocationSet::new(), now)
+    }
+
+    /// The specialist exchanges `root` toward the payments backend at `now`.
+    fn exchange(&mut self, root: &MintedToken, now: UnixMillis) -> Result<MintedToken, MintError> {
+        let specialist = tls_peer(
+            &self.world.transport_ca,
+            &spiffe("finance", "specialist-agent"),
+            &pod(2),
+        );
+        self.svc.exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws.clone(),
+                caller: ExchangeCaller::Direct(specialist),
+                target_backend: name("payments-mcp"),
+                target_tool: None,
+                requested_scopes: scopes(&["payments:refund"]),
+                operation_binding: None,
+                canonical_request: None,
+            },
+            &self.world.roots,
+            &RevocationSet::new(),
+            now,
+        )
+    }
+
+    /// The edge renews `root` at `now`.
+    fn renew(&mut self, root: &MintedToken, now: UnixMillis) -> Result<MintedToken, MintError> {
+        self.svc.renew(
+            RenewalRequest {
+                current_token: root.compact_jws.clone(),
+                target_backend: name("specialist-agent"),
+                caller: edge_peer(&self.world),
+            },
+            &self.world.roots,
+            &RevocationSet::new(),
+            now,
+        )
+    }
+
+    fn sweep(&mut self, provider: &Provider, now: UnixMillis) -> SessionSweep {
+        self.svc.check_due_sessions(provider, &self.list, now)
+    }
+
+    fn endings(&self) -> Vec<TreeEnding> {
+        self.list.endings.lock().unwrap().clone()
+    }
+}
+
+fn exp_of(token: &MintedToken) -> UnixMillis {
+    UnixMillis::from_secs(token.claims.exp)
+}
+
+#[test]
+fn a_user_root_without_a_session_is_minted_as_before() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let root = edge
+        .mint(edge.user_root("alice", 1, T0.plus(HOUR), None), T0)
+        .unwrap();
+    assert_eq!(exp_of(&root), T0.plus(TOKEN_MAX_TTL));
+    assert_eq!(edge.svc.store_size().sessions, 0);
+    assert_eq!(edge.svc.next_session_check(T0), None);
+}
+
+#[test]
+fn a_user_root_without_a_session_is_refused_where_sessions_are_required() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    edge.svc.require_edge_sessions(true);
+    let refused = edge.mint(edge.user_root("alice", 1, T0.plus(HOUR), None), T0);
+    assert!(
+        matches!(refused, Err(MintError::SessionRequired)),
+        "{refused:?}"
+    );
+    // A scheduled service's tree has no session, and is not asked for one.
+    let service = service_root(
+        &edge.world,
+        "planner-agent",
+        &pod(1),
+        cnf_for(b"planner"),
+        "specialist-agent",
+        &["a2a:invoke"],
+    );
+    edge.mint(service, T0).unwrap();
+}
+
+#[test]
+fn a_scheduled_service_names_no_session() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let request = RootMintRequest {
+        session: Some(edge_session("sid-1", "scheduler")),
+        ..service_root(
+            &edge.world,
+            "planner-agent",
+            &pod(1),
+            cnf_for(b"planner"),
+            "specialist-agent",
+            &["a2a:invoke"],
+        )
+    };
+    let refused = edge.mint(request, T0);
+    assert!(
+        matches!(refused, Err(MintError::InvalidParameter(_))),
+        "{refused:?}"
+    );
+    assert_eq!(edge.svc.store_size().sessions, 0);
+}
+
+#[test]
+fn a_session_of_a_provider_without_a_policy_is_refused() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let mut session = edge_session("sid-1", "alice");
+    session.issuer = IssuerName::parse("entra-prod").unwrap();
+    let refused = edge.mint(edge.user_root("alice", 1, T0.plus(HOUR), Some(session)), T0);
+    assert!(
+        matches!(refused, Err(MintError::UnknownSessionIssuer(ref name)) if name.as_str() == "entra-prod"),
+        "{refused:?}"
+    );
+    assert_eq!(edge.svc.store_size().sessions, 0);
+}
+
+#[test]
+fn a_session_key_belongs_to_one_person() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    edge.mint(
+        edge.user_root(
+            "alice",
+            1,
+            T0.plus(HOUR),
+            Some(edge_session("sid-1", "alice")),
+        ),
+        T0,
+    )
+    .unwrap();
+    // Another person's root under alice's session key.
+    let refused = edge.mint(
+        edge.user_root("bob", 3, T0.plus(HOUR), Some(edge_session("sid-1", "bob"))),
+        T0,
+    );
+    assert!(
+        matches!(refused, Err(MintError::SessionIdentityMismatch)),
+        "{refused:?}"
+    );
+    // Alice's own handle under an expectation for another subject at the provider.
+    let refused = edge.mint(
+        edge.user_root(
+            "alice",
+            3,
+            T0.plus(HOUR),
+            Some(edge_session("sid-1", "bob")),
+        ),
+        T0,
+    );
+    assert!(
+        matches!(refused, Err(MintError::SessionIdentityMismatch)),
+        "{refused:?}"
+    );
+    assert_eq!(edge.svc.store_size().sessions, 1);
+}
+
+#[test]
+fn a_new_session_is_checked_at_once_and_then_every_interval() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    edge.mint(
+        edge.user_root(
+            "alice",
+            1,
+            T0.plus(HOUR),
+            Some(edge_session("sid-1", "alice")),
+        ),
+        T0,
+    )
+    .unwrap();
+    assert_eq!(edge.svc.next_session_check(T0), Some(T0));
+
+    let provider = Provider::answering([Ok(active("alice"))]);
+    let sweep = edge.sweep(&provider, T0);
+    assert_eq!(
+        sweep,
+        SessionSweep {
+            checked: 1,
+            ..SessionSweep::default()
+        }
+    );
+    assert_eq!(edge.svc.next_session_check(T0), Some(T0.plus(MINUTE)));
+    // Not due yet: nothing is checked, and the provider is not called.
+    let sweep = edge.sweep(&provider, T0.plus(Duration::from_secs(30)));
+    assert_eq!(sweep.checked, 0);
+    assert!(provider.script.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_provider_that_only_pushes_is_not_polled() {
+    let mut edge = Edge::new(Signals::PushOnly);
+    let root = edge
+        .mint(
+            edge.user_root(
+                "alice",
+                1,
+                T0.plus(HOUR),
+                Some(edge_session("sid-1", "alice")),
+            ),
+            T0,
+        )
+        .unwrap();
+    assert_eq!(edge.svc.next_session_check(T0), None);
+    assert_eq!(edge.svc.store_size().sessions, 1);
+    let sweep = edge.sweep(&Provider::default(), T0.plus(HOUR));
+    assert_eq!(sweep.checked, 0);
+    // The tree's own end still holds.
+    assert_eq!(exp_of(&root), T0.plus(TOKEN_MAX_TTL));
+}
+
+#[test]
+fn an_ended_session_ends_its_trees_at_once() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let session = edge_session("sid-1", "alice");
+    let root = edge
+        .mint(
+            edge.user_root("alice", 1, T0.plus(HOUR), Some(session.clone())),
+            T0,
+        )
+        .unwrap();
+    let txn = root.claims.txn.clone();
+    let t1 = T0.plus(Duration::from_secs(30));
+
+    let sweep = edge.sweep(&Provider::answering([Ok(inactive())]), t1);
+    assert_eq!(
+        sweep,
+        SessionSweep {
+            checked: 1,
+            sessions_ended: 1,
+            trees_ended: 1,
+            ..SessionSweep::default()
+        }
+    );
+    // The list is told, as transaction entries of the person's trees.
+    let endings = edge.endings();
+    assert_eq!(endings.len(), 1);
+    assert_eq!(endings[0].trees, vec![txn.clone()]);
+    assert_eq!(endings[0].user, edge.user("alice"));
+    assert_eq!(endings[0].tenant, finance());
+    assert_eq!(endings[0].issuer, issuer());
+
+    // No token of the tree is minted or renewed from now, by the session's name.
+    let refused = edge.exchange(&root, t1);
+    assert!(
+        matches!(
+            refused,
+            Err(MintError::SessionRefused(SessionRefusal::SessionEnded { at })) if at == t1
+        ),
+        "{refused:?}"
+    );
+    let refused = edge.renew(&root, t1);
+    assert!(
+        matches!(
+            refused,
+            Err(MintError::SessionRefused(SessionRefusal::SessionEnded { at })) if at == t1
+        ),
+        "{refused:?}"
+    );
+    // The tree record ends with the session: the next drop takes it.
+    assert_eq!(edge.svc.drop_ended_trees(t1), 1);
+    assert_eq!(edge.svc.store_size().trees, 0);
+
+    // A new tree under the ended session is refused, as long as the session is remembered.
+    let refused = edge.mint(
+        edge.user_root("alice", 3, T0.plus(HOUR), Some(session.clone())),
+        t1,
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(MintError::SessionRefused(
+                SessionRefusal::SessionEnded { .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(edge.svc.store_size().sessions, 1);
+    let later = t1.plus(ENDED_SESSION_RETENTION);
+    assert_eq!(
+        edge.sweep(&Provider::default(), later),
+        SessionSweep {
+            sessions_dropped: 1,
+            ..SessionSweep::default()
+        }
+    );
+    assert_eq!(edge.svc.store_size().sessions, 0);
+}
+
+#[test]
+fn an_ending_the_list_cannot_take_is_written_again() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let root = edge
+        .mint(
+            edge.user_root(
+                "alice",
+                1,
+                T0.plus(HOUR),
+                Some(edge_session("sid-1", "alice")),
+            ),
+            T0,
+        )
+        .unwrap();
+    edge.list.refuse.store(true, Ordering::SeqCst);
+    let sweep = edge.sweep(&Provider::answering([Ok(inactive())]), T0);
+    assert_eq!(sweep.sessions_ended, 1);
+    assert_eq!(sweep.endings_pending, 1);
+    assert!(edge.endings().is_empty());
+    // Meanwhile the trees are ended here, and the host is asked to sweep again at once.
+    assert!(matches!(
+        edge.exchange(&root, T0),
+        Err(MintError::SessionRefused(
+            SessionRefusal::SessionEnded { .. }
+        ))
+    ));
+    assert_eq!(edge.svc.next_session_check(T0), Some(T0));
+
+    edge.list.refuse.store(false, Ordering::SeqCst);
+    let sweep = edge.sweep(&Provider::default(), T0.plus(Duration::from_secs(5)));
+    assert_eq!(sweep.endings_pending, 0);
+    assert_eq!(sweep.checked, 0);
+    assert_eq!(edge.endings().len(), 1);
+    assert_eq!(edge.endings()[0].trees, vec![root.claims.txn.clone()]);
+}
+
+#[test]
+fn a_failed_check_is_not_proof_of_life() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let root = edge
+        .mint(
+            edge.user_root(
+                "alice",
+                1,
+                T0.plus(HOUR),
+                Some(edge_session("sid-1", "alice")),
+            ),
+            T0,
+        )
+        .unwrap();
+    // No answer: the session is under the expiry rule, whose bound is the edge token's expiry,
+    // which the tree's end already respects. The tree goes on until then.
+    let sweep = edge.sweep(&Provider::default(), T0);
+    assert_eq!(sweep.checked, 1);
+    assert_eq!(sweep.sessions_ended, 0);
+    // The child is cut only by its parent's expiry, as any child is.
+    let child = edge
+        .exchange(&root, T0.plus(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(exp_of(&child), exp_of(&root));
+    // A later answer that disagrees with the session is a failed check too, not an end.
+    let sweep = edge.sweep(
+        &Provider::answering([Ok(active("mallory"))]),
+        T0.plus(MINUTE),
+    );
+    assert_eq!(sweep.checked, 1);
+    assert_eq!(sweep.sessions_ended, 0);
+}
+
+#[test]
+fn the_last_edge_token_presented_bounds_every_tree_of_the_session() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let session = edge_session("sid-1", "alice");
+    let first = edge
+        .mint(
+            edge.user_root("alice", 1, T0.plus(HOUR), Some(session.clone())),
+            T0,
+        )
+        .unwrap();
+    // The session presents a shorter token at the edge: a second tree opens under it.
+    let short_end = T0.plus(Duration::from_secs(40));
+    let second = edge
+        .mint(
+            edge.user_root("alice", 3, short_end, Some(session.clone())),
+            T0.plus(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(edge.svc.store_size().sessions, 1);
+    assert_eq!(exp_of(&second), short_end);
+
+    // Tokens of the first tree, whose own end is an hour out, now stop at the shorter token.
+    let near = T0.plus(Duration::from_secs(20));
+    let child = edge.exchange(&first, near).unwrap();
+    assert_eq!(exp_of(&child), short_end);
+    let renewed = edge.renew(&first, near).unwrap();
+    assert_eq!(exp_of(&renewed), short_end);
+    let child = edge.exchange(&second, near).unwrap();
+    assert_eq!(exp_of(&child), short_end);
+
+    // Past it, with no check proving the session alive, nothing is minted.
+    let refused = edge.exchange(&first, short_end.plus(Duration::from_secs(1)));
+    assert!(
+        matches!(
+            refused,
+            Err(MintError::SessionRefused(SessionRefusal::EdgeTokenExpired {
+                expired_at,
+                failed_check: None,
+            })) if expired_at == short_end
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_tree_that_ends_leaves_its_session_and_a_session_without_trees_goes() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let root = edge
+        .mint(
+            edge.user_root(
+                "alice",
+                1,
+                T0.plus(HOUR),
+                Some(edge_session("sid-1", "alice")),
+            ),
+            T0,
+        )
+        .unwrap();
+    let tree_end = UnixMillis::from_secs(root.claims.exp).plus(15 * MINUTE);
+    assert_eq!(edge.svc.store_size().sessions, 1);
+    assert!(edge.svc.drop_ended_trees(T0.plus(HOUR)) >= 1);
+    assert_eq!(edge.svc.store_size().sessions, 0);
+    assert_eq!(edge.svc.next_session_check(tree_end), None);
+    // The session is recreated from the edge's claims when the person opens another tree.
+    edge.mint(
+        edge.user_root(
+            "alice",
+            3,
+            T0.plus(2 * HOUR),
+            Some(edge_session("sid-1", "alice")),
+        ),
+        T0.plus(HOUR),
+    )
+    .unwrap();
+    assert_eq!(edge.svc.store_size().sessions, 1);
+}
+
+#[test]
+fn an_edge_session_debugs_without_its_key_or_subject() {
+    let session = edge_session("sid-secret-1", "alice@example.com");
+    let text = format!("{session:?}");
+    assert!(!text.contains("sid-secret-1"), "{text}");
+    assert!(!text.contains("alice"), "{text}");
+    assert!(text.contains("okta-prod"), "{text}");
+}

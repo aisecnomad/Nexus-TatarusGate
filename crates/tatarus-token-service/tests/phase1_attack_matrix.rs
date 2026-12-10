@@ -379,6 +379,8 @@ fn confused_deputy() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -470,6 +472,8 @@ fn audience_replay() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -642,6 +646,8 @@ fn idp_termination() {
                 high_assurance: false,
                 advisory_label: Some("assistant-v2".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -722,6 +728,8 @@ fn idp_termination() {
                 high_assurance: false,
                 advisory_label: Some("assistant-v2".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -837,6 +845,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: Some("label-alpha".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &empty_rev,
@@ -864,6 +874,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: Some("label-beta".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &empty_rev,
@@ -973,6 +985,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_spiffe,
@@ -1005,6 +1019,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_pod,
@@ -1035,6 +1051,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_pod,
@@ -1109,6 +1127,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_tool_and_backend,
@@ -1139,6 +1159,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_tool_and_backend,
@@ -1174,6 +1196,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_ns,
@@ -1204,6 +1228,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_ns,
@@ -1234,6 +1260,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_ns,
@@ -1321,6 +1349,8 @@ fn state_isolation() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1352,6 +1382,8 @@ fn state_isolation() {
             high_assurance: false,
             advisory_label: None,
             operation_binding: None,
+
+            session: None,
         },
         &world.roots,
         &rev,
@@ -1407,6 +1439,8 @@ fn state_isolation() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1480,6 +1514,8 @@ fn hop_budget() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1628,6 +1664,8 @@ fn hop_budget() {
             high_assurance: false,
             advisory_label: None,
             operation_binding: None,
+
+            session: None,
         },
         &world.roots,
         (&bench_edge, &bench_actor),
@@ -1692,6 +1730,8 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1740,6 +1780,8 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1816,7 +1858,9 @@ proptest! {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
-            },
+
+                session: None,
+},
             &world.roots,
             &rev,
             T0,
@@ -1903,6 +1947,8 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 high_assurance: false,
                 advisory_label: Some("lbl-protected".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1935,6 +1981,8 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -2043,6 +2091,8 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         high_assurance: false,
         advisory_label: None,
         operation_binding: None,
+
+        session: None,
     };
     let root = svc
         .mint_root(root_request.clone(), &world.roots, &revocations, T0)
@@ -2318,6 +2368,8 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
                 high_assurance: true,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -2442,6 +2494,8 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -2523,6 +2577,8 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world2.roots,
             &rev,
@@ -2652,6 +2708,8 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                     high_assurance: false,
                     advisory_label: None,
                     operation_binding: None,
+
+                    session: None,
                 },
                 &world.roots,
                 &rev,

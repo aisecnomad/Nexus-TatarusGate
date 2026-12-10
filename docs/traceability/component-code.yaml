@@ -48,12 +48,15 @@ components:
       signed entry catalog with per-tool cumulative limits and high-impact markers, the exchange path
       that reads a call's amount from its canonical request and reserves it against the user's and
       the agent's running totals, dispatch-outcome release of reservations, seven-selector
-      synchronous revocation and IdP session-cutoff set, per-pod state isolation, 15-minute renewal
+      synchronous revocation and IdP session-cutoff set, the identity-provider session book that
+      polls each provider while a session has a live tree and ends a session's trees when the
+      provider ends it, per-pod state isolation, 15-minute renewal
       window, separate forwarding-gateway egress binding, and SVID-bound high-assurance exchange
       over tatarus-exchange-proof), PostgreSQL replay store
       (tatarus-postgres-replay), IdP session check and expiry rules (tatarus-idp-session, ADR 0024),
-      and Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters (tatarus-federation). Live HTTP/mTLS
-      service deployment remains separate.
+      and Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters (tatarus-federation), reached from
+      the service's federated root mint for three-legged credentials. Live HTTP/mTLS service
+      deployment remains separate.
   approval-verifier:
     level: library
     crates:
