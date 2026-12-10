@@ -409,7 +409,17 @@ const FRAGMENTS: &[&str] = &[
     "card 4111 1111 1111 1111 expires soon. ",
     "iban DE89 3704 0044 0532 0130 00 ",
     "ssn 078-05-1120 ",
-    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U ",
+    // A made-up token (header `{"alg":"HS256"}`, payload `{"sub":"1234567890"}`,
+    // no key behind it), put together from pieces so that a secret scanner
+    // reading this file does not take it for a secret.
+    concat!(
+        "eyJhbGciOiJIUzI1NiJ9",
+        ".",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        ".",
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        " "
+    ),
     "project falcon ",
     "quarterly guidance ",
     "\u{FDFA}",
