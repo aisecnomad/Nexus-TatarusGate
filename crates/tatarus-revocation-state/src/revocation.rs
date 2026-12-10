@@ -205,12 +205,6 @@ pub enum KillOrigin {
     Automated,
 }
 
-impl KillOrigin {
-    const fn is_operator(&self) -> bool {
-        matches!(self, Self::Operator)
-    }
-}
-
 /// Revocation statement committed by the local authority.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -222,8 +216,11 @@ pub struct Kill {
     /// Stable operator- or issuer-supplied reason.
     pub reason_code: String,
     /// Write origin class governing journal admission quotas (V22).
-    /// Omitted on the wire when [`KillOrigin::Operator`] to preserve canonical compatibility.
-    #[serde(default, skip_serializing_if = "KillOrigin::is_operator")]
+    ///
+    /// Always written. A journal record from before this field existed omits it
+    /// and still reads as [`KillOrigin::Operator`]. A [`KillRequest`] that omits
+    /// it is [`KillOrigin::Automated`], so a client must send `operator` explicitly.
+    #[serde(default)]
     pub origin: KillOrigin,
     /// Optional session-ending cutoff timestamp in Unix milliseconds (V23).
     ///

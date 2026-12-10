@@ -647,6 +647,20 @@ fn an_omitted_origin_on_a_kill_request_is_automated() -> Result<()> {
     });
     let operator: KillRequest = serde_json::from_value(explicit)?;
     assert_eq!(operator.kill.origin, KillOrigin::Operator);
+
+    // The CLI sends `Kill::operator`, which must still be operator after the
+    // authority reads it. Omitting the field on that path used to change the
+    // acknowledgment hash and the SPIRE revocation drill failed closed.
+    let sent = KillRequest {
+        cluster: CLUSTER.to_owned(),
+        authority_key: [7; 32],
+        kill: Kill::operator(selector, "oncall", "emergency_kill"),
+        challenge: [9; 32],
+    };
+    let wire = serde_json::to_value(&sent)?;
+    assert_eq!(wire["kill"]["origin"], "operator");
+    let received: KillRequest = serde_json::from_value(wire)?;
+    assert_eq!(received.kill.origin, KillOrigin::Operator);
     Ok(())
 }
 

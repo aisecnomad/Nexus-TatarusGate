@@ -83,8 +83,14 @@ def run(args, timeout=5):
     if result.returncode:
         # Masked before it is cut: a credential cut at the limit could leave a remainder too
         # short to be recognised.
-        reason = redact(result.stderr)[:600]
-        raise RuntimeError(f"{Path(args[0]).name} {args[1]} failed: {reason.strip()}")
+        # A drill that exits 1 puts the cause on stdout and leaves stderr empty.
+        # Print both, or the CI line is "python3 -B failed:" with no reason.
+        reason = redact(result.stderr).strip()
+        if not reason:
+            reason = redact(result.stdout).strip()
+        if not reason:
+            reason = f"exit {result.returncode} with no output"
+        raise RuntimeError(f"{Path(args[0]).name} {args[1]} failed: {reason[:600]}")
     return result.stdout
 
 
