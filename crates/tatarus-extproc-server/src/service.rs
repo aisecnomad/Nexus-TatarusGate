@@ -504,6 +504,14 @@ fn policy_error(id: Option<&RequestId>) -> ProcessingResponse {
     )
 }
 
+/// Gate 8's ruling once the outcome is recorded and any debt settled.
+enum Ruled {
+    /// Return this body to the caller.
+    Deliver(Vec<u8>),
+    /// Answer the caller with this instead.
+    Withhold(EnvoyImmediateResponse),
+}
+
 /// What one message does to the stream.
 enum Step {
     /// Send this and read on.
@@ -810,12 +818,49 @@ impl<G: Gateway> Stream<G> {
             );
             ruling.answer = ResponseAnswer::Withhold;
         }
-        let (outcome, record) = answered.record(backend, reply).await.into_parts();
-        self.server.gateway.outcome_recorded(record);
-        match outcome {
-            tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
+        // The record is the sent call's last duty and must not be lost with
+        // the stream, which can end while the outcome is being appended:
+        // the server's stream lifetime runs out, or Envoy goes away. It
+        // runs as its own task, which the stream waits for but does not
+        // own, and settles a withheld response's debt itself.
+        let gateway = Arc::clone(&self.server.gateway);
+        let recorded = tokio::spawn(async move {
+            let (outcome, record) = answered.record(backend, reply).await.into_parts();
+            gateway.outcome_recorded(record);
+            match outcome {
+                tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
+                    Ruled::Deliver(delivery.into_response())
+                }
+                tatarus_envoy::ExtProcResponseOutcome::Withhold {
+                    response,
+                    mut refused,
+                } => {
+                    if let Some(debt) = refused.take_debt() {
+                        gateway.settle(debt);
+                    }
+                    Ruled::Withhold(response)
+                }
+            }
+        });
+        let ruled = match recorded.await {
+            Ok(ruled) => ruled,
+            Err(error) => {
+                // The task panicked and dropped what it held; `tatarus-pep`
+                // counts the drop. The backend may have acted: the caller
+                // is told the outcome is unknown, not to retry.
+                tracing::error!(%error, operation = %operation, "recording a call's outcome failed");
+                return Step::Last(immediate(
+                    &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                        Reason::OutcomeUnknown,
+                        Stage::InspectAndRecord,
+                    )),
+                    self.request_id.as_ref(),
+                ));
+            }
+        };
+        match ruled {
+            Ruled::Deliver(body) => {
                 self.released = true;
-                let body = delivery.into_response();
                 let phase = match end {
                     // The release is empty here: a body was withheld above.
                     ResponseEnd::Trailers(trailers) => {
@@ -843,15 +888,7 @@ impl<G: Gateway> Stream<G> {
                     Some(mutation),
                 ))
             }
-            tatarus_envoy::ExtProcResponseOutcome::Withhold {
-                response,
-                mut refused,
-            } => {
-                if let Some(debt) = refused.take_debt() {
-                    self.server.gateway.settle(debt);
-                }
-                Step::Last(immediate(&response, self.request_id.as_ref()))
-            }
+            Ruled::Withhold(response) => Step::Last(immediate(&response, self.request_id.as_ref())),
         }
     }
 

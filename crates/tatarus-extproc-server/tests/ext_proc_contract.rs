@@ -27,6 +27,9 @@
 //! conformance audit when the server holds it (`MODE-081`), but its replies
 //! are `streamed_response` mutations this server does not write: such a
 //! stream is refused before the Engine.
+//!
+//! A sent call's outcome is recorded however its stream ends, including
+//! when the stream's lifetime runs out while the record is being written.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -36,6 +39,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bytes::Bytes;
+use common::Mode;
 use common::envoy::{
     BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Client, Harness, ROUTE, Script, caller_headers,
     check_request, eventually, request_body, request_body_with, request_headers, request_trailers,
@@ -50,7 +54,7 @@ use tatarus_extproc_server::proto::{
     Mutation, ProcessingResponse, ProtocolConfiguration, Request as EnvoyRequest,
     Response as EnvoyResponse, TrailersResponse, body_send_mode, response_status,
 };
-use tatarus_extproc_server::{GrpcLimits, RouteSettings};
+use tatarus_extproc_server::{Code, GrpcLimits, RouteSettings};
 
 /// Gates 1 to 3 for one call; the tag its stream presents.
 async fn admit(harness: &Harness, envoy: &mut Client) -> String {
@@ -424,6 +428,48 @@ async fn a_full_duplex_streamed_body_is_refused_before_the_engine() {
         assert_eq!(seen.exchanges, 0);
         assert!(seen.records.is_empty());
     }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway() {
+    let harness = Harness::start_with(Script::default(), |mut settings| {
+        settings.stream_lifetime = Duration::from_millis(1_500);
+        settings
+    })
+    .await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let opened = tokio::time::Instant::now();
+    let mut stream = forward(&mut envoy, &tag).await;
+    assert!(
+        opened.elapsed() < Duration::from_millis(1_000),
+        "precondition: the request side ended early in the stream's lifetime"
+    );
+
+    // The outcome's append waits on replicas slower than the WAL client's
+    // one-second deadline, and the stream's lifetime ends while it waits.
+    harness
+        .gateway
+        .replicas
+        .set_all(Mode::Slow(Duration::from_millis(2_500)));
+    tokio::time::sleep_until(opened.checked_add(Duration::from_millis(1_200)).unwrap()).await;
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body(BACKEND_BODY)).await;
+    assert_eq!(
+        stream.finish().await,
+        i32::from(Code::DEADLINE_EXCEEDED.value())
+    );
+
+    assert!(
+        eventually(|| harness.gateway.seen().records.len() == 1).await,
+        "the outcome reached the gateway after the stream ended"
+    );
+    assert!(matches!(
+        harness.gateway.seen().records[0],
+        OutcomeRecord::Unrecorded(_)
+    ));
     harness.stop().await;
 }
 
