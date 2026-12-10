@@ -429,8 +429,14 @@ fn replace_body(
 /// caller could carry a credential or the call's mark upstream in one, and a
 /// backend could carry anything back past Gate 8, which rules on the body
 /// and headers. Neither an MCP request nor its response needs a trailer, so
-/// none crosses. (Envoy does not let a processor remove `host` or `:`-names;
-/// HTTP/2 forbids pseudo-headers in trailers.)
+/// none crosses.
+///
+/// Except what Envoy keeps from a processor: it skips, and counts as a
+/// rejected mutation, the removal of `host` and of `:`-names always, and of
+/// `x-envoy-*` names unless the filter's `mutation_rules` set `allow_envoy`
+/// (`mutation_rules.cc`, `Checker::isAllowed`). A trailer with such a name
+/// still crosses. HTTP/2 forbids pseudo-headers in trailers, and a recipient
+/// does not merge a trailer into its header section (RFC 9110, 6.5.1).
 fn remove_trailers(
     response: EnvoyResponseKind,
     trailers: Option<crate::proto::HeaderMap>,
