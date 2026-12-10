@@ -29,6 +29,14 @@
 //! true`: the map form joins a repeated header into one value, and a
 //! `Check` in that form is refused.
 //!
+//! A denial keeps the status `Check` chose. Envoy sends the denial's local
+//! reply through the `ext_proc` filter too, as a stream whose first message
+//! is the response; `Check` marks each denial with a single-use tag
+//! (`x-tatarus-denial`) bound to its status, and that stream passes the
+//! reply unchanged, the mark removed. Any other stream that starts at the
+//! response is refused `403`, so a backend's answer cannot come back past
+//! Gate 8 under a configuration that skips the request phase.
+//!
 //! The server does not decide anything itself. Every decision is the
 //! library's ([`tatarus_envoy`], [`tatarus_extproc`], and the [`Ports`]
 //! implementation a deployment supplies through [`Gateway`]); this crate
