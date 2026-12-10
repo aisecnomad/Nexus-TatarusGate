@@ -1236,159 +1236,994 @@ fn is_compact_jwt(s: &str) -> bool {
         })
 }
 
-/// One payment-card network range: the leading digits that identify the issuer
-/// (IIN/BIN prefix) and the account-number lengths issued under them.
-struct CardIssuerRange {
-    /// Number of leading digits compared.
-    prefix_digits: usize,
-    /// Lowest matching prefix value.
-    first: u16,
-    /// Highest matching prefix value.
-    last: u16,
-    /// Shortest account-number length issued in the range.
-    min_len: usize,
-    /// Longest account-number length issued in the range.
-    max_len: usize,
-    /// Lengths between `min_len` and `max_len` that are *not* issued.
-    skipped_lens: &'static [usize],
-}
+/// Card-number lengths as a set: bit `n` is set when `n`-digit numbers are
+/// issued in a range (`EM-02c`).
+type CardLengths = u32;
 
-const fn issuer(
-    prefix_digits: usize,
-    first: u16,
-    last: u16,
-    min_len: usize,
-    max_len: usize,
-) -> CardIssuerRange {
-    CardIssuerRange {
-        prefix_digits,
-        first,
-        last,
-        min_len,
-        max_len,
-        skipped_lens: &[],
+/// The set that holds the one length `len`.
+const fn card_length(len: u32) -> CardLengths {
+    match 1u32.checked_shl(len) {
+        Some(bit) => bit,
+        None => 0,
     }
 }
 
-/// Issuer prefixes and lengths of the card networks the detector recognises
-/// (`EM-02c`). Lengths below 13 (some Maestro cards have 12 digits) are outside
-/// the 13 to 19 digits the scanner reads.
-const CARD_ISSUER_RANGES: &[CardIssuerRange] = &[
-    // Visa: 4, lengths 13, 16 and 19.
+/// The set of the lengths `min..=max`.
+const fn card_lengths(min: u32, max: u32) -> CardLengths {
+    let mut set = 0;
+    let mut len = min;
+    while len <= max && len < u32::BITS {
+        set |= card_length(len);
+        len = len.saturating_add(1);
+    }
+    set
+}
+
+/// Whether `lengths` holds `len`.
+fn has_card_length(lengths: CardLengths, len: usize) -> bool {
+    u32::try_from(len)
+        .ok()
+        .and_then(|len| lengths.checked_shr(len))
+        .is_some_and(|rest| rest & 1 == 1)
+}
+
+const LENGTH_15: CardLengths = card_length(15);
+const LENGTH_16: CardLengths = card_length(16);
+const LENGTH_19: CardLengths = card_length(19);
+const LENGTHS_13_TO_19: CardLengths = card_lengths(13, 19);
+const LENGTHS_14_TO_19: CardLengths = card_lengths(14, 19);
+const LENGTHS_16_TO_19: CardLengths = card_lengths(16, 19);
+const VISA_LENGTHS: CardLengths = card_length(13) | LENGTH_16 | LENGTH_19;
+
+/// Digits of an issuer identification number (IIN, ISO/IEC 7812-1). The
+/// issuer table is compared on this many leading digits.
+const CARD_IIN_DIGITS: usize = 6;
+
+/// One range of issuer identification numbers of a card network and the
+/// account-number lengths issued in it.
+#[derive(Debug, Clone, Copy)]
+struct CardIssuerRange {
+    /// Lowest six-digit IIN in the range.
+    first: u32,
+    /// Highest six-digit IIN in the range.
+    last: u32,
+    /// Lengths issued in the range.
+    lengths: CardLengths,
+}
+
+/// The range of numbers that start with a prefix from `first` to `last`, two
+/// prefixes of the same number of digits (one to six): `iin(2200, 2204, ..)`
+/// holds the six-digit IINs `220000..=220499`.
+const fn iin(first: u32, last: u32, lengths: CardLengths) -> CardIssuerRange {
+    let mut scale = 1u32;
+    let mut scaled = first;
+    while scaled != 0 && scaled < 100_000 {
+        scaled = scaled.saturating_mul(10);
+        scale = scale.saturating_mul(10);
+    }
     CardIssuerRange {
-        prefix_digits: 1,
-        first: 4,
-        last: 4,
-        min_len: 13,
-        max_len: 19,
-        skipped_lens: &[14, 15, 17, 18],
-    },
-    // Mastercard: 51-55 and the 2-series 2221-2720, length 16.
-    issuer(2, 51, 55, 16, 16),
-    issuer(4, 2221, 2720, 16, 16),
-    // American Express: 34 and 37, length 15.
-    issuer(2, 34, 34, 15, 15),
-    issuer(2, 37, 37, 15, 15),
-    // Discover: 6011, 644-649 and 65, lengths 16 to 19.
-    issuer(4, 6011, 6011, 16, 19),
-    issuer(3, 644, 649, 16, 19),
-    issuer(2, 65, 65, 16, 19),
-    // JCB: 3528-3589, lengths 16 to 19.
-    issuer(4, 3528, 3589, 16, 19),
-    // Diners Club: 300-305, 3095, 36, 38 and 39, lengths 14 to 19.
-    issuer(3, 300, 305, 14, 19),
-    issuer(4, 3095, 3095, 14, 19),
-    issuer(2, 36, 36, 14, 19),
-    issuer(2, 38, 39, 14, 19),
-    // UnionPay: 62 and 81, lengths 16 to 19.
-    issuer(2, 62, 62, 16, 19),
-    issuer(2, 81, 81, 16, 19),
-    // Maestro: 50, 56-58, 63 and 67, lengths 13 to 19.
-    issuer(2, 50, 50, 13, 19),
-    issuer(2, 56, 58, 13, 19),
-    issuer(2, 63, 63, 13, 19),
-    issuer(2, 67, 67, 13, 19),
+        first: first.saturating_mul(scale),
+        last: last
+            .saturating_add(1)
+            .saturating_mul(scale)
+            .saturating_sub(1),
+        lengths,
+    }
+}
+
+/// Issuer ranges of the card networks the detector recognises, by the leading
+/// digit of the number (`EM-02c`). A digit with no range (0 and 7) rejects a
+/// number before any range is compared.
+///
+/// Sources: the issuer identification number table of the Wikipedia article
+/// "Payment card number" (networks, prefixes and lengths), and ISO/IEC 7812-1,
+/// under which a number starting with 9 belongs to a national scheme and goes
+/// on with the ISO 3166-1 numeric code of its country. Ranges marked
+/// *unconfirmed* come from issuer BIN lists or the review of `EM-02c` and are
+/// not in that table; they are kept because a missed card is a data leak and a
+/// four-digit prefix adds one Luhn-valid false positive in 100,000 numbers.
+///
+/// Not listed: GPN (Indonesia) 1946, whose 16 and 19-digit numbers are the
+/// epoch microsecond and nanosecond timestamps of September to December 2031
+/// (its other ranges, 50, 56, 58 and 60 to 63, are listed), and the Diners
+/// Club enRoute ranges 2014 and 2149, withdrawn decades ago. Lengths below 13
+/// (some Maestro cards have 12 digits) are outside the 13 to 19 digits the
+/// scanner reads.
+const CARD_ISSUERS_BY_LEADING_DIGIT: [&[CardIssuerRange]; 10] = [
+    // 0: none.
+    &[],
+    // 1: UATP, 15 digits. The range holds the legacy 15-digit JCB numbers that
+    // start with 1800.
+    &[iin(1, 1, LENGTH_15)],
+    &[
+        // Mir: 2200-2204, 16 to 19.
+        iin(2200, 2204, LENGTHS_16_TO_19),
+        // BORICA (Bulgaria): 2205, 16.
+        iin(2205, 2205, LENGTH_16),
+        // Mastercard 2-series: 2221-2720, 16.
+        iin(2221, 2720, LENGTH_16),
+        // JCB, legacy 15-digit numbers: 2131. Unconfirmed.
+        iin(2131, 2131, LENGTH_15),
+    ],
+    &[
+        // Diners Club International: 300-305, 3095, 36, 38 and 39, 14 to 19.
+        // Hipercard 3841 lies inside 38.
+        iin(300, 305, LENGTHS_14_TO_19),
+        iin(3095, 3095, LENGTHS_14_TO_19),
+        iin(36, 36, LENGTHS_14_TO_19),
+        iin(38, 39, LENGTHS_14_TO_19),
+        // China T-Union: 31, 19.
+        iin(31, 31, LENGTH_19),
+        // American Express: 34 and 37, 15.
+        iin(34, 34, LENGTH_15),
+        iin(37, 37, LENGTH_15),
+        // JCB: 3528-3589, 16 to 19. RuPay 353 and 356 and LankaPay 357111 lie
+        // inside.
+        iin(3528, 3589, LENGTHS_16_TO_19),
+    ],
+    // 4: Visa, Visa Electron and the Dankort co-brand 4571: 13, 16 and 19.
+    &[iin(4, 4, VISA_LENGTHS)],
+    &[
+        // Maestro: 50, 13 to 19. RuPay 508, Verve 506099-506198 and
+        // 507865-507964, Dankort 5019 and GPN 50 lie inside.
+        iin(50, 50, LENGTHS_13_TO_19),
+        // Mastercard: 51-55, 16.
+        iin(51, 55, LENGTH_16),
+        // Maestro: 56-58, 13 to 19. UzCard 5614 and GPN 56 and 58 lie inside.
+        iin(56, 58, LENGTHS_13_TO_19),
+    ],
+    &[
+        // 60, 16 to 19: Discover 6011, RuPay 60, Hipercard 606282, UkrCard
+        // 60400100-60420099, NPS Pridnestrovie 6054740-6054744 and GPN 60;
+        // Cabal 6042-6043, PayPak and 6035 private-label gift cards (all three
+        // unconfirmed).
+        iin(60, 60, LENGTHS_16_TO_19),
+        // China UnionPay: 62, 16 to 19. Discover 622126-622925 lies inside.
+        iin(62, 62, LENGTHS_16_TO_19),
+        // Maestro: 63, 13 to 19. InterPayment 636 and InstaPayment 637-639 lie
+        // inside.
+        iin(63, 63, LENGTHS_13_TO_19),
+        // Discover: 644-649 and 65, 16 to 19. RuPay 6521-6522, Troy 65 and
+        // Verve 650002-650027 lie inside 65.
+        iin(644, 649, LENGTHS_16_TO_19),
+        iin(65, 65, LENGTHS_16_TO_19),
+        // Maestro: 67, 13 to 19.
+        iin(67, 67, LENGTHS_13_TO_19),
+    ],
+    // 7: none.
+    &[],
+    &[
+        // China UnionPay and RuPay: 81, 16 to 19.
+        iin(81, 81, LENGTHS_16_TO_19),
+        // RuPay: 82, 16.
+        iin(82, 82, LENGTH_16),
+        // UzCard (Uzbekistan): 8600, 16.
+        iin(8600, 8600, LENGTH_16),
+    ],
+    // 9: national schemes, 9 and the country code, 16 digits unless noted.
+    &[
+        // ArCa (Armenia, 051). Unconfirmed.
+        iin(9051, 9051, LENGTH_16),
+        // Belkart (Belarus, 112). Unconfirmed.
+        iin(9112, 9112, LENGTH_16),
+        // BC Card (Republic of Korea, 410). Unconfirmed.
+        iin(9410, 9410, LENGTH_16),
+        // Elcart (Kyrgyzstan, 417). Unconfirmed.
+        iin(9417, 9417, LENGTH_16),
+        // ICBC domestic debit cards (China, not a country code), 19 digits.
+        // Unconfirmed.
+        iin(9558, 9558, LENGTH_19),
+        // mada (Saudi Arabia, 682). Unconfirmed.
+        iin(9682, 9682, LENGTH_16),
+        // Napas (Viet Nam, 704), 16 and 19 digits.
+        iin(9704, 9704, LENGTH_16 | LENGTH_19),
+        // Korti Milli (Tajikistan, 762). Unconfirmed.
+        iin(9762, 9762, LENGTH_16),
+        // Troy (Turkey, 792).
+        iin(9792, 9792, LENGTH_16),
+        // Prostir (Ukraine, 804). Unconfirmed.
+        iin(9804, 9804, LENGTH_16),
+        // Humo (Uzbekistan, 860).
+        iin(9860, 9860, LENGTH_16),
+    ],
 ];
 
-/// Returns `true` when `digits` (`0..=9`) carries an issuer prefix of a payment
-/// card network in [`CARD_ISSUER_RANGES`] and has a length that network issues.
-///
-/// Every card finding requires this as well as the Luhn checksum (`EM-02c`). One
-/// digit run in ten of any length passes Luhn, so the checksum alone reported
-/// timestamps, order numbers and other identifiers as cards. A Luhn-valid run
-/// with no known issuer is dropped, not reported at a lower level: the scoring
-/// model has no label-only level for personal data (the mildest finding action,
-/// `TaintOnly`, still raises the `sensitive_data` taint and
-/// [`DataClass::PersonalData`]), so reporting it would keep steering unrelated
-/// numbers towards approval.
-fn is_known_card_iin_and_len(digits: &[u8]) -> bool {
-    let len = digits.len();
-    CARD_ISSUER_RANGES.iter().any(|range| {
-        if len < range.min_len || len > range.max_len || range.skipped_lens.contains(&len) {
-            return false;
+/// Lengths issued by the first two digits of a number: the lengths of every
+/// range that holds numbers with those digits when each such range holds all
+/// of them, and `None` when one holds only some and the six-digit IIN decides.
+const CARD_LENGTHS_BY_TWO_DIGITS: [Option<CardLengths>; 100] = card_lengths_by_two_digits();
+
+/// Builds [`CARD_LENGTHS_BY_TWO_DIGITS`] from [`CARD_ISSUERS_BY_LEADING_DIGIT`].
+const fn card_lengths_by_two_digits() -> [Option<CardLengths>; 100] {
+    let mut table = [None; 100];
+    let mut prefix = 0u32;
+    let mut entries: &mut [Option<CardLengths>] = &mut table;
+    while let Some((entry, rest)) = entries.split_first_mut() {
+        *entry = two_digit_card_lengths(prefix);
+        prefix = prefix.saturating_add(1);
+        entries = rest;
+    }
+    table
+}
+
+/// The entry of [`CARD_LENGTHS_BY_TWO_DIGITS`] for `prefix` (`0..=99`).
+const fn two_digit_card_lengths(prefix: u32) -> Option<CardLengths> {
+    let first = prefix.saturating_mul(10_000);
+    let last = first.saturating_add(9_999);
+    let mut lengths = 0;
+    let mut slots: &[&[CardIssuerRange]] = &CARD_ISSUERS_BY_LEADING_DIGIT;
+    while let [slot, other_slots @ ..] = slots {
+        let mut ranges: &[CardIssuerRange] = slot;
+        while let [range, other_ranges @ ..] = ranges {
+            if range.first <= last && first <= range.last {
+                if range.first > first || range.last < last {
+                    return None;
+                }
+                lengths |= range.lengths;
+            }
+            ranges = other_ranges;
         }
-        let Some(prefix) = digits.get(..range.prefix_digits) else {
-            return false;
-        };
-        let value = prefix.iter().fold(0u16, |acc, &digit| {
-            acc.saturating_mul(10).saturating_add(u16::from(digit))
-        });
-        (range.first..=range.last).contains(&value)
+        slots = other_slots;
+    }
+    Some(lengths)
+}
+
+/// Lengths issued for numbers whose first six digits are `iin` under a network
+/// in [`CARD_ISSUERS_BY_LEADING_DIGIT`].
+///
+/// Every card finding requires a length from this set as well as the Luhn
+/// checksum (`EM-02c`). One digit run in ten of any length passes Luhn, so the
+/// checksum alone reported timestamps, order numbers and other identifiers as
+/// cards. A Luhn-valid run with no listed issuer is dropped, not reported at a
+/// lower level: the scoring model has no label-only level for personal data
+/// (the mildest finding action, `TaintOnly`, still raises the `sensitive_data`
+/// taint and [`DataClass::PersonalData`]), so reporting it would keep steering
+/// unrelated numbers towards approval.
+///
+/// The scan looks this up once per position a number can start at, with the
+/// six digits already folded into `iin`. The first two digits settle most
+/// numbers with one read of [`CARD_LENGTHS_BY_TWO_DIGITS`], and the leading
+/// digit selects the few ranges compared for the rest, so the cost does not
+/// grow with the table or with the lengths tried (review finding 9 of
+/// `EM-02c`).
+fn card_lengths_for_iin(iin: u32) -> CardLengths {
+    count_card_scan_step();
+    let by_two_digits = iin
+        .checked_div(10_000)
+        .and_then(|prefix| usize::try_from(prefix).ok())
+        .and_then(|prefix| CARD_LENGTHS_BY_TWO_DIGITS.get(prefix));
+    match by_two_digits {
+        Some(Some(lengths)) => return *lengths,
+        Some(None) => {}
+        None => return 0,
+    }
+    let lead = iin.checked_div(100_000).unwrap_or(0);
+    let Some(ranges) = usize::try_from(lead)
+        .ok()
+        .and_then(|lead| CARD_ISSUERS_BY_LEADING_DIGIT.get(lead))
+    else {
+        return 0;
+    };
+    ranges
+        .iter()
+        .filter(|range| (range.first..=range.last).contains(&iin))
+        .fold(0, |lengths, range| lengths | range.lengths)
+}
+
+/// Lengths issued for numbers that start with `digits` (`0..=9`); empty for
+/// fewer than six digits. See [`card_lengths_for_iin`].
+fn issued_card_lengths(digits: &[u8]) -> CardLengths {
+    digits.get(..CARD_IIN_DIGITS).map_or(0, |iin| {
+        card_lengths_for_iin(iin.iter().fold(0u32, |acc, &digit| {
+            acc.saturating_mul(10).saturating_add(u32::from(digit))
+        }))
     })
 }
 
-/// Whether `window`, a slice of a longer unbroken digit run, is reported as a
-/// card with other digits attached to it (`94111111111111111`).
+/// Whether `window`, part of a longer unbroken digit run, is reported as a
+/// card with other digits attached to it (`94111111111111111`), given the
+/// lengths issued for its prefix.
 ///
 /// Only full-length windows qualify: 16 digits or more, or a 15-digit American
 /// Express number. Shorter windows (13-digit Visa, 13 to 15-digit Maestro,
-/// 14 and 15-digit Diners Club) start at arbitrary offsets inside epoch
-/// microsecond and nanosecond timestamps and other long identifiers often
-/// enough to report one in ten of them, so a short card number is recognised
-/// only when it is the whole digit run (`EM-02c`).
-fn is_card_window_inside_digit_run(window: &[u8]) -> bool {
+/// 14 and 15-digit Diners Club, 15-digit UATP) start at arbitrary offsets
+/// inside epoch microsecond and nanosecond timestamps and other long
+/// identifiers often enough to report one in ten of them, so a short card
+/// number is recognised only when it is the whole digit run (`EM-02c`).
+fn is_card_window_inside_digit_run(window: &[u8], lengths: CardLengths) -> bool {
+    count_card_scan_step();
     let amex = window.len() == 15 && matches!(window.get(..2), Some([3, 4 | 7]));
-    (window.len() >= 16 || amex) && is_known_card_iin_and_len(window) && luhn_valid(window)
+    (window.len() >= 16 || amex) && has_card_length(lengths, window.len()) && luhn_valid(window)
 }
 
-/// Longest intra-card separator run without a line break.
-const MAX_CARD_SEPARATOR: usize = 3;
-/// Longest intra-card separator run that contains a line break.
-const MAX_CARD_SEPARATOR_WITH_BREAK: usize = 4;
-
-/// Consumes a valid intra-card separator run (spaces, tabs, `CR`/`LF` line
-/// breaks, and at most one punctuation byte from `-`, `.`, `/`, `,`, `:`, `_`,
-/// `|`) at `bytes[idx..]` iff immediately followed by an ASCII digit, returning
-/// the index of that digit. The run is at most three bytes, or four when it
-/// holds a line break (so runs such as `-\r\n ` or `\r\n\t\t` still bridge).
-fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<usize> {
-    let mut k = idx;
-    let mut punct = false;
-    let mut line_break = false;
-    let mut count = 0usize;
-    while k < bytes.len() && count < MAX_CARD_SEPARATOR_WITH_BREAK {
-        let b = bytes.get(k).copied().unwrap_or(0);
-        if matches!(b, b' ' | b'\t') {
-            k = k.saturating_add(1);
-            count = count.saturating_add(1);
-        } else if matches!(b, b'\r' | b'\n') {
-            line_break = true;
-            k = k.saturating_add(1);
-            count = count.saturating_add(1);
-        } else if matches!(b, b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|') && !punct {
-            punct = true;
-            k = k.saturating_add(1);
-            count = count.saturating_add(1);
-        } else {
-            break;
+/// The card in an unbroken run of 13 to 19 digits (`run`, values `0..=9`), as
+/// a range of the run.
+///
+/// The whole run is a card at any issued length. Otherwise a full-length
+/// window (see [`is_card_window_inside_digit_run`]) is one when it is anchored
+/// at the start of the run (a card with trailing digits), or at its end when
+/// only zero padding precedes it (`0004111111111111111`) or a single digit
+/// does in a run of at most 17 (`94111111111111111`). Windows that start
+/// behind other digits are not read: in 18 and 19-digit runs they are where
+/// nanosecond timestamps and snowflake IDs carry a Luhn-valid window of a
+/// listed issuer (review finding 10 of `EM-02c`). Longer windows and windows
+/// at the start are tried first.
+fn card_in_digit_run(run: &[u8]) -> Option<(usize, usize)> {
+    let len = run.len();
+    let lead_lengths = issued_card_lengths(run);
+    if has_card_length(lead_lengths, len) && luhn_valid(run) {
+        return Some((0, len));
+    }
+    for window_len in (15..len).rev() {
+        if run
+            .get(..window_len)
+            .is_some_and(|window| is_card_window_inside_digit_run(window, lead_lengths))
+        {
+            return Some((0, window_len));
         }
     }
-    let max_len = if line_break {
-        MAX_CARD_SEPARATOR_WITH_BREAK
-    } else {
-        MAX_CARD_SEPARATOR
+    for window_len in (15..len).rev() {
+        let offset = len.saturating_sub(window_len);
+        let anchored = (offset == 1 && len <= 17)
+            || run
+                .get(..offset)
+                .is_some_and(|padding| padding.iter().all(|&digit| digit == 0));
+        if !anchored {
+            continue;
+        }
+        if let Some(window) = run.get(offset..)
+            && is_card_window_inside_digit_run(window, issued_card_lengths(window))
+        {
+            return Some((offset, len));
+        }
+    }
+    None
+}
+
+/// Earliest epoch second read as a time when written with a fraction
+/// (2001-09-09, the first ten-digit second).
+const EPOCH_SECONDS_FIRST: u64 = 1_000_000_000;
+/// Latest epoch second read as a time when written with a fraction
+/// (2038-01-19, the last second a signed 32-bit count holds).
+const EPOCH_SECONDS_LAST: u64 = 2_147_483_647;
+
+/// Whether `whole`, the digits before a decimal point, reads as an epoch time
+/// in seconds (ten digits) or milliseconds (thirteen) from 2001 to 2038.
+///
+/// No card number is written with a decimal point after its tenth or
+/// thirteenth digit, but `1796774400.12345` and `1796774400123.45` join into
+/// fifteen digits that start with 1, the shape of a UATP number (`EM-02c`).
+fn is_epoch_time(whole: &[u8]) -> bool {
+    let value = whole.iter().fold(0u64, |acc, &digit| {
+        acc.saturating_mul(10).saturating_add(u64::from(digit))
+    });
+    match whole.len() {
+        10 => (EPOCH_SECONDS_FIRST..=EPOCH_SECONDS_LAST).contains(&value),
+        13 => (EPOCH_SECONDS_FIRST.saturating_mul(1_000)
+            ..=EPOCH_SECONDS_LAST.saturating_mul(1_000).saturating_add(999))
+            .contains(&value),
+        _ => false,
+    }
+}
+
+/// Digits kept of one run: one more than the longest card number, which is
+/// enough to tell a longer run from a card.
+const MAX_KEPT_RUN_DIGITS: usize = 20;
+
+/// The Luhn value of a doubled digit: twice the digit, less 9 above 9.
+const LUHN_DOUBLED: [u8; 10] = [0, 2, 4, 6, 8, 1, 3, 5, 7, 9];
+
+/// A maximal run of digits in the text the card scan reads.
+#[derive(Debug, Clone, Copy, Default)]
+struct CardDigitRun {
+    /// Offset of the run's first byte.
+    start: usize,
+    /// Offset just past the run.
+    end: usize,
+    /// Position of the run's first digit among the digits kept.
+    first_digit: usize,
+    /// Digits kept of the run: all of them, up to [`MAX_KEPT_RUN_DIGITS`].
+    len: usize,
+    /// Whether the gap after the run joins it to the next run as groups of one
+    /// number (see [`consume_card_separator`]).
+    joins_next: bool,
+    /// Whether the run is an epoch time (see [`is_epoch_time`]) and a decimal
+    /// point joins it to the next run, so the two are a time with a fraction.
+    epoch_time_before_fraction: bool,
+}
+
+/// A digit kept by the card scan, with the Luhn sums (modulo 10) of the digits
+/// kept before it.
+#[derive(Debug, Clone, Copy, Default)]
+struct CardDigit {
+    value: u8,
+    /// Sum of the digits before, those at even positions doubled.
+    even_doubled_before: u8,
+    /// Sum of the digits before, those at odd positions doubled.
+    odd_doubled_before: u8,
+    /// Index of the run that holds the digit.
+    run: usize,
+    /// The digit and the five kept after it, as a six-digit IIN; 0 until they
+    /// are kept.
+    iin: u32,
+}
+
+/// Digits the card scan holds. A start is tested while the digits from it to
+/// the end of the last run a card starting there can reach are held: fewer
+/// than 19 before that run and at most [`MAX_KEPT_RUN_DIGITS`] of it, so
+/// fewer than 40.
+const CARD_DIGIT_SLOTS: usize = 64;
+/// Runs the card scan holds: those from the start it is testing to the last
+/// run a card starting there can reach, at most 19.
+const CARD_RUN_SLOTS: usize = 32;
+
+/// Whether item `index` is still held in a ring of `slots` items after
+/// `count` items were put in it.
+fn ring_holds(index: usize, count: usize, slots: usize) -> bool {
+    count
+        .checked_sub(index)
+        .is_some_and(|behind| (1..=slots).contains(&behind))
+}
+
+/// `sum + digit` modulo 10, for a sum and a digit below 10.
+fn add_mod_ten(sum: u8, digit: u8) -> u8 {
+    let total = sum.wrapping_add(digit);
+    total.checked_sub(10).unwrap_or(total)
+}
+
+/// The digit runs of a text, read left to right once, and the digits kept of
+/// them. The card scan holds only the last runs and digits read, in two
+/// fixed rings, enough for every run from the start it is testing to the last
+/// run a card starting there can reach (at most 19 digits away), so memory
+/// stays bounded and every byte, gap and digit is read once.
+///
+/// Luhn sums of every prefix are kept with the digits, so whether the digits
+/// between two positions pass the checksum is one comparison, whichever start
+/// and length is tested (`EM-02c`, review finding 9).
+struct CardDigitRuns<'b> {
+    bytes: &'b [u8],
+    /// Where the search for the next run begins.
+    next_byte: usize,
+    /// Run `k` is at `runs[k % CARD_RUN_SLOTS]` while it is held.
+    runs: [CardDigitRun; CARD_RUN_SLOTS],
+    /// Runs read so far.
+    runs_read: usize,
+    /// Digit `k` is at `digits[k % CARD_DIGIT_SLOTS]` while it is held.
+    digits: [CardDigit; CARD_DIGIT_SLOTS],
+    /// Digits kept so far.
+    digits_kept: usize,
+    /// Luhn sums of all digits kept, as in [`CardDigit`].
+    even_doubled: u8,
+    odd_doubled: u8,
+    /// The last six digits kept, as a number.
+    last_six: u32,
+}
+
+impl<'b> CardDigitRuns<'b> {
+    fn new(bytes: &'b [u8]) -> Self {
+        Self {
+            bytes,
+            next_byte: 0,
+            runs: [CardDigitRun::default(); CARD_RUN_SLOTS],
+            runs_read: 0,
+            digits: [CardDigit::default(); CARD_DIGIT_SLOTS],
+            digits_kept: 0,
+            even_doubled: 0,
+            odd_doubled: 0,
+            last_six: 0,
+        }
+    }
+
+    fn bytes(&self) -> &'b [u8] {
+        self.bytes
+    }
+
+    /// Run `index`, if it is held.
+    fn run(&self, index: usize) -> Option<CardDigitRun> {
+        if !ring_holds(index, self.runs_read, CARD_RUN_SLOTS) {
+            return None;
+        }
+        self.runs.get(index % CARD_RUN_SLOTS).copied()
+    }
+
+    /// Reads runs until run `index` is held; `false` when the text has no
+    /// such run.
+    fn read_to(&mut self, index: usize) -> bool {
+        while self.runs_read <= index {
+            if self.read_run().is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reads the next run and returns it; `None` when the text has no more.
+    fn read_run(&mut self) -> Option<CardDigitRun> {
+        let bytes = self.bytes;
+        let mut start = self.next_byte;
+        while bytes.get(start).is_some_and(|b| !b.is_ascii_digit()) {
+            start = start.saturating_add(1);
+        }
+        if start >= bytes.len() {
+            self.next_byte = start;
+            return None;
+        }
+        let first_digit = self.digits_kept;
+        let run = self.runs_read;
+        let mut end = start;
+        while let Some(&byte) = bytes.get(end).filter(|b| b.is_ascii_digit()) {
+            count_card_scan_step();
+            if end.saturating_sub(start) < MAX_KEPT_RUN_DIGITS {
+                self.keep_digit(byte.saturating_sub(b'0'), run);
+            }
+            end = end.saturating_add(1);
+        }
+        let len = end.saturating_sub(start).min(MAX_KEPT_RUN_DIGITS);
+        let gap = consume_card_separator(bytes, end);
+        let epoch_time_before_fraction = matches!(bytes.get(end), Some(b'.' | b','))
+            && gap == Some(end.saturating_add(1))
+            && self.is_epoch_time_at(first_digit, len);
+        self.next_byte = gap.unwrap_or(end);
+        let read = CardDigitRun {
+            start,
+            end,
+            first_digit,
+            len,
+            joins_next: gap.is_some(),
+            epoch_time_before_fraction,
+        };
+        if let Some(slot) = self.runs.get_mut(run % CARD_RUN_SLOTS) {
+            *slot = read;
+        }
+        self.runs_read = run.saturating_add(1);
+        Some(read)
+    }
+
+    fn keep_digit(&mut self, value: u8, run: usize) {
+        if let Some(slot) = self.digits.get_mut(self.digits_kept % CARD_DIGIT_SLOTS) {
+            *slot = CardDigit {
+                value,
+                even_doubled_before: self.even_doubled,
+                odd_doubled_before: self.odd_doubled,
+                run,
+                iin: 0,
+            };
+        }
+        self.digits_kept = self.digits_kept.saturating_add(1);
+        // Below 1_000_000 before, so below 10_000_000 here: no wrap.
+        self.last_six = self
+            .last_six
+            .wrapping_mul(10)
+            .wrapping_add(u32::from(value))
+            % 1_000_000;
+        if let Some(sixth_last) = self.digits_kept.checked_sub(CARD_IIN_DIGITS)
+            && let Some(digit) = self.digits.get_mut(sixth_last % CARD_DIGIT_SLOTS)
+        {
+            digit.iin = self.last_six;
+        }
+        let doubled = LUHN_DOUBLED.get(usize::from(value)).copied().unwrap_or(0);
+        let (even_add, odd_add) = if self.digits_kept.is_multiple_of(2) {
+            // The digit just kept is at an odd position.
+            (value, doubled)
+        } else {
+            (doubled, value)
+        };
+        self.even_doubled = add_mod_ten(self.even_doubled, even_add);
+        self.odd_doubled = add_mod_ten(self.odd_doubled, odd_add);
+    }
+
+    /// Digit `position`, if it is held.
+    fn digit(&self, position: usize) -> Option<CardDigit> {
+        if !ring_holds(position, self.digits_kept, CARD_DIGIT_SLOTS) {
+            return None;
+        }
+        self.digits.get(position % CARD_DIGIT_SLOTS).copied()
+    }
+
+    /// Copies the `out.len()` digits kept from `position` on into `out`.
+    fn copy_digits(&self, position: usize, out: &mut [u8]) -> Option<()> {
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = self.digit(position.saturating_add(k))?.value;
+        }
+        Some(())
+    }
+
+    /// Whether the `len` digits kept from `position` on read as an epoch time.
+    fn is_epoch_time_at(&self, position: usize, len: usize) -> bool {
+        let mut whole = [0u8; 13];
+        let Some(whole) = whole.get_mut(..len) else {
+            return false;
+        };
+        self.copy_digits(position, whole).is_some() && is_epoch_time(whole)
+    }
+
+    /// Luhn sums of the digits kept before `position`.
+    fn sums_before(&self, position: usize) -> Option<(u8, u8)> {
+        if position == self.digits_kept {
+            return Some((self.even_doubled, self.odd_doubled));
+        }
+        let digit = self.digit(position)?;
+        Some((digit.even_doubled_before, digit.odd_doubled_before))
+    }
+
+    /// Whether the digits kept from a position up to `to` pass the Luhn
+    /// checksum, given `before`, the [`Self::sums_before`] that position. For
+    /// 13 to 19 digits of which the first is not 0 (the callers' numbers carry
+    /// an issuer prefix, and none starts with 0) the answer is the one
+    /// [`luhn_valid`] gives.
+    fn luhn_valid(&self, before: (u8, u8), to: usize) -> bool {
+        let Some(after) = self.sums_before(to) else {
+            return false;
+        };
+        // The last digit is never doubled, so those at the parity of `to` are.
+        if to.is_multiple_of(2) {
+            before.0 == after.0
+        } else {
+            before.1 == after.1
+        }
+    }
+}
+
+/// Spaces that still join two groups of a card number on one line
+/// (`4111    1111    1111    1111`).
+const MAX_CARD_SPACES: usize = 4;
+/// Whitespace characters that still join two groups on one line when one of
+/// them is a tab. Four tabs align the columns of a table, not card groups.
+const MAX_CARD_TABBED_GAP: usize = 3;
+/// Whitespace characters after a line break (the indentation of the next
+/// line) that still join two groups.
+const MAX_CARD_INDENT: usize = 16;
+/// Line breaks that still join two groups. Four keeps every gap the scan
+/// joined before `EM-02c`, such as `\n\n\n\n`.
+const MAX_CARD_LINE_BREAKS: usize = 4;
+
+/// One element of the gap between two groups of a card number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardGapUnit {
+    /// A space, U+00A0 no-break space or the `&nbsp;` HTML reference.
+    Space,
+    /// A tab.
+    Tab,
+    /// `CR LF`, `LF` or `CR`.
+    LineBreak,
+    /// One of `- . / , : _ | +` or U+00B7 middle dot.
+    Punctuation,
+}
+
+/// The gap element at the start of `rest` and its length in bytes.
+fn card_gap_unit(rest: &[u8]) -> Option<(CardGapUnit, usize)> {
+    match rest {
+        [b' ', ..] => Some((CardGapUnit::Space, 1)),
+        [0xC2, 0xA0, ..] => Some((CardGapUnit::Space, 2)),
+        [b'\t', ..] => Some((CardGapUnit::Tab, 1)),
+        [b'\r', b'\n', ..] => Some((CardGapUnit::LineBreak, 2)),
+        [b'\r' | b'\n', ..] => Some((CardGapUnit::LineBreak, 1)),
+        [b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|' | b'+', ..] => {
+            Some((CardGapUnit::Punctuation, 1))
+        }
+        [0xC2, 0xB7, ..] => Some((CardGapUnit::Punctuation, 2)),
+        _ if rest.starts_with(b"&nbsp;") => Some((CardGapUnit::Space, 6)),
+        _ => None,
+    }
+}
+
+/// Consumes the gap between two groups of a card number at `bytes[idx..]` and
+/// returns the index of the digit after it, if one follows.
+///
+/// A gap holds at most one punctuation mark, at most [`MAX_CARD_SPACES`]
+/// spaces before a line break ([`MAX_CARD_TABBED_GAP`] whitespace characters
+/// when one is a tab), at most [`MAX_CARD_LINE_BREAKS`] line breaks, and at
+/// most [`MAX_CARD_INDENT`] whitespace characters after them. Every gap the
+/// scan joined before is still joined.
+fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<usize> {
+    // One space or mark between two groups, the common gap.
+    if let Some(
+        [
+            b' ' | b'\t' | b'\r' | b'\n' | b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|' | b'+',
+            next,
+        ],
+    ) = bytes.get(idx..idx.saturating_add(2))
+        && next.is_ascii_digit()
+    {
+        count_card_scan_step();
+        return Some(idx.saturating_add(1));
+    }
+    let mut k = idx;
+    let mut punctuation = false;
+    let mut line_breaks = 0usize;
+    // Whitespace before the first line break, and whether a tab is in it.
+    let mut gap = 0usize;
+    let mut tabbed = false;
+    // Whitespace after the first line break.
+    let mut indent = 0usize;
+    while let Some((unit, len)) = card_gap_unit(bytes.get(k..).unwrap_or_default()) {
+        count_card_scan_step();
+        match unit {
+            CardGapUnit::Space | CardGapUnit::Tab if line_breaks > 0 => {
+                indent = indent.saturating_add(1);
+                if indent > MAX_CARD_INDENT {
+                    return None;
+                }
+            }
+            CardGapUnit::Space | CardGapUnit::Tab => {
+                gap = gap.saturating_add(1);
+                tabbed |= unit == CardGapUnit::Tab;
+                let limit = if tabbed {
+                    MAX_CARD_TABBED_GAP
+                } else {
+                    MAX_CARD_SPACES
+                };
+                if gap > limit {
+                    return None;
+                }
+            }
+            CardGapUnit::LineBreak => {
+                line_breaks = line_breaks.saturating_add(1);
+                if line_breaks > MAX_CARD_LINE_BREAKS {
+                    return None;
+                }
+            }
+            CardGapUnit::Punctuation => {
+                if punctuation {
+                    return None;
+                }
+                punctuation = true;
+            }
+        }
+        k = k.saturating_add(len);
+    }
+    (k > idx && bytes.get(k).is_some_and(u8::is_ascii_digit)).then_some(k)
+}
+
+/// The zero of every decimal digit set other than ASCII: the code points of
+/// General_Category `Nd` in `UnicodeData.txt` of Unicode 15.1 whose
+/// Numeric_Value is 0. Each set is the ten code points from its zero up, in
+/// order, which the Unicode stability policy guarantees for every set.
+const NON_ASCII_DIGIT_ZEROS: [u32; 67] = [
+    0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66,
+    0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90,
+    0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
+    0x104A0, 0x10D30, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650,
+    0x116C0, 0x11730, 0x118E0, 0x11950, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16A60, 0x16AC0,
+    0x16B50, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E950,
+    0x1FBF0,
+];
+
+/// The value of `c` when it is a decimal digit of a script other than ASCII
+/// (`\u{664}` is 4).
+fn non_ascii_decimal_digit(c: char) -> Option<u8> {
+    let code = u32::from(c);
+    let below = NON_ASCII_DIGIT_ZEROS.partition_point(|&zero| zero <= code);
+    let zero = NON_ASCII_DIGIT_ZEROS.get(below.checked_sub(1)?)?;
+    u8::try_from(code.checked_sub(*zero)?)
+        .ok()
+        .filter(|&value| value < 10)
+}
+
+/// The bytes the card scan reads: the scanned text with every decimal digit
+/// of another script (`٤١١١`, `４１１１`) replaced by its ASCII digit, and
+/// where each byte came from, so a finding's span is a range of the text.
+/// Other detectors read the text unchanged.
+struct CardScanText<'a> {
+    bytes: std::borrow::Cow<'a, [u8]>,
+    /// Offset in the text of each byte, then the text's length. Empty when no
+    /// digit was replaced and the offsets are the same.
+    origins: Vec<usize>,
+}
+
+impl<'a> CardScanText<'a> {
+    fn new(text: &'a str) -> Self {
+        if text.is_ascii() || !text.chars().any(|c| non_ascii_decimal_digit(c).is_some()) {
+            return Self {
+                bytes: std::borrow::Cow::Borrowed(text.as_bytes()),
+                origins: Vec::new(),
+            };
+        }
+        let mut bytes = Vec::with_capacity(text.len());
+        let mut origins = Vec::with_capacity(text.len().saturating_add(1));
+        for (offset, c) in text.char_indices() {
+            if let Some(value) = non_ascii_decimal_digit(c) {
+                bytes.push(b'0'.saturating_add(value));
+                origins.push(offset);
+            } else {
+                let end = offset.saturating_add(c.len_utf8());
+                let encoded = text.as_bytes().get(offset..end).unwrap_or_default();
+                bytes.extend_from_slice(encoded);
+                origins.extend(offset..end);
+            }
+        }
+        origins.push(text.len());
+        Self {
+            bytes: std::borrow::Cow::Owned(bytes),
+            origins,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The offset in the text of the byte at `index`, or of the text's end
+    /// when `index` is the length.
+    fn offset(&self, index: usize) -> usize {
+        if self.origins.is_empty() {
+            index
+        } else {
+            self.origins.get(index).copied().unwrap_or(index)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Steps the card scan took on this thread: digits and gap elements read,
+    /// issuer lookups and windows tested. Tests assert the count grows
+    /// linearly with the input (`EM-02c`, review finding 9).
+    static CARD_SCAN_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Records one step of the card scan. Compiles to nothing outside tests.
+#[inline]
+fn count_card_scan_step() {
+    #[cfg(test)]
+    CARD_SCAN_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
+}
+
+/// Payment card numbers in `text`, as spans of it (`EM-02c`): 13 to 19 digits
+/// that pass the Luhn checksum and carry a listed issuer prefix with a length
+/// that issuer uses.
+///
+/// Digits of every script count (see [`CardScanText`]). A number may run over
+/// several digit runs joined by the gaps [`consume_card_separator`] accepts,
+/// may be followed by a further group, and may be glued to letters; an
+/// unbroken run of up to 19 digits may hold one as [`card_in_digit_run`]
+/// describes. Every run is read once and every start tests at most seven
+/// lengths, each in constant time, so the scan is linear in the text.
+fn scan_payment_cards(text: &str, hits: &mut Vec<DetectorSpan>) {
+    let scan_text = CardScanText::new(text);
+    let mut runs = CardDigitRuns::new(scan_text.bytes());
+    let mut index = 0usize;
+    // Every run has a digit, so `digits_end` is 0 only before the first.
+    let mut reach = CardReach::default();
+    while runs.read_to(index) {
+        let Some(first) = runs.run(index) else {
+            break;
+        };
+        if reach.index < index || reach.digits_end == 0 {
+            reach = CardReach::of(index, first);
+        }
+        let (card, next) = card_from_run(&mut runs, (index, first), &mut reach);
+        if let Some((start, end)) = card {
+            hits.push((
+                "local:pii-payment-card-luhn",
+                (scan_text.offset(start), scan_text.offset(end)),
+            ));
+        }
+        index = next.max(index.saturating_add(1));
+    }
+}
+
+/// The last run joined to the start the card scan tests that a card starting
+/// there can end with. It only moves forward.
+#[derive(Debug, Clone, Copy, Default)]
+struct CardReach {
+    /// Index of the run.
+    index: usize,
+    /// Position just past the run's digits among the digits kept.
+    digits_end: usize,
+    /// Whether the run is joined to the next.
+    joins_next: bool,
+}
+
+impl CardReach {
+    fn of(index: usize, run: CardDigitRun) -> Self {
+        Self {
+            index,
+            digits_end: run.first_digit.saturating_add(run.len),
+            joins_next: run.joins_next,
+        }
+    }
+}
+
+/// The card that starts with run `first` (its index and the run), as a range
+/// of the scanned bytes, and the run the scan goes on with.
+///
+/// `reach`, at or after `first`, is advanced to the last run joined to
+/// `first` that keeps the number within 19 digits, or to the run that breaks
+/// the chain.
+fn card_from_run(
+    runs: &mut CardDigitRuns<'_>,
+    (index, first): (usize, CardDigitRun),
+    reach: &mut CardReach,
+) -> (Option<(usize, usize)>, usize) {
+    let after = index.saturating_add(1);
+    let digits_through = |run: CardDigitRun| {
+        run.first_digit
+            .saturating_add(run.len)
+            .saturating_sub(first.first_digit)
     };
-    (count > 0 && count <= max_len && bytes.get(k).is_some_and(u8::is_ascii_digit)).then_some(k)
+    while reach.joins_next && reach.digits_end.saturating_sub(first.first_digit) < 19 {
+        count_card_scan_step();
+        let next = reach.index.saturating_add(1);
+        let run = if next == runs.runs_read {
+            runs.read_run()
+        } else {
+            runs.run(next)
+        };
+        let Some(run) = run else {
+            break;
+        };
+        *reach = CardReach::of(next, run);
+    }
+
+    // A number of joined runs, the longest first. One that ends a chain must
+    // not run on into a letter or digit; a shorter one is followed by a gap.
+    let joined = reach.digits_end.saturating_sub(first.first_digit);
+    let head = if joined >= 13 {
+        runs.digit(first.first_digit)
+    } else {
+        None
+    };
+    let lengths = head.map_or(0, |digit| card_lengths_for_iin(digit.iin));
+    if lengths != 0
+        && let Some(head) = head
+    {
+        let before = (head.even_doubled_before, head.odd_doubled_before);
+        // The issued lengths the joined runs hold, longest first.
+        let mut candidates = lengths
+            & !u32::try_from(joined)
+                .ok()
+                .and_then(|joined| u32::MAX.checked_shl(joined.saturating_add(1)))
+                .unwrap_or(0);
+        while let Some(bit) = candidates.checked_ilog2() {
+            candidates &= !card_length(bit);
+            count_card_scan_step();
+            let Ok(len) = usize::try_from(bit) else {
+                continue;
+            };
+            let past_last = first.first_digit.saturating_add(len);
+            if !runs.luhn_valid(before, past_last) {
+                continue;
+            }
+            // The run that holds the number's last digit, which must end there.
+            let Some((end_index, end)) = runs
+                .digit(past_last.saturating_sub(1))
+                .and_then(|digit| Some((digit.run, runs.run(digit.run)?)))
+            else {
+                continue;
+            };
+            if digits_through(end) == len
+                && !(end_index == after && first.epoch_time_before_fraction)
+                && (end.joins_next
+                    || !runs
+                        .bytes()
+                        .get(end.end)
+                        .is_some_and(u8::is_ascii_alphanumeric))
+            {
+                return (Some((first.start, end.end)), end_index.saturating_add(1));
+            }
+        }
+    }
+
+    // An unbroken run (`Grok-1`, `#87-M2`, a card glued to letters or to other
+    // digits). A run of more than 19 digits holds no card: its windows are
+    // where tracking numbers and long IDs looked like one (review finding 10).
+    if (13..=19).contains(&first.len) {
+        let mut values = [0u8; 19];
+        if let Some(run) = values.get_mut(..first.len)
+            && runs.copy_digits(first.first_digit, run).is_some()
+            && let Some((window_start, window_end)) = card_in_digit_run(run)
+        {
+            return (
+                Some((
+                    first.start.saturating_add(window_start),
+                    first.start.saturating_add(window_end),
+                )),
+                after,
+            );
+        }
+    }
+    (None, after)
 }
 
 /// Linear-time local PII detector (Luhn payment cards, ISO 13616 MOD-97 IBANs,
@@ -1400,111 +2235,10 @@ pub(crate) fn detect_pii(text: &str) -> Vec<DetectorHit> {
 fn scan_pii(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
-    // 1. Payment card numbers: 13 to 19 digits that pass the Luhn checksum and
-    //    carry a known issuer prefix with a length that issuer uses (`EM-02c`).
-    //    Space/tab/line-break/punctuation group separators, suffixed tokens and
-    //    longer digit runs that contain a full-length card are supported.
+    // 1. Payment card numbers (`EM-02c`).
+    scan_payment_cards(text, &mut hits);
+
     let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes.get(i).copied().unwrap_or(0);
-        let prev_is_digit = i > 0
-            && bytes
-                .get(i.saturating_sub(1))
-                .is_some_and(u8::is_ascii_digit);
-        if b.is_ascii_digit() && !prev_is_digit {
-            let start = i;
-
-            let mut digits = Vec::with_capacity(21);
-            let mut j = i;
-            let mut last_digit_end = i;
-            let mut best_prefix_match: Option<usize> = None;
-
-            while j < bytes.len() && digits.len() <= 20 {
-                let c = bytes.get(j).copied().unwrap_or(0);
-                if c.is_ascii_digit() {
-                    digits.push(c.saturating_sub(b'0'));
-                    last_digit_end = j.saturating_add(1);
-                    j = j.saturating_add(1);
-                } else if let Some(next_digit) = consume_card_separator(bytes, j) {
-                    // Record a card that ends before a trailing group
-                    // (`4111-1111-1111-1111 2026` or `4111-1111-1111-1111-2026`).
-                    if luhn_valid(&digits) && is_known_card_iin_and_len(&digits) {
-                        best_prefix_match = Some(last_digit_end);
-                    }
-                    j = next_digit;
-                } else {
-                    break;
-                }
-            }
-
-            let right_non_alnum = last_digit_end >= bytes.len()
-                || !bytes
-                    .get(last_digit_end)
-                    .copied()
-                    .unwrap_or(0)
-                    .is_ascii_alphanumeric();
-
-            let mut first_run_end = start;
-            while bytes.get(first_run_end).is_some_and(u8::is_ascii_digit) {
-                first_run_end = first_run_end.saturating_add(1);
-            }
-
-            if right_non_alnum && luhn_valid(&digits) && is_known_card_iin_and_len(&digits) {
-                hits.push(("local:pii-payment-card-luhn", (start, last_digit_end)));
-                i = last_digit_end.max(i.saturating_add(1));
-                continue;
-            }
-
-            if let Some(prefix_end) = best_prefix_match {
-                hits.push(("local:pii-payment-card-luhn", (start, prefix_end)));
-                i = prefix_end.max(i.saturating_add(1));
-                continue;
-            }
-
-            // Contiguous digit run (`Grok-1` / `#87-M2`): test its windows in
-            // O(run_len) linear time so extra leading/trailing digits
-            // (`94111111111111111`, `41111111111111119`) cannot mask a card. The
-            // whole run is accepted at any issued length (a card glued to
-            // letters, `4222222222222abc`); a window shorter than the run only
-            // at full length, see `is_card_window_inside_digit_run`.
-            let run_len = first_run_end.saturating_sub(start);
-            if run_len >= 13
-                && let Some(run_bytes) = bytes.get(start..first_run_end)
-            {
-                let run_digits: Vec<u8> =
-                    run_bytes.iter().map(|d| d.saturating_sub(b'0')).collect();
-                let mut found_inner: Option<(usize, usize)> = None;
-                if luhn_valid(&run_digits) && is_known_card_iin_and_len(&run_digits) {
-                    found_inner = Some((start, first_run_end));
-                }
-                let mut w_start = 0usize;
-                while w_start.saturating_add(15) <= run_digits.len() && found_inner.is_none() {
-                    // Prefer longer valid card lengths first (19 down to 15).
-                    for w_len in (15..=19).rev() {
-                        let w_end = w_start.saturating_add(w_len);
-                        if let Some(win) = run_digits.get(w_start..w_end)
-                            && is_card_window_inside_digit_run(win)
-                        {
-                            found_inner =
-                                Some((start.saturating_add(w_start), start.saturating_add(w_end)));
-                            break;
-                        }
-                    }
-                    w_start = w_start.saturating_add(1);
-                }
-                if let Some((m_start, m_end)) = found_inner {
-                    hits.push(("local:pii-payment-card-luhn", (m_start, m_end)));
-                    i = m_end.max(i.saturating_add(1));
-                    continue;
-                }
-            }
-
-            i = first_run_end.max(i.saturating_add(1));
-        } else {
-            i = i.saturating_add(1);
-        }
-    }
 
     // 2. MOD-97-verified IBANs (allowing spaces/tabs/hyphens inside the IBAN).
     for (start, end) in detect_ibans(text) {
@@ -2327,7 +3061,8 @@ mod tests {
             "1234_5678_9012_3452",
             // A hyphen plus line break is still a weak separator.
             "1234 5678-\n9012 3452",
-            // Aligned numeric columns (four spaces or tabs, no line break) do not bridge.
+            // Aligned numeric columns: four tabs do not bridge, and four
+            // spaces do (review finding 14 of `EM-02c`) but join no issuer.
             "1234    5678    9012    3452",
             "4111\t\t\t\t1111\t\t\t\t1111\t\t\t\t1111",
             // Numeric ID lists on separate lines stay clean.
@@ -2350,5 +3085,142 @@ mod tests {
                 .any(|(id, _)| *id == "local:pii-payment-card-luhn")
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Runs `work` and returns the steps the card scan took.
+    fn card_scan_steps_of(work: impl FnOnce()) -> u64 {
+        CARD_SCAN_STEPS.with(|steps| steps.set(0));
+        work();
+        CARD_SCAN_STEPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn card_scan_steps_are_linear_in_the_text_em02c() {
+        // Deterministic: counts steps, not wall time (review finding 9 of
+        // `EM-02c`). Every byte, gap and digit is read once and every start
+        // tests a bounded number of lengths, so the steps per byte stay under
+        // one constant at every size. Before the follow-up a start re-read up
+        // to 19 digits of joined groups and tested every window of them.
+        for unit in [
+            "0",
+            "4",
+            "4 ",
+            "4-",
+            "4\u{a0}",
+            "4&nbsp;",
+            "4\n  ",
+            "1.",
+            "4111 ",
+            "4111111111111111111 ",
+            "41111111111111111x",
+            "\u{664}",
+            "\u{664} ",
+        ] {
+            for reps in [1_000usize, 4_000, 16_000] {
+                let text = unit.repeat(reps);
+                let steps = card_scan_steps_of(|| {
+                    let mut hits = Vec::new();
+                    scan_payment_cards(&text, &mut hits);
+                });
+                let bound = u64::try_from(text.len()).unwrap() * 8;
+                assert!(
+                    steps <= bound,
+                    "{unit:?} x {reps}: {steps} steps for {} bytes",
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn card_digit_runs_check_luhn_as_luhn_valid_does_em02c() {
+        // Every start and length in digit texts split into runs by gaps: the
+        // prefix sums answer as `luhn_valid` does.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for _ in 0..200 {
+            let mut text = String::new();
+            let mut values = Vec::new();
+            while values.len() < 48 {
+                for _ in 0..=next(9) {
+                    let digit = u8::try_from(next(10)).unwrap();
+                    text.push(char::from(b'0' + digit));
+                    values.push(digit);
+                }
+                text.push_str(["-", " ", "\n", " . "][usize::try_from(next(4)).unwrap()]);
+            }
+            let mut runs = CardDigitRuns::new(text.as_bytes());
+            while runs.read_run().is_some() {}
+            assert_eq!(runs.digits_kept, values.len());
+            for from in 0..values.len() {
+                for len in 13..=19 {
+                    let Some(window) = values.get(from..from + len) else {
+                        continue;
+                    };
+                    if window[0] == 0 {
+                        continue;
+                    }
+                    let before = runs.sums_before(from).unwrap();
+                    assert_eq!(
+                        runs.luhn_valid(before, from + len),
+                        luhn_valid(window),
+                        "{window:?} in {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_ascii_digit_zeros_start_sets_of_ten_decimal_digits_em02c() {
+        assert!(
+            NON_ASCII_DIGIT_ZEROS
+                .windows(2)
+                .all(|pair| pair[0] + 10 <= pair[1])
+        );
+        for zero in NON_ASCII_DIGIT_ZEROS {
+            for value in 0..10u8 {
+                let c = char::from_u32(zero + u32::from(value)).unwrap();
+                assert!(c.is_numeric(), "{c:?}");
+                assert_eq!(non_ascii_decimal_digit(c), Some(value), "{c:?}");
+            }
+        }
+        // ASCII digits, letters, and numerals that are not decimal digits.
+        for c in [
+            '0', '9', 'a', '\u{b2}', '\u{bd}', '\u{2460}', '\u{2167}', '\u{3007}',
+        ] {
+            assert_eq!(non_ascii_decimal_digit(c), None, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn card_issuer_ranges_are_filed_by_leading_digit_em02c() {
+        for (lead, ranges) in CARD_ISSUERS_BY_LEADING_DIGIT.iter().enumerate() {
+            let lead = u32::try_from(lead).unwrap();
+            for range in *ranges {
+                assert!(range.first <= range.last, "{range:?}");
+                assert_eq!(range.first / 100_000, lead, "{range:?}");
+                assert_eq!(range.last / 100_000, lead, "{range:?}");
+                assert_ne!(range.lengths, 0, "{range:?}");
+                assert_eq!(range.lengths & !LENGTHS_13_TO_19, 0, "{range:?}");
+            }
+        }
+        // The two-digit shortcut answers as comparing every range does.
+        for iin in 0..1_000_000u32 {
+            let compared = CARD_ISSUERS_BY_LEADING_DIGIT
+                .iter()
+                .flat_map(|ranges| ranges.iter())
+                .filter(|range| (range.first..=range.last).contains(&iin))
+                .fold(0, |lengths, range| lengths | range.lengths);
+            assert_eq!(card_lengths_for_iin(iin), compared, "{iin}");
+        }
+        assert_eq!(CARD_LENGTHS_BY_TWO_DIGITS[41], Some(VISA_LENGTHS));
+        assert_eq!(CARD_LENGTHS_BY_TWO_DIGITS[22], None);
+        assert_eq!(CARD_LENGTHS_BY_TWO_DIGITS[70], Some(0));
     }
 }
