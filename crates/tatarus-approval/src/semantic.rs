@@ -336,26 +336,33 @@ impl DefaultEstimator {
                 is_write: false,
                 irreversible: None,
             },
-            _ if lower.contains("global") => ClassProfile {
-                scale: BlastRadiusScale::Global,
-                sensitivity: DataSensitivity::Public,
-                is_write: true,
-                irreversible: None,
-            },
-            _ if lower.contains("admin") => ClassProfile {
-                scale: BlastRadiusScale::Tenant,
-                sensitivity: DataSensitivity::Public,
-                is_write: true,
-                irreversible: Some("admin operations may have cascading effects"),
-            },
-            _ if lower.contains("delete") || lower.contains("destroy") => ClassProfile {
-                scale: BlastRadiusScale::Single,
-                sensitivity: DataSensitivity::Public,
-                is_write: true,
-                irreversible: Some("delete operations cannot be undone"),
-            },
             _ => ClassProfile::UNKNOWN,
         };
+
+        // The keyword heuristics for free-form labels. Scope and reversibility
+        // are read independently of each other, so that a label such as
+        // `global_delete` is both global and irreversible: a policy whose
+        // escalation threshold is Global must still escalate it for the
+        // irreversibility.
+        if lower.contains("global") {
+            profile.scale = std::cmp::max(profile.scale, BlastRadiusScale::Global);
+            profile.is_write = true;
+        }
+        if lower.contains("admin") {
+            profile.scale = std::cmp::max(profile.scale, BlastRadiusScale::Tenant);
+            profile.is_write = true;
+            profile.irreversible = profile
+                .irreversible
+                .or(Some("admin operations may have cascading effects"));
+        }
+        if lower.contains("delete") || lower.contains("destroy") {
+            profile.is_write = true;
+            profile.irreversible = Some("delete operations cannot be undone");
+        }
+        if lower.contains("write") || lower.contains("update") || lower.contains("create") {
+            profile.scale = std::cmp::max(profile.scale, BlastRadiusScale::Single);
+            profile.is_write = true;
+        }
 
         if lower.contains("secret") || lower.contains("credential") || lower.contains("key") {
             profile.sensitivity = std::cmp::max(profile.sensitivity, DataSensitivity::Restricted);
@@ -521,6 +528,33 @@ mod tests {
             &serde_json::json!({}),
         );
         assert_eq!(br.scope(), BlastRadiusScale::Global);
+    }
+
+    /// Scope and reversibility are read independently: a global delete is
+    /// global and irreversible, and a policy that escalates only above Global
+    /// still escalates it for the irreversibility.
+    #[test]
+    fn a_global_delete_is_still_irreversible() {
+        for label in ["global_delete", "destroy_global_index", "global_admin"] {
+            let (br, rev) =
+                DefaultEstimator.estimate("tool", &[label.to_owned()], &serde_json::json!({}));
+            assert_eq!(br.scope(), BlastRadiusScale::Global, "{label}");
+            assert!(matches!(rev, Reversibility::Irreversible { .. }), "{label}");
+            let lenient = SemanticApprovalPolicy {
+                auto_approve_threshold: BlastRadiusScale::None,
+                escalation_threshold: BlastRadiusScale::Global,
+            };
+            assert!(
+                matches!(
+                    lenient.evaluate(&br, &rev),
+                    ApprovalRequirement::EscalatedApproval {
+                        approvers_needed: 3,
+                        ..
+                    }
+                ),
+                "{label}"
+            );
+        }
     }
 
     /// The default policy escalates anything wider than a team, so a
