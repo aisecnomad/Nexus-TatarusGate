@@ -63,10 +63,12 @@
 //! 5. **This crate hands nothing over around a gate.** The payload leaves a
 //!    [`Forward`] only through [`Forward::dispatch`], with a [`Dispatched`]
 //!    value that must say how the send went. A [`Delivery`] is created only
-//!    by an explicit release at gate 8. The adapter itself built the payload
-//!    from the Engine's reply and holds the backend's raw response, so it
-//!    can still send or return either without this crate. What the types
-//!    make hard is doing so by mistake.
+//!    by an explicit release at gate 8. Its digest can be read before that
+//!    ([`Forward::payload_digest`]), because the dispatch intent and the
+//!    operation-bound credential are keyed on it; the bytes cannot. The
+//!    adapter itself built the payload from the Engine's reply and holds the
+//!    backend's raw response, so it can still send or return either without
+//!    this crate. What the types make hard is doing so by mistake.
 //! 6. **Nothing reserved is forgotten silently.** Once gate 3 has reserved
 //!    budget, every result says what to do with it: see [`Budget`]. Once
 //!    the Engine has opened an operation, every ending that the Engine did
