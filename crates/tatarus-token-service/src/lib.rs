@@ -12,13 +12,21 @@
 //!   every [`RevocationSelector`] (tree, workload, pod, subject, backend, tool, tenant namespace
 //!   and advisory label, plus the authenticated IdP [`RevocationSelector::SessionCutoff`]) against
 //!   the edge initiator, the actor, the audience and every upstream actor in the token's chain.
+//! - **Approvals at the mint (`ADR 0012`, `DEL-069`, `THR-125`):** The service holds the
+//!   [`tatarus_approval::Ticket`] the approvers signed, recomputes `H` from the subject the
+//!   exchange carries, re-checks the approvers in its own Registry and redeems the ticket in the
+//!   same step as the mint of the token that carries `H` ([`approvals`]). A destructive scope is
+//!   minted only so.
 //! - **Service & Forwarding-Gateway Egress Binding (`ADR 0006`, `RMP-031`):** Supports direct actor
 //!   mTLS, endpoint-vouched gateway forwarding within the 15-minute renewal window, and
 //!   request-bound SVID proof exchange via [`tatarus_exchange_proof`].
 
+pub mod approvals;
 pub mod claims;
 pub mod entry_file;
 pub mod service;
+
+pub use approvals::{ApprovalEvidence, ApprovalRefusal, MAX_TICKETS_HELD};
 
 pub use claims::{
     AT_JWT_TYP, DelegationActorChain, DelegationClaims, MAX_COMPACT_TOKEN_BYTES,

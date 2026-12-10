@@ -918,11 +918,15 @@ evidence:
     that has reserved once cannot reserve again.
 
     '
-  not_shown: 'The approval half. `mint` carries an approval the Token Service verified (`MintInputs::approval`)
-    and holds the intent to the same, but verifying the approval signatures and the taint watermark at the
-    mint, and redeeming an approval, are not built, so nothing gives it one and every call that needs one
-    is refused. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes"
-    are not tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
+  not_shown: 'The approval half of the commit. The Token Service redeems the approval ticket it holds
+    immediately before the core mint and in the same call of the service (`DEL-069`), and the ticket is
+    then spent whatever the mint does: a delegation rule the core mint refuses on, or a store, key or
+    signing failure, after the redemption leaves a redeemed ticket with no token, and the call needs a
+    new approval. The redemption and the mint are not
+    one transaction of one store, so "the approval is still unredeemed" is not a condition of the commit,
+    and "redeem one approval concurrently from two nodes" is answered by the ticket''s state in one
+    service, not by a store. The taint watermark is not verified at the mint. The transaction is the
+    test''s in-memory store; the PostgreSQL adapter is not built.
 
     '
 - requirement: LIFE-114
@@ -1024,6 +1028,8 @@ evidence:
   - tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent
   - tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline
   - tatarus-token-service::attested_intent::an_intent_written_under_an_approval_the_service_did_not_verify_is_refused
+  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
+  - tatarus-token-service::approval_redemption::without_a_redeemed_approval_the_destructive_scope_is_refused_as_before
   - tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep
   - tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged
   - tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped
@@ -1077,8 +1083,9 @@ evidence:
     The core mint is not told that a call is high-impact, so it reads an intent only for a call under
     cumulative limits. The service makes up for it only for an exchange that names an operation: an
     exchange for a high-impact call that names none reads no intent. The intent''s approval digest is
-    compared with the approval the mint verified (`IntentField::Approval`), and the service verifies none
-    yet, so an intent written under an approval is refused rather than minted for. A second intent written after the first one''s deadline and first read after the first has
+    compared with the `H` of the approval the exchange redeems (`IntentField::Approval`): an intent written
+    under an approval the exchange does not carry, and one written under none when the exchange carries
+    one, are refused rather than minted for. A second intent written after the first one''s deadline and first read after the first has
     gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So
     is a record refused as a second intent while its own time was more than 60 seconds ahead of the
     service''s clock, once the operation has gone off the record and that time has come; no replica
@@ -1974,8 +1981,9 @@ evidence:
     '
   not_shown: 'Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink
     to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the
-    service verifies none yet, so through it a mint that needs one is always refused. Rule 12''s typed grants are not built. Nor is the service
-    that would call `exchange`.
+    service gives it the `H` of a ticket it redeems at the mint (`DEL-069`) and nothing else, and no
+    exchange through the service carries an approval toward an external sink yet. Rule 12''s typed grants
+    are not built.
 
     '
 - requirement: DEL-039
@@ -2290,9 +2298,10 @@ evidence:
     `Unknown` taint, and the token carries the approval''s digest.
 
     '
-  not_shown: 'Verifying the approval: the exchange takes the digest the Token Service verified, and the service
-    verifies none yet, so through it the mint toward a tainted sink is always refused. Reading the
-    authoritative taint record is an input (`ExchangeContext::taint`).
+  not_shown: 'Through the Token Service: the exchange takes the digest of an approval the service redeemed
+    (`DEL-069`), but the service''s taint view is `Known(default)` for every exchange, so no mint through it
+    is toward a tainted tree yet and the sink case is shown only at the core. Reading the authoritative
+    taint record is an input (`ExchangeContext::taint`).
 
     '
 - requirement: DEL-069
@@ -2304,6 +2313,11 @@ evidence:
   - tatarus-token-service::destructive_scopes::a_root_for_a_destructive_scope_is_refused_and_opens_no_tree
   - tatarus-token-service::destructive_scopes::a_destructive_scope_the_backend_does_not_accept_is_refused_at_load
   - tatarus-token-service::destructive_scopes::a_live_token_whose_scope_the_file_now_marks_destructive_is_not_renewed
+  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
+  - tatarus-token-service::approval_redemption::without_a_redeemed_approval_the_destructive_scope_is_refused_as_before
+  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
+  - tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched
+  - tatarus-token-service::approval_redemption::a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing
   shows: 'A request whose scope names any of the scopes the Registry marks destructive at the target is
     refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target''s
     other scopes are minted. With an approval the Token Service verified (`ExchangeContext::approval`), the
@@ -2314,12 +2328,24 @@ evidence:
     so no path mints or re-issues such a scope to a token with no approval, and a refused request charges
     the tree nothing and opens no tree. A live token whose scope a later file marks destructive is not
     renewed, while a token in the same tree for an unmarked scope is. A file that marks a scope the backend
-    does not accept is refused at load.
+    does not accept is refused at load. Through the Token Service, the destructive scope is minted only
+    by an exchange that carries the subject of an approval ticket the service holds (`ADR 0012`): the
+    service recomputes `H` from that subject, takes no digest from the request, holds the subject to this
+    tree, user, caller, target and tool and the call''s dispatch intent to the same `H`, re-checks the
+    approvers'' standing in the approver Registry it loaded, and redeems the ticket in the same step as
+    the mint of the token that carries `H` and the `ApprovalUse` record for the Receipt WAL. The same
+    exchange again, and any other exchange under the ticket, is refused as already redeemed. A subject for
+    another tree, user, caller, target or tool, an unknown ticket, an approval with no operation, a ticket
+    that is pending rather than approved, a ticket held twice, and a service with no approver Registry
+    each redeem nothing and mint nothing, and the ticket is not touched by a subject that does not name
+    the call.
 
     '
-  not_shown: 'Verifying the approval: the Token Service verifies none yet, so no token minted through it
-    carries one and it refuses the scope. The backend or enforcement point that refuses the tool without the
-    scope. Which scopes are destructive is the entry file''s declaration per backend, not a reading of each
+  not_shown: 'Who hands the ticket to the Token Service and from where: `hold_approval_ticket` is an
+    in-process call, and the Approval Verifier''s ceremony runs in the test. The redemption and the mint
+    are one step of one service, not one transaction of a store: a delegation rule the core mint refuses
+    on after the redemption spends the ticket without a token (`LIFE-089`). The backend or enforcement
+    point that refuses the tool without the scope. Which scopes are destructive is the entry file''s declaration per backend, not a reading of each
     tool''s effect as the Registry records it; a file that declares none refuses nothing.
 
     '
@@ -3233,6 +3259,22 @@ evidence:
   not_shown: 'The Engine re-invoking a live backend''s read-only preview tool over MCP.
 
     '
+- requirement: APR-036
+  covers: partial
+  tests:
+  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
+  - tatarus-token-service::approval_redemption::a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing
+  shows: 'The Token Service mints the token that carries `H` only against a ticket in `Approved` state that
+    it holds, and `Ticket::redeem_at_mint` re-checks each approver''s credential, revocation and standing
+    against the approver Registry the service loaded before the token is minted; a pending ticket and a
+    service with no approver Registry mint nothing.
+
+    '
+  not_shown: 'The assertion itself is verified when it is recorded on the ticket, by whoever holds the
+    ticket before the service (`APR-089`); the service does not re-run the WebAuthn verification at the
+    mint. The Token Vault and third-party credentials are not built.
+
+    '
 - requirement: APR-042
   covers: partial
   tests:
@@ -3251,6 +3293,20 @@ evidence:
     from wire requests.
 
     '
+- requirement: APR-052
+  covers: full
+  tests:
+  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
+  - tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched
+  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
+  shows: 'The exchange carries the approval subject, never a digest. The Token Service computes `H` from the
+    subject (`ApprovalSubject::digest`), the ticket recomputes and compares it at redemption, and the service
+    checks the two agree before the claim is set; a dispatch intent written under a digest the node chose,
+    with the genuine subject in the exchange, is refused as an intent mismatch rather than minted under the
+    node''s digest.
+
+    '
+  not_shown: ''
 - requirement: APR-064
   covers: partial
   tests:
@@ -3350,7 +3406,8 @@ evidence:
 
     '
   not_shown: 'Atomic persistence of ticket redemption alongside token minting inside the Token Service''s
-    journal.
+    journal: the service redeems and then mints in one call (`DEL-069`), and a refusal or failure of the
+    mint after the redemption leaves a redeemed ticket with no token.
 
     '
 - requirement: APR-090
@@ -4170,6 +4227,25 @@ evidence:
     The key manager is not made unreachable: the certificate''s end is simply passed, and the signer that
     does not answer is a test double. "No token is minted under an uncertified key" is not shown: `WorkingKey::uncertified`
     signs with no certificate, for the Phase 0 corpus and tests.
+
+    '
+- requirement: THR-125
+  covers: partial
+  tests:
+  - tatarus-token-service::approval_redemption::without_a_redeemed_approval_the_destructive_scope_is_refused_as_before
+  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
+  - tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched
+  - tatarus-token-service::approval_redemption::a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing
+  - tatarus-token-service::destructive_scopes::an_exchange_for_a_destructive_scope_is_refused_and_the_tree_is_not_charged
+  shows: 'Through a caller that stands for the enforcement point, a token for a destructive scope is refused
+    (a) with no approval, (b) with an approval the node asserts by writing its digest into the dispatch
+    intent while no ticket the service holds was approved for it, and (c) with a genuine approval whose
+    subject names another request, target, tool, user, tree or caller. The service verifies the approval
+    for itself: it holds the ticket, recomputes `H`, and re-checks the approvers in its own Registry.
+
+    '
+  not_shown: 'The fixture backend that rejects a destructive call whose token carries no approval
+    (`THR-126`). The enforcement point on main sends no exchange.
 
     '
 - requirement: OBS-008

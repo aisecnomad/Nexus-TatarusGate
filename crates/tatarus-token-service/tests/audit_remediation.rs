@@ -50,6 +50,7 @@ fn exchange_to(
         target_tool: None,
         requested_scopes: scopes(scope),
         operation_binding: None,
+        approval: None,
     }
 }
 
@@ -225,6 +226,7 @@ fn an_operation_bound_token_is_not_renewed() {
             ExchangeRequest {
                 target_tool: Some(tool),
                 operation_binding: Some(operation),
+                approval: None,
                 ..exchange_to(
                     &root.compact_jws,
                     ExchangeCaller::Direct(specialist.clone()),
