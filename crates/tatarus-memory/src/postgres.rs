@@ -198,11 +198,12 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         else {
             return Ok(None);
         };
-        let version = KeyId::parse(row.try_get::<_, &str>(0).map_err(|_| Unavailable)?)
-            .map_err(|_| Unavailable)?;
+        let Ok(version) = KeyId::parse(row.try_get::<_, &str>(0).map_err(|_| Unavailable)?) else {
+            return Ok(None);
+        };
         let zone = partition_zone(&key.partition);
         let protector = self.keys.by_id(&key.partition, zone, &version)?;
-        open_record(protector, &version, key, &digest, ciphertext).map(Some)
+        Ok(open_record(protector, &version, key, &digest, ciphertext))
     }
 
     async fn insert(&self, record: &Record) -> Result<Insert, Unavailable> {
@@ -298,23 +299,21 @@ fn open_record(
     key: &EntryKey,
     address: &Sha256Digest,
     ciphertext: &[u8],
-) -> Result<Record, Unavailable> {
+) -> Option<Record> {
     if ciphertext.len() > MAX_SEALED_BYTES {
-        return Err(Unavailable);
+        return None;
     }
-    let plaintext = protector
-        .open(&aad(version, address), ciphertext)
-        .map_err(|_| Unavailable)?;
-    let opened: OpenedEntry = serde_json::from_slice(&plaintext).map_err(|_| Unavailable)?;
+    let plaintext = protector.open(&aad(version, address), ciphertext).ok()?;
+    let opened: OpenedEntry = serde_json::from_slice(&plaintext).ok()?;
     let text = Zeroizing::new(opened.text);
     if &opened.provenance.key != key
         || opened.provenance.zone != partition_zone(&key.partition)
         || text.len() > MAX_ENTRY_BYTES
         || opened.provenance.digest != sha256(text.as_bytes())
     {
-        return Err(Unavailable);
+        return None;
     }
-    Ok(Record {
+    Some(Record {
         provenance: opened.provenance,
         text,
     })

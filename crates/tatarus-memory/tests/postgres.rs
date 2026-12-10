@@ -8,21 +8,25 @@ mod fixture;
 
 use fixture::{DATABASE, Database, WRITER};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
     BackendName, Clock, DataZone, KeyId, Namespace, OperationId, SpiffeId, Subject, SystemClock,
-    ToolName, TrustDomain, Txn, UserHandle,
+    TaintFlags, TaintView, ToolName, TrustDomain, Txn, UserHandle,
 };
 use tatarus_crypto::{Secret, aead::SealingKey, sha256};
 use tatarus_devpki::DevCa;
+use tatarus_inspection::{DetectorPin, SpotlightingSeed};
 use tatarus_memory::erasure::{
     Authorize, Journal, Outcome, Plan, PostgresErasure, Preparation, Selector, Target, erase,
 };
 use tatarus_memory::{
-    EntryKey, Insert, MemoryKeys, Owner, POSTGRES_SCHEMA, Partition, PartitionTrust, PostgresStore,
-    Provenance, Record, Source, Store, Unavailable,
+    Action, Enforcement, EntryKey, Guard, GuardConfig, Insert, MemoryKeys, Owner, POSTGRES_SCHEMA,
+    Partition, PartitionTrust, PostgresStore, Provenance, Record, Session, Source, Store,
+    Unavailable,
 };
 use tatarus_net::{ExpectedServer, IdentitySource, WorkloadIdentity, client_config};
 use tokio::net::TcpStream;
@@ -32,6 +36,18 @@ use zeroize::Zeroizing;
 struct Keys {
     id: KeyId,
     key: SealingKey,
+}
+
+struct TestPolicy;
+
+impl Enforcement for TestPolicy {
+    fn permits(&self, _: &Session<'_>, _: &EntryKey, _: Action) -> Result<bool, Unavailable> {
+        Ok(true)
+    }
+
+    async fn raise_taint(&self, _: &Txn, _: TaintFlags) -> Result<(), Unavailable> {
+        Ok(())
+    }
 }
 
 impl Keys {
@@ -218,10 +234,77 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         bytes
     );
 
-    db.sql(
-        DATABASE,
-        "UPDATE tatarus_memory.entry SET ciphertext = NULL",
+    let intact_key = EntryKey {
+        id: OperationId::from_random([6; 16]),
+        ..key.clone()
+    };
+    let intact_record = Record {
+        provenance: Provenance {
+            key: intact_key.clone(),
+            ..record.provenance.clone()
+        },
+        text: record.text.clone(),
+    };
+    assert!(matches!(
+        writer.insert(&intact_record).await.unwrap(),
+        Insert::Written
+    ));
+    let corrupted_address = sha256(&canonical_bytes_of(&key).unwrap()).to_hex();
+    db.sql(DATABASE, &format!(
+        "UPDATE tatarus_memory.entry SET ciphertext = set_byte(ciphertext, 0, get_byte(ciphertext, 0) # 1)
+         WHERE address = decode('{corrupted_address}','hex')"
+    ));
+    let detector = DetectorPin::new("detectors", "1", "norm-v1", 5_000, 8_000).unwrap();
+    let guard = Guard::new(
+        &writer,
+        &TestPolicy,
+        &SystemClock,
+        GuardConfig {
+            detector: &detector,
+            policy_digest: sha256(b"test policy"),
+            curated_lifetime: ttl,
+            compliance_list: None,
+        },
     );
+    let groups = BTreeSet::new();
+    let spotlight = SpotlightingSeed::from_secret(&Secret::new(&[8; 32]));
+    let session = Session {
+        tenant: &key.partition.tenant,
+        domain: &key.partition.domain,
+        subject: &record.provenance.writer,
+        groups: &groups,
+        actor: &record.provenance.actor,
+        tree: &record.provenance.tree,
+        taint: TaintView::Known(TaintFlags::CLEAN),
+        sensitive_route: false,
+        sensitive_memory_enabled: false,
+        automatic_read: false,
+        spotlight: &spotlight,
+        turn: 0,
+    };
+    let intact = guard
+        .read_search(&session, &[key.clone(), intact_key.clone()])
+        .await
+        .unwrap();
+    assert_eq!(intact.entries.len(), 1);
+    let retained = intact.entries.first().unwrap();
+    assert_eq!(retained.key, intact_key);
+    assert_eq!(retained.text.as_str(), bytes);
+    assert!(another.insert(&record).await.is_err());
+
+    db.sql(DATABASE, &format!(
+        "UPDATE tatarus_memory.entry SET key_id = 'missing-version' WHERE address = decode('{corrupted_address}','hex')"
+    ));
+    assert!(matches!(
+        guard
+            .read_search(&session, std::slice::from_ref(&key))
+            .await,
+        Err(tatarus_memory::Error::Unavailable(_))
+    ));
+
+    db.sql(DATABASE, &format!(
+        "UPDATE tatarus_memory.entry SET ciphertext = NULL WHERE address = decode('{corrupted_address}','hex')"
+    ));
     assert!(writer.get(&key).await.unwrap().is_none());
     assert!(another.insert(&record).await.is_err());
     assert_eq!(
@@ -278,6 +361,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             .is_err()
     );
     assert!(writer.get(&record.provenance.key).await.unwrap().is_none());
+    assert!(writer.get(&intact_key).await.unwrap().is_none());
     db.sql(
         DATABASE,
         &format!(
@@ -295,7 +379,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             "SELECT count(*) FROM tatarus_memory.entry WHERE ciphertext IS NOT NULL"
         )
         .trim(),
-        "1"
+        "2",
+        "the late legal hold must preserve both intact ciphertexts"
     );
     db.sql(
         DATABASE,
