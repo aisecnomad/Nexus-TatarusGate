@@ -14,11 +14,11 @@ pub(crate) const DATABASE: &str = "tatarus";
 pub(crate) const WRITER: &str = "tatarus_writer";
 
 pub(crate) struct Database {
-    root: tempfile::TempDir,
+    pub(crate) root: tempfile::TempDir,
     pub(crate) address: SocketAddr,
 }
 
-fn run(command: &mut Command) -> String {
+pub(crate) fn run(command: &mut Command) -> String {
     let result = command.output().unwrap();
     assert!(
         result.status.success(),
@@ -29,16 +29,18 @@ fn run(command: &mut Command) -> String {
 }
 
 impl Database {
+    pub(crate) fn empty() -> Self {
+        Self {
+            root: tempfile::tempdir().unwrap(),
+            address: TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+        }
+    }
+
     pub(crate) fn start(server: &IssuedIdentity, server_ca: &DevCa, client_ca: &DevCa) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let db = Self {
-            root,
-            address: port,
-        };
+        let db = Self::empty();
         let data = db.root.path().join("data");
         let salt = Secret::<32>::random().unwrap();
         let password = Zeroizing::new(sha256(salt.expose_secret()).to_hex());
@@ -77,10 +79,20 @@ impl Database {
             .open(data.join("postgresql.conf"))
             .unwrap();
         writeln!(config, "listen_addresses = '127.0.0.1'\nport = {}\nunix_socket_directories = ''\nssl = on\nssl_min_protocol_version = 'TLSv1.3'\nssl_ca_file = 'client-ca.pem'", db.address.port()).unwrap();
-        let logfile = db.root.path().join("postgres.log");
+        db.start_process();
+        db.sql("postgres", "CREATE DATABASE tatarus");
+        db.sql(
+            DATABASE,
+            "CREATE ROLE tatarus_writer LOGIN; CREATE ROLE elevated LOGIN SUPERUSER",
+        );
+        db
+    }
+
+    pub(crate) fn start_process(&self) {
+        let logfile = self.root.path().join("postgres.log");
         let startup = Command::new("pg_ctl")
             .arg("-D")
-            .arg(data)
+            .arg(self.root.path().join("data"))
             .arg("-l")
             .arg(&logfile)
             .args(["-t", "10", "-w", "start"])
@@ -92,12 +104,6 @@ impl Database {
             String::from_utf8_lossy(&startup.stderr),
             fs::read_to_string(&logfile).unwrap_or_default()
         );
-        db.sql("postgres", "CREATE DATABASE tatarus");
-        db.sql(
-            DATABASE,
-            "CREATE ROLE tatarus_writer LOGIN; CREATE ROLE elevated LOGIN SUPERUSER",
-        );
-        db
     }
 
     pub(crate) fn sql(&self, database: &str, sql: &str) -> String {
@@ -119,7 +125,7 @@ impl Database {
     }
 }
 
-fn write_private(path: &std::path::Path, bytes: &[u8]) {
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

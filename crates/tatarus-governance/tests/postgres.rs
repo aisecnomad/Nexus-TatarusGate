@@ -5,6 +5,8 @@
 
 #[path = "../../../tests/support/postgres.rs"]
 mod fixture;
+#[path = "postgres/promotion.rs"]
+mod promotion;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -15,11 +17,11 @@ use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{Clock, Namespace, ScopeName, SpiffeId, SystemClock, TrustDomain, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, dsse};
 use tatarus_devpki::DevCa;
-use tatarus_governance::SigningPin;
 use tatarus_governance::discovery::{
-    self, Finding, LedgerError, Mode, POSTGRES_SCHEMA, PostgresLedger, Report, ScannerPin,
-    Snapshot, VerifiedReport,
+    self, Finding, LedgerError, Mode, POSTGRES_SCHEMA, PostgresLedger, Report, ReviewReason,
+    ScannerPin, Snapshot, VerifiedReport,
 };
+use tatarus_governance::{EvidenceError, SigningPin};
 use tatarus_net::{ExpectedServer, IdentitySource, WorkloadIdentity, client_config};
 use tokio::net::TcpStream;
 use tokio_postgres::{Config, NoTls, config::SslMode};
@@ -28,7 +30,7 @@ async fn ledger(
     source: &Arc<IdentitySource>,
     server: &SpiffeId,
     database: &Database,
-) -> PostgresLedger {
+) -> Result<PostgresLedger, LedgerError> {
     let client = client_config(source.clone(), ExpectedServer::Exact(server.clone())).unwrap();
     let tcp = TcpStream::connect(database.address).await.unwrap();
     let (stream, _) = client.connect_with_alpn(tcp, b"postgresql").await.unwrap();
@@ -42,7 +44,7 @@ async fn ledger(
     tokio::spawn(async move {
         let _result = connection.await;
     });
-    PostgresLedger::attach(client, DATABASE).await.unwrap()
+    PostgresLedger::attach(client, DATABASE).await
 }
 
 fn identity(name: &str) -> SpiffeId {
@@ -78,7 +80,7 @@ fn verified(
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
+#[ignore = "requires PostgreSQL 17+ initdb, pg_basebackup, pg_ctl and psql on PATH"]
 async fn scope_budget_and_replay_state_survive_new_sessions() {
     let now = SystemClock.now();
     let ttl = Duration::from_secs(300);
@@ -91,6 +93,8 @@ async fn scope_budget_and_replay_state_survive_new_sessions() {
         .issue_workload(&identity("findings-writer"), None, ttl, now)
         .unwrap();
     let database = Database::start(&server_cert, &server_ca, &client_ca);
+    let standby_cert = server_ca.issue_workload(&server, None, ttl, now).unwrap();
+    let standby = promotion::standby(&database, &standby_cert);
     database.sql(DATABASE, POSTGRES_SCHEMA);
     database.sql(DATABASE, "GRANT USAGE ON SCHEMA tatarus_discovery TO tatarus_writer;
         GRANT SELECT ON tatarus_discovery.scope TO tatarus_writer;
@@ -107,8 +111,8 @@ async fn scope_budget_and_replay_state_survive_new_sessions() {
         .unwrap(),
         Arc::new(SystemClock),
     );
-    let mut first = ledger(&source, &server, &database).await;
-    let mut second = ledger(&source, &server, &database).await;
+    let mut first = ledger(&source, &server, &database).await.unwrap();
+    let mut second = ledger(&source, &server, &database).await.unwrap();
     let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let pin = ScannerPin {
         identity: identity("scanner"),
@@ -173,33 +177,49 @@ async fn scope_budget_and_replay_state_survive_new_sessions() {
         _ => panic!("concurrent scope writers must commit one matching report"),
     }
 
+    let acknowledged = first.active_holds(&tenant, &pin.scope, now).await.unwrap();
+    assert_eq!(acknowledged.len(), 3);
     drop(first);
+    promotion::wait_for_replay(&database, &standby);
+    assert!(matches!(
+        ledger(&source, &server, &standby).await,
+        Err(LedgerError::Unavailable)
+    ));
+    promotion::fence_and_promote(&database, &standby);
+    assert!(matches!(
+        second
+            .record(verified(&pin, &signer, &report, now), &view, now)
+            .await,
+        Err(LedgerError::Unavailable)
+    ));
     drop(second);
-    let mut restarted = ledger(&source, &server, &database).await;
+    let mut restarted = ledger(&source, &server, &standby).await.unwrap();
     assert_eq!(
         restarted
             .active_holds(&tenant, &pin.scope, now)
             .await
-            .unwrap()
-            .len(),
-        3
+            .unwrap(),
+        acknowledged
     );
-    assert!(
+    assert!(matches!(
         restarted
             .record(verified(&pin, &signer, &report, now), &view, now)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(LedgerError::Evidence(EvidenceError::Scope))
+    ));
     report.sequence = 3;
     report.findings = vec![finding("delta")];
-    assert!(
-        restarted
-            .record(verified(&pin, &signer, &report, now), &view, now)
-            .await
-            .unwrap()
+    let limited = restarted
+        .record(verified(&pin, &signer, &report, now), &view, now)
+        .await
+        .unwrap();
+    assert!(limited.response.holds.is_empty());
+    assert_eq!(
+        limited
             .response
-            .holds
-            .is_empty()
+            .review
+            .get(&ScopeName::parse("delta").unwrap()),
+        Some(&ReviewReason::Budget)
     );
 
     report.sequence = 4;
@@ -210,12 +230,28 @@ async fn scope_budget_and_replay_state_survive_new_sessions() {
         .unwrap();
     assert!(incomplete.promotions_frozen);
     assert!(incomplete.response.holds.is_empty());
+    assert!(incomplete.response.review.is_empty());
     assert_eq!(
         restarted
             .active_holds(&tenant, &pin.scope, now)
             .await
-            .unwrap()
-            .len(),
-        3
+            .unwrap(),
+        acknowledged
+    );
+    // Include expired rows: retries and denials may not persist a fourth hold.
+    assert_eq!(
+        standby
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_discovery.hold")
+            .trim(),
+        "3"
+    );
+    assert_eq!(
+        standby
+            .sql(
+                DATABASE,
+                "SELECT last_sequence, frozen FROM tatarus_discovery.scope"
+            )
+            .trim(),
+        "4|t"
     );
 }
