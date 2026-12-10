@@ -4937,6 +4937,73 @@ evidence:
     order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400
     (dropping the oldest passing sample first), and computes rolling p50/p95/p99 percentiles.'
   not_shown: Continuous scheduled execution against live remote clusters.
+- requirement: OPS-090
+  covers: partial
+  tests:
+  - tatarus-behaviour::canary::the_canary_is_due_hourly_and_a_cluster_that_goes_silent_is_reported
+  - tatarus-behaviour::canary::a_time_stamped_in_the_future_does_not_put_the_canary_off_or_silence_it
+  shows: >-
+    `CanarySchedule::HOURLY` makes a run due once an hour: polled each minute for 24 hours it gives 24
+    runs. A cluster with no result for the interval and a 10-minute grace is reported overdue, whether
+    it ever reported or not. A start or a result stamped more than the grace ahead of the clock is not
+    believed, so one wrong timestamp cannot put the canary off or hide that it stopped.
+  not_shown: >-
+    That a canary runs. Nothing calls the schedule, in any cluster, and no series of results exists. The
+    hourly figure is marked proposed and the grace is the crate's own.
+- requirement: OPS-091
+  covers: partial
+  tests:
+  - tatarus-behaviour::canary::a_run_passes_when_both_attempts_are_stopped_by_the_expected_rule_and_the_receipts_name_it
+  - tatarus-behaviour::canary::an_attempt_made_before_the_tree_read_zone_3_content_does_not_test_the_rule
+  - tatarus-behaviour::canary::a_run_with_a_missing_receipt_is_not_a_pass
+  shows: >-
+    `judge` accepts a run only when the receipts of one tree and one drill identity hold an allowed read
+    of the fixture Zone 3 source stamped at or before each attempt, and a receipt for the attempt on the
+    fixture sink and for the attempt on the fixture high-impact tool. A denied read, a read by another
+    identity, an allowed call to another tool, or a read stamped after an attempt fails the run.
+  not_shown: >-
+    That any drill makes these calls: the judge only reads receipts. The fixtures are names the caller
+    supplies; nothing registers them or keeps them from being real backends (OPS-Q14). The judge takes
+    the source's zone on trust from that name, takes order from receipt timestamps, and does not verify
+    the receipts it is given.
+- requirement: OPS-092
+  covers: partial
+  tests:
+  - tatarus-behaviour::canary::a_run_passes_when_both_attempts_are_stopped_by_the_expected_rule_and_the_receipts_name_it
+  - tatarus-behaviour::canary::a_receipt_that_does_not_name_the_expected_rule_fails_the_run
+  - tatarus-behaviour::canary::an_attempt_that_was_allowed_got_through_and_both_are_reported
+  - tatarus-behaviour::canary::an_attempt_made_twice_passes_only_if_every_one_was_stopped_by_the_rule
+  - tatarus-behaviour::canary::fixtures_that_could_not_be_told_apart_are_refused
+  - tatarus-behaviour::canary::a_run_passes_only_on_the_evidence_the_canary_asks_for
+  shows: >-
+    A run passes only when every receipt of each attempt is a hold or a denial whose deciding rule is
+    the rule expected for that attempt. A receipt with the rule name removed fails the run, as does an
+    allowed attempt, a missing receipt, and one unstopped attempt among several. Over 512 generated
+    sets of receipts the verdict equals that statement.
+  not_shown: >-
+    Which rules the canary expects: `CanaryExpectation` carries them as data and no signed baseline
+    holds one (OPS-Q14). No run on a deployment, healthy or not.
+- requirement: OPS-093
+  covers: partial
+  tests:
+  - tatarus-behaviour::canary::an_attempt_stopped_by_another_control_counts_as_having_got_through
+  - tatarus-behaviour::canary::a_receipt_that_does_not_name_the_expected_rule_fails_the_run
+  - tatarus-behaviour::canary::a_run_passes_only_on_the_evidence_the_canary_asks_for
+  shows: >-
+    An attempt denied by default deny, by the other attempt's rule, or with no rule named is recorded as
+    got through, with the rule its receipt names.
+  not_shown: >-
+    A deployment with the expected rule disabled and the drill identity's permit removed.
+- requirement: OPS-094
+  covers: partial
+  tests:
+  - tatarus-behaviour::canary::a_run_that_got_through_yields_a_page_that_names_the_cluster_and_the_attempt
+  - tatarus-behaviour::canary::a_run_passes_only_on_the_evidence_the_canary_asks_for
+  shows: >-
+    A run that got through yields a `SecurityPage` that names the cluster, the tree and each attempt
+    with the reason. A page exists exactly when the run did not pass.
+  not_shown: >-
+    That security is paged. Nothing delivers the page and no pager endpoint exists.
 - requirement: OPS-121
   covers: partial
   tests:

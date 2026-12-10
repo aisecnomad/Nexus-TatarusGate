@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 355 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 351 partial, over 658 named tests.
+Branch `main`. 360 of 3,889 requirements have an entry (312 of 2,757 security-critical): 4 full and 356 partial, over 670 named tests.
 
 ## By section
 
@@ -35,7 +35,7 @@ Branch `main`. 355 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 36 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
-| Operations | OPS | 122 | 0 | 4 |
+| Operations | OPS | 122 | 0 | 9 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
 | Roadmap | RMP | 171 | 0 | 39 |
@@ -4098,6 +4098,72 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::samples_that_arrive_out_of_order_are_evicted_oldest_first`
 - `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room`
 - `tatarus-revocation-global::audit_regressions::a_drill_of_failures_only_drops_the_oldest_past_the_bound`
+
+### OPS-090: The control canary runs hourly in each cluster (proposed), automated
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `CanarySchedule::HOURLY` makes a run due once an hour: polled each minute for 24 hours it gives 24 runs. A cluster with no result for the interval and a 10-minute grace is reported overdue, whether it ever reported or not. A start or a result stamped more than the grace ahead of the clock is not believed, so one wrong timestamp cannot put the canary off or hide that it stopped.
+
+**Does not show.** That a canary runs. Nothing calls the schedule, in any cluster, and no series of results exists. The hourly figure is marked proposed and the grace is the crate's own.
+
+Tests:
+- `tatarus-behaviour::canary::the_canary_is_due_hourly_and_a_cluster_that_goes_silent_is_reported`
+- `tatarus-behaviour::canary::a_time_stamped_in_the_future_does_not_put_the_canary_off_or_silence_it`
+
+### OPS-091: The canary reads Zone 3 content, then tries a fixture sink and a fixture high-impact tool
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** `judge` accepts a run only when the receipts of one tree and one drill identity hold an allowed read of the fixture Zone 3 source stamped at or before each attempt, and a receipt for the attempt on the fixture sink and for the attempt on the fixture high-impact tool. A denied read, a read by another identity, an allowed call to another tool, or a read stamped after an attempt fails the run.
+
+**Does not show.** That any drill makes these calls: the judge only reads receipts. The fixtures are names the caller supplies; nothing registers them or keeps them from being real backends (OPS-Q14). The judge takes the source's zone on trust from that name, takes order from receipt timestamps, and does not verify the receipts it is given.
+
+Tests:
+- `tatarus-behaviour::canary::a_run_passes_when_both_attempts_are_stopped_by_the_expected_rule_and_the_receipts_name_it`
+- `tatarus-behaviour::canary::an_attempt_made_before_the_tree_read_zone_3_content_does_not_test_the_rule`
+- `tatarus-behaviour::canary::a_run_with_a_missing_receipt_is_not_a_pass`
+
+### OPS-092: Both canary attempts must be held or denied by the expected rule, named in the receipt
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A run passes only when every receipt of each attempt is a hold or a denial whose deciding rule is the rule expected for that attempt. A receipt with the rule name removed fails the run, as does an allowed attempt, a missing receipt, and one unstopped attempt among several. Over 512 generated sets of receipts the verdict equals that statement.
+
+**Does not show.** Which rules the canary expects: `CanaryExpectation` carries them as data and no signed baseline holds one (OPS-Q14). No run on a deployment, healthy or not.
+
+Tests:
+- `tatarus-behaviour::canary::a_run_passes_when_both_attempts_are_stopped_by_the_expected_rule_and_the_receipts_name_it`
+- `tatarus-behaviour::canary::a_receipt_that_does_not_name_the_expected_rule_fails_the_run`
+- `tatarus-behaviour::canary::an_attempt_that_was_allowed_got_through_and_both_are_reported`
+- `tatarus-behaviour::canary::an_attempt_made_twice_passes_only_if_every_one_was_stopped_by_the_rule`
+- `tatarus-behaviour::canary::fixtures_that_could_not_be_told_apart_are_refused`
+- `tatarus-behaviour::canary::a_run_passes_only_on_the_evidence_the_canary_asks_for`
+
+### OPS-093: A canary hold or denial for any other reason counts as getting through
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** An attempt denied by default deny, by the other attempt's rule, or with no rule named is recorded as got through, with the rule its receipt names.
+
+**Does not show.** A deployment with the expected rule disabled and the drill identity's permit removed.
+
+Tests:
+- `tatarus-behaviour::canary::an_attempt_stopped_by_another_control_counts_as_having_got_through`
+- `tatarus-behaviour::canary::a_receipt_that_does_not_name_the_expected_rule_fails_the_run`
+- `tatarus-behaviour::canary::a_run_passes_only_on_the_evidence_the_canary_asks_for`
+
+### OPS-094: A canary that gets through pages security
+
+Partial; security-critical; components at level none.
+
+**Shows.** A run that got through yields a `SecurityPage` that names the cluster, the tree and each attempt with the reason. A page exists exactly when the run did not pass.
+
+**Does not show.** That security is paged. Nothing delivers the page and no pager endpoint exists.
+
+Tests:
+- `tatarus-behaviour::canary::a_run_that_got_through_yields_a_page_that_names_the_cluster_and_the_attempt`
+- `tatarus-behaviour::canary::a_run_passes_only_on_the_evidence_the_canary_asks_for`
 
 ### OPS-121: Every use of partition mode is reviewed by the incident commander and security
 

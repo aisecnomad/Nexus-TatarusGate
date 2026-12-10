@@ -11,6 +11,10 @@
 //! rule is a count inside a window, both fixed by [`Thresholds`], so the same
 //! observations give the same findings on every run (`OBS-151`).
 //!
+//! The crate also holds the judge of the hourly control canary
+//! ([`canary`], `OPS-090..094`), which reads the same receipts for a
+//! different question: was a drill stopped by the rule it tests.
+//!
 //! # What the detector can and cannot do
 //!
 //! Its input is evidence an attacker can shape. A caller can provoke denials
@@ -55,6 +59,13 @@
 //! - **Which patterns propose.** Runaway recursion and repeated identical
 //!   calls propose revoking the tree. The other three alert only: they are
 //!   the ones a third party can most easily provoke.
+
+pub mod canary;
+
+pub use canary::{
+    Attempt, CANARY_GRACE, CANARY_INTERVAL, CanaryExpectation, CanarySchedule, CanaryVerdict,
+    ExpectationError, GotThrough, SecurityPage, judge,
+};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;

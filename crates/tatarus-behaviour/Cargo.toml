@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Behaviour detection with fixed thresholds over stored receipts: runaway recursion, repeated identical calls, denial spikes, bulk reads and approval bursts. It alerts and proposes; it cannot revoke."
+description = "Off-path checks over stored receipts: behaviour detection with fixed thresholds (it alerts and proposes; it cannot revoke) and the judge of the hourly control canary."
 
 [lints]
 workspace = true

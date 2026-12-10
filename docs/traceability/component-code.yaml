@@ -243,7 +243,9 @@ components:
     note: Fixed-threshold detector over stored receipts for runaway recursion, repeated identical calls,
       denial spikes, bulk reads and approval bursts. It returns alerts and, for two patterns, a proposal
       to revoke one tree; it has no dependency that can write a revocation. No process runs it, nothing
-      feeds it from the Audit Ledger, and the thresholds are the crate's own (OBS-Q21).
+      feeds it from the Audit Ledger, and the thresholds are the crate's own (OBS-Q21). The crate also
+      holds the judge of the control canary (OPS-090 to OPS-094), which reads a run's receipts and says
+      whether each attempt was stopped by the expected rule. Nothing runs a canary or delivers a page.
   state-store:
     level: library
     crates:
