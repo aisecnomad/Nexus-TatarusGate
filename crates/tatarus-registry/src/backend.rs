@@ -107,9 +107,9 @@ pub struct ToolEntry {
     /// one alone never establishes practical reversibility; evidence is required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_tool: Option<ToolName>,
-    /// Evidence that the named undo was exercised against this exact backend
-    /// image and review cycle. Missing or stale evidence leaves the write
-    /// irreversible. An external sink cannot be recalled even with evidence.
+    /// Evidence that the named undo was exercised for both approved tool
+    /// definitions, exact backend image, and review cycle. Missing or stale
+    /// evidence leaves the write irreversible. An external sink cannot be recalled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_evidence: Option<UndoEvidence>,
     /// A read-only tool of the same backend that previews what this tool would change.
@@ -278,7 +278,13 @@ impl ToolEntry {
         let Some(evidence) = &self.undo_evidence else {
             return true;
         };
-        self.undo_tool.is_none()
+        let undo_pin_matches = self
+            .undo_tool
+            .as_ref()
+            .and_then(|name| backend.tools.iter().find(|tool| &tool.name == name))
+            .is_some_and(|undo| undo.pin == evidence.undo_pin);
+        !undo_pin_matches
+            || self.pin != evidence.forward_pin
             || backend.image_digest.as_ref() != Some(&evidence.image_digest)
             || backend.review.as_ref().map(|r| r.review_due_at) != Some(evidence.review_due_at)
             || now >= evidence.review_due_at
@@ -291,6 +297,10 @@ impl ToolEntry {
 pub struct UndoEvidence {
     /// Digest of the tested forward-and-undo conformance report.
     pub conformance_report: tatarus_core::Sha256Digest,
+    /// Exact approved definition of the forward tool tested in the report.
+    pub forward_pin: Pin,
+    /// Exact approved definition of the undo tool tested in the report.
+    pub undo_pin: Pin,
     /// Exact backend image on which the test was performed.
     pub image_digest: tatarus_core::Sha256Digest,
     /// Review cycle on which the reversal was evaluated.

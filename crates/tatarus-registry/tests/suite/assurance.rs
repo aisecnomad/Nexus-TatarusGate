@@ -22,6 +22,16 @@ fn proof() -> CommitAuthorization {
     }
 }
 
+fn reversal_proof(file: &mut tatarus_registry::RegistryFile) -> UndoEvidence {
+    UndoEvidence {
+        conformance_report: Sha256Digest::from_bytes([0xD4; 32]),
+        forward_pin: tool_mut(file, "ledger", "add_note").pin.clone(),
+        undo_pin: tool_mut(file, "ledger", "undo_note").pin.clone(),
+        image_digest: proof().image_digest,
+        review_due_at: proof().review_due_at,
+    }
+}
+
 fn fully_reviewed() -> tatarus_registry::RegistryFile {
     let mut file = valid_file();
     let backend = backend_mut(&mut file, "ledger");
@@ -174,11 +184,8 @@ fn additive_external_sink_is_irreversible_even_with_an_undo_tool() {
         decision(&file, "add_note"),
         Err(AssuranceDeny::VersionNotChecked)
     );
-    tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(UndoEvidence {
-        conformance_report: Sha256Digest::from_bytes([0xD4; 32]),
-        image_digest: proof().image_digest,
-        review_due_at: proof().review_due_at,
-    });
+    let evidence = reversal_proof(&mut file);
+    tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(evidence);
     assert_eq!(decision(&file, "add_note"), Ok(()));
     let note = tool_mut(&mut file, "ledger", "add_note")
         .clone()
@@ -200,15 +207,37 @@ fn stale_undo_evidence_cannot_make_an_additive_tool_reversible() {
     );
     let note = tool_mut(&mut file, "ledger", "add_note");
     note.undo_tool = Some(tool_name("undo_note"));
-    note.undo_evidence = Some(UndoEvidence {
-        conformance_report: Sha256Digest::from_bytes([0xD4; 32]),
-        image_digest: Sha256Digest::from_bytes([0xE5; 32]),
-        review_due_at: proof().review_due_at,
-    });
+    let mut evidence = reversal_proof(&mut file);
+    evidence.image_digest = Sha256Digest::from_bytes([0xE5; 32]);
+    tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(evidence);
     assert_eq!(
         decision(&file, "add_note"),
         Err(AssuranceDeny::VersionNotChecked)
     );
+}
+
+#[test]
+fn reversal_report_must_bind_both_approved_tool_definitions() {
+    for change_forward in [false, true] {
+        let mut file = fully_reviewed();
+        backend_mut(&mut file, "ledger").tools.push(
+            bare_tool("undo_note", "ledger:undo")
+                .with_effect(Effect::Destructive)
+                .with_action_classes(vec![ActionClass::InternalRecord]),
+        );
+        tool_mut(&mut file, "ledger", "add_note").undo_tool = Some(tool_name("undo_note"));
+        let mut evidence = reversal_proof(&mut file);
+        if change_forward {
+            evidence.forward_pin.digest = Sha256Digest::from_bytes([0xE5; 32]);
+        } else {
+            evidence.undo_pin.digest = Sha256Digest::from_bytes([0xE5; 32]);
+        }
+        tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(evidence);
+        assert_eq!(
+            decision(&file, "add_note"),
+            Err(AssuranceDeny::VersionNotChecked)
+        );
+    }
 }
 
 #[test]
@@ -221,11 +250,8 @@ fn reversible_write_still_requires_ordered_kill_check_if_post_kill_is_unacceptab
     );
     let note = tool_mut(&mut file, "ledger", "add_note");
     note.undo_tool = Some(tool_name("undo_note"));
-    note.undo_evidence = Some(UndoEvidence {
-        conformance_report: Sha256Digest::from_bytes([0xD4; 32]),
-        image_digest: proof().image_digest,
-        review_due_at: proof().review_due_at,
-    });
+    let evidence = reversal_proof(&mut file);
+    tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(evidence);
     assert_eq!(decision(&file, "add_note"), Ok(()));
     *backend_mut(&mut file, "ledger") = backend_mut(&mut file, "ledger")
         .clone()
