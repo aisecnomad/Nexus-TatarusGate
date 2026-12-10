@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 389 of 3,889 requirements have an entry (346 of 2,757 security-critical): 4 full and 385 partial, over 762 named tests.
+Branch `main`. 393 of 3,889 requirements have an entry (350 of 2,757 security-critical): 4 full and 389 partial, over 828 named tests.
 
 ## By section
 
@@ -30,15 +30,15 @@ Branch `main`. 389 of 3,889 requirements have an entry (346 of 2,757 security-cr
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 37 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
-| Revocation and kill switch | REV | 151 | 0 | 17 |
+| Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 9 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 27 |
-| Deployment, availability and performance | DEP | 310 | 0 | 33 |
+| Deployment, availability and performance | DEP | 310 | 0 | 34 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 40 |
+| Roadmap | RMP | 171 | 0 | 41 |
 
 ## The entries
 
@@ -3712,6 +3712,59 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
 
+### REV-147: After a restore from backup the cluster applies every revocation entry recorded after the backup
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** From the revocation entries the Receipt WAL records, the plan lists every entry the restored store lacks, in sequence order, and the gate does not open until the store holds each of them with the digest the records name. A sequence the records skip, a store that disagrees with the records about an entry, two entries at one sequence number and one entry at two stop the restore and are reported; the same entry recorded before and after the database stored it is one entry. A kill whose record was lost leaves a gap in the sequence and keeps the cluster closed.
+
+**Does not show.** `tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed or restored, no backup was read, no runbook exists for it, and no Receipt WAL replica was queried. What was run is its decision logic over records a test builds, signs under a test PKI and hands it. That a gateway denies an identity after the entries are applied: applying is the caller's step and the crate checks the store the caller reads back, not the gateways. Which of the receipts or the Receipt WAL is the source is not stated by the specification (`REV-Q16`); the crate takes the WAL's revocation records, whose sequence numbers it requires to be dense from 1, and does not model a lift. A kill the WAL never recorded (a region lost with its receipt, `REV-149`) cannot be found here at all; the crate can only notice a gap after it.
+
+Tests:
+- `tatarus-restore::suite::scenario::a_cluster_restored_from_a_backup_serves_nothing_until_the_revocations_since_are_applied`
+- `tatarus-restore::suite::scenario::a_kill_whose_receipt_was_lost_keeps_the_cluster_closed`
+- `tatarus-restore::suite::plan::revocations_accepted_after_the_backup_are_to_be_applied_in_order`
+- `tatarus-restore::suite::plan::an_entry_the_store_already_holds_is_not_applied_again`
+- `tatarus-restore::suite::plan::a_store_ahead_of_the_records_needs_nothing_applied`
+- `tatarus-restore::suite::plan::a_gap_between_the_store_and_the_records_stops_the_restore`
+- `tatarus-restore::suite::plan::a_hole_inside_the_store_that_the_records_do_not_fill_stops_the_restore`
+- `tatarus-restore::suite::plan::records_that_fill_a_hole_in_the_store_are_applied`
+- `tatarus-restore::suite::plan::an_empty_store_needs_the_records_to_start_at_one`
+- `tatarus-restore::suite::plan::a_different_entry_at_a_sequence_than_the_records_say_stops_the_restore`
+- `tatarus-restore::suite::plan::one_entry_recorded_before_and_after_the_database_stored_it_is_one_entry`
+- `tatarus-restore::suite::plan::two_entries_accepted_at_one_sequence_stop_the_restore`
+- `tatarus-restore::suite::plan::one_entry_at_two_sequences_stops_the_restore`
+- `tatarus-restore::suite::plan::two_different_entries_at_one_sequence_are_a_conflict_even_when_they_name_one_target`
+- `tatarus-restore::suite::plan::one_revocation_read_from_two_replicas_is_one_revocation`
+- `tatarus-restore::suite::properties::the_revocation_list_must_be_a_run_with_no_gap`
+- `tatarus-restore::lib::plan::tests::the_runs_a_list_lacks_are_the_numbers_not_in_it`
+- `tatarus-restore::lib::plan::tests::the_runs_a_list_lacks_are_found`
+
+### REV-148: After a restore the cluster serves no high-impact call or new delegation until the replay is done
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Until the store holds every revocation entry the receipts record, `RestoreGate::admit` refuses a high-impact call and a new delegation as an outage and lets other calls through; once every entry is present both are served (for the limits that were rebuilt). A plan that is for another restore, from the future, older than ten minutes or with a finding that stops the restore does not open the gate, and a tree or a ticket from before the gate opened is not allowed to go on.
+
+**Does not show.** `tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed or restored, no backup was read, no runbook exists for it, and no Receipt WAL replica was queried. What was run is its decision logic over records a test builds, signs under a test PKI and hands it. That a replay paused half-way in a real cluster refuses both: the "pause" here is a store the test holds back. The gate is a value in memory; no Token Service, Engine or gateway path asks it, so no request in a deployment is refused because of it. A plan ten minutes old or less is trusted to be current for the writes made since, which assumes the restored cluster is the only writer of the totals it rebuilt.
+
+Tests:
+- `tatarus-restore::suite::gate::a_gate_that_has_not_opened_serves_no_high_impact_call_and_no_new_delegation`
+- `tatarus-restore::suite::gate::the_gate_opens_when_the_store_holds_what_the_plan_requires`
+- `tatarus-restore::suite::gate::the_store_as_restored_is_not_enough`
+- `tatarus-restore::suite::gate::a_revocation_the_store_lacks_or_holds_differently_is_not_applied`
+- `tatarus-restore::suite::gate::a_gap_in_the_revocation_list_after_the_plan_was_applied_is_not_applied`
+- `tatarus-restore::suite::gate::a_plan_with_a_finding_that_stops_the_restore_does_not_open_the_gate`
+- `tatarus-restore::suite::gate::a_plan_for_another_restore_does_not_open_the_gate`
+- `tatarus-restore::suite::gate::a_plan_from_the_future_does_not_open_the_gate`
+- `tatarus-restore::suite::gate::a_plan_is_good_for_exactly_its_age_limit`
+- `tatarus-restore::suite::gate::a_plan_is_newer_than_the_plan_the_gate_opened_on_not_than_the_time_it_opened`
+- `tatarus-restore::suite::gate::an_open_gate_does_not_open_again_on_the_plan_it_opened_on_or_an_older_one`
+- `tatarus-restore::suite::gate::a_newer_plan_must_still_be_applied_before_the_gate_takes_it`
+- `tatarus-restore::suite::gate::a_tree_or_ticket_from_before_the_gate_opened_ends`
+- `tatarus-restore::suite::scenario::a_cluster_restored_from_a_backup_serves_nothing_until_the_revocations_since_are_applied`
+- `tatarus-restore::suite::scenario::a_kill_whose_receipt_was_lost_keeps_the_cluster_closed`
+
 ### KEY-018: Each key in the key manager is usable by exactly one workload identity
 
 Partial; security-critical; components at level library.
@@ -4233,6 +4286,43 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
 - `tatarus-state-store::property_invariants::every_superseded_epoch_is_permanently_fenced`
+
+### DEP-081: Running totals are rebuilt from receipts before a cluster serves a high-impact call
+
+Partial; security-critical; components at level library.
+
+**Shows.** In the scenario of the verification text, four receipted payments are rebuilt into a user total of 9,500 where the backup's stale total is 5,000. Applying `Limit::admits` of `tatarus-token`, which its mint calls, to the two totals, 800 is admitted by the stale total and refused by the rebuilt one, and exactly what is left (500) is admitted. Until the gate opens a high-impact call is refused as an outage, and once it is open a call is served only under limits whose totals were rebuilt. A call that may have spent (committed, or sent with no answer) counts; one released does not; a reservation counts for exactly its window. Receipts whose amounts cannot be read, whose request is not the one the receipt names, or whose span is not covered hold their limit closed instead of being guessed at. Over 64 generated histories the rebuilt totals equal a model's sums whatever order the records are read in.
+
+**Does not show.** `tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed or restored, no backup was read, no runbook exists for it, and no Receipt WAL replica was queried. What was run is its decision logic over records a test builds, signs under a test PKI and hands it. No signed record carries a spend amount: `MintRecord` has no amount member although the mint steps say the mint log records one (reported on the ledger, comment 7592157740). The crate reads each amount from the canonical request bytes a `RequestArchive` returns, and holds the limit when the bytes are gone, so a deployment that keeps no request bytes for the longest limit window cannot serve a limit again after a restore. Where the specification is silent the crate chose, and the choices are in its crate documentation: a limit is held, never charged a worst case, when its receipts are incomplete (`DEP-Q14`); revocation sequence numbers are dense from 1 and lifts are not modelled (`REV-Q16`). Neither is a maintainer decision yet. Only limits the Registry names are rebuilt; a limit a tenant's policy sets is not in the snapshot and stays closed. The gate is in memory: whoever holds it persists its state, and nothing yet asks it before a mint. That the Token Service reads totals only through the gate is not shown, because the Token Service does not call this crate.
+
+Tests:
+- `tatarus-restore::suite::scenario::a_restore_from_a_backup_taken_before_receipted_payments_rebuilds_the_totals_before_it_serves`
+- `tatarus-restore::suite::scenario::the_agents_total_is_rebuilt_too`
+- `tatarus-restore::suite::scenario::a_call_in_flight_at_the_restore_counts_until_a_person_says_it_did_not_happen`
+- `tatarus-restore::suite::properties::the_rebuilt_totals_are_the_sums_of_the_receipts`
+- `tatarus-restore::suite::rebuild::a_minted_call_reserves_its_amount_under_the_users_and_the_agents_totals`
+- `tatarus-restore::suite::rebuild::each_user_has_a_total_of_their_own_and_the_agent_has_one_for_all`
+- `tatarus-restore::suite::rebuild::a_reservation_exactly_one_window_old_no_longer_counts`
+- `tatarus-restore::suite::rebuild::a_reservation_a_millisecond_inside_the_window_counts`
+- `tatarus-restore::suite::rebuild::an_unknown_outcome_counts`
+- `tatarus-restore::suite::rebuild::a_rejected_call_is_released_and_stays_in_the_result`
+- `tatarus-restore::suite::rebuild::a_forged_mint_adds_nothing_to_a_total`
+- `tatarus-restore::suite::rebuild::the_same_record_read_from_two_replicas_is_one_record`
+- `tatarus-restore::suite::rebuild::an_outcome_read_from_two_replicas_is_one_outcome`
+- `tatarus-restore::suite::rebuild::a_reservation_ages_out_by_its_own_time_not_by_the_time_of_what_was_recorded_after_it`
+- `tatarus-restore::suite::rebuild::a_snapshot_names_each_backend_once`
+- `tatarus-restore::suite::rebuild::a_snapshot_has_one_limit_for_a_tool`
+- `tatarus-restore::suite::rebuild::a_limit_with_no_window_is_refused`
+- `tatarus-restore::suite::rebuild::a_workload_is_one_registry_entry`
+- `tatarus-restore::suite::plan::a_reservation_only_the_backup_holds_counts_for_exactly_its_window`
+- `tatarus-restore::suite::rebuild::a_request_the_archive_did_not_keep_holds_the_limit`
+- `tatarus-restore::suite::rebuild::an_amount_that_cannot_be_read_holds_the_limit_and_says_why`
+- `tatarus-restore::suite::rebuild::an_archive_that_answers_with_other_bytes_holds_the_limit_and_cannot_change_a_total`
+- `tatarus-restore::suite::rebuild::an_archive_that_cannot_answer_is_an_outage_and_rebuilds_nothing`
+- `tatarus-restore::suite::rebuild::records_that_start_a_millisecond_inside_the_window_hold_the_limit`
+- `tatarus-restore::suite::gate::a_gate_that_has_not_opened_serves_no_high_impact_call_and_no_new_delegation`
+- `tatarus-restore::suite::gate::a_limit_that_was_held_is_closed_and_the_others_are_open`
+- `tatarus-restore::suite::gate::a_limit_the_restore_does_not_know_stays_closed_once_the_gate_is_open`
 
 ### DEP-087: Taint flags, call budgets and hop budgets survive the loss of a zone
 
@@ -5106,6 +5196,29 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-074: Phase 3a delivers restore from backup within a region
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Given the verified records of the Receipt WAL and a store as a backup left it, the crate rebuilds the running totals of the high-impact limits the Registry names from the receipts, works out what the restored store lacks (reservations, consumed tickets, revocation entries) and reports every place the backup and the receipts disagree. A store restored empty is rebuilt from the receipts alone, and every receipted payment is then present with the standing it ended with. A receipt written by a workload that holds no grant for that kind of statement is refused by the reader and is not a payment. The records must cover the restore, or no plan is made. The gate stays closed until a store holds what the plan requires.
+
+**Does not show.** `tatarus-restore` is a library that nothing calls and that restores nothing: no store was destroyed or restored, no backup was read, no runbook exists for it, and no Receipt WAL replica was queried. What was run is its decision logic over records a test builds, signs under a test PKI and hands it. That the totals "verify" against anything but this crate's own model of them, that a region of the reference deployment was used, and that a runbook was followed. No signed record carries a spend amount: `MintRecord` has no amount member although the mint steps say the mint log records one (reported on the ledger, comment 7592157740). The crate reads each amount from the canonical request bytes a `RequestArchive` returns, and holds the limit when the bytes are gone, so a deployment that keeps no request bytes for the longest limit window cannot serve a limit again after a restore. Where the specification is silent the crate chose, and the choices are in its crate documentation: a limit is held, never charged a worst case, when its receipts are incomplete (`DEP-Q14`); revocation sequence numbers are dense from 1 and lifts are not modelled (`REV-Q16`). Neither is a maintainer decision yet. The records are asserted by the reader to be complete for their span (a quorum read with no gap in any chain); the crate cannot check that, and a record deleted by someone who can write to the log lowers a total silently. The specification says a restore never brings an erased key back; this crate does nothing about erasure and re-applies none after a restore.
+
+Tests:
+- `tatarus-restore::suite::scenario::a_store_destroyed_and_restored_empty_is_rebuilt_from_the_receipts`
+- `tatarus-restore::suite::scenario::a_restore_from_a_backup_taken_before_receipted_payments_rebuilds_the_totals_before_it_serves`
+- `tatarus-restore::suite::scenario::a_receipt_that_does_not_verify_is_not_a_payment`
+- `tatarus-restore::suite::scenario::a_ticket_used_after_the_backup_cannot_be_used_again_and_older_trees_end`
+- `tatarus-restore::suite::plan::a_ticket_used_after_the_backup_must_be_consumed`
+- `tatarus-restore::suite::plan::one_use_read_from_two_replicas_is_one_use`
+- `tatarus-restore::suite::scenario::records_that_stop_short_of_the_restore_leave_the_restore_unplanned`
+- `tatarus-restore::suite::properties::the_rebuilt_totals_are_the_sums_of_the_receipts`
+- `tatarus-restore::suite::properties::a_plan_is_satisfied_by_its_own_application_and_never_lowers_a_total`
+- `tatarus-restore::suite::plan::a_call_the_backup_lacks_is_in_the_plan`
+- `tatarus-restore::suite::plan::a_reservation_only_the_backup_holds_is_reported_when_it_counts`
+- `tatarus-restore::suite::gate::the_store_as_restored_is_not_enough`
+- `tatarus-restore::suite::gate::the_gate_opens_when_the_store_holds_what_the_plan_requires`
 
 ### RMP-078: Phase 3a exit: the approval display, flood and phishing tests pass
 

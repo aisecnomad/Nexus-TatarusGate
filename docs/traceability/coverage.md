@@ -57,7 +57,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation` | none | 716 |
 | `registry` | library | `tatarus-registry` | none | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
-| `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
+| `state-store` | library | `tatarus-state-store`, `tatarus-node-state`, `tatarus-restore` | none | 234 |
 | `fast-path` | library | `tatarus-inspection` | none | 207 |
 | `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |

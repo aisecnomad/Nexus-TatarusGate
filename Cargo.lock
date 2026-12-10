@@ -2686,6 +2686,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-restore"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-token",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-revocation"
 version = "0.1.0"
 

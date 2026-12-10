@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5ec2a8e82f369d6924cc023460c6e847430c19fb321afe1349da225751c01ec9 # shrinks to specs = [Spec { user: 1, amount: 1, age_minutes: 0, minted: false, outcome: None, high_impact: false }, Spec { user: 1, amount: 1, age_minutes: 0, minted: false, outcome: None, high_impact: false }, Spec { user: 1, amount: 1, age_minutes: 0, minted: false, outcome: None, high_impact: false }, Spec { user: 1, amount: 1, age_minutes: 0, minted: false, outcome: None, high_impact: false }, Spec { user: 1, amount: 1, age_minutes: 0, minted: false, outcome: None, high_impact: false }, Spec { user: 1, amount: 1, age_minutes: 0, minted: true, outcome: None, high_impact: true }], in_backup = [false, false, false, false, false, true, false, false, false, false], perturb = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0], extras = 0
+cc ab01c378ed61cf11e6ff96655e0ef7367188b6f5930130fde1960e10b44c21fb # shrinks to specs = [Spec { user: 1, amount: 1, age_minutes: 0, minted: false, outcome: Some(Unknown), high_impact: true }], seed = 0
+cc a9e33887f1aea4c548be0df4621f193700ca3fe0a4e21ffee6d4568fed94f0e5 # shrinks to specs = [Spec { user: 1, amount: 1, age_minutes: 0, minted: false, outcome: None, high_impact: false }, Spec { user: 1, amount: 2, age_minutes: 0, minted: false, outcome: Some(Committed), high_impact: true }], in_backup = [false, true, false, false, false, false, false, false, false, false], perturb = [0, 2, 0, 0, 0, 0, 0, 0, 0, 0], extras = 0
+cc ac144d0cd16c69001f04dc6cca881df7b36de2b98c6b309185df76a3cfe6727a # shrinks to held = {}, accepted = {2}
