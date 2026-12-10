@@ -124,6 +124,11 @@ pub fn to_stdin_line(body: &[u8], limits: &StdioLimits) -> Result<Vec<u8>, Frame
             }
         }
     }
+    // Escaping makes a line longer than its body. The limit is on what is
+    // written, so it is checked again here.
+    if line.len() > limits.max_request_bytes {
+        return Err(FrameError::TooLarge);
+    }
     line.push(b'\n');
     Ok(line)
 }
@@ -195,6 +200,10 @@ impl StdoutFramer {
                 continue;
             }
             check_object(&line, self.limits.max_response_bytes)?;
+            // The line is valid JSON, so a carriage return left in it is
+            // white space between tokens. It is dropped: a relay that frames
+            // by lines, as server-sent events do, would cut the message there.
+            line.retain(|&byte| byte != b'\r');
             messages.push(line);
         }
         if self.pending.len().saturating_add(rest.len()) > self.line_budget() {

@@ -45,7 +45,7 @@ use tatarus_core::{
     ToolName, Txn, UnixMillis,
 };
 use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned_low_s};
-use tatarus_crypto::{PublicKey, Signer};
+use tatarus_crypto::{PublicKey, Signer, frame_fields, sha256};
 use tatarus_egress::PinnedOrigin;
 use zeroize::Zeroize;
 
@@ -116,6 +116,37 @@ struct WireClaims {
     expires_at_ms: i64,
 }
 
+/// Domain tag of [`CallHandleClaims::fingerprint`].
+const FINGERPRINT_DOMAIN: &[u8] = b"tatarusgate/call-handle-claims/v1";
+
+impl CallHandleClaims {
+    /// A digest of every claim. Two handles have the same fingerprint
+    /// exactly when they say the same thing, whichever signature each
+    /// carries. The egress gate uses it to hold a call to one handle.
+    #[must_use]
+    pub fn fingerprint(&self) -> Sha256Digest {
+        let origin = self.origin.canonical_string();
+        let approval = self.approval.map(|digest| digest.to_hex());
+        sha256(&frame_fields(&[
+            FINGERPRINT_DOMAIN,
+            self.op.as_str().as_bytes(),
+            self.txn.as_str().as_bytes(),
+            self.sub.as_str().as_bytes(),
+            self.tenant.as_str().as_bytes(),
+            self.backend.as_str().as_bytes(),
+            self.tool.as_str().as_bytes(),
+            self.scope.as_str().as_bytes(),
+            origin.as_bytes(),
+            self.pod.as_str().as_bytes(),
+            // "no approval" and an approval are different lengths, so they
+            // cannot frame to the same bytes.
+            approval.as_deref().unwrap_or_default().as_bytes(),
+            &self.issued_at.as_millis().to_be_bytes(),
+            &self.expires_at.as_millis().to_be_bytes(),
+        ]))
+    }
+}
+
 impl From<&CallHandleClaims> for WireClaims {
     fn from(claims: &CallHandleClaims) -> Self {
         Self {
@@ -174,12 +205,26 @@ fn lifetime_is_valid(issued_at: UnixMillis, expires_at: UnixMillis) -> bool {
 pub struct CallHandle(String);
 
 impl CallHandle {
-    /// Wraps handle text received with an inbound call. Nothing is checked
-    /// here: the shim carries a handle, and the egress enforcement point is
-    /// the one that verifies it.
-    #[must_use]
-    pub fn from_received(text: String) -> Self {
-        Self(text)
+    /// Wraps handle text received with an inbound call. The signature is not
+    /// checked here: the shim carries a handle, and the egress enforcement
+    /// point is the one that verifies it. The text is checked for shape,
+    /// because the shim writes it into a header: it must be no longer than
+    /// [`MAX_HANDLE_LEN`] and made only of the characters a compact JWS has.
+    ///
+    /// # Errors
+    /// [`HandleError::Malformed`] for empty text, text that is too long, and
+    /// text with any other character, a space or a line break included.
+    pub fn from_received(text: String) -> Result<Self, HandleError> {
+        let shaped = !text.is_empty()
+            && text.len() <= MAX_HANDLE_LEN
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if shaped {
+            Ok(Self(text))
+        } else {
+            Err(HandleError::Malformed)
+        }
     }
 
     /// The handle text, to put on the wire.
@@ -394,7 +439,7 @@ pub enum HandleError {
 /// the Token Service authorised this pod to have this subject's credential
 /// added to requests for this origin until the deadline. It is **not**
 /// evidence that the call is still open: see [`crate::gate::HandleGate`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedCallHandle {
     claims: CallHandleClaims,
     key_id: KeyId,

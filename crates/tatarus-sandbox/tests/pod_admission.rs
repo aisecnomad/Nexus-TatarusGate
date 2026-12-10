@@ -59,21 +59,32 @@ fn profile() -> SandboxProfile {
             "tatarusgate.io/sandbox-pool".to_owned(),
             "dedicated".to_owned(),
         ),
+        namespace: "sandboxes".to_owned(),
         sandbox_label: ("tatarusgate.io/sandbox".to_owned(), "true".to_owned()),
+        allowed_labels: ["app".to_owned()].into(),
         egress_resolvers: ["10.96.0.53".parse().unwrap(), "fd00::53".parse().unwrap()].into(),
         shim_container: "tatarus-shim".to_owned(),
         shim_image: ImageDigest::parse(&digest("bb")).unwrap(),
+        shim_env: [("TATARUS_GATEWAY_ID".to_owned(), GATEWAY_ID.to_owned())].into(),
+        local_profiles: ["profiles/mcp.json".to_owned()].into(),
+        tolerated_taints: ["tatarusgate.io/sandbox-pool".to_owned()].into(),
         spiffe_csi_driver: "csi.spiffe.io".to_owned(),
         allowed_annotations: ["tatarusgate.io/registry-entry".to_owned()].into(),
         pod_pids_limit: 256,
     }
 }
 
-const THIRD_PARTY: ServerFacts = ServerFacts {
-    origin: CodeOrigin::ThirdParty,
-    code: CodeKind::NativeBinary,
-    propagation: CallHandlePropagation::ProxyShim,
-};
+const GATEWAY_ID: &str = "spiffe://prod.example/ns/gateway/sa/gateway";
+
+/// What the Registry entry of the reference pod's server says.
+fn third_party() -> ServerFacts {
+    ServerFacts {
+        origin: CodeOrigin::ThirdParty,
+        code: CodeKind::NativeBinary,
+        propagation: CallHandlePropagation::ProxyShim,
+        image: ImageDigest::parse(&digest("aa")).unwrap(),
+    }
+}
 
 fn hardened() -> Value {
     json!({
@@ -146,6 +157,7 @@ fn pod() -> Value {
                 {
                     "name": "tatarus-shim",
                     "image": shim_image(),
+                    "env": [{"name": "TATARUS_GATEWAY_ID", "value": GATEWAY_ID}],
                     "resources": {"limits": {"cpu": "200m", "memory": "64Mi"}},
                     "securityContext": hardened(),
                     "volumeMounts": [{"name": "svid", "mountPath": "/run/spiffe", "readOnly": true}]
@@ -169,7 +181,7 @@ fn admit(
 fn broken(change: impl FnOnce(&mut Value)) -> Vec<Violation> {
     let mut pod = pod();
     change(&mut pod);
-    admit(&pod, &THIRD_PARTY, &profile()).expect_err("the changed pod was admitted")
+    admit(&pod, &third_party(), &profile()).expect_err("the changed pod was admitted")
 }
 
 fn container_problem(violations: &[Violation], container: &str, text: &str) -> bool {
@@ -187,7 +199,7 @@ fn server(pod: &mut Value) -> &mut Value {
 fn the_reference_pod_is_admitted_with_its_verified_images() {
     let admitted = admit_pod(
         pod().to_string().as_bytes(),
-        &THIRD_PARTY,
+        &third_party(),
         &profile(),
         &Verified,
     )
@@ -209,6 +221,7 @@ fn the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers() {
         origin,
         code,
         propagation: CallHandlePropagation::ProxyShim,
+        image: ImageDigest::parse(&digest("aa")).unwrap(),
     };
     use CodeKind::{Interpreted, NativeBinary};
     use CodeOrigin::{FirstParty, ThirdParty};
@@ -240,7 +253,7 @@ fn the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers() {
     // The refusal reaches admission: no pod makes third-party native code
     // acceptable without a Kata pool.
     assert_eq!(
-        admit(&pod(), &THIRD_PARTY, &without_kata),
+        admit(&pod(), &third_party(), &without_kata),
         Err(vec![Violation::NativeCodeNeedsKata])
     );
 }
@@ -257,7 +270,7 @@ fn the_pod_must_name_the_runtime_class_its_code_needs() {
     // First-party code runs under gVisor, and a Kata pod is not what was asked.
     let first_party = ServerFacts {
         origin: CodeOrigin::FirstParty,
-        ..THIRD_PARTY
+        ..third_party()
     };
     assert!(admit(&pod(), &first_party, &profile()).is_err());
     let mut gvisor = pod();
@@ -274,7 +287,7 @@ fn the_fallback_profile_needs_user_namespaces_apparmor_and_the_dedicated_nodes()
     profile.kata_runtime_class = None;
     let facts = ServerFacts {
         code: CodeKind::Interpreted,
-        ..THIRD_PARTY
+        ..third_party()
     };
     let mut fallback = pod();
     fallback["spec"]["runtimeClassName"] = json!("gvisor");
@@ -398,7 +411,7 @@ fn pod_level_escapes_are_each_refused_by_name() {
     benign["spec"]["os"] = json!({"name": "linux"});
     benign["spec"]["nodeName"] = json!("");
     assert_eq!(
-        admit(&benign, &THIRD_PARTY, &profile()),
+        admit(&benign, &third_party(), &profile()),
         Ok(Isolation::Kata)
     );
 }
@@ -468,7 +481,7 @@ fn a_field_a_sandbox_pod_may_not_have_is_refused_whatever_it_holds() {
 fn an_object_that_is_not_one_strict_pod_document_is_refused() {
     let profile = profile();
     let refuse = |bytes: &[u8]| {
-        admit_pod(bytes, &THIRD_PARTY, &profile, &Verified)
+        admit_pod(bytes, &third_party(), &profile, &Verified)
             .unwrap_err()
             .violations
     };
@@ -753,8 +766,16 @@ fn every_container_must_be_hardened_and_each_gap_is_named() {
     for (index, (change, text)) in cases.into_iter().enumerate() {
         for (position, name) in [(0, "server"), (1, "tatarus-shim")] {
             let violations = broken(|pod| change(&mut pod["spec"]["containers"][position]));
+            // On the server each gap is the only violation. The shim is held
+            // to more (its environment and its mounts are the profile's), so
+            // a change there can break one of those rules as well.
+            let about_this_container = violations
+                .iter()
+                .all(|v| matches!(v, Violation::Container { container, .. } if container == name));
             assert!(
-                container_problem(&violations, name, text) && violations.len() == 1,
+                container_problem(&violations, name, text)
+                    && about_this_container
+                    && (violations.len() == 1 || position == 1),
                 "case {index} on {name}: {violations:?}"
             );
         }
@@ -771,7 +792,7 @@ fn every_container_must_be_hardened_and_each_gap_is_named() {
     server["ports"][0]["hostPort"] = json!(0);
     server["stdin"] = json!(false);
     assert_eq!(
-        admit(&benign, &THIRD_PARTY, &profile()),
+        admit(&benign, &third_party(), &profile()),
         Ok(Isolation::Kata)
     );
 }
@@ -788,7 +809,7 @@ fn hardening_set_only_at_the_pod_level_counts_and_the_container_level_overrides_
         context.remove("seccompProfile");
     }
     assert_eq!(
-        admit(&inherited, &THIRD_PARTY, &profile()),
+        admit(&inherited, &third_party(), &profile()),
         Ok(Isolation::Kata)
     );
     // Said nowhere, it is not assumed: the image may name root as its user.
@@ -797,7 +818,7 @@ fn hardening_set_only_at_the_pod_level_counts_and_the_container_level_overrides_
         .as_object_mut()
         .unwrap()
         .remove("runAsNonRoot");
-    let violations = admit(&unsaid, &THIRD_PARTY, &profile()).unwrap_err();
+    let violations = admit(&unsaid, &third_party(), &profile()).unwrap_err();
     assert!(container_problem(&violations, "server", "run as root"));
     assert!(container_problem(
         &violations,
@@ -810,7 +831,7 @@ fn hardening_set_only_at_the_pod_level_counts_and_the_container_level_overrides_
     // The pod says root by number; a container that does not say runs as it.
     let mut by_number = inherited.clone();
     by_number["spec"]["securityContext"]["runAsUser"] = json!(0);
-    let violations = admit(&by_number, &THIRD_PARTY, &profile()).unwrap_err();
+    let violations = admit(&by_number, &third_party(), &profile()).unwrap_err();
     assert!(container_problem(&violations, "server", "run as root"));
     assert!(container_problem(
         &violations,
@@ -823,7 +844,7 @@ fn hardening_set_only_at_the_pod_level_counts_and_the_container_level_overrides_
         .as_object_mut()
         .unwrap()
         .remove("seccompProfile");
-    let violations = admit(&unconfined, &THIRD_PARTY, &profile()).unwrap_err();
+    let violations = admit(&unconfined, &third_party(), &profile()).unwrap_err();
     assert!(container_problem(&violations, "server", "seccomp"));
     assert!(container_problem(&violations, "tatarus-shim", "seccomp"));
 }
@@ -835,7 +856,7 @@ fn an_image_needs_both_a_verified_signature_and_verified_provenance() {
     let run = |signature_verified, provenance_verified| {
         admit_pod(
             pod.as_bytes(),
-            &THIRD_PARTY,
+            &third_party(),
             &profile,
             &Evidence(ImageEvidence {
                 signature_verified,
@@ -855,7 +876,8 @@ fn an_image_needs_both_a_verified_signature_and_verified_provenance() {
     });
     assert!(container_problem(&unknown, "server", "signature"));
     assert!(container_problem(&unknown, "server", "provenance"));
-    assert_eq!(unknown.len(), 2);
+    assert!(container_problem(&unknown, "server", "Registry entry pins"));
+    assert_eq!(unknown.len(), 3);
 }
 
 #[test]
@@ -929,7 +951,7 @@ fn under_proxy_shim_only_the_shim_holds_the_pods_identity() {
     // A server that attaches its own handles needs its identity, and no shim.
     let native = ServerFacts {
         propagation: CallHandlePropagation::Native,
-        ..THIRD_PARTY
+        ..third_party()
     };
     let mut pod = pod();
     pod["spec"]["containers"].as_array_mut().unwrap().pop();
@@ -961,7 +983,7 @@ fn nothing_is_admitted_under_a_profile_that_is_not_filled_in() {
     for (index, fault) in faults.into_iter().enumerate() {
         let mut profile = profile();
         fault(&mut profile);
-        let violations = admit(&pod(), &THIRD_PARTY, &profile).unwrap_err();
+        let violations = admit(&pod(), &third_party(), &profile).unwrap_err();
         assert!(
             matches!(&violations[..], [Violation::Profile(_)]),
             "fault {index}: {violations:?}"
@@ -1006,4 +1028,318 @@ fn an_image_digest_is_sha256_and_sixty_four_lowercase_hex_characters() {
     );
     assert!(ImageDigest::of_reference("registry.example/image:v1").is_none());
     assert!(ImageDigest::of_reference(&digest("aa")).is_none());
+}
+
+fn shim(pod: &mut Value) -> &mut Value {
+    &mut pod["spec"]["containers"][1]
+}
+
+#[test]
+fn the_pod_cannot_reconfigure_the_shim_or_put_a_file_in_front_of_it() {
+    // The shim holds the pod's identity and sees every inbound credential.
+    // The server shares the pod with it, so anything the pod's author can
+    // set on the shim container is a way for the server's code to run there.
+    type Change = Box<dyn Fn(&mut Value)>;
+    let changes: Vec<(&str, Change)> = vec![
+        ("command", Box::new(|c| c["command"] = json!(["/tmp/x"]))),
+        (
+            "command",
+            Box::new(|c| c["args"] = json!(["--gateway", "spiffe://evil.example/x"])),
+        ),
+        ("command", Box::new(|c| c["workingDir"] = json!("/tmp"))),
+        // A second variable, a changed value, a missing one, a value the
+        // kubelet fills in, and a whole map of them.
+        (
+            "environment",
+            Box::new(|c| {
+                c["env"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "LD_PRELOAD", "value": "/tmp/x.so"}));
+            }),
+        ),
+        (
+            "environment",
+            Box::new(|c| c["env"][0]["value"] = json!("spiffe://evil.example/gateway")),
+        ),
+        ("environment", Box::new(|c| c["env"] = json!([]))),
+        (
+            "environment",
+            Box::new(|c| {
+                c["env"][0] = json!({"name": "TATARUS_GATEWAY_ID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}});
+            }),
+        ),
+        (
+            "environment",
+            Box::new(|c| {
+                c["env"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "TATARUS_GATEWAY_ID", "value": GATEWAY_ID}));
+            }),
+        ),
+        (
+            "environment",
+            Box::new(|c| {
+                // Both a value and a source: the API server refuses it, and so
+                // does this check, whatever the value is.
+                c["env"][0] = json!({
+                    "name": "TATARUS_GATEWAY_ID",
+                    "value": GATEWAY_ID,
+                    "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+                });
+            }),
+        ),
+        (
+            "environment",
+            Box::new(|c| c["envFrom"] = json!([{"configMapRef": {"name": "tracker-mcp"}}])),
+        ),
+        (
+            "hook or a probe",
+            Box::new(|c| c["lifecycle"] = json!({"postStart": {"exec": {"command": ["/bin/sh"]}}})),
+        ),
+        (
+            "hook or a probe",
+            Box::new(|c| c["lifecycle"] = json!({"preStop": {"sleep": {"seconds": 1}}})),
+        ),
+        (
+            "hook or a probe",
+            Box::new(|c| c["livenessProbe"] = json!({"exec": {"command": ["/tmp/x"]}})),
+        ),
+        // The scratch volume the server writes to, and the server's config.
+        (
+            "volume other than its SVID",
+            Box::new(|c| {
+                c["volumeMounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "tmp", "mountPath": "/usr/local/bin"}));
+            }),
+        ),
+        (
+            "volume other than its SVID",
+            Box::new(|c| {
+                c["volumeMounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "config", "mountPath": "/etc/shim", "readOnly": true}));
+            }),
+        ),
+    ];
+    for (index, (text, change)) in changes.iter().enumerate() {
+        let violations = broken(|pod| change(shim(pod)));
+        assert!(
+            container_problem(&violations, "tatarus-shim", text) && violations.len() == 1,
+            "case {index}: {violations:?}"
+        );
+    }
+    // None of this is a rule for the server, which is the untrusted half.
+    let mut pod = pod();
+    server(&mut pod)["workingDir"] = json!("/tmp");
+    server(&mut pod)["livenessProbe"] = json!({"exec": {"command": ["/bin/true"]}});
+    assert_eq!(admit(&pod, &third_party(), &profile()), Ok(Isolation::Kata));
+    // A probe the kubelet makes over the network is still fine on the shim.
+    let mut probed = self::pod();
+    shim(&mut probed)["readinessProbe"] = json!({"httpGet": {"path": "/healthz", "port": 8443}});
+    assert_eq!(
+        admit(&probed, &third_party(), &profile()),
+        Ok(Isolation::Kata)
+    );
+    // A shim with nothing to configure has no environment at all.
+    let mut bare_profile = profile();
+    bare_profile.shim_env.clear();
+    let mut bare = self::pod();
+    shim(&mut bare).as_object_mut().unwrap().remove("env");
+    assert_eq!(
+        admit(&bare, &third_party(), &bare_profile),
+        Ok(Isolation::Kata)
+    );
+    assert!(admit(&self::pod(), &third_party(), &bare_profile).is_err());
+}
+
+#[test]
+fn the_server_runs_the_image_its_registry_entry_pins() {
+    // The isolation was chosen from what the entry says about this code. A
+    // verified image of some other code is not that code.
+    let other = ServerFacts {
+        image: ImageDigest::parse(&digest("bb")).unwrap(),
+        ..third_party()
+    };
+    let violations = admit(&pod(), &other, &profile()).unwrap_err();
+    assert_eq!(violations.len(), 1);
+    assert!(container_problem(
+        &violations,
+        "server",
+        "Registry entry pins"
+    ));
+    // The usual way round: a first-party entry, and a pod that runs a
+    // third-party image under the lighter isolation the entry earns.
+    let first_party = ServerFacts {
+        origin: CodeOrigin::FirstParty,
+        image: ImageDigest::parse(&digest("cc")).unwrap(),
+        ..third_party()
+    };
+    let mut pod = pod();
+    pod["spec"]["runtimeClassName"] = json!("gvisor");
+    let violations = admit(&pod, &first_party, &profile()).unwrap_err();
+    assert!(container_problem(
+        &violations,
+        "server",
+        "Registry entry pins"
+    ));
+}
+
+#[test]
+fn the_pod_is_in_the_sandbox_namespace_and_carries_only_listed_labels() {
+    for namespace in [
+        json!("default"),
+        json!("kube-system"),
+        json!(""),
+        Value::Null,
+    ] {
+        let violations = broken(|pod| pod["metadata"]["namespace"] = namespace.clone());
+        assert_eq!(violations, vec![Violation::WrongNamespace], "{namespace}");
+    }
+    let violations = broken(|pod| {
+        pod["metadata"].as_object_mut().unwrap().remove("namespace");
+    });
+    assert_eq!(violations, vec![Violation::WrongNamespace]);
+    // A label another server's Service or an allowing policy selects on.
+    let violations = broken(|pod| pod["metadata"]["labels"]["role"] = json!("payments-api"));
+    assert_eq!(violations, vec![Violation::Label("role".to_owned())]);
+    // The sandbox label itself needs no listing.
+    let mut bare = profile();
+    bare.allowed_labels.clear();
+    let mut pod = pod();
+    pod["metadata"]["labels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("app");
+    assert_eq!(admit(&pod, &third_party(), &bare), Ok(Isolation::Kata));
+    let mut unnamed = profile();
+    unnamed.namespace.clear();
+    assert!(matches!(
+        admit(&self::pod(), &third_party(), &unnamed).unwrap_err()[..],
+        [Violation::Profile(_)]
+    ));
+}
+
+#[test]
+fn a_local_profile_confines_only_if_the_deployment_lists_it() {
+    // A profile that only logs is also a profile on the node.
+    for member in ["seccompProfile", "appArmorProfile"] {
+        let violations = broken(|pod| {
+            server(pod)["securityContext"][member] =
+                json!({"type": "Localhost", "localhostProfile": "profiles/audit-only.json"});
+        });
+        assert_eq!(violations.len(), 1, "{member}: {violations:?}");
+        assert!(
+            container_problem(&violations, "server", "confines"),
+            "{member}"
+        );
+        let mut listed = pod();
+        server(&mut listed)["securityContext"][member] =
+            json!({"type": "Localhost", "localhostProfile": "profiles/mcp.json"});
+        assert_eq!(
+            admit(&listed, &third_party(), &profile()),
+            Ok(Isolation::Kata)
+        );
+    }
+}
+
+#[test]
+fn a_container_asks_for_cpu_memory_and_storage_and_nothing_else() {
+    for (section, name) in [
+        ("limits", "nvidia.com/gpu"),
+        ("limits", "hugepages-2Mi"),
+        ("requests", "example.com/device"),
+    ] {
+        let violations = broken(|pod| server(pod)["resources"][section][name] = json!("1"));
+        assert_eq!(violations.len(), 1, "{name}: {violations:?}");
+        assert!(container_problem(
+            &violations,
+            "server",
+            "resource other than"
+        ));
+    }
+    let mut pod = pod();
+    server(&mut pod)["resources"]["limits"]["ephemeral-storage"] = json!("1Gi");
+    server(&mut pod)["resources"]["requests"]["ephemeral-storage"] = json!("64Mi");
+    assert_eq!(admit(&pod, &third_party(), &profile()), Ok(Isolation::Kata));
+}
+
+#[test]
+fn a_mount_does_not_use_a_sub_path() {
+    let violations = broken(|pod| server(pod)["volumeMounts"][0]["subPath"] = json!("link"));
+    assert_eq!(violations.len(), 1);
+    assert!(container_problem(&violations, "server", "sub-path"));
+    let mut pod = pod();
+    server(&mut pod)["volumeMounts"][0]["subPath"] = json!("");
+    assert_eq!(admit(&pod, &third_party(), &profile()), Ok(Isolation::Kata));
+}
+
+#[test]
+fn nothing_in_the_pod_runs_in_the_root_group() {
+    let violations = broken(|pod| server(pod)["securityContext"]["runAsGroup"] = json!(0));
+    assert_eq!(violations.len(), 1);
+    assert!(container_problem(&violations, "server", "root group"));
+    for (member, value) in [
+        ("runAsGroup", json!(0)),
+        ("fsGroup", json!(0)),
+        ("supplementalGroups", json!([65532, 0])),
+    ] {
+        let violations = broken(|pod| pod["spec"]["securityContext"][member] = value.clone());
+        assert_eq!(
+            violations,
+            vec![Violation::PodSecurityContext("the root group")],
+            "{member}"
+        );
+    }
+    let mut pod = pod();
+    pod["spec"]["securityContext"]["runAsGroup"] = json!(65532);
+    pod["spec"]["securityContext"]["supplementalGroups"] = json!([65532, 2000]);
+    server(&mut pod)["securityContext"]["runAsGroup"] = json!(65532);
+    assert_eq!(admit(&pod, &third_party(), &profile()), Ok(Isolation::Kata));
+}
+
+#[test]
+fn the_pod_does_not_schedule_itself_onto_nodes_a_sandbox_may_not_use() {
+    for class in [
+        "system-node-critical",
+        "system-cluster-critical",
+        "system-anything",
+    ] {
+        let violations = broken(|pod| pod["spec"]["priorityClassName"] = json!(class));
+        assert_eq!(
+            violations,
+            vec![Violation::Scheduling("a system priority class")],
+            "{class}"
+        );
+    }
+    let unlisted = "a toleration for a taint the profile does not list";
+    for toleration in [
+        json!({"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"}),
+        // No key: every taint is tolerated.
+        json!({"operator": "Exists"}),
+        json!({"key": "", "operator": "Exists"}),
+    ] {
+        let violations = broken(|pod| {
+            pod["spec"]["tolerations"]
+                .as_array_mut()
+                .unwrap()
+                .push(toleration.clone());
+        });
+        assert_eq!(
+            violations,
+            vec![Violation::Scheduling(unlisted)],
+            "{toleration}"
+        );
+    }
+    let mut pod = pod();
+    pod["spec"]["priorityClassName"] = json!("sandbox-low");
+    pod["spec"]["tolerations"].as_array_mut().unwrap().extend([
+        json!({"key": "tatarusgate.io/sandbox-pool", "operator": "Equal", "value": "dedicated", "effect": "NoSchedule"}),
+        json!({"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}),
+    ]);
+    assert_eq!(admit(&pod, &third_party(), &profile()), Ok(Isolation::Kata));
 }

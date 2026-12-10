@@ -7,3 +7,8 @@
 cc 62e94b638a32065082c404d3b5cb165609eb2531fa1e6f03ab553c78f4885599 # shrinks to steps = [KillTree(4), Ask(4)], capacity = 1
 cc 964a6a20c4d86110e189f561fcd839dc57fd28fd916666c4fe93c1a9894bb075 # shrinks to steps = [Close(2), Advance(17), Close(5), Ask(1), Advance(15), Ask(4), Close(3), Advance(14), Advance(19), Advance(3), Ask(3)], capacity = 3
 cc 80d5057562a5fc00726b0b577d5e8eb4aa272651d6231da95dccc8bb6a8e81ae # shrinks to steps = [Ask(3), Ask(3), Ask(3), Ask(3), Ask(3)], capacity = 1
+cc 556eb55455d9dd8aef91e4b82adfc25c20f66636f45d7e7497875f4d05b7ff5c # shrinks to steps = [Advance(16), Ask(3), Close(3), Ask(3)], capacity = 1
+cc 3cf8a38b91ec08783fc56be24a411aab8cf09c427a890bcb44de7a00997dc5d3 # shrinks to steps = [Advance(16), Restart, Ask(3)], capacity = 1
+cc fc4b35a6d1a09e2853115f2aaf7330928c0e8e8f28dac0a0e5a81ade8ecbd2ee # shrinks to steps = [Advance(12), Advance(12), Ask(3), Advance(16), Ask(2), Close(1), Close(5), Advance(18), Advance(5), Advance(12), Ask(5)], capacity = 3
+cc 990f539475983fb2714033c02beb78de7025827f0cf8014c3c0b925cc191fbb4 # shrinks to steps = [Advance(9), Ask(2), Ask(2), Ask(2), Ask(2), Ask(2)], capacity = 1
+cc 6465494e7d1d583cc40a3e8beb60c650fe672eca67ffdf16482b7a5bf127fcf6 # shrinks to steps = [Advance(9), Advance(12), Advance(18), Advance(7), Close(2), Close(1), Advance(11), Close(5), Close(3), Advance(18), Ask(5)], capacity = 2

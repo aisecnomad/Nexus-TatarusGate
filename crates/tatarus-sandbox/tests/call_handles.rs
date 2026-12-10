@@ -417,10 +417,25 @@ fn a_header_with_anything_but_the_three_members_is_refused() {
     let body = payload(&claims(1));
     let mut extra = header(&key);
     extra["jku"] = "https://evil.example/keys".into();
-    assert!(at(&forge(&key, &extra, &body), &keys, T0).is_err());
+    // The token is validly signed by the pinned key, so the refusal below is
+    // for the header member and nothing else. It comes before any key is
+    // chosen: a header that names where to fetch a key is never acted on.
+    assert_eq!(
+        at(&forge(&key, &extra, &body), &keys, T0),
+        Err(HandleError::Malformed)
+    );
+    assert_eq!(
+        at(&forge(&key, &extra, &body), &HandleKeys::new(), T0),
+        Err(HandleError::Malformed)
+    );
     let mut critical = header(&key);
     critical["crit"] = serde_json::json!(["exp"]);
-    assert!(at(&forge(&key, &critical, &body), &keys, T0).is_err());
+    assert_eq!(
+        at(&forge(&key, &critical, &body), &keys, T0),
+        Err(HandleError::Malformed)
+    );
+    // The same token with the three members alone is accepted.
+    assert!(at(&forge(&key, &header(&key), &body), &keys, T0).is_ok());
     let mut wrong_alg = header(&key);
     wrong_alg["alg"] = "none".into();
     assert_eq!(
@@ -560,6 +575,102 @@ fn text_that_is_not_a_token_is_refused_before_anything_is_checked() {
 }
 
 #[test]
+fn received_handle_text_is_checked_for_shape_before_the_shim_carries_it() {
+    // The shim writes the handle into a request header. Text that could end
+    // the header line, or that no compact JWS could be, never becomes a
+    // handle.
+    let key = key(SignatureAlgorithm::Es256);
+    let good = mint(&claims(1), &key).unwrap().expose().to_owned();
+    for bad in [
+        String::new(),
+        format!("{good}\r\nX-Injected: 1"),
+        format!("{good}\n"),
+        format!("{good} "),
+        format!(" {good}"),
+        format!("{good}\0"),
+        format!("{good}="),
+        format!("{good}+"),
+        format!("{good}/"),
+        format!("{good}\u{e9}"),
+        "a".repeat(MAX_HANDLE_LEN + 1),
+    ] {
+        assert_eq!(
+            CallHandle::from_received(bad.clone()),
+            Err(HandleError::Malformed),
+            "{bad:?}"
+        );
+    }
+    // Every character a compact JWS has, and the longest text allowed.
+    let alphabet = "ABCXYZabcxyz0189-_.".to_owned();
+    assert_eq!(
+        CallHandle::from_received(alphabet.clone())
+            .unwrap()
+            .expose(),
+        alphabet
+    );
+    assert!(CallHandle::from_received("a".repeat(MAX_HANDLE_LEN)).is_ok());
+    assert!(CallHandle::from_received("a".to_owned()).is_ok());
+}
+
+#[test]
+fn the_fingerprint_is_the_same_for_the_same_claims_and_no_others() {
+    // The egress gate tells a call's one handle from another by this value,
+    // so every claim has to move it.
+    let mut approved = claims(1);
+    approved.approval = Some(Sha256Digest::from_hex(&"ab".repeat(32)).unwrap());
+    assert_eq!(approved.fingerprint(), approved.clone().fingerprint());
+    let mut variants: Vec<(&str, CallHandleClaims)> = Vec::new();
+    let mut vary = |what: &'static str, change: &dyn Fn(&mut CallHandleClaims)| {
+        let mut changed = approved.clone();
+        change(&mut changed);
+        variants.push((what, changed));
+    };
+    vary("op", &|c| c.op = common::op(2));
+    vary("txn", &|c| c.txn = common::txn(2));
+    vary("sub", &|c| {
+        c.sub = tatarus_core::Subject::parse("usr_0000000000000001").unwrap();
+    });
+    vary("tenant", &|c| {
+        c.tenant = tatarus_core::Namespace::parse("team-b").unwrap();
+    });
+    vary("backend", &|c| {
+        c.backend = tatarus_core::BackendName::parse("ledger-mcp").unwrap();
+    });
+    vary("tool", &|c| {
+        c.tool = tatarus_core::ToolName::parse("pay_invoice").unwrap();
+    });
+    vary("scope", &|c| {
+        c.scope = tatarus_core::ScopeName::parse("payments:write").unwrap();
+    });
+    vary("origin", &|c| c.origin = origin("evil.example"));
+    vary("pod", &|c| c.pod = pod("server-b"));
+    vary("approval", &|c| {
+        c.approval = Some(Sha256Digest::from_hex(&"cd".repeat(32)).unwrap());
+    });
+    vary("no approval", &|c| c.approval = None);
+    vary("issued_at", &|c| {
+        c.issued_at = UnixMillis(c.issued_at.as_millis() + 1);
+    });
+    vary("expires_at", &|c| {
+        c.expires_at = UnixMillis(c.expires_at.as_millis() + 1);
+    });
+    // Two instants that swap between the two time claims.
+    vary("times swapped", &|c| {
+        std::mem::swap(&mut c.issued_at, &mut c.expires_at);
+    });
+    assert_eq!(variants.len(), 14);
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(approved.fingerprint());
+    for (what, changed) in &variants {
+        assert_ne!(changed, &approved, "{what} did not change the claims");
+        assert!(
+            seen.insert(changed.fingerprint()),
+            "{what} left the fingerprint where another set of claims has it"
+        );
+    }
+}
+
+#[test]
 fn a_handle_is_not_printed_by_debug() {
     let key = key(SignatureAlgorithm::Es256);
     let handle = mint(&claims(1), &key).unwrap();
@@ -569,7 +680,7 @@ fn a_handle_is_not_printed_by_debug() {
     assert!(!printed.contains(signature));
     assert_eq!(
         CallHandle::from_received(handle.expose().to_owned()),
-        handle
+        Ok(handle)
     );
 }
 

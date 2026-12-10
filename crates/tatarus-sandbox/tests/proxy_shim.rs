@@ -33,7 +33,7 @@ fn shim() -> ProxyShim {
 }
 
 fn handle(n: u32) -> CallHandle {
-    CallHandle::from_received(format!("header{n}.payload{n}.signature{n}"))
+    CallHandle::from_received(format!("header{n}.payload{n}.signature{n}")).unwrap()
 }
 
 fn secs(n: u64) -> Duration {

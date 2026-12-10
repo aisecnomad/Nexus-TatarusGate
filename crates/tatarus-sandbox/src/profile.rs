@@ -67,7 +67,7 @@ pub enum CallHandlePropagation {
 }
 
 /// What the Registry entry says about the server a pod is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerFacts {
     /// Who wrote the code.
     pub origin: CodeOrigin,
@@ -75,6 +75,11 @@ pub struct ServerFacts {
     pub code: CodeKind,
     /// How its call handles travel.
     pub propagation: CallHandlePropagation,
+    /// The digest the entry pins for the server's image. The pod's server
+    /// container must run exactly this image: the isolation is chosen from
+    /// what the entry says about this code, so another image, however well
+    /// signed, is not the code the entry describes.
+    pub image: ImageDigest,
 }
 
 /// The isolation a server must run under.
@@ -153,9 +158,17 @@ pub struct SandboxProfile {
     /// The node label that selects the dedicated, tainted nodes of the
     /// fallback profile.
     pub fallback_node_selector: (String, String),
+    /// The namespace sandbox pods run in, where the default-deny network
+    /// policy is installed. A pod in any other namespace is refused.
+    pub namespace: String,
     /// The label every sandbox pod carries, which the default-deny network
     /// policy selects on.
     pub sandbox_label: (String, String),
+    /// The other label keys a sandbox pod may carry. Network policies and
+    /// Services select pods by label, so a label nobody reviewed can put a
+    /// sandbox behind another server's Service or under a policy that
+    /// allows more.
+    pub allowed_labels: BTreeSet<String>,
     /// The addresses of the egress enforcement point's resolver, the only
     /// DNS a sandbox pod may use (`SBX-023`).
     pub egress_resolvers: BTreeSet<IpAddr>,
@@ -163,6 +176,17 @@ pub struct SandboxProfile {
     pub shim_container: String,
     /// The digest of the shim image.
     pub shim_image: ImageDigest,
+    /// The shim container's whole environment: each name and its literal
+    /// value. The shim is the trusted half of the pod, so the pod's author
+    /// does not configure it.
+    pub shim_env: BTreeMap<String, String>,
+    /// The names of the node-local seccomp and AppArmor profiles that count
+    /// as confining. A `Localhost` profile not listed here is refused: a
+    /// profile that only logs is also a local profile.
+    pub local_profiles: BTreeSet<String>,
+    /// The taint keys a sandbox pod may tolerate, beside the two the API
+    /// server adds to every pod. The dedicated nodes' taint belongs here.
+    pub tolerated_taints: BTreeSet<String>,
     /// The CSI driver that delivers the pod's SVID.
     pub spiffe_csi_driver: String,
     /// The annotation keys a sandbox pod may carry.
@@ -186,6 +210,9 @@ impl SandboxProfile {
         }
         if self.fallback_node_selector.0.is_empty() || self.sandbox_label.0.is_empty() {
             return Some("a label key is empty");
+        }
+        if self.namespace.is_empty() {
+            return Some("the sandbox namespace is not named");
         }
         if self.egress_resolvers.is_empty() {
             return Some("no egress resolver address is recorded");
@@ -226,6 +253,15 @@ pub enum Violation {
     /// (`SBX-021`).
     #[error("the pod does not carry the sandbox label")]
     MissingSandboxLabel,
+    /// The pod is not in the profile's sandbox namespace.
+    #[error("the pod is not in the sandbox namespace")]
+    WrongNamespace,
+    /// A label outside the profile's list.
+    #[error("the label {0:?} is not allowed on a sandbox pod")]
+    Label(String),
+    /// A scheduling setting that takes the pod where a sandbox may not go.
+    #[error("the pod's scheduling is not a sandbox's: {0}")]
+    Scheduling(&'static str),
     /// An annotation outside the profile's list.
     #[error("the annotation {0:?} is not allowed on a sandbox pod")]
     Annotation(String),
@@ -348,6 +384,7 @@ struct PodDoc {
 
 #[derive(Deserialize, Default)]
 struct Metadata {
+    namespace: Option<String>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
     #[serde(default)]
@@ -390,7 +427,7 @@ struct PodSpec {
     termination_grace_period_seconds: Option<IgnoredAny>,
     active_deadline_seconds: Option<IgnoredAny>,
     scheduler_name: Option<IgnoredAny>,
-    priority_class_name: Option<IgnoredAny>,
+    priority_class_name: Option<String>,
     priority: Option<IgnoredAny>,
     preemption_policy: Option<IgnoredAny>,
     enable_service_links: Option<IgnoredAny>,
@@ -401,12 +438,27 @@ struct PodSpec {
     set_hostname_as_fqdn: Option<IgnoredAny>,
     affinity: Option<IgnoredAny>,
     topology_spread_constraints: Option<IgnoredAny>,
-    tolerations: Option<IgnoredAny>,
+    #[serde(default)]
+    tolerations: Vec<Toleration>,
     overhead: Option<IgnoredAny>,
     scheduling_gates: Option<IgnoredAny>,
     readiness_gates: Option<IgnoredAny>,
     service_account_name: Option<IgnoredAny>,
     service_account: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[expect(
+    dead_code,
+    reason = "some fields are named only so that a pod may have them; their values are not read"
+)]
+struct Toleration {
+    key: Option<String>,
+    operator: Option<IgnoredAny>,
+    value: Option<IgnoredAny>,
+    effect: Option<IgnoredAny>,
+    toleration_seconds: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -473,10 +525,11 @@ struct PodSecurityContext {
     app_armor_profile: Option<TypedProfile>,
     #[serde(default)]
     sysctls: Vec<IgnoredAny>,
-    run_as_group: Option<IgnoredAny>,
-    fs_group: Option<IgnoredAny>,
+    run_as_group: Option<i64>,
+    fs_group: Option<i64>,
     fs_group_change_policy: Option<IgnoredAny>,
-    supplemental_groups: Option<IgnoredAny>,
+    #[serde(default)]
+    supplemental_groups: Vec<i64>,
     supplemental_groups_policy: Option<IgnoredAny>,
 }
 
@@ -485,16 +538,20 @@ struct PodSecurityContext {
 struct TypedProfile {
     #[serde(rename = "type")]
     kind: String,
-    localhost_profile: Option<IgnoredAny>,
+    localhost_profile: Option<String>,
 }
 
 impl TypedProfile {
-    /// Whether the profile confines: the runtime's default or a named local
-    /// profile. `Unconfined`, and any value this code does not know, do not.
-    fn confines(&self) -> bool {
+    /// Whether the profile confines: the runtime's default, or a local
+    /// profile the deployment lists by name. `Unconfined`, a local profile
+    /// nobody listed, and any value this code does not know, do not.
+    fn confines(&self, listed: &BTreeSet<String>) -> bool {
         match self.kind.as_str() {
             "RuntimeDefault" => true,
-            "Localhost" => self.localhost_profile.is_some(),
+            "Localhost" => self
+                .localhost_profile
+                .as_ref()
+                .is_some_and(|name| listed.contains(name)),
             _ => false,
         }
     }
@@ -537,10 +594,6 @@ struct Container {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[expect(
-    dead_code,
-    reason = "some fields are named only so that a pod may have them; their values are not read"
-)]
 struct ContainerSecurityContext {
     read_only_root_filesystem: Option<bool>,
     allow_privilege_escalation: Option<bool>,
@@ -548,7 +601,7 @@ struct ContainerSecurityContext {
     capabilities: Option<Capabilities>,
     run_as_non_root: Option<bool>,
     run_as_user: Option<i64>,
-    run_as_group: Option<IgnoredAny>,
+    run_as_group: Option<i64>,
     seccomp_profile: Option<TypedProfile>,
     app_armor_profile: Option<TypedProfile>,
     proc_mount: Option<String>,
@@ -565,23 +618,18 @@ struct Capabilities {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    dead_code,
-    reason = "some fields are named only so that a pod may have them; their values are not read"
-)]
 struct Resources {
     #[serde(default)]
     limits: BTreeMap<String, String>,
-    requests: Option<IgnoredAny>,
+    #[serde(default)]
+    requests: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct EnvVar {
-    #[serde(rename = "name")]
-    _name: IgnoredAny,
-    #[serde(rename = "value")]
-    _value: Option<IgnoredAny>,
+    name: String,
+    value: Option<String>,
     value_from: Option<EnvSource>,
 }
 
@@ -621,7 +669,7 @@ struct VolumeMount {
     #[serde(rename = "mountPath")]
     _mount_path: IgnoredAny,
     read_only: Option<bool>,
-    sub_path: Option<IgnoredAny>,
+    sub_path: Option<String>,
     mount_propagation: Option<String>,
     recursive_read_only: Option<IgnoredAny>,
 }
@@ -692,6 +740,10 @@ struct Lifecycle {
 }
 
 impl Handler {
+    const fn runs_a_command(&self) -> bool {
+        self.exec.is_some()
+    }
+
     fn names_a_host(&self) -> bool {
         [&self.http_get, &self.tcp_socket]
             .into_iter()
@@ -764,9 +816,17 @@ pub fn admit_pod(
 }
 
 fn check_metadata(metadata: &Metadata, profile: &SandboxProfile, found: &mut Vec<Violation>) {
+    if metadata.namespace.as_deref() != Some(profile.namespace.as_str()) {
+        found.push(Violation::WrongNamespace);
+    }
     let (key, value) = &profile.sandbox_label;
     if metadata.labels.get(key) != Some(value) {
         found.push(Violation::MissingSandboxLabel);
+    }
+    for label in metadata.labels.keys() {
+        if label != key && !profile.allowed_labels.contains(label) {
+            found.push(Violation::Label(label.clone()));
+        }
     }
     for key in metadata.annotations.keys() {
         if !profile.allowed_annotations.contains(key) {
@@ -842,14 +902,49 @@ fn check_pod_level(
     if !spec.ephemeral_containers.is_empty() {
         found.push(Violation::ExtraContainers("ephemeral containers"));
     }
+    if let Some(context) = &spec.security_context {
+        if !context.sysctls.is_empty() {
+            found.push(Violation::PodSecurityContext("sysctls"));
+        }
+        if context.run_as_group == Some(0)
+            || context.fs_group == Some(0)
+            || context.supplemental_groups.contains(&0)
+        {
+            found.push(Violation::PodSecurityContext("the root group"));
+        }
+    }
+    // Kubernetes keeps the `system-` prefix for the classes of its own
+    // critical components, which are never preempted or evicted.
     if spec
-        .security_context
-        .as_ref()
-        .is_some_and(|context| !context.sysctls.is_empty())
+        .priority_class_name
+        .as_deref()
+        .is_some_and(|class| class.starts_with("system-"))
     {
-        found.push(Violation::PodSecurityContext("sysctls"));
+        found.push(Violation::Scheduling("a system priority class"));
+    }
+    let tolerated =
+        |key: &str| API_SERVER_TOLERATIONS.contains(&key) || profile.tolerated_taints.contains(key);
+    // A toleration with no key tolerates every taint.
+    if spec
+        .tolerations
+        .iter()
+        .any(|toleration| !toleration.key.as_deref().is_some_and(tolerated))
+    {
+        found.push(Violation::Scheduling(
+            "a toleration for a taint the profile does not list",
+        ));
     }
 }
+
+/// The tolerations the API server adds to every pod.
+const API_SERVER_TOLERATIONS: [&str; 2] = [
+    "node.kubernetes.io/not-ready",
+    "node.kubernetes.io/unreachable",
+];
+
+/// The resources a sandbox container may ask for. Anything else is an
+/// extended resource: a device, huge pages or whatever a plugin offers.
+const PLAIN_RESOURCES: [&str; 3] = ["cpu", "memory", "ephemeral-storage"];
 
 /// What a volume is, for the mount checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -981,6 +1076,9 @@ fn check_containers(
                 if is_shim && digest != profile.shim_image {
                     problem("the shim container does not run the profile's shim image");
                 }
+                if !is_shim && digest != facts.image {
+                    problem("the image is not the one the Registry entry pins");
+                }
                 admitted.insert(digest);
             }
         }
@@ -1012,17 +1110,20 @@ fn check_containers(
         if non_root != Some(true) || user == Some(0) {
             problem("the container may run as root");
         }
+        if context.and_then(|c| c.run_as_group) == Some(0) {
+            problem("the container runs in the root group");
+        }
         let seccomp = context
             .and_then(|c| c.seccomp_profile.as_ref())
             .or_else(|| pod_context.and_then(|c| c.seccomp_profile.as_ref()));
-        if !seccomp.is_some_and(TypedProfile::confines) {
+        if !seccomp.is_some_and(|seccomp| seccomp.confines(&profile.local_profiles)) {
             problem("no seccomp profile confines the container");
         }
         let app_armor = context
             .and_then(|c| c.app_armor_profile.as_ref())
             .or_else(|| pod_context.and_then(|c| c.app_armor_profile.as_ref()));
         let app_armor_ok = match (app_armor, isolation) {
-            (Some(profile), _) => profile.confines(),
+            (Some(app_armor), _) => app_armor.confines(&profile.local_profiles),
             (None, Isolation::GvisorFallback) => false,
             (None, Isolation::Kata | Isolation::Gvisor) => true,
         };
@@ -1036,6 +1137,15 @@ fn check_containers(
             problem("the proc mount is not the default");
         }
 
+        if container.resources.as_ref().is_some_and(|resources| {
+            resources
+                .limits
+                .keys()
+                .chain(resources.requests.keys())
+                .any(|name| !PLAIN_RESOURCES.contains(&name.as_str()))
+        }) {
+            problem("a resource other than CPU, memory and storage is asked for");
+        }
         let limits = container.resources.as_ref().map(|r| &r.limits);
         for resource in ["cpu", "memory"] {
             if !limits
@@ -1088,6 +1198,41 @@ fn check_containers(
         if handlers.into_iter().flatten().any(Handler::names_a_host) {
             problem("a probe or hook names a host for the kubelet to call");
         }
+        if is_shim {
+            // The shim is the trusted half of the pod. What it runs and how
+            // it is configured come from its image and the profile, and from
+            // nowhere the server or the pod's author can reach.
+            if container.command.is_some()
+                || container.args.is_some()
+                || container.working_dir.is_some()
+            {
+                problem("the shim's command, arguments or working directory are overridden");
+            }
+            let literal: Option<BTreeMap<&str, &str>> = container
+                .env
+                .iter()
+                .map(|var| match (&var.value, &var.value_from) {
+                    (Some(value), None) => Some((var.name.as_str(), value.as_str())),
+                    _ => None,
+                })
+                .collect();
+            let expected: BTreeMap<&str, &str> = profile
+                .shim_env
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            if literal.as_ref() != Some(&expected)
+                || container.env.len() != expected.len()
+                || !container.env_from.is_empty()
+            {
+                problem("the shim's environment is not the profile's");
+            }
+            if container.lifecycle.is_some()
+                || handlers.into_iter().flatten().any(Handler::runs_a_command)
+            {
+                problem("the shim has a lifecycle hook or a probe that runs a command");
+            }
+        }
 
         for mount in &container.volume_mounts {
             if mount
@@ -1097,7 +1242,20 @@ fn check_containers(
             {
                 problem("a mount propagates");
             }
-            match volumes.get(&mount.name) {
+            if mount
+                .sub_path
+                .as_deref()
+                .is_some_and(|path| !path.is_empty())
+            {
+                problem("a mount uses a sub-path");
+            }
+            let kind = volumes.get(&mount.name).copied();
+            if is_shim && kind.is_some_and(|kind| kind != VolumeKind::Identity) {
+                // A volume the server can also mount is a way to put a file
+                // in front of the shim.
+                problem("the shim mounts a volume other than its SVID");
+            }
+            match kind {
                 None => problem("a mount names no admitted volume"),
                 Some(VolumeKind::Scratch) => {}
                 Some(VolumeKind::Config) => {

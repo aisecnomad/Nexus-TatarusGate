@@ -3752,9 +3752,20 @@ evidence:
   - tatarus-sandbox::pod_admission::the_pod_must_name_the_runtime_class_its_code_needs
   - tatarus-sandbox::pod_admission::under_proxy_shim_the_pod_is_one_server_and_the_profiles_shim
   - tatarus-sandbox::pod_admission::the_reference_pod_is_admitted_with_its_verified_images
+  - tatarus-sandbox::pod_admission::the_pod_is_in_the_sandbox_namespace_and_carries_only_listed_labels
+  - tatarus-sandbox::pod_admission::the_pod_cannot_reconfigure_the_shim_or_put_a_file_in_front_of_it
+  - tatarus-sandbox::pod_admission::the_pod_does_not_schedule_itself_onto_nodes_a_sandbox_may_not_use
+  - tatarus-sandbox::pod_admission::nothing_in_the_pod_runs_in_the_root_group
+  - tatarus-sandbox::pod_admission::a_container_asks_for_cpu_memory_and_storage_and_nothing_else
+  - tatarus-sandbox::pod_admission::a_mount_does_not_use_a_sub_path
   shows: '`admit_pod` admits a pod only when it names the runtime class its server needs and holds exactly
     one server container (and, under `proxy_shim`, exactly one shim container that runs the profile''s shim
-    image). A pod with no runtime class, another class, two servers or no server is refused.
+    image). A pod with no runtime class, another class, two servers or no server is refused. The pod must be
+    in the profile''s sandbox namespace and carry no label the profile does not list. The shim container must
+    be the profile''s as it stands: the pod cannot set its command, arguments, working directory, environment,
+    lifecycle hooks or exec probes, and it mounts nothing but its SVID. A system priority class, a toleration
+    for a taint the profile does not list, the root group, a resource other than CPU, memory and storage, and
+    a mount with a sub-path are each refused.
 
     '
   not_shown: 'That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against
@@ -3805,18 +3816,25 @@ evidence:
   - tatarus-sandbox::stdio_framing::a_line_is_never_buffered_past_the_limit
   - tatarus-sandbox::stdio_framing::a_line_that_is_not_a_message_stops_the_framer_for_good
   - tatarus-sandbox::stdio_framing::the_messages_do_not_depend_on_how_the_output_is_chunked
+  - tatarus-sandbox::stdio_framing::the_limit_is_on_the_line_written_not_only_on_the_body_read
+  - tatarus-sandbox::stdio_framing::a_carriage_return_inside_a_servers_message_is_not_relayed
   shows: 'The framing between HTTP and a stdio server, in both directions. Towards the server, a request body
     becomes exactly one line: it must be one strict JSON object, raw line breaks are dropped, and U+0085, U+2028
     and U+2029 are written as escapes, so the line parses to the same value and holds no character a line reader
     splits on (512 generated objects). A body that holds two messages is refused. From the server, output is
     cut at line feeds however it is chunked (512 generated streams), a line is never buffered past the limit,
-    and the first line that is too long or not a JSON object stops the framer for good.
+    and the first line that is too long or not a JSON object stops the framer for good. The request limit is
+    applied to the line that is written, after escaping, and a carriage return between the tokens of a server''s
+    message is dropped, not relayed.
 
     '
   not_shown: '`tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process
     or Token Service path uses it, and nothing here has run in a cluster. No shim exists: nothing starts a
     server process, reads its output or serves HTTP. The Streamable HTTP side (sessions, server-sent events,
-    the handshake) is not built.
+    the handshake) is not built. How a shim reaches the server''s standard streams: the admission profile refuses
+    an attached standard input and a shared process namespace, so no pod it admits gives a separate shim container
+    a channel to a stdio server, and nothing in this crate joins them. This is an open
+    design question.
 
     '
 - requirement: SBX-011
@@ -3824,10 +3842,12 @@ evidence:
   tests:
   - tatarus-sandbox::pod_admission::the_fallback_profile_needs_user_namespaces_apparmor_and_the_dedicated_nodes
   - tatarus-sandbox::pod_admission::the_isolation_follows_who_wrote_the_code_and_what_the_cluster_offers
+  - tatarus-sandbox::pod_admission::a_local_profile_confines_only_if_the_deployment_lists_it
   shows: 'Where the profile has no Kata class, a third-party interpreted server is admitted only under the
     gVisor class with `hostUsers: false`, a confining AppArmor profile on every container, a confining seccomp
     profile, and the node selector of the dedicated pool. Taking any one of the first, second or last away
-    refuses the pod for that reason alone.
+    refuses the pod for that reason alone. A `Localhost` AppArmor or seccomp profile counts as confining only
+    when the deployment''s profile lists it by name.
 
     '
   not_shown: 'That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against
@@ -3913,9 +3933,11 @@ evidence:
   tests:
   - tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named
   - tatarus-sandbox::pod_admission::hardening_set_only_at_the_pod_level_counts_and_the_container_level_overrides_it
+  - tatarus-sandbox::pod_admission::a_local_profile_confines_only_if_the_deployment_lists_it
   shows: 'Every container must be under a seccomp profile of type `RuntimeDefault`, or `Localhost` with a profile
-    named, set on the container or inherited from the pod. `Unconfined`, `Localhost` with no profile, an unknown
-    type and no profile at either level are refused.
+    the deployment''s profile lists by name, set on the container or inherited from the pod. `Unconfined`,
+    `Localhost` with no profile or with one the deployment does not list, an unknown type and no profile at
+    either level are refused.
 
     '
   not_shown: 'That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against
@@ -3979,14 +4001,18 @@ evidence:
   tests:
   - tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named
   - tatarus-sandbox::pod_admission::an_image_digest_is_sha256_and_sixty_four_lowercase_hex_characters
+  - tatarus-sandbox::pod_admission::the_server_runs_the_image_its_registry_entry_pins
   shows: 'Every container image must be a reference pinned by digest: a name, `@sha256:` and 64 lowercase hexadecimal
-    characters. A tag alone, an upper-case digest and a digest with no name are refused.
+    characters. A tag alone, an upper-case digest and a digest with no name are refused. The server container''s
+    digest must also equal the one the caller gives as pinned by the server''s Registry entry, so a signed
+    and attested image of some other server is refused.
 
     '
   not_shown: 'That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against
     a pod from a real API server, so a member the server adds by default and this list does not name would
     be refused. That the runtime does what the pod asks for: the check reads one object and runs nothing. That
-    the kubelet pulls what the reference names.
+    the kubelet pulls what the reference names. That the digest given to `admit_pod` is the Registry entry''s:
+    the caller supplies it, and nothing reads the Registry.
 
     '
 - requirement: SBX-027
@@ -4025,11 +4051,14 @@ evidence:
   - tatarus-sandbox::pod_admission::every_container_must_be_hardened_and_each_gap_is_named
   - tatarus-sandbox::pod_admission::under_proxy_shim_only_the_shim_holds_the_pods_identity
   - tatarus-sandbox::proxy_shim::the_handle_and_the_inbound_tokens_are_withheld_from_the_server
+  - tatarus-sandbox::pod_admission::the_pod_cannot_reconfigure_the_shim_or_put_a_file_in_front_of_it
   shows: 'A sandbox pod may have three kinds of volume: a size-limited `emptyDir`, a `configMap` and the read-only
     CSI volume of the profile''s SVID driver. A secret, projected or `hostPath` volume, any other CSI driver
     and every other kind are refused. A container whose environment is filled from a secret is refused. Under
     `proxy_shim` only the shim may mount the SVID, and the shim names the inbound headers it withholds from
-    the server: the call handle, `Authorization` and `Proxy-Authorization`.
+    the server: the call handle, `Authorization` and `Proxy-Authorization`. The shim container, which holds
+    the SVID and sees the inbound tokens, cannot be reconfigured by the pod and mounts no volume the server
+    could write, so the server''s author has no field through which to run code there.
 
     '
   not_shown: 'That any pod is checked: no admission webhook calls `admit_pod`, and it has not been run against
@@ -4057,16 +4086,20 @@ evidence:
   covers: partial
   tests:
   - tatarus-sandbox::handle_gate::killing_the_tree_voids_its_handles_at_once
-  - tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_or_deadline
+  - tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_deadline_or_restart
+  - tatarus-sandbox::handle_gate::a_second_handle_cannot_carry_a_call_out_of_a_killed_tree
   shows: 'At the gate a handle whose delegation tree is reported killed gets no credential from the next request
-    on, while another tree''s handle is untouched. Over 256 generated sequences of requests, closures, kills
-    and time, no request is granted after its tree was killed.
+    on, while another tree''s handle is untouched. A second handle that names the same call under a tree that
+    is alive is refused. Over 512 generated sequences of requests, closures, kills, restarts and time, no request
+    is granted after its tree was killed.
 
     '
   not_shown: 'That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no
     caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate.
     That the peer identity given to `verify` came from a verified client certificate. That a kill reaches the
-    gate: the kill state is read through a trait, and no adapter to the signed revocation state exists.
+    gate: the kill state is read through a trait, and no adapter to the signed revocation state exists. That
+    a closure, a count or a kill reaches every replica of an egress point: one gate is one table, and nothing
+    shares state between replicas (`SBX-Q10`).
 
     '
 - requirement: SBX-040
@@ -4087,16 +4120,20 @@ evidence:
   tests:
   - tatarus-sandbox::handle_gate::a_closed_call_gets_no_credential_though_its_deadline_has_not_passed
   - tatarus-sandbox::handle_gate::a_call_closed_before_its_first_outbound_request_stays_closed
-  - tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_or_deadline
+  - tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_deadline_or_restart
+  - tatarus-sandbox::handle_gate::a_gate_that_has_just_started_does_not_honour_handles_from_before_it
   shows: 'The gate grants a credential only for a call that is open: not after the gateway reports it closed,
-    not after its deadline, and not after a kill. A call closed before it made any request stays closed.
+    not after its deadline, and not after a kill. A call closed before it made any request stays closed. A
+    gate that has just started refuses every handle issued up to its start plus 5 seconds of clock skew, because
+    it cannot know whether those calls were closed.
 
     '
   not_shown: 'That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no
     caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate.
     That the peer identity given to `verify` came from a verified client certificate. That a gateway reports
     the end of a call: `close_call` has no caller. That a credential is injected at all: the gate returns a
-    grant and injects nothing.
+    grant and injects nothing. That a closure, a count or a kill reaches every replica of an egress point:
+    one gate is one table, and nothing shares state between replicas (`SBX-Q10`).
 
     '
 - requirement: SBX-044
@@ -4208,35 +4245,51 @@ evidence:
   covers: partial
   tests:
   - tatarus-sandbox::handle_gate::each_request_under_a_handle_is_counted_and_recorded_under_its_tree
+  - tatarus-sandbox::handle_gate::a_call_has_one_handle_and_another_for_it_is_refused
+  - tatarus-sandbox::call_handles::the_fingerprint_is_the_same_for_the_same_claims_and_no_others
   shows: 'A grant carries the verified handle, and so names the one subject and tenant whose credential the
-    request may receive.
+    request may receive. While the gate remembers a call it honours one handle for it, compared over every
+    claim: a handle for the same call that names another subject, tree, pod, origin or deadline is refused.
 
     '
   not_shown: 'That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no
     caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate.
     That the peer identity given to `verify` came from a verified client certificate. That only that subject''s
-    credential is injected: no credential broker consumes a grant.
+    credential is injected: no credential broker consumes a grant. That the Token Service issues one handle
+    for one call: a second handle presented after the first has expired and been forgotten is a call the gate
+    has not seen.
 
     '
 - requirement: SBX-051
   covers: partial
   tests:
   - tatarus-sandbox::handle_gate::a_closed_call_gets_no_credential_though_its_deadline_has_not_passed
-  - tatarus-sandbox::handle_gate::a_closure_is_remembered_for_as_long_as_any_handle_for_the_call_could_verify
-  - tatarus-sandbox::handle_gate::closing_a_call_closes_a_handle_for_it_that_the_gate_has_not_seen
   - tatarus-sandbox::handle_gate::a_closure_that_cannot_be_recorded_is_never_forgotten_in_the_unsafe_direction
-  - tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_or_deadline
-  shows: 'Once a call is reported closed the gate grants nothing for it, for as long as any handle for it could
-    verify, including a second handle the gate had not seen. When the table is full and a closure cannot be
-    stored, the gate refuses every handle it has no record of that was issued up to that moment, until those
-    handles expire. Over 256 generated sequences with a table of one to four entries, no request is granted
-    after its call was closed.
+  - tatarus-sandbox::handle_gate::no_sequence_gets_a_credential_after_close_kill_deadline_or_restart
+  - tatarus-sandbox::handle_gate::a_closure_is_remembered_until_the_handle_could_no_longer_verify
+  - tatarus-sandbox::handle_gate::a_closure_for_an_unseen_call_is_kept_no_longer_than_its_reported_deadline
+  - tatarus-sandbox::handle_gate::closing_a_call_the_gate_has_seen_never_shortens_what_it_remembers
+  - tatarus-sandbox::handle_gate::a_closed_call_stays_closed_to_a_second_handle_for_it
+  - tatarus-sandbox::handle_gate::the_distrust_after_a_lost_closure_ends_exactly_at_its_deadline
+  - tatarus-sandbox::handle_gate::a_gate_that_has_just_started_does_not_honour_handles_from_before_it
+  - tatarus-sandbox::handle_gate::the_distrust_after_a_start_ends_exactly_where_a_handle_could_not_predate_it
+  shows: 'Once a call is reported closed the gate grants nothing for it until its handle''s deadline, whether
+    or not the gate had seen the handle, and a closure never shortens what the gate remembers. The gateway
+    reports the handle''s deadline with the closure; a closure for an unseen call is kept until then and no
+    longer than a handle issued by then could live. When the table is full and a closure cannot be stored,
+    the gate refuses every handle it has no record of whose deadline is at or before the lost closure''s. A
+    gate that has just started refuses every handle issued up to its start plus 5 seconds, so a restart does
+    not reopen a closed call. Over 512 generated sequences of requests, closures, kills, restarts and time,
+    with a table of one to four entries, no request is granted after its call was closed.
 
     '
   not_shown: 'That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no
     caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate.
     That the peer identity given to `verify` came from a verified client certificate. That a gateway reports
-    the end of a call.
+    the end of a call. That a closure, a count or a kill reaches every replica of an egress point: one gate
+    is one table, and nothing shares state between replicas (`SBX-Q10`). That the deadline reported with a
+    closure is the handle''s. That the issuer''s clock is within 5 seconds of the gate''s: a handle from a
+    clock further ahead could pass the start rule once the gate''s clock catches up.
 
     '
 - requirement: SBX-052
@@ -4260,14 +4313,19 @@ evidence:
   - tatarus-sandbox::handle_gate::a_handle_carries_a_bounded_number_of_requests
   - tatarus-sandbox::handle_gate::a_full_table_refuses_new_calls_until_old_ones_expire
   - tatarus-sandbox::handle_gate::rotating_out_the_signing_key_voids_handles_at_the_gate
+  - tatarus-sandbox::handle_gate::a_call_has_one_handle_and_another_for_it_is_refused
+  - tatarus-sandbox::handle_gate::a_gate_that_has_just_started_does_not_honour_handles_from_before_it
   shows: 'A request with no handle, a malformed one or one signed by a key no longer pinned gets no grant.
-    A handle is also bounded: after its request budget is spent it gets no further grant, and a full table
-    refuses new calls and does not evict live ones.
+    A handle is also bounded: after its request budget is spent it gets no further grant, a second handle for
+    the call does not bring a new budget, and a restart of the gate does not renew it. A full table refuses
+    new calls and does not evict live ones.
 
     '
   not_shown: 'That the Token Service mints a handle at gate 7 or that a gateway forwards one: `mint` has no
     caller. That the egress enforcement point calls `verify`: `tatarus-egress` does not depend on this crate.
-    That the peer identity given to `verify` came from a verified client certificate.
+    That the peer identity given to `verify` came from a verified client certificate. That a closure, a count
+    or a kill reaches every replica of an egress point: one gate is one table, and nothing shares state between
+    replicas (`SBX-Q10`).
 
     '
 - requirement: SBX-067
@@ -4277,9 +4335,12 @@ evidence:
   - tatarus-sandbox::proxy_shim::a_connection_from_one_users_call_cannot_carry_the_next_users_request
   - tatarus-sandbox::proxy_shim::only_the_gateway_can_open_a_call
   - tatarus-sandbox::proxy_shim::nothing_prints_the_handle
+  - tatarus-sandbox::call_handles::received_handle_text_is_checked_for_shape_before_the_shim_carries_it
   shows: 'The shim state machine accepts a call and its handle only from the gateway''s SPIFFE ID, and for
     each outbound connection of the open call returns the `Proxy-Authorization` value `Bearer` and that call''s
-    handle. `Debug` output of the shim and of the value does not contain the handle.
+    handle. `Debug` output of the shim and of the value does not contain the handle. Handle text is taken from
+    an inbound call only if it has the shape of a compact JWS, at most 4,096 bytes of letters, digits, `-`,
+    `_` and `.`, so the header value the shim writes cannot hold a space or a line break.
 
     '
   not_shown: '`tatarus-sandbox` is a library that nothing calls: no admission webhook, egress proxy, shim process

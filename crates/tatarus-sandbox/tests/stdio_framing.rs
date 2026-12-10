@@ -138,6 +138,71 @@ fn a_request_over_the_limit_is_refused() {
 }
 
 #[test]
+fn the_limit_is_on_the_line_written_not_only_on_the_body_read() {
+    // Escaping a line separator turns two or three bytes into six. A body
+    // that fits can therefore make a line that does not, and the limit is
+    // the server's protection, so it is the line that is measured.
+    let body = "{\"k\":\"\u{2028}\u{2028}\u{2028}\u{2028}\"}";
+    let limits = StdioLimits {
+        max_request_bytes: body.len(),
+        ..LIMITS
+    };
+    assert_eq!(
+        to_stdin_line(body.as_bytes(), &limits),
+        Err(FrameError::TooLarge)
+    );
+    // With room for the escapes it is written, and the line is that long.
+    let escaped_len = body.len() + 4 * 3;
+    let roomy = StdioLimits {
+        max_request_bytes: escaped_len,
+        ..LIMITS
+    };
+    let line = to_stdin_line(body.as_bytes(), &roomy).unwrap();
+    assert_eq!(line.len(), escaped_len + 1);
+    let one_short = StdioLimits {
+        max_request_bytes: escaped_len - 1,
+        ..LIMITS
+    };
+    assert_eq!(
+        to_stdin_line(body.as_bytes(), &one_short),
+        Err(FrameError::TooLarge)
+    );
+    // A line exactly at the limit is written: four line feeds dropped pay
+    // for the four bytes one escape adds.
+    let level = "{\"k\":\"\u{85}\"}\n\n\n\n";
+    let exact = StdioLimits {
+        max_request_bytes: level.len(),
+        ..LIMITS
+    };
+    let line = to_stdin_line(level.as_bytes(), &exact).unwrap();
+    assert_eq!(line.len(), level.len() + 1);
+}
+
+#[test]
+fn a_carriage_return_inside_a_servers_message_is_not_relayed() {
+    // A raw carriage return between tokens is valid JSON. Relayed as it is,
+    // a transport that frames by lines, as server-sent events do, would cut
+    // the message in two at a place the server chose.
+    let mut framer = StdoutFramer::new(LIMITS);
+    let messages = framer
+        .push(b"{\"id\":1,\r\"result\":\r\r{\"ok\":true}}\r\n{\r\"id\":2}\n")
+        .unwrap();
+    assert_eq!(
+        messages,
+        vec![
+            b"{\"id\":1,\"result\":{\"ok\":true}}".to_vec(),
+            b"{\"id\":2}".to_vec()
+        ]
+    );
+    // Inside a string a raw carriage return is not JSON at all.
+    let mut framer = StdoutFramer::new(LIMITS);
+    assert_eq!(
+        framer.push(b"{\"id\":\"a\rb\"}\n"),
+        Err(FrameError::NotJson)
+    );
+}
+
+#[test]
 fn server_output_is_cut_into_messages_at_line_feeds() {
     let mut framer = StdoutFramer::new(LIMITS);
     let messages = framer
