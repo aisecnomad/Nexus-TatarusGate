@@ -143,7 +143,9 @@ impl Provider for PostgresErasure {
                 Some(Preparation::Ready) => {
                     let selection = Selection::new(attempt.target())?;
                     tx.execute("UPDATE tatarus_memory.entry SET ciphertext = NULL
-                        WHERE partition_address = $1 AND ($2 OR address = ANY($3::bytea[])) AND ciphertext IS NOT NULL",
+                        WHERE ciphertext IS NOT NULL AND (
+                            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
+                            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[]))))",
                         &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
                         .await.map_err(|_| Unavailable)?;
                 }
@@ -236,10 +238,20 @@ async fn legally_held(tx: &Transaction<'_>, plan: &Plan) -> Result<bool, Unavail
 }
 
 async fn records_present(tx: &Transaction<'_>, selection: &Selection) -> Result<bool, Unavailable> {
-    let row = tx.query_one("SELECT EXISTS (SELECT FROM tatarus_memory.entry
-        WHERE partition_address = $1 AND ($2 OR address = ANY($3::bytea[])) AND ciphertext IS NOT NULL)",
-        &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
-        .await.map_err(|_| Unavailable)?;
+    let row = tx
+        .query_one(
+            "SELECT EXISTS (SELECT FROM tatarus_memory.entry
+        WHERE ciphertext IS NOT NULL AND (
+            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
+            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[])))))",
+            &[
+                &selection.partition.as_slice(),
+                &selection.all,
+                &selection.addresses,
+            ],
+        )
+        .await
+        .map_err(|_| Unavailable)?;
     row.try_get(0).map_err(|_| Unavailable)
 }
 
