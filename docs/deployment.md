@@ -239,7 +239,7 @@ Where **lambda** is the call rate:
 
 ## Runbooks
 
-Each runbook will be a versioned document in the repository with its trigger, owner, steps as commands, and exit check. None has been written yet. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing.
+Each runbook is a versioned document in [`docs/runbooks`](runbooks/README.md) with its trigger, owner, steps as commands, and exit check; `tools/ci/check_runbooks.py` keeps each one in step with the specification's table. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing. No drill has run yet, so every target is unconfirmed.
 
 | Runbook | Trigger | Owner | Target | What Stops |
 |---------|---------|-------|--------|-----------|
