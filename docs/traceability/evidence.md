@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 355 of 3,889 requirements have an entry (315 of 2,757 security-critical): 4 full and 351 partial, over 656 named tests.
+Branch `main`. 355 of 3,889 requirements have an entry (315 of 2,757 security-critical): 4 full and 351 partial, over 665 named tests.
 
 ## By section
 
