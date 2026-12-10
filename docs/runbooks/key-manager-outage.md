@@ -22,7 +22,9 @@ The platform on-call cannot be a key custodian. Administrative operations on
 the key manager need three of its five custodians
 ([Ceremony and break-glass](../spec/architecture.md#ceremony-and-break-glass)),
 so one custodian cannot make them alone. The specification does not say
-whether a failover is one, and the products differ, so assemble the quorum
+whether a failover is one: `OPS-Q6` asks that only of the two re-keys. Nor
+does it give the custodians a rota that can gather three of them within the
+target. Until it does, and since the products differ, assemble the quorum
 the key manager enforces. Step 2 pages the custodians at the start, so that
 the quorum gathers while the fault is diagnosed.
 
@@ -30,12 +32,16 @@ the quorum gathers while the fault is diagnosed.
 
 Service from the second region's replica within 15 minutes
 
-From the page or report that starts this runbook (`PAGED_AT`) until the
-replica serves every key in use (Exit check). Until an alert exists, the
-first failed renewal can come minutes before that report, and the data keys'
-15 minutes run from the outage, not from the report. A data key stays cached
-for at most 15 minutes, so the target leaves no margin over that cache
-(`OPS-Q12`): treat the first minutes as the whole budget.
+From the first failed renewal, which step 3 records in `first-failure-at`,
+until every instance that uses the key manager has made its own call
+through the replica (Exit check). That failed renewal is the trigger
+(`OPS-060`), so the clock does not start at the page (`PAGED_AT`): until an
+alert exists, the page can come minutes or hours later. The data keys' 15
+minutes run from the outage too. A data key stays cached for at most 15
+minutes, so the target leaves no margin over that cache (`OPS-Q12`): treat
+the first minutes as the whole budget. A key that no call can safely
+exercise, such as an idle tenant's key-encryption key, is watched, not timed
+(Exit check).
 
 ## What stops while it runs
 
@@ -48,6 +54,14 @@ whose data key is not cached fails at once, and one whose key is cached fails
 when that key's 15 minutes end, which can be in the first minute. So vault
 releases and stored-content reads can fail from the first minute, and by 15
 minutes they all fail, until the key manager or its replica answers.
+
+This is not what `OPS-061` says: it has nothing stop for the first 15
+minutes, and its check expects a release and a read to succeed at 14
+minutes, with every other request served. In the code, 15 minutes is how
+long a data key may stay cached (`DATA_KEY_CACHE_TTL` in
+`crates/tatarus-core/src/limits.rs`), not how long each one has left, and a
+user handle is derived on every call (below). The specification's owner
+decides which changes; until then, this runbook follows the code.
 
 The specification's table gives what stops later, and what goes on
 ([When the key manager is unavailable](../spec/architecture.md#when-the-key-manager-is-unavailable)):
@@ -93,13 +107,23 @@ heartbeats.
 
 ## Steps
 
-1. Record when work starts. The target runs from `PAGED_AT`, which
-   [Before you run a command](README.md#before-you-run-a-command) saved in
-   `paged-at`. Run again, this step keeps the first time.
+1. Record when work starts. The evidence directory must be the one that
+   [Before you run a command](README.md#before-you-run-a-command) made,
+   holding the page's time, `PAGED_AT`, in `paged-at`: without it the step
+   writes nothing and says so. Run again, it keeps the first time.
 
    ```bash
-   [ -e "${EVIDENCE_DIR:?}/started-at" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$EVIDENCE_DIR/started-at"
+   if [ -s "${EVIDENCE_DIR:?}/paged-at" ]; then
+     [ -e "$EVIDENCE_DIR/started-at" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$EVIDENCE_DIR/started-at"
+     echo "evidence in $EVIDENCE_DIR"
+   else
+     echo "no paged-at in $EVIDENCE_DIR: run the block in Before you run a command, with PAGED_AT set"
+   fi
    ```
+
+   Put the directory it prints in the incident record. In a later shell, set
+   `umask 077` and `EVIDENCE_DIR` to that directory rather than run the
+   index's block again, which would make a new one.
 
 2. Manual: page the key custodian rota now, for three custodians: the quorum
    that administrative operations on the key manager need (see Owner). The
@@ -108,54 +132,128 @@ heartbeats.
    fault is on the failing service's side, or the only keys that fail are in
    a tenant's own key manager. Keep them for any other finding.
 
-3. Manual: write down which key's renewal failed, which service instance
-   asked, the error, and when the first renewal failed: from the failing
-   service's log or, if no log gives it, the time of the earliest report,
-   noted as such. The error is one of three (`KeyManagerError` in
-   `tatarus-crypto`), and each leads somewhere different:
-   - `AccessDenied`: the log says the caller may not use the key. The key
+3. Write down which key's renewal failed, which service instance asked,
+   the error, and when the first renewal failed. Take that time from the
+   failing service's log; if no log gives it, use the time of the earliest
+   report and say so in the incident record. The target runs from it
+   (Target), so record it as soon as you have it:
+
+   ```bash
+   export FIRST_FAILURE_AT=                    # set: when the first renewal failed, in UTC, like 2026-12-10T09:58:00Z
+   if [ -s "${EVIDENCE_DIR:?}/paged-at" ] \
+     && [[ ${FIRST_FAILURE_AT:?set FIRST_FAILURE_AT} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+     && [ "$(date -u -d "$FIRST_FAILURE_AT" +%s)" -le "$(date -u -d "$(cat "$EVIDENCE_DIR/paged-at")" +%s)" ]; then
+     [ -e "$EVIDENCE_DIR/first-failure-at" ] || echo "$FIRST_FAILURE_AT" > "$EVIDENCE_DIR/first-failure-at"
+     cat "$EVIDENCE_DIR/first-failure-at"
+   else
+     echo "FIRST_FAILURE_AT must be a UTC time like 2026-12-10T09:58:00Z, no later than the page in $EVIDENCE_DIR/paged-at"
+   fi
+   ```
+
+   It prints the time recorded, which a re-run never changes; if that is
+   not the time you meant, correct it in the incident record, not by
+   overwriting the file. The failure came before the page, so a later time
+   is refused.
+
+   Manual: read the error; each cause leads somewhere different. A failed
+   certificate for a working key reads `the key manager did not sign:` or
+   `signing failed:` and then the cause (`issue_key_certificate` in
+   `tatarus-trust`), and a failed derivation reads the cause alone. The
+   Token Service puts `key manager / working certificate error:` before
+   either (`MintError` in `tatarus-token-service`). No code wraps or
+   unwraps data keys yet, so a data key's error is whatever the
+   deployment's store reports: read its log for the same causes.
+   - `the caller may not use this key` or
+     `the caller may not use this signing key` (`AccessDenied`): the key
      manager answered and refused the caller, so the key's policy or the
      service's identity has changed, and either is a security event. Keep
-     the custodians, page the platform security on-call, compare the key's
-     policy with the last known-good one, and read the module's log for who
-     changed it. Fail over only if platform security decides to.
-   - `Unavailable`: the log says the key manager or the key is unavailable.
-     Check the key manager provider's status page and whether it serves
-     other callers. If it does, look for the fault on the failing service's
-     side: its network policy, its DNS and its egress to the key manager's
-     endpoint. The platform on-call repairs a fault found there.
-   - `Failed`: the key manager answered but did not carry out the
-     operation. Keep the custodians, and read the module's log for why.
+     the custodians and page the platform security on-call. Before anyone
+     restores the policy or fails over, have the custodians save in
+     `$EVIDENCE_DIR` the key's current policy and the module's log entries
+     for the change, which hold no key material. Compare the policy with
+     the last known-good one, the deployment's recorded access policy, and
+     read the module's log for who changed it. Fail over only if platform
+     security decides to. If the change let another identity use the key,
+     treat what it could sign, derive or unwrap as exposed: platform
+     security starts [Emergency issuer re-key](emergency-issuer-re-key.md)
+     for the issuer key and [Tenant re-key](tenant-re-key.md) for a
+     key-encryption key, and decides for any other key from the
+     specification's [Key classes](../spec/architecture.md#key-classes).
+   - `the key manager is unavailable` or `the signing key is unavailable`
+     (`Unavailable`): check the key manager provider's status page and
+     whether it serves other callers. If it serves them but not this key,
+     the custodians first read the key's state and the module's log: a key
+     that was disabled, scheduled for deletion or given a changed policy is
+     handled as `AccessDenied` above, with no failover unless platform
+     security decides. If the key is enabled and unchanged, look for the
+     fault on the failing service's side: its network policy, its DNS and
+     its egress to the key manager's endpoint. The platform on-call repairs
+     a fault found there.
+   - `the key manager failed to perform the operation` or
+     `signing failed: signing failed` (`Failed`): the key manager answered
+     but did not carry out the operation. Keep the custodians, and read the
+     module's log for why.
+   - Anything else, such as these after the Token Service's prefix:
+     `too many superseded working keys are still in their grace`,
+     `key generation failed` or `the random source failed`. The fault is
+     the service's own, not the key manager's: the platform on-call
+     repairs it, there is no failover, and the custodians stand down.
 
    A failing data key may be under a key-encryption key that a tenant holds
    in its own key manager (an Enterprise tenant). The custodians cannot fail
-   that one over: tell that tenant that its key manager does not answer.
+   that one over. Ask the tenant whether its key manager refuses on
+   purpose: a tenant that revokes its key-encryption key makes its content
+   unreadable, and that is the intended effect
+   ([Encryption at rest](../spec/architecture.md#encryption-at-rest)). If it
+   does, record the answer: nothing here undoes it. If not, tell the tenant
+   that its key manager does not answer.
 
 4. Not yet available: reading from TatarusGate when each working key in use
    expires and when the current epoch of derived keys ends. No TatarusGate
    service reports either yet. Instead, take each instance's last successful
    renewal from its own log: its working key expires at most 12 hours later.
    The Token Service has a signing key in each instance, and each renews on
-   its own schedule, so take the earliest. Take the epoch's end from the
-   gateway pool or node that asks for the derived keys: it chooses the epoch
-   and passes it to the key manager. If you cannot find it, assume it may
-   end at any time. Write down each service's earliest working-key expiry
-   and the epoch's end: they are the next deadlines after the data keys'
-   (What stops while it runs).
+   its own schedule, so take the earliest. Take the epoch's end from
+   whichever workload asks the key manager for the derived keys, the
+   identity the access policy names for `argument_hash` and
+   `session_seal`: it chooses the epoch. If you cannot find it, assume it
+   may end at any time. Write down each service's earliest working-key
+   expiry and the epoch's end: they are the next deadlines after the data
+   keys' (What stops while it runs).
 
-5. Manual: from the start, watch for failed vault releases and
-   stored-content reads; do not wait for 15 minutes. At the first one that
-   fails because the key manager does not answer, page the incident
-   commander, since within 15 minutes it reaches every tenant whose keys are
-   in that key manager. Tell those tenants' on-call contacts what fails now:
-   vault releases and stored-content reads, until a replica serves. Tell
-   them what fails next if none serves by then, at each deadline step 4
-   found: at the Token Service's working-key expiry, calls that need a token;
-   at the Revocation service's, high-impact calls and new delegations within
-   5 seconds, as nodes go stale, and every write and every new tree 15
-   minutes later (where gateways run `tatarus-pep`, every write stops with
-   them, deviation D16); at the end of the epoch, legacy sessions and pending
-   input-required rounds.
+   Where the Revocation service's working keys come from this key manager,
+   tell the platform security on-call their earliest expiry as soon as you
+   have it, and again once that service has renewed. From that expiry until
+   the renewal, no kill can be signed, even as the record that enforcement
+   will read, so a workload that must stop is stopped with the moves that
+   need no list: delete its SPIRE registration, apply a deny network
+   policy, or scale it to zero
+   ([Read this first](README.md#read-this-first)).
+
+5. Manual: from the start, watch for the first failure that tenants see of
+   any kind that What stops while it runs names; do not wait for 15
+   minutes:
+   - a vault release or a stored-content read;
+   - a new tree that a user starts, where user handles are derived, not
+     stored (`derive_user_handle`);
+   - an entry-mode approval code, from the next day boundary.
+
+   At the first that fails because the key manager does not answer, page
+   the incident commander, since within 15 minutes it reaches every tenant
+   whose keys are in that key manager. Tell those tenants' on-call contacts
+   that these fail, as above, until a replica serves. Tell them what fails
+   next if none serves by then, at each deadline step 4 found:
+   - at the Token Service's working-key expiry, calls that need a token;
+   - at the Revocation service's, as nodes go stale, high-impact calls and
+     new delegations: within 5 seconds at gateways and sidecars on the
+     stream, within a minute at sidecars that pull, and after 15 minutes at
+     middleware and hook daemons
+     ([Freshness and the degradation ladder](../spec/architecture.md#freshness-and-the-degradation-ladder)).
+     At gateways every write and every new tree stops 15 minutes later;
+     where gateways run `tatarus-pep`, every write stops at 5 seconds
+     (deviation D16);
+   - at the end of the epoch, legacy sessions and pending input-required
+     rounds.
 
 6. Not yet available: pointing TatarusGate at the second region's replica.
    No adapter exists, so nothing in TatarusGate can choose a replica.
@@ -164,26 +262,59 @@ heartbeats.
    it enforces.
 
    Before any service uses the replica, the custodians check in the product
-   that it holds the primary's keys under the primary's policy. Each root
-   key's public key is the root that verifiers pin; each master and
-   key-encryption key is a replica or a restored backup of the primary's,
-   never a new key; and each key's policy names the same one workload
-   identity as the primary's, and no other. A new root key would certify
-   working keys that every verifier rejects, a new master would give every
-   derived key a different value with no error, and a policy widened in
-   haste would let another workload use the key.
+   that it holds the primary's keys under the recorded policy. Where the
+   product fails over by itself, as a pair of network HSMs behind a KMIP
+   service can, services may use the replica before the check: run it at
+   once, and record that. The check:
+   - Each root key's public key is a root that the deployment's trust-roots
+     file lists for its class: the file whose digest nodes pin (`TrustRoots`
+     in `tatarus-trust`). It holds only public keys, so the platform on-call
+     hands it to the custodians, who are not platform administrators.
+   - Each master and key-encryption key is a replica or a restored backup
+     of the primary's, never a new key, and each key-encryption key is at
+     its current version: a backup from before its last yearly rotation
+     cannot unwrap the data keys re-wrapped since.
+   - Each key is enabled on the replica, and step 3 found none of them
+     disabled or scheduled for deletion on the primary. A replica can keep
+     its own state, and a failover never brings back a key the primary
+     disabled.
+   - Each key's policy lets exactly one workload use the key (sign, derive
+     or unwrap): the identity that the deployment's recorded access policy
+     names for it, the record step 3 compares against. Administration stays
+     with the custodians. Do not copy the primary's policy: it may be the
+     one that changed, and an outage can leave it unreadable.
+
+   A new root key would certify working keys that every verifier rejects, a
+   new master would give every derived key a different value with no error,
+   and a policy widened in haste would let another workload use the key.
 
    Then the platform on-call points each service that uses the key manager
-   at the replica, by the deployment's own configuration. A configuration
-   change restarts a service in most deployments, and a service that
-   restarts without a key manager that answers it signs nothing (What stops
-   while it runs). So first confirm that the service can reach the replica's
-   endpoint from where it runs. Then re-point one instance, and the rest
-   only once the replica's log shows that one served under the service's
-   identity; the instances not yet re-pointed keep the keys they hold. A
-   tenant whose data may be processed only in the first region has its data
-   keys unwrapped in the second only if the processing-domain matrix allows
-   it.
+   at the replica, by the deployment's own configuration. Before re-pointing
+   each service, check whether the primary answers it again: cause a
+   renewal through it, or read its log for one that succeeded. If the primary
+   answers, stop: re-point no more services, record how far the failover
+   went, and go to the Exit check. The custodians record any failover they
+   made in the product, and undo it only if no service uses the replica yet.
+
+   A configuration change restarts a service in most deployments, and a
+   service that restarts without a key manager that answers it signs
+   nothing (What stops while it runs). So first confirm that the service can
+   reach the replica's endpoint from where it runs. Then re-point one
+   instance, and the rest only once the replica's log shows that one served
+   under the service's identity; the instances not yet re-pointed keep the
+   keys they hold. Where one configuration object drives every instance, a
+   change to it reaches them all: a change to a Kubernetes Deployment's pod
+   template replaces every pod, moving on as each new one reports ready.
+   There, re-point a one-instance copy of the service, with the same
+   workload identity, first. A rollout stops by itself only where a pod
+   that cannot get a certified key or an unwrap fails its readiness check.
+
+   A tenant whose data may be processed only in the first region has its
+   data keys unwrapped in the second only if the processing-domain matrix
+   allows it ([Disaster recovery](../spec/architecture.md#disaster-recovery)).
+   If it does not, tell that tenant that its vault releases and
+   stored-content reads wait for the first region, and record its
+   key-encryption keys as kept there.
 
    Record the time of each action, which custodians approved each in the key
    manager, and the key manager's own log entries for them. If the key
@@ -194,37 +325,59 @@ heartbeats.
    commander if step 5 has not, and give them the deadlines from step 4.
    What stops at them reaches every tenant, so what to do before each is the
    incident commander's decision. Before each deadline passes, tell the
-   tenants' on-call contacts again what stops at it. Where the Revocation
-   service's working keys come from this key manager, tell the platform
-   security on-call before they expire: from then on no kill can be signed,
-   even as the record that enforcement will read, so a workload that must
-   stop is stopped with the moves that need no list: delete its SPIRE
-   registration, apply a deny network policy, or scale it to zero
-   ([Read this first](README.md#read-this-first)).
+   tenants' on-call contacts again what stops at it.
 
 ## Exit check
 
-If step 3 found that no failover is needed, the runbook is complete when the
-cause, any repair and the times are recorded, and either the service whose
-renewal failed has since renewed against the primary, as the key manager's
-log shows under the service's identity, or the only keys that failed are in
-a tenant's own key manager and that tenant has been told.
+If step 3 found that no failover is needed, or the primary answered again
+before step 6 re-pointed any service, the runbook is complete when the
+cause, any repair, any failover made in the product and the times are
+recorded, and either:
 
-After a failover:
+- each instance whose renewal failed has renewed against the primary since,
+  as its own log shows and the key manager's log shows under the service's
+  identity. Cause that renewal through the service rather than wait for its
+  schedule, which can be up to 12 hours away; or
+- the only keys that failed are in a tenant's own key manager, and that
+  tenant has been told, or has said that it refuses on purpose.
 
-- Every key that a running service uses, including the one whose renewal
-  failed, has been used through the second region's replica by the one
-  workload identity its access policy names, and the replica's own log shows
-  each use under that identity. Take the keys from the deployment's key
-  manager access policy, not from step 6, so that a service nobody
-  re-pointed is not missed: each root key and master (`AccessPolicy` in
-  `tatarus-crypto` names an identity for each of the ten), and each
-  key-encryption key that a service unwraps data keys with. A use is the
-  identity's own kind of call: a certificate for a working key, a signature,
-  a derivation or an unwrap. Where none is due soon, cause one through the
-  service itself, by a renewal or a request that needs the key, rather than
-  wait for its schedule: a service that answers from a key it already held
-  proves nothing.
+After a failover, the runbook is complete when all of the following hold.
+If the primary answered again partway through step 6, they apply to the
+services step 6 re-pointed, and the paragraph above to the rest.
+
+- Every instance of each service that uses the key manager runs with the
+  replica's endpoint in its configuration, and its own log shows a call of
+  its own kind through the replica since it took that configuration: a
+  certificate for a working key, a signature, a derivation or an unwrap.
+  Take the instances from the orchestrator, not from step 6: the replica's
+  log names only the service's identity, which all its instances share
+  (the Token Service's working certificate names no pod), so one re-pointed
+  instance would otherwise pass for all of them. Where step 6's restart
+  caused no call, cause one by a renewal or a request the instance serves,
+  rather than wait for its schedule: an instance that answers from a key it
+  already held proves nothing. The target is measured to the last of these
+  calls.
+- Every key in the deployment's key manager access policy (`AccessPolicy`
+  in `tatarus-crypto` names an identity for each of the ten), and each
+  key-encryption key that a service unwraps data keys with, has been used
+  through the replica by the one identity the policy names for it, as the
+  replica's own log shows, or is listed below. Taking the keys from the
+  policy, not from step 6, finds a service nobody re-pointed. Some keys
+  have no use that anyone can safely cause. List each as not yet
+  exercised, with step 6's check as the evidence of its presence and
+  policy, and name who watches the replica's log for its first use. An
+  instance whose only calls use such keys is listed with them, not in the
+  bullet above.
+  - An idle tenant's key-encryption key: a release or a read needs a
+    delegation token or a call handle bound to a subject, and the vault has
+    no administrative read path.
+  - The approval-code master, before the next day: a use needs an
+    approval, which pages approvers.
+  - The agent-card key: a use signs a card, which publishes it.
+
+  List apart each key-encryption key that step 6 kept in the first region
+  for a region-pinned tenant, with when that tenant was told that its
+  releases and reads wait for the first region.
 - Step 6's check of the replica's keys and policy is recorded.
 - Where an Audit Ledger service runs, no checkpoint still waits for its
   countersignature: the library countersigns those only when the service
@@ -236,18 +389,19 @@ After a failover:
   shows none; try again once 15 minutes have passed since `PAGED_AT`. The
   external vault that `tatarus-vault` adapts uses no data key from this key
   manager.
-- Record each key, the replica and the times, and how long after `PAGED_AT`
-  (`$EVIDENCE_DIR/paged-at`) the replica served the last of them. The target
-  is 15 minutes.
+- Record each key, the replica and the times, and how long after the first
+  failed renewal (`$EVIDENCE_DIR/first-failure-at`) the last instance in
+  the first bullet made its call through the replica. The target is 15
+  minutes.
 
 ## Drill record
 
 Unconfirmed: no drill has run. The fault-injection drill, one per dependency
 and every release ([Drills](../deployment.md#drills)), covers the key
 manager's row of the dependency table; no fault-injection test exists yet.
-Record each run below, timed from `paged-at` to the last key the exit check
-shows served (`OPS-046`); a miss changes the steps or the target
-(`OPS-047`).
+Record each run below, timed from `first-failure-at` to the last
+instance's call through the replica after the failover (Exit check,
+`OPS-046`); a miss changes the steps or the target (`OPS-047`).
 
 | Date | Where | Run by | Served from replica after | Target met | Record |
 |---|---|---|---|---|---|
