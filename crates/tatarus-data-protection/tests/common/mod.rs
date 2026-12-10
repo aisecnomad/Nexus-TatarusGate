@@ -136,6 +136,7 @@ pub(crate) fn credentials() -> Vec<(&'static str, String)> {
         ),
         ("private key block", private_key_block()),
         ("bearer token", format!("Authorization: {}", bearer_token())),
+        ("json web token", format!("session token {}", jwt())),
         ("github token", format!("export GH={}", github_token())),
         (
             "connection string",
@@ -155,6 +156,7 @@ pub(crate) fn credential_values() -> Vec<String> {
         cloud_key(),
         "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEAq7BFUpkGp3".to_owned(),
         "q8Zr1TnVw3KxLp9dFy7HcBs2mGeU4jAo".to_owned(),
+        jwt_signature(),
         github_token(),
         "Tr0ub4dor-9x2Wq".to_owned(),
         "Zx9!kLm2#pQr7".to_owned(),
@@ -266,6 +268,25 @@ pub(crate) fn github_token() -> String {
 /// A bearer token of the kind an `Authorization` header carries.
 pub(crate) fn bearer_token() -> String {
     ["Bearer ", "q8Zr1TnV", "w3KxLp9d", "Fy7HcBs2", "mGeU4jAo"].concat()
+}
+
+/// A JSON web token: a made-up header (`{"alg":"HS256"}`), payload
+/// (`{"sub":"1234567890"}`) and signature, with no key behind them. Put
+/// together from pieces so that it is not written out whole in this file.
+pub(crate) fn jwt() -> String {
+    [
+        "eyJhbGciOiJIUzI1NiJ9",
+        ".",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        ".",
+        jwt_signature().as_str(),
+    ]
+    .concat()
+}
+
+/// The last part of `jwt`.
+pub(crate) fn jwt_signature() -> String {
+    ["dozjgNryP4J3jVmNHl0w5N_X", "gL0n3I9PlFUP0THsR8U"].concat()
 }
 
 /// A PEM private key block with a body that is not a key.

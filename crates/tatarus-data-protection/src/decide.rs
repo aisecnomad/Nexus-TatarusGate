@@ -109,13 +109,38 @@ impl Decision {
                 || self.secret == Some(SecretAction::Cut))
     }
 
+    /// What was found, as far as the taint and the label are concerned.
+    const fn found(&self) -> Presence {
+        Presence {
+            personal: self.personal.is_some(),
+            secret: self.secret.is_some(),
+        }
+    }
+
     /// The taint the message raises on its tree. Taint only rises, so a
     /// message in which something sensitive was found raises
     /// `sensitive_data` whatever was then done with it: the tree held the
     /// data when it composed or read the message (`DAT-014`).
     #[must_use]
     pub const fn taint(&self) -> TaintFlags {
-        if self.personal.is_some() || self.secret.is_some() {
+        self.found().taint()
+    }
+
+    /// The data classes the message adds to its tree's label.
+    #[must_use]
+    pub fn data_classes(&self) -> Vec<DataClass> {
+        self.found().data_classes()
+    }
+}
+
+impl Presence {
+    /// The taint a message raises in which this was found: `sensitive_data`
+    /// for personal data or a credential, whatever is then done with it
+    /// (`DAT-014`). A message refused before a decision was made raises it
+    /// for what had been found by then.
+    #[must_use]
+    pub const fn taint(&self) -> TaintFlags {
+        if self.personal || self.secret {
             TaintFlags {
                 untrusted_content: false,
                 sensitive_data: true,
@@ -125,14 +150,15 @@ impl Decision {
         }
     }
 
-    /// The data classes the message adds to its tree's label.
+    /// The data classes a message adds to its tree's label when this was
+    /// found in it.
     #[must_use]
     pub fn data_classes(&self) -> Vec<DataClass> {
         let mut classes = Vec::new();
-        if self.personal.is_some() {
+        if self.personal {
             classes.push(DataClass::PersonalData);
         }
-        if self.secret.is_some() {
+        if self.secret {
             classes.push(DataClass::Secret);
         }
         classes

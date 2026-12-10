@@ -96,7 +96,10 @@ pub struct ProfileUnavailable;
 /// A named-entity engine, such as Presidio with a language model.
 ///
 /// An implementation does its work wherever the deployment put it. This
-/// crate calls it with text that has not been cut, and only when
+/// crate calls it with text in which no personal value has been cut yet (that
+/// is what it is for), but never with a credential: a request that holds
+/// one is refused before the engine is asked, and an answer is shown to it
+/// with the credentials overwritten, and only when
 /// [`ProfilePlan::named_entity`] is true.
 pub trait NamedEntityProfile: Send + Sync {
     /// The names and addresses in `text`.

@@ -16,12 +16,13 @@ mod common;
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use tatarus_data_protection::cut::{CREDENTIAL_PLACEHOLDER, placeholder};
 use tatarus_data_protection::destination::Destination;
 use tatarus_data_protection::locate::{Kind, locate};
-use tatarus_data_protection::protect::{AnswerKind, Outcome};
-use tatarus_data_protection::setting::{CrossingAction, InternalAction, PersonalAction, Setting};
+use tatarus_data_protection::protect::AnswerKind;
+use tatarus_data_protection::setting::{CrossingAction, InternalAction, Setting};
 
-use crate::common::{backend, clock, core_route, every_destination, protector, text_of};
+use crate::common::{backend, clock, core_route, every_destination, inside, protector, text_of};
 
 // ---- Canaries ------------------------------------------------------------
 
@@ -44,19 +45,50 @@ enum Needle {
     Text(String),
     /// These digits, in the digits of the whole message.
     Digits(String),
+    /// These letters and digits, in the letters and digits of the whole
+    /// message: an IBAN is looked for as the same characters whether it was
+    /// written compactly or in groups.
+    Alnum(String),
 }
 
 impl Needle {
-    fn is_in(&self, output: &Value) -> bool {
-        let all = text_of(output);
-        let wire = serde_json::to_string(output).unwrap();
+    /// The bytes of `text` that the needle stands for: the needle itself, or
+    /// from the first to the last of its kind of character.
+    fn range_in(&self, text: &str) -> Option<(usize, usize)> {
+        let span_of = |keep: fn(&char) -> bool| {
+            let first = text.char_indices().find(|(_, c)| keep(c))?.0;
+            let (last, c) = text.char_indices().rev().find(|(_, c)| keep(c))?;
+            Some((first, last + c.len_utf8()))
+        };
         match self {
-            Self::Text(t) => all.contains(t) || wire.contains(t),
+            Self::Text(t) => text.find(t.as_str()).map(|lo| (lo, lo + t.len())),
+            Self::Digits(_) => span_of(char::is_ascii_digit),
+            Self::Alnum(_) => span_of(char::is_ascii_alphanumeric),
+        }
+    }
+
+    /// Whether the needle is in `text`, as `text` is written.
+    fn is_in_text(&self, text: &str) -> bool {
+        match self {
+            Self::Text(t) => text.contains(t.as_str()),
             Self::Digits(d) => {
-                let only: String = all.chars().filter(char::is_ascii_digit).collect();
-                only.contains(d)
+                let only: String = text.chars().filter(char::is_ascii_digit).collect();
+                only.contains(d.as_str())
+            }
+            Self::Alnum(a) => {
+                let only: String = text.chars().filter(char::is_ascii_alphanumeric).collect();
+                only.contains(a.as_str())
             }
         }
+    }
+
+    /// Whether a capture of `output` would show it: in the decoded text of
+    /// any key, string or number, or (for a needle that is text) in the wire
+    /// form.
+    fn is_in(&self, output: &Value) -> bool {
+        let wire = serde_json::to_string(output).unwrap();
+        self.is_in_text(&text_of(output))
+            || matches!(self, Self::Text(_) | Self::Alnum(_)) && self.is_in_text(&wire)
     }
 }
 
@@ -173,7 +205,7 @@ fn arb_iban() -> impl Strategy<Value = Canary> {
             };
             Canary {
                 text,
-                needle: Needle::Text(iban),
+                needle: Needle::Alnum(iban),
                 secret: false,
             }
         })
@@ -380,15 +412,40 @@ fn arb_destination() -> impl Strategy<Value = Destination> {
 
 // ---- The properties -------------------------------------------------------
 
-/// Whether the decision lets the canary's class pass in clear. A credential
-/// never does; personal data does where the route labels it.
-fn passes_in_clear(canary: &Canary, outcome: &Outcome) -> bool {
-    match outcome {
-        Outcome::Refuse(_) => false,
-        Outcome::Forward(forward) => {
-            !canary.secret && forward.decision().personal() == Some(PersonalAction::LabelAndTaint)
-        }
-    }
+/// Whether `cut` is `text` with one part of it, a part that covers `value`
+/// (a range of bytes in `text`), replaced by a placeholder.
+fn is_cut_around(text: &str, value: (usize, usize), cut: &str) -> bool {
+    let placeholders = [
+        placeholder(Kind::Email),
+        placeholder(Kind::PaymentCard),
+        placeholder(Kind::Iban),
+        placeholder(Kind::NationalId),
+        CREDENTIAL_PLACEHOLDER,
+    ];
+    (0..=value.0)
+        .filter(|i| text.is_char_boundary(*i))
+        .any(|i| {
+            let (head, _) = text.split_at(i);
+            cut.strip_prefix(head).is_some_and(|rest| {
+                placeholders.iter().any(|p| {
+                    rest.strip_prefix(p).is_some_and(|remainder| {
+                        text.ends_with(remainder) && text.len() - remainder.len() >= value.1
+                    })
+                })
+            })
+        })
+}
+
+/// Whether the canary may be in what goes on, by what this test knows of
+/// the destination and the setting, and not by what the crate decided: a
+/// credential never may; personal data may only where the route labels it,
+/// which is inside an approved domain (the destinations of [`inside`]) under
+/// a setting that labels. A boundary that the crate misread would not
+/// excuse itself here.
+fn cleared(canary: &Canary, setting: &Setting, target: &Destination) -> bool {
+    !canary.secret
+        && inside().iter().any(|(_, inner)| inner == target)
+        && setting.internal() == InternalAction::LabelAndTaint
 }
 
 /// How many cases each property runs. `DP_PROPTEST_CASES` raises it for a
@@ -421,9 +478,13 @@ proptest! {
             // A credential in a request blocks it, wherever it is.
             prop_assert!(outcome.refusal().is_some(), "{canary:?} {placement:?} {target:?}");
         }
-        if let Some(forward) = outcome.forward()
-            && !passes_in_clear(&canary, &outcome)
-        {
+        if cleared(&canary, &setting, &target) {
+            // Where the route labels, the message goes on as it is.
+            prop_assert!(
+                outcome.forward().is_some_and(|forward| forward.content() == &sent),
+                "{canary:?} {placement:?} {target:?} {setting:?}: {outcome:?}"
+            );
+        } else if let Some(forward) = outcome.forward() {
             prop_assert!(
                 !canary.needle.is_in(forward.content()),
                 "{canary:?} {placement:?} {target:?} {setting:?}: {}", forward.content()
@@ -432,9 +493,7 @@ proptest! {
         // Nothing of the canary is in the refusal either.
         if let Some(refusal) = outcome.refusal() {
             let shown = format!("{refusal:?}");
-            if let Needle::Text(t) = &canary.needle {
-                prop_assert!(!shown.contains(t.as_str()));
-            }
+            prop_assert!(!canary.needle.is_in_text(&shown));
         }
     }
 
@@ -455,9 +514,12 @@ proptest! {
         let outcome = protector().protect_answer(
             &clock(), &route, &target, &sent, &backend("ledger", Some("person:owner")), kind,
         );
-        if let Some(forward) = outcome.forward()
-            && !passes_in_clear(&canary, &outcome)
-        {
+        if cleared(&canary, &setting, &target) {
+            prop_assert!(
+                outcome.forward().is_some_and(|forward| forward.content() == &sent),
+                "{canary:?} {placement:?} {target:?} {setting:?}: {outcome:?}"
+            );
+        } else if let Some(forward) = outcome.forward() {
             prop_assert!(
                 !canary.needle.is_in(forward.content()),
                 "{canary:?} {placement:?} {target:?} {setting:?}: {}", forward.content()
@@ -539,10 +601,26 @@ proptest! {
         let outcome = protector().protect_answer(
             &clock(), &core_route(), &target, &sent, &backend("ledger", None), AnswerKind::ToolResult,
         );
-        if let Some(forward) = outcome.forward() {
+        // The value is cut, and the answer goes on: a canary is a value that
+        // the rules find, so it is neither passed on nor refused.
+        let forward = outcome.forward();
+        prop_assert!(forward.is_some(), "{canary:?} {before:?} {after:?}: {outcome:?}");
+        if let Some(forward) = forward {
             let t = forward.content()["t"].as_str().unwrap().to_owned();
-            prop_assert!(t.starts_with(&before), "{canary:?} {before:?} {after:?}: {t:?}");
-            prop_assert!(t.ends_with(&after), "{canary:?} {before:?} {after:?}: {t:?}");
+            // What is left is the text before, the canary's own text with one
+            // part of it replaced by a placeholder, and the text after, and
+            // nothing else: the context is as it was, and the part that was
+            // replaced covers the value. (A credential keeps the words around
+            // it: `Bearer` stays when the token goes.)
+            let middle = t
+                .strip_prefix(before.as_str())
+                .and_then(|rest| rest.strip_suffix(after.as_str()));
+            let value = canary.needle.range_in(&canary.text);
+            prop_assert!(
+                matches!((middle, value), (Some(m), Some(v)) if is_cut_around(&canary.text, v, m)),
+                "{canary:?} {before:?} {after:?}: {t:?}"
+            );
+            prop_assert!(!canary.needle.is_in(forward.content()), "{canary:?}: {t:?}");
         }
     }
 }

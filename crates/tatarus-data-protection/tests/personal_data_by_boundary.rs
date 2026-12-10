@@ -21,9 +21,9 @@ use tatarus_data_protection::setting::{
 use tatarus_inspection::DataClass;
 
 use crate::common::{
-    backend, card, card_spaced, clock, core_route, crossings, default_route, destination, email,
-    enterprise_route, every_destination, forwarded, iban, in_clear, inside, internal_model,
-    internal_tool, national_id, other_email, protector, refused, tier,
+    NameFinder, backend, card, card_spaced, clock, core_route, crossings, default_route,
+    destination, email, enterprise_route, every_destination, forwarded, iban, in_clear, inside,
+    internal_model, internal_tool, national_id, other_email, protector, refused, tier,
 };
 
 /// Every personal value that `message` holds, in each form it is written in.
@@ -49,6 +49,20 @@ fn message() -> Value {
             "note": format!("refund to {} please", other_email()),
         },
         "national_id": national_id(),
+        "memo": "refund request for order 4471",
+    })
+}
+
+/// What `message` comes out as when every personal value in it is replaced.
+fn redacted_message() -> Value {
+    json!({
+        "customer": "[redacted:email]",
+        "account": "[redacted:iban]",
+        "payment": {
+            "card": "[redacted:payment_card]",
+            "note": "refund to [redacted:email] please",
+        },
+        "national_id": "[redacted:national_id]",
         "memo": "refund request for order 4471",
     })
 }
@@ -146,20 +160,7 @@ fn across_each_listed_boundary_core_replaces_every_value() {
 
         // The message is the same message with the values replaced: the
         // shape is kept and what is not personal data is delivered.
-        assert_eq!(
-            forward.content(),
-            &json!({
-                "customer": "[redacted:email]",
-                "account": "[redacted:iban]",
-                "payment": {
-                    "card": "[redacted:payment_card]",
-                    "note": "refund to [redacted:email] please",
-                },
-                "national_id": "[redacted:national_id]",
-                "memo": "refund request for order 4471",
-            }),
-            "{name}"
-        );
+        assert_eq!(forward.content(), &redacted_message(), "{name}");
         assert_eq!(
             forward.report().cut(),
             &counts(&[
@@ -281,31 +282,121 @@ fn keys_that_become_the_same_placeholder_stay_two_entries() {
 }
 
 #[test]
-fn a_value_hidden_from_the_locator_does_not_leave_where_it_must_not() {
-    // A card number with a zero-width character inside it, and an address
-    // with a soft hyphen. The scanners read through them; the locator does
-    // not place them. Across a boundary the message is then refused, never
-    // passed on with the value in it; inside an approved domain, where the
-    // route labels, it goes on as it is.
+fn a_card_hidden_from_the_locator_is_refused_across_a_boundary_and_an_address_with_a_soft_hyphen_is_cut()
+ {
+    // A card number with a zero-width character inside it is read by the
+    // scanners and not placed by the locator. Cutting finds nothing to cut,
+    // the scanners still see the card after it, and the message is refused:
+    // it is never passed on with the card in it. An address with a soft
+    // hyphen in its domain is a different case: the locator reads the soft
+    // hyphen as part of the domain and places the whole address, so the
+    // address is cut and the rest goes on. Inside an approved domain, where
+    // the route labels, both go on as they are.
     let hidden_card = format!("4111\u{200B}{}", &card()[4..]);
-    let hidden_email = "canary.alice@exa\u{00AD}mple.org".to_owned();
-    for text in [hidden_card, hidden_email] {
-        let sent = json!({ "t": format!("value {text} end") });
-        for (name, target) in crossings() {
-            let outcome = protector().protect_request(&clock(), &core_route(), &target, &sent);
-            if let Some(forward) = outcome.forward() {
-                // The locator found it after all: then it is gone.
-                assert!(
-                    !forward.content()["t"].as_str().unwrap().contains(&text),
-                    "{name}: {text:?}"
-                );
-            }
-        }
-        for (name, target) in inside() {
+    let hyphenated_email = "canary.alice@exa\u{00AD}mple.org".to_owned();
+
+    let card_sent = json!({ "t": format!("value {hidden_card} end") });
+    let email_sent = json!({ "t": format!("value {hyphenated_email} end") });
+    for (name, target) in crossings() {
+        let refusal =
+            refused(protector().protect_request(&clock(), &core_route(), &target, &card_sent));
+        assert_eq!(refusal.cause, Cause::ResidueAfterCut, "{name}");
+        assert_eq!(refusal.reason, Reason::InspectionBlocked, "{name}");
+
+        let forward =
+            forwarded(protector().protect_request(&clock(), &core_route(), &target, &email_sent));
+        assert_eq!(
+            forward.content(),
+            &json!({ "t": "value [redacted:email] end" }),
+            "{name}"
+        );
+        assert_eq!(
+            forward.report().cut(),
+            &counts(&[(Kind::Email, 1)]),
+            "{name}"
+        );
+    }
+    for (name, target) in inside() {
+        for sent in [&card_sent, &email_sent] {
             let forward =
-                forwarded(protector().protect_request(&clock(), &core_route(), &target, &sent));
-            assert_eq!(forward.content(), &sent, "{name}");
+                forwarded(protector().protect_request(&clock(), &core_route(), &target, sent));
+            assert_eq!(forward.content(), sent, "{name}");
         }
+    }
+}
+
+/// The default named-entity setting asks for the profile toward external
+/// destinations and memory writes, and without an engine such a route
+/// refuses its messages (`profiles.rs` tests that). With an engine, here one
+/// that finds no names, the profile runs where it is asked to and the
+/// pattern profile's values are what is cut: the defaults as they are
+/// written, with nothing overridden.
+fn with_an_engine() -> tatarus_data_protection::protect::Protector {
+    let (engine, _calls) = NameFinder::new(&[]);
+    protector().with_named_entity_engine(Box::new(engine))
+}
+
+#[test]
+fn with_the_default_named_entity_setting_and_an_engine_core_replaces_every_value_across_each_boundary()
+ {
+    // DAT-012, DAT-015, RMP-085: `Route::new(Setting::defaults(Core))`.
+    for (name, target) in crossings() {
+        let forward = forwarded(with_an_engine().protect_request(
+            &clock(),
+            &default_route(Edition::Core),
+            &target,
+            &message(),
+        ));
+        assert_eq!(forward.content(), &redacted_message(), "{name}");
+        assert_eq!(
+            forward.decision().personal(),
+            Some(PersonalAction::Redact),
+            "{name}"
+        );
+        assert!(forward.taint().sensitive_data, "{name}");
+        // The profile ran where it was planned to, and only there.
+        assert_eq!(
+            forward.report().named_entity_ran(),
+            forward.report().plan().named_entity(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn with_the_default_named_entity_setting_and_an_engine_enterprise_blocks_across_each_boundary() {
+    // DAT-016, DAT-017, RMP-085: `Route::new(Setting::defaults(Enterprise))`.
+    for (name, target) in crossings() {
+        let refusal = refused(with_an_engine().protect_request(
+            &clock(),
+            &default_route(Edition::Enterprise),
+            &target,
+            &message(),
+        ));
+        assert_eq!(refusal.cause, Cause::PersonalData, "{name}");
+        assert_eq!(refusal.reason, Reason::InspectionBlocked, "{name}");
+        assert_eq!(
+            refusal.decision.map(|d| d.personal()),
+            Some(Some(PersonalAction::Block)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_answer_follows_the_same_defaults_with_an_engine() {
+    // DAT-015 for a tool result on its way to an external or an unapproved
+    // model route: the values are replaced and the rest is delivered.
+    for (name, target) in crossings() {
+        let forward = forwarded(with_an_engine().protect_answer(
+            &clock(),
+            &default_route(Edition::Core),
+            &target,
+            &message(),
+            &backend("crm", None),
+            AnswerKind::ToolResult,
+        ));
+        assert_eq!(forward.content(), &redacted_message(), "{name}");
     }
 }
 
@@ -347,11 +438,19 @@ fn enterprise_inside_an_approved_domain_labels_as_core_does() {
         let forward =
             forwarded(protector().protect_request(&clock(), &enterprise_route(), &target, &sent));
         assert_eq!(forward.content(), &sent, "{name}");
+        // Equal as JSON is not enough when the map keeps the order of
+        // insertion: the bytes that would go on the wire are compared too.
+        assert_eq!(
+            serde_json::to_vec(forward.content()).unwrap(),
+            serde_json::to_vec(&sent).unwrap(),
+            "{name}: the bytes of the forwarded request"
+        );
         assert_eq!(
             forward.decision().personal(),
             Some(PersonalAction::LabelAndTaint),
             "{name}"
         );
+        assert!(forward.report().cut().is_empty(), "{name}");
     }
 }
 

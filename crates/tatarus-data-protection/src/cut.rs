@@ -8,6 +8,8 @@
 //! share one placeholder, so that a reader of the cut text learns that
 //! something was removed and not which format it was.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -111,6 +113,45 @@ pub fn cut_text(
     Ok(Cut { text: out, kinds })
 }
 
+/// The text as a service other than this crate may be shown it: with each
+/// credential in `found` overwritten by `*` bytes, as many as the credential
+/// had, so that every offset in the text stays where it was. `None` when
+/// `found` holds no credential, and then the text itself is the answer.
+///
+/// Only credentials are overwritten. A service that looks for names has to
+/// be given the personal data it looks through, but nothing it does needs a
+/// credential, and a credential it was given is a copy that this crate
+/// neither made nor can take back.
+///
+/// # Errors
+/// [`InvalidSpan`] when a credential's span is empty, ends past the text or
+/// has an end inside a character. Nothing is overwritten then: a span that
+/// cannot be trusted is a span that may have missed the value.
+pub fn mask_credentials(text: &str, found: &[Found]) -> Result<Option<String>, InvalidSpan> {
+    let mut bytes: Option<Vec<u8>> = None;
+    for f in found.iter().filter(|f| f.kind.class() == Class::Secret) {
+        if f.start >= f.end
+            || f.end > text.len()
+            || !text.is_char_boundary(f.start)
+            || !text.is_char_boundary(f.end)
+        {
+            return Err(InvalidSpan);
+        }
+        bytes
+            .get_or_insert_with(|| text.as_bytes().to_vec())
+            .get_mut(f.start..f.end)
+            .ok_or(InvalidSpan)?
+            .fill(b'*');
+    }
+    // Whole characters were overwritten by ASCII, so this is text. If it is
+    // not, a span was wrong in a way the checks above missed, and the text
+    // is refused like any other whose spans cannot be trusted.
+    bytes
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| InvalidSpan)
+}
+
 /// What a piece of text in a JSON value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LeafKind {
@@ -160,27 +201,69 @@ impl State<'_> {
     }
 }
 
-/// A key that is not yet in `map`: `base`, or `base#2`, `base#3`, and so on.
-/// Two keys that were different before a cut can be the same after it.
-fn unique_key(map: &Map<String, Value>, base: String) -> String {
-    if !map.contains_key(&base) {
+/// A key that `taken` does not know: `base`, or `base#2`, `base#3`, and so
+/// on. Two keys that were different before a cut can be the same after it:
+/// every email address used as a key becomes the same placeholder.
+///
+/// `next` remembers, for each base that has needed a number, the number to
+/// try next. Without it each new member of an object whose keys all become
+/// one placeholder would count up from 2 again, and a message of a megabyte
+/// whose keys are all email addresses would cost this walk minutes (the work
+/// grows with the square of the number of keys). With it each key costs a
+/// lookup or two. The answer is the same: a number that was tried and taken
+/// stays taken, because the members of an object are only ever added.
+fn unique_key(
+    taken: &dyn Fn(&str) -> bool,
+    next: &mut HashMap<String, usize>,
+    base: String,
+) -> String {
+    if !taken(&base) {
         return base;
     }
-    let mut n = 2usize;
-    loop {
+    let mut n = next.get(&base).copied().unwrap_or(2usize);
+    let found = loop {
         let candidate = format!("{base}#{n}");
-        if !map.contains_key(&candidate) {
-            return candidate;
-        }
         n = n.saturating_add(1);
+        if !taken(&candidate) {
+            break candidate;
+        }
+    };
+    next.insert(base, n);
+    found
+}
+
+/// What a callback is given besides the text: the name of the member the
+/// text is the value of, if it is one (or an item of the array that is), for
+/// a rule that reads `name = value` across two strings.
+type Visit<'a> = dyn FnMut(LeafKind, Option<&str>, &str) -> Option<String> + 'a;
+
+/// The words that name the member of an object that holds the name of a
+/// setting in the member beside it: `{"name": "DB_PASSWORD", "value": "..."}`.
+const NAME_MEMBERS: [&str; 5] = ["name", "key", "variable", "var", "field"];
+/// The members that hold the value of a setting named in one of those.
+const VALUE_MEMBERS: [&str; 2] = ["value", "val"];
+
+/// The name that goes with the value of `key` in `map`: the key, or when the
+/// key is `value` and a member beside it is a name, that name.
+fn name_of<'a>(map: &'a Map<String, Value>, key: &'a str) -> &'a str {
+    if VALUE_MEMBERS.iter().any(|v| key.eq_ignore_ascii_case(v)) {
+        for (sibling, member) in map {
+            if NAME_MEMBERS.iter().any(|n| sibling.eq_ignore_ascii_case(n))
+                && let Value::String(name) = member
+            {
+                return name;
+            }
+        }
     }
+    key
 }
 
 fn walk(
     value: &Value,
     depth: usize,
+    name: Option<&str>,
     state: &mut State<'_>,
-    f: &mut dyn FnMut(LeafKind, &str) -> Option<String>,
+    f: &mut Visit<'_>,
 ) -> Result<Value, WalkError> {
     state.node()?;
     match value {
@@ -188,14 +271,14 @@ fn walk(
         Value::Number(n) => {
             let text = n.to_string();
             state.charge(text.len())?;
-            Ok(match f(LeafKind::Number, &text) {
+            Ok(match f(LeafKind::Number, name, &text) {
                 Some(replacement) => Value::String(replacement),
                 None => value.clone(),
             })
         }
         Value::String(s) => {
             state.charge(s.len())?;
-            Ok(match f(LeafKind::Text, s) {
+            Ok(match f(LeafKind::Text, name, s) {
                 Some(replacement) => Value::String(replacement),
                 None => value.clone(),
             })
@@ -206,7 +289,7 @@ fn walk(
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(walk(item, depth.saturating_add(1), state, f)?);
+                out.push(walk(item, depth.saturating_add(1), name, state, f)?);
             }
             Ok(Value::Array(out))
         }
@@ -215,12 +298,14 @@ fn walk(
                 return Err(WalkError::Depth);
             }
             let mut out = Map::new();
+            let mut next_number: HashMap<String, usize> = HashMap::new();
             for (key, member) in map {
                 state.node()?;
                 state.charge(key.len())?;
-                let new_key = f(LeafKind::Key, key).unwrap_or_else(|| key.clone());
-                let new_member = walk(member, depth.saturating_add(1), state, f)?;
-                let new_key = unique_key(&out, new_key);
+                let new_key = f(LeafKind::Key, None, key).unwrap_or_else(|| key.clone());
+                let member_name = Some(name_of(map, key));
+                let new_member = walk(member, depth.saturating_add(1), member_name, state, f)?;
+                let new_key = unique_key(&|k| out.contains_key(k), &mut next_number, new_key);
                 out.insert(new_key, new_member);
             }
             Ok(Value::Object(out))
@@ -242,18 +327,20 @@ fn walk(
 pub(crate) fn transform(
     value: &Value,
     limits: &Limits,
-    f: &mut dyn FnMut(LeafKind, &str) -> Option<String>,
+    f: &mut Visit<'_>,
 ) -> Result<Value, WalkError> {
     let mut state = State {
         limits,
         nodes: 0,
         bytes: 0,
     };
-    walk(value, 0, &mut state, f)
+    walk(value, 0, None, &mut state, f)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use serde_json::json;
 
@@ -407,11 +494,95 @@ mod tests {
         assert!(cut.kinds.is_empty());
     }
 
+    // ---- What a service other than this crate is shown
+
+    #[test]
+    fn a_credential_is_overwritten_by_as_many_stars_as_it_had_bytes() {
+        let text = "pass hunter2-value and more";
+        let masked = mask_credentials(text, &[f(Kind::CloudAccessKey, 5, 18)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(masked, "pass ************* and more");
+        assert_eq!(masked.len(), text.len());
+    }
+
+    #[test]
+    fn what_is_left_of_the_text_is_where_it_was_whatever_the_characters_are() {
+        // `é` is two bytes. The credential holds two of them; the text before
+        // and after holds one each. Offsets after the credential must not move.
+        let text = "é=sécrétX-é!";
+        let start = text.find('=').unwrap() + 1;
+        let end = text.find('!').unwrap() - "é".len();
+        let masked = mask_credentials(text, &[f(Kind::PrivateKey, start, end)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(masked.len(), text.len());
+        assert!(masked.starts_with("é="));
+        assert!(masked.ends_with("é!"));
+        assert_eq!(masked.matches('*').count(), end - start);
+        assert_eq!(masked.get(end..), text.get(end..));
+    }
+
+    #[test]
+    fn text_without_a_credential_is_not_copied() {
+        assert_eq!(mask_credentials("plain", &[]), Ok(None));
+        // Personal data is what a service that looks for names is there to read.
+        assert_eq!(
+            mask_credentials("mail a@b.co now", &[f(Kind::Email, 5, 11)]),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn personal_data_beside_a_credential_is_left_as_it_is() {
+        let text = "a@b.co then hunter2-value";
+        let masked = mask_credentials(
+            text,
+            &[f(Kind::Email, 0, 6), f(Kind::CloudAccessKey, 12, 25)],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(masked, "a@b.co then *************");
+    }
+
+    #[test]
+    fn credentials_that_overlap_or_touch_are_all_overwritten() {
+        let text = "0123456789";
+        let masked = mask_credentials(
+            text,
+            &[
+                f(Kind::CloudAccessKey, 2, 6),
+                f(Kind::PrivateKey, 4, 8),
+                f(Kind::CloudAccessKey, 8, 9),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(masked, "01*******9");
+    }
+
+    #[test]
+    fn a_credential_span_that_cannot_be_trusted_overwrites_nothing() {
+        let text = "aé=secret";
+        for bad in [
+            f(Kind::CloudAccessKey, 4, 4),
+            f(Kind::CloudAccessKey, 5, 4),
+            f(Kind::CloudAccessKey, 3, 40),
+            // Starts, or ends, inside the two bytes of `é`.
+            f(Kind::CloudAccessKey, 2, 8),
+            f(Kind::CloudAccessKey, 1, 2),
+        ] {
+            assert_eq!(mask_credentials(text, &[bad]), Err(InvalidSpan), "{bad:?}");
+        }
+        // A bad span of personal data is not looked at: it is not masked.
+        assert_eq!(mask_credentials(text, &[f(Kind::Email, 2, 40)]), Ok(None));
+    }
+
     // ---- JSON
 
     fn collect(value: &Value, limits: &Limits) -> Result<Vec<(LeafKind, String)>, WalkError> {
         let mut seen = Vec::new();
-        transform(value, limits, &mut |kind, text| {
+        transform(value, limits, &mut |kind, _, text| {
             seen.push((kind, text.to_owned()));
             None
         })?;
@@ -462,14 +633,14 @@ mod tests {
     #[test]
     fn a_walk_that_replaces_nothing_gives_back_the_same_value() {
         let value = json!({"a": [1, 2.5, "s", null, false], "b": {"c": {}}, "d": []});
-        let copy = transform(&value, &Limits::DEFAULT, &mut |_, _| None).unwrap();
+        let copy = transform(&value, &Limits::DEFAULT, &mut |_, _, _| None).unwrap();
         assert_eq!(copy, value);
     }
 
     #[test]
     fn a_replaced_text_replaces_the_string_key_or_number_it_came_from() {
         let value = json!({"k@e.co": ["s@e.co", 12345], "n": 1});
-        let out = transform(&value, &Limits::DEFAULT, &mut |kind, text| {
+        let out = transform(&value, &Limits::DEFAULT, &mut |kind, _, text| {
             (text.contains('@') || (kind == LeafKind::Number && text == "12345"))
                 .then(|| "X".to_owned())
         })
@@ -480,7 +651,7 @@ mod tests {
     #[test]
     fn two_keys_that_become_the_same_stay_two_members() {
         let value = json!({"a@e.co": 1, "b@e.co": 2, "c@e.co": 3});
-        let out = transform(&value, &Limits::DEFAULT, &mut |kind, _| {
+        let out = transform(&value, &Limits::DEFAULT, &mut |kind, _, _| {
             (kind == LeafKind::Key).then(|| "[redacted:email]".to_owned())
         })
         .unwrap();
@@ -501,10 +672,107 @@ mod tests {
         assert_eq!(values, [1, 2, 3]);
     }
 
+    /// What `unique_key` did before it remembered where it had got to: count
+    /// up from 2 each time. The reference the quick one is held to.
+    fn counting_up_from_two(taken: &HashSet<String>, base: &str) -> String {
+        if !taken.contains(base) {
+            return base.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}#{n}");
+            if !taken.contains(&candidate) {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    #[test]
+    fn the_numbers_given_to_keys_that_become_one_are_those_of_counting_up_from_two() {
+        // Bases that meet each other and meet the numbered keys that earlier
+        // bases made: `a` makes `a#2` and `a#3`, which two of the others
+        // are, and `a#2` makes `a#2#2`.
+        const BASES: [&str; 7] = ["a", "a#2", "a#3", "b", "a#2#2", "a#", "a"];
+        for rotation in 0..BASES.len() {
+            let mut order = BASES;
+            order.rotate_left(rotation);
+            let mut taken: HashSet<String> = HashSet::new();
+            let mut reference: HashSet<String> = HashSet::new();
+            let mut next = HashMap::new();
+            for base in order.iter().cycle().take(500) {
+                let quick = unique_key(&|k| taken.contains(k), &mut next, (*base).to_owned());
+                let slow = counting_up_from_two(&reference, base);
+                assert_eq!(quick, slow, "rotation {rotation}");
+                assert!(taken.insert(quick), "a key was given out twice");
+                reference.insert(slow);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_that_become_one_cost_a_few_lookups_each_and_not_one_for_every_key_before_them() {
+        const KEYS: usize = 4_000;
+        let looked_at = std::cell::Cell::new(0usize);
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut next = HashMap::new();
+        for _ in 0..KEYS {
+            let key = unique_key(
+                &|k| {
+                    looked_at.set(looked_at.get().saturating_add(1));
+                    taken.contains(k)
+                },
+                &mut next,
+                "[redacted:email]".to_owned(),
+            );
+            assert!(taken.insert(key), "a key was given out twice");
+        }
+        assert_eq!(taken.len(), KEYS);
+        // A look at the base and a look at the number: two a key. Counting up
+        // from 2 each time takes some eight million.
+        assert!(
+            looked_at.get() <= KEYS.saturating_mul(3),
+            "{} lookups for {KEYS} keys",
+            looked_at.get()
+        );
+    }
+
+    #[test]
+    fn numbers_taken_by_other_keys_are_skipped_once_and_not_again_for_every_key() {
+        // A message can bring the numbered keys itself, to make the walk step
+        // over them: `[redacted:email]#2` to `[redacted:email]#2001`.
+        const BROUGHT: usize = 2_000;
+        const KEYS: usize = 2_000;
+        let base = "[redacted:email]";
+        let looked_at = std::cell::Cell::new(0usize);
+        let mut taken: HashSet<String> = (2..BROUGHT.saturating_add(2))
+            .map(|n| format!("{base}#{n}"))
+            .collect();
+        taken.insert(base.to_owned());
+        let mut next = HashMap::new();
+        for _ in 0..KEYS {
+            let key = unique_key(
+                &|k| {
+                    looked_at.set(looked_at.get().saturating_add(1));
+                    taken.contains(k)
+                },
+                &mut next,
+                base.to_owned(),
+            );
+            assert!(taken.insert(key), "a key was given out twice");
+        }
+        let bound = BROUGHT.saturating_add(KEYS).saturating_mul(3);
+        assert!(
+            looked_at.get() <= bound,
+            "{} lookups for {KEYS} keys",
+            looked_at.get()
+        );
+    }
+
     #[test]
     fn a_key_that_becomes_another_key_that_is_there_stays_a_member() {
         let value = json!({"X": 1, "a@e.co": 2});
-        let out = transform(&value, &Limits::DEFAULT, &mut |kind, text| {
+        let out = transform(&value, &Limits::DEFAULT, &mut |kind, _, text| {
             (kind == LeafKind::Key && text.contains('@')).then(|| "X".to_owned())
         })
         .unwrap();

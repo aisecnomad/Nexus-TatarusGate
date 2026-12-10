@@ -173,6 +173,32 @@ pub fn locate(text: &str) -> Vec<Found> {
     found
 }
 
+/// Every value in `text`, which is the value of a member of a JSON object
+/// whose name is `name` when there is one: what [`locate`] finds, and the
+/// whole of `text` when `name` ends in one of the words that mark a secret
+/// and `text` is as a secret assigned to such a name is (`DAT-038`). In a
+/// JSON object the name and the value are two strings, and no rule that
+/// reads `name = value` inside one string can see them together.
+#[must_use]
+pub fn locate_member(name: Option<&str>, text: &str) -> Vec<Found> {
+    let mut found = locate(text);
+    if let Some(name) = name
+        && is_secret_name(name.as_bytes())
+        && is_secret_value(text.as_bytes())
+        && !found
+            .iter()
+            .any(|f| f.kind.class() == Class::Secret && f.start == 0 && f.end == text.len())
+    {
+        found.push(Found {
+            kind: Kind::AssignedSecret,
+            start: 0,
+            end: text.len(),
+        });
+        found.sort_by_key(|f| (f.start, f.end, f.kind));
+    }
+    found
+}
+
 fn at(bytes: &[u8], i: usize) -> u8 {
     bytes.get(i).copied().unwrap_or(0)
 }
@@ -185,25 +211,83 @@ fn push(out: &mut Vec<Found>, kind: Kind, start: usize, end: usize) {
 
 // ---------------------------------------------------------------- e-mail
 
+/// A byte of the local part of an address: the letters and digits, anything
+/// that is not ASCII, and the specials that RFC 5322 allows (`!#$%&'*+-=?^_`{|}~`
+/// and the full stop). `/` is left out: it is how paths and URLs go on, and
+/// a prefix such as `dept/` is not part of whom the address names.
 fn is_local_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b >= 0x80 || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+    b.is_ascii_alphanumeric()
+        || b >= 0x80
+        || matches!(
+            b,
+            b'.' | b'_'
+                | b'%'
+                | b'+'
+                | b'-'
+                | b'!'
+                | b'#'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'='
+                | b'?'
+                | b'^'
+                | b'`'
+                | b'{'
+                | b'}'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn is_domain_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b >= 0x80 || matches!(b, b'.' | b'-')
 }
 
-fn is_domain(domain: &str) -> bool {
-    let labels: Vec<&str> = domain.split('.').collect();
-    let Some(tld) = labels.last() else {
-        return false;
-    };
-    labels.len() >= 2
-        && labels
-            .iter()
-            .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'))
-        && ((tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic))
-            || tld.starts_with("xn--"))
+/// How many bytes of `label`, read as the last label of a domain, are the
+/// top-level domain: its letters (two or more), or all of an `xn--` label
+/// without a trailing hyphen. What follows them (`-thanks`, `123`, `。`) is
+/// not part of the address. Zero when the label cannot end a domain.
+fn top_level_len(label: &str) -> usize {
+    if label.starts_with("xn--") {
+        let trimmed = label.trim_end_matches('-');
+        return if trimmed.len() > "xn--".len() {
+            trimmed.len()
+        } else {
+            0
+        };
+    }
+    let letters: usize = label
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
+    let count = label.get(..letters).map_or(0, |l| l.chars().count());
+    if count >= 2 { letters } else { 0 }
+}
+
+/// The length in bytes of the longest domain at the start of `run`: labels
+/// separated by full stops, none empty or edged with a hyphen, the last one
+/// a top-level domain. Text that goes on after it is not part of the
+/// domain, so an address followed by `-thanks`, a digit or a full-width
+/// full stop is still found whole. `None` when no domain starts `run`.
+fn domain_len(run: &str) -> Option<usize> {
+    let mut best = None;
+    let mut offset = 0usize;
+    for (index, label) in run.split('.').enumerate() {
+        if index >= 1 {
+            let tld = top_level_len(label);
+            if tld > 0 {
+                best = Some(offset.saturating_add(tld));
+            }
+        }
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            break;
+        }
+        offset = offset.saturating_add(label.len()).saturating_add(1);
+    }
+    best
 }
 
 fn locate_emails(text: &str, out: &mut Vec<Found>) {
@@ -216,8 +300,9 @@ fn locate_emails(text: &str, out: &mut Vec<Found>) {
         {
             start = start.saturating_sub(1);
         }
-        // A sentence's full stop is not part of the address.
-        while start < at_sign && at(bytes, start) == b'.' {
+        // A sentence's full stop, or a quotation mark that opens the address,
+        // is not part of it.
+        while start < at_sign && matches!(at(bytes, start), b'.' | b'\'' | b'`') {
             start = start.saturating_add(1);
         }
         // The length bound can stop in the middle of a character.
@@ -238,11 +323,8 @@ fn locate_emails(text: &str, out: &mut Vec<Found>) {
         while end > first_domain && !text.is_char_boundary(end) {
             end = end.saturating_sub(1);
         }
-        while end > first_domain && matches!(at(bytes, end.saturating_sub(1)), b'.' | b'-') {
-            end = end.saturating_sub(1);
-        }
-        if text.get(first_domain..end).is_some_and(is_domain) {
-            push(out, Kind::Email, start, end);
+        if let Some(len) = text.get(first_domain..end).and_then(domain_len) {
+            push(out, Kind::Email, start, first_domain.saturating_add(len));
         }
     }
 }
@@ -305,6 +387,11 @@ fn card_separator(bytes: &[u8], idx: usize) -> Option<(usize, bool)> {
 
 fn locate_cards(bytes: &[u8], out: &mut Vec<Found>) {
     let mut i = 0usize;
+    // The end of the last card found. A card can begin inside a group that
+    // was read from an earlier start (`10000000 4111 1111 1111 1111` reads as
+    // a card from its first run), so each run is tried as a start, and one
+    // that ends where an earlier find ended adds nothing.
+    let mut covered = 0usize;
     while i < bytes.len() {
         let starts_run = at(bytes, i).is_ascii_digit()
             && (i == 0 || !at(bytes, i.saturating_sub(1)).is_ascii_digit());
@@ -330,7 +417,9 @@ fn locate_cards(bytes: &[u8], out: &mut Vec<Found>) {
             }
             // A run of digits ends at `j`.
             let right_ok = !at(bytes, j).is_ascii_alphanumeric();
-            if right_ok
+            // A group of the shape of a card network that passes the checksum
+            // is a card whatever is glued to its end (`4111 1111 1111 1111No`).
+            if (right_ok || has_card_network_shape(&digits))
                 && luhn_valid(&digits)
                 && (has_card_network_shape(&digits) || (left_ok && !weak_inside))
             {
@@ -352,8 +441,11 @@ fn locate_cards(bytes: &[u8], out: &mut Vec<Found>) {
             }
         }
         if let Some(end) = best {
-            push(out, Kind::PaymentCard, i, end);
-            i = end.max(i.saturating_add(1));
+            if end > covered {
+                push(out, Kind::PaymentCard, i, end);
+                covered = end;
+            }
+            i = first_run_end.max(i.saturating_add(1));
             continue;
         }
 
@@ -406,6 +498,7 @@ fn card_inside_run(run: &[u8]) -> Option<(usize, usize)> {
 fn locate_ibans(text: &str, out: &mut Vec<Found>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
+    let mut covered = 0usize;
     while i.saturating_add(15) <= bytes.len() {
         let country = at(bytes, i).is_ascii_alphabetic()
             && at(bytes, i.saturating_add(1)).is_ascii_alphabetic();
@@ -436,12 +529,16 @@ fn locate_ibans(text: &str, out: &mut Vec<Found>) {
                 break;
             }
         }
-        if let Some(end) = matched {
+        // An IBAN can begin inside the text read from an earlier start
+        // (`XX99 9 FR14 ...`), so the next start is the next byte, and a find
+        // that ends where an earlier one ended adds nothing.
+        if let Some(end) = matched
+            && end > covered
+        {
             push(out, Kind::Iban, i, end);
-            i = end;
-        } else {
-            i = i.saturating_add(1);
+            covered = end;
         }
+        i = i.saturating_add(1);
     }
 }
 
@@ -508,21 +605,13 @@ fn locate_private_keys(text: &str, out: &mut Vec<Found>) {
         // The block runs to its footer. A header with no footer is cut to the
         // end of the text: the body is there even if the end was lost, and a
         // cut that stops early would leave the key itself.
+        // The footer is the one that names the same label: an `END` line of
+        // another label inside the body does not end the block.
+        let footer = format!("{PEM_FOOTER}{label}{PEM_DASHES}");
         let end = text
             .get(header_end..)
-            .and_then(|body| body.find(PEM_FOOTER))
-            .and_then(|f| {
-                let footer_label = header_end
-                    .saturating_add(f)
-                    .saturating_add(PEM_FOOTER.len());
-                text.get(footer_label..)
-                    .and_then(|t| t.find(PEM_DASHES))
-                    .map(|d| {
-                        footer_label
-                            .saturating_add(d)
-                            .saturating_add(PEM_DASHES.len())
-                    })
-            })
+            .and_then(|body| body.find(&footer))
+            .map(|f| header_end.saturating_add(f).saturating_add(footer.len()))
             .unwrap_or(text.len());
         push(out, Kind::PrivateKey, begin, end);
         from = end;
@@ -540,14 +629,12 @@ fn locate_cloud_keys(bytes: &[u8], out: &mut Vec<Found>) {
         let mut i = 0usize;
         while i.saturating_add(20) <= bytes.len() {
             let end = i.saturating_add(20);
-            let left_ok = i == 0 || !is_upper_or_digit(at(bytes, i.saturating_sub(1)));
-            let right_ok = !is_upper_or_digit(at(bytes, end));
+            // No boundary is asked for: a character glued to either side
+            // (`Z` or `1` in front of `AKIA...`) must not make a key not one.
+            // The cost is that an upper-case identifier that holds `AKIA` and
+            // sixteen more upper-case letters or digits is read as a key.
             let token = bytes.get(i..end).unwrap_or_default();
-            if left_ok
-                && right_ok
-                && token.starts_with(prefix)
-                && token.iter().all(|&b| is_upper_or_digit(b))
-            {
+            if token.starts_with(prefix) && token.iter().all(|&b| is_upper_or_digit(b)) {
                 push(out, Kind::CloudAccessKey, i, end);
                 i = end;
             } else {
@@ -622,7 +709,13 @@ fn locate_tokens(text: &str, out: &mut Vec<Found>) {
             // a run already measured ends where it ends and is shorter.
             let mut covered_until = 0usize;
             for (pos, _) in text.match_indices(prefix) {
-                let left_ok = pos == 0 || !at(bytes, pos.saturating_sub(1)).is_ascii_alphanumeric();
+                // The short prefix `sk-` is also the end of ordinary words
+                // (`risk-management-...`), so it needs a boundary on the
+                // left. The others are long and distinctive, and a character
+                // glued in front of one does not make it something else.
+                let left_ok = family.prefixes.first() != Some(&"sk-")
+                    || pos == 0
+                    || !at(bytes, pos.saturating_sub(1)).is_ascii_alphanumeric();
                 if pos < covered_until || !left_ok {
                     continue;
                 }
@@ -636,58 +729,71 @@ fn locate_tokens(text: &str, out: &mut Vec<Found>) {
     }
 }
 
-/// The length of the run of token bytes and dots at the start of `bytes`, or
-/// `None` once a fourth segment begins: a compact JWT has three, so reading
-/// further would only repeat work for the candidates nested inside this one.
-fn jwt_run_len(bytes: &[u8]) -> Option<usize> {
-    let mut dots = 0usize;
-    let mut len = 0usize;
-    for &b in bytes {
-        if b == b'.' {
-            dots = dots.saturating_add(1);
-        } else if is_token_byte(b) {
-            if dots >= 3 {
-                return None;
-            }
-        } else {
-            break;
-        }
-        len = len.saturating_add(1);
-    }
-    Some(len)
+fn is_jwt_byte(b: u8) -> bool {
+    is_token_byte(b) || b == b'.'
 }
 
-fn is_compact_jwt(candidate: &str) -> bool {
-    let mut parts = candidate.split('.');
-    let (Some(header), Some(payload), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    header.len() >= 10
-        && payload.len() >= 10
-        && signature.len() >= 16
-        && [header, payload, signature]
+/// Whether `header`, `payload` and `signature` are the three segments of a
+/// compact JWT, as long as a real one's are.
+fn is_compact_jwt(header: &[u8], payload: &[u8], signature: &[u8]) -> bool {
+    header.len() >= 10 && payload.len() >= 10 && signature.len() >= 16
+}
+
+/// The JWTs in `bytes[from..to]`, a run of token bytes and dots: three
+/// segments one after the other, the first of which holds `eyJ` (the
+/// base64 of `{"`). Whatever is glued in front of the `eyJ` (`Z`, `_`) or
+/// after the third segment (`.x`) is not part of it and does not stop it
+/// being found. The run is read once, a segment at a time.
+fn locate_jwts_in_run(text: &str, from: usize, to: usize, out: &mut Vec<Found>) {
+    let bytes = text.as_bytes();
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut start = from;
+    while start <= to {
+        let length = bytes
+            .get(start..to)
+            .unwrap_or_default()
             .iter()
-            .all(|s| s.bytes().all(is_token_byte))
+            .take_while(|b| **b != b'.')
+            .count();
+        segments.push((start, start.saturating_add(length)));
+        start = start.saturating_add(length).saturating_add(1);
+    }
+    let mut index = 0usize;
+    while let (Some(&(h_start, h_end)), Some(&(p_start, p_end)), Some(&(s_start, s_end))) = (
+        segments.get(index),
+        segments.get(index.saturating_add(1)),
+        segments.get(index.saturating_add(2)),
+    ) {
+        let header = bytes.get(h_start..h_end).unwrap_or_default();
+        let eyj = text
+            .get(h_start..h_end)
+            .and_then(|segment| segment.find("eyJ"));
+        if let Some(offset) = eyj
+            && is_compact_jwt(
+                header.get(offset..).unwrap_or_default(),
+                bytes.get(p_start..p_end).unwrap_or_default(),
+                bytes.get(s_start..s_end).unwrap_or_default(),
+            )
+        {
+            push(out, Kind::Jwt, h_start.saturating_add(offset), s_end);
+            index = index.saturating_add(3);
+        } else {
+            index = index.saturating_add(1);
+        }
+    }
 }
 
 fn locate_jwts(text: &str, out: &mut Vec<Found>) {
     let bytes = text.as_bytes();
-    for (pos, _) in text.match_indices("eyJ") {
-        if pos > 0 && is_token_byte(at(bytes, pos.saturating_sub(1))) {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_jwt_byte(at(bytes, i)) {
+            i = i.saturating_add(1);
             continue;
         }
-        let Some(len) = jwt_run_len(bytes.get(pos..).unwrap_or_default()) else {
-            continue;
-        };
-        let candidate = text
-            .get(pos..pos.saturating_add(len))
-            .unwrap_or_default()
-            .trim_end_matches('.');
-        if is_compact_jwt(candidate) {
-            push(out, Kind::Jwt, pos, pos.saturating_add(candidate.len()));
-        }
+        let end = i.saturating_add(run_len(bytes, i, is_jwt_byte));
+        locate_jwts_in_run(text, i, end, out);
+        i = end;
     }
 }
 
@@ -719,9 +825,9 @@ fn locate_bearer(text: &str, out: &mut Vec<Found>) {
     let bytes = text.as_bytes();
     let lowered = text.to_ascii_lowercase();
     for (pos, _) in lowered.match_indices("bearer") {
-        if pos > 0 && at(bytes, pos.saturating_sub(1)).is_ascii_alphanumeric() {
-            continue;
-        }
+        // No boundary on the left: a character glued in front of the word
+        // (`ZBearer ...`) does not make it prose. The token after it still
+        // has to be as long as one and of two kinds of characters.
         let mut k = pos.saturating_add("bearer".len());
         let spaces_from = k;
         while matches!(at(bytes, k), b' ' | b'\t') && k.saturating_sub(spaces_from) < 3 {
@@ -823,9 +929,11 @@ fn is_secret_name(name: &[u8]) -> bool {
         .filter(|b| !matches!(b, b'_' | b'-' | b'.'))
         .map(|b| char::from(b.to_ascii_lowercase()))
         .collect();
+    // `passwords` and `api_keys` name lists of them.
+    let singular = normalised.strip_suffix('s').unwrap_or(&normalised);
     SECRET_NAME_ENDINGS
         .iter()
-        .any(|ending| normalised.ends_with(ending))
+        .any(|ending| normalised.ends_with(ending) || singular.ends_with(ending))
 }
 
 /// Whether `value` stands for a secret instead of being one: a reference to
@@ -902,6 +1010,38 @@ fn is_secret_value(value: &[u8]) -> bool {
     entropy >= ENTROPY_FLOOR_MILLIBITS || character_classes(value) >= 3
 }
 
+/// Where an unquoted secret that starts at `start` ends: at the next space or
+/// quote, and also at a delimiter (`; , & ) } ] < >`) after which a setting
+/// of its own follows (`;Encrypt=true`, `&page=2`), which is recognised by
+/// an `=` or a `:` before the next delimiter. A delimiter followed by
+/// anything else is read as part of the password, because passwords hold
+/// them (`Xk9mQvR7;pLw4zAb2`).
+fn unquoted_secret_end(bytes: &[u8], start: usize) -> usize {
+    let is_delimiter = |b: u8| matches!(b, b';' | b',' | b'&' | b')' | b'}' | b']' | b'<' | b'>');
+    let ends_the_text = |b: u8| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'');
+    let mut pos = start;
+    while pos < bytes.len() {
+        let b = at(bytes, pos);
+        if ends_the_text(b) {
+            break;
+        }
+        if is_delimiter(b) {
+            let next = pos.saturating_add(1);
+            let setting = bytes
+                .get(next..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|c| !ends_the_text(**c) && !is_delimiter(**c))
+                .any(|c| matches!(c, b'=' | b':'));
+            if setting {
+                break;
+            }
+        }
+        pos = pos.saturating_add(1);
+    }
+    pos
+}
+
 fn locate_assigned(text: &str, out: &mut Vec<Found>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -918,6 +1058,10 @@ fn locate_assigned(text: &str, out: &mut Vec<Found>) {
         }
         let mut k = name_end;
         if matches!(at(bytes, k), b'"' | b'\'') {
+            k = k.saturating_add(1);
+        }
+        // `config["password"] = ...`: the name is a subscript.
+        if at(bytes, k) == b']' {
             k = k.saturating_add(1);
         }
         while matches!(at(bytes, k), b' ' | b'\t') {
@@ -944,9 +1088,11 @@ fn locate_assigned(text: &str, out: &mut Vec<Found>) {
                 && !matches!(at(bytes, end), b'\n' | b'\r')
                 && at(bytes, end) != quote
             {
-                end = end.saturating_add(1);
+                // A backslash escapes the quote after it: `"Xk9\"mQvR7"`.
+                let step = if at(bytes, end) == b'\\' { 2 } else { 1 };
+                end = end.saturating_add(step);
             }
-            (start, end)
+            (start, end.min(bytes.len()))
         } else {
             let end = k.saturating_add(
                 bytes
@@ -973,7 +1119,18 @@ fn locate_assigned(text: &str, out: &mut Vec<Found>) {
             (k, end)
         };
         if bytes.get(start..end).is_some_and(is_secret_value) {
-            push(out, Kind::AssignedSecret, start, end);
+            // An unquoted value was read up to the first delimiter, which is
+            // enough to know that it is a credential. A real password can hold
+            // `;` or `,`, so what is cut runs to the next space or quote: more
+            // than the value, never less.
+            let cut_end = if matches!(quote, b'"' | b'\'') {
+                end
+            } else {
+                unquoted_secret_end(bytes, start)
+            };
+            push(out, Kind::AssignedSecret, start, cut_end);
+            i = i.max(cut_end);
+            continue;
         }
         i = i.max(end);
     }
@@ -1035,9 +1192,10 @@ mod tests {
             "alice.smith+tag@mail.example.co.uk"
         );
         assert_eq!(one("<bob@example.com>", Kind::Email), "bob@example.com");
+        // The specials of RFC 5322 are part of the local part.
         assert_eq!(
             one("to=carol@example.org,", Kind::Email),
-            "carol@example.org"
+            "to=carol@example.org"
         );
         assert_eq!(one("...dave@example.net.", Kind::Email), "dave@example.net");
     }
@@ -1252,8 +1410,15 @@ mod tests {
 
     #[test]
     fn a_string_that_only_starts_like_an_aws_key_is_not_found() {
-        none("AKIAIOSFODNN7EXAMPLEX");
-        none("XAKIAIOSFODNN7EXAMPLE");
+        // Neighbours do not hide a key: the twenty bytes are the key.
+        assert_eq!(
+            one("AKIAIOSFODNN7EXAMPLEX", Kind::CloudAccessKey),
+            "AKIAIOSFODNN7EXAMPLE"
+        );
+        assert_eq!(
+            one("1AKIAIOSFODNN7EXAMPLE", Kind::CloudAccessKey),
+            "AKIAIOSFODNN7EXAMPLE"
+        );
         none("AKIAIOSFODNN7EXAMPL");
         none("AKIAiosfodnn7example");
     }
@@ -1285,8 +1450,13 @@ mod tests {
 
     #[test]
     fn a_vendor_token_inside_a_word_is_not_found() {
-        let inner = format!("xghp_{}", "a1B2".repeat(9));
-        none(&inner);
+        // A character glued in front of a distinctive prefix does not make
+        // the token something else: the token is found, and the character is
+        // not part of it.
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        assert_eq!(one(&format!("x{token}"), Kind::ApiToken), token);
+        // The short prefix `sk-` is the end of ordinary words.
+        none(&format!("risk-{}", "Ab3".repeat(10)));
     }
 
     #[test]
@@ -1335,8 +1505,197 @@ mod tests {
         none("Bearer authentication is described in the guide");
         none("the bearer");
         none("Bearer short1");
-        none("unbearer 7f3a9c1e5b2d8046aa91");
+        assert_eq!(
+            one("unbearer 7f3a9c1e5b2d8046aa91", Kind::BearerToken),
+            "7f3a9c1e5b2d8046aa91"
+        );
         none("Bearer7f3a9c1e5b2d8046aa91");
+    }
+
+    // ---- what the review of this crate found
+
+    #[test]
+    fn an_address_is_found_whole_whatever_follows_its_top_level_domain() {
+        for tail in [
+            "。谢谢",
+            "-thanks",
+            "--thanks",
+            "123",
+            "1",
+            "،",
+            "—x",
+            "」",
+            "»",
+        ] {
+            let text = format!("write to canary.alice@example.org{tail}");
+            assert_eq!(
+                one(&text, Kind::Email),
+                "canary.alice@example.org",
+                "{tail}"
+            );
+        }
+        // Letters of any script that follow it read as part of the domain: more is cut, never less.
+        let kana = one("write to canary.alice@example.orgです。", Kind::Email);
+        assert!(kana.starts_with("canary.alice@example.org"), "{kana}");
+        // A label that is not a top-level domain does not make one.
+        assert_eq!(one("a@b.cc.1x", Kind::Email), "a@b.cc");
+        none("a@b.1");
+        none("a@-b.com");
+        none("a@b..com");
+    }
+
+    #[test]
+    fn the_local_part_holds_the_specials_the_standard_allows() {
+        for local in [
+            "sean.o'brien",
+            "r&d.canary",
+            "canary.alice=bob",
+            "a!b#c$d",
+            "x{y}z|w~v",
+        ] {
+            let text = format!("{local}@example.org");
+            assert_eq!(one(&text, Kind::Email), text, "{local}");
+        }
+        // A quotation mark that opens the address is not part of it.
+        assert_eq!(one("'a.b@example.org'", Kind::Email), "a.b@example.org");
+        // A path in front of it is not either.
+        assert_eq!(one("dept/a.b@example.org", Kind::Email), "a.b@example.org");
+    }
+
+    #[test]
+    fn a_group_of_digits_in_front_of_a_card_does_not_take_the_start_of_it() {
+        // `10000000 4111 1111 1111 1111` passes the checksum as a prefix of
+        // twenty digits; the card is what starts at the second group.
+        let card = ["4111", "1111", "1111", "1111"].join(" ");
+        for lead in ["ref 10000000 ", "100000000006 ", "2024-01-15 / "] {
+            let text = format!("{lead}{card} please");
+            let found: Vec<_> = locate(&text)
+                .into_iter()
+                .filter(|f| f.kind == Kind::PaymentCard)
+                .collect();
+            let end = text.find(" please").unwrap();
+            assert!(
+                found.iter().any(|f| f.end == end),
+                "{lead:?}: the card's last group is cut: {found:?}"
+            );
+            let start = text.find(&card).unwrap();
+            assert!(
+                found.iter().any(|f| f.start <= start),
+                "{lead:?}: the card's first group is cut: {found:?}"
+            );
+        }
+        // A card on its own is one find and not several.
+        let alone = locate(&card);
+        assert_eq!(alone.len(), 1, "{alone:?}");
+    }
+
+    #[test]
+    fn a_card_in_groups_is_found_whatever_is_glued_to_its_end() {
+        let card = ["4111", "1111", "1111", "1111"].join(" ");
+        assert_eq!(one(&format!("{card}No."), Kind::PaymentCard), card);
+        // A group with no shape of a card network is not made one by its end.
+        none("1000 0000 0000 0000 0000No");
+    }
+
+    #[test]
+    fn an_iban_that_starts_inside_what_another_was_read_from_is_found() {
+        let iban = "FR1420041010050500013M02606";
+        let text = format!("XX99  9 {iban}");
+        let found = kinds(&text);
+        assert!(
+            found
+                .iter()
+                .any(|(k, v)| *k == Kind::Iban && v.ends_with("M02606")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_private_key_ends_at_the_footer_that_names_its_label() {
+        let header = ["-----BEGIN ", "PRIVATE KEY", "-----"].concat();
+        let footer = ["-----END ", "PRIVATE KEY", "-----"].concat();
+        let other = ["-----END ", "X", "-----"].concat();
+        let text = format!("{header}\n{other}\nbody-of-the-key\n{footer}\nafter");
+        assert_eq!(
+            one(&text, Kind::PrivateKey),
+            format!("{header}\n{other}\nbody-of-the-key\n{footer}")
+        );
+    }
+
+    #[test]
+    fn a_name_in_a_subscript_is_a_name() {
+        let value = ["Zx9!k", "Lm2#pQr7"].concat();
+        assert_eq!(
+            one(
+                &format!("config[\"password\"] = \"{value}\""),
+                Kind::AssignedSecret
+            ),
+            value
+        );
+        assert_eq!(
+            one(
+                &format!("os.environ['DB_PASSWORD']='{value}'"),
+                Kind::AssignedSecret
+            ),
+            value
+        );
+    }
+
+    #[test]
+    fn a_quote_that_is_escaped_does_not_end_a_quoted_value() {
+        let text = r#"{"password":"Xk9\"mQvR7pLw4z!"}"#;
+        assert_eq!(one(text, Kind::AssignedSecret), r#"Xk9\"mQvR7pLw4z!"#);
+    }
+
+    #[test]
+    fn an_unquoted_secret_is_cut_to_the_end_of_the_word_that_holds_it() {
+        // Passwords hold delimiters, and a cut that stops at one leaves the
+        // rest of the password.
+        for (text, whole) in [
+            ("DB_PASSWORD=Xk9mQvR7;pLw4zAb2 next", "Xk9mQvR7;pLw4zAb2"),
+            (
+                "DB_PASSWORD=Xk9mQvR7pLw4z)zQ8mN3 next",
+                "Xk9mQvR7pLw4z)zQ8mN3",
+            ),
+            (
+                "password=Ab3dE5gH7jK9,mN1pQ3sT5v next",
+                "Ab3dE5gH7jK9,mN1pQ3sT5v",
+            ),
+        ] {
+            assert_eq!(one(text, Kind::AssignedSecret), whole, "{text}");
+        }
+        // A setting of its own after the delimiter is not part of it.
+        let value = ["Xk92mQvR", "7pLw4z"].concat();
+        for tail in [";Encrypt=true", "&page=2"] {
+            assert_eq!(
+                one(&format!("password={value}{tail}"), Kind::AssignedSecret),
+                value,
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_member_whose_name_marks_a_secret_is_a_secret_when_its_value_is_one() {
+        let value = ["Zx9!k", "Lm2#pQr7"].concat();
+        let found = locate_member(Some("client_secret"), &value);
+        assert_eq!(
+            found,
+            vec![Found {
+                kind: Kind::AssignedSecret,
+                start: 0,
+                end: value.len()
+            }]
+        );
+        // Not under any other name, and not a short or a placeholder value.
+        assert!(locate_member(Some("title"), &value).is_empty());
+        assert!(locate_member(None, &value).is_empty());
+        assert!(locate_member(Some("password"), "hunter2").is_empty());
+        assert!(locate_member(Some("password"), "${DB_PASSWORD}").is_empty());
+        assert!(locate_member(Some("password"), "").is_empty());
+        // One find when the rules already found the whole value.
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        assert_eq!(locate_member(Some("token_secret"), &token).len(), 1);
     }
 
     // ---- connection strings
@@ -1904,8 +2263,17 @@ mod tests {
                 "{prefix}"
             );
             none(&format!("x {} y", make(shortest - 1)));
-            // A letter in front of the prefix makes it part of a longer word.
-            none(&format!("x a{token} y"));
+            // A letter in front of a distinctive prefix does not hide the
+            // token; in front of `sk-` it makes the prefix the end of a word.
+            if prefix == "sk-" {
+                none(&format!("x a{token} y"));
+            } else {
+                assert_eq!(
+                    one(&format!("x a{token} y"), Kind::ApiToken),
+                    token,
+                    "{prefix}"
+                );
+            }
         }
     }
 
@@ -1921,7 +2289,11 @@ mod tests {
         none(&jwt(header, payload.get(..9).unwrap(), signature));
         none(&jwt(header, payload, signature.get(..15).unwrap()));
         // A word that ends in the three letters is not the start of one.
-        none(&format!("xeyJhbGciOi.{payload}.{signature}"));
+        // What is glued in front of the first segment is not part of it.
+        assert_eq!(
+            one(&format!("xeyJhbGciOi.{payload}.{signature}"), Kind::Jwt),
+            format!("eyJhbGciOi.{payload}.{signature}")
+        );
     }
 
     #[test]
@@ -1939,7 +2311,12 @@ mod tests {
             "aBcDeFgHiJkLmNoP"
         );
         // A word that ends in "bearer" is not the word.
-        none("flagbearer aBcDeFgHiJkLmNoPqR");
+        // A word that ends in "bearer" is not told apart from the word: a
+        // character glued in front of it must not hide the token.
+        assert_eq!(
+            one("flagbearer aBcDeFgHiJkLmNoPqR", Kind::BearerToken),
+            "aBcDeFgHiJkLmNoPqR"
+        );
         // A space or tab is needed after it.
         none("bearer:aBcDeFgHiJkLmNoPqR");
     }
@@ -1972,6 +2349,26 @@ mod tests {
         assert_eq!(
             one("password = \"aaaaaaaA11\"", Kind::AssignedSecret),
             "aaaaaaaA11"
+        );
+    }
+
+    #[test]
+    fn the_entropy_floor_is_where_the_documentation_puts_it() {
+        // Lower case letters only, one kind of character, so that entropy is
+        // all that decides. The two values are 8 millibits (thousandths of a
+        // bit per byte) under the floor of 2,700 and 7 over it, so that a
+        // floor moved by more than a few millibits finds one of them wrong.
+        const UNDER: &str = "aaaaabbccdefgh";
+        const OVER: &str = "aaaabbbbccdefgh";
+        assert_eq!(ENTROPY_FLOOR_MILLIBITS, 2_700);
+        let under = entropy::millibits_per_byte(UNDER.as_bytes()).unwrap();
+        let over = entropy::millibits_per_byte(OVER.as_bytes()).unwrap();
+        assert!((2_690..2_700).contains(&under), "{under}");
+        assert!((2_700..2_710).contains(&over), "{over}");
+        none(&format!("password = \"{UNDER}\""));
+        assert_eq!(
+            one(&format!("password = \"{OVER}\""), Kind::AssignedSecret),
+            OVER
         );
     }
 

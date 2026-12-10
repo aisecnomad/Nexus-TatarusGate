@@ -350,6 +350,28 @@ fn a_megabyte_of_findings_is_refused_quickly_and_not_cut_one_by_one() {
 }
 
 #[test]
+fn many_keys_that_are_cut_to_the_same_placeholder_are_cut_in_the_time_they_deserve() {
+    // Every email address used as a key is cut to one placeholder, and the
+    // members of the object that comes out need names that differ. Naming
+    // each by counting up from 2 until a name is free costs the square of
+    // the number of keys: some minutes for the twenty thousand here.
+    const KEYS: usize = 20_000;
+    let members: serde_json::Map<String, Value> = (0..KEYS)
+        .map(|i| (format!("u{i}@example.com"), Value::from(i)))
+        .collect();
+    let sent = Value::Object(members);
+    let started = Instant::now();
+    let kept =
+        forwarded(protector().protect_request(&clock(), &core_route(), &external_egress(), &sent));
+    assert!(started.elapsed() < BUDGET, "{:?}", started.elapsed());
+    let out = kept.content().as_object().unwrap();
+    // No member was lost to a name that was already there, and none of the
+    // names is an address.
+    assert_eq!(out.len(), KEYS);
+    assert!(out.keys().all(|key| !key.contains('@')));
+}
+
+#[test]
 fn many_small_values_are_read_in_the_time_they_deserve() {
     let started = Instant::now();
     // As many strings as the node limit allows, each one a candidate for

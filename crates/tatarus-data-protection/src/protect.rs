@@ -7,10 +7,18 @@
 //! 1. Reads the destination into a [`Boundary`] and the route's policy into
 //!    the profiles that run ([`plan_profiles`]).
 //! 2. Walks the JSON value and finds the values in every key, string and
-//!    number with [`locate`], and, where policy asks for it, with the
-//!    named-entity engine.
+//!    number with [`locate_member`], which is given the name of the member
+//!    that holds the value.
 //! 3. Puts the serialised content to the scanners ([`Oracle`]) to learn what
 //!    they see. What is present is what either found.
+//!
+//!    Only then, and only where policy asks for it, is the named-entity
+//!    engine asked. A **request** in which a credential was found is
+//!    refused for the credential without asking it. An **answer** is shown
+//!    to it with each credential overwritten by stars of the same length,
+//!    and is refused without asking it if a scanner saw a credential the
+//!    locator could not place: an engine that is a model, or a service,
+//!    must not be handed one.
 //! 4. Decides ([`decide`]), and refuses if the decision is to block.
 //! 5. Where the decision is to cut, cuts, then **verifies**: the scanners
 //!    and the locator are run on the cut content, and if either still sees a
@@ -46,11 +54,11 @@ use serde_json::Value;
 use tatarus_core::{BackendName, Clock, PersonId, Reason, TaintFlags};
 use tatarus_inspection::{DataClass, FastPathError};
 
-use crate::cut::{cut_text, transform};
+use crate::cut::{InvalidSpan, cut_text, mask_credentials, transform};
 use crate::decide::{Decision, Direction, Presence, SecretAction, decide};
 use crate::destination::{Boundary, Destination};
 use crate::limits::Limits;
-use crate::locate::{Class, Found, Kind, locate};
+use crate::locate::{Class, Found, Kind, locate_member};
 use crate::profile::{
     EntitySpan, NamedEntityProfile, NamedEntitySetting, ProfilePlan, plan_profiles,
 };
@@ -446,41 +454,66 @@ impl Protector {
 
         // The text in every key, string and number, in a fixed order.
         let mut leaves: Vec<String> = Vec::new();
-        if transform(call.content, &self.limits, &mut |_, text| {
+        let mut names: Vec<Option<String>> = Vec::new();
+        if transform(call.content, &self.limits, &mut |_, name, text| {
             leaves.push(text.to_owned());
+            names.push(name.map(str::to_owned));
             None
         })
         .is_err()
         {
-            return refuse(call, Cause::TooLarge, None, report);
+            return refuse(call, Cause::TooLarge, Known::Nothing, report);
         }
 
-        let mut per_leaf: Vec<Vec<Found>> = leaves.iter().map(|text| locate(text)).collect();
+        let mut per_leaf: Vec<Vec<Found>> = leaves
+            .iter()
+            .zip(&names)
+            .map(|(text, name)| locate_member(name.as_deref(), text))
+            .collect();
         report.pattern_ran = true;
-        if plan.named_entity() {
-            match self.name_entities(&leaves, &mut per_leaf) {
-                Ok(()) => report.named_entity_ran = true,
-                Err(cause) => return refuse(call, cause, None, report),
-            }
-        }
-        if count(&per_leaf) > self.limits.max_findings() {
-            return refuse(call, Cause::TooLarge, None, report);
-        }
-        for found in per_leaf.iter().flatten() {
-            let slot = report.found.entry(found.kind).or_insert(0);
-            *slot = slot.saturating_add(1);
-        }
+        report.found = tally(&per_leaf);
 
+        // The scanners read the message before any engine does: what is
+        // known about credentials decides what the engine is shown.
         let seen = match self.scan(call.clock, call.content) {
             Ok(seen) => seen,
-            Err(cause) => return refuse(call, cause, None, report),
+            Err(cause) => {
+                return refuse(
+                    call,
+                    cause,
+                    Known::Found(presence_of(&per_leaf, Seen::default())),
+                    report,
+                );
+            }
         };
         report.scanner_saw = seen;
+        let credential = seen.secret || has_class(&per_leaf, Class::Secret);
 
-        let presence = Presence {
-            personal: seen.personal || has_class(&per_leaf, Class::Personal),
-            secret: seen.secret || has_class(&per_leaf, Class::Secret),
-        };
+        if plan.named_entity() && engine_may_be_asked(call.direction, credential) {
+            let asked = if credential {
+                self.credentials_out_of_sight(call, &leaves, &per_leaf)
+                    .and_then(|()| self.name_entities(&leaves, &mut per_leaf))
+            } else {
+                self.name_entities(&leaves, &mut per_leaf)
+            };
+            match asked {
+                Ok(()) => report.named_entity_ran = true,
+                Err(cause) => {
+                    return refuse(
+                        call,
+                        cause,
+                        Known::Found(presence_of(&per_leaf, seen)),
+                        report,
+                    );
+                }
+            }
+            report.found = tally(&per_leaf);
+        }
+        let presence = presence_of(&per_leaf, seen);
+        if count(&per_leaf) > self.limits.max_findings() {
+            return refuse(call, Cause::TooLarge, Known::Found(presence), report);
+        }
+
         let decision = decide(call.direction, &boundary, &call.route.setting, presence);
 
         if decision.blocks() {
@@ -489,13 +522,15 @@ impl Protector {
             } else {
                 Cause::PersonalData
             };
-            return refuse(call, cause, Some((decision, presence)), report);
+            return refuse(call, cause, Known::Decided(decision, presence), report);
         }
 
         let content = if decision.cuts() {
             match self.cut(call, decision, &leaves, &per_leaf, &mut report) {
                 Ok(content) => content,
-                Err(cause) => return refuse(call, cause, Some((decision, presence)), report),
+                Err(cause) => {
+                    return refuse(call, cause, Known::Decided(decision, presence), report);
+                }
             }
         } else {
             call.content.clone()
@@ -522,23 +557,49 @@ impl Protector {
             .map_err(|_| Cause::Uninspectable)
     }
 
+    /// The answer's credentials, out of the engine's sight: the content with
+    /// the credentials that were placed overwritten (the form the engine is
+    /// given), put to the scanners once more. The scanners read through
+    /// views the locator does not, so a credential that the locator did not
+    /// place can still be there; the answer is then refused now, before the
+    /// engine is asked, as it is refused after the cut.
+    fn credentials_out_of_sight(
+        &self,
+        call: &Call<'_>,
+        leaves: &[String],
+        per_leaf: &[Vec<Found>],
+    ) -> Result<(), Cause> {
+        let shown = self.rewrite(call.content, leaves, per_leaf, mask_credentials)?;
+        if self.scan(call.clock, &shown)?.secret {
+            return Err(Cause::ResidueAfterCut);
+        }
+        Ok(())
+    }
+
     /// Asks the engine for the names and addresses in all the text at once
-    /// and files each under the leaf it is in.
+    /// and files each under the leaf it is in. The engine is shown the text
+    /// with the credentials that were placed overwritten by `*` of the same
+    /// length, so that its spans are offsets in the text as it is.
     fn name_entities(&self, leaves: &[String], per_leaf: &mut [Vec<Found>]) -> Result<(), Cause> {
         let engine = self.engine.as_deref().ok_or(Cause::ProfileUnavailable)?;
         let mut joined = String::new();
+        let mut shown = String::new();
         let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(leaves.len());
         for (i, leaf) in leaves.iter().enumerate() {
             if i > 0 {
                 joined.push('\n');
+                shown.push('\n');
             }
             let start = joined.len();
             joined.push_str(leaf);
+            let found = per_leaf.get(i).map_or(&[][..], Vec::as_slice);
+            match mask_credentials(leaf, found).map_err(|_| Cause::Uninspectable)? {
+                Some(masked) => shown.push_str(&masked),
+                None => shown.push_str(leaf),
+            }
             offsets.push((start, joined.len()));
         }
-        let spans = engine
-            .find(&joined)
-            .map_err(|_| Cause::ProfileUnavailable)?;
+        let spans = engine.find(&shown).map_err(|_| Cause::ProfileUnavailable)?;
         if spans.len() > self.limits.max_findings() {
             return Err(Cause::TooLarge);
         }
@@ -546,6 +607,42 @@ impl Protector {
             file_entity(span, &joined, &offsets, per_leaf)?;
         }
         Ok(())
+    }
+
+    /// Walks `content` a second time, in the order of the first, and gives
+    /// `per_text` each piece of text with what was found in it; the text it
+    /// returns replaces the piece. The walk is refused if it does not meet
+    /// the same texts as the first, or if `per_text` cannot trust a span.
+    fn rewrite(
+        &self,
+        content: &Value,
+        leaves: &[String],
+        per_leaf: &[Vec<Found>],
+        mut per_text: impl FnMut(&str, &[Found]) -> Result<Option<String>, InvalidSpan>,
+    ) -> Result<Value, Cause> {
+        let mut index = 0usize;
+        let mut broken = false;
+        let rewritten = transform(content, &self.limits, &mut |_, _, text| {
+            let i = index;
+            index = index.saturating_add(1);
+            let (Some(leaf), Some(found)) = (leaves.get(i), per_leaf.get(i)) else {
+                broken = true;
+                return None;
+            };
+            if leaf != text {
+                broken = true;
+                return None;
+            }
+            per_text(text, found).unwrap_or_else(|InvalidSpan| {
+                broken = true;
+                None
+            })
+        })
+        .map_err(|_| Cause::TooLarge)?;
+        if broken || index != leaves.len() {
+            return Err(Cause::Uninspectable);
+        }
+        Ok(rewritten)
     }
 
     /// Cuts, then checks that nothing of the cut classes is left.
@@ -560,42 +657,42 @@ impl Protector {
         let personal = decision.personal() == Some(PersonalAction::Redact);
         let secret = decision.secret() == Some(SecretAction::Cut);
 
-        let mut index = 0usize;
-        let mut broken = false;
         let mut kinds: Vec<Kind> = Vec::new();
-        let cut = transform(call.content, &self.limits, &mut |_, text| {
-            let i = index;
-            index = index.saturating_add(1);
-            let (Some(leaf), Some(found)) = (leaves.get(i), per_leaf.get(i)) else {
-                broken = true;
-                return None;
-            };
-            if leaf != text {
-                broken = true;
-                return None;
+        let cut = self.rewrite(call.content, leaves, per_leaf, |text, found| {
+            let done = cut_text(text, found, personal, secret)?;
+            if done.kinds.is_empty() {
+                return Ok(None);
             }
-            match cut_text(text, found, personal, secret) {
-                Ok(done) if done.kinds.is_empty() => None,
-                Ok(done) => {
-                    kinds.extend(done.kinds);
-                    Some(done.text)
-                }
-                Err(_) => {
-                    broken = true;
-                    None
-                }
-            }
-        })
-        .map_err(|_| Cause::TooLarge)?;
-        if broken || index != leaves.len() {
-            return Err(Cause::Uninspectable);
-        }
+            kinds.extend(done.kinds);
+            Ok(Some(done.text))
+        })?;
         for kind in kinds {
             let slot = report.cut.entry(kind).or_insert(0);
             *slot = slot.saturating_add(1);
         }
 
-        self.check_cut(call.clock, &cut, personal, secret)?;
+        // A cut can leave a value of the other class where it was not seen
+        // before: text glued to the value that was cut (`jane@example.org`
+        // in front of a private key) can read as a value once what was
+        // glued to it is gone. So the check does not ask only for the
+        // classes that were found. It asks for every class that must not
+        // leave at this destination: a credential always, and personal data
+        // wherever personal data is cut or blocked.
+        let boundary = Boundary::of(call.destination);
+        let at_most = decide(
+            call.direction,
+            &boundary,
+            &call.route.setting,
+            Presence {
+                personal: true,
+                secret: true,
+            },
+        );
+        let personal_stays_in = !matches!(
+            at_most.personal(),
+            Some(PersonalAction::Redact | PersonalAction::Block)
+        );
+        self.check_cut(call.clock, &cut, !personal_stays_in, true)?;
         Ok(cut)
     }
 
@@ -619,20 +716,19 @@ impl Protector {
         if (personal && seen.personal) || (secret && seen.secret) {
             return Err(Cause::ResidueAfterCut);
         }
-        let mut after: Vec<String> = Vec::new();
-        transform(cut, &self.limits, &mut |_, text| {
-            after.push(text.to_owned());
+        let mut after: Vec<(Option<String>, String)> = Vec::new();
+        transform(cut, &self.limits, &mut |_, name, text| {
+            after.push((name.map(str::to_owned), text.to_owned()));
             None
         })
         .map_err(|_| Cause::TooLarge)?;
-        let left =
-            after
-                .iter()
-                .flat_map(|text| locate(text))
-                .any(|found| match found.kind.class() {
-                    Class::Personal => personal,
-                    Class::Secret => secret,
-                });
+        let left = after
+            .iter()
+            .flat_map(|(name, text)| locate_member(name.as_deref(), text))
+            .any(|found| match found.kind.class() {
+                Class::Personal => personal,
+                Class::Secret => secret,
+            });
         if left {
             return Err(Cause::ResidueAfterCut);
         }
@@ -672,6 +768,18 @@ fn file_entity(
         }
     }
     Ok(())
+}
+
+/// Whether the named-entity engine may be asked about a message. It may not
+/// be asked about a request that holds a credential: such a request is
+/// refused whatever else is in it ([`decide`] gives `Block` for every
+/// destination), and the engine runs wherever the deployment put it, which
+/// can be another service.
+const fn engine_may_be_asked(direction: Direction, credential: bool) -> bool {
+    match direction {
+        Direction::Request => !credential,
+        Direction::Response => true,
+    }
 }
 
 fn count(per_leaf: &[Vec<Found>]) -> usize {
@@ -714,22 +822,58 @@ fn reason_for(direction: Direction, cause: Cause) -> Reason {
     }
 }
 
-fn refuse(
-    call: &Call<'_>,
-    cause: Cause,
-    decided: Option<(Decision, Presence)>,
-    report: Report,
-) -> Outcome {
-    let (decision, presence) = match decided {
-        Some((decision, presence)) => (Some(decision), Some(presence)),
-        None => (None, None),
+/// What a refusal knows about the message it refuses.
+#[derive(Debug, Clone, Copy)]
+enum Known {
+    /// Nothing: the message was refused before anything was read in it.
+    Nothing,
+    /// What had been found when it was refused, before anything was decided.
+    Found(Presence),
+    /// What was found, and what was decided about it.
+    Decided(Decision, Presence),
+}
+
+/// What was found, as far as the decision is concerned: by the locator and
+/// the engine, and by the scanners.
+fn presence_of(per_leaf: &[Vec<Found>], seen: Seen) -> Presence {
+    Presence {
+        personal: seen.personal || has_class(per_leaf, Class::Personal),
+        secret: seen.secret || has_class(per_leaf, Class::Secret),
+    }
+}
+
+/// How many values of each kind were found.
+fn tally(per_leaf: &[Vec<Found>]) -> BTreeMap<Kind, u32> {
+    let mut found: BTreeMap<Kind, u32> = BTreeMap::new();
+    for f in per_leaf.iter().flatten() {
+        let slot = found.entry(f.kind).or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+    found
+}
+
+/// A refusal. Its taint and label are those of what had been found when the
+/// message was refused: a message refused because the engine was down, say,
+/// still held the card that the locator had found, and a tree that read it
+/// held the card (`DAT-014`). A message refused before anything was read in
+/// it raises nothing.
+fn refuse(call: &Call<'_>, cause: Cause, known: Known, report: Report) -> Outcome {
+    let (decision, presence) = match known {
+        Known::Nothing => (None, None),
+        Known::Found(presence) => (None, Some(presence)),
+        Known::Decided(decision, presence) => (Some(decision), Some(presence)),
+    };
+    let (taint, data_classes) = match (decision, presence) {
+        (Some(decision), _) => (decision.taint(), decision.data_classes()),
+        (None, Some(presence)) => (presence.taint(), presence.data_classes()),
+        (None, None) => (TaintFlags::CLEAN, Vec::new()),
     };
     Outcome::Refuse(Refusal {
         reason: reason_for(call.direction, cause),
         cause,
         decision,
-        taint: decision.map_or(TaintFlags::CLEAN, |d| d.taint()),
-        data_classes: decision.map(|d| d.data_classes()).unwrap_or_default(),
+        taint,
+        data_classes,
         report,
         page: presence.and_then(|p| page_for(call, p)),
     })
@@ -741,6 +885,7 @@ mod tests {
 
     use super::*;
     use crate::destination::Target;
+    use crate::locate::locate;
     use crate::setting::Edition;
 
     #[test]

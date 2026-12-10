@@ -42,16 +42,29 @@
 //!    therefore not passed on.
 //! 2. **Every failure is a refusal.** Content over a limit, an engine that
 //!    gives no answer, a span that cannot be trusted, a scanner that errs:
-//!    each ends in [`protect::Outcome::Refuse`]. The only way to get content
-//!    out is [`protect::Outcome::Forward`].
+//!    each ends in [`protect::Outcome::Refuse`]. The only way to get
+//!    *checked* content out is [`protect::Outcome::Forward`], from
+//!    [`protect::Protector::protect_request`] or
+//!    [`protect::Protector::protect_answer`]. The functions the pipeline is
+//!    built from ([`cut::cut_text`], [`decide::decide`], [`locate::locate`],
+//!    [`profile::plan_profiles`], [`destination::Boundary::of`]) are public
+//!    so that each can be tested and read alone; a caller that uses them
+//!    directly does not get the check after the cut, and
+//!    [`protect::Forward::into_content`] hands out owned content, which is
+//!    the caller's to send and no longer something this crate watches.
 //! 3. **No value, no digest of a value, no length of a value in anything
 //!    that is returned or printed.** A placeholder depends on the kind of
 //!    value and on nothing else; a report holds counts; no `Debug` output
 //!    holds content.
 //! 4. **No input or output of its own.** No network, file, process, clock or
-//!    environment. A credential that is found is never used for anything
+//!    environment is used by this crate. The one hook is the named-entity
+//!    engine, which is the caller's code: it is shown text that this crate
+//!    has decided it may see (never a credential, see below), and nothing
+//!    stops that code from doing I/O. Keep it local to the deployment,
+//!    because the text it is shown holds the personal data that is on its way
+//!    to be cut. A credential that is found is never used for anything
 //!    (`DAT-039`): the only things done with its bytes are comparing them
-//!    against rules and replacing them.
+//!    against rules, replacing them and overwriting them.
 //! 5. **Restrict only.** The taint a message raises is returned, never
 //!    cleared; no setting weakens a rule of the specification's tables.
 //!
@@ -69,6 +82,15 @@
 //!   here: a credential in a request is blocked for every destination, so
 //!   the scope of the phrase does not narrow the rule. The status code of a
 //!   block is the caller's: this crate returns a [`tatarus_core::Reason`].
+//! - **`DAT-Q5`, a second part: where the profile runs by default.** `DAT-009`
+//!   and `DAT-010` are read literally: by default the named-entity profile
+//!   runs toward external destinations and for memory writes. An unapproved
+//!   model route, a tier 2 or 3 destination reached through an internal
+//!   tool, and an unapproved tool do not get it unless the route's setting
+//!   is `On`; the pattern profile runs everywhere. A name sent to one of
+//!   those therefore goes on, redacted only if the pattern profile finds it.
+//!   `DAT-015` lists those crossings for the action, and reading it as a
+//!   reason to run the profile there too is the maintainer's to decide.
 //! - **A credential bound for an internal tool in an approved domain.**
 //!   `DAT-034` lists "an external destination, a model provider or a memory
 //!   store"; `PRIN-115` says content in which a secret is detected "is
@@ -76,11 +98,28 @@
 //!   it too. The cost is a request that really does carry a credential to an
 //!   internal tool; the specification's design keeps credentials with a
 //!   broker that attaches them at the tool, so such a request is itself the
-//!   thing to look at.
+//!   thing to look at. `DAT-Q6` leaves the internal-tool case unspecified, so
+//!   this is a reading and not a quotation.
 //! - **A memory write.** `DAT-017` is read without the exception the memory
 //!   section allows ("a route may store the original instead"): that option
 //!   belongs to the memory guard, which must check the store's domain first
-//!   and does not exist yet.
+//!   and does not exist yet. The specification's prose on memory (about
+//!   "store the original instead") is therefore not offered here.
+//! - **Exhaustive enums.** The enums that a caller matches on
+//!   ([`protect::Cause`], [`destination::Target`], [`setting::Setting`]'s
+//!   actions) are not `#[non_exhaustive]`, on purpose: a new cause or target
+//!   should be a compile error in the caller, not an arm the caller never
+//!   wrote falling through to a default. The crate is not yet a published
+//!   interface, and `tatarus_core::Reason`, which is what leaves the process,
+//!   is `#[non_exhaustive]`.
+//! - **A named-entity engine and a credential.** A request in which a
+//!   credential is found is refused for it and the engine is not asked. An
+//!   answer is shown to the engine with each credential overwritten by `*`
+//!   bytes of the same length, so that the engine never holds one and the
+//!   spans it returns still fit the text; if a scanner sees a credential the
+//!   locator cannot place, the answer is refused without the engine being
+//!   asked. The check after the cut is made on content the engine's spans
+//!   were applied to, as for any other value.
 //!
 //! # What this crate does not do
 //!
@@ -123,6 +162,36 @@
 //!   bare `token` is not one of them: it names cursors as often as
 //!   credentials.
 //!
+//! - An unquoted value after `name=` is cut to the next space or quote, past
+//!   `;`, `,` and `&` and the like, unless what follows one of them is a
+//!   setting of its own (`;Encrypt=true`). Passwords hold delimiters, and a
+//!   cut that stopped at the first left the rest of the password.
+//! - In a JSON object the name and the value are two strings. A member whose
+//!   name ends in a secret word, or whose name is the value of a `name`,
+//!   `key`, `variable`, `var` or `field` member beside a `value` or `val`
+//!   one, is read as `name = value`; an array inherits the name of the member
+//!   that holds it. A name and a value that are further apart than that (in
+//!   two members that are not siblings, or two array items) are not paired.
+//! - A distinctive vendor prefix, an `AKIA` key, a JWT or the word `Bearer`
+//!   is found with a character glued in front of it (or behind it), and what
+//!   is glued is left. A short generic prefix (`sk-`) keeps its boundary,
+//!   because it ends ordinary words. The price is an identifier that holds
+//!   `AKIA` and sixteen more upper-case letters or digits being read as a key.
+//! - An address is cut together with the specials of RFC 5322 that precede its
+//!   `@` (`=`, `&`, `'`, ...), and with letters of any script that follow the
+//!   top-level domain; it is cut without a `/` path in front of it, a
+//!   leading quote or what follows a digit, a hyphen or punctuation.
+//! - Not closed, from the independent review: separators that neither the
+//!   locator nor the scanners of `tatarus-inspection` read inside a card or
+//!   an IBAN (U+1680, U+2028, U+2029, some unassigned code points) pass the
+//!   value whole, and so does a card split across array items or members,
+//!   so the fix for the second is the scanners' normalisation and a cross-leaf
+//!   join; a run of 20 or more JSON numbers separated by commas reads as a
+//!   card to the scanners and is refused at a boundary, because the locator
+//!   cannot cut separate numbers as one; a named-entity engine that returns
+//!   very many wide spans costs a push per span per text it covers before the
+//!   findings limit is checked.
+//!
 //! Where a rule and a scanner read the same text differently, the result is a
 //! refusal or more cut than needed, and never a value passed on:
 //!
@@ -135,13 +204,25 @@
 //!   passes the mod-97 check by chance is cut as an IBAN.
 //! - A value that a scanner sees and the locator cannot place (a card number
 //!   with a zero-width character inside it) refuses the message.
+//! - `Destination`'s fields are public, so a caller can write
+//!   `domain_approved: true` for a destination it has not checked. The
+//!   facts are the Registry's and the routing matrix's to supply; build the
+//!   value from one verified lookup and nowhere else.
+//! - A fact the library cannot make up for: a name in text that goes to an
+//!   unapproved model route is not looked for by default (above), and a
+//!   number that is not a card (an IBAN or an identifier written as a JSON
+//!   number) is not placed.
 //!
-//! A route whose named-entity setting is left at its default, toward an
-//! external destination or a memory write, refuses every message while no
-//! engine is supplied: `Off` is how a deployment says it has none. An
-//! unapproved model route or tool is a boundary for the action and not an
-//! external destination, so the default profile plan does not run the
-//! named-entity profile there.
+//! A route whose named-entity setting is left at its default (what
+//! [`profile::NamedEntitySetting::Default`] and `Route::new` give), toward
+//! an external destination or a memory write, refuses every message while no
+//! engine is supplied. `Off` is how a deployment says it has none, and the
+//! price of saying so is that names and addresses are then not looked for on
+//! the crossings: the report says so (`report().plan().named_entity()` and
+//! `named_entity_ran()`), and the pattern profile still runs. An unapproved
+//! model route or tool is a boundary for the action and not an external
+//! destination, so the default profile plan does not run the named-entity
+//! profile there.
 
 pub mod cut;
 pub mod decide;

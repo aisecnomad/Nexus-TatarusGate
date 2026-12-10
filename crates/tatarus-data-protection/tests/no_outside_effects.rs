@@ -29,15 +29,43 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The source with comments removed, so that documentation that says what the
 /// crate does not do is not read as code that does it.
+///
+/// A `//` inside a string literal is not a comment: the `://` of a URL must
+/// not hide the rest of its line. The reading of strings is per line and
+/// knows plain strings and escapes; a character literal that holds a quote,
+/// or a string that runs over several lines, can mislead it, and then it
+/// keeps text it should drop (a comment is read as code, which fails the
+/// check loudly) and does not drop text it should keep.
 fn code_of(source: &str) -> String {
     source
         .lines()
-        .map(|line| match line.find("//") {
-            Some(at) => &line[..at],
-            None => line,
-        })
+        .map(without_line_comment)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn without_line_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut previous = '\0';
+    for (at, c) in line.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == '/' && previous == '/' {
+            // `at` is the second slash; the comment starts at the first.
+            return line.get(..at.saturating_sub(1)).unwrap_or(line);
+        }
+        previous = c;
+    }
+    line
 }
 
 /// What source text has to hold for the crate to read a file, open a socket,
@@ -106,6 +134,58 @@ fn the_check_does_see_what_it_looks_for() {
         let comment = format!("// {needle} is not used here");
         assert!(!code_of(&comment).contains(needle), "{needle}");
     }
+}
+
+#[test]
+fn a_pair_of_slashes_in_a_string_does_not_hide_the_rest_of_the_line() {
+    // A URL in a string, then a use of the network on the same line.
+    let hidden = r#"let u = "http://x"; let s = std::net::TcpStream::connect("a:1");"#;
+    assert!(code_of(hidden).contains("std::net"));
+    // An escaped quote does not end the string.
+    let escaped = r#"let u = "a\"//b"; std::fs::read("x");"#;
+    assert!(code_of(escaped).contains("std::fs"));
+    // A comment after a string is still a comment.
+    let commented = r#"let u = "http://x"; // std::net is not used"#;
+    assert!(!code_of(commented).contains("std::net"));
+    assert!(code_of(commented).contains("http://x"));
+    // And a line that is only a comment is gone.
+    assert_eq!(code_of("    // std::fs"), "    ");
+}
+
+#[test]
+fn the_standard_library_is_imported_one_path_at_a_time() {
+    // `use std::{fs}` names no `std::fs`, so the needles above would not see
+    // it. The crate has one path to a `use`, and this keeps it so.
+    let mut files = Vec::new();
+    rust_files(&crate_dir().join("src"), &mut files);
+    for file in files {
+        let code = code_of(&fs::read_to_string(&file).unwrap());
+        for group in ["std::{", "core::{", "alloc::{", "std::\n"] {
+            assert!(
+                !starts_a_path(&code, group),
+                "{} imports a group from the standard library ({group:?})",
+                file.strip_prefix(crate_dir()).unwrap().display()
+            );
+        }
+    }
+}
+
+/// Whether `group` (`std::{`, say) occurs in `code` as the start of a path.
+/// `tatarus_core::{` is another crate: the path has to start at the name.
+fn starts_a_path(code: &str, group: &str) -> bool {
+    code.match_indices(group).any(|(at, _)| {
+        !code
+            .get(..at)
+            .and_then(|before| before.chars().next_back())
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+#[test]
+fn a_group_import_from_the_standard_library_is_seen_and_one_from_another_crate_is_not() {
+    assert!(starts_a_path("use std::{fs, io};", "std::{"));
+    assert!(starts_a_path("pub use ::core::{fmt};", "core::{"));
+    assert!(!starts_a_path("use tatarus_core::{Clock};", "core::{"));
 }
 
 /// The names in `[dependencies]` or `[dev-dependencies]` of this crate.

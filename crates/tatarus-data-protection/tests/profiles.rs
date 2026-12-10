@@ -23,9 +23,10 @@ use tatarus_data_protection::profile::{
 };
 use tatarus_data_protection::protect::{AnswerKind, Cause, Protector, Route};
 use tatarus_data_protection::setting::{Edition, PersonalAction, Setting};
+use tatarus_inspection::DataClass;
 
 use crate::common::{
-    NameFinder, backend, card, clock, core_route, crossings, default_route, destination,
+    NameFinder, backend, card, clock, cloud_key, core_route, crossings, default_route, destination,
     every_destination, external_model, forwarded, in_clear, inside, internal_model, internal_tool,
     protector, refused, tier,
 };
@@ -498,4 +499,237 @@ fn the_engine_is_given_the_text_of_the_message_and_nothing_about_where_it_goes()
     assert!(at("body") < at("one") && at("one") < at("two"));
     assert!(at("to") < at("x"));
     assert!(at("n") < at("7"));
+}
+
+// ---- A credential is not handed to the engine ---------------------------
+//
+// The engine runs wherever the deployment put it, which can be another
+// service. A request that holds a credential is refused whatever else is in
+// it, so the engine is not asked about it; an answer's credential is cut
+// after the engine has run, so the engine is shown the answer with the
+// credentials that were placed overwritten.
+
+/// A name and a credential, in one string, and something else.
+fn message_with_a_credential() -> Value {
+    json!({
+        "note": format!("Ask {NAME} to call back, key {}", cloud_key()),
+        "other": "text",
+    })
+}
+
+/// An engine that finds the name wherever it occurs in the text it is given,
+/// and records that text.
+#[derive(Debug, Clone, Default)]
+struct RecordingFinder(Arc<Mutex<Vec<String>>>);
+
+impl NamedEntityProfile for RecordingFinder {
+    fn find(&self, text: &str) -> Result<Vec<EntitySpan>, ProfileUnavailable> {
+        self.0.lock().unwrap().push(text.to_owned());
+        Ok(text
+            .match_indices(NAME)
+            .map(|(start, found)| EntitySpan {
+                start,
+                end: start.saturating_add(found.len()),
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn a_request_with_a_credential_is_refused_for_it_and_the_engine_is_never_asked() {
+    for setting in [NamedEntitySetting::Default, NamedEntitySetting::On] {
+        for (name, target) in crossings() {
+            let recording = Recording::default();
+            let asking = protector().with_named_entity_engine(Box::new(recording.clone()));
+            let refusal = refused(asking.protect_request(
+                &clock(),
+                &route(Edition::Core, setting),
+                &target,
+                &message_with_a_credential(),
+            ));
+            assert_eq!(refusal.cause, Cause::Credential, "{name} {setting:?}");
+            assert_eq!(
+                refusal.reason,
+                Reason::InspectionBlocked,
+                "{name} {setting:?}"
+            );
+            assert!(
+                recording.0.lock().unwrap().is_empty(),
+                "{name} {setting:?}: the engine was handed the request"
+            );
+            // Where policy asks for the profile, the report says that it was
+            // asked for and did not run.
+            if setting == NamedEntitySetting::On {
+                assert!(refusal.report.plan().named_entity(), "{name} {setting:?}");
+            }
+            assert!(!refusal.report.named_entity_ran(), "{name} {setting:?}");
+            // What was found before the refusal is what the refusal says.
+            assert!(refusal.taint.sensitive_data, "{name} {setting:?}");
+            assert_eq!(
+                refusal.data_classes,
+                [DataClass::Secret],
+                "{name} {setting:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn without_an_engine_a_request_with_a_credential_is_refused_for_the_credential_not_as_an_outage() {
+    // The caller of a refused request with a credential must not be told
+    // that a dependency is down and be invited to try again.
+    for (name, target) in every_destination() {
+        let refusal = refused(protector().protect_request(
+            &clock(),
+            &default_route(Edition::Core),
+            &target,
+            &message_with_a_credential(),
+        ));
+        assert_eq!(refusal.cause, Cause::Credential, "{name}");
+        assert_eq!(refusal.reason, Reason::InspectionBlocked, "{name}");
+    }
+}
+
+#[test]
+fn an_answer_is_shown_to_the_engine_with_its_credentials_overwritten() {
+    let key = cloud_key();
+    let finder = RecordingFinder::default();
+    let asking = protector().with_named_entity_engine(Box::new(finder.clone()));
+    let forward = forwarded(asking.protect_answer(
+        &clock(),
+        &default_route(Edition::Core),
+        &external_model(),
+        &message_with_a_credential(),
+        &backend("crm", Some("owner")),
+        AnswerKind::ToolResult,
+    ));
+
+    let seen = finder.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let shown = &seen[0];
+    // The credential is not in what the engine was given; the name is; and
+    // what stands in the credential's place is as long as it was.
+    assert!(!shown.contains(&key[1..]), "{shown:?}");
+    assert!(shown.contains(NAME));
+    assert_eq!(shown.matches('*').count(), key.len());
+
+    // The engine's spans were offsets in the text it was shown. They are the
+    // same offsets in the text as it is, so the name is cut where it was,
+    // although a credential comes after it in the same string.
+    assert_eq!(
+        forward.content()["note"],
+        "Ask [redacted:named_entity] to call back, key [removed:credential]"
+    );
+    assert!(forward.report().named_entity_ran());
+    assert!(forward.page().is_some());
+}
+
+#[test]
+fn an_answer_with_a_credential_in_front_of_a_name_has_the_name_cut_where_it_is() {
+    // The other way round: the credential comes first, so a name after it
+    // sits at an offset that a shorter stand-in for the credential would move.
+    let finder = RecordingFinder::default();
+    let asking = protector().with_named_entity_engine(Box::new(finder.clone()));
+    let sent = json!({ "note": format!("key {} then {NAME} and {NAME}", cloud_key()) });
+    let forward = forwarded(asking.protect_answer(
+        &clock(),
+        &default_route(Edition::Core),
+        &external_model(),
+        &sent,
+        &backend("crm", Some("owner")),
+        AnswerKind::ToolResult,
+    ));
+    assert_eq!(
+        forward.content()["note"],
+        "key [removed:credential] then [redacted:named_entity] and [redacted:named_entity]"
+    );
+    assert_eq!(
+        forward.report().cut().get(&Kind::NamedEntity).copied(),
+        Some(2)
+    );
+}
+
+#[test]
+fn an_answer_with_a_credential_the_locator_cannot_place_is_refused_before_the_engine_is_asked() {
+    // A key with a zero-width space inside it: the scanners read through it
+    // and the locator does not place it, so it cannot be overwritten. The
+    // answer is refused at once, as it would be after the cut, and the
+    // engine is never given the credential.
+    let hidden = format!("A\u{200B}{}", &cloud_key()[1..]);
+    let finder = RecordingFinder::default();
+    let asking = protector().with_named_entity_engine(Box::new(finder.clone()));
+    let refusal = refused(asking.protect_answer(
+        &clock(),
+        &default_route(Edition::Core),
+        &external_model(),
+        &json!({ "note": format!("Ask {NAME}, key {hidden}") }),
+        &backend("crm", Some("owner")),
+        AnswerKind::ToolResult,
+    ));
+    assert_eq!(refusal.cause, Cause::ResidueAfterCut);
+    assert_eq!(refusal.reason, Reason::ResponseWithheld);
+    assert!(refusal.page.is_some());
+    assert!(refusal.taint.sensitive_data);
+    assert!(finder.0.lock().unwrap().is_empty(), "the engine was asked");
+}
+
+#[test]
+fn a_credential_that_the_locator_placed_but_not_all_of_it_is_not_enough_to_ask_the_engine() {
+    // One credential is placed and overwritten; a second, with a zero-width
+    // space in it, is not. The scanners still see the second after the first
+    // is overwritten, so the engine is not asked.
+    let hidden = format!("A\u{200B}{}", &cloud_key()[1..]);
+    let finder = RecordingFinder::default();
+    let asking = protector().with_named_entity_engine(Box::new(finder.clone()));
+    let refusal = refused(asking.protect_answer(
+        &clock(),
+        &default_route(Edition::Core),
+        &external_model(),
+        &json!({ "a": format!("one {} {NAME}", cloud_key()), "b": format!("two {hidden}") }),
+        &backend("crm", Some("owner")),
+        AnswerKind::ToolResult,
+    ));
+    assert_eq!(refusal.cause, Cause::ResidueAfterCut);
+    assert!(finder.0.lock().unwrap().is_empty(), "the engine was asked");
+}
+
+// ---- A refusal says what had been found when it was made ---------------
+
+#[test]
+fn a_message_refused_after_its_card_was_found_still_raises_the_taint_of_a_card() {
+    // The engine is down: no decision was made. The tree that read the
+    // message held the card, so the refusal says so (`DAT-014`).
+    struct Down;
+    impl NamedEntityProfile for Down {
+        fn find(&self, _: &str) -> Result<Vec<EntitySpan>, ProfileUnavailable> {
+            Err(ProfileUnavailable)
+        }
+    }
+    let down = protector().with_named_entity_engine(Box::new(Down));
+    for bare in [protector(), down] {
+        let refusal = refused(bare.protect_request(
+            &clock(),
+            &default_route(Edition::Core),
+            &crossings().remove(0).1,
+            &message(),
+        ));
+        assert_eq!(refusal.cause, Cause::ProfileUnavailable);
+        assert!(refusal.decision.is_none());
+        assert!(refusal.taint.sensitive_data);
+        assert_eq!(refusal.data_classes, [DataClass::PersonalData]);
+    }
+}
+
+#[test]
+fn a_message_refused_before_anything_was_read_in_it_raises_nothing() {
+    let limits = Limits::new(64, 4, 100, 10).unwrap();
+    let refusal = refused(protector().with_limits(limits).protect_request(
+        &clock(),
+        &default_route(Edition::Core),
+        &crossings().remove(0).1,
+        &json!({ "t": "x".repeat(200), "card": card() }),
+    ));
+    assert_eq!(refusal.cause, Cause::TooLarge);
+    assert!(!refusal.taint.sensitive_data);
+    assert!(refusal.data_classes.is_empty());
 }
