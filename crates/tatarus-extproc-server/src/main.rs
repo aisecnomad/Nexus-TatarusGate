@@ -30,6 +30,12 @@
 //! [`IDENTITY_RELOAD_INTERVAL`], and is held to the SPIFFE ID it started
 //! with.
 //!
+//! What the server and its libraries log at `INFO` or above goes to stderr,
+//! one line an event, with every value from a peer quoted and escaped (see
+//! [`tatarus_extproc_server::log`]): the reason behind a refusal, and a
+//! filter configured in a way the server cannot use. The process's own
+//! start, reload and feed messages are plain lines beside them.
+//!
 //! Release 1a limits, stated:
 //!
 //! - The Token Service client is not built: every call that reaches the
@@ -195,6 +201,11 @@ struct ServeArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // First, so that what the server and its libraries log from here on
+    // reaches standard error: a refusal's reason, a misconfigured filter.
+    if let Err(error) = tatarus_extproc_server::log::install() {
+        eprintln!("tatarus-extproc-server: no log: {error}");
+    }
     match Args::parse().command {
         Command::Serve(args) => run(*args).await,
     }

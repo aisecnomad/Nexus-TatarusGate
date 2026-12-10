@@ -56,6 +56,7 @@ pub mod feed;
 pub mod files;
 pub mod gateway;
 pub mod grpc;
+pub mod log;
 pub mod path;
 pub mod peer;
 pub mod pending;

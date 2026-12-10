@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::deployment::{World, domain, egress_thumbprint, issuer, token_service_id};
-use common::envoy::{check_request, connect, envoy};
+use common::envoy::{check_request, check_request_as_map, connect, envoy};
 use common::{DOMAIN, engine, spiffe};
 use rustix::process::{Pid, Signal, kill_process};
 use tatarus_canon::canonical_bytes_of;
@@ -447,6 +447,51 @@ async fn the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm() {
     let (succeeded, said) = node.exit();
     assert!(succeeded, "{said}");
     assert!(said.contains("stopped"), "{said}");
+}
+
+/// What the server and its libraries log reaches standard error, one line
+/// an event: a `Check` in the map form is refused, and the binary says why.
+/// The bearer token the request carried is on no line it writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_binary_logs_why_it_refused_a_check_but_not_its_credential() {
+    let token = "tatarus-test-bearer-5f0c1d2e3a4b";
+    let bearer = format!("Bearer {token}");
+    let files = Files::new();
+    let authority = serve_authority(&files.ca).await;
+    let mut node = Running::start(files.serve(&authority.address.to_string()));
+    let address = served_address(&node.wait_for("serving on "));
+    let mut envoy_client = connect(
+        address,
+        source(&files.ca, &envoy(), Some(&pod())),
+        &engine(),
+    )
+    .await
+    .unwrap();
+    let answer = envoy_client
+        .try_check(&check_request_as_map(
+            None,
+            None,
+            &[("authorization", bearer.as_str())],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(answer.status, i32::from(Code::OK.value()));
+    let Some(tatarus_extproc_server::proto::HttpResponse::DeniedResponse(denied)) =
+        answer.message.and_then(|m| m.http_response)
+    else {
+        panic!("not denied");
+    };
+    assert_eq!(denied.status.map(|s| s.code), Some(403));
+    let line = node.wait_for("encode_raw_headers");
+    assert!(line.starts_with("ts="), "{line}");
+    assert!(
+        line.contains(" level=ERROR target=tatarus_extproc_server::service message=\""),
+        "{line}"
+    );
+    node.signal(Signal::TERM);
+    let (succeeded, said) = node.exit();
+    assert!(succeeded, "{said}");
+    assert!(!said.contains(token), "{said}");
 }
 
 #[test]
