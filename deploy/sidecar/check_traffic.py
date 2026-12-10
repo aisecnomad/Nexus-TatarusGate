@@ -52,6 +52,7 @@ def rehearse(kubeconfig: str, context: str) -> None:
 
     for namespace in (EGRESS, CONTROL):
         run("create", "namespace", namespace)
+        run("wait", "-n", namespace, "--for=create", "serviceaccount/default", "--timeout=45s")
 
     def pod(namespace, name, label, server=False):
         container = {
@@ -71,33 +72,42 @@ def rehearse(kubeconfig: str, context: str) -> None:
                          "containers": [container]}}
         run("create", "-f", "-", body=json.dumps(spec))
 
-    # A control pod proves every candidate destination and port actually listens.
-    pod(EGRESS, "permitted", "tatarus-egress", True)
-    pod(EGRESS, "wrong-label", "other", True)
-    pod(CONTROL, "wrong-namespace", "tatarus-egress", True)
+    responders = [(EGRESS, "permitted", "tatarus-egress"),
+                  (EGRESS, "wrong-label", "other"),
+                  (CONTROL, "wrong-namespace", "tatarus-egress")]
+    for namespace, name, label in responders:
+        pod(namespace, name, label, server=True)
+        service = {"apiVersion": "v1", "kind": "Service",
+                   "metadata": {"namespace": namespace, "name": name},
+                   "spec": {"selector": {"app.kubernetes.io/name": label},
+                            "ports": [{"name": f"p{port}", "port": port} for port in (8443, 8444)]}}
+        run("create", "-f", "-", body=json.dumps(service))
     pod(CONTROL, "control", "probe")
     pod(PILOT, "agent", "probe")
     for namespace in (EGRESS, CONTROL, PILOT):
         run("wait", "-n", namespace, "--for=condition=Ready", "pod", "--all", "--timeout=150s")
 
-    def address(namespace, name):
-        value = run("get", "pod", "-n", namespace, name, "-o", "jsonpath={.status.podIP}")
+    def address(resource, field, namespace, name):
+        value = run("get", resource, "-n", namespace, name, "-o", f"jsonpath={{{field}}}")
         return str(ipaddress.IPv4Address(value))
 
     def probe(namespace, source, host, port, expected):
         run("exec", "-n", namespace, source, "--", "python", "-I", "-c", CLIENT, host, str(port), expected)
 
-    allowed = address(EGRESS, "permitted")
-    checks = [(allowed, 8443, "allow"), (allowed, 8444, "deny"),
-              (address(EGRESS, "wrong-label"), 8443, "deny"),
-              (address(CONTROL, "wrong-namespace"), 8443, "deny")]
-    for host, port, expected in checks:
-        probe(CONTROL, "control", host, port, "allow")
-        probe(PILOT, "agent", host, port, expected)
-        probe(CONTROL, "control", host, port, "allow")
+    for resource, field in (("pod", ".status.podIP"), ("service", ".spec.clusterIP")):
+        allowed, wrong_label, wrong_namespace = (
+            address(resource, field, ns, name) for ns, name, _ in responders
+        )
+        for host, port, expected in ((allowed, 8443, "allow"), (allowed, 8444, "deny"),
+                                     (wrong_label, 8443, "deny"), (wrong_namespace, 8443, "deny")):
+            # Prove the same address and port is reachable on either side of each check.
+            probe(CONTROL, "control", host, port, "allow")
+            probe(PILOT, "agent", host, port, expected)
+            probe(CONTROL, "control", host, port, "allow")
     kindnet = json.loads(run("get", "-n", "kube-system", "daemonset", "kindnet", "-o", "json"))
     print(json.dumps({"cluster": context, "cni_images": [c["image"] for c in kindnet["spec"]["template"]["spec"]["containers"]],
-                      "allowed": 1, "denied": 3, "control_connections": 8, "address_family": "IPv4"}))
+                      "allowed": 2, "denied": 6, "control_connections": 16, "address_family": "IPv4",
+                      "destinations": ["podIP", "clusterIP"]}))
 
 
 if __name__ == "__main__":

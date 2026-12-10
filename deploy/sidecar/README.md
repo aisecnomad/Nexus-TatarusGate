@@ -6,6 +6,9 @@ to the enforcement-point pods in the administrator-owned `tatarus-egress`
 namespace. The namespace and pod selectors are in the same peer. DNS has no
 egress exception, so provision the enforcement-point address explicitly.
 Identify and authorize the destination by mTLS at the application layer.
+Kubernetes permits traffic to a pod's local node even when a NetworkPolicy
+isolates the pod. Node-local listeners and metadata endpoints require controls
+and verification on the target platform.
 
 Install into a fresh, empty pilot namespace. Keep workload creation disabled
 until both creates succeed and the CNI has demonstrated packet enforcement.
@@ -24,11 +27,13 @@ unrestricted pod egress.
 
 The admission rehearsal runs on a fresh kind cluster. It checks a permitted
 pod and five refused configurations through the API server, confirms the stored
-policy, and checks that the dry runs created zero pods. The traffic rehearsal then uses disposable non-root pods and the cluster's
-kindnet CNI. It compares eight control connections with one permitted connection
-and three denied connections from the pilot (wrong port, pod label or namespace).
-It records the CNI image and exercises IPv4 pod IPs. Service VIPs, IPv6 and
-production CNI configurations need their own evidence. Also record
+policy, and checks that the dry runs created zero pods. The traffic rehearsal
+uses disposable non-root pods and the cluster's kindnet CNI. It tests both
+IPv4 pod addresses and Service cluster IPs. For each it checks one permitted
+connection and three denials (wrong port, pod label or namespace). A control
+pod connects to the same destination before and after each test. The job logs
+the CNI image. IPv6 and production CNI configurations need their own evidence.
+Also record
 destination mTLS checks, sidecar-only identity and sockets, separate OS users,
 redirection before startup, and traffic observed at the enforcement point.
 Until that evidence exists the sidecar remains cooperative.
