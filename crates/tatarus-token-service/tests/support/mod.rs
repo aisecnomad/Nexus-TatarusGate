@@ -8,7 +8,6 @@
     dead_code
 )]
 
-pub(crate) mod approval;
 pub(crate) mod wal;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -198,6 +197,7 @@ impl Phase1World {
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
             cumulative_limits: BTreeMap::new(),
             high_impact_tools: BTreeSet::new(),
+            destructive_scopes: BTreeSet::new(),
         };
 
         let ledger_mcp = MinimalBackendEntry {
@@ -209,6 +209,7 @@ impl Phase1World {
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
             cumulative_limits: BTreeMap::new(),
             high_impact_tools: BTreeSet::new(),
+            destructive_scopes: BTreeSet::new(),
         };
 
         let specialist_agent = MinimalAgentEntry {

@@ -144,6 +144,8 @@ struct World {
     registry: BTreeMap<ResourceUri, (Workload, Target)>,
     taint: TaintView,
     revoked: bool,
+    /// The approval the Token Service verified for the call, if any.
+    approval: Option<Sha256Digest>,
 }
 
 /// One Registry row: resource, namespace, service account (also the entry's
@@ -270,6 +272,7 @@ impl World {
             registry,
             taint: TaintView::Known(TaintFlags::CLEAN),
             revoked: false,
+            approval: None,
         }
     }
 
@@ -350,32 +353,6 @@ impl World {
         request: &ExchangeRequest,
         now: UnixMillis,
     ) -> Result<Minted, ExchangeError> {
-        self.run_under(caller, parent, lineage, request, None, now)
-    }
-
-    /// Runs one exchange under the approval whose digest is `approval`, as the
-    /// Token Service does once it has redeemed the ticket for the call.
-    fn run_approved(
-        &self,
-        caller: &Caller,
-        parent: &DelegationClaims,
-        request: &ExchangeRequest,
-        approval: Sha256Digest,
-        now: UnixMillis,
-    ) -> Result<Minted, ExchangeError> {
-        let lineage = Lineage::root(parent).unwrap();
-        self.run_under(caller, parent, &lineage, request, Some(approval), now)
-    }
-
-    fn run_under(
-        &self,
-        caller: &Caller,
-        parent: &DelegationClaims,
-        lineage: &Lineage,
-        request: &ExchangeRequest,
-        approval: Option<Sha256Digest>,
-        now: UnixMillis,
-    ) -> Result<Minted, ExchangeError> {
         let target = match request.resources.as_slice() {
             [one] => ResourceUri::parse(one)
                 .ok()
@@ -394,7 +371,7 @@ impl World {
             lineage,
             taint: self.taint,
             revoked: self.revoked,
-            approval,
+            approval: self.approval,
         };
         exchange(&verified(parent), request, &ctx, now)
     }
@@ -1485,48 +1462,7 @@ fn the_lineage_record_must_be_the_parents() {
 }
 
 // ---------------------------------------------------------------------------
-// Rule 11: approvals are checked at the mint. A destructive scope is minted
-// only under one, and the token then carries its digest.
-
-#[test]
-fn a_destructive_scope_is_minted_under_an_approval_and_the_token_carries_it() {
-    let world = World::new();
-    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
-    let h = Sha256Digest::from_bytes([0xA7; 32]);
-    let minted = world
-        .run_approved(
-            &coordinator,
-            &world.root(),
-            &ask(ERP, "ledger:read ledger:delete"),
-            h,
-            NOW,
-        )
-        .unwrap();
-    assert_eq!(minted.claims.approval, Some(h));
-    assert!(
-        minted
-            .claims
-            .scope
-            .contains_any(&world.target(ERP).destructive)
-    );
-
-    // The same approval does not lift the other rules: the scope is still
-    // held to the caller's ceiling, and a wider one is refused as before.
-    let error = refused(world.run_approved(
-        &coordinator,
-        &world.root(),
-        &ask(ERP, "ledger:read ledger:delete ledger:admin"),
-        h,
-        NOW,
-    ));
-    assert_eq!(error, ExchangeError::ScopeTooWide);
-
-    // A mint under no approval carries none in its claims.
-    let plain = world
-        .run(&coordinator, &world.root(), &ask(ERP, "ledger:read"), NOW)
-        .unwrap();
-    assert_eq!(plain.claims.approval, None);
-}
+// Rule 11: approvals are checked at the mint. None can be attached yet.
 
 #[test]
 fn a_destructive_scope_needs_an_approval() {
@@ -1548,6 +1484,67 @@ fn a_destructive_scope_needs_an_approval() {
             )
             .is_ok()
     );
+}
+
+#[test]
+fn an_approval_the_service_verified_is_carried_and_admits_the_destructive_scope() {
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let h = Sha256Digest::from_bytes([0xA5; 32]);
+    world.approval = Some(h);
+    for text in ["ledger:delete", "ledger:read ledger:delete"] {
+        let minted = world
+            .run(&coordinator, &world.root(), &ask(ERP, text), NOW)
+            .unwrap();
+        assert_eq!(minted.claims.approval, Some(h), "{text}");
+        assert_eq!(minted.claims.scope, Scope::parse(text).unwrap(), "{text}");
+    }
+    // The approval lifts rule 11 and no other: with it in hand, a scope outside the policy
+    // maximum is still too wide, and a revoked tree still mints nothing.
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &ask(ERP, "ledger:admin"), NOW)),
+        ExchangeError::ScopeTooWide
+    );
+    world.revoked = true;
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &ask(ERP, "ledger:delete"), NOW)),
+        ExchangeError::Revoked
+    );
+    world.revoked = false;
+    // A token minted while the service verified nothing carries nothing.
+    world.approval = None;
+    let minted = world
+        .run(&coordinator, &world.root(), &ask(ERP, "ledger:read"), NOW)
+        .unwrap();
+    assert_eq!(minted.claims.approval, None);
+}
+
+#[test]
+fn an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree() {
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let to_sink = ask(PARTNER, "hook:send");
+    let h = Sha256Digest::from_bytes([0x5A; 32]);
+    for taint in [
+        TaintView::Known(TaintFlags {
+            untrusted_content: true,
+            sensitive_data: true,
+        }),
+        TaintView::Unknown,
+    ] {
+        world.taint = taint;
+        world.approval = None;
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &to_sink, NOW)),
+            ExchangeError::ApprovalRequired,
+            "{taint:?}"
+        );
+        world.approval = Some(h);
+        let minted = world
+            .run(&coordinator, &world.root(), &to_sink, NOW)
+            .unwrap();
+        assert_eq!(minted.claims.approval, Some(h), "{taint:?}");
+    }
 }
 
 #[test]

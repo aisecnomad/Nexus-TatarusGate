@@ -2834,7 +2834,6 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "tatarus-approval",
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",

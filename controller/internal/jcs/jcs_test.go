@@ -583,6 +583,37 @@ func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
 	}
 }
 
+func TestNodeCountIncludesObjectMembers(t *testing.T) {
+	// Match the Rust oracle: an object, each member name, and each value
+	// each consume one node. Arrays count the array and its values only.
+	for _, tc := range []struct {
+		name  string
+		input string
+		nodes int
+	}{
+		{"one member", `{"a":1}`, 3},
+		{"nested member", `{"a":{"b":0}}`, 5},
+		{"array", `[1,2,3]`, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := jcs.ParseStrict([]byte(tc.input), jcs.ParseOptions{MaxNodes: tc.nodes}); err != nil {
+				t.Fatalf("exactly %d nodes must be accepted: %v", tc.nodes, err)
+			}
+			if _, err := jcs.ParseStrict([]byte(tc.input), jcs.ParseOptions{MaxNodes: tc.nodes - 1}); !errors.Is(err, jcs.ErrTooManyNodes) {
+				t.Fatalf("more than %d nodes must be refused, got %v", tc.nodes-1, err)
+			}
+		})
+	}
+
+	// A valid document below the default byte cap with 66,667 one-member
+	// objects uses 1 + 3*66,667 nodes. The oracle refuses at 200,000.
+	const objects = 66_667
+	input := []byte(`[` + strings.Repeat(`{"a":0},`, objects-1) + `{"a":0}]`)
+	if _, err := jcs.ParseStrict(input, jcs.ParseOptions{}); !errors.Is(err, jcs.ErrTooManyNodes) {
+		t.Fatalf("%d one-member objects must exceed the default node cap, got %v", objects, err)
+	}
+}
+
 // TestSharedVectors replays every shared JCS vector file the Go control plane
 // is checked against. jcs.go promises this package is "a second implementation
 // checked against the shared vectors, never the authority": the vectors are

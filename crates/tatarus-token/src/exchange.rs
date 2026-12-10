@@ -169,12 +169,14 @@ pub struct ExchangeContext<'a> {
     /// Whether the revocation list names the tree, its user, the caller or the
     /// target.
     pub revoked: bool,
-    /// The digest `H` of the approval the mint redeemed for this one call, or
-    /// `None` for a mint under no approval. The Token Service sets it only
-    /// once the approval ticket was redeemed for the operation the exchange
-    /// names (`tatarus-approval`, `Ticket::redeem_at_mint`); the core takes
-    /// the digest on trust and writes it into the child's `approval` claim, so
-    /// that a reader can tie the token to the approval record.
+    /// The digest `H` of an approval the Token Service verified for itself,
+    /// for the call this exchange is for, or `None`. The service sets it only
+    /// once it has checked every approver's signature against its own approver
+    /// roots and marked the ticket used; it is never a value read from the
+    /// request, nor from a record an enforcement point wrote. The child carries
+    /// it as its `approval` claim, and only with it does rule 11 issue a
+    /// destructive scope, or mint toward an external sink for a tree that holds
+    /// both untrusted content and sensitive data.
     pub approval: Option<Sha256Digest>,
 }
 
@@ -323,17 +325,18 @@ pub fn exchange(
         return Err(ExchangeError::ScopeTooWide);
     }
 
-    // Rule 11. A destructive scope or a risky external sink is minted only
-    // under an approval the Token Service redeemed for this call
-    // (`ctx.approval`); without one the mint is refused rather than issued.
-    if scope.contains_any(&target.destructive) && ctx.approval.is_none() {
-        return Err(ExchangeError::ApprovalRequired);
-    }
-    if target.external_sink
-        && ctx.taint.effective().is_exfiltration_risk()
-        && ctx.approval.is_none()
-    {
-        return Err(ExchangeError::ApprovalRequired);
+    // Rule 11. A destructive scope, and a mint toward an external sink for a
+    // tree that holds both untrusted content and sensitive data, go only to a
+    // token that carries an approval: the one the Token Service verified and
+    // gave as `ctx.approval`. Without one the mint is refused, never issued
+    // unapproved. The approval lifts this rule and no other.
+    if ctx.approval.is_none() {
+        if scope.contains_any(&target.destructive) {
+            return Err(ExchangeError::ApprovalRequired);
+        }
+        if target.external_sink && ctx.taint.effective().is_exfiltration_risk() {
+            return Err(ExchangeError::ApprovalRequired);
+        }
     }
 
     // Rule 8, key binding.

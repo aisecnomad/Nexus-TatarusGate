@@ -353,6 +353,24 @@ fn an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent() {
 
 /// The token is for one call, so it expires no later than the call must have ended, and none
 /// is minted when less than the shortest token's life is left.
+/// Rule 11 at the intent (`DEL-069`, issue 245): an intent written under an approval names an
+/// approval the service did not verify, since it verifies none yet. The call is not minted for,
+/// rather than minted for without the approval, and the tree is not charged.
+#[test]
+fn an_intent_written_under_an_approval_the_service_did_not_verify_is_refused() {
+    let mut refund = Refund::new();
+    let statement = DispatchIntent {
+        approval_h: Some(Sha256Digest::from_bytes([0xA5; 32])),
+        ..refund.statement.clone()
+    };
+    assert_eq!(refund.register(statement), Ok(IntentRegistration::Stored));
+    assert_eq!(
+        refund.exchange(T0).err(),
+        Some(mismatch(IntentField::Approval))
+    );
+    assert_eq!(refund.charged(), 1);
+}
+
 #[test]
 fn a_token_for_a_call_does_not_outlive_the_calls_deadline() {
     let half = Duration::from_millis(500);

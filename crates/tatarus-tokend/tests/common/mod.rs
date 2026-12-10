@@ -721,6 +721,7 @@ pub(crate) fn catalog_doc() -> MinimalEntryCatalogDoc {
             supported_scopes: BTreeSet::from([refund]),
             cumulative_limits: BTreeMap::new(),
             high_impact_tools: BTreeSet::new(),
+            destructive_scopes: BTreeSet::new(),
         }],
     }
 }

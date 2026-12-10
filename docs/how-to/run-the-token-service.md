@@ -200,10 +200,10 @@ reason says where to look.
 | `stale_freshness` | 503 | The Revocation service and the stream to it. Nothing is minted until a heartbeat for the verified head has arrived and it is under 5 seconds old. `GET /v1/token/health` answers the same refusal. |
 | `record_unavailable` | 503 | The Receipt WAL quorum, the node key, and the time the log was given. The token is withheld when its record is not acknowledged within the request's deadline. A root's tree and a renewal are withdrawn, so the caller may ask again at once. An exchange has charged its tree and stays charged, and its operation is marked as minted ([TD8](../kernel/known-limits.md#tatarus-tokend)). The `detail` on the log line says which. |
 | `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. |
-| `evaluation_key_custody` | 403 | A mint that carries an approval cannot be recorded under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)) |
+| `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). No mint in this process carries an approval today ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
 | `proof_required` | 401 | The caller must send the agent's own proof and the certificate chain, or `replay` is `"none"` |
 | `revoked` | 401 | A subject, tree, workload, pod, backend or tool is on the revocation list |
-| `approval_required` | 403 | The intent names an approval and this process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
+| `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. An intent that names an approval is refused here too, because the service binds no approval at the mint and this process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
 | `unsupported_operation` | 403 | A federated root with no provider configured, or an operation-bound token that is renewed |
 
 ## Security considerations

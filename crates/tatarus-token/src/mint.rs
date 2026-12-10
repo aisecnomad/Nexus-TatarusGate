@@ -229,6 +229,9 @@ pub struct Intent {
     pub high_impact: bool,
     /// When the call must have ended.
     pub call_deadline: UnixMillis,
+    /// The digest `H` of the approval the Engine wrote the call under, or
+    /// `None` for a call written without one.
+    pub approval: Option<Sha256Digest>,
 }
 
 /// What a call's dispatch intent says that the call being minted does not.
@@ -252,6 +255,10 @@ pub enum IntentField {
     HighImpact,
     /// The call's deadline has passed, so it may no longer be sent.
     Deadline,
+    /// The intent and the mint disagree on the approval: the intent names one
+    /// the Token Service did not verify, names none where the service verified
+    /// one, or names another.
+    Approval,
 }
 
 /// A store, the mint log or the source of identifiers did not answer
@@ -342,16 +349,16 @@ pub struct MintInputs<'a> {
     /// Whether the revocation list names the tree, its user, the caller or
     /// the target.
     pub revoked: bool,
+    /// The digest `H` of an approval the Token Service verified for itself for
+    /// this call, or `None`; see [`ExchangeContext::approval`]. When the call is
+    /// under cumulative limits, its dispatch intent must name the same.
+    pub approval: Option<Sha256Digest>,
     /// The cumulative limits the call is under, as the Token Service maps
     /// them from the Registry and policy. Empty for a call under none.
     pub limits: &'a [Limit],
     /// What the call spends. Required, and positive, when `limits` is not
     /// empty.
     pub spend: Option<Spend<'a>>,
-    /// The digest `H` of the approval redeemed for this call, written into the
-    /// child's `approval` claim ([`ExchangeContext::approval`]). `None` for a
-    /// mint under no approval.
-    pub approval: Option<Sha256Digest>,
 }
 
 /// A token that may leave: charged to its tree, reserved against its limits
@@ -704,6 +711,7 @@ impl<'a> Plan<'a> {
             (intent.request == self.spend.request, IntentField::Request),
             (intent.high_impact, IntentField::HighImpact),
             (now < intent.call_deadline, IntentField::Deadline),
+            (intent.approval == inputs.approval, IntentField::Approval),
         ];
         match holds.into_iter().find(|(holds, _)| !holds) {
             Some((_, field)) => Err(MintError::IntentMismatch(field)),

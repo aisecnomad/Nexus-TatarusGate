@@ -56,12 +56,6 @@ pub(crate) fn classify(error: &MintError) -> (Reason, Stage) {
         | MintError::InvalidParameter(_) => (Reason::MalformedRequest, Stage::Validate),
         MintError::Spend(_) => (Reason::InvalidArguments, Stage::Validate),
 
-        MintError::ApprovalRequired(_) => (Reason::ApprovalRequired, Stage::Dispatch),
-        MintError::ApprovalNotNamed(_) | MintError::ApprovalMismatch(_) => {
-            (Reason::ApprovalVoid, Stage::Dispatch)
-        }
-        MintError::Approval(approval) => (approval.reason(), Stage::Dispatch),
-
         MintError::UnknownSessionIssuer(_)
         | MintError::SessionIdentityMismatch
         | MintError::SessionRequired

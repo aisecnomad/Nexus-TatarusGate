@@ -909,7 +909,6 @@ evidence:
   - tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing
   - tatarus-token::running_totals::a_store_that_cannot_answer_for_its_totals_reserves_nothing
   - tatarus-token::running_totals::an_operation_reserves_once
-  - tatarus-token-service::approved_exchange::an_approval_is_spent_when_the_mint_fails_after_it_was_redeemed
   shows: 'The reservation and the mint are one commit. The store records the tree''s charge, the child''s
     lineage record and the reservation under every running total together, on the condition that none
     of what was read has changed, or it records nothing. When the key manager fails after the limits are
@@ -919,13 +918,11 @@ evidence:
     that has reserved once cannot reserve again.
 
     '
-  not_shown: 'The approval half is not in the commit. The service redeems the ticket (`Ticket::redeem_at_mint`)
-    before the core mint, so an approval is spent even when the commit then fails: the exchange reports
-    the use to write and no token, and the call needs a new approval. That is fail-closed (no token leaves
-    under an unredeemed approval, a redeemed one pays for no second token) but it is not one transaction,
-    and "redeem one approval concurrently from two nodes" is not tested: the ticket is a value one process
-    holds, and a durable ticket store is not built. The taint watermark at the mint is not built. The
-    transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
+  not_shown: 'The approval half. `mint` carries an approval the Token Service verified (`MintInputs::approval`)
+    and holds the intent to the same, but verifying the approval signatures and the taint watermark at the
+    mint, and redeeming an approval, are not built, so nothing gives it one and every call that needs one
+    is refused. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes"
+    are not tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
 
     '
 - requirement: LIFE-114
@@ -1019,6 +1016,7 @@ evidence:
   - tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent
   - tatarus-token::running_totals::an_operation_with_two_intents_has_none
   - tatarus-token::running_totals::the_intent_is_read_once_however_many_attempts_the_mint_takes
+  - tatarus-token::running_totals::a_call_under_an_approval_is_minted_only_against_an_intent_written_under_the_same
   - tatarus-token-service::attested_intent::an_intent_an_enforcement_point_signed_is_held
   - tatarus-token-service::attested_intent::an_intent_from_a_workload_that_may_not_write_intents_never_reaches_the_service
   - tatarus-token-service::attested_intent::the_first_intent_for_an_operation_is_the_one_held
@@ -1026,6 +1024,7 @@ evidence:
   - tatarus-token-service::attested_intent::one_token_is_minted_for_an_operation
   - tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent
   - tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline
+  - tatarus-token-service::attested_intent::an_intent_written_under_an_approval_the_service_did_not_verify_is_refused
   - tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep
   - tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged
   - tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped
@@ -1046,13 +1045,14 @@ evidence:
   - tatarus-token-service::intent_feed::a_record_whose_envelope_does_not_verify_is_left_behind
   - tatarus-token-service::intent_feed::a_full_record_stops_the_pull_before_the_intent_it_cannot_hold
   - tatarus-token-service::intent_feed::a_page_out_of_position_order_is_refused_whole
-  - tatarus-token-service::approved_exchange::a_call_whose_intent_names_an_approval_is_not_minted_without_it
   shows: 'The Token Service''s side of the order, for a call under cumulative limits. The mint reads the
     call''s dispatch intent before anything else and mints nothing without a durable one: the call is
     refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree,
     user, workload, target or request, one not written as high-impact, and one at or past its call deadline
-    are refused the same way; one millisecond before the deadline the call is minted. Two different intents
-    under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation''s
+    are refused the same way; one millisecond before the deadline the call is minted. An intent written
+    under the approval the mint carries is minted for, and the signed token and the mint log carry the
+    same digest; one written under none, or under another, is refused before any other read. Two different
+    intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation''s
     intent, is an outage (503) and never a missing intent. The intent is read once however many attempts
     the mint takes. The service that composes the mint holds an intent only as a statement the Receipt
     WAL''s reader attested: its record verified under a certified node audit key and its signer holds the
@@ -1087,7 +1087,8 @@ evidence:
     The core mint is not told that a call is high-impact, so it reads an intent only for a call under
     cumulative limits. The service makes up for it only for an exchange that names an operation: an
     exchange for a high-impact call that names none reads no intent. The intent''s approval digest is
-    read: an exchange for an intent that names one is refused unless it redeems that approval. A second intent written after the first one''s deadline and first read after the first has
+    compared with the approval the mint verified (`IntentField::Approval`), and the service verifies none
+    yet, so an intent written under an approval is refused rather than minted for. A second intent written after the first one''s deadline and first read after the first has
     gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So
     is a record refused as a second intent while its own time was more than 60 seconds ahead of the
     service''s clock, once the operation has gone off the record and that time has come; no replica
@@ -1983,9 +1984,10 @@ evidence:
     carries only the reason and the stage.
 
     '
-  not_shown: 'Rule 10, linked roots, is not built. Rule 11 takes the approval digest on trust from the
-    Token Service, which redeems the ticket (`tatarus-token-service::approved_exchange`); the core does not
-    verify assertions itself. Rule 12''s typed grants are not built.
+  not_shown: 'Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink
+    to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the
+    service verifies none yet, so through it a mint that needs one is always refused. Rule 12''s typed grants are not built. Nor is the service
+    that would call `exchange`.
 
     '
 - requirement: DEL-039
@@ -2290,36 +2292,50 @@ evidence:
   covers: partial
   tests:
   - tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data
+  - tatarus-token::exchange_rules::an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree
   - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
   shows: 'Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the
     tree''s taint holds both untrusted content and sensitive data, and also when the taint is `Unknown`
     (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or
-    has only one of the two flags. An internal target is reached even with `Unknown` taint.
+    has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval
+    the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under
+    `Unknown` taint, and the token carries the approval''s digest.
 
     '
-  not_shown: 'A mint toward a risky external sink under an approval: `exchange` lifts the refusal when
-    `ExchangeContext::approval` is set, but `TokenService` marks no target as an external sink yet, so
-    no service test reaches it. Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+  not_shown: 'Verifying the approval: the exchange takes the digest the Token Service verified, and the service
+    verifies none yet, so through it the mint toward a tainted sink is always refused. Reading the
+    authoritative taint record is an input (`ExchangeContext::taint`).
 
     '
 - requirement: DEL-069
   covers: partial
   tests:
   - tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval
-  - tatarus-token::exchange_rules::a_destructive_scope_is_minted_under_an_approval_and_the_token_carries_it
-  shows: 'A request whose scope names any of the scopes the Registry marks destructive at the target is
-    refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target''s
-    other scopes are minted. A mint that carries the approval the Token Service redeemed receives the
-    destructive scope and records the approval''s digest in its `approval` claim; the approval lifts no
-    other rule, so a scope wider than the caller''s ceiling is still refused, and a mint under no approval
-    carries none.
-
-    '
-  not_shown: 'Through `TokenService`, no target carries destructive scopes yet (`destructive` is empty for
-    every target it builds), so the rule is exercised in the core alone. The backend or enforcement point
-    that refuses the tool without the scope. Which scopes are destructive is an input (`Target::destructive`).
-
-    '
+  - tatarus-token::exchange_rules::an_approval_the_service_verified_is_carried_and_admits_the_destructive_scope
+  - tatarus-token::mint_transaction::a_mint_under_an_approval_carries_it_through_the_token_and_the_mint_log
+  - tatarus-token-service::destructive_scopes::an_exchange_for_a_destructive_scope_is_refused_and_the_tree_is_not_charged
+  - tatarus-token-service::destructive_scopes::a_root_for_a_destructive_scope_is_refused_and_opens_no_tree
+  - tatarus-token-service::destructive_scopes::a_destructive_scope_the_backend_does_not_accept_is_refused_at_load
+  - tatarus-token-service::destructive_scopes::a_live_token_whose_scope_the_file_now_marks_destructive_is_not_renewed
+  shows: A request whose scope names any of the scopes the Registry marks destructive at the target is
+    refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's
+    other scopes are minted. With an approval the Token Service verified (`ExchangeContext::approval`),
+    the destructive scope is issued and the token carries the approval's digest; the approval lifts rule
+    11 and no other rule, and a token minted while the service verified nothing carries nothing. Through
+    `mint`, the digest the service gives is in the signed token a reader verifies and in the mint log
+    entry the store records, and the destructive scope is refused without it and still held to the parent's
+    scope with it. A request whose scope names any of the scopes the Registry marks destructive at the
+    target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes.
+    The target's other scopes are minted. The Token Service gives the exchange the scopes its signed entry
+    file marks destructive at the backend (`MinimalBackendEntry::destructive_scopes`), and applies the
+    same rule to a root mint and to a renewal, so no path mints or re-issues such a scope to a token with
+    no approval, and a refused request charges the tree nothing and opens no tree. A live token whose
+    scope a later file marks destructive is not renewed, while a token in the same tree for an unmarked
+    scope is. A file that marks a scope the backend does not accept is refused at load.
+  not_shown: The Token Service verifies no approval yet, so its destructive-scope paths refuse without
+    one. Backend or enforcement-point refusal of a tool without the scope remains outside this evidence.
+    The service uses the signed entry catalog declaration per backend, with no per-tool Registry derivation.
+    A catalog declaring no destructive scopes refuses none.
 - requirement: DEL-072
   covers: partial
   tests:
@@ -3230,28 +3246,6 @@ evidence:
   not_shown: 'The Engine re-invoking a live backend''s read-only preview tool over MCP.
 
     '
-- requirement: APR-036
-  covers: partial
-  tests:
-  - tatarus-token-service::approved_exchange::an_approved_call_is_minted_with_the_approval_in_its_token_and_record
-  - tatarus-token-service::approved_exchange::a_call_whose_intent_names_an_approval_is_not_minted_without_it
-  - tatarus-token-service::approved_exchange::an_approval_is_not_redeemed_for_a_call_whose_intent_names_none
-  - tatarus-token-service::approved_exchange::an_approval_is_redeemed_only_under_an_operation_binding
-  shows: 'Through `TokenService::exchange_approved`, the Token Service redeems the approval ticket the
-    dispatch intent names for the one operation the exchange is bound to (`Ticket::redeem_at_mint`, which
-    re-verifies every approver''s standing in the Registry) and mints the token that carries `H` in its
-    `approval` claim and in its mint record (Delegation rule 11). An exchange for an intent that names an
-    approval and carries none is refused; an approval offered for an intent that names none, or for an
-    exchange that names no operation, is refused and left unspent. The token is for that one call and is
-    not renewed.
-
-    '
-  not_shown: 'The assertion signatures are verified against the Registry key by `tatarus_approval::verify_assertion`
-    when the approval page records them, before the ticket reaches the service; the service does not
-    re-verify the WebAuthn signatures at the mint, only the approvers'' standing. The Token Vault and
-    third-party credentials are not built.
-
-    '
 - requirement: APR-042
   covers: partial
   tests:
@@ -3268,27 +3262,6 @@ evidence:
     '
   not_shown: 'Networked Engine, Token Service and Token Vault processes independently constructing `ApprovalSubject`
     from wire requests.
-
-    '
-- requirement: APR-052
-  covers: partial
-  tests:
-  - tatarus-token-service::approved_exchange::a_request_other_than_the_one_approved_spends_nothing_and_the_approved_one_still_mints
-  - tatarus-token-service::approved_exchange::the_idempotency_key_the_approvers_saw_is_the_one_the_intent_recorded
-  - tatarus-token-service::approved_exchange::a_ticket_other_than_the_one_the_intent_names_spends_nothing
-  - tatarus-token-service::approved_exchange::a_ticket_of_another_tenant_spends_nothing
-  shows: 'The Token Service recomputes `H` at the mint from what it verified: the backend and tool the
-    exchange names, the tool pin and the idempotency key digest the dispatch intent carries, the target,
-    the tree and user of the parent token, the actor chain of the token being minted, and the `arguments`
-    of the canonical request whose digest the intent names. A ticket whose `H` is not the one the intent
-    names, whose tenant is not the caller''s namespace, or that does not hash to the recomputed subject
-    (another request, another idempotency key) is refused without being spent, and the approved request
-    still mints.
-
-    '
-  not_shown: 'The policy version, holding rules, nonce, expiry and preview binding are taken from the
-    ticket, since only the Engine knows them: the recomputation binds every field the service can verify
-    and trusts the Engine for those. The networked Engine that registers the ticket is not built.
 
     '
 - requirement: APR-064
@@ -3383,19 +3356,14 @@ evidence:
   - tatarus-approval::adversarial_properties::ecdsa_malleable_twin_signature_cannot_replay_an_assertion_or_satisfy_second_approver
   - tatarus-approval::adversarial_properties::intercepted_assertion_after_wrong_entry_code_cannot_be_replayed_with_guessed_code
   - tatarus-approval::adversarial_properties::prop_terminal_ticket_states_are_strictly_absorbing
-  - tatarus-token-service::approved_exchange::a_redeemed_approval_pays_for_no_second_token
-  - tatarus-token-service::approved_exchange::an_approval_is_spent_when_the_mint_fails_after_it_was_redeemed
   shows: 'Each `ChallengeId` is consumed on its first valid assertion (rejecting both direct replay and
     an ECDSA `(r, n - s)` malleable twin), and `Ticket::redeem_at_mint` transitions the ticket irreversibly
     to `TicketState::Redeemed` while emitting `tatarus_wal::statement::ApprovalUse`, refusing any second
-    redemption with `ApprovalError::AlreadyRedeemed` (`Reason::ApprovalVoid`). At the Token Service the
-    ticket is marked used by the mint: a redeemed ticket offered for a second operation is refused and
-    nothing is minted, and a ticket redeemed for a mint that then fails stays redeemed, with its use
-    handed back to be written.
+    redemption with `ApprovalError::AlreadyRedeemed` (`Reason::ApprovalVoid`).
 
     '
   not_shown: 'Atomic persistence of ticket redemption alongside token minting inside the Token Service''s
-    journal: the ticket is a value the host holds and is redeemed before the mint, not in its commit.
+    journal.
 
     '
 - requirement: APR-090
@@ -3972,6 +3940,51 @@ evidence:
     Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
   not_shown: |
     Console/CLI operator response formatting and operator runbook inspection.
+- requirement: REV-111
+  covers: partial
+  tests:
+  - tatarus-registry::suite::lint::a_writing_tool_that_may_not_run_after_a_kill_warns_when_its_backend_orders_no_check
+  - tatarus-registry::suite::lint::the_warning_is_quiet_when_the_reviewers_accept_the_effect_or_the_backend_orders_the_check
+  - tatarus-registry::suite::lint::a_read_only_tool_has_no_effect_to_outlive_a_kill
+  - tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule
+  - tatarus-registry::suite::defaults::a_tool_entry_with_no_action_classes_no_effect_and_no_idempotent_member_reads_as_the_most_dangerous
+  - tatarus-core::lib::action::tests::unknown_effect_is_destructive_and_unknown_agent_is_powerless
+  shows: 'The exclusion is made visible per tool rather than claimed away. A Registry tool entry records
+    whether a call the backend accepted before a kill may take effect after it (`post_kill_execution`),
+    and a backend or hosted server records whether it checks the revocation list in order with its commit
+    (`revocation_check`). A tool that records nothing may not run after a kill, and a server that records
+    nothing orders no check. `lint` warns `effect_outlives_kill` for every tool that writes, may not run
+    after a kill, and sits at a server that orders no check, naming `backend/tool`, so a reviewer signing
+    the file and an operator reading it are told exactly which effects a kill does not reach. The warning
+    is quiet when the reviewers accept the effect, when the server orders the check, and for a read-only
+    tool, which has no effect to outlive a kill.
+
+    '
+  not_shown: 'The published figures and the operator documentation that state the exclusion, and the drill
+    report that excludes calls whose intent precedes the commit: not read for this entry. The enforcement
+    half (issue 241): no enforcement point refuses a call to a tool that may not run after a kill at a
+    server that orders no check, and the ordered check itself is a backend protocol with no specification
+    section yet. The declaration and the lint are read by no live path, so they do not close the issue.
+
+    '
+- requirement: REV-112
+  covers: partial
+  tests:
+  - tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three
+  - tatarus-registry::suite::defaults::a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default
+  - tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule
+  shows: 'The signed Registry file is where a backend states, in a form policy and tooling read, whether
+    it checks the revocation list in order with its commit and so can stop an accepted call from taking
+    effect after a kill (`revocation_check`: `not_ordered` or `ordered_with_commit`, per backend and per
+    hosted server). An entry that records nothing orders no check, a recorded value is read as recorded,
+    and a value outside the two names is an error and never a default.
+
+    '
+  not_shown: 'The deployment record itself, per provider, and whether a call a provider has accepted can be
+    cancelled: the Registry records the backend''s check, not a provider''s cancellation. What the
+    reviewers accepted as "ordered with the commit" is their judgement; nothing here tests the backend.
+
+    '
 - requirement: REV-134
   covers: partial
   tests:
@@ -4988,9 +5001,6 @@ evidence:
   - tatarus-token-service::phase1_attack_matrix::hop_budget
   - tatarus-token-service::phase1_attack_matrix::prop_hop_spending_and_monotonic_attenuation
   - tatarus-token-service::phase1_attack_matrix::forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay
-  - tatarus-token-service::approved_exchange::an_approved_call_is_minted_with_the_approval_in_its_token_and_record
-  - tatarus-token-service::approved_exchange::a_call_whose_intent_names_an_approval_is_not_minted_without_it
-  - tatarus-token-service::approved_exchange::a_redeemed_approval_pays_for_no_second_token
   - tatarus-token-service::intent_feed::a_page_of_intents_is_put_on_record_and_the_cursor_moves_past_it
   - tatarus-token-service::intent_feed::a_record_the_grants_do_not_allow_is_left_behind_and_the_rest_are_taken
   - tatarus-token-service::intent_feed::a_full_record_stops_the_pull_before_the_intent_it_cannot_hold
@@ -5010,10 +5020,10 @@ evidence:
   - tatarus-tokend::config_verify::a_catalog_that_fewer_reviewers_signed_than_the_floor_is_refused
   shows: |
     `tatarus-token` and `tatarus-token-service` compose to enforce ES256 certified `TokenSigning` keys under `RootKeyClass::Issuer`, `TxnRecord` `state_isolation` enforcement, hop spending strictly on `agentic = true` targets (`0` hops on deterministic MCP backends), lineage scope narrowing, atomic CAS mint transactions, cumulative running-total reservations, the 15-minute renewal window, separate forwarding-gateway egress keys (`ADR 0006`), and request-bound replay-protected SVID proofs via `TokenService::exchange_with_proof` over `tatarus-exchange-proof`.
-    A call the Engine held for approval is minted for only through `TokenService::exchange_approved`, which redeems the ticket whose `H` the dispatch intent names for that one call and writes `H` into the token's `approval` claim and mint record; a plain exchange for such a call is refused, and a redeemed ticket pays for no second token. `IntentFeed` reads a Receipt WAL replica page by page, verifies each record under the pinned roots and the replica's grants, hands every intent and outcome to the service, leaves behind what does not verify, and stops before an intent the full record cannot hold so that it is offered again.
+    `IntentFeed` reads a Receipt WAL replica page by page, verifies each record under the pinned roots and the replica's grants, hands every intent and outcome to the service, leaves behind what does not verify, and stops before an intent the full record cannot hold so that it is offered again.
     `tatarus-tokend` serves that service over mutual TLS 1.3 on loopback sockets (ADR 0015): a caller is admitted by its SPIFFE ID against an allowlist derived from the signed entry catalog (edge initiators open trees, registered agents and forwarding gateways exchange and renew, anyone else is refused before its body is read), every refusal is a fixed reason with no free text, a gateway-forwarded actor is accepted only as the identity its own certificate chain proves and a gateway vouches for the first hop alone, nothing is minted until a fresh heartbeat for the verified revocation head has arrived and a revoked subject gets no token, and the token is returned only after its mint record is signed by the service's node key and acknowledged by the Receipt WAL (a record that cannot be made durable withholds the token and answers `RecordUnavailable`). At start the process refuses a trust-roots file that is not the pinned digest, an entry catalog that fewer than two registry reviewers signed or that is older than one it accepted before, a node key its chain does not certify, and any file that another account can write.
   not_shown: |
-    The process behind real SPIRE sockets, a Receipt WAL cluster and a Revocation service (every test here is loopback with in-process doubles for the WAL transport and the revocation source); external HSM custody (the node signer refuses an approval-bearing mint record under software custody); live PostgreSQL/Valkey deployments and a durable store in place of the in-memory one, so a restart resets every tree and running total; the ticket route, the session sweep and federation providers, which the process does not configure; and RS256 legacy signing. Known limits TD1 to TD13 list the rest.
+    The process behind real SPIRE sockets, a Receipt WAL cluster and a Revocation service (every test here is loopback with in-process doubles for the WAL transport and the revocation source); external HSM custody (the node signer refuses an approval-bearing mint record under software custody); live PostgreSQL/Valkey deployments and a durable store in place of the in-memory one, so a restart resets every tree and running total; the ticket route, the session sweep and federation providers, which the process does not configure; RS256 legacy signing; and approval-ticket mint binding, which the Token Service does not do (a call that needs an approval is refused). Known limits TD1 to TD13 list the rest.
 - requirement: RMP-032
   covers: partial
   tests:

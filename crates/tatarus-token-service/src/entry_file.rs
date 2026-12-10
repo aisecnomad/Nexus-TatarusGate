@@ -8,6 +8,9 @@
 //! - Fail-closed defaults matching [`tatarus_registry`]: omitted `state_isolation` defaults to
 //!   [`StateIsolation::SharedMutable`], and omitted `agentic` on a backend defaults to `true`
 //!   (spends a hop).
+//! - A backend's [`destructive_scopes`](MinimalBackendEntry::destructive_scopes) are the scopes
+//!   that only a token carrying an approval may hold (rule 11, `DEL-069`). Each must be one the
+//!   backend accepts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -110,6 +113,18 @@ pub struct MinimalBackendEntry {
     pub agentic: Option<bool>,
     /// Scopes this backend defines and accepts.
     pub supported_scopes: BTreeSet<ScopeName>,
+    /// The scopes of this backend that cover a destructive tool, as the reviewers mark them.
+    /// Only a token that carries an approval may hold one (rule 11, `DEL-069`), and no token
+    /// minted through the service carries one yet, so an exchange or a root mint that asks for
+    /// one is refused with `ApprovalRequired`. Each must be in `supported_scopes`.
+    ///
+    /// This is a declaration, not a reading of each tool's effect as the Registry records it
+    /// (`tatarus_registry::ToolEntry::effect`, where an unrecorded effect is destructive): the
+    /// entry file carries no tools. A file that declares none marks nothing destructive. A `v2`
+    /// file that omits the member reads as before, and its canonical bytes do not change; a
+    /// reader from before the member refuses a file that carries it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub destructive_scopes: BTreeSet<ScopeName>,
     /// The tools of this backend that are under a cumulative limit, by name (`RMP-037`;
     /// Architecture specification, "High-impact actions", "Limits are cumulative").
     ///
@@ -259,6 +274,15 @@ pub enum CatalogError {
         backend: BackendName,
         /// The tool under the limit.
         tool: ToolName,
+    },
+    /// A backend marks a scope destructive that it does not accept. The mark would hold nothing,
+    /// and a reviewer who wrote it meant a scope that is minted.
+    #[error("backend `{backend}` marks scope `{scope}` destructive but does not accept it")]
+    DestructiveScopeNotSupported {
+        /// Backend entry name.
+        backend: BackendName,
+        /// The scope marked destructive.
+        scope: ScopeName,
     },
     /// DSSE envelope is malformed, tampered, or lacks required `Role::RegistryReviewer` signatures (`RMP-043`).
     #[error("signed entry file verification failed: {0}")]
@@ -439,6 +463,16 @@ impl SignedEntryCatalog {
             }
             for (tool, limit) in &backend.cumulative_limits {
                 check_cumulative_limit(&backend, tool, limit)?;
+            }
+            if let Some(scope) = backend
+                .destructive_scopes
+                .difference(&backend.supported_scopes)
+                .next()
+            {
+                return Err(CatalogError::DestructiveScopeNotSupported {
+                    backend: backend.name,
+                    scope: scope.clone(),
+                });
             }
             backends_by_uri.insert(backend.resource_uri.clone(), backend.clone());
             backends_by_name.insert(backend.name.clone(), backend);
