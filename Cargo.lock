@@ -2315,6 +2315,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-behaviour-detector"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-canon"
 version = "0.1.0"
 dependencies = [
@@ -2738,6 +2748,16 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "tatarus-sandbox"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
 ]
 
 [[package]]

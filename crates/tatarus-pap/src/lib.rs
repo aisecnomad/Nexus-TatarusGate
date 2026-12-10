@@ -51,6 +51,7 @@
 
 pub mod advisor;
 pub mod bundle;
+pub mod floor;
 pub mod proofs;
 pub mod rollout;
 pub mod schema_gen;
@@ -62,6 +63,7 @@ pub use advisor::{
     MAX_ADVISOR_RESPONSE_BYTES, MAX_REMOTE_DEADLINE_MS, SAME_HOST_DEADLINE_MS,
     evaluate_with_advisor, parse_advisor_response,
 };
+pub use floor::RELEASE_1A_FLOOR;
 pub use bundle::{
     ActiveBundle, BundleLoadError, BundleSignError, EngineBundleLoader, MIN_PLATFORM_SIGNERS,
     MIN_TEAM_SIGNERS, PLATFORM_VERSION_SCOPE, POLICY_BUNDLE_SCHEMA, POLICY_VERSION_KIND,
