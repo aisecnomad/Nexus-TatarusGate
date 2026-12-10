@@ -24,6 +24,7 @@ use tatarus_envoy::EnvoyImmediateResponse;
 use tatarus_extproc::SentCall;
 use tatarus_mcp::RequestId;
 use tatarus_net::PeerIdentity;
+use tatarus_pep::ResponseAnswer;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::gateway::{BackendResponse, Gateway, ResponseHooks};
@@ -192,6 +193,20 @@ impl<G: Gateway> ProcessingServer<G> {
             }
             Err(error) => return status_response(error.status()),
         };
+        // `Check` is unary: its request is the whole stream. Reading to the
+        // end before admitting anything means a stream that carries more,
+        // or ends inside another message, admits no call. Envoy sends the
+        // request with the end of the stream, so this costs it no wait.
+        match reader.next::<CheckRequest>().await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return status_response(Status::new(
+                    Code::INVALID_ARGUMENT,
+                    "more than one request",
+                ));
+            }
+            Err(error) => return status_response(error.status()),
+        }
         let outcome = self.run_check(request).await;
         unary_response(&check_response(outcome))
     }
@@ -298,10 +313,13 @@ fn check_response(outcome: CheckOutcome) -> CheckResponse {
                 code: rpc_code::OK,
                 message: String::new(),
             }),
+            // Envoy's ext_authz client copies the string `value` of these
+            // headers and never `raw_value`: a tag in `raw_value` arrives
+            // empty and every admitted call is then refused as untagged.
             http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
-                headers: vec![HeaderValueOption::overwrite(
+                headers: vec![HeaderValueOption::overwrite_text(
                     CallTag::HEADER,
-                    tag.to_hex().as_bytes(),
+                    &tag.to_hex(),
                 )],
                 headers_to_remove: remove_headers
                     .into_iter()
@@ -321,9 +339,15 @@ fn check_response(outcome: CheckOutcome) -> CheckResponse {
                     status: Some(HttpStatus {
                         code: i32::from(status.as_u16()),
                     }),
+                    // The refusal's headers are ASCII the MCP reply wrote
+                    // (`retry-after`, the content type); `value` is a string.
                     headers: headers
                         .iter()
-                        .map(|(k, v)| HeaderValueOption::overwrite(k.as_str(), v.as_bytes()))
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|v| HeaderValueOption::overwrite_text(k.as_str(), v))
+                        })
                         .collect(),
                     body: String::new(),
                 })),
@@ -365,30 +389,67 @@ fn continue_headers(response: EnvoyResponseKind) -> ProcessingResponse {
     })
 }
 
+/// Replaces the body, in reply to the message that ended it: Envoy expects
+/// one reply for each message it sends, of the same kind, and
+/// `CONTINUE_AND_REPLACE` may replace the body in reply to headers as well as
+/// to a body (the ext_proc v3 proto).
 fn replace_body(
     response: EnvoyResponseKind,
+    phase: Phase,
     body: Vec<u8>,
     header_mutation: Option<HeaderMutation>,
 ) -> ProcessingResponse {
-    let common = BodyResponse {
-        response: Some(CommonResponse {
-            status: response_status::CONTINUE_AND_REPLACE,
-            header_mutation,
-            body_mutation: Some(BodyMutation {
-                mutation: Some(Mutation::Body(body)),
-            }),
-            clear_route_cache: false,
+    let common = Some(CommonResponse {
+        status: response_status::CONTINUE_AND_REPLACE,
+        header_mutation,
+        body_mutation: Some(BodyMutation {
+            mutation: Some(Mutation::Body(body)),
         }),
-    };
-    ProcessingResponse::of(match response {
-        EnvoyResponseKind::Request => EnvoyResponse::RequestBody(common),
-        EnvoyResponseKind::Response => EnvoyResponse::ResponseBody(common),
+        clear_route_cache: false,
+    });
+    ProcessingResponse::of(match (response, phase) {
+        (EnvoyResponseKind::Request, Phase::Headers) => {
+            EnvoyResponse::RequestHeaders(HeadersResponse { response: common })
+        }
+        (EnvoyResponseKind::Request, Phase::Body) => {
+            EnvoyResponse::RequestBody(BodyResponse { response: common })
+        }
+        (EnvoyResponseKind::Response, Phase::Headers) => {
+            EnvoyResponse::ResponseHeaders(HeadersResponse { response: common })
+        }
+        (EnvoyResponseKind::Response, Phase::Body) => {
+            EnvoyResponse::ResponseBody(BodyResponse { response: common })
+        }
     })
 }
 
-fn trailers(response: EnvoyResponseKind) -> ProcessingResponse {
+/// Answers trailers by removing every one of them.
+///
+/// The header removal rules name headers, and a trailer is not a header: a
+/// caller could carry a credential or the call's mark upstream in one, and a
+/// backend could carry anything back past Gate 8, which rules on the body
+/// and headers. Neither an MCP request nor its response needs a trailer, so
+/// none crosses.
+///
+/// Except what Envoy keeps from a processor: it skips, and counts as a
+/// rejected mutation, the removal of `host` and of `:`-names always, and of
+/// `x-envoy-*` names unless the filter's `mutation_rules` set `allow_envoy`
+/// (`mutation_rules.cc`, `Checker::isAllowed`). A trailer with such a name
+/// still crosses. HTTP/2 forbids pseudo-headers in trailers, and a recipient
+/// does not merge a trailer into its header section (RFC 9110, 6.5.1).
+fn remove_trailers(
+    response: EnvoyResponseKind,
+    trailers: Option<crate::proto::HeaderMap>,
+) -> ProcessingResponse {
+    let names: BTreeSet<String> = header_pairs(trailers)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     let common = TrailersResponse {
-        header_mutation: None,
+        header_mutation: (!names.is_empty()).then(|| HeaderMutation {
+            set_headers: Vec::new(),
+            remove_headers: names.into_iter().collect(),
+        }),
     };
     ProcessingResponse::of(match response {
         EnvoyResponseKind::Request => EnvoyResponse::RequestTrailers(common),
@@ -400,6 +461,28 @@ fn trailers(response: EnvoyResponseKind) -> ProcessingResponse {
 enum EnvoyResponseKind {
     Request,
     Response,
+}
+
+/// The message that completed a request or a response, when its reply
+/// replaces the body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Headers with `end_of_stream`: there is no body.
+    Headers,
+    /// The body.
+    Body,
+}
+
+/// The message that ended a response, which Gate 8 rules on and its reply
+/// must match.
+enum ResponseEnd {
+    /// Headers with `end_of_stream`: no body and no trailers.
+    Headers,
+    /// The body.
+    Body,
+    /// Trailers with no body before them. A trailers reply cannot carry a
+    /// body.
+    Trailers(Option<crate::proto::HeaderMap>),
 }
 
 fn header_pairs(headers: Option<crate::proto::HeaderMap>) -> Vec<(String, Vec<u8>)> {
@@ -427,6 +510,14 @@ fn policy_error(id: Option<&RequestId>) -> ProcessingResponse {
     )
 }
 
+/// Gate 8's ruling once the outcome is recorded and any debt settled.
+enum Ruled {
+    /// Return this body to the caller.
+    Deliver(Vec<u8>),
+    /// Answer the caller with this instead.
+    Withhold(EnvoyImmediateResponse),
+}
+
 /// What one message does to the stream.
 enum Step {
     /// Send this and read on.
@@ -446,13 +537,15 @@ struct Stream<G: Gateway> {
     request_headers: Vec<(String, Vec<u8>)>,
     protocol: Option<ProtocolConfiguration>,
     observability_mode: bool,
-    request_body: Vec<u8>,
     request_id: Option<RequestId>,
+    /// Whether the request was forwarded: its trailers may follow.
+    forwarded: bool,
     /// The forwarded call, from the body's reply until the response ends.
     sent: Option<(SentCall, G::Response)>,
+    /// Whether Gate 8 released the response: its trailers may follow.
+    released: bool,
     response_status: u16,
     response_headers: Vec<(String, Vec<u8>)>,
-    response_body: Vec<u8>,
 }
 
 impl<G: Gateway> Stream<G> {
@@ -464,12 +557,12 @@ impl<G: Gateway> Stream<G> {
             request_headers: Vec::new(),
             protocol: None,
             observability_mode: false,
-            request_body: Vec::new(),
             request_id: None,
+            forwarded: false,
             sent: None,
+            released: false,
             response_status: 0,
             response_headers: Vec::new(),
-            response_body: Vec::new(),
         }
     }
 
@@ -490,21 +583,19 @@ impl<G: Gateway> Stream<G> {
                     self.request_headers(headers.headers, headers.end_of_stream)
                         .await
                 }
-                Some(EnvoyRequest::RequestBody(body)) => {
-                    self.request_body(body.body, body.end_of_stream).await
-                }
-                Some(EnvoyRequest::RequestTrailers(_)) => {
-                    Step::Reply(trailers(EnvoyResponseKind::Request))
+                // A BUFFERED body is one message, whatever its
+                // `end_of_stream` says: false only means trailers follow.
+                Some(EnvoyRequest::RequestBody(body)) => self.request_body(body.body).await,
+                Some(EnvoyRequest::RequestTrailers(trailers)) => {
+                    self.request_trailers(trailers.trailers)
                 }
                 Some(EnvoyRequest::ResponseHeaders(headers)) => {
                     self.response_headers(headers.headers, headers.end_of_stream)
                         .await
                 }
-                Some(EnvoyRequest::ResponseBody(body)) => {
-                    self.response_body(body.body, body.end_of_stream).await
-                }
-                Some(EnvoyRequest::ResponseTrailers(_)) => {
-                    Step::Reply(trailers(EnvoyResponseKind::Response))
+                Some(EnvoyRequest::ResponseBody(body)) => self.response_body(body.body).await,
+                Some(EnvoyRequest::ResponseTrailers(trailers)) => {
+                    self.response_trailers(trailers.trailers).await
                 }
                 None => Step::Nothing,
             };
@@ -561,38 +652,27 @@ impl<G: Gateway> Stream<G> {
         }
         self.waiting = Some(waiting);
         if end_of_stream {
-            return self.run_request_path().await;
+            return self.run_request_path(Vec::new(), Phase::Headers).await;
         }
         Step::Reply(continue_headers(EnvoyResponseKind::Request))
     }
 
-    async fn request_body(&mut self, chunk: Vec<u8>, end_of_stream: bool) -> Step {
+    /// The request body. Envoy sends a BUFFERED body as one message once
+    /// the whole body has arrived, and waits for its reply before sending
+    /// trailers; a body over its buffer limit it refuses itself. The gRPC
+    /// message limit bounds what reaches this point.
+    async fn request_body(&mut self, body: Vec<u8>) -> Step {
         if self.waiting.is_none() {
-            return Step::Last(policy_error(None));
+            // Before the headers, or after the body: BUFFERED sends one.
+            return Step::Last(policy_error(self.request_id.as_ref()));
         }
-        let total = self.request_body.len().saturating_add(chunk.len());
-        if total > self.server.settings.grpc.max_message_bytes {
-            drop(self.waiting.take());
-            return Step::Last(immediate(
-                &EnvoyImmediateResponse::from_refusal(Refusal::new(
-                    Reason::TooLarge,
-                    Stage::Validate,
-                )),
-                None,
-            ));
-        }
-        self.request_body.extend_from_slice(&chunk);
-        if !end_of_stream {
-            return Step::Nothing;
-        }
-        self.run_request_path().await
+        self.run_request_path(body, Phase::Body).await
     }
 
-    async fn run_request_path(&mut self) -> Step {
+    async fn run_request_path(&mut self, body: Vec<u8>, phase: Phase) -> Step {
         let Some(waiting) = self.waiting.take() else {
             return Step::Last(policy_error(None));
         };
-        let body = std::mem::take(&mut self.request_body);
         self.request_id = request_id(&body);
         let (reply, answer) = oneshot::channel();
         let stage = Stage2 {
@@ -617,6 +697,7 @@ impl<G: Gateway> Stream<G> {
                     response,
                 } = *forwarded;
                 self.sent = Some((sent, response));
+                self.forwarded = true;
                 let mutation = HeaderMutation {
                     set_headers: header_mutation
                         .set_headers()
@@ -627,6 +708,7 @@ impl<G: Gateway> Stream<G> {
                 };
                 Step::Reply(replace_body(
                     EnvoyResponseKind::Request,
+                    phase,
                     body,
                     Some(mutation),
                 ))
@@ -661,54 +743,147 @@ impl<G: Gateway> Stream<G> {
             .and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok())
             .unwrap_or(0);
         if end_of_stream {
-            return self.finish_response().await;
+            return self.finish_response(Vec::new(), ResponseEnd::Headers).await;
         }
         Step::Reply(continue_headers(EnvoyResponseKind::Response))
     }
 
-    async fn response_body(&mut self, chunk: Vec<u8>, end_of_stream: bool) -> Step {
+    /// The response body: one message, as for the request.
+    async fn response_body(&mut self, body: Vec<u8>) -> Step {
         if self.sent.is_none() {
             return Step::Last(policy_error(self.request_id.as_ref()));
         }
-        let total = self.response_body.len().saturating_add(chunk.len());
-        if total > self.server.settings.grpc.max_message_bytes {
-            // The backend answered more than the stream may carry. The
-            // call was sent; its response is withheld and it is recorded as
-            // answered with an unreadable response.
-            self.response_body.clear();
-            self.response_status = 0;
-            return self.finish_response().await;
-        }
-        self.response_body.extend_from_slice(&chunk);
-        if !end_of_stream {
-            return Step::Nothing;
-        }
-        self.finish_response().await
+        self.finish_response(body, ResponseEnd::Body).await
     }
 
-    /// Gate 8 and the outcome record.
-    async fn finish_response(&mut self) -> Step {
+    /// Request trailers: after the body's reply, or after the headers' when
+    /// the request has no body.
+    fn request_trailers(&mut self, trailers: Option<crate::proto::HeaderMap>) -> Step {
+        if let Some(waiting) = self.waiting.take() {
+            // Trailers and no body. Envoy has held the headers for a body,
+            // and they have had none of the call's mutations: answered, the
+            // request would go upstream ungoverned, with whatever headers
+            // the caller sent. An MCP request is its body. Dropping the
+            // entry makes the call's thread abandon it.
+            drop(waiting);
+            return Step::Last(immediate(
+                &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                    Reason::MalformedRequest,
+                    Stage::Validate,
+                )),
+                None,
+            ));
+        }
+        if !self.forwarded {
+            return Step::Last(policy_error(self.request_id.as_ref()));
+        }
+        Step::Reply(remove_trailers(EnvoyResponseKind::Request, trailers))
+    }
+
+    /// Response trailers. Envoy holds a BUFFERED response until they are
+    /// answered. When a body came before them Gate 8 has ruled; when none
+    /// did, it rules now, on a response with no body.
+    async fn response_trailers(&mut self, trailers: Option<crate::proto::HeaderMap>) -> Step {
+        if self.sent.is_some() {
+            return self
+                .finish_response(Vec::new(), ResponseEnd::Trailers(trailers))
+                .await;
+        }
+        if self.released {
+            return Step::Reply(remove_trailers(EnvoyResponseKind::Response, trailers));
+        }
+        Step::Last(policy_error(self.request_id.as_ref()))
+    }
+
+    /// Gate 8 and the outcome record, answering the message that ended the
+    /// response.
+    async fn finish_response(&mut self, body: Vec<u8>, end: ResponseEnd) -> Step {
         let Some((sent, mut hooks)) = self.sent.take() else {
             return Step::Last(policy_error(self.request_id.as_ref()));
         };
         let response = BackendResponse {
             status: self.response_status,
             headers: std::mem::take(&mut self.response_headers),
-            body: std::mem::take(&mut self.response_body),
+            body,
         };
         let backend = hooks.backend_result(&response);
         let answered = sent.answered();
         let tag = answered.tag();
         let operation = answered.operation().clone();
-        let reply = hooks.response_reply(tag, &operation, response);
-        let (outcome, record) = answered.record(backend, reply).await.into_parts();
-        self.server.gateway.outcome_recorded(record);
-        match outcome {
-            tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
-                self.server
-                    .gateway
-                    .delivered(delivery.operation(), delivery.settled());
-                let body = delivery.into_response();
+        let mut reply = hooks.response_reply(tag, &operation, response);
+        if matches!(end, ResponseEnd::Trailers(_))
+            && let Ok(ruling) = &mut reply
+            && matches!(&ruling.answer, ResponseAnswer::Release(body) if !body.is_empty())
+        {
+            // Released in reply to trailers, a body cannot reach the
+            // caller: a trailers reply carries none. It is withheld, and
+            // recorded as withheld, rather than lost.
+            tracing::warn!(
+                operation = %operation,
+                "Gate 8 released a body for a response that had none; withheld"
+            );
+            ruling.answer = ResponseAnswer::Withhold;
+        }
+        // The record is the sent call's last duty and must not be lost with
+        // the stream, which can end while the outcome is being appended:
+        // the server's stream lifetime runs out, or Envoy goes away. It
+        // runs as its own task, which the stream waits for but does not
+        // own, and settles a withheld response's debt itself.
+        let gateway = Arc::clone(&self.server.gateway);
+        let recorded = tokio::spawn(async move {
+            let (outcome, record) = answered.record(backend, reply).await.into_parts();
+            gateway.outcome_recorded(record);
+            match outcome {
+                tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
+                    // Released: the hooks closed the operation, and the
+                    // route's slot is settled here, with the stream or
+                    // without it.
+                    gateway.delivered(delivery.operation(), delivery.settled());
+                    Ruled::Deliver(delivery.into_response())
+                }
+                tatarus_envoy::ExtProcResponseOutcome::Withhold {
+                    response,
+                    mut refused,
+                } => {
+                    if let Some(debt) = refused.take_debt() {
+                        gateway.settle(debt);
+                    }
+                    Ruled::Withhold(response)
+                }
+            }
+        });
+        let ruled = match recorded.await {
+            Ok(ruled) => ruled,
+            Err(error) => {
+                // The task panicked and dropped what it held; `tatarus-pep`
+                // counts the drop. The backend may have acted: the caller
+                // is told the outcome is unknown, not to retry.
+                tracing::error!(%error, operation = %operation, "recording a call's outcome failed");
+                return Step::Last(immediate(
+                    &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                        Reason::OutcomeUnknown,
+                        Stage::InspectAndRecord,
+                    )),
+                    self.request_id.as_ref(),
+                ));
+            }
+        };
+        match ruled {
+            Ruled::Deliver(body) => {
+                self.released = true;
+                let phase = match end {
+                    // The release is empty here: a body was withheld above.
+                    ResponseEnd::Trailers(trailers) => {
+                        return Step::Reply(remove_trailers(EnvoyResponseKind::Response, trailers));
+                    }
+                    // No body came and none is released: the headers pass
+                    // as they are.
+                    ResponseEnd::Headers if body.is_empty() => {
+                        return Step::Reply(continue_headers(EnvoyResponseKind::Response));
+                    }
+                    ResponseEnd::Headers => Phase::Headers,
+                    ResponseEnd::Body => Phase::Body,
+                };
                 let mutation = HeaderMutation {
                     set_headers: vec![HeaderValueOption::overwrite(
                         "content-length",
@@ -718,19 +893,12 @@ impl<G: Gateway> Stream<G> {
                 };
                 Step::Reply(replace_body(
                     EnvoyResponseKind::Response,
+                    phase,
                     body,
                     Some(mutation),
                 ))
             }
-            tatarus_envoy::ExtProcResponseOutcome::Withhold {
-                response,
-                mut refused,
-            } => {
-                if let Some(debt) = refused.take_debt() {
-                    self.server.gateway.settle(debt);
-                }
-                Step::Last(immediate(&response, self.request_id.as_ref()))
-            }
+            Ruled::Withhold(response) => Step::Last(immediate(&response, self.request_id.as_ref())),
         }
     }
 

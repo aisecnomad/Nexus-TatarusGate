@@ -301,6 +301,10 @@ impl World {
                     resource_uri: ResourceUri::parse(CONNECTOR_RESOURCE).unwrap(),
                     agentic: Some(false),
                     supported_scopes: scopes,
+                    // Each tool behind the connector records its effect (a read and an
+                    // additive write), so no scope covers a destructive tool and none
+                    // needs an approval at mint.
+                    destructive_scopes: BTreeSet::new(),
                 }],
             };
             let signers: [&dyn Signer; 2] = [&reviewer_a, &reviewer_b];

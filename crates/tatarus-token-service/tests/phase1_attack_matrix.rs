@@ -232,6 +232,7 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
             agentic: Some(false), // Deterministic tool server -> spends 0 hops!
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
+            destructive_scopes: BTreeSet::new(),
         };
 
         let ledger_mcp = MinimalBackendEntry {
@@ -241,6 +242,7 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
             agentic: Some(false),
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
+            destructive_scopes: BTreeSet::new(),
         };
 
         let specialist_agent = MinimalAgentEntry {
@@ -762,6 +764,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         resource_uri: ResourceUri::parse("https://support.internal/mcp").unwrap(),
         agentic: Some(false),
         supported_scopes: BTreeSet::from([ticket_scope.clone()]),
+        destructive_scopes: BTreeSet::new(),
     });
     doc.agents.push(MinimalAgentEntry {
         name: BackendName::parse("support-agent").unwrap(),

@@ -175,6 +175,17 @@ async fn a_call_is_checked_forwarded_and_its_response_released() {
     assert_eq!(sorted.intents.len(), 1);
     assert_eq!(sorted.outcomes.len(), 1);
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    // The released call's reservation reached the gateway once, under the
+    // operation its outcome was recorded under: `Gateway::delivered` is how
+    // a deployment settles the route's slot.
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.delivered.len(), 1, "{:?}", seen.delivered);
+        assert_eq!(
+            seen.delivered[0].0,
+            sorted.outcomes[0].statement().operation_id
+        );
+    }
     harness.stop().await;
 }
 
@@ -533,6 +544,11 @@ async fn a_withheld_response_is_an_immediate_response_and_the_outcome_is_recorde
         let seen = harness.gateway.seen();
         assert_eq!(seen.records.len(), 1);
         assert_eq!(seen.settled.len(), 0, "{:?}", seen.settled);
+        assert!(
+            seen.delivered.is_empty(),
+            "a withheld response is not delivered: {:?}",
+            seen.delivered
+        );
     }
     harness.stop().await;
 }
@@ -566,8 +582,8 @@ async fn a_workload_that_is_not_envoy_gets_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_method_an_oversized_frame_and_a_compressed_frame_get_grpc_statuses() {
     let harness = Harness::start_with(Script::default(), |mut settings| {
-        // Room for a CheckRequest with a certificate in it, not for two
-        // body chunks of 5,000 bytes.
+        // Room for a CheckRequest with a certificate in it, not for a body
+        // of 9,000 bytes.
         settings.grpc = GrpcLimits {
             max_message_bytes: 8 * 1024,
         };
@@ -605,8 +621,10 @@ async fn an_unknown_method_an_oversized_frame_and_a_compressed_frame_get_grpc_st
         .await;
     assert_eq!(status, i32::from(Code::UNIMPLEMENTED.value()));
 
-    // A body larger than the limit, sent in two messages, is refused on
-    // the stream with 413 and the admitted call is handed back.
+    // A body message over the limit ends the stream with
+    // RESOURCE_EXHAUSTED before it is read, and the admitted call is
+    // handed back. (A BUFFERED body is one message; Envoy refuses a body
+    // over its own buffer limit with 413 before sending it.)
     let check = envoy
         .check(&check_request(
             Some(harness.caller_certificate()),
@@ -618,17 +636,14 @@ async fn an_unknown_method_an_oversized_frame_and_a_compressed_frame_get_grpc_st
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
     let _continue = stream.next().await.unwrap();
-    let mut first = request_body(&vec![b'x'; 5_000]);
-    if let Some(tatarus_extproc_server::proto::Request::RequestBody(b)) = &mut first.request {
-        b.end_of_stream = false;
-    }
-    stream.send(&first).await;
-    stream.send(&request_body(&vec![b'y'; 5_000])).await;
-    let (status, _) = immediate_status(&stream.next().await.unwrap());
-    assert_eq!(status, 413);
-    assert_eq!(stream.finish().await, 0);
+    stream.send(&request_body(&vec![b'x'; 9_000])).await;
+    assert_eq!(
+        stream.finish().await,
+        i32::from(Code::RESOURCE_EXHAUSTED.value())
+    );
     assert!(eventually(|| harness.gateway.seen().settled.len() == 1).await);
     assert_eq!(harness.gateway.seen().exchanges, 0);
+    assert!(harness.gateway.seen().bodies.is_empty());
     harness.stop().await;
 }
 

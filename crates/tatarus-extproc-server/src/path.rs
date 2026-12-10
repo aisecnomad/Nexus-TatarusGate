@@ -315,6 +315,27 @@ fn request_path<G: Gateway>(
         }
     };
     let settings = observed_settings(parts.route.configured.clone(), &stream);
+    if !buffered_both_ways(&settings) {
+        // The audit in `process_request` permits a full-duplex streamed
+        // body the server holds (`MODE-081`). This server cannot serve
+        // one: it replaces a body with one `body` mutation, which Envoy
+        // applies only to a BUFFERED body, and full-duplex replies are
+        // `streamed_response` mutations it does not write. Forwarded, the
+        // backend would not receive the Engine's payload. Refused as the
+        // audit refuses, before the ports see the body.
+        tracing::error!(
+            trace_id = %trace_id,
+            request_body_mode = ?settings.processing_mode.request_body_mode,
+            response_body_mode = ?settings.processing_mode.response_body_mode,
+            "the stream's bodies are not BUFFERED, the only mode this server serves; call refused"
+        );
+        gateway.settle(admitted.abandon());
+        return StreamOutcome::Immediate(refusal(
+            Reason::PolicyError,
+            Stage::Validate,
+            Some(trace_id),
+        ));
+    }
 
     // The gates take the call's facts; the Engine port reads the body it
     // is given here, and nothing else.
@@ -401,6 +422,13 @@ fn request_path<G: Gateway>(
             StreamOutcome::Immediate(response)
         }
     }
+}
+
+/// Whether both bodies are BUFFERED, the one mode whose replies this
+/// server writes.
+fn buffered_both_ways(settings: &StreamSettings) -> bool {
+    settings.processing_mode.request_body_mode == ExtProcBodyMode::Buffered
+        && settings.processing_mode.response_body_mode == ExtProcBodyMode::Buffered
 }
 
 /// The configured settings with what the stream shows written over them.

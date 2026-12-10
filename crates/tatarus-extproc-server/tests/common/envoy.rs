@@ -32,9 +32,9 @@ use tatarus_extproc_server::grpc::{
 };
 use tatarus_extproc_server::proto::{
     AttributeContext, AttributeRequest, CHECK_PATH, CheckRequest, CheckResponse,
-    HeaderMap as EnvoyHeaderMap, HeaderValue, HttpBody, HttpHeaders, HttpRequest, PROCESS_PATH,
-    Peer, ProcessingRequest, ProcessingResponse, ProtocolConfiguration, Request as EnvoyRequest,
-    body_send_mode,
+    HeaderMap as EnvoyHeaderMap, HeaderValue, HeaderValueOption, HttpBody, HttpHeaders,
+    HttpRequest, HttpTrailers, PROCESS_PATH, Peer, ProcessingRequest, ProcessingResponse,
+    ProtocolConfiguration, Request as EnvoyRequest, body_send_mode,
 };
 use tatarus_extproc_server::{
     BackendResponse, CallParts, Gateway, PresentedPeer, ProcessingServer, RequestSink,
@@ -142,6 +142,11 @@ pub struct Script {
     pub exchange_down: bool,
     /// Gate 8 withholds the response.
     pub withhold_response: bool,
+    /// Gate 8 releases this body instead of the backend's.
+    pub release_body: Option<Vec<u8>>,
+    /// How Envoy is configured for the route, when not the conformant
+    /// buffered settings.
+    pub route_settings: Option<RouteSettings>,
 }
 
 /// What the gateway saw.
@@ -315,6 +320,7 @@ impl TokenExchangePort for Exchange {
 
 pub struct Hooks {
     withhold: bool,
+    release_body: Option<Vec<u8>>,
     seen: Arc<Mutex<Seen>>,
 }
 
@@ -343,7 +349,7 @@ impl ResponseHooks for Hooks {
             answer: if self.withhold {
                 ResponseAnswer::Withhold
             } else {
-                ResponseAnswer::Release(response.body)
+                ResponseAnswer::Release(self.release_body.clone().unwrap_or(response.body))
             },
         })
     }
@@ -384,6 +390,7 @@ impl Gateway for ScriptedGateway {
             ),
             response: Hooks {
                 withhold: self.script.withhold_response,
+                release_body: self.script.release_body.clone(),
                 seen: self.seen.clone(),
             },
             target: if known {
@@ -396,7 +403,11 @@ impl Gateway for ScriptedGateway {
                 sender_cnf_thumbprint: digest(0xEE),
                 hops_left: 2,
             }),
-            route: RouteSettings::conformant(Duration::from_millis(1_600)),
+            route: self
+                .script
+                .route_settings
+                .clone()
+                .unwrap_or_else(|| RouteSettings::conformant(Duration::from_millis(1_600))),
         }
     }
 
@@ -603,19 +614,20 @@ impl Client {
         let http_status = response.status().as_u16();
         let header_status = grpc_status(response.headers());
         let mut reader = MessageReader::new(response.into_body(), GrpcLimits::default());
-        let read = reader.next::<CheckResponse>().await;
-        let status = match read {
-            Ok(_) => reader
-                .trailers()
-                .and_then(grpc_status)
-                .or(header_status)
-                .unwrap_or(-1),
-            Err(_) => reader
-                .trailers()
-                .and_then(grpc_status)
-                .or(header_status)
-                .unwrap_or(-2),
+        // Read to the end of the body: the status is in its trailers, after
+        // any message the server answered with.
+        let unreadable = loop {
+            match reader.next::<CheckResponse>().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break false,
+                Err(_) => break true,
+            }
         };
+        let status = reader
+            .trailers()
+            .and_then(grpc_status)
+            .or(header_status)
+            .unwrap_or(if unreadable { -2 } else { -1 });
         (http_status, status)
     }
 
@@ -673,6 +685,12 @@ pub struct Stream {
 impl Stream {
     pub async fn send(&mut self, message: &ProcessingRequest) {
         self.sender.as_ref().unwrap().send(message).await.unwrap();
+    }
+
+    /// Sends bytes as they are: for messages framed by the test, such as
+    /// two messages in one DATA frame.
+    pub async fn send_raw(&mut self, bytes: Bytes) {
+        self.sender.as_ref().unwrap().send_raw(bytes).await.unwrap();
     }
 
     /// The next response, or `None` when the server ended the stream.
@@ -818,18 +836,102 @@ pub fn response_body(body: &[u8]) -> ProcessingRequest {
     }
 }
 
-/// The tag `Check` set, from its response.
+/// The value Envoy's `ext_authz` gRPC client takes from a header the
+/// server sets: the string `value` field alone. The client copies
+/// `header().value()` and never reads `raw_value`, so a header the server
+/// sends only in `raw_value` reaches the request empty.
+pub fn ext_authz_value(option: &HeaderValueOption) -> &str {
+    option.header.as_ref().map_or("", |h| h.value.as_str())
+}
+
+/// The tag `Check` set, from its response, as Envoy reads it.
 pub fn tag_of(response: &CheckResponse) -> String {
     let Some(tatarus_extproc_server::proto::HttpResponse::OkResponse(ok)) = &response.http_response
     else {
         panic!("not allowed: {response:?}");
     };
-    let header = ok
+    let option = ok
         .headers
         .iter()
-        .find_map(|option| option.header.as_ref().filter(|h| h.key == "x-tatarus-call"))
+        .find(|option| {
+            option
+                .header
+                .as_ref()
+                .is_some_and(|h| h.key == "x-tatarus-call")
+        })
         .expect("the tag header");
-    String::from_utf8(header.bytes().to_vec()).unwrap()
+    ext_authz_value(option).to_owned()
+}
+
+/// A request body message with `end_of_stream` as given. In BUFFERED mode
+/// Envoy sends the whole body in one message, and `end_of_stream` is false
+/// when trailers follow it.
+pub fn request_body_with(body: &[u8], end_of_stream: bool) -> ProcessingRequest {
+    ProcessingRequest {
+        request: Some(EnvoyRequest::RequestBody(HttpBody {
+            body: body.to_vec(),
+            end_of_stream,
+        })),
+        observability_mode: false,
+        protocol_config: None,
+    }
+}
+
+/// A response body message with `end_of_stream` as given.
+pub fn response_body_with(body: &[u8], end_of_stream: bool) -> ProcessingRequest {
+    ProcessingRequest {
+        request: Some(EnvoyRequest::ResponseBody(HttpBody {
+            body: body.to_vec(),
+            end_of_stream,
+        })),
+        observability_mode: false,
+        protocol_config: None,
+    }
+}
+
+/// Response headers with `end_of_stream` as given: true for a response
+/// with no body, such as a 204.
+pub fn response_headers_with(status: &str, end_of_stream: bool) -> ProcessingRequest {
+    ProcessingRequest {
+        request: Some(EnvoyRequest::ResponseHeaders(headers_message(
+            &[(":status", status), ("content-type", "application/json")],
+            end_of_stream,
+        ))),
+        observability_mode: false,
+        protocol_config: None,
+    }
+}
+
+/// Request trailers.
+pub fn request_trailers(pairs: &[(&str, &str)]) -> ProcessingRequest {
+    ProcessingRequest {
+        request: Some(EnvoyRequest::RequestTrailers(HttpTrailers {
+            trailers: Some(EnvoyHeaderMap {
+                headers: pairs
+                    .iter()
+                    .map(|(k, v)| HeaderValue::raw(k, v.as_bytes()))
+                    .collect(),
+            }),
+        })),
+        observability_mode: false,
+        protocol_config: None,
+    }
+}
+
+/// Response trailers.
+pub fn response_trailers(pairs: &[(&str, &str)]) -> ProcessingRequest {
+    ProcessingRequest {
+        request: Some(EnvoyRequest::ResponseTrailers(HttpTrailers {
+            trailers: Some(EnvoyHeaderMap {
+                headers: pairs
+                    .iter()
+                    .map(|(k, v)| HeaderValue::raw(k, v.as_bytes()))
+                    .collect(),
+            }),
+        })),
+        observability_mode: false,
+        protocol_config: None,
+    }
 }
 
 /// Polls `condition` until it holds or `GENEROUS` passes.

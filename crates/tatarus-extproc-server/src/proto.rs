@@ -39,8 +39,11 @@ pub const PROCESS_PATH: &str = "/envoy.service.ext_proc.v3.ExternalProcessor/Pro
 // ---------------------------------------------------------------------------
 
 /// `envoy.config.core.v3.HeaderValue`. Envoy fills `raw_value` on the
-/// messages it sends to a processing server and reads either on the ones it
-/// receives; this server writes `raw_value` and reads whichever is set.
+/// messages it sends to a processing server, and its `ext_proc` filter reads
+/// `raw_value` on the mutations it receives. Its `ext_authz` gRPC client is
+/// different: it copies only the string `value` into the request it lets
+/// through or the reply it denies with. This server reads whichever field is
+/// set, writes `raw_value` to `ext_proc` and writes `value` to `ext_authz`.
 #[derive(Clone, PartialEq, Eq, Message)]
 #[prost(skip_debug)]
 pub struct HeaderValue {
@@ -63,13 +66,25 @@ impl HeaderValue {
         }
     }
 
-    /// A header to send, in `raw_value`.
+    /// A header to send to the `ext_proc` filter, in `raw_value`.
     #[must_use]
     pub fn raw(key: &str, value: &[u8]) -> Self {
         Self {
             key: key.to_owned(),
             value: String::new(),
             raw_value: value.to_vec(),
+        }
+    }
+
+    /// A header to send to the `ext_authz` client, in the string `value`:
+    /// the only field that client copies. A value written to `raw_value`
+    /// there reaches the request empty.
+    #[must_use]
+    pub fn text(key: &str, value: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            raw_value: Vec::new(),
         }
     }
 }
@@ -102,11 +117,22 @@ pub struct HeaderValueOption {
 }
 
 impl HeaderValueOption {
-    /// Sets `key` to `value`, replacing any value the request carried.
+    /// Sets `key` to `value`, replacing any value the request carried: for
+    /// the `ext_proc` filter, which reads `raw_value`.
     #[must_use]
     pub fn overwrite(key: &str, value: &[u8]) -> Self {
         Self {
             header: Some(HeaderValue::raw(key, value)),
+            append_action: header_append_action::OVERWRITE_IF_EXISTS_OR_ADD,
+        }
+    }
+
+    /// Sets `key` to `value`, replacing any value the request carried: for
+    /// the `ext_authz` client, which reads the string `value`.
+    #[must_use]
+    pub fn overwrite_text(key: &str, value: &str) -> Self {
+        Self {
+            header: Some(HeaderValue::text(key, value)),
             append_action: header_append_action::OVERWRITE_IF_EXISTS_OR_ADD,
         }
     }
