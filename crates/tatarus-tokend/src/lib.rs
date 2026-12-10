@@ -1,0 +1,35 @@
+//! The Token Service as a process.
+//!
+//! [`tatarus_token_service`] is the service as a library: it mints, exchanges and renews tokens
+//! under the rules of `tatarus-token`, and holds the tree state those rules need. This crate puts
+//! it on the network as ADR 0015 describes: JSON over HTTP on mutual TLS 1.3 with SPIFFE
+//! identities, each endpoint authorised by the caller's SPIFFE ID against an allowlist taken from
+//! the signed entry catalog, bodies read by `tatarus-canon` into types that deny unknown members,
+//! errors that are a [`Refusal`](tatarus_core::Refusal) and nothing more.
+//!
+//! What the process adds around the library, each of which fails closed:
+//!
+//! - [`revocation`]: the set the mint path consults is built from the verified revocation list,
+//!   and a mint is refused when the evidence that the list is current is too old for its kind;
+//! - [`mintlog`]: a mint record is durable on the Receipt WAL quorum before the token leaves;
+//! - [`feed`]: dispatch intents are read from a Receipt WAL replica, verified, and offered to the
+//!   service, so that an exchange for a high-impact call is held to the intent on record;
+//! - [`replay`]: the nonce store of the high-assurance exchange, for a deployment of one replica.
+//!
+//! The wire messages are in [`wire`]; the endpoints are in [`server`]; [`config`] reads the
+//! process's signed and pinned inputs.
+
+pub mod config;
+pub mod feed;
+pub mod log;
+pub mod mintlog;
+pub(crate) mod refusal;
+pub mod replay;
+pub mod revocation;
+pub mod server;
+pub mod wire;
+
+pub use mintlog::{MintLog, MintLogUnavailable, WalMintLog};
+pub use replay::MemoryReplayStore;
+pub use revocation::{ReplicaView, RevocationSource, StaleRevocation};
+pub use server::{EndpointParts, TokenEndpoint, serve};

@@ -54,7 +54,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | Component | Level on this branch | Crates here | Elsewhere | Requirements naming it |
 | --- | --- | --- | --- | ---: |
 | `engine` | library | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy`, `tatarus-engine` | none | 1,489 |
-| `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation`, `tatarus-approval`, `tatarus-wal` | none | 716 |
+| `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation`, `tatarus-approval`, `tatarus-wal`, `tatarus-tokend` | none | 716 |
 | `registry` | library | `tatarus-registry` | none | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
 | `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |

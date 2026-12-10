@@ -1029,6 +1029,11 @@ fn a_forwarded_svid_is_verified_against_the_own_domains_anchors_only() {
         proven.thumbprint(),
         &tatarus_crypto::sha256(honest.certificate_der())
     );
+    // The actor is held as the same identity a connection from it would
+    // have proved: its SPIFFE ID, its pod instance and its certificate.
+    assert_eq!(proven.peer().spiffe_id(), &victim);
+    assert_eq!(proven.peer().pod_uid(), Some(&victim_pod));
+    assert_eq!(proven.peer().certificate_thumbprint(), proven.thumbprint());
 
     // An unpartitioned bundle that holds both roots cannot tell them apart,
     // and the own domain's SPIFFE ID in the leaf does not make the partner

@@ -1,0 +1,467 @@
+//! The start-up checks of `tatarus-tokend`: what `check-config` and `serve` refuse before a socket
+//! is opened. Each case is one way a deployment's files can be wrong or tampered with, and the
+//! process must refuse to start on it and not serve on a default.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tatarus_core::{
+    BackendName, Clock, KeyCustody, Namespace, PersonId, ResourceUri, ScopeName, SpiffeId,
+    SystemClock, TrustDomain, UnixMillis,
+};
+use tatarus_crypto::{
+    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
+    sha256,
+};
+use tatarus_registry::StateIsolation;
+use tatarus_token_service::entry_file::{MIN_ENTRY_REVIEWERS, MINIMAL_ENTRY_SCHEMA};
+use tatarus_token_service::{
+    MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc, sign_minimal_entry_catalog,
+};
+use tatarus_tokend::config::Config;
+use tatarus_trust::{
+    CertificateRequest, NodeCertificateRequest, NodeChain, Role, TRUST_ROOTS_SCHEMA, TrustRoot,
+    TrustRootsDocument, TrustSigner, WorkingKeyClass, issue_key_certificate,
+    issue_node_certificate, payload_type, sign_statement,
+};
+use tempfile::TempDir;
+
+const DOMAIN: &str = "prod.tatarus.internal";
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+fn spiffe(ns: &str, sa: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/{ns}/sa/{sa}")).unwrap()
+}
+
+fn name(text: &str) -> BackendName {
+    BackendName::parse(text).unwrap()
+}
+
+/// Everything a deployment's files hold, valid as of now, written to a directory.
+struct Deployment {
+    dir: TempDir,
+    now: UnixMillis,
+    service: SpiffeId,
+    reviewers: [SigningKey; 2],
+    roots_bytes: Vec<u8>,
+    roots: tatarus_trust::TrustRoots,
+    node_key: SigningKey,
+    node_chain: NodeChain,
+}
+
+impl Deployment {
+    fn path(&self, file: &str) -> PathBuf {
+        self.dir.path().join(file)
+    }
+
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let now = SystemClock.now();
+        let before = UnixMillis(now.0.saturating_sub(3_600_000));
+        let after = now.plus(HOUR.saturating_mul(24 * 100));
+        let service = spiffe("tatarus-system", "token-service");
+        let enrolment = spiffe("tatarus-system", "enrolment");
+        let manager = SoftwareKeyStore::create(
+            &dir.path().join("km"),
+            AccessPolicy {
+                issuer: service.clone(),
+                revocation: spiffe("tatarus-system", "revocation"),
+                freshness: spiffe("tatarus-system", "freshness"),
+                enrolment: enrolment.clone(),
+                ledger_checkpoint: spiffe("tatarus-system", "audit-ledger"),
+                agent_card: spiffe("tatarus-system", "registry"),
+                argument_hash: spiffe("tatarus-system", "gateway-hash"),
+                session_seal: spiffe("tatarus-system", "gateway-session"),
+                approval_code: spiffe("tatarus-system", "approval-verifier"),
+                subject_map: service.clone(),
+            },
+        )
+        .unwrap();
+        let reviewers = [
+            SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap(),
+            SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap(),
+        ];
+        let document = TrustRootsDocument {
+            schema: TRUST_ROOTS_SCHEMA.to_owned(),
+            version: 1,
+            trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
+            custody: KeyCustody::Evaluation,
+            roots: RootKeyClass::ALL
+                .into_iter()
+                .map(|class| TrustRoot {
+                    class,
+                    key: manager.root_public_key(class).unwrap(),
+                    not_before: before,
+                    not_after: after,
+                })
+                .collect(),
+            signers: reviewers
+                .iter()
+                .zip(["person:7f3a9c01", "person:7f3a9c02"])
+                .map(|(key, person)| TrustSigner {
+                    subject: PersonId::parse(person).unwrap(),
+                    key: key.public_key(),
+                    roles: BTreeSet::from([Role::RegistryReviewer]),
+                    not_after: after,
+                })
+                .collect(),
+        };
+        let roots_bytes = tatarus_canon::canonical_bytes_of(&document).unwrap();
+        let roots = tatarus_trust::TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
+
+        let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let enrolment_cert = issue_key_certificate(
+            &manager,
+            RootKeyClass::Enrolment,
+            &enrolment,
+            CertificateRequest {
+                class: WorkingKeyClass::EnrolmentSigning,
+                key: enrolment_key.public_key(),
+                subject: enrolment.clone(),
+                pod_uid: None,
+                issued_at: before,
+                not_before: before,
+                not_after: now.plus(HOUR.saturating_mul(10)),
+            },
+        )
+        .unwrap();
+        let node_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let node_chain = issue_node_certificate(
+            &enrolment_key,
+            &enrolment_cert,
+            NodeCertificateRequest {
+                key: node_key.public_key(),
+                subject: service.clone(),
+                pod_uid: None,
+                issued_at: before,
+                not_before: before,
+                not_after: now.plus(HOUR),
+            },
+        )
+        .unwrap();
+        drop(manager);
+
+        let deployment = Self {
+            dir,
+            now,
+            service,
+            reviewers,
+            roots_bytes,
+            roots,
+            node_key,
+            node_chain,
+        };
+        fs::create_dir(deployment.path("state")).unwrap();
+        deployment.write("trust-roots.json", &deployment.roots_bytes);
+        deployment.write_catalog(1, 2);
+        deployment.write_node_key(&deployment.node_key);
+        deployment.write(
+            "node-chain.json",
+            &serde_json::to_vec(&deployment.node_chain).unwrap(),
+        );
+        deployment.write("entry.pub", &[7; 32]);
+        deployment.write("freshness.pub", &[8; 32]);
+        deployment
+    }
+
+    fn write(&self, file: &str, bytes: &[u8]) {
+        let path = self.path(file);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn write_node_key(&self, key: &SigningKey) {
+        self.write("node.key", &key.to_pkcs8().unwrap());
+    }
+
+    /// The catalog document at `version`: one agent that may reach one payments tool.
+    fn catalog_doc(&self, version: u64) -> MinimalEntryCatalogDoc {
+        let finance = Namespace::parse("finance").unwrap();
+        let refund = ScopeName::parse("payments:refund").unwrap();
+        MinimalEntryCatalogDoc {
+            schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
+            version,
+            trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
+            edge_initiators: BTreeSet::from([spiffe("tatarus-system", "gateway-edge")]),
+            forwarding_gateways: BTreeSet::new(),
+            agents: vec![MinimalAgentEntry {
+                name: name("specialist-agent"),
+                namespace: finance.clone(),
+                spiffe_id: spiffe("finance", "specialist-agent"),
+                resource_uri: Some(ResourceUri::parse("https://specialist.internal/a2a").unwrap()),
+                image_digest: sha256(b"specialist-image-v1"),
+                state_isolation: Some(StateIsolation::SingleUser),
+                max_hops: Some(2),
+                supported_scopes: BTreeSet::new(),
+                allowed_targets: BTreeMap::from([(
+                    name("payments-mcp"),
+                    BTreeSet::from([refund.clone()]),
+                )]),
+            }],
+            backends: vec![MinimalBackendEntry {
+                name: name("payments-mcp"),
+                namespace: finance,
+                spiffe_id: spiffe("finance", "payments-mcp"),
+                resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
+                agentic: Some(false),
+                supported_scopes: BTreeSet::from([refund]),
+                cumulative_limits: BTreeMap::new(),
+                high_impact_tools: BTreeSet::new(),
+            }],
+        }
+    }
+
+    /// The catalog at `version`, signed by the first `signers` reviewers.
+    fn write_catalog(&self, version: u64, signers: usize) {
+        let doc = self.catalog_doc(version);
+        let signers: Vec<&dyn tatarus_crypto::Signer> = self
+            .reviewers
+            .iter()
+            .take(signers)
+            .map(|key| key as &dyn tatarus_crypto::Signer)
+            .collect();
+        let bytes = if signers.len() >= MIN_ENTRY_REVIEWERS {
+            let count = signers.len();
+            sign_minimal_entry_catalog(&doc, &self.roots, &signers, count, self.now).unwrap()
+        } else {
+            // The signing helper refuses to emit a catalog the loader would refuse, which is the
+            // right behaviour for production and the wrong one for this test: here the bytes a
+            // careless or hostile signer could produce are built one level down, so that the
+            // loader's own floor is what is being exercised.
+            let payload = tatarus_canon::canonical_bytes_of(&doc).unwrap();
+            let envelope = sign_statement(payload_type::REGISTRY, &payload, &signers).unwrap();
+            tatarus_canon::canonical_bytes_of(&envelope).unwrap()
+        };
+        self.write("entry-catalog.json", &bytes);
+    }
+
+    fn config(&self) -> Value {
+        json!({
+            "bind": "127.0.0.1:0",
+            "identity": {
+                "workload_api_socket": self.path("agent.sock"),
+                "spiffe_id": self.service,
+            },
+            "trust_roots": self.path("trust-roots.json"),
+            "trust_roots_sha256": sha256(&self.roots_bytes),
+            "issuer": "https://tokens.tatarus.internal",
+            "entry_catalog": self.path("entry-catalog.json"),
+            "entry_catalog_reviewers": 2,
+            "key_store": self.path("km"),
+            "state_dir": self.path("state"),
+            "receipt_wal": {
+                "replicas": [{
+                    "host": "127.0.0.1",
+                    "port": 7000,
+                    "identity": spiffe("tatarus-system", "wal-0"),
+                }],
+                "node_key": self.path("node.key"),
+                "node_chain": self.path("node-chain.json"),
+            },
+            "revocation": {
+                "host": "127.0.0.1",
+                "port": 7100,
+                "authority": spiffe("tatarus-system", "revocation"),
+                "cluster": "cluster-a",
+                "entry_key": self.path("entry.pub"),
+                "freshness_key": self.path("freshness.pub"),
+            },
+        })
+    }
+
+    fn load(&self, config: &Value) -> anyhow::Result<Config> {
+        let path = self.path("tokend.json");
+        fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        Config::load(&path)
+    }
+}
+
+fn refused(result: anyhow::Result<impl std::fmt::Debug>) -> String {
+    format!("{:#}", result.unwrap_err())
+}
+
+#[test]
+fn a_consistent_deployment_passes_the_checks() {
+    let deployment = Deployment::new();
+    let verified = deployment
+        .load(&deployment.config())
+        .unwrap()
+        .verify()
+        .unwrap();
+    assert_eq!(verified.catalog_version(), 1);
+    assert_eq!(verified.node_subject(), &deployment.service);
+}
+
+#[test]
+fn a_setting_the_process_does_not_know_is_an_error_and_not_ignored() {
+    let deployment = Deployment::new();
+    let mut config = deployment.config();
+    config["receipt_wall"] = json!({});
+    assert!(deployment.load(&config).is_err());
+
+    let mut nested = deployment.config();
+    nested["revocation"]["clustr"] = json!("cluster-a");
+    assert!(deployment.load(&nested).is_err());
+}
+
+#[test]
+fn trust_roots_that_are_not_the_pinned_ones_are_refused() {
+    let deployment = Deployment::new();
+    let mut config = deployment.config();
+    config["trust_roots_sha256"] = serde_json::to_value(sha256(b"other roots")).unwrap();
+    let message = refused(deployment.load(&config).unwrap().verify());
+    assert!(message.contains("trust roots"), "{message}");
+}
+
+#[test]
+fn a_catalog_that_fewer_reviewers_signed_than_the_floor_is_refused() {
+    let deployment = Deployment::new();
+    deployment.write_catalog(1, 1);
+    let message = refused(deployment.load(&deployment.config()).unwrap().verify());
+    assert!(message.contains("entry catalog"), "{message}");
+}
+
+#[test]
+fn a_catalog_that_was_changed_after_signing_is_refused() {
+    let deployment = Deployment::new();
+    let path = deployment.path("entry-catalog.json");
+    let mut bytes = fs::read(&path).unwrap();
+    // Change one character inside the signed payload. The file stays well-formed JSON, so the
+    // only thing left to refuse it is the signature over the bytes that were changed.
+    let marker = b"\"payload\":\"";
+    let start = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .unwrap()
+        + marker.len()
+        + 20;
+    bytes[start] = if bytes[start] == b'A' { b'B' } else { b'A' };
+    assert!(serde_json::from_slice::<Value>(&bytes).is_ok());
+    deployment.write("entry-catalog.json", &bytes);
+    let message = refused(deployment.load(&deployment.config()).unwrap().verify());
+    assert!(message.contains("entry catalog"), "{message}");
+}
+
+#[test]
+fn a_catalog_signed_by_people_the_roots_do_not_list_is_refused() {
+    // Two signatures satisfy the floor on a count, but the keys are not registry reviewers in the
+    // pinned roots, so the count means nothing.
+    let deployment = Deployment::new();
+    let strangers = [
+        SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap(),
+        SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap(),
+    ];
+    let signers: Vec<&dyn tatarus_crypto::Signer> = strangers
+        .iter()
+        .map(|key| key as &dyn tatarus_crypto::Signer)
+        .collect();
+    let payload = tatarus_canon::canonical_bytes_of(&deployment.catalog_doc(1)).unwrap();
+    let envelope = sign_statement(payload_type::REGISTRY, &payload, &signers).unwrap();
+    deployment.write(
+        "entry-catalog.json",
+        &tatarus_canon::canonical_bytes_of(&envelope).unwrap(),
+    );
+    let message = refused(deployment.load(&deployment.config()).unwrap().verify());
+    assert!(message.contains("entry catalog"), "{message}");
+}
+
+#[test]
+fn an_older_catalog_is_refused_after_a_newer_one_was_accepted() {
+    let deployment = Deployment::new();
+    deployment.write_catalog(5, 2);
+    let first = deployment.load(&deployment.config()).unwrap().verify();
+    assert_eq!(first.unwrap().catalog_version(), 5);
+
+    // A rollback: the file is replaced with the signed catalog of an earlier version. It is
+    // validly signed, which is why the process has to remember what it has accepted.
+    deployment.write_catalog(4, 2);
+    let message = refused(deployment.load(&deployment.config()).unwrap().verify());
+    assert!(message.contains("older"), "{message}");
+
+    // A newer one is accepted.
+    deployment.write_catalog(6, 2);
+    let third = deployment.load(&deployment.config()).unwrap().verify();
+    assert_eq!(third.unwrap().catalog_version(), 6);
+}
+
+#[test]
+fn a_node_key_that_the_chain_does_not_certify_is_refused() {
+    let deployment = Deployment::new();
+    deployment.write_node_key(&SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    let message = refused(deployment.load(&deployment.config()).unwrap().verify());
+    assert!(message.contains("node"), "{message}");
+}
+
+#[test]
+fn a_key_store_that_is_readable_by_others_is_refused() {
+    let deployment = Deployment::new();
+    let store = deployment.path("km");
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    let message = refused(deployment.load(&deployment.config()).unwrap().verify());
+    assert!(message.contains("key store"), "{message}");
+}
+
+#[test]
+fn a_file_that_others_can_write_is_not_read() {
+    let deployment = Deployment::new();
+    for file in [
+        "trust-roots.json",
+        "entry-catalog.json",
+        "node.key",
+        "node-chain.json",
+    ] {
+        let path = deployment.path(file);
+        let before = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            deployment
+                .load(&deployment.config())
+                .unwrap()
+                .verify()
+                .is_err(),
+            "{file} was read though others could write it"
+        );
+        fs::set_permissions(&path, before).unwrap();
+    }
+    // And with every file restored it passes again, so the refusals were the permissions.
+    assert!(
+        deployment
+            .load(&deployment.config())
+            .unwrap()
+            .verify()
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_configuration_that_others_can_write_is_not_read() {
+    let deployment = Deployment::new();
+    let path = deployment.path("tokend.json");
+    fs::write(&path, serde_json::to_vec(&deployment.config()).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(Config::load(&path).is_err());
+}
+
+#[test]
+fn a_request_deadline_outside_its_range_is_refused() {
+    let deployment = Deployment::new();
+    for timeout in [0, 2_001, u64::MAX] {
+        let mut config = deployment.config();
+        config["request_timeout_ms"] = json!(timeout);
+        assert!(deployment.load(&config).is_err(), "{timeout}");
+    }
+    let mut config = deployment.config();
+    config["request_timeout_ms"] = json!(250);
+    assert!(deployment.load(&config).is_ok());
+}

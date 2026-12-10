@@ -1,0 +1,683 @@
+//! The Token Service's endpoints on mutual TLS.
+//!
+//! # Who the caller is
+//!
+//! The caller is the SPIFFE ID, and the pod instance, of the certificate it proved on the
+//! connection ([`tatarus_net::serve`]). No header and no member of a body names a caller: headers
+//! that claim an identity are removed before the request is read, and the messages have no member
+//! for one. Where a forwarding gateway exchanges for an agent, the agent is the one its own
+//! X.509-SVID chain proves, checked against the service's own trust bundle for exactly the
+//! SPIFFE ID and pod the gateway names ([`ActorBody`]).
+//!
+//! # Who may call what
+//!
+//! Every endpoint has an allowlist, taken from the signed entry catalog the service mints under
+//! and denying by default (ADR 0015): the edge initiators start trees, the registered agents and
+//! the forwarding gateways exchange and renew. A caller that is in none is refused before its
+//! body is read. The service repeats these checks where it mints; this is the first refusal, not
+//! the only one.
+//!
+//! # What a mint costs a caller
+//!
+//! In order, each of which fails closed:
+//!
+//! 1. the revocation evidence must be fresh enough for the kind of mint
+//!    ([`RevocationSource`]);
+//! 2. the service mints under its lock, which holds the tree state, so that two requests for one
+//!    tree are serialised as the transactional store requires;
+//! 3. the mint record is made durable on the Receipt WAL quorum ([`MintLog`]);
+//! 4. only then does the token leave.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::RETRY_AFTER;
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use rustls_pki_types::CertificateDer;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tatarus_canon::{canonical_bytes_of, parse_as};
+use tatarus_core::limits::size::MCP_REQUEST_MAX;
+use tatarus_core::{Clock, Reason, Refusal, SpiffeId, Stage, TraceId, UnixMillis};
+use tatarus_crypto::{KeyManager, b64_decode_strict, b64url_decode_strict};
+use tatarus_net::{
+    BodyError, IdentitySource, PeerIdentity, ServerLimits, ServerTls, ShutdownReport,
+    json_response, read_limited_within, strip_untrusted_headers,
+};
+use tatarus_token_service::{
+    AuthFlow, Confirmation, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
+    FederatedRootMintRequest, FeedError, FeedReport, ForwardedProof, IntentFeed, IssuerName,
+    MintError, MintedToken, ProviderKind, RenewalRequest, RootMintRequest, SessionKey,
+    TokenService,
+};
+use tatarus_trust::TrustRoots;
+use tatarus_wal::wire::ReadResponse;
+use tokio::net::TcpListener;
+use tokio::time::Instant;
+
+use crate::mintlog::MintLog;
+use crate::refusal::{classify, new_trace, refusal_for, trace_text};
+use crate::replay::MemoryReplayStore;
+use crate::revocation::RevocationSource;
+use crate::wire::{
+    ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, EXCHANGE_PATH, ExchangeBody,
+    FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, HEALTH_PATH, HealthBody,
+    MAX_CHAIN_CERTIFICATES, MAX_REQUEST_BYTES, ProviderBody, RENEW_PATH, REQUEST_LIMITS, ROOT_PATH,
+    RenewBody, RootBody, SessionBody, TOKEN_EXCHANGE_GRANT, TokenResponse,
+};
+
+/// The routes the service answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Exchange,
+    Renew,
+    Root,
+    FederatedRoot,
+    Health,
+}
+
+/// The service and everything an endpoint needs besides it.
+pub struct TokenEndpoint {
+    service: Mutex<TokenService>,
+    roots: Arc<TrustRoots>,
+    revocation: Arc<dyn RevocationSource>,
+    log: Arc<dyn MintLog>,
+    key_manager: Arc<dyn KeyManager>,
+    clock: Arc<dyn Clock>,
+    identity: Arc<IdentitySource>,
+    replay: Option<Arc<MemoryReplayStore>>,
+    request_timeout: Duration,
+}
+
+impl std::fmt::Debug for TokenEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenEndpoint")
+            .field("proofs", &self.replay.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an endpoint is built from.
+pub struct EndpointParts {
+    /// The service, with its catalog, session policies and federation router set.
+    pub service: TokenService,
+    /// The pinned deployment trust roots tokens are verified under.
+    pub roots: Arc<TrustRoots>,
+    /// Where the revocation set comes from.
+    pub revocation: Arc<dyn RevocationSource>,
+    /// Where mint records are kept.
+    pub log: Arc<dyn MintLog>,
+    /// The Key Manager the service signs and derives under.
+    pub key_manager: Arc<dyn KeyManager>,
+    /// The service's clock.
+    pub clock: Arc<dyn Clock>,
+    /// The service's own workload identity: the trust bundle a forwarded chain is checked against.
+    pub identity: Arc<IdentitySource>,
+    /// The nonce store of the high-assurance exchange, if the deployment has one. Without it a
+    /// request that carries a proof is refused.
+    pub replay: Option<Arc<MemoryReplayStore>>,
+    /// How long a request has, from the first byte, to be answered.
+    pub request_timeout: Duration,
+}
+
+impl TokenEndpoint {
+    /// An endpoint over `parts`.
+    #[must_use]
+    pub fn new(parts: EndpointParts) -> Self {
+        Self {
+            service: Mutex::new(parts.service),
+            roots: parts.roots,
+            revocation: parts.revocation,
+            log: parts.log,
+            key_manager: parts.key_manager,
+            clock: parts.clock,
+            identity: parts.identity,
+            replay: parts.replay,
+            request_timeout: parts.request_timeout,
+        }
+    }
+
+    /// Runs `f` on the service. A lock that a panic poisoned means the tree state may be torn:
+    /// the endpoint refuses everything from then on, and the operator restarts the process.
+    fn with_service<T>(
+        &self,
+        f: impl FnOnce(&mut TokenService) -> T,
+    ) -> Result<T, ServiceUnavailable> {
+        let mut guard: MutexGuard<'_, TokenService> =
+            self.service.lock().map_err(|_| ServiceUnavailable)?;
+        Ok(f(&mut guard))
+    }
+
+    /// Hands one page of Receipt WAL records to the service's intent registry, as of `now`.
+    ///
+    /// # Errors
+    /// [`IntentPageError::Unavailable`] when the service's lock was poisoned, and
+    /// [`IntentPageError::Feed`] when the page is not a page after the feed's cursor.
+    pub fn apply_intent_page(
+        &self,
+        feed: &mut IntentFeed,
+        page: ReadResponse,
+        now: UnixMillis,
+    ) -> Result<FeedReport, IntentPageError> {
+        self.with_service(|service| feed.apply_page(page, service, now))
+            .map_err(|ServiceUnavailable| IntentPageError::Unavailable)?
+            .map_err(IntentPageError::Feed)
+    }
+
+    /// Whether `caller` may use `route`: the allowlist, from the signed catalog.
+    fn admits(&self, route: Route, caller: &SpiffeId) -> Result<bool, ServiceUnavailable> {
+        self.with_service(|service| {
+            let catalog = service.catalog();
+            let edge = catalog.is_edge_initiator(caller);
+            let exchanger =
+                catalog.agent_by_spiffe(caller).is_some() || catalog.is_forwarding_gateway(caller);
+            match route {
+                Route::Root | Route::FederatedRoot => edge,
+                Route::Exchange | Route::Renew => exchanger,
+                Route::Health => edge || exchanger,
+            }
+        })
+    }
+
+    /// Answers one request.
+    pub async fn handle(
+        &self,
+        mut request: Request<Incoming>,
+        peer: &PeerIdentity,
+    ) -> Response<Full<Bytes>> {
+        // Nothing in a header names a caller; one that claims to is dropped before anything
+        // can read it.
+        strip_untrusted_headers(request.headers_mut(), &[]);
+        let trace = new_trace();
+        let started = Instant::now();
+        let deadline = started.checked_add(self.request_timeout).unwrap_or(started);
+
+        let Some(route) = route_of(request.method(), request.uri().path()) else {
+            return refuse(Reason::UnsupportedOperation, Stage::Validate, trace);
+        };
+        match self.admits(route, peer.spiffe_id()) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    trace = trace_text(&trace),
+                    "refused a caller that is not on the endpoint's allowlist"
+                );
+                return refuse(Reason::RouteForbidden, Stage::Admit, trace);
+            }
+            Err(ServiceUnavailable) => {
+                return refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace);
+            }
+        }
+        if route == Route::Health {
+            return self.health(trace);
+        }
+        let body = match read_limited_within(request.into_body(), MAX_REQUEST_BYTES, deadline).await
+        {
+            Ok(body) => body,
+            Err(BodyError::TooLarge { .. }) => {
+                return refuse(Reason::TooLarge, Stage::Validate, trace);
+            }
+            Err(BodyError::Read(_) | BodyError::DeadlineExceeded) => {
+                return refuse(Reason::MalformedRequest, Stage::Validate, trace);
+            }
+        };
+        let now = self.clock.now();
+        let minted = match route {
+            Route::Exchange => match parse::<ExchangeBody>(&body) {
+                Some(parsed) => self.exchange(peer, parsed, now),
+                None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
+            },
+            Route::Renew => match parse::<RenewBody>(&body) {
+                Some(parsed) => self.renew(peer, parsed, now),
+                None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
+            },
+            Route::Root => match parse::<RootBody>(&body) {
+                Some(parsed) => self.root(peer, parsed, now),
+                None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
+            },
+            Route::FederatedRoot => match parse::<FederatedRootBody>(&body) {
+                Some(parsed) => self.federated_root(peer, parsed, now),
+                None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
+            },
+            Route::Health => return refuse(Reason::UnsupportedOperation, Stage::Validate, trace),
+        };
+        drop(body);
+        let minted = match minted {
+            Ok(minted) => minted,
+            Err(failure) => return failure.into_response(trace),
+        };
+
+        // The record comes before the token. A token that leaves with no record behind it is
+        // one the audit trail cannot account for.
+        if let Err(unavailable) = self.log.record(&minted.mint_record).await {
+            return refuse(unavailable.reason(), Stage::Dispatch, trace);
+        }
+        ok_response(&token_response(&minted, now))
+    }
+
+    fn health(&self, trace: Option<TraceId>) -> Response<Full<Bytes>> {
+        let current = self.revocation.current().is_ok();
+        let version = self.with_service(|service| service.catalog().version());
+        match version {
+            Ok(catalog_version) if current => ok_response(&HealthBody {
+                catalog_version,
+                revocation_current: true,
+            }),
+            Ok(_) => refuse(Reason::StaleFreshness, Stage::Dispatch, trace),
+            Err(ServiceUnavailable) => {
+                refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace)
+            }
+        }
+    }
+
+    fn exchange(
+        &self,
+        peer: &PeerIdentity,
+        body: ExchangeBody,
+        now: UnixMillis,
+    ) -> Result<MintedToken, Failure> {
+        if body.grant_type != TOKEN_EXCHANGE_GRANT
+            || body.subject_token_type != ACCESS_TOKEN_TYPE
+            || body
+                .requested_token_type
+                .as_deref()
+                .is_some_and(|requested| requested != ACCESS_TOKEN_TYPE)
+        {
+            return Err(Failure::Malformed);
+        }
+        let canonical_request = match body.canonical_request.as_deref() {
+            None => None,
+            Some(text) => {
+                let bytes = b64url_decode_strict(text).map_err(|_| Failure::Malformed)?;
+                if bytes.len() > MCP_REQUEST_MAX {
+                    return Err(Failure::TooLarge);
+                }
+                Some(bytes)
+            }
+        };
+        let (caller, with_proof) = self.caller_of(peer, body.actor.as_ref(), now)?;
+        let request = ExchangeRequest {
+            subject_token: body.subject_token,
+            caller,
+            target_backend: body.audience,
+            target_tool: body.tool,
+            requested_scopes: body.scope,
+            operation_binding: body
+                .operation
+                .map(|binding| (binding.operation_id, binding.request_digest)),
+            canonical_request,
+        };
+        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
+        self.with_service(|service| {
+            if with_proof {
+                // Only reachable with a nonce store: `caller_of` refused otherwise.
+                let Some(store) = &self.replay else {
+                    return Err(MintError::HighAssuranceRequiresFreshPop);
+                };
+                service.exchange_with_proof(
+                    request,
+                    &self.roots,
+                    &revocations,
+                    &self.identity,
+                    store.as_ref(),
+                    now,
+                )
+            } else {
+                service.exchange(request, &self.roots, &revocations, now)
+            }
+        })
+        .map_err(|_| Failure::Unavailable)?
+        .map_err(Failure::Mint)
+    }
+
+    /// The caller of an exchange: the peer, or, where a forwarding gateway exchanges for an
+    /// agent, the agent its SVID chain proves. The flag says the exchange carries a proof.
+    fn caller_of(
+        &self,
+        peer: &PeerIdentity,
+        actor: Option<&ActorBody>,
+        now: UnixMillis,
+    ) -> Result<(ExchangeCaller, bool), Failure> {
+        let Some(actor) = actor else {
+            return Ok((ExchangeCaller::Direct(peer.clone()), false));
+        };
+        if actor.certificate_chain.is_empty()
+            || actor.certificate_chain.len() > MAX_CHAIN_CERTIFICATES
+        {
+            return Err(Failure::Malformed);
+        }
+        let chain: Vec<CertificateDer<'static>> = actor
+            .certificate_chain
+            .iter()
+            .map(|text| b64_decode_strict(text).map(CertificateDer::from))
+            .collect::<Result<_, _>>()
+            .map_err(|_| Failure::Malformed)?;
+        // The chain is checked against this service's own trust bundle for exactly the identity
+        // and pod the gateway names. What the gateway says is a claim to be matched, never the
+        // identity.
+        let proven = self
+            .identity
+            .current()
+            .verify_forwarded_svid(&chain, &actor.spiffe_id, &actor.pod_uid, now)
+            .map_err(|_| Failure::BadActor)?;
+        let actor_peer = proven.peer().clone();
+        match &actor.proof {
+            None => Ok((
+                ExchangeCaller::Gateway {
+                    peer: peer.clone(),
+                    actor: actor_peer,
+                },
+                false,
+            )),
+            Some(proof) => {
+                if self.replay.is_none() {
+                    return Err(Failure::Mint(MintError::HighAssuranceRequiresFreshPop));
+                }
+                let method =
+                    Method::from_bytes(proof.method.as_bytes()).map_err(|_| Failure::Malformed)?;
+                let body = b64url_decode_strict(&proof.body).map_err(|_| Failure::Malformed)?;
+                if body.len() > MCP_REQUEST_MAX {
+                    return Err(Failure::TooLarge);
+                }
+                Ok((
+                    ExchangeCaller::GatewayWithProof {
+                        peer: peer.clone(),
+                        actor: actor_peer,
+                        proof: ForwardedProof {
+                            chain,
+                            compact_proof: proof.compact_proof.clone(),
+                            method,
+                            body,
+                        },
+                    },
+                    true,
+                ))
+            }
+        }
+    }
+
+    fn renew(
+        &self,
+        peer: &PeerIdentity,
+        body: RenewBody,
+        now: UnixMillis,
+    ) -> Result<MintedToken, Failure> {
+        let request = RenewalRequest {
+            current_token: body.subject_token,
+            target_backend: body.audience,
+            caller: peer.clone(),
+        };
+        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
+        self.with_service(|service| service.renew(request, &self.roots, &revocations, now))
+            .map_err(|_| Failure::Unavailable)?
+            .map_err(Failure::Mint)
+    }
+
+    fn root(
+        &self,
+        peer: &PeerIdentity,
+        body: RootBody,
+        now: UnixMillis,
+    ) -> Result<MintedToken, Failure> {
+        let session = body.session.map(edge_session).transpose()?;
+        let request = RootMintRequest {
+            edge_caller: peer.spiffe_id().clone(),
+            client_id: body.client_id,
+            sub: body.sub,
+            session_started_at: body.session_started_at,
+            session_ends_at: body.session_ends_at,
+            entry_agent: body.entry_agent,
+            agent_pod_uid: body.agent_pod_uid,
+            agent_cnf: confirmation(body.agent_cnf),
+            target_backend: body.audience,
+            target_tool: body.tool,
+            requested_scopes: body.scope,
+            requested_hops: body.requested_hops,
+            requested_tree_ttl: body.requested_tree_ttl_secs.map(Duration::from_secs),
+            high_assurance: body.high_assurance,
+            advisory_label: body.advisory_label,
+            // A root mint that names an operation is refused: no intent can be on record for a
+            // tree that does not exist yet.
+            operation_binding: None,
+            session,
+        };
+        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
+        self.with_service(|service| service.mint_root(request, &self.roots, &revocations, now))
+            .map_err(|_| Failure::Unavailable)?
+            .map_err(Failure::Mint)
+    }
+
+    fn federated_root(
+        &self,
+        peer: &PeerIdentity,
+        body: FederatedRootBody,
+        now: UnixMillis,
+    ) -> Result<MintedToken, Failure> {
+        let session_issuer = body
+            .session_issuer
+            .as_deref()
+            .map(IssuerName::parse)
+            .transpose()
+            .map_err(|_| Failure::Malformed)?;
+        let request = FederatedRootMintRequest {
+            edge_caller: peer.spiffe_id().clone(),
+            client_id: body.client_id,
+            provider: provider(body.provider),
+            flow: flow(body.flow),
+            tenant: body.tenant,
+            credential: body.credential,
+            session_started_at: body.session_started_at,
+            session_issuer,
+            entry_agent: body.entry_agent,
+            agent_pod_uid: body.agent_pod_uid,
+            agent_cnf: confirmation(body.agent_cnf),
+            target_backend: body.audience,
+            target_tool: body.tool,
+            requested_scopes: body.scope,
+            requested_hops: body.requested_hops,
+            requested_tree_ttl: body.requested_tree_ttl_secs.map(Duration::from_secs),
+            high_assurance: body.high_assurance,
+            advisory_label: body.advisory_label,
+        };
+        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
+        self.with_service(|service| {
+            service.mint_root_federated(
+                request,
+                self.key_manager.as_ref(),
+                &self.roots,
+                &revocations,
+                now,
+            )
+        })
+        .map_err(|_| Failure::Unavailable)?
+        .map(|federated| federated.token)
+        .map_err(Failure::Mint)
+    }
+}
+
+/// The lock on the service is poisoned.
+#[derive(Debug, Clone, Copy)]
+struct ServiceUnavailable;
+
+/// Why a page of Receipt WAL records was not applied.
+#[derive(Debug, thiserror::Error)]
+pub enum IntentPageError {
+    /// The service's lock was poisoned by a panic. The endpoint refuses everything.
+    #[error("the token service is unavailable")]
+    Unavailable,
+    /// The page is not a page of records after the cursor.
+    #[error(transparent)]
+    Feed(FeedError),
+}
+
+/// Why a request did not mint, before it is turned into a refusal.
+#[derive(Debug)]
+enum Failure {
+    /// The body is well-formed JSON of the right shape and says something that is not valid.
+    Malformed,
+    /// A member is larger than the limit for it.
+    TooLarge,
+    /// The forwarded chain did not prove the agent the gateway named.
+    BadActor,
+    /// The revocation evidence cannot clear this mint.
+    Stale,
+    /// The service lock is poisoned.
+    Unavailable,
+    /// The service refused.
+    Mint(MintError),
+}
+
+impl Failure {
+    fn into_response(self, trace: Option<TraceId>) -> Response<Full<Bytes>> {
+        match self {
+            Self::Malformed => refuse(Reason::MalformedRequest, Stage::Validate, trace),
+            Self::TooLarge => refuse(Reason::TooLarge, Stage::Validate, trace),
+            Self::BadActor => refuse(Reason::Unauthenticated, Stage::Authenticate, trace),
+            Self::Stale => refuse(Reason::StaleFreshness, Stage::Dispatch, trace),
+            Self::Unavailable => refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace),
+            Self::Mint(error) => {
+                let (reason, _) = classify(&error);
+                // The detail is the operator's, under the trace the caller was given.
+                if reason.kind() == tatarus_core::ReasonKind::Outage {
+                    tracing::warn!(trace = trace_text(&trace), %error, "a mint failed on a dependency");
+                } else {
+                    tracing::debug!(trace = trace_text(&trace), %error, "a mint was refused");
+                }
+                refusal_response(&refusal_for(&error, trace))
+            }
+        }
+    }
+}
+
+fn route_of(method: &Method, path: &str) -> Option<Route> {
+    match (method, path) {
+        (&Method::POST, EXCHANGE_PATH) => Some(Route::Exchange),
+        (&Method::POST, RENEW_PATH) => Some(Route::Renew),
+        (&Method::POST, ROOT_PATH) => Some(Route::Root),
+        (&Method::POST, FEDERATED_ROOT_PATH) => Some(Route::FederatedRoot),
+        (&Method::GET, HEALTH_PATH) => Some(Route::Health),
+        _ => None,
+    }
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+    parse_as(body, &REQUEST_LIMITS).ok()
+}
+
+fn confirmation(body: ConfirmationBody) -> Confirmation {
+    match body {
+        ConfirmationBody::X5tS256(digest) => Confirmation::SvidThumbprint(digest),
+        ConfirmationBody::Jkt(digest) => Confirmation::DpopThumbprint(digest),
+    }
+}
+
+fn provider(body: ProviderBody) -> ProviderKind {
+    match body {
+        ProviderBody::Keycloak => ProviderKind::Keycloak,
+        ProviderBody::Entra => ProviderKind::Entra,
+        ProviderBody::Okta => ProviderKind::Okta,
+        ProviderBody::AwsSts => ProviderKind::AwsSts,
+        ProviderBody::GcpSts => ProviderKind::GcpSts,
+    }
+}
+
+fn flow(body: FlowBody) -> AuthFlow {
+    match body {
+        FlowBody::TwoLegged => AuthFlow::TwoLegged,
+        FlowBody::ThreeLegged => AuthFlow::ThreeLegged,
+    }
+}
+
+fn edge_session(body: SessionBody) -> Result<EdgeSession, Failure> {
+    let mut expect = Expectation::new(
+        &body.expect_issuer,
+        &body.expect_subject,
+        &body.expect_client_id,
+    )
+    .map_err(|_| Failure::Malformed)?;
+    if let Some(sid) = &body.expect_sid {
+        expect = expect.with_sid(sid).map_err(|_| Failure::Malformed)?;
+    }
+    if let Some(jti) = &body.expect_jti {
+        expect = expect.with_jti(jti).map_err(|_| Failure::Malformed)?;
+    }
+    Ok(EdgeSession {
+        key: SessionKey::parse(&body.key).map_err(|_| Failure::Malformed)?,
+        issuer: IssuerName::parse(&body.issuer).map_err(|_| Failure::Malformed)?,
+        expect,
+    })
+}
+
+fn token_response(minted: &MintedToken, now: UnixMillis) -> TokenResponse {
+    let claims = &minted.claims;
+    let scope = claims
+        .scope
+        .names()
+        .map(tatarus_core::ScopeName::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    TokenResponse {
+        access_token: minted.compact_jws.clone(),
+        issued_token_type: ACCESS_TOKEN_TYPE.to_owned(),
+        token_type: "Bearer".to_owned(),
+        expires_in: u64::try_from(claims.exp.saturating_sub(now.as_secs())).unwrap_or(0),
+        scope,
+        txn: claims.txn.clone(),
+        jti: claims.jti.clone(),
+        hops_left: claims.hops_left,
+    }
+}
+
+fn refuse(reason: Reason, stage: Stage, trace: Option<TraceId>) -> Response<Full<Bytes>> {
+    refusal_response(&Refusal {
+        trace_id: trace,
+        ..Refusal::new(reason, stage)
+    })
+}
+
+/// A successful answer: `200` with the canonical JSON of `body`.
+fn ok_response<T: Serialize>(body: &T) -> Response<Full<Bytes>> {
+    match canonical_bytes_of(body) {
+        Ok(bytes) => json_response(StatusCode::OK, bytes),
+        Err(_) => refuse(Reason::DependencyUnavailable, Stage::Dispatch, new_trace()),
+    }
+}
+
+/// A refusal: the status its reason carries, the refusal as the body, and `Retry-After` where the
+/// reason invites a retry.
+fn refusal_response(refusal: &Refusal) -> Response<Full<Bytes>> {
+    let status =
+        StatusCode::from_u16(refusal.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = canonical_bytes_of(refusal).unwrap_or_default();
+    let mut response = json_response(status, body);
+    if let Some(seconds) = refusal.retry_after_secs
+        && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+    {
+        response.headers_mut().insert(RETRY_AFTER, value);
+    }
+    response
+}
+
+/// Serves `endpoint` on `listener` until `shutdown` resolves.
+///
+/// Connections are authenticated and limited by [`tatarus_net::serve`]; a handler that cannot
+/// decide answers with a refusal and mints nothing.
+pub async fn serve<S>(
+    listener: TcpListener,
+    tls: ServerTls,
+    limits: ServerLimits,
+    endpoint: Arc<TokenEndpoint>,
+    shutdown: S,
+) -> ShutdownReport
+where
+    S: std::future::Future<Output = ()>,
+{
+    let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
+        let endpoint = endpoint.clone();
+        async move { endpoint.handle(request, &peer).await }
+    };
+    tatarus_net::serve(listener, tls, limits, handler, shutdown).await
+}

@@ -1,0 +1,751 @@
+//! The process's configuration, and everything built from it before the first request.
+//!
+//! # What is trusted, and from where
+//!
+//! Nothing in the configuration file is trusted to say who may do what. The file names where
+//! things are and which digest the pinned trust roots must have; the things themselves are
+//! checked on load:
+//!
+//! - **Trust roots**: the file must hash to `trust_roots_sha256`, which an operator pins out of
+//!   band. Every signed input below is verified against them.
+//! - **Entry catalog**: a signed file naming the agents, backends and forwarding gateways. The
+//!   endpoint allowlists are derived from it, so the configuration cannot widen who may call
+//!   which endpoint. A version lower than the highest this node accepted is refused, across
+//!   restarts ([`VersionGuard`]).
+//! - **Service identity**: the Token Service's own SPIFFE ID comes from its certificate and is
+//!   not configured. The issuer key's access policy, the Receipt WAL node key and every
+//!   statement it signs are checked against that one identity at start, so a misconfiguration
+//!   fails at start and not on the first mint.
+//! - **Key files**: read only when owned by the account and not writable by others
+//!   ([`local_file::open_trusted_read`]), and held in zeroizing buffers.
+//!
+//! Every struct refuses unknown members: a misspelt setting is an error and not a default.
+
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use tatarus_canon::{Limits, parse_as};
+use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock};
+use tatarus_crypto::{
+    KeyManager, PublicKey, SignatureAlgorithm, SigningKey, SoftwareKeyStore, Zeroizing,
+};
+use tatarus_net::{
+    Address, Client, IdentityPaths, IdentitySource, ServerLimits, ServerTls, ServerTlsPolicy,
+    server_config,
+};
+use tatarus_revocation_api::DistributionClient;
+use tatarus_revocation_state::{local_file, revocation::Replica};
+use tatarus_token_service::{SignedEntryCatalog, TokenService};
+use tatarus_trust::{NodeChain, TrustRoots, VersionGuard};
+use tatarus_wal::{
+    MtlsTransport, NodeSigner, ReplicaSpec, Replication, StatementKind, WalAccess, WalClient,
+};
+use tokio::net::TcpListener;
+
+use crate::feed::{IntentPump, RevocationFollower};
+use crate::mintlog::WalMintLog;
+use crate::replay::MemoryReplayStore;
+use crate::revocation::ReplicaView;
+use crate::server::{EndpointParts, TokenEndpoint};
+
+/// The largest configuration file. A file this large is not a configuration.
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+/// The largest trust roots, catalog or node chain file.
+const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
+/// The largest key file: a PKCS#8 Ed25519 key is under 100 bytes, a raw public key is 32.
+const MAX_KEY_FILE_BYTES: u64 = 4096;
+/// Where the highest accepted catalog version is kept, under `state_dir`.
+const VERSION_STATE: &str = "token-service-versions.json";
+const CATALOG_KIND: &str = "entry-catalog";
+const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+const WORKLOAD_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The Token Service's own deadline for a request (`ADR 0015`: 250 ms), which the caller's
+/// deadline cannot extend.
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 250;
+/// The longest request deadline a configuration may set. A longer wait than this is a queue.
+const MAX_REQUEST_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_FEED_POLL_MS: u64 = 500;
+const MIN_FEED_POLL_MS: u64 = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PemFiles {
+    certificate_chain: PathBuf,
+    private_key: PathBuf,
+    trust_bundle: PathBuf,
+}
+
+impl From<PemFiles> for IdentityPaths {
+    fn from(files: PemFiles) -> Self {
+        Self {
+            certificate_chain: files.certificate_chain,
+            private_key: files.private_key,
+            trust_bundle: files.trust_bundle,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadFiles {
+    workload_api_socket: PathBuf,
+    spiffe_id: SpiffeId,
+    #[serde(default)]
+    spire_agent_uid: Option<u32>,
+    #[serde(default)]
+    spire_agent_gid: Option<u32>,
+}
+
+/// Where the process gets its workload identity: the SPIRE Workload API, or PEM files that a
+/// sidecar rotates. A configuration that names members of both is refused.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IdentityFiles {
+    Workload(WorkloadFiles),
+    Pem(PemFiles),
+}
+
+impl IdentityFiles {
+    async fn load(self) -> Result<Arc<IdentitySource>> {
+        let clock = Arc::new(SystemClock);
+        match self {
+            Self::Workload(files) => {
+                let policy = files
+                    .spire_agent_uid
+                    .map(|uid| tatarus_net::PeerCredPolicy {
+                        uid,
+                        gid: files.spire_agent_gid,
+                    });
+                Ok(IdentitySource::from_workload_api_with_peer_policy(
+                    files.workload_api_socket,
+                    files.spiffe_id,
+                    clock,
+                    WORKLOAD_BOOTSTRAP_TIMEOUT,
+                    policy,
+                )
+                .await?)
+            }
+            Self::Pem(files) => {
+                let source = IdentitySource::from_files_pinned(files.into(), clock)?;
+                // The reloader holds a weak reference to the source and stops with it.
+                drop(source.spawn_reloader(RELOAD_INTERVAL));
+                Ok(source)
+            }
+        }
+    }
+}
+
+/// One peer service: where it is and the identity it must prove.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerFiles {
+    host: String,
+    port: u16,
+    identity: SpiffeId,
+}
+
+impl PeerFiles {
+    fn replica(&self) -> Result<ReplicaSpec> {
+        Ok(ReplicaSpec {
+            address: Address::new(&self.host, self.port).context("invalid peer address")?,
+            identity: self.identity.clone(),
+        })
+    }
+}
+
+/// How mint records reach the Receipt WAL, and who signs them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalFiles {
+    replicas: Vec<PeerFiles>,
+    /// How many replicas must acknowledge. Required with more than one replica, and then a
+    /// strict majority. With one replica it may be omitted or `1`: that is the standalone
+    /// topology and the receipts say so.
+    #[serde(default)]
+    quorum: Option<usize>,
+    /// The Ed25519 audit key of this node, PKCS#8, in a file only this account may use.
+    node_key: PathBuf,
+    /// The certificate chain that vouches for that key (`tatarus_trust::NodeChain`, JSON).
+    node_chain: PathBuf,
+    /// The append deadline in milliseconds. The specification's 15 ms when absent.
+    #[serde(default)]
+    deadline_ms: Option<u64>,
+}
+
+/// The Revocation service this process follows.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevocationFiles {
+    host: String,
+    port: u16,
+    /// The identity the Revocation service must prove.
+    authority: SpiffeId,
+    cluster: String,
+    /// The 32-byte Ed25519 public key that signs entries.
+    entry_key: PathBuf,
+    /// The 32-byte Ed25519 public key that signs freshness heartbeats. It must differ from
+    /// `entry_key`, which the replica enforces.
+    freshness_key: PathBuf,
+}
+
+/// Which Receipt WAL records the Token Service may learn dispatch intents from.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedFiles {
+    /// The replica to read from.
+    replica: PeerFiles,
+    /// Who may write which statements, as the replica holds it. A feed with other grants than
+    /// the replica's would attest what the replica refuses.
+    grants: Vec<GrantFiles>,
+    #[serde(default)]
+    poll_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantFiles {
+    workload: SpiffeId,
+    kinds: Vec<StatementKind>,
+}
+
+/// Whether, and how, a proof nonce is remembered.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ReplayMode {
+    /// No store. A gateway-forwarded exchange that carries the agent's proof is refused, which
+    /// leaves high-assurance routes unserved. The default, because the alternative below is
+    /// safe only on one replica.
+    #[default]
+    None,
+    /// An in-memory store. A nonce is single-use on this process only. Two replicas would each
+    /// accept the same proof once, and a restart forgets every nonce, so this is for a single
+    /// replica and is chosen on purpose. The shared store is `tatarus-postgres-replay`.
+    SingleReplicaMemory,
+}
+
+/// The process's configuration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    bind: SocketAddr,
+    identity: IdentityFiles,
+    trust_roots: PathBuf,
+    trust_roots_sha256: Sha256Digest,
+    /// The issuer URI that the delegation tokens carry.
+    issuer: ResourceUri,
+    entry_catalog: PathBuf,
+    /// How many distinct reviewers must have signed the catalog. The floor in the library
+    /// applies when this is lower.
+    entry_catalog_reviewers: usize,
+    /// The software key store directory (evaluation custody).
+    key_store: PathBuf,
+    /// A directory only this process writes, for the version guard.
+    state_dir: PathBuf,
+    #[serde(default)]
+    replay: ReplayMode,
+    receipt_wal: WalFiles,
+    revocation: RevocationFiles,
+    #[serde(default)]
+    intent_feed: Option<FeedFiles>,
+    #[serde(default)]
+    request_timeout_ms: Option<u64>,
+}
+
+/// The inputs that need no network: loaded and checked first, by `serve` and `check-config`.
+pub struct Verified {
+    roots: Arc<TrustRoots>,
+    catalog: SignedEntryCatalog,
+    keys: SoftwareKeyStore,
+    node: NodeSigner,
+    versions: VersionGuard,
+}
+
+impl std::fmt::Debug for Verified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Verified")
+            .field("catalog_version", &self.catalog.version())
+            .field("node", self.node.subject())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Verified {
+    /// The version of the catalog the process will serve.
+    #[must_use]
+    pub fn catalog_version(&self) -> u64 {
+        self.catalog.version()
+    }
+
+    /// The identity the Receipt WAL node key is certified for.
+    #[must_use]
+    pub fn node_subject(&self) -> &SpiffeId {
+        self.node.subject()
+    }
+}
+
+/// The running pieces of the process.
+pub struct Running {
+    /// Held until the process ends: it keeps the version file locked, so no second process
+    /// can accept a lower catalog version behind this one's back.
+    _versions: VersionGuard,
+    listener: TcpListener,
+    tls: ServerTls,
+    limits: ServerLimits,
+    endpoint: Arc<TokenEndpoint>,
+    follower: RevocationFollower,
+    pump: Option<IntentPump>,
+}
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Running").finish_non_exhaustive()
+    }
+}
+
+impl Running {
+    /// The address the endpoint listens on.
+    ///
+    /// # Errors
+    /// The listener's own error.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Serves until `shutdown` resolves, and runs the revocation follower and the intent pump
+    /// beside it. The tasks that feed the process stop with it.
+    pub async fn run(self, shutdown: impl std::future::Future<Output = ()>) {
+        let follower = tokio::spawn(self.follower.run());
+        let pump = self.pump.map(|pump| tokio::spawn(pump.run()));
+        let report = crate::server::serve(
+            self.listener,
+            self.tls,
+            self.limits,
+            self.endpoint,
+            shutdown,
+        )
+        .await;
+        tracing::info!(?report, "token service stopped");
+        follower.abort();
+        if let Some(pump) = pump {
+            pump.abort();
+        }
+    }
+}
+
+impl Config {
+    /// Reads the configuration at `path`.
+    ///
+    /// # Errors
+    /// The file is not a regular file owned by this account, is over 64 KiB, is not canonical
+    /// JSON within the parser's limits, or has a member this version does not know.
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut bytes = Vec::new();
+        local_file::open_trusted_read(path)
+            .context("open the configuration")?
+            .take(MAX_CONFIG_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .context("read the configuration")?;
+        ensure!(
+            u64::try_from(bytes.len())? <= MAX_CONFIG_BYTES,
+            "the configuration exceeds 64 KiB"
+        );
+        let config: Self = parse_as(
+            &bytes,
+            &Limits {
+                max_bytes: usize::try_from(MAX_CONFIG_BYTES)?,
+                ..Limits::DEFAULT
+            },
+        )
+        .context("parse the configuration")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let timeout = self
+            .request_timeout_ms
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
+        ensure!(
+            (1..=MAX_REQUEST_TIMEOUT_MS).contains(&timeout),
+            "request_timeout_ms must be between 1 and {MAX_REQUEST_TIMEOUT_MS}"
+        );
+        ensure!(
+            !self.receipt_wal.replicas.is_empty(),
+            "receipt_wal needs at least one replica"
+        );
+        if let Some(feed) = &self.intent_feed {
+            ensure!(
+                feed.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS) >= MIN_FEED_POLL_MS,
+                "intent_feed.poll_ms must be at least {MIN_FEED_POLL_MS}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Loads and verifies every input that needs no network.
+    ///
+    /// # Errors
+    /// A file is missing or has the wrong owner or mode, the trust roots do not match their
+    /// pinned digest, the catalog is not signed by enough reviewers or is older than one this
+    /// node accepted, the key store does not open, or the node key is not the one the node
+    /// chain certifies.
+    pub fn verify(&self) -> Result<Verified> {
+        let now = SystemClock.now();
+        let roots = TrustRoots::load(
+            &read_policy_file(&self.trust_roots, "trust roots")?,
+            &self.trust_roots_sha256,
+        )
+        .context("load the pinned trust roots")?;
+        let catalog = SignedEntryCatalog::load_from_bytes(
+            &read_policy_file(&self.entry_catalog, "entry catalog")?,
+            &roots,
+            self.entry_catalog_reviewers,
+            now,
+        )
+        .context("verify the signed entry catalog")?;
+        let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
+            .context("open the durable version state")?;
+        versions
+            .accept(
+                CATALOG_KIND,
+                roots.trust_domain().as_str(),
+                catalog.version(),
+                catalog.digest(),
+            )
+            .context(
+                "the entry catalog is older than one this node accepted, or conflicts with it",
+            )?;
+        let keys = SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
+        let node = self.node_signer(&roots, now)?;
+        Ok(Verified {
+            roots: Arc::new(roots),
+            catalog,
+            keys,
+            node,
+            versions,
+        })
+    }
+
+    fn node_signer(&self, roots: &TrustRoots, now: tatarus_core::UnixMillis) -> Result<NodeSigner> {
+        let wal = &self.receipt_wal;
+        let key = read_secret_file(&wal.node_key, "node key")?;
+        let signer = SigningKey::from_pkcs8(SignatureAlgorithm::Ed25519, &key)
+            .context("the node key is not a PKCS#8 Ed25519 key")?;
+        let chain: NodeChain = parse_as(
+            &read_policy_file(&wal.node_chain, "node chain")?,
+            &Limits {
+                max_bytes: usize::try_from(MAX_POLICY_FILE_BYTES)?,
+                ..Limits::DEFAULT
+            },
+        )
+        .context("parse the node chain")?;
+        NodeSigner::new(Arc::new(signer), chain, roots, now)
+            .context("the node chain does not certify the node key under the pinned roots")
+    }
+
+    /// Opens the network side and returns the pieces ready to run.
+    ///
+    /// # Errors
+    /// Anything in [`Config::verify`], the identity cannot be loaded, the node key or issuer
+    /// key is not for this service's identity, or a socket cannot be bound.
+    pub async fn start(self) -> Result<Running> {
+        let verified = self.verify()?;
+        let identity = self.identity.load().await?;
+        let own = identity.current().spiffe_id().clone();
+        ensure!(
+            verified.node.subject() == &own,
+            "the node key is certified for another workload than this service's identity"
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let keys: Arc<dyn KeyManager> = Arc::new(verified.keys);
+
+        let issuer_algorithm = SignatureAlgorithm::Es256;
+        let service = TokenService::new(
+            own,
+            self.issuer.clone(),
+            issuer_algorithm,
+            keys.as_ref(),
+            verified.catalog,
+            clock.now(),
+        )
+        .context(
+            "start the token service: the key store may not assign the issuer key to this identity",
+        )?;
+
+        let node = Arc::new(verified.node);
+        let client = Client::new(identity.clone());
+        let transport = Arc::new(MtlsTransport::new(client.clone()));
+        let wal = self.receipt_wal.client(transport.clone())?;
+        let log = Arc::new(WalMintLog::new(node, wal, clock.clone()));
+
+        let replica = Replica::new(
+            &self.revocation.cluster,
+            read_public_key(&self.revocation.entry_key)?,
+            read_public_key(&self.revocation.freshness_key)?,
+        )
+        .context("start the revocation replica")?;
+        let view = Arc::new(ReplicaView::new(replica));
+        let follower = RevocationFollower::new(
+            DistributionClient::new(
+                client,
+                Address::new(&self.revocation.host, self.revocation.port)
+                    .context("invalid revocation authority address")?,
+                self.revocation.authority.clone(),
+            ),
+            view.clone(),
+        );
+
+        let tls = server_config(
+            identity.clone(),
+            ServerTlsPolicy {
+                allowed_trust_domains: [verified.roots.trust_domain().clone()].into(),
+                require_pod_uid: true,
+            },
+        )
+        .context("configure mutual TLS")?;
+        let listener = TcpListener::bind(self.bind)
+            .await
+            .context("bind the token endpoint")?;
+
+        let replay = match self.replay {
+            ReplayMode::None => None,
+            ReplayMode::SingleReplicaMemory => {
+                Some(Arc::new(MemoryReplayStore::new(clock.clone())))
+            }
+        };
+        let timeout = Duration::from_millis(
+            self.request_timeout_ms
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS),
+        );
+        let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
+            service,
+            roots: verified.roots.clone(),
+            revocation: view,
+            log,
+            key_manager: keys,
+            clock: clock.clone(),
+            identity,
+            replay,
+            request_timeout: timeout,
+        }));
+        let pump = match &self.intent_feed {
+            None => None,
+            Some(feed) => Some(feed.pump(&verified.roots, transport, endpoint.clone(), clock)?),
+        };
+        Ok(Running {
+            _versions: verified.versions,
+            listener,
+            tls,
+            limits: ServerLimits::default(),
+            endpoint,
+            follower,
+            pump,
+        })
+    }
+}
+
+impl WalFiles {
+    /// How a record is replicated, as the configuration says: the standalone single replica, or
+    /// a strict majority of several. A quorum that is not a strict majority, or none given for
+    /// several replicas, is an error and not a default.
+    fn replication(&self) -> Result<Replication> {
+        let replicas = self
+            .replicas
+            .iter()
+            .map(PeerFiles::replica)
+            .collect::<Result<Vec<_>>>()?;
+        match (replicas.as_slice(), self.quorum) {
+            ([only], None | Some(1)) => Ok(Replication::single(only.clone())),
+            ([_], Some(_)) => bail!("one replica has a quorum of one"),
+            (_, Some(quorum)) => Replication::quorum(replicas, quorum)
+                .context("the receipt WAL replicas and quorum are not a valid quorum"),
+            (_, None) => bail!("receipt_wal.quorum is required with more than one replica"),
+        }
+    }
+
+    fn client(&self, transport: Arc<MtlsTransport>) -> Result<WalClient> {
+        let replication = self.replication()?;
+        Ok(match self.deadline_ms {
+            None => WalClient::new(replication, transport),
+            Some(ms) => WalClient::with_deadline(replication, transport, Duration::from_millis(ms)),
+        })
+    }
+}
+
+impl FeedFiles {
+    fn pump(
+        &self,
+        roots: &TrustRoots,
+        transport: Arc<MtlsTransport>,
+        endpoint: Arc<TokenEndpoint>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<IntentPump> {
+        let mut grants = WalAccess::new();
+        for grant in &self.grants {
+            grants = grants.allow_writer(grant.workload.clone(), grant.kinds.iter().copied());
+        }
+        Ok(IntentPump::new(
+            transport,
+            self.replica.replica()?,
+            tatarus_token_service::IntentFeed::new(roots.clone(), grants),
+            endpoint,
+            clock,
+            Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS)),
+        ))
+    }
+}
+
+fn read_policy_file(path: &Path, what: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    local_file::open_trusted_read(path)
+        .with_context(|| format!("open the {what}"))?
+        .take(MAX_POLICY_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read the {what}"))?;
+    ensure!(
+        u64::try_from(bytes.len())? <= MAX_POLICY_FILE_BYTES,
+        "the {what} exceeds 1 MiB"
+    );
+    Ok(bytes)
+}
+
+fn read_secret_file(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    local_file::open_trusted_read(path)
+        .with_context(|| format!("open the {what}"))?
+        .take(MAX_KEY_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read the {what}"))?;
+    ensure!(
+        u64::try_from(bytes.len())? <= MAX_KEY_FILE_BYTES,
+        "the {what} is too large to be a key"
+    );
+    Ok(bytes)
+}
+
+fn read_public_key(path: &Path) -> Result<PublicKey> {
+    let bytes = read_secret_file(path, "public key")?;
+    ensure!(
+        bytes.len() == 32,
+        "a public key file holds exactly 32 bytes"
+    );
+    PublicKey::from_bytes(SignatureAlgorithm::Ed25519, &bytes).context("not an Ed25519 public key")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tatarus_wal::ReplicationMode;
+
+    use super::*;
+
+    fn wal(replicas: usize, quorum: Option<usize>) -> WalFiles {
+        let peers: Vec<_> = (0..replicas)
+            .map(|n| {
+                json!({
+                    "host": "127.0.0.1",
+                    "port": 7000_usize.saturating_add(n),
+                    "identity": format!("spiffe://prod.example/ns/wal/sa/replica-{n}"),
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "replicas": peers,
+            "quorum": quorum,
+            "node_key": "/k",
+            "node_chain": "/c",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn one_replica_is_the_standalone_topology_and_says_so() {
+        let mode = |files: WalFiles| files.replication().unwrap().mode();
+        assert_eq!(mode(wal(1, None)), ReplicationMode::Single);
+        assert_eq!(mode(wal(1, Some(1))), ReplicationMode::Single);
+    }
+
+    #[test]
+    fn several_replicas_need_a_stated_strict_majority() {
+        assert_eq!(
+            wal(3, Some(2)).replication().unwrap().mode(),
+            ReplicationMode::Quorum {
+                replicas: 3,
+                quorum: 2
+            }
+        );
+        // Not stated, not a majority, or more than there are: all refused.
+        assert!(wal(3, None).replication().is_err());
+        assert!(wal(3, Some(1)).replication().is_err());
+        assert!(wal(4, Some(2)).replication().is_err());
+        assert!(wal(3, Some(4)).replication().is_err());
+        assert!(wal(1, Some(2)).replication().is_err());
+        assert!(wal(0, None).replication().is_err());
+    }
+
+    #[test]
+    fn identity_files_choose_one_source() {
+        let native = json!({
+            "workload_api_socket": "/run/spire/agent.sock",
+            "spiffe_id": "spiffe://prod.example/ns/tatarus-system/sa/token-service"
+        });
+        assert!(matches!(
+            serde_json::from_value::<IdentityFiles>(native.clone()),
+            Ok(IdentityFiles::Workload(_))
+        ));
+        let mut mixed = native;
+        mixed
+            .as_object_mut()
+            .unwrap()
+            .insert("certificate_chain".into(), json!("/cert.pem"));
+        assert!(serde_json::from_value::<IdentityFiles>(mixed).is_err());
+    }
+
+    fn key_file(bytes: &[u8], mode: u32) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("key.pub");
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_public_key_file_is_one_ed25519_key_and_nothing_else() {
+        let real = SigningKey::generate(SignatureAlgorithm::Ed25519)
+            .unwrap()
+            .public_key();
+        let (_dir, path) = key_file(real.as_bytes(), 0o600);
+        assert_eq!(read_public_key(&path).unwrap().as_bytes(), real.as_bytes());
+
+        // A short or long file is not padded or truncated into a key, and a hex or PEM rendering
+        // of the same key is not accepted as raw bytes: the format is the one the revocation
+        // service publishes, and anything else is a deployment mistake to surface at start.
+        for wrong in [
+            &real.as_bytes()[..31],
+            &[real.as_bytes(), &[0]].concat()[..],
+            b"",
+        ] {
+            let (_dir, path) = key_file(wrong, 0o600);
+            assert!(read_public_key(&path).is_err(), "{} bytes", wrong.len());
+        }
+    }
+
+    #[test]
+    fn a_public_key_file_that_others_can_write_is_not_trusted() {
+        // The replica's entry key decides which revocations are believed, so a file another
+        // account could replace is as dangerous as a forged key.
+        let real = SigningKey::generate(SignatureAlgorithm::Ed25519)
+            .unwrap()
+            .public_key();
+        for mode in [0o666, 0o662, 0o622] {
+            let (_dir, path) = key_file(real.as_bytes(), mode);
+            assert!(read_public_key(&path).is_err(), "mode {mode:o}");
+        }
+    }
+}

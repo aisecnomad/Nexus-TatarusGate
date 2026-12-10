@@ -15,6 +15,7 @@ pub struct ForwardedSvid {
     thumbprint: Sha256Digest,
     not_before: UnixMillis,
     not_after: UnixMillis,
+    peer: PeerIdentity,
 }
 
 impl ForwardedSvid {
@@ -28,6 +29,18 @@ impl ForwardedSvid {
     #[must_use]
     pub fn thumbprint(&self) -> &Sha256Digest {
         &self.thumbprint
+    }
+
+    /// The identity the validated leaf names, as the same extraction rules
+    /// read it from a certificate presented on a connection. It exists only
+    /// for a chain that [`WorkloadIdentity::verify_forwarded_svid`] accepted
+    /// for the actor and pod it was asked about, so a service that has no
+    /// connection from the actor can still hold the actor as a
+    /// [`PeerIdentity`]. It carries no proof of possession: that is the
+    /// signature on the exchange, checked separately.
+    #[must_use]
+    pub fn peer(&self) -> &PeerIdentity {
+        &self.peer
     }
 
     /// First instant of certificate validity.
@@ -96,6 +109,7 @@ impl WorkloadIdentity {
             thumbprint: *peer.certificate_thumbprint(),
             not_before: peer.not_before(),
             not_after: peer.not_after(),
+            peer,
         })
     }
 }

@@ -182,7 +182,31 @@ impl IntentFeed {
         service: &mut TokenService,
         now: UnixMillis,
     ) -> Result<FeedReport, FeedError> {
-        let page = source.read_after(self.cursor, self.page_records)?;
+        let (after, limit) = self.next_read();
+        let page = source.read_after(after, limit)?;
+        self.apply_page(page, service, now)
+    }
+
+    /// The read the next page is to answer: the position to read after, and how many records
+    /// to ask for. A host that reads the replica itself, off this thread, asks for exactly
+    /// this and hands the answer to [`IntentFeed::apply_page`].
+    #[must_use]
+    pub fn next_read(&self) -> (u64, usize) {
+        (self.cursor, self.page_records)
+    }
+
+    /// Deals with one page that was read after [`IntentFeed::cursor`]: what
+    /// [`IntentFeed::pull`] does with the page its source returns.
+    ///
+    /// # Errors
+    /// Returns [`FeedError::PageOutOfOrder`] when `page` is not in position order after the
+    /// cursor. The cursor did not move.
+    pub fn apply_page(
+        &mut self,
+        page: ReadResponse,
+        service: &mut TokenService,
+        now: UnixMillis,
+    ) -> Result<FeedReport, FeedError> {
         if !in_position_order(self.cursor, &page) {
             return Err(FeedError::PageOutOfOrder);
         }

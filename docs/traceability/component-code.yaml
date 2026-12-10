@@ -43,6 +43,7 @@ components:
     - tatarus-federation
     - tatarus-approval
     - tatarus-wal
+    - tatarus-tokend
     note: ADR 0001 places the Token Service in Rust. tatarus-token supplies the transactional exchange
       and mint core (RFC 9068 ES256 profile with certified replica keys, lineage narrowing, hop/call
       budgets, CAS tree/lineage/mint-log transactions, sliding-window cumulative running totals,
@@ -61,8 +62,13 @@ components:
       tickets at the mint (tatarus-approval, ADR 0012), so an exchange for an intent that names an
       approval recomputes the approval subject from what it verified, redeems the ticket, and writes
       H into the token and its mint record. Its IntentFeed reads a Receipt WAL replica (tatarus-wal)
-      page by page and hands the service every attested intent and outcome. Live HTTP/mTLS service
-      deployment, which hosts the feed's record source, remains separate.
+      page by page and hands the service every attested intent and outcome. tatarus-tokend is the
+      networked process (JSON over mutual TLS 1.3, ADR 0015). Callers are admitted from the signed
+      entry catalog, every mint is recorded on the Receipt WAL before its token is returned, and
+      nothing is minted without a fresh verified revocation heartbeat. It runs on loopback sockets in
+      its tests; a deployment against live SPIRE, WAL replicas and a Revocation service, a durable
+      store, the HSM key manager, the ticket route, federation providers and the session sweep remain
+      separate.
   approval-verifier:
     level: library
     crates:

@@ -4994,11 +4994,26 @@ evidence:
   - tatarus-token-service::intent_feed::a_page_of_intents_is_put_on_record_and_the_cursor_moves_past_it
   - tatarus-token-service::intent_feed::a_record_the_grants_do_not_allow_is_left_behind_and_the_rest_are_taken
   - tatarus-token-service::intent_feed::a_full_record_stops_the_pull_before_the_intent_it_cannot_hold
+  - tatarus-tokend::loopback::a_root_and_an_exchange_are_minted_and_each_is_recorded_before_it_is_returned
+  - tatarus-tokend::loopback::a_token_is_withheld_when_its_record_cannot_be_made_durable
+  - tatarus-tokend::loopback::the_allowlist_is_the_signed_catalog_and_a_refusal_is_a_fixed_reason
+  - tatarus-tokend::loopback::a_caller_off_the_allowlist_is_refused_before_its_body_is_read
+  - tatarus-tokend::loopback::a_forwarded_actor_is_the_one_its_own_certificate_chain_proves
+  - tatarus-tokend::loopback::a_gateway_vouches_for_the_first_hop_only
+  - tatarus-tokend::loopback::a_stale_revocation_list_stops_every_mint_and_health_says_so
+  - tatarus-tokend::loopback::a_revoked_subject_gets_no_token
+  - tatarus-tokend::revocation_view::nothing_is_minted_before_a_heartbeat_for_the_verified_head
+  - tatarus-tokend::revocation_view::an_entry_withdraws_the_proof_until_a_heartbeat_covers_it
+  - tatarus-tokend::mint_log::a_mint_record_is_signed_by_the_service_node_and_reaches_the_replica
+  - tatarus-tokend::mint_log::a_replica_that_does_not_acknowledge_means_the_record_is_not_durable
+  - tatarus-tokend::config_verify::an_older_catalog_is_refused_after_a_newer_one_was_accepted
+  - tatarus-tokend::config_verify::a_catalog_that_fewer_reviewers_signed_than_the_floor_is_refused
   shows: |
     `tatarus-token` and `tatarus-token-service` compose to enforce ES256 certified `TokenSigning` keys under `RootKeyClass::Issuer`, `TxnRecord` `state_isolation` enforcement, hop spending strictly on `agentic = true` targets (`0` hops on deterministic MCP backends), lineage scope narrowing, atomic CAS mint transactions, cumulative running-total reservations, the 15-minute renewal window, separate forwarding-gateway egress keys (`ADR 0006`), and request-bound replay-protected SVID proofs via `TokenService::exchange_with_proof` over `tatarus-exchange-proof`.
     A call the Engine held for approval is minted for only through `TokenService::exchange_approved`, which redeems the ticket whose `H` the dispatch intent names for that one call and writes `H` into the token's `approval` claim and mint record; a plain exchange for such a call is refused, and a redeemed ticket pays for no second token. `IntentFeed` reads a Receipt WAL replica page by page, verifies each record under the pinned roots and the replica's grants, hands every intent and outcome to the service, leaves behind what does not verify, and stops before an intent the full record cannot hold so that it is offered again.
+    `tatarus-tokend` serves that service over mutual TLS 1.3 on loopback sockets (ADR 0015): a caller is admitted by its SPIFFE ID against an allowlist derived from the signed entry catalog (edge initiators open trees, registered agents and forwarding gateways exchange and renew, anyone else is refused before its body is read), every refusal is a fixed reason with no free text, a gateway-forwarded actor is accepted only as the identity its own certificate chain proves and a gateway vouches for the first hop alone, nothing is minted until a fresh heartbeat for the verified revocation head has arrived and a revoked subject gets no token, and the token is returned only after its mint record is signed by the service's node key and acknowledged by the Receipt WAL (a record that cannot be made durable withholds the token and answers `RecordUnavailable`). At start the process refuses a trust-roots file that is not the pinned digest, an entry catalog that fewer than two registry reviewers signed or that is older than one it accepted before, a node key its chain does not certify, and any file that another account can write.
   not_shown: |
-    The networked Token Service HTTP/mTLS listener (which hosts the feed's `RecordSource` over `GET /v1/wal/records` and the session sweep), external HSM custody, live PostgreSQL/Valkey deployments, a durable store in place of the in-memory one, and RS256 legacy signing remain separate.
+    The process behind real SPIRE sockets, a Receipt WAL cluster and a Revocation service (every test here is loopback with in-process doubles for the WAL transport and the revocation source); external HSM custody (the node signer refuses an approval-bearing mint record under software custody); live PostgreSQL/Valkey deployments and a durable store in place of the in-memory one, so a restart resets every tree and running total; the ticket route, the session sweep and federation providers, which the process does not configure; and RS256 legacy signing. Known limits TD1 to TD13 list the rest.
 - requirement: RMP-032
   covers: partial
   tests:
@@ -5020,9 +5035,10 @@ evidence:
     tenant, and an edge the entry file does not name are each refused, the last before the credential
     is verified or its replay guard consumed.
   not_shown: |
-    Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants; the
-    networked endpoint that exposes the federated root mint; two-legged credentials as tree subjects
-    (known limit FED4).
+    Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants; a
+    provider section in the networked process's configuration (`tatarus-tokend` exposes the federated
+    root route and refuses every request on it until a provider is configured, known limit TD6);
+    two-legged credentials as tree subjects (known limit FED4).
 - requirement: RMP-033
   covers: partial
   tests:
@@ -5037,7 +5053,7 @@ evidence:
     Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused.
     Through `TokenService`, a user's root mint names the identity-provider session the edge verified: the service checks a new session at once and then every interval of its provider's policy, an `inactive` answer ends the session's trees at once and writes them to the revocation list as transaction entries (written again when the list could not take them, with every mint refused meanwhile), no token of an ended session is minted or renewed, a new tree under it is refused for as long as it is remembered, a failed or disagreeing check is not proof of life, every tree of a session stops at the last edge token the session presented, and one session key belongs to one person, tenant and provider.
   not_shown: |
-    HTTP `POST /v1/revocations/idp-events` Shared Signals parser and the RFC 7662 introspection transport (covered in `tatarus-idp-events` and `tatarus-idp-session`); the host scheduler that calls `check_due_sessions` when `next_session_check` falls due, which the networked Token Service process supplies.
+    HTTP `POST /v1/revocations/idp-events` Shared Signals parser and the RFC 7662 introspection transport (covered in `tatarus-idp-events` and `tatarus-idp-session`); the host scheduler that calls `check_due_sessions` when `next_session_check` falls due, which `tatarus-tokend` does not run (known limit TD6).
 - requirement: RMP-034
   covers: partial
   tests:
