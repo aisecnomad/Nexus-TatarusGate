@@ -2290,6 +2290,7 @@ evidence:
 - requirement: DEL-068
   covers: partial
   tests:
+  - tatarus-token-service::external_sink::a_root_toward_an_external_sink_is_refused_without_opening_a_tree
   - tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data
   - tatarus-token::exchange_rules::an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree
   - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
@@ -2297,7 +2298,7 @@ evidence:
   - tatarus-token-service::external_sink::a_file_that_marks_no_sink_refuses_nothing_and_its_bytes_do_not_change
   - tatarus-token-service::external_sink::a_live_token_toward_a_backend_the_file_now_marks_a_sink_is_not_renewed
   - tatarus-token-service::approval_redemption::an_approval_admits_the_external_sink_the_service_cannot_see_the_taint_toward
-  shows: 'Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the
+  shows: 'Root minting toward a declared external sink is also refused without opening a tree or changing any store count. A root toward an agent remains available under the same catalog. Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the
     tree''s taint holds both untrusted content and sensitive data, and also when the taint is `Unknown`
     (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or
     has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval

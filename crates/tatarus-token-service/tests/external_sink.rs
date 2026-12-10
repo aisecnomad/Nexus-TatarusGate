@@ -120,6 +120,42 @@ fn charged(svc: &TokenService, root: &MintedToken) -> u32 {
 }
 
 #[test]
+fn a_root_toward_an_external_sink_is_refused_without_opening_a_tree() {
+    let world = Phase1World::new();
+    let mut catalog = catalog_with_a_sink(&world);
+    catalog
+        .agents
+        .iter_mut()
+        .find(|agent| agent.name == name("planner-agent"))
+        .unwrap()
+        .allowed_targets
+        .insert(name("ledger-mcp"), scopes(&["ledger:read"]));
+    let mut svc = service_on(&world, &catalog);
+    let before = svc.store_size();
+
+    let result = svc.mint_root(
+        service_root(
+            &world,
+            "planner-agent",
+            &pod(1),
+            cnf_for(b"planner"),
+            "ledger-mcp",
+            &["ledger:read"],
+        ),
+        &world.roots,
+        &RevocationSet::new(),
+        T0,
+    );
+
+    assert_eq!(result.err(), Some(approval_required()));
+    assert_eq!(svc.store_size(), before);
+
+    // A root directed to an agent remains available in the same catalog.
+    root_to_specialist(&world, &mut svc);
+    assert_eq!(svc.store_size().trees, before.trees + 1);
+}
+
+#[test]
 fn an_exchange_toward_an_external_sink_is_refused_without_an_approval_and_the_tree_is_not_charged()
 {
     let world = Phase1World::new();

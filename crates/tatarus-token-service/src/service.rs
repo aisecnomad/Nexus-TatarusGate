@@ -1712,16 +1712,15 @@ impl TokenService {
             });
         }
 
-        // Rule 11 (`tatarus_token::exchange`, `DEL-069`): a scope the entry file marks
-        // destructive at a backend is held only by a token that carries an approval, and no
-        // token minted through this service carries one yet. A root is signed here without the
-        // exchange rules, so the rule is applied here too: a destructive scope cannot enter a
-        // tree at its root with no approval and leave as a token no exchange would mint.
+        // A root carries no approval and bypasses the exchange rules. Apply rule 11 here too:
+        // neither a destructive scope nor a target whose taint cannot be read may gain
+        // authority through this entry point when the same exchange would require approval.
         if let Some(backend) = self.catalog.backend_by_name(&req.target_backend)
-            && req
-                .requested_scopes
-                .iter()
-                .any(|scope| backend.destructive_scopes.contains(scope))
+            && (backend.external_sink
+                || req
+                    .requested_scopes
+                    .iter()
+                    .any(|scope| backend.destructive_scopes.contains(scope)))
         {
             return Err(MintError::CoreMint(CoreMintError::Refused(
                 ExchangeError::ApprovalRequired,
