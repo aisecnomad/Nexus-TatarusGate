@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use tatarus_core::{Clock, OperationId, Outcome, Reason, Refusal, SpiffeId, Stage, UnixMillis};
+use tatarus_core::{
+    Clock, OperationId, Outcome, Reason, Refusal, Sha256Digest, SpiffeId, Stage, UnixMillis,
+};
 use tatarus_crypto::sha256;
 use tatarus_pep::{
     Answered, Budget, CallTag, Completion, Dispatched, Forward, Orphan, Port, Refused,
@@ -176,46 +178,114 @@ impl DispatchRecorder {
             });
         }
 
-        let now = self.inner.clock.now();
         let request_digest = sha256(payload.as_ref());
-        let intent = match self.intent(&operation, &target, facts, request_digest, now) {
-            Ok(intent) => intent,
-            Err(reason) => {
-                drop(payload);
-                return Err(RecordRefused::new(dispatched, reason, None));
-            }
-        };
-        let signer = self.current_signer();
-        let record = match signer.sign(&Statement::Intent(intent), self.inner.clock.as_ref()) {
-            Ok(record) => record,
-            Err(error) => {
-                drop(payload);
-                return Err(RecordRefused::new(dispatched, error.reason(), None));
-            }
-        };
-        match self.inner.wal.append(&record).await {
-            Ok(durable) => Ok(Recorded {
+        match self
+            .write_intent(&operation, &target, facts, request_digest)
+            .await
+        {
+            Ok(written) => Ok(Recorded {
                 payload,
                 open: OpenIntent {
                     dispatched,
                     operation,
-                    written: Some(Written {
-                        time: now,
-                        durable,
-                        signer,
-                    }),
+                    written: Some(written),
                     recorder: self.clone(),
                 },
             }),
-            Err(error) => {
+            Err(failure) => {
                 drop(payload);
+                Err(RecordRefused::new(
+                    dispatched,
+                    failure.reason,
+                    failure.close.map(|close| *close),
+                ))
+            }
+        }
+    }
+
+    /// Makes durable the intent of a call whose payload stays with the
+    /// adapter, named by the digest of that payload.
+    ///
+    /// This is the entry point for an adapter that cannot hand the
+    /// [`Forward`] over, because the forward is still inside the function
+    /// that will release it: the Envoy external-processing path records the
+    /// intent, then exchanges the token, and only then is given the payload.
+    /// Where the adapter holds the forward, use [`DispatchRecorder::dispatch`]
+    /// instead, which reads all three values from the forward itself.
+    ///
+    /// When the configured [`RecordPolicy`](crate::RecordPolicy) does not
+    /// require a record for the call's target, nothing is written and the
+    /// returned [`IntentByDigest`] writes no outcome.
+    ///
+    /// # Errors
+    /// Returns [`IntentRefused`] for the reasons [`DispatchRecorder::dispatch`]
+    /// refuses: an unusable deadline (`policy_error`), a node key that would
+    /// not sign (`record_unavailable`, or `evaluation_key_custody`), or no WAL
+    /// quorum inside the deadline (`record_unavailable`). The caller must not
+    /// send the call.
+    pub async fn record_by_digest(
+        &self,
+        call: CallByDigest<'_>,
+        facts: IntentFacts,
+    ) -> Result<IntentByDigest, IntentRefused> {
+        let operation = call.operation.clone();
+        if !self.inner.config.policy().requires(call.target) {
+            return Ok(IntentByDigest {
+                operation,
+                written: None,
+                recorder: self.clone(),
+            });
+        }
+        match self
+            .write_intent(&operation, call.target, facts, *call.request_digest)
+            .await
+        {
+            Ok(written) => Ok(IntentByDigest {
+                operation,
+                written: Some(written),
+                recorder: self.clone(),
+            }),
+            Err(failure) => Err(IntentRefused {
+                operation,
+                reason: failure.reason,
+                close: failure.close,
+            }),
+        }
+    }
+
+    /// Signs the intent of `operation` and appends it to the WAL quorum.
+    async fn write_intent(
+        &self,
+        operation: &OperationId,
+        target: &Target,
+        facts: IntentFacts,
+        request_digest: Sha256Digest,
+    ) -> Result<Written, IntentFailure> {
+        let now = self.inner.clock.now();
+        let intent = self
+            .intent(operation, target, facts, request_digest, now)
+            .map_err(IntentFailure::unsigned)?;
+        let signer = self.current_signer();
+        let record = signer
+            .sign(&Statement::Intent(intent), self.inner.clock.as_ref())
+            .map_err(|error| IntentFailure::unsigned(error.reason()))?;
+        match self.inner.wal.append(&record).await {
+            Ok(durable) => Ok(Written {
+                time: now,
+                durable,
+                signer,
+            }),
+            Err(error) => {
                 // The intent may be on a minority of replicas. A signed
                 // `not_sent` outcome lets the adapter close it once the WAL
                 // is back, instead of leaving reconciliation to report an
                 // unknown outcome for a call that never left the node.
                 let close =
-                    self.sign_outcome(&operation, &signer, now, Outcome::NotSent, None, false);
-                Err(RecordRefused::new(dispatched, error.reason(), Some(close)))
+                    self.sign_outcome(operation, &signer, now, Outcome::NotSent, None, false);
+                Err(IntentFailure {
+                    reason: error.reason(),
+                    close: Some(Box::new(close)),
+                })
             }
         }
     }
@@ -245,7 +315,7 @@ impl DispatchRecorder {
         operation: &OperationId,
         target: &Target,
         facts: IntentFacts,
-        request_digest: tatarus_core::Sha256Digest,
+        request_digest: Sha256Digest,
         now: UnixMillis,
     ) -> Result<DispatchIntent, Reason> {
         let latest = now.plus(self.inner.config.max_call_window());
@@ -363,6 +433,23 @@ impl DispatchRecorder {
 }
 
 // ---- A call whose intent is durable ------------------------------------------
+
+/// Why an intent was not made durable, and the signed `not_sent` outcome that
+/// closes it where it may be on a minority of replicas.
+struct IntentFailure {
+    reason: Reason,
+    close: Option<Box<PendingOutcome>>,
+}
+
+impl IntentFailure {
+    /// Nothing was signed, so no replica holds anything to close.
+    const fn unsigned(reason: Reason) -> Self {
+        Self {
+            reason,
+            close: None,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Written {
@@ -602,6 +689,136 @@ impl AnsweredIntent {
             value: completion,
             record,
         }
+    }
+}
+
+// ---- A call recorded by the digest of its payload ------------------------------
+
+/// A call as an adapter names it when the payload stays with the adapter.
+///
+/// [`DispatchRecorder::dispatch`] reads the operation, the target and the
+/// payload from the [`Forward`] it consumes, so its intent cannot describe
+/// another call. Here the recorder is told all three, and it cannot check
+/// them. They are trusted for one thing: that the adapter took each from the
+/// forward it is about to release, the digest by
+/// [`Forward::payload_digest`]. `tatarus_envoy::process_ext_proc_request`
+/// does so and gives its intent port nothing else to build this from.
+#[derive(Debug, Clone, Copy)]
+pub struct CallByDigest<'a> {
+    /// The operation the Engine opened for the call.
+    pub operation: &'a OperationId,
+    /// The target the Engine resolved. It decides whether the call is
+    /// recorded and whether its intent is marked high-impact.
+    pub target: &'a Target,
+    /// The SHA-256 digest of the exact bytes that will be sent.
+    pub request_digest: &'a Sha256Digest,
+}
+
+/// The durable intent of a call recorded by [`DispatchRecorder::record_by_digest`],
+/// or the fact that the policy required none.
+///
+/// It must be ended by exactly one of [`IntentByDigest::not_sent`],
+/// [`IntentByDigest::no_answer`] and [`IntentByDigest::answered`]. Dropped
+/// without being ended, the intent stays without an outcome and
+/// reconciliation reports it after the call's deadline. Unlike
+/// [`OpenIntent`] it does not hold the pep's [`Dispatched`]: the adapter that
+/// kept the payload also keeps that, and ends it itself.
+#[must_use = "a recorded call must be ended by not_sent, no_answer or answered"]
+pub struct IntentByDigest {
+    operation: OperationId,
+    written: Option<Written>,
+    recorder: DispatchRecorder,
+}
+
+impl fmt::Debug for IntentByDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntentByDigest")
+            .field("operation", &self.operation)
+            .field("intent", &self.written.as_ref().map(|w| w.durable.digest()))
+            .field("node", self.recorder.node())
+            .finish()
+    }
+}
+
+impl IntentByDigest {
+    /// The operation the call is recorded under.
+    #[must_use]
+    pub fn operation(&self) -> &OperationId {
+        &self.operation
+    }
+
+    /// The quorum acknowledgement of the intent, or `None` when the policy
+    /// did not require one.
+    #[must_use]
+    pub fn intent(&self) -> Option<&Durable> {
+        self.written.as_ref().map(|w| &w.durable)
+    }
+
+    /// Nothing left the enforcement point: the outcome is `not_sent`.
+    pub async fn not_sent(self) -> OutcomeRecord {
+        self.close(Outcome::NotSent, None, false).await
+    }
+
+    /// The call was sent, in whole or in part, and no answer came: the
+    /// outcome is `unknown`.
+    pub async fn no_answer(self) -> OutcomeRecord {
+        self.close(Outcome::Unknown, None, false).await
+    }
+
+    /// The backend answered. `response_withheld` is whether gate 8 kept the
+    /// response from the caller, so a committed action whose response was
+    /// withheld is recorded as both.
+    pub async fn answered(self, backend: BackendResult, response_withheld: bool) -> OutcomeRecord {
+        self.close(backend.outcome.into(), backend.reference, response_withheld)
+            .await
+    }
+
+    async fn close(
+        self,
+        outcome: Outcome,
+        backend_reference: Option<BackendReference>,
+        response_withheld: bool,
+    ) -> OutcomeRecord {
+        self.recorder
+            .close(
+                &self.operation,
+                self.written.as_ref(),
+                outcome,
+                backend_reference,
+                response_withheld,
+            )
+            .await
+    }
+}
+
+/// A call recorded by digest whose intent could not be made durable. The
+/// caller must not send it.
+#[derive(Debug)]
+#[must_use = "the call must be refused, and a signed close retried"]
+pub struct IntentRefused {
+    operation: OperationId,
+    reason: Reason,
+    close: Option<Box<PendingOutcome>>,
+}
+
+impl IntentRefused {
+    /// The operation the Engine opened for the call.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.operation
+    }
+
+    /// Why: `policy_error`, `record_unavailable` or `evaluation_key_custody`.
+    #[must_use]
+    pub const fn reason(&self) -> Reason {
+        self.reason
+    }
+
+    /// A signed `not_sent` outcome for an intent that may be on a minority
+    /// of replicas, to send with [`DispatchRecorder::retry`] once the WAL is
+    /// back. `None` when no intent was signed, or this was already taken.
+    pub fn take_close(&mut self) -> Option<PendingOutcome> {
+        self.close.take().map(|close| *close)
     }
 }
 

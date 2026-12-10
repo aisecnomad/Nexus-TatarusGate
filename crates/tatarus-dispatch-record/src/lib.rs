@@ -56,6 +56,28 @@
 //!   record; [`DispatchRecorder::retry`] sends the same bytes again, which
 //!   replicas hold once by digest.
 //!
+//! # A call recorded by its digest
+//!
+//! Some adapters cannot hand the forward over when the intent is due. On the
+//! Envoy external-processing path the order is fixed by `tatarus_envoy`:
+//! the intent is recorded, then the token is exchanged, and only then does
+//! the adapter receive the payload. [`DispatchRecorder::record_by_digest`]
+//! is for that path. It signs and appends the same
+//! [`DispatchIntent`](tatarus_wal::statement::DispatchIntent), through the
+//! same checks, and returns an [`IntentByDigest`] that records the outcome.
+//!
+//! It gives less than [`DispatchRecorder::dispatch`], and the difference is
+//! stated here so nobody relies on what is not there:
+//!
+//! - **The recorder does not hold the payload**, so it cannot keep it back
+//!   until the intent is durable. The adapter's own request path must refuse
+//!   the call when this returns [`IntentRefused`].
+//! - **The operation, the target and the digest are the caller's word**
+//!   ([`CallByDigest`]). The recorder cannot recompute the digest.
+//!
+//! Prefer [`DispatchRecorder::dispatch`] wherever the adapter holds the
+//! forward.
+//!
 //! # What this crate does not do
 //!
 //! It opens no socket of its own and reads no clock other than the one it is
@@ -82,6 +104,7 @@ pub use facts::{
     RecorderConfig,
 };
 pub use recorder::{
-    AnsweredIntent, BackendOutcome, BackendResult, Closed, DispatchRecorder, OpenIntent,
-    OutcomeRecord, PendingOutcome, RecordRefused, Recorded, RetryError, UnrecordedCause,
+    AnsweredIntent, BackendOutcome, BackendResult, CallByDigest, Closed, DispatchRecorder,
+    IntentByDigest, IntentRefused, OpenIntent, OutcomeRecord, PendingOutcome, RecordRefused,
+    Recorded, RetryError, UnrecordedCause,
 };

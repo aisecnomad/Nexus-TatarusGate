@@ -51,8 +51,9 @@
 //!    replacement [`EnvoyForward::dispatch`] releases. What a port does with
 //!    it is the port's: an implementation that writes it to the Receipt WAL
 //!    record and passes it as the Token Service's operation binding ties both
-//!    to the bytes that are sent. In this repository only test doubles
-//!    implement the two ports.
+//!    to the bytes that are sent. In this repository `tatarus-extproc`
+//!    implements the intent port over the Receipt WAL, and only test doubles
+//!    implement the token-exchange port.
 //!
 //! # Where the specification leaves a choice
 //!

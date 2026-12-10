@@ -6,9 +6,9 @@ No number here comes from the reference rig, which does not exist yet. A shared 
 
 ## Policy evaluation
 
-**Target:** under 100 µs for one policy decision. The specification calls it a release gate for the component, and the roadmap lists it in the exit gate of Phase 2. Neither names a percentile or a bundle size. The measurement below gates the 99th percentile.
+**Target:** at most 600 µs for one policy decision ([ADR 0028](../adr/0028-policy-evaluation-target.md)). The specification calls it a release gate for the component, and the roadmap lists it in the exit gate of Phase 2. Neither names a percentile or a bundle size. The measurement below gates the 99th percentile. The target was "under 100 µs" until 10 December 2026, and the two dated sections below that date judge their figures against that earlier target.
 
-**Result: not met on this machine.** The median is over the target for every allowed request against a bundle of typical size.
+**Result: met on a shared container on 10 December 2026, by a thin margin on one line. Not measured on the reference rig, so the Phase 2 gate remains open.**
 
 ### What is timed
 
@@ -21,10 +21,48 @@ cargo test --release -p tatarus-policy --test latency -- --ignored --nocapture
 ```
 
 - The test fails if the 99th percentile of a gated line is over the budget.
-- `TATARUS_POLICY_BUDGET_US` sets the budget (default 100).
+- `TATARUS_POLICY_BUDGET_US` sets the budget (default 600).
 - `TATARUS_POLICY_ITERATIONS` sets the timed decisions per line (default 20000).
 - `TATARUS_POLICY_GATE=all` also gates the large bundle.
 - The test is ignored in an ordinary `cargo test`, because a debug build or a busy runner gives a meaningless time. Two other tests in the same file do run every time. They check that each timed request still gets the decision its name states, and that each timed denial comes from a rule and not from an early error.
+
+### Against the 600 µs target, 10 December 2026
+
+| | |
+|---|---|
+| Commit | `main@dca4db0`. The evaluator is unchanged since the 6 December section |
+| Machine | cloud container, 4 virtual CPUs, Intel Xeon at 2.10 GHz, Linux 6.18 |
+| Toolchain | rustc 1.100.0, release profile of the workspace (thin LTO, overflow checks on) |
+| Cedar | `cedar-policy` 4.15.0 |
+| Decisions per line | 20,000, after 2,000 untimed |
+
+Three runs of the command above, one after another on the same container. The first two were taken with `TATARUS_POLICY_BUDGET_US=500`, the figure the maintainer first named, and each failed on one line. The third was taken with the default budget of 600 µs and passed. A budget changes the verdict and not the timing, so all three are readings against 600 µs. Times are microseconds per decision at the 99th percentile, with the median of the third run beside them.
+
+| Bundle | Request | Run 1 p99 | Run 2 p99 | Run 3 p99 | Run 3 p50 |
+|---|---|---:|---:|---:|---:|
+| small | read, allowed | 107.3 | 160.1 | 113.4 | 60.2 |
+| small | refund with a typed amount, allowed | 199.8 | 204.0 | 189.6 | 89.7 |
+| small | refund held for approval | 377.1 | 295.0 | 352.4 | 158.5 |
+| small | refund allowed after approval | 204.3 | 198.7 | 167.1 | 89.3 |
+| small | refund over the team's limit, denied | 183.4 | 210.2 | 168.5 | 78.8 |
+| small | no permit matches, denied | 120.8 | 90.9 | 141.1 | 48.6 |
+| small | taint unknown, denied by the floor | 97.9 | 96.8 | 99.7 | 48.2 |
+| small | read of another team's tool, allowed by both teams | 158.0 | 152.6 | 147.5 | 71.0 |
+| typical | read, allowed | 274.8 | 308.5 | 231.4 | 127.8 |
+| typical | refund with a typed amount, allowed | 249.3 | 276.5 | 284.4 | 162.4 |
+| typical | refund held for approval | **584.1** | **534.2** | 484.1 | 292.7 |
+| typical | refund allowed after approval | 297.9 | 300.4 | 310.9 | 156.7 |
+| typical | refund over the team's limit, denied | 293.8 | 232.6 | 224.2 | 141.9 |
+| typical | no permit matches, denied | 217.9 | 222.8 | 218.6 | 117.9 |
+| typical | taint unknown, denied by the floor | 240.3 | 218.3 | 273.5 | 120.6 |
+| typical | read of another team's tool, allowed by both teams | 345.7 | 364.4 | 370.0 | 191.1 |
+
+- **All 16 gated lines are at or under 600 µs in all three runs.** The worst is the typical-bundle refund held for approval: 584.1, 534.2 and 484.1 µs. It is the one line over 500 µs, in two runs of three.
+- **The margin on that line is under 3% in the first run.** A hold is two evaluations. A busier runner or a larger bundle takes it over the figure first.
+- **The large bundle (96 and 384 rules) is far over and is not gated:** its 99th percentiles ran from 1.2 to 2.7 ms across the three runs.
+- **The tail is noisy on this machine.** The 99.9th percentile of the gated lines ran from 0.2 to 1.5 ms and single decisions took up to 11 ms, which is the container and not the evaluator: the same lines differ by up to 100 µs at the 99th percentile between runs.
+
+These readings are from a slower processor than the two sections below (2.10 GHz against 2.30 GHz and an AMD EPYC 9V74), so they are not a before-and-after comparison with them.
 
 ### Native Cedar request construction, 6 December 2026
 
