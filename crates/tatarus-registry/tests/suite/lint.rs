@@ -1,4 +1,4 @@
-//! The six warnings of `lint`: each fires on the combination it is about, stays quiet
+//! Legacy and assurance warnings of `lint`: each fires on the combination it is about, stays quiet
 //! on the nearest combination that is fine, and the result is a function of the file.
 
 use std::time::Duration;
@@ -594,7 +594,8 @@ fn file_with_every_warning() -> RegistryFile {
 #[test]
 fn each_of_the_six_codes_is_reported_once_for_a_file_that_has_all_six() {
     let found = lint(&file_with_every_warning(), T0);
-    let codes: Vec<FindingCode> = found.iter().map(|f| f.code).collect();
+    let codes: Vec<FindingCode> = found.iter().map(|f| f.code)
+        .filter(|code| !matches!(code, FindingCode::AssuranceGap(_))).collect();
     assert_eq!(
         codes,
         [
@@ -696,12 +697,12 @@ fn a_file_that_is_not_valid_is_linted_and_does_not_panic() {
 }
 
 #[test]
-fn the_extremes_of_time_do_not_panic_and_only_the_rota_check_depends_on_time() {
+fn the_extremes_of_time_do_not_panic_and_review_assurance_varies_with_time() {
     let file = valid_file();
     for now in [UnixMillis(i64::MIN), UnixMillis(0), UnixMillis(i64::MAX)] {
         let found = lint(&file, now);
         assert!(
-            found.iter().all(|f| f.code == FindingCode::RotaGap),
+            found.iter().all(|f| f.code == FindingCode::RotaGap || matches!(f.code, FindingCode::AssuranceGap(_))),
             "{now:?}: {found:?}"
         );
     }

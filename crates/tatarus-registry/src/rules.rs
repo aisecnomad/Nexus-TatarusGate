@@ -705,6 +705,19 @@ fn helper_rules(
     tool: &ToolEntry,
     by_name: &BTreeMap<ToolName, usize>,
 ) -> Result<(), ValidationError> {
+    if let Some(undo) = &tool.undo_tool {
+        let valid = undo != &tool.name
+            && by_name
+                .get(undo)
+                .and_then(|position| tools.get(*position))
+                .is_some_and(|target| target.effect().is_write());
+        if !valid {
+            return Err(ValidationError::InvalidUndoTool {
+                backend: backend_name.to_owned(),
+                tool: tool.name.as_str().to_owned(),
+            });
+        }
+    }
     for (helper_kind, named) in [
         (Helper::Preview, &tool.preview_tool),
         (Helper::Status, &tool.status_tool),

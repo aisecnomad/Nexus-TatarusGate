@@ -64,6 +64,7 @@
 //! * `Registry::load` needs a [`VersionGuard`](tatarus_trust::VersionGuard), which exists on Unix only.
 
 mod agent;
+mod assurance;
 mod approval;
 mod backend;
 mod drift;
@@ -84,7 +85,8 @@ pub use approval::{
     ApproverEntry, Credential, CredentialId, CredentialIdError, GroupEntry, RotaEntry,
     RotaSchedule, Shift,
 };
-pub use backend::{BackendEntry, CumulativeLimit, RouteEntry, SourceLabels, ToolEntry};
+pub use assurance::AssuranceDeny;
+pub use backend::{AssuranceProfile, BackendEntry, CommitAuthorization, CumulativeLimit, RouteEntry, SourceLabels, ToolEntry};
 pub use drift::{InvalidReason, ServedTool, ToolVerdict, ToolsListVerdict};
 pub use error::{EntryKind, Helper, RegistryError, TextField, ValidationError};
 pub use file::{RegistryFile, SCHEMA};

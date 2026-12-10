@@ -1,0 +1,121 @@
+//! Negative cases for the signed pre-mint assurance admission (#240, #241).
+
+use tatarus_core::{ActionClass, RevocationCheck, Sha256Digest};
+use tatarus_registry::{
+    AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, ReviewPolicy, lint,
+    validate,
+};
+
+use crate::common::{HOUR, T0, World, backend_mut, person, route_id, tool_mut, tool_name, valid_file};
+
+fn proof() -> CommitAuthorization {
+    CommitAuthorization {
+        verifies_approval: true,
+        checks_version: true,
+        records_operation: true,
+        conformance_report: Sha256Digest::from_bytes([0xA1; 32]),
+        image_digest: Sha256Digest::from_bytes([0xB2; 32]),
+        review_due_at: T0.plus(HOUR),
+    }
+}
+
+fn fully_reviewed() -> tatarus_registry::RegistryFile {
+    let mut file = valid_file();
+    let backend = backend_mut(&mut file, "ledger");
+    backend.image_digest = Some(proof().image_digest);
+    backend.review = Some(ReviewPolicy::new(person("person:owner-1"), proof().review_due_at));
+    *backend = backend.clone().with_commit_authorization(proof());
+    file
+}
+
+fn decision(file: &tatarus_registry::RegistryFile, name: &str) -> Result<(), AssuranceDeny> {
+    let world = World::new();
+    let registry = world.load_file(file).unwrap();
+    registry.assure_tool_call(&route_id("ledger-route"), &tool_name(name), T0)
+}
+
+#[test]
+fn missing_profile_is_highest_and_missing_commitment_denies_only_irreversible_calls() {
+    let file = valid_file();
+    assert_eq!(file.routes[0].assurance_profile(), AssuranceProfile::Highest);
+    assert_eq!(decision(&file, "get_balance"), Ok(()));
+    assert_eq!(decision(&file, "add_note"), Err(AssuranceDeny::MissingCommitment));
+    assert_eq!(decision(&file, "transfer_funds"), Err(AssuranceDeny::MissingCommitment));
+    assert!(lint(&file, T0).iter().any(|finding| finding.code == FindingCode::AssuranceGap(AssuranceDeny::MissingCommitment)
+        && finding.subject == "reconciler/ledger-route/ledger/transfer_funds"));
+}
+
+#[test]
+fn standard_route_never_admits_irreversible_tool_even_with_all_commitments() {
+    let mut file = fully_reviewed();
+    file.routes[0].assurance_profile = Some(AssuranceProfile::Standard);
+    assert_eq!(decision(&file, "get_balance"), Ok(()));
+    assert_eq!(decision(&file, "transfer_funds"), Err(AssuranceDeny::StandardRoute));
+    assert_eq!(decision(&file, "add_note"), Err(AssuranceDeny::StandardRoute));
+}
+
+#[test]
+fn release_and_review_change_each_invalidate_previous_conformance() {
+    let mut file = fully_reviewed();
+    assert_eq!(decision(&file, "transfer_funds"), Ok(()));
+    backend_mut(&mut file, "ledger").image_digest = Some(Sha256Digest::from_bytes([0xC3; 32]));
+    assert_eq!(decision(&file, "transfer_funds"), Err(AssuranceDeny::ReleaseNotProven));
+
+    let mut file = fully_reviewed();
+    backend_mut(&mut file, "ledger").review = Some(ReviewPolicy::new(person("person:owner-1"), T0.plus(HOUR * 2)));
+    assert_eq!(decision(&file, "transfer_funds"), Err(AssuranceDeny::ReviewNotProven));
+    let world = World::new();
+    let registry = world.load_file(&fully_reviewed()).unwrap();
+    assert_eq!(registry.assure_tool_call(&route_id("ledger-route"), &tool_name("transfer_funds"), T0.plus(HOUR)), Err(AssuranceDeny::ReviewNotProven));
+}
+
+#[test]
+fn each_commitment_and_tool_digest_check_is_required() {
+    for (change, expected) in [
+        (0, AssuranceDeny::ApprovalNotVerified),
+        (1, AssuranceDeny::VersionNotChecked),
+        (2, AssuranceDeny::OperationNotRecorded),
+        (3, AssuranceDeny::RevocationNotOrdered),
+        (4, AssuranceDeny::VersionNotChecked),
+    ] {
+        let mut file = fully_reviewed();
+        let backend = backend_mut(&mut file, "ledger");
+        match change {
+            0 => { let mut p = proof(); p.verifies_approval = false; *backend = backend.clone().with_commit_authorization(p); }
+            1 => { let mut p = proof(); p.checks_version = false; *backend = backend.clone().with_commit_authorization(p); }
+            2 => { let mut p = proof(); p.records_operation = false; *backend = backend.clone().with_commit_authorization(p); }
+            3 => { *backend = backend.clone().with_revocation_check(RevocationCheck::NotOrdered); }
+            4 => { tool_mut(&mut file, "ledger", "transfer_funds").backend_enforces_preview_digest = false; }
+            _ => unreachable!(),
+        }
+        assert_eq!(decision(&file, "transfer_funds"), Err(expected));
+    }
+}
+
+#[test]
+fn additive_external_sink_is_irreversible_even_with_an_undo_tool() {
+    let mut file = fully_reviewed();
+    let note = tool_mut(&mut file, "ledger", "add_note");
+    note.undo_tool = Some(tool_name("transfer_funds"));
+    assert_eq!(decision(&file, "add_note"), Ok(()));
+    let note = tool_mut(&mut file, "ledger", "add_note").clone().with_action_classes(vec![ActionClass::ExternalSink]);
+    *tool_mut(&mut file, "ledger", "add_note") = note;
+    assert_eq!(decision(&file, "add_note"), Err(AssuranceDeny::VersionNotChecked));
+}
+
+#[test]
+fn undo_must_name_a_distinct_write_tool_of_same_backend() {
+    for bad in ["add_note", "get_balance", "elsewhere"] {
+        let mut file = valid_file();
+        tool_mut(&mut file, "ledger", "add_note").undo_tool = Some(tool_name(bad));
+        assert!(matches!(validate(&file), Err(tatarus_registry::ValidationError::InvalidUndoTool { .. })));
+    }
+}
+
+#[test]
+fn unknown_signed_route_or_tool_is_denied() {
+    let world = World::new();
+    let registry = world.load_file(&valid_file()).unwrap();
+    assert_eq!(registry.assure_tool_call(&route_id("unknown"), &tool_name("get_balance"), T0), Err(AssuranceDeny::UnknownRoute));
+    assert_eq!(registry.assure_tool_call(&route_id("ledger-route"), &tool_name("unknown"), T0), Err(AssuranceDeny::UnknownTool));
+}

@@ -7,6 +7,8 @@
 #[cfg(test)]
 mod common;
 #[cfg(test)]
+mod assurance;
+#[cfg(test)]
 mod contract_replay;
 #[cfg(test)]
 mod defaults;

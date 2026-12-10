@@ -103,6 +103,10 @@ pub struct ToolEntry {
     /// A read-only tool of the same backend that says what became of an idempotency key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_tool: Option<ToolName>,
+    /// A same-backend write tool whose reviewed behavior practically reverses this
+    /// additive effect. External sinks are irreversible even when an undo is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_tool: Option<ToolName>,
     /// A read-only tool of the same backend that previews what this tool would change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_tool: Option<ToolName>,
@@ -140,6 +144,7 @@ impl ToolEntry {
             post_kill_execution: None,
             idempotency_key_argument: None,
             status_tool: None,
+            undo_tool: None,
             preview_tool: None,
             preview_supported: None,
             backend_enforces_preview_digest: false,
@@ -233,6 +238,41 @@ impl ToolEntry {
     pub fn post_kill_execution(&self) -> PostKillExecution {
         PostKillExecution::from_recorded(self.post_kill_execution)
     }
+
+    /// Conservative real-world irreversibility classification. A later action cannot
+    /// recall data already sent to a third party or a completed financial transfer.
+    #[must_use]
+    pub fn is_irreversible(&self) -> bool {
+        let classes = self.action_classes();
+        self.effect() == Effect::Destructive
+            || classes.contains(ActionClass::FinancialTransaction)
+            || (self.effect() == Effect::Additive
+                && (classes.contains(ActionClass::ExternalSink) || self.undo_tool.is_none()))
+    }
+}
+
+/// Commit-time assurances verified by reviewers against a particular backend image
+/// and review cycle. The report digest identifies evidence; the backend must still
+/// independently perform these checks at commit. A Registry declaration is not a
+/// substitute for a backend-side verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitAuthorization {
+    /// Backend checks a sender-bound token and independently verifies the complete
+    /// human authorization, rather than trusting the token issuer's claim alone.
+    pub verifies_approval: bool,
+    /// Backend rejects a changed approved resource version at commit.
+    pub checks_version: bool,
+    /// Backend atomically records the operation ID with its effect.
+    pub records_operation: bool,
+    /// Digest of the concrete negative-case conformance report reviewed by signers.
+    pub conformance_report: tatarus_core::Sha256Digest,
+    /// OCI image digest against which the report was run. Any new release requires
+    /// a new report and signed Registry entry.
+    pub image_digest: tatarus_core::Sha256Digest,
+    /// Review deadline against which the report was accepted. Renewing the review
+    /// requires a new report in the signed Registry entry.
+    pub review_due_at: tatarus_core::UnixMillis,
 }
 
 /// A backend: a tool server, reached over a pinned identity.
@@ -266,6 +306,10 @@ pub struct BackendEntry {
     trust_tier: Option<TrustTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revocation_check: Option<RevocationCheck>,
+    /// Reviewer-signed claims about independent commit-time checks, with report and
+    /// release binding. Missing claims are never interpreted as support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit_authorization: Option<CommitAuthorization>,
     /// The pin of the server's instruction block, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_pin: Option<Pin>,
@@ -297,6 +341,7 @@ impl BackendEntry {
             agentic: None,
             trust_tier: None,
             revocation_check: None,
+            commit_authorization: None,
             instructions_pin: None,
             tools: Vec::new(),
         }
@@ -393,6 +438,30 @@ impl BackendEntry {
     pub fn revocation_check(&self) -> RevocationCheck {
         RevocationCheck::from_recorded(self.revocation_check)
     }
+
+    /// Records the reviewed commit-time assurances.
+    #[must_use]
+    pub fn with_commit_authorization(mut self, commitment: CommitAuthorization) -> Self {
+        self.commit_authorization = Some(commitment);
+        self
+    }
+
+    /// The signed commitment, if one was reviewed. Callers must also compare its
+    /// image, review deadline, and ordered revocation check before relying on it.
+    #[must_use]
+    pub fn commit_authorization(&self) -> Option<&CommitAuthorization> {
+        self.commit_authorization.as_ref()
+    }
+}
+
+/// The signed route profile. An absent member reads as highest assurance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssuranceProfile {
+    /// Read-only and reversible effects only.
+    Standard,
+    /// Irreversible effects require independent backend commit-time checks.
+    Highest,
 }
 
 /// A route of an enforcement point to a backend.
@@ -411,4 +480,16 @@ pub struct RouteEntry {
     /// platform's limits still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_per_minute: Option<u32>,
+    /// A missing declaration is highest assurance; standard never admits an
+    /// irreversible tool, even if the backend has all four commitments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_profile: Option<AssuranceProfile>,
+}
+
+impl RouteEntry {
+    /// Signed profile, defaulting to the restrictive value.
+    #[must_use]
+    pub fn assurance_profile(&self) -> AssuranceProfile {
+        self.assurance_profile.unwrap_or(AssuranceProfile::Highest)
+    }
 }

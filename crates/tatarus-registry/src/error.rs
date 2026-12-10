@@ -107,6 +107,14 @@ impl fmt::Display for TextField {
 /// parsed already, so a message never echoes free text from the file.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValidationError {
+    /// An undo declaration must identify a distinct write tool of this backend.
+    #[error("backend {backend} tool {tool}: undo_tool must name another write tool of the same backend")]
+    InvalidUndoTool {
+        /// Backend containing the declaration.
+        backend: String,
+        /// Tool claiming an undo capability.
+        tool: String,
+    },
     /// The `schema` member is not `tatarusgate/registry/v1`.
     #[error("the registry has an unknown schema")]
     Schema,

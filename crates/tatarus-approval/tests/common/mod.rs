@@ -293,6 +293,7 @@ impl TestWorld {
                 backend: BackendName::parse("ledger").unwrap(),
                 asynchronous: false,
                 rate_per_minute: Some(600),
+                assurance_profile: None,
             })
             .with_approver(requester_entry)
             .with_approver(alice_entry)

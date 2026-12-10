@@ -255,6 +255,7 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         backend: BackendName::parse("saas-crm").unwrap(),
         asynchronous: false,
         rate_per_minute: Some(120),
+        assurance_profile: None,
     };
     let full_remote_file = RegistryFile::new(1, domain(), NOW)
         .with_remote_saas_mcp(valid_remote_entry())

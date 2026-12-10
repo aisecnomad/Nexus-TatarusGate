@@ -279,6 +279,7 @@ pub(crate) fn valid_file() -> RegistryFile {
         backend: backend_name(backend),
         asynchronous: false,
         rate_per_minute: Some(600),
+        assurance_profile: None,
     };
 
     let mut dave = approver("person:dave", 4, 3);
