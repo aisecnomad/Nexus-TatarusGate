@@ -1229,6 +1229,12 @@ class TheIndexTable(Fixture):
                    + "\n[c](clock-fault.md)\n")
         self.assertOneError("README.md", "links 'Clock fault' to node-compromise.md")
 
+    def test_the_table_ends_at_its_first_line_that_is_not_a_row(self):
+        # A later table in the index, such as a glossary, holds no runbook rows.
+        self.write("README.md", INDEX_TABLE + "\nTerms used above:\n\n"
+                                "| Term | Meaning |\n|---|---|\n| Kill | A signed entry |\n")
+        self.assertEqual(self.errors(), [])
+
     def test_an_index_with_no_such_table_has_nothing_to_compare(self):
         self.write("README.md", "| Term | Meaning |\n|---|---|\n| Kill | A signed entry |\n\n"
                                 "- [Node compromise](node-compromise.md)\n- [Clock fault](clock-fault.md)\n")
