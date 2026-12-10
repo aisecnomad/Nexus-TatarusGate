@@ -469,13 +469,11 @@ struct Stream<G: Gateway> {
     request_headers: Vec<(String, Vec<u8>)>,
     protocol: Option<ProtocolConfiguration>,
     observability_mode: bool,
-    request_body: Vec<u8>,
     request_id: Option<RequestId>,
     /// The forwarded call, from the body's reply until the response ends.
     sent: Option<(SentCall, G::Response)>,
     response_status: u16,
     response_headers: Vec<(String, Vec<u8>)>,
-    response_body: Vec<u8>,
 }
 
 impl<G: Gateway> Stream<G> {
@@ -487,12 +485,10 @@ impl<G: Gateway> Stream<G> {
             request_headers: Vec::new(),
             protocol: None,
             observability_mode: false,
-            request_body: Vec::new(),
             request_id: None,
             sent: None,
             response_status: 0,
             response_headers: Vec::new(),
-            response_body: Vec::new(),
         }
     }
 
@@ -513,9 +509,9 @@ impl<G: Gateway> Stream<G> {
                     self.request_headers(headers.headers, headers.end_of_stream)
                         .await
                 }
-                Some(EnvoyRequest::RequestBody(body)) => {
-                    self.request_body(body.body, body.end_of_stream).await
-                }
+                // A BUFFERED body is one message, whatever its
+                // `end_of_stream` says: false only means trailers follow.
+                Some(EnvoyRequest::RequestBody(body)) => self.request_body(body.body).await,
                 Some(EnvoyRequest::RequestTrailers(_)) => {
                     Step::Reply(trailers(EnvoyResponseKind::Request))
                 }
@@ -523,9 +519,7 @@ impl<G: Gateway> Stream<G> {
                     self.response_headers(headers.headers, headers.end_of_stream)
                         .await
                 }
-                Some(EnvoyRequest::ResponseBody(body)) => {
-                    self.response_body(body.body, body.end_of_stream).await
-                }
+                Some(EnvoyRequest::ResponseBody(body)) => self.response_body(body.body).await,
                 Some(EnvoyRequest::ResponseTrailers(_)) => {
                     Step::Reply(trailers(EnvoyResponseKind::Response))
                 }
@@ -584,38 +578,27 @@ impl<G: Gateway> Stream<G> {
         }
         self.waiting = Some(waiting);
         if end_of_stream {
-            return self.run_request_path().await;
+            return self.run_request_path(Vec::new()).await;
         }
         Step::Reply(continue_headers(EnvoyResponseKind::Request))
     }
 
-    async fn request_body(&mut self, chunk: Vec<u8>, end_of_stream: bool) -> Step {
+    /// The request body. Envoy sends a BUFFERED body as one message once
+    /// the whole body has arrived, and waits for its reply before sending
+    /// trailers; a body over its buffer limit it refuses itself. The gRPC
+    /// message limit bounds what reaches this point.
+    async fn request_body(&mut self, body: Vec<u8>) -> Step {
         if self.waiting.is_none() {
-            return Step::Last(policy_error(None));
+            // Before the headers, or after the body: BUFFERED sends one.
+            return Step::Last(policy_error(self.request_id.as_ref()));
         }
-        let total = self.request_body.len().saturating_add(chunk.len());
-        if total > self.server.settings.grpc.max_message_bytes {
-            drop(self.waiting.take());
-            return Step::Last(immediate(
-                &EnvoyImmediateResponse::from_refusal(Refusal::new(
-                    Reason::TooLarge,
-                    Stage::Validate,
-                )),
-                None,
-            ));
-        }
-        self.request_body.extend_from_slice(&chunk);
-        if !end_of_stream {
-            return Step::Nothing;
-        }
-        self.run_request_path().await
+        self.run_request_path(body).await
     }
 
-    async fn run_request_path(&mut self) -> Step {
+    async fn run_request_path(&mut self, body: Vec<u8>) -> Step {
         let Some(waiting) = self.waiting.take() else {
             return Step::Last(policy_error(None));
         };
-        let body = std::mem::take(&mut self.request_body);
         self.request_id = request_id(&body);
         let (reply, answer) = oneshot::channel();
         let stage = Stage2 {
@@ -684,40 +667,28 @@ impl<G: Gateway> Stream<G> {
             .and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok())
             .unwrap_or(0);
         if end_of_stream {
-            return self.finish_response().await;
+            return self.finish_response(Vec::new()).await;
         }
         Step::Reply(continue_headers(EnvoyResponseKind::Response))
     }
 
-    async fn response_body(&mut self, chunk: Vec<u8>, end_of_stream: bool) -> Step {
+    /// The response body: one message, as for the request.
+    async fn response_body(&mut self, body: Vec<u8>) -> Step {
         if self.sent.is_none() {
             return Step::Last(policy_error(self.request_id.as_ref()));
         }
-        let total = self.response_body.len().saturating_add(chunk.len());
-        if total > self.server.settings.grpc.max_message_bytes {
-            // The backend answered more than the stream may carry. The
-            // call was sent; its response is withheld and it is recorded as
-            // answered with an unreadable response.
-            self.response_body.clear();
-            self.response_status = 0;
-            return self.finish_response().await;
-        }
-        self.response_body.extend_from_slice(&chunk);
-        if !end_of_stream {
-            return Step::Nothing;
-        }
-        self.finish_response().await
+        self.finish_response(body).await
     }
 
     /// Gate 8 and the outcome record.
-    async fn finish_response(&mut self) -> Step {
+    async fn finish_response(&mut self, body: Vec<u8>) -> Step {
         let Some((sent, mut hooks)) = self.sent.take() else {
             return Step::Last(policy_error(self.request_id.as_ref()));
         };
         let response = BackendResponse {
             status: self.response_status,
             headers: std::mem::take(&mut self.response_headers),
-            body: std::mem::take(&mut self.response_body),
+            body,
         };
         let backend = hooks.backend_result(&response);
         let answered = sent.answered();

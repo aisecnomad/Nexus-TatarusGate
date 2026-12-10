@@ -4,6 +4,10 @@
 //! message on a gRPC stream. gRPC bounds each message, not each DATA frame
 //! of the HTTP/2 stream that carries them: a peer may put two messages in
 //! one frame.
+//!
+//! A BUFFERED body is one message. Its `end_of_stream` is false when
+//! trailers follow it, and Envoy sends nothing more until that message is
+//! answered.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -11,9 +15,11 @@ mod common;
 
 use bytes::Bytes;
 use common::envoy::{
-    CANONICAL_BODY, Client, Harness, ROUTE, Script, caller_headers, check_request, request_body,
-    request_headers, tag_of,
+    BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Client, Harness, ROUTE, Script, caller_headers,
+    check_request, eventually, request_body, request_body_with, request_headers, response_body,
+    response_body_with, response_headers, tag_of,
 };
+use tatarus_core::Outcome;
 use tatarus_extproc_server::GrpcLimits;
 use tatarus_extproc_server::grpc::frame;
 use tatarus_extproc_server::proto::{
@@ -40,6 +46,14 @@ fn request_continued(reply: ProcessingResponse) {
     assert_eq!(headers.response.unwrap().status, response_status::CONTINUE);
 }
 
+/// The reply that lets response headers through unchanged.
+fn response_continued(reply: ProcessingResponse) {
+    let Some(EnvoyResponse::ResponseHeaders(headers)) = reply.response else {
+        panic!("not a response headers reply: {reply:?}");
+    };
+    assert_eq!(headers.response.unwrap().status, response_status::CONTINUE);
+}
+
 /// The request body reply that forwards the Engine's payload.
 fn forwarded(reply: ProcessingResponse) {
     let Some(EnvoyResponse::RequestBody(body)) = reply.response else {
@@ -51,6 +65,100 @@ fn forwarded(reply: ProcessingResponse) {
         common.body_mutation.unwrap().mutation.unwrap(),
         Mutation::Body(CANONICAL_BODY.to_vec())
     );
+}
+
+/// The response body reply that releases `body`.
+fn released(reply: ProcessingResponse, body: &[u8]) {
+    let Some(EnvoyResponse::ResponseBody(reply)) = reply.response else {
+        panic!("not a response body reply: {reply:?}");
+    };
+    let common = reply.response.unwrap();
+    assert_eq!(common.status, response_status::CONTINUE_AND_REPLACE);
+    assert_eq!(
+        common.body_mutation.unwrap().mutation.unwrap(),
+        Mutation::Body(body.to_vec())
+    );
+}
+
+/// The HTTP status of an immediate response.
+fn immediate_status(reply: &ProcessingResponse) -> i32 {
+    match &reply.response {
+        Some(EnvoyResponse::ImmediateResponse(immediate)) => immediate.status.map_or(0, |s| s.code),
+        other => panic!("not an immediate response: {other:?}"),
+    }
+}
+
+/// Runs an admitted call's request to its forward.
+async fn forward(envoy: &mut Client, tag: &str) -> common::envoy::Stream {
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(tag, "/mcp")).await;
+    request_continued(stream.next().await.expect("a headers reply"));
+    stream.send(&request_body(CALLER_BODY)).await;
+    forwarded(stream.next().await.expect("a body reply"));
+    stream
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_buffered_request_body_with_trailers_after_it_is_answered_at_once() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    request_continued(stream.next().await.unwrap());
+    stream.send(&request_body_with(CALLER_BODY, false)).await;
+    forwarded(stream.next().await.expect("the body is answered at once"));
+    assert_eq!(harness.gateway.seen().bodies, vec![CALLER_BODY.to_vec()]);
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body(BACKEND_BODY)).await;
+    released(stream.next().await.unwrap(), BACKEND_BODY);
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_buffered_response_body_with_trailers_after_it_is_ruled_on_at_once() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body_with(BACKEND_BODY, false)).await;
+    released(
+        stream.next().await.expect("the body is ruled on at once"),
+        BACKEND_BODY,
+    );
+    assert_eq!(stream.finish().await, 0);
+
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_body_message_ends_the_stream_and_the_call_is_recorded_unanswered() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    // BUFFERED sends one body message. The first was forwarded as the
+    // whole body; a second is not Envoy's protocol, and the backend may
+    // already have acted on the first.
+    stream.send(&request_body(b"more")).await;
+    assert_eq!(immediate_status(&stream.next().await.unwrap()), 403);
+    assert_eq!(stream.finish().await, 0);
+    assert!(eventually(|| harness.gateway.seen().records.len() == 1).await);
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Unknown);
+    harness.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
