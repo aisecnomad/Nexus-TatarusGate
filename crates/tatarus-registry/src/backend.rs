@@ -247,13 +247,15 @@ impl ToolEntry {
 
     /// Conservative context-free classification. A remote server cannot prove
     /// backend-image-bound reversibility, so all additive writes are treated as
-    /// irreversible there.
+    /// irreversible there. An external sink is irreversible even if its effect
+    /// was incorrectly declared read-only.
     #[must_use]
     pub fn is_irreversible(&self) -> bool {
         self.effect().is_write()
             || self
                 .action_classes()
                 .contains(ActionClass::FinancialTransaction)
+            || self.action_classes().contains(ActionClass::ExternalSink)
     }
 
     /// Classification using independently reviewed, release-bound reversal

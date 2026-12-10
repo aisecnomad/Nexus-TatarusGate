@@ -360,4 +360,12 @@ fn remote_write_cannot_hide_a_missing_ordered_kill_check_or_backend_commit_verif
         registry.assure_tool_call(&route_id("crm-route"), &tool_name("send"), T0),
         Err(AssuranceDeny::MissingCommitment)
     );
+    file.remote_saas_mcp[0].tools[0] = bare_tool("send", "crm:write")
+        .with_effect(Effect::ReadOnly)
+        .with_action_classes(vec![ActionClass::ExternalSink]);
+    let registry = World::new().load_file(&file).unwrap();
+    assert_eq!(
+        registry.assure_tool_call(&route_id("crm-route"), &tool_name("send"), T0),
+        Err(AssuranceDeny::MissingCommitment)
+    );
 }
