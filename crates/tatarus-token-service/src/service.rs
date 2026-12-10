@@ -2371,6 +2371,25 @@ impl TokenService {
                 target: req.target_backend,
             });
         }
+        // Rule 11 holds on renewal as it does at the mint: the entry file may have marked one of
+        // the token's scopes destructive since the token was minted, and a renewal re-issues the
+        // scope. The tree's ceiling above does not see that change, since marking a scope
+        // destructive does not withdraw the grant. A token that carries an approval is refused
+        // below, as not renewable at all.
+        if prev.approval.is_none()
+            && self
+                .catalog
+                .backend_by_name(&req.target_backend)
+                .is_some_and(|backend| {
+                    prev.scope
+                        .names()
+                        .any(|scope| backend.destructive_scopes.contains(scope))
+                })
+        {
+            return Err(MintError::CoreMint(CoreMintError::Refused(
+                ExchangeError::ApprovalRequired,
+            )));
+        }
 
         let actor_isolation = actor_agent.effective_isolation();
         self.enforce_pod_state_isolation(

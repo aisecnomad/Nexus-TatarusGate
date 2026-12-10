@@ -12,11 +12,16 @@
 
 mod support;
 
-use support::{Phase1World, T0, cnf_for, name, pod, scopes, service_root, spiffe, tls_peer};
+use std::time::Duration;
+
+use support::{
+    Phase1World, T0, cnf_for, edge_peer, name, pod, scopes, service_root, spiffe, tls_peer,
+};
+use tatarus_net::PeerIdentity;
 use tatarus_token::{ExchangeError, MintError as CoreMintError};
 use tatarus_token_service::{
     CatalogError, ExchangeCaller, ExchangeRequest, MinimalBackendEntry, MinimalEntryCatalogDoc,
-    MintError, MintedToken, RevocationSet, TokenService,
+    MintError, MintedToken, RenewalRequest, RevocationSet, TokenService,
 };
 
 /// What the service answers for a scope that needs an approval it cannot carry.
@@ -76,6 +81,15 @@ fn root_to_specialist(world: &Phase1World, svc: &mut TokenService) -> MintedToke
     .unwrap()
 }
 
+/// The specialist on its transport connection.
+fn specialist(world: &Phase1World) -> PeerIdentity {
+    tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(2),
+    )
+}
+
 /// The specialist's exchange of `root` for `scope` at `payments-mcp`.
 fn specialist_exchange(
     world: &Phase1World,
@@ -83,15 +97,21 @@ fn specialist_exchange(
     root: &MintedToken,
     scope: &[&str],
 ) -> Result<MintedToken, MintError> {
-    let specialist = tls_peer(
-        &world.transport_ca,
-        &spiffe("finance", "specialist-agent"),
-        &pod(2),
-    );
+    exchange_by(world, &specialist(world), svc, root, scope)
+}
+
+/// `caller`'s exchange of `root` for `scope` at `payments-mcp`.
+fn exchange_by(
+    world: &Phase1World,
+    caller: &PeerIdentity,
+    svc: &mut TokenService,
+    root: &MintedToken,
+    scope: &[&str],
+) -> Result<MintedToken, MintError> {
     svc.exchange(
         ExchangeRequest {
             subject_token: root.compact_jws.clone(),
-            caller: ExchangeCaller::Direct(specialist),
+            caller: ExchangeCaller::Direct(caller.clone()),
             target_backend: name("payments-mcp"),
             target_tool: None,
             requested_scopes: scopes(scope),
@@ -222,4 +242,53 @@ fn a_destructive_scope_the_backend_does_not_accept_is_refused_at_load() {
         .unwrap();
     ledger.supported_scopes.extend(scopes(&["ledger:delete"]));
     world.try_load_catalog(&doc).unwrap();
+}
+
+#[test]
+fn a_live_token_whose_scope_the_file_now_marks_destructive_is_not_renewed() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let root = root_to_specialist(&world, &mut svc);
+    // Under the default file the refund is not destructive, so the specialist holds it.
+    let specialist = specialist(&world);
+    let refund = exchange_by(&world, &specialist, &mut svc, &root, &["payments:refund"]).unwrap();
+
+    // The next file marks the refund destructive and withdraws no grant, so the tree's ceiling
+    // still covers the scope. The live token is not renewed: a renewal would re-issue a
+    // destructive scope to a token that carries no approval.
+    let (_, next) = world.sign_and_load_catalog(&catalog_with_a_destructive_refund(&world));
+    svc.update_catalog(next).unwrap();
+    let before = (charged(&svc, &root), svc.store_size().lineages);
+    let later = T0.plus(Duration::from_secs(5));
+    let renew = |svc: &mut TokenService, token: &MintedToken| {
+        svc.renew(
+            RenewalRequest {
+                current_token: token.compact_jws.clone(),
+                target_backend: name("payments-mcp"),
+                caller: specialist.clone(),
+            },
+            &world.roots,
+            &RevocationSet::new(),
+            later,
+        )
+    };
+    assert_eq!(renew(&mut svc, &refund).err(), Some(approval_required()));
+    assert_eq!((charged(&svc, &root), svc.store_size().lineages), before);
+
+    // A token in the same tree whose scope the file marks nothing of is renewed as before: here
+    // the planner's root, by the edge within the renewal window.
+    let renewed = svc
+        .renew(
+            RenewalRequest {
+                current_token: root.compact_jws.clone(),
+                target_backend: name("specialist-agent"),
+                caller: edge_peer(&world),
+            },
+            &world.roots,
+            &RevocationSet::new(),
+            later,
+        )
+        .unwrap();
+    assert_eq!(renewed.claims.scope.to_claim(), "a2a:invoke");
+    assert_eq!(charged(&svc, &root), before.0 + 1);
 }
