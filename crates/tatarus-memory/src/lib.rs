@@ -186,7 +186,8 @@ pub struct Unavailable;
 
 /// A byte-preserving store with immutable records and atomic key insertion.
 pub trait Store: Sync {
-    /// Loads a record from the exact key. Erased keys must be returned as absent.
+    /// Loads a record from the exact key. Erased keys and unverifiable records
+    /// are returned as absent. Dependency failures remain errors.
     fn get(
         &self,
         key: &EntryKey,

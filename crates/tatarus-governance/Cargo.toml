@@ -16,6 +16,7 @@ tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 
