@@ -37,7 +37,10 @@ mod taint;
 mod time;
 mod zone;
 
-pub use action::{ActionClass, ActionClasses, AutonomyLevel, Effect, TrustTier};
+pub use action::{
+    ActionClass, ActionClasses, AutonomyLevel, Effect, PostKillExecution, RevocationCheck,
+    TrustTier,
+};
 pub use custody::KeyCustody;
 pub use digest::{DigestParseError, Sha256Digest};
 pub use ids::{
