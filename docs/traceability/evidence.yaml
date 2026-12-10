@@ -277,6 +277,10 @@ evidence:
   - tatarus-extproc-server::ext_authz_contract::the_tag_and_a_refusals_headers_are_in_the_field_envoys_authorizer_reads
   - tatarus-extproc-server::ext_authz_contract::check_is_one_message_and_nothing_after_it
   - tatarus-extproc-server::server_path::a_check_with_its_headers_as_a_map_is_refused
+  - tatarus-extproc-server::server_path::a_check_denial_reaches_the_caller_with_its_own_status
+  - tatarus-extproc-server::server_path::a_response_with_no_request_and_no_live_denial_mark_is_refused
+  - tatarus-extproc-server::server_path::a_denial_mark_expires_with_the_pending_lifetime
+  - tatarus-extproc-server::server_path::past_the_bound_a_denial_goes_out_unmarked
   shows: '`check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy
     and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns
     identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide`
@@ -295,9 +299,19 @@ evidence:
     not to `raw_value`, and reads the unary stream to its end before admitting: a second message, or a
     stream that ends inside one, admits nothing. `Check` reads the request''s headers in Envoy''s raw
     form only (`encode_raw_headers: true`) and refuses `403 policy_error` a request whose headers come
-    as a map, the form that joins a repeated header into one value. Removing the client allowlist, the
+    as a map, the form that joins a repeated header into one value. A denial keeps the status `Check`
+    chose: Envoy sends the denial''s local reply through the `ext_proc` filter as a stream whose first
+    message is the response, so `Check` marks each denial with a single-use 128-bit tag
+    (`x-tatarus-denial`) bound to its status, kept for the pending lifetime in a table bounded at
+    sixteen per worker; that stream passes the reply and its body unchanged, the mark removed. A
+    response-first stream with no mark, a mark nobody issued, a mark already used, a mark on another
+    status, the mark twice, a request after the reply, or an expired mark is refused `403`, and past
+    the bound a denial goes out unmarked and still refused. Removing the client allowlist, the
     trust-domain check or the abandonment, writing the tag to `raw_value` alone, answering after the
-    first message, or accepting the map form each makes its test fail. The `deployment` module binds
+    first message, or accepting the map form each makes its test fail, as does each of eight mutations
+    of the denial mark (no mark, no pass-through, no status binding, duplicates accepted, no expiry,
+    no bound, the pass-through not remembered, a request accepted after the reply). The `deployment`
+    module binds
     the ports to a deployment: gate 2 verifies the presented token with `tatarus-token-service`''s
     resource-server verifier against the Token Service''s published working certificates, bound to the
     peer''s SPIFFE ID, pod and certificate thumbprint (a credential minted for another pod or another
@@ -312,7 +326,8 @@ evidence:
     '
   not_shown: 'A live Envoy consulting the server over the network, the service binary that loads the
     signed Registry, trust roots and policy bundle from files, and CEL route rules (the deployment
-    passes a route the Registry names).
+    passes a route the Registry names). The release harness has shown Envoy 1.40.2 sending an
+    `ext_authz` denial through `ext_proc` this way; the fix has not yet run in it.
 
     '
 - requirement: MODE-076

@@ -926,6 +926,45 @@ pub fn tag_of(response: &CheckResponse) -> String {
     ext_authz_value(option).to_owned()
 }
 
+/// The mark `Check` set on a denial, as Envoy reads it, if there is one.
+pub fn denial_mark_of(response: &CheckResponse) -> Option<String> {
+    let Some(tatarus_extproc_server::proto::HttpResponse::DeniedResponse(denied)) =
+        &response.http_response
+    else {
+        panic!("not denied: {response:?}");
+    };
+    denied
+        .headers
+        .iter()
+        .find(|option| {
+            option
+                .header
+                .as_ref()
+                .is_some_and(|h| h.key == "x-tatarus-denial")
+        })
+        .map(|option| ext_authz_value(option).to_owned())
+}
+
+/// The headers of a reply Envoy made itself, such as `ext_authz`'s denial,
+/// as the `ext_proc` filter sends them: the first message of a stream with
+/// no request.
+pub fn local_reply_headers(
+    status: &str,
+    extra: &[(&str, &str)],
+    end_of_stream: bool,
+) -> ProcessingRequest {
+    let mut pairs = vec![(":status", status)];
+    pairs.extend_from_slice(extra);
+    ProcessingRequest {
+        request: Some(EnvoyRequest::ResponseHeaders(headers_message(
+            &pairs,
+            end_of_stream,
+        ))),
+        observability_mode: false,
+        protocol_config: None,
+    }
+}
+
 /// A request body message with `end_of_stream` as given. In BUFFERED mode
 /// Envoy sends the whole body in one message, and `end_of_stream` is false
 /// when trailers follow it.

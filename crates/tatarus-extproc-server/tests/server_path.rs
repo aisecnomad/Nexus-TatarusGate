@@ -12,18 +12,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::envoy::{
-    BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Harness, ROUTE, Script, agent, caller_headers,
-    check_request, check_request_as_map, eventually, request_body, request_headers,
-    request_headers_with, response_body, response_headers, tag_of,
+    BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Client, Harness, ROUTE, Script, agent,
+    caller_headers, check_request, check_request_as_map, denial_mark_of, eventually,
+    local_reply_headers, request_body, request_headers, request_headers_with, response_body,
+    response_headers, tag_of,
 };
 use common::spiffe;
 use prost::Message;
 use tatarus_core::{Clock, Outcome};
 use tatarus_dispatch_record::OutcomeRecord;
 use tatarus_extproc_server::proto::{
-    CheckRequest, HttpResponse, Response as EnvoyResponse, response_status, rpc_code,
+    CheckRequest, CheckResponse, HttpResponse, ProcessingRequest, ProcessingResponse,
+    Response as EnvoyResponse, response_status, rpc_code,
 };
-use tatarus_extproc_server::{Code, GrpcLimits};
+use tatarus_extproc_server::{Code, GrpcLimits, ServerSettings};
 
 fn allowed(response: &tatarus_extproc_server::proto::CheckResponse) -> bool {
     matches!(response.http_response, Some(HttpResponse::OkResponse(_)))
@@ -294,6 +296,223 @@ async fn a_stream_without_an_admitted_call_is_refused_closed() {
     assert_eq!(immediate_status(&reply).0, 403);
     assert_eq!(stream.finish().await, 0);
     assert_eq!(harness.gateway.seen().exchanges, 0);
+    harness.stop().await;
+}
+
+/// A `Check` with no credential, which gate 1 denies `401`.
+async fn deny_without_credential(harness: &Harness, envoy: &mut Client) -> CheckResponse {
+    let headers: Vec<(&str, &str)> = caller_headers()
+        .into_iter()
+        .filter(|(k, _)| *k != "authorization")
+        .collect();
+    envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &headers,
+        ))
+        .await
+        .message
+        .unwrap()
+}
+
+/// The reply that lets a denial's local reply through: `CONTINUE`, the mark
+/// removed, nothing else changed.
+fn assert_passed_without_its_mark(reply: &ProcessingResponse) {
+    let Some(EnvoyResponse::ResponseHeaders(headers)) = &reply.response else {
+        panic!("not a response-headers reply: {reply:?}");
+    };
+    let common = headers.response.as_ref().expect("a common response");
+    assert_eq!(common.status, response_status::CONTINUE);
+    assert!(common.body_mutation.is_none());
+    let mutation = common.header_mutation.as_ref().expect("the mark removed");
+    assert!(mutation.set_headers.is_empty());
+    assert_eq!(mutation.remove_headers, vec!["x-tatarus-denial".to_owned()]);
+}
+
+/// Opens a stream, sends `message` as its first, and expects the stream
+/// refused `403`.
+async fn assert_refused_first(envoy: &mut Client, message: &ProcessingRequest) {
+    let mut stream = envoy.process().await;
+    stream.send(message).await;
+    let reply = stream.next().await.expect("an immediate response");
+    assert_eq!(immediate_status(&reply).0, 403);
+    assert_eq!(stream.finish().await, 0);
+}
+
+/// Envoy sends a denial's local reply through the `ext_proc` filter, on a
+/// stream whose first message is the response. Answered as any response
+/// with no forwarded call, the caller got `403` where `Check` denied `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_denial_reaches_the_caller_with_its_own_status() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+
+    let response = deny_without_credential(&harness, &mut envoy).await;
+    assert_eq!(denied_status(&response), 401);
+    let mark = denial_mark_of(&response).expect("the denial is marked");
+    assert_eq!(mark.len(), 32);
+    let mut stream = envoy.process().await;
+    stream
+        .send(&local_reply_headers(
+            "401",
+            &[("x-tatarus-denial", &mark)],
+            true,
+        ))
+        .await;
+    assert_passed_without_its_mark(&stream.next().await.expect("a reply"));
+    assert_eq!(stream.finish().await, 0);
+
+    // A reply with a body, as Envoy's local reply mapper may write one:
+    // the body is Envoy's, and passes as it is.
+    let mark = denial_mark_of(&deny_without_credential(&harness, &mut envoy).await).unwrap();
+    let mut stream = envoy.process().await;
+    stream
+        .send(&local_reply_headers(
+            "401",
+            &[("x-tatarus-denial", &mark), ("content-type", "text/plain")],
+            false,
+        ))
+        .await;
+    assert_passed_without_its_mark(&stream.next().await.expect("a reply"));
+    stream.send(&response_body(b"denied")).await;
+    let reply = stream.next().await.expect("a reply");
+    let Some(EnvoyResponse::ResponseBody(body)) = &reply.response else {
+        panic!("not a response-body reply: {reply:?}");
+    };
+    let common = body.response.as_ref().expect("a common response");
+    assert_eq!(common.status, response_status::CONTINUE);
+    assert!(common.body_mutation.is_none());
+    assert!(common.header_mutation.is_none());
+    assert_eq!(stream.finish().await, 0);
+
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.exchanges, 0);
+        assert!(seen.bodies.is_empty());
+        assert!(seen.records.is_empty());
+        assert!(seen.responses.is_empty());
+    }
+    assert_eq!(harness.server.waiting(), 0);
+    harness.stop().await;
+}
+
+/// Only a reply that carries one live mark, with the status its denial
+/// had, passes. A backend's answer whose request skipped the server has no
+/// mark, and a mark is good for one stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_with_no_request_and_no_live_denial_mark_is_refused() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+
+    // No mark.
+    assert_refused_first(&mut envoy, &local_reply_headers("200", &[], false)).await;
+    // A mark nobody issued.
+    let forged = "a".repeat(32);
+    assert_refused_first(
+        &mut envoy,
+        &local_reply_headers("401", &[("x-tatarus-denial", &forged)], true),
+    )
+    .await;
+
+    // A mark already used.
+    let mark = denial_mark_of(&deny_without_credential(&harness, &mut envoy).await).unwrap();
+    let used = local_reply_headers("401", &[("x-tatarus-denial", &mark)], true);
+    let mut stream = envoy.process().await;
+    stream.send(&used).await;
+    assert_passed_without_its_mark(&stream.next().await.expect("a reply"));
+    assert_eq!(stream.finish().await, 0);
+    assert_refused_first(&mut envoy, &used).await;
+
+    // A live mark on a response with another status, and the mark is spent.
+    let mark = denial_mark_of(&deny_without_credential(&harness, &mut envoy).await).unwrap();
+    assert_refused_first(
+        &mut envoy,
+        &local_reply_headers("200", &[("x-tatarus-denial", &mark)], false),
+    )
+    .await;
+    assert_refused_first(
+        &mut envoy,
+        &local_reply_headers("401", &[("x-tatarus-denial", &mark)], true),
+    )
+    .await;
+
+    // The mark twice in one reply.
+    let mark = denial_mark_of(&deny_without_credential(&harness, &mut envoy).await).unwrap();
+    assert_refused_first(
+        &mut envoy,
+        &local_reply_headers(
+            "401",
+            &[("x-tatarus-denial", &mark), ("x-tatarus-denial", &mark)],
+            true,
+        ),
+    )
+    .await;
+
+    // A request after a denial's reply on the same stream takes no call.
+    let mark = denial_mark_of(&deny_without_credential(&harness, &mut envoy).await).unwrap();
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &caller_headers(),
+        ))
+        .await;
+    let tag = tag_of(&check.message.unwrap());
+    let mut stream = envoy.process().await;
+    stream
+        .send(&local_reply_headers(
+            "401",
+            &[("x-tatarus-denial", &mark)],
+            false,
+        ))
+        .await;
+    assert_passed_without_its_mark(&stream.next().await.expect("a reply"));
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    let reply = stream.next().await.expect("an immediate response");
+    assert_eq!(immediate_status(&reply).0, 403);
+    assert_eq!(stream.finish().await, 0);
+    assert!(harness.gateway.seen().bodies.is_empty());
+    harness.stop().await;
+}
+
+/// A mark lives as long as an admitted call waits for its stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denial_mark_expires_with_the_pending_lifetime() {
+    let harness = Harness::start_with(Script::default(), |settings| ServerSettings {
+        pending_lifetime: Duration::from_millis(100),
+        ..settings
+    })
+    .await;
+    let mut envoy = harness.envoy().await;
+    let mark = denial_mark_of(&deny_without_credential(&harness, &mut envoy).await).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_refused_first(
+        &mut envoy,
+        &local_reply_headers("401", &[("x-tatarus-denial", &mark)], true),
+    )
+    .await;
+    harness.stop().await;
+}
+
+/// The marks waiting are bounded: past the bound a denial still goes out,
+/// unmarked, and its reply is refused `403`: still a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_the_bound_a_denial_goes_out_unmarked() {
+    let harness = Harness::start_with(Script::default(), |settings| ServerSettings {
+        max_in_flight: 1,
+        ..settings
+    })
+    .await;
+    let mut envoy = harness.envoy().await;
+    for _ in 0..16 {
+        let response = deny_without_credential(&harness, &mut envoy).await;
+        assert!(denial_mark_of(&response).is_some());
+    }
+    let response = deny_without_credential(&harness, &mut envoy).await;
+    assert_eq!(denied_status(&response), 401);
+    assert_eq!(denial_mark_of(&response), None);
+    assert_refused_first(&mut envoy, &local_reply_headers("401", &[], true)).await;
     harness.stop().await;
 }
 
