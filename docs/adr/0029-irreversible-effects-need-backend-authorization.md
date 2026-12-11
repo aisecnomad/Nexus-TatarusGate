@@ -72,13 +72,17 @@ such a backend, and a route that says nothing is held to the stronger profile.
    - its effect is `destructive` (an unrecorded effect is destructive, as today);
    - its action classes include `financial_transaction` (a tool with no recorded classes is in
      every high-impact class, as today);
-   - its effect is `additive` and its real-world effect cannot practically be undone: its action
-     classes include `external_sink`, because what reached a third party (an e-mail, a message, a
-     webhook, an upload) is not recalled by a later call, or its entry names no `undo_tool`, a tool of
-     the same backend that the reviewers accepted as undoing the effect. That an effect can be undone
-     is stated, never implied, as with a preview.
+   - its action classes include `external_sink`, because a later call cannot recall what a third
+     party has already received, even when the tool is marked read-only;
+   - its effect is `additive` and the reviewers have no current proof of practical reversal.
 
-   The third kind is the maintainer's decision; the first draft counted no additive write. The
+   For an internal additive write, the signed entry must name a distinct write tool of the same
+   backend as its `undo_tool`. Reviewers must exercise the forward and undo calls and verify
+   restoration of the affected state. They bind the report digest in `undo_evidence` to both tool
+   pins, the attested backend image and the scheduled review (Decision 6). Missing or stale proof
+   leaves the tool irreversible. An undo declaration never lowers the other classifications.
+
+   The maintainer included irreversible additive writes in the decision. The
    classification decides what each profile carries: a route declared `standard` carries no
    irreversible tool, and a `highest` route carries one only to a backend that keeps the commitments
    of Decision 3.
@@ -105,9 +109,12 @@ such a backend, and a route that says nothing is held to the stronger profile.
      substitute one assertion for a quorum either.
    - `checks_version`: the backend commits with optimistic concurrency against the approved resource
      version (`expectedPreviewDigest`) and fails the write when it no longer matches.
-   - `records_operation`: the backend records the operation identifier atomically with the effect,
-     so a second call under the same operation is a no-op and reconciliation can match effect to
-     intent.
+   - `records_operation_and_approval`: in the transaction that commits the effect, the backend
+     records the operation identifier and consumes the approval digest `H` under independent
+     uniqueness constraints. The subject signs a ticket nonce and omits the operation identifier.
+     Reusing either value must cause no second effect, including across replicas and concurrent
+     requests. An exact retry can return the recorded result. A different pairing is refused.
+     An aborted transaction leaves neither record committed.
    - The revocation check ordered with the commit: `BackendEntry::revocation_check` recorded as
      `ordered_with_commit` ([PR #261](https://github.com/aisecnomad/Nexus-TatarusGate/pull/261)).
      The backend refuses to commit a call whose identity was revoked before the commit, whatever the
@@ -120,7 +127,9 @@ such a backend, and a route that says nothing is held to the stronger profile.
    - `image_digest` and `review_due_at`: the backend release the report was run against and the
      review period it was made for. They must equal the backend entry's own `image_digest` and its
      review's `review_due_at` (Decision 6), so a backend entry that records neither cannot carry an
-     irreversible tool.
+     irreversible tool. The signed backend must also supply `image_repository` for a
+     digest-pinned SPIRE registration. Before dispatch, verify the peer identity issued for the
+     reviewed repository and digest. Refuse missing or mismatched workload evidence.
 
    Validation of the Registry file (`crates/tatarus-registry/src/rules.rs`) refuses a file in which an
    agent's grant reaches an irreversible tool through a route declared `standard`, or through a route
@@ -134,7 +143,9 @@ such a backend, and a route that says nothing is held to the stronger profile.
 4. **The call carries what the backend needs.** Under `highest`, the dispatched request carries in
    `_meta.tatarus.approval` the approval ticket's subject and, for each assertion, the raw assertion
    together with the `challenge_id` of its ceremony, beside the existing `expectedPreviewDigest`; the
-   token carries `H` in its `approval` claim (issue #245). The identifier is required: the WebAuthn
+   sender-bound token carries the operation identifier and `H` in its operation binding and
+   `approval` claim respectively (issue #245). The backend takes the operation identifier from the
+   verified binding and consumes the independently recomputed `H` as in Decision 3. The identifier is required: the WebAuthn
    challenge is derived from `challenge_id` and `H`, so without it the backend cannot show that an
    assertion was signed over this `H` and not another. The backend receives nothing it has to take on
    trust from the Token Service: it recomputes `H` from the request it is about to execute, checks the
@@ -164,8 +175,14 @@ such a backend, and a route that says nothing is held to the stronger profile.
      is not the digest of the request to be executed; an operation identifier the backend has already
      recorded;
    - for `checks_version`: a commit whose `expectedPreviewDigest` no longer matches the resource;
-   - for `records_operation`: a second call under an operation identifier already committed, which
-     must have no second effect;
+   - for `records_operation_and_approval`, retry the same operation, then present the same
+     approval under a fresh operation identifier and a fresh approval under the first identifier.
+     Race the calls across replicas and retry after a lost response. Require exactly one effect
+     and one committed pair. Also prove a rollback permits the original pair to retry;
+   - for release identity, refuse a missing repository, a different running image, a stale
+     review and a peer without the digest-pinned identity;
+   - for reversal, verify the forward and undo report and treat an absent report, a changed
+     tool pin, a different image or an expired review as irreversible;
    - for the ordered revocation check: a call whose caller is revoked after the gateway dispatched it
      and before the backend commits.
 
@@ -178,7 +195,8 @@ such a backend, and a route that says nothing is held to the stronger profile.
    equal the backend entry's current values. A new release, or a review renewed under `MED-025`,
    therefore lapses the commitments in the same signed file that records the change, and the
    backend's irreversible tools are refused until the reviewers record a passing report for the new
-   release or review period. No clock is involved: the check compares signed values.
+   release or review period. Validation compares signed values. Admission also checks the current
+   time against `review_due_at` and refuses expired proof.
 
 7. **The migration fails closed, in two steps.** The Registry loader runs every validation rule
    (`Registry::load`, step 5). If the rule were an error in the same release that changes the default,
@@ -203,8 +221,8 @@ such a backend, and a route that says nothing is held to the stronger profile.
 
 - `tatarus-registry`: `RouteEntry::assurance_profile` (unrecorded reads as `highest`; `standard`
   carries no irreversible tool), `BackendEntry::commit_authorization` (three booleans, the report
-  digest, and the `image_digest` and `review_due_at` the proof is for), `ToolEntry::undo_tool` (it
-  must name a write tool of the same backend), the validation rule over the four commitments with PR #261's
+  digest, and the `image_digest` and `review_due_at` the proof is for), `ToolEntry::undo_tool` and
+  `undo_evidence` (Decision 2), the validation rule over the four commitments with PR #261's
   `revocation_check` and the release and review match, the migration lint of Decision 7's first step,
   builders, and for each commitment, and for a lapsed release and a lapsed review, a signed fixture
   that fails and one that passes.
@@ -255,7 +273,7 @@ and [7592653967](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuec
 
 1. A route that declares no profile is `highest`, not `standard`. Signed files are migrated
    explicitly, and irreversible writes are denied until the backend's commit-time approval,
-   approved-version and atomic operation-identifier checks are proven (Decisions 1, 6 and 7).
+   approved-version and atomic operation and approval checks are proven (Decisions 1, 6 and 7).
 2. Under `highest`, an additive write whose real-world effect cannot practically be undone is
    irreversible (Decision 2).
 3. Under `highest`, such an effect needs a revocation check ordered with the backend's commit, a
