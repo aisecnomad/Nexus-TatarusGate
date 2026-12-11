@@ -1745,7 +1745,7 @@ async fn nothing_a_caller_or_a_backend_said_is_ever_logged() {
             "\"content\"",
             "usr_7c1f3a9e5b2d4f08",
         ] {
-            assert!(!line.contains(secret), "{secret} is in a log line: {line}");
+            assert!(!line.contains(secret), "log contains protected data");
         }
     }
 }
@@ -1762,7 +1762,7 @@ fn what_the_assembly_is_handed_does_not_show_its_secrets() {
     let shown = format!("{identified:?}");
     assert!(
         !shown.contains(CLIENT_TOKEN) && shown.contains("redacted"),
-        "{shown}"
+        "unexpected diagnostic output"
     );
 }
 
@@ -1782,11 +1782,11 @@ async fn what_gate_8_is_handed_does_not_show_the_response() {
     // The header names are shown, and the body is only counted.
     assert!(
         !shown.contains("jsonrpc") && !shown.contains("result") && !shown.contains(CLIENT_TOKEN),
-        "{shown}"
+        "unexpected diagnostic output"
     );
     assert!(
         shown.contains("body_len") && shown.contains("status: 200"),
-        "{shown}"
+        "unexpected diagnostic output"
     );
 }
 

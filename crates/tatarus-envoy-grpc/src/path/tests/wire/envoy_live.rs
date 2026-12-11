@@ -483,7 +483,6 @@ impl Drop for Envoy {
 }
 
 /// What the client got back.
-#[derive(Debug)]
 struct Reply {
     status: u16,
     headers: http::HeaderMap,
@@ -497,12 +496,8 @@ impl Reply {
 
     /// The refusal the body carries, which is ADR 0015's JSON and nothing else.
     fn refusal(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
-            panic!(
-                "the body is not JSON ({e}): {}",
-                String::from_utf8_lossy(&self.body)
-            )
-        })
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("invalid refusal JSON ({} bytes)", self.body.len()))
     }
 
     fn reason(&self) -> String {
@@ -696,7 +691,7 @@ fn assert_governed(seen: &Seen, body: &[u8]) {
 
 /// A reply that is exactly `body`, with framing that says so.
 fn assert_delivered(reply: &Reply, body: &[u8]) {
-    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.status, 200);
     assert!(
         reply.body == body,
         "the client was given {} bytes, not the {} released",
@@ -704,18 +699,18 @@ fn assert_delivered(reply: &Reply, body: &[u8]) {
         body.len()
     );
     if let Some(length) = reply.header("content-length") {
-        assert_eq!(length, body.len().to_string(), "{reply:?}");
+        assert!(length == body.len().to_string(), "incorrect content length");
     }
 }
 
 /// A refusal Envoy passed on: its status, its closed reason, and nothing of what was behind it.
 fn assert_refused(reply: &Reply, status: u16, reason: &str) {
-    assert_eq!(reply.status, status, "{reply:?}");
-    assert_eq!(reply.reason(), reason, "{reply:?}");
-    assert_eq!(reply.header("content-type"), Some("application/json"));
+    assert_eq!(reply.status, status);
+    assert!(reply.reason() == reason, "unexpected refusal reason");
+    assert!(reply.header("content-type") == Some("application/json"));
     let text = String::from_utf8_lossy(&reply.body);
     for secret in ["raw", "inspected", MINTED, CLIENT_TOKEN] {
-        assert!(!text.contains(secret), "the refusal says {secret}: {text}");
+        assert!(!text.contains(secret), "refusal contains protected data");
     }
 }
 
@@ -895,7 +890,7 @@ async fn a_credential_that_cannot_be_minted_is_a_503_with_a_retry_delay_and_no_c
 
     let reply = rig.governed(CLIENT_BODY).await;
     assert_refused(&reply, 503, "dependency_unavailable");
-    assert_eq!(reply.header("retry-after"), Some("1"), "{reply:?}");
+    assert!(reply.header("retry-after") == Some("1"));
     nothing_reached_the_backend(&rig);
     let record = rig.server.log.lock().unwrap();
     assert_eq!((record.intents, record.exchanges), (1, 1));
@@ -930,7 +925,7 @@ async fn when_the_server_is_gone_the_call_fails_closed_with_a_503() {
 
     rig.server.stop().await;
     let reply = rig.governed(CLIENT_BODY).await;
-    assert_eq!(reply.status, 503, "{reply:?}");
+    assert_eq!(reply.status, 503);
     nothing_reached_the_backend(&rig);
 }
 
@@ -998,7 +993,7 @@ async fn a_server_at_capacity_turns_a_call_away_with_a_429_and_a_retry_delay() {
     // The server refused the second at its Check, and Envoy passed on the refusal with the
     // delay it names, not the empty 503 it makes of a stream the server will not answer.
     assert_refused(&second, 429, "overloaded");
-    assert_eq!(second.header("retry-after"), Some("1"), "{second:?}");
+    assert!(second.header("retry-after") == Some("1"));
     let seen = rig.backend.take();
     assert_eq!(seen.len(), 1, "only the first call reached the backend");
 }
@@ -1084,7 +1079,7 @@ async fn a_header_value_that_is_not_text_never_reaches_the_backend_in_either_for
     let rig = Rig::start_form(Scenario::new(), BACKEND_BODY, HeaderForm::Raw).await;
     let (reply, shown, sent) = probe(&rig, &lines).await;
     assert_refused(&reply, 400, "malformed_request");
-    assert!(shown.is_empty(), "{shown:?}");
+    assert!(shown.is_empty(), "unexpected header values");
     assert!(sent.is_empty(), "the backend was reached: {sent:?}");
     assert_eq!(rig.server.shell.pending(), 0);
     assert!(rig.server.log.lock().unwrap().settled.is_empty());
@@ -1102,8 +1097,8 @@ async fn a_header_value_that_is_not_text_never_reaches_the_backend_in_either_for
     )
     .await;
     let (reply, shown, sent) = probe(&rig, &lines).await;
-    assert_eq!(reply.status, 503, "{reply:?}");
-    assert!(reply.body.is_empty(), "{reply:?}");
+    assert_eq!(reply.status, 503);
+    assert!(reply.body.is_empty());
     assert_eq!(shown, [vec!["caf!".to_owned()]]);
     assert!(sent.is_empty(), "the backend was reached: {sent:?}");
     rig.server

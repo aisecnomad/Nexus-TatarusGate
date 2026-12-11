@@ -996,9 +996,12 @@ mod tests {
         ])))
         .unwrap();
         let shown = format!("{request:?}");
-        assert!(shown.contains("authorization"), "{shown}");
+        assert!(shown.contains("authorization"));
         for secret in ["t0k3n", "req-1", "x=1", "MIIBkTCB", "planner"] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+            assert!(
+                !shown.contains(secret),
+                "request debug output contains protected data"
+            );
         }
     }
 
