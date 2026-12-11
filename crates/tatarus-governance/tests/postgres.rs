@@ -121,7 +121,7 @@ async fn scope_budget_and_replay_state_survive_new_sessions() {
     database.sql(DATABASE, POSTGRES_SCHEMA);
     database.sql(DATABASE, "GRANT USAGE ON SCHEMA tatarus_discovery TO tatarus_writer;
         GRANT SELECT ON tatarus_discovery.scope TO tatarus_writer;
-        GRANT UPDATE (last_sequence, last_seen, frozen) ON tatarus_discovery.scope TO tatarus_writer;
+        GRANT UPDATE (last_sequence, last_seen, frozen, complete_generation) ON tatarus_discovery.scope TO tatarus_writer;
         GRANT SELECT, INSERT ON tatarus_discovery.hold TO tatarus_writer;
         INSERT INTO tatarus_discovery.scope (tenant, scope, scanner, generation, backend_count)
         VALUES ('finance', 'cluster:north', 'spiffe://discovery.test/ns/finance/sa/scanner', 1, 100)");

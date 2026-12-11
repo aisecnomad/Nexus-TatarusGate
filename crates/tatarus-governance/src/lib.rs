@@ -4,6 +4,7 @@
 //! platform policy grant authority. Discovery starts in audit mode and may
 //! emit a bounded, short-lived hold only for independently attested workloads.
 
+pub mod admission;
 pub mod discovery;
 pub mod inventory;
 pub mod provenance;

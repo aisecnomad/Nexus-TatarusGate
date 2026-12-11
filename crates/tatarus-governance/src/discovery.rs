@@ -10,7 +10,11 @@ use tatarus_core::{Namespace, ScopeName, SpiffeId, TrustTier, UnixMillis};
 use crate::{EvidenceError, SigningPin, verify_envelope};
 
 mod postgres;
-pub use postgres::{AppliedReport, LedgerError, POSTGRES_SCHEMA, PostgresLedger};
+pub mod webhook;
+pub use postgres::{
+    AdmissionState, AppliedReport, LedgerError, POSTGRES_PROMOTION_MIGRATION, POSTGRES_SCHEMA,
+    PostgresAdmission, PostgresLedger,
+};
 
 /// Signed findings media type for the gateway's findings endpoint.
 pub const PAYLOAD_TYPE: &str = "application/vnd.tatarusgate.findings.v1+json";
