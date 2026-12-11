@@ -1,0 +1,30 @@
+[package]
+name = "tatarus-watch-store"
+description = "Isolated encrypted storage and control-room replay protection for surveillance events."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
+tatarus-net.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

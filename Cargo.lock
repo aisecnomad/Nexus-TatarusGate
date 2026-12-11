@@ -2887,6 +2887,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-watch-store"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-inspection",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarusctl"
 version = "0.1.0"
 dependencies = [
