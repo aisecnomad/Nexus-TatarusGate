@@ -32,7 +32,7 @@ Each claim has one of three states.
 
 **Progress is the number of claims shown on the path. Today that number is 0 of 10.** No binary in
 this repository puts the decision path in front of a backend
-([ADR 0018](adr/0018-the-decision-path-is-a-library.md)) and no connector exists. The floor text
+([ADR 0018](adr/0018-the-decision-path-is-a-library.md)) and no path runs the connector. The floor text
 ships (`crates/tatarus-policy/floor/release-1a.cedar`) but nothing installs it on a path.
 
 ## The claims
@@ -45,8 +45,13 @@ dispatch the gateway authorised.
 - Falsified by: a request sent to the backend from the agent's network position, or from the
   proxy's, that reaches the backend's handler, with or without a credential captured from the
   path.
-- Today: `examples/envoy-baseline` runs stock Envoy against a fixture backend that is handed a
-  synthetic credential and the client's original body. There is no connector.
+- Today: the connector exists as `crates/tatarus-connector`: an OAuth resource server behind
+  mutual TLS that accepts only a credential minted for its own audience and bound to the
+  presenting gateway's certificate, spends it once per body, offers one read and one reversible
+  write, and alone holds the backend credential, which it presents over a peer-checked Unix
+  socket. `tests/connector_path.rs`, `tests/mtls_path.rs` and `tests/uds_backend.rs` show each
+  refusal. Nothing yet runs it on a path: `examples/envoy-baseline` still hands a fixture backend
+  a synthetic credential, and the falsifier has not been run against a deployed route.
 - State: **Not met.**
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened
