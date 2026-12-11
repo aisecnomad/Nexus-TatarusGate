@@ -2344,14 +2344,11 @@ evidence:
     file that marks no sink refuses nothing and its canonical bytes do not change.
 
     '
-  not_shown: 'Reading the authoritative taint record (`ExchangeContext::taint`): the service has none and
-    says so, so every tree is fully tainted toward a sink until one exists, and the clean-tree case toward
-    a sink is shown only at the core. Which backends are sinks is the entry file''s declaration per backend,
-    not a reading of each tool''s `external_sink` action class as the Registry records it; a file that
-    declares none refuses nothing. A root mint toward a sink is not refused: a tree holds nothing at its
-    root, and the root''s targets are agents in every file here.
-
-    '
+  not_shown: >-
+    The service has no authoritative taint record. It passes `TaintView::Unknown` on exchange,
+    so only the core tests demonstrate a clean tree reaching a sink without approval.
+    The service relies on the signed entry file to identify external backends. These tests
+    do not establish that its declarations match every tool marked `external_sink` in the Registry.
 - requirement: DEL-069
   covers: partial
   tests:
