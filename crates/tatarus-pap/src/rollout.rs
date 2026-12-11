@@ -219,6 +219,10 @@ pub struct EngineNodeStatus {
     pub supported_annotation_semantics: u32,
 }
 
+/// A freshness statement older than this is not a live feed (`TG-AUD-092`).
+/// Five seconds is five missed one-second issuances.
+pub const MAX_FRESHNESS_STATEMENT_AGE_MS: u64 = 5_000;
+
 /// Bundle fields carried inside each 1-second freshness timestamp (`MODE-162`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,6 +233,9 @@ pub struct FreshnessTimestampBundle {
     pub newest_bundle_version: BundleVersion,
     /// Exact publication time of `newest_bundle_version` (`MODE-162`, `MODE-166`).
     pub bundle_published_at: UnixMillis,
+    /// When this statement was signed. A frozen feed keeps `bundle_published_at`
+    /// and an old `issued_at`.
+    pub issued_at: UnixMillis,
 }
 
 /// Durable publication record maintained by the controller/Revocation timestamp issuer (`MODE-168`, `MODE-181`).
@@ -397,11 +404,13 @@ impl RolloutPipeline {
     pub const fn freshness_bundle_fields(
         &self,
         newest_revocation_list: u64,
+        issued_at: UnixMillis,
     ) -> FreshnessTimestampBundle {
         FreshnessTimestampBundle {
             newest_revocation_list,
             newest_bundle_version: self.last_published.version,
             bundle_published_at: self.last_published.published_at,
+            issued_at,
         }
     }
 
@@ -765,6 +774,20 @@ pub fn check_engine_bundle_freshness(
     timestamp: &FreshnessTimestampBundle,
     now: UnixMillis,
 ) -> EngineBundleFreshness {
+    let statement_age = now
+        .as_millis()
+        .saturating_sub(timestamp.issued_at.as_millis())
+        .max(0);
+    if u64::try_from(statement_age).unwrap_or(u64::MAX) > MAX_FRESHNESS_STATEMENT_AGE_MS {
+        let retry_after_secs =
+            NonZeroU32::new(DEFAULT_STALE_BUNDLE_RETRY_AFTER_SECS).unwrap_or(NonZeroU32::MIN);
+        return EngineBundleFreshness::StaleRestrictHighImpactAndDelegations {
+            running_version,
+            target_version: timestamp.newest_bundle_version,
+            elapsed_ms: u64::try_from(statement_age).unwrap_or(u64::MAX),
+            retry_after_secs,
+        };
+    }
     if running_version >= timestamp.newest_bundle_version {
         return EngineBundleFreshness::Fresh;
     }

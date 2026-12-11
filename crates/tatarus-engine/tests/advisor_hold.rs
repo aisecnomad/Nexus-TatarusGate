@@ -33,7 +33,8 @@ fn advisor_rule() -> RuleId {
 #[test]
 fn advisor_hold_whose_rule_is_already_approved_allows_the_call() {
     let schema = refund_schema();
-    let mut engine = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default());
+    let mut engine = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default())
+        .with_advisor(true);
     let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000201").unwrap();
     let mut req = make_request(
@@ -77,7 +78,8 @@ fn group_approvers() -> Approvers {
 /// Evaluates a small, Cedar-permitted refund against an advisor that holds it.
 fn advisor_held(approvers: Approvers, approver_count: ApproverCount) -> EngineDecision {
     let schema = refund_schema();
-    let mut engine = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default());
+    let mut engine = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default())
+        .with_advisor(true);
     let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000202").unwrap();
     let req = make_request(

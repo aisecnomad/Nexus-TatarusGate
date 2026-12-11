@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use http::Method;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
+use tatarus_approval::{ExclusionContext, Ticket};
 use tatarus_core::limits::delegation::{
     CALLS_PER_TREE, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW, TOKEN_MAX_TTL, TREE_DEFAULT_TTL,
     TREE_MAX_TTL,
@@ -27,7 +28,7 @@ use tatarus_core::limits::delegation::{
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::{
     BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
-    SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
+    SpiffeId, Subject, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
@@ -39,7 +40,7 @@ use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ProofError, ReplayStore, verify_and_consume,
 };
 use tatarus_net::{IdentitySource, PeerIdentity};
-use tatarus_registry::StateIsolation;
+use tatarus_registry::{Registry, StateIsolation};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
@@ -54,8 +55,9 @@ use tatarus_trust::{
 };
 use tatarus_wal::reconcile::Attested;
 use tatarus_wal::server::MAX_STATEMENT_SKEW;
-use tatarus_wal::statement::{DispatchIntent, MintKind, MintRecord, Scopes};
+use tatarus_wal::statement::{ApprovalUse, DispatchIntent, MintKind, MintRecord, Scopes};
 
+use crate::approvals::{ApprovalDesk, ApprovalEvidence, ApprovalRefusal};
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::{MinimalAgentEntry, SignedEntryCatalog};
 
@@ -493,6 +495,12 @@ pub struct ExchangeRequest {
     /// held to the dispatch intent on record for the operation, and mints its one token
     /// ([`TokenService::register_durable_intent`]).
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
+    /// The approval the call was held for, when policy held it: the ticket this service holds
+    /// and the subject the enforcement point recomputed. Needs `operation_binding`, and the
+    /// intent on record must have been written under the same approval. The service computes
+    /// `H` itself and redeems the ticket in the same step as the mint
+    /// ([`TokenService::hold_approval_ticket`]).
+    pub approval: Option<ApprovalEvidence>,
 }
 
 /// Token renewal request within a tree's 15-minute [`RENEWAL_WINDOW`] (`RMP-031`).
@@ -515,11 +523,18 @@ pub struct MintedToken {
     pub claims: DelegationClaims,
     /// Ready-to-persist [`MintRecord`] for the Receipt WAL (`OBS-007`, `OBS-048`, `OBS-076`).
     pub mint_record: MintRecord,
+    /// The use of the approval the token was minted under, for the Receipt WAL beside the
+    /// mint record, when the exchange redeemed one (`ADR 0012`).
+    pub approval_use: Option<ApprovalUse>,
 }
 
 /// Errors returned by [`TokenService`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MintError {
+    /// The approval an exchange carried was not redeemed, or a ticket was not held
+    /// ([`ApprovalRefusal`]). A decision; the ticket is as it was unless it says otherwise.
+    #[error("approval refused: {0}")]
+    Approval(#[from] ApprovalRefusal),
     /// Caller is not an authorized edge initiator for `mint_root`.
     #[error("caller `{0}` is not an authorized edge initiator")]
     UnauthorizedEdgeInitiator(SpiffeId),
@@ -1080,6 +1095,9 @@ pub struct StoreSize {
     /// Pods bound to a tree or to a user. A binding is kept for the life of the process:
     /// dropping one would let a pod that held one tree's state serve another.
     pub pod_bindings: usize,
+    /// Approval tickets held for redemption, redeemed ones included until room is needed
+    /// ([`MAX_TICKETS_HELD`](crate::MAX_TICKETS_HELD)).
+    pub approval_tickets: usize,
 }
 
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
@@ -1097,6 +1115,9 @@ pub struct TokenService {
     /// How many dispatch intents are kept on record at once.
     intent_capacity: usize,
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodBindingState>,
+    /// The approval tickets held for redemption at the mint, and the Registry their approvers
+    /// are checked against.
+    approvals: ApprovalDesk,
 }
 
 impl TokenService {
@@ -1150,6 +1171,7 @@ impl TokenService {
             store: TransactionalStore::default(),
             intent_capacity: MAX_INTENTS_ON_RECORD,
             pod_isolation: BTreeMap::new(),
+            approvals: ApprovalDesk::new(),
         })
     }
 
@@ -1262,6 +1284,34 @@ impl TokenService {
         Ok(())
     }
 
+    /// Gives the service the Registry it checks approvers against at redemption: whose
+    /// credential signed, whether the person is revoked or still in the group, who owns each
+    /// agent in the actor chain. Until one is given, no approval is redeemed and every exchange
+    /// that carries one is refused ([`ApprovalRefusal::NoRegistry`]). A later Registry
+    /// replaces the earlier one for the tickets still held.
+    pub fn set_approver_registry(&mut self, registry: Registry) {
+        self.approvals.set_registry(registry);
+    }
+
+    /// The exclusions and live standing read at redemption beside the Registry: the users and
+    /// actors of linked trees, people revoked since the Registry was signed, a live group
+    /// snapshot. Empty until set.
+    pub fn set_approval_exclusions(&mut self, exclusions: ExclusionContext) {
+        self.approvals.set_exclusions(exclusions);
+    }
+
+    /// Holds an approval ticket for redemption at the mint of the approved call's token
+    /// (`ADR 0012`). The ticket is the Verifier's: this service issues no challenge and
+    /// records no assertion, and redeems the ticket only when its state says every holding
+    /// rule is approved.
+    ///
+    /// # Errors
+    /// [`MintError::Approval`] with [`ApprovalRefusal::DuplicateTicket`] or
+    /// [`ApprovalRefusal::TooManyTickets`].
+    pub fn hold_approval_ticket(&mut self, ticket: Ticket) -> Result<(), MintError> {
+        self.approvals.hold(ticket).map_err(MintError::Approval)
+    }
+
     /// Drops every delegation tree that has ended by `now`, with the lineage records of its
     /// tokens, and says how many trees went.
     ///
@@ -1298,6 +1348,7 @@ impl TokenService {
             lineages: self.store.lineages.len(),
             intents: self.store.intents.len(),
             pod_bindings: self.pod_isolation.len(),
+            approval_tickets: self.approvals.held(),
         }
     }
 
@@ -1333,8 +1384,8 @@ impl TokenService {
     ///
     /// **What does not.** An exchange that names no operation reads no intent, and neither
     /// does `renew`, which refuses a token minted for an operation. The intent's approval
-    /// digest is held with the intent and must be absent: the service verifies no approval
-    /// yet, so no token it mints carries one, and an intent written under an approval is
+    /// digest must be the `H` of the approval the exchange redeems, and absent when it
+    /// redeems none: an intent written under an approval the exchange does not carry is
     /// refused with [`CoreMintError::IntentMismatch`] rather than minted for without it. No
     /// mint through [`TokenService`] is under cumulative limits yet: its entry catalog
     /// carries none, so no running total is reserved against the intent.
@@ -1661,16 +1712,15 @@ impl TokenService {
             });
         }
 
-        // Rule 11 (`tatarus_token::exchange`, `DEL-069`): a scope the entry file marks
-        // destructive at a backend is held only by a token that carries an approval, and no
-        // token minted through this service carries one yet. A root is signed here without the
-        // exchange rules, so the rule is applied here too: a destructive scope cannot enter a
-        // tree at its root with no approval and leave as a token no exchange would mint.
+        // A root carries no approval and bypasses the exchange rules. Apply rule 11 here too:
+        // neither a destructive scope nor a target whose taint cannot be read may gain
+        // authority through this entry point when the same exchange would require approval.
         if let Some(backend) = self.catalog.backend_by_name(&req.target_backend)
-            && req
-                .requested_scopes
-                .iter()
-                .any(|scope| backend.destructive_scopes.contains(scope))
+            && (backend.external_sink
+                || req
+                    .requested_scopes
+                    .iter()
+                    .any(|scope| backend.destructive_scopes.contains(scope)))
         {
             return Err(MintError::CoreMint(CoreMintError::Refused(
                 ExchangeError::ApprovalRequired,
@@ -1833,6 +1883,7 @@ impl TokenService {
             compact_jws,
             claims,
             mint_record,
+            approval_use: None,
         })
     }
 
@@ -2107,20 +2158,21 @@ impl TokenService {
             proof: actor_proof,
         };
         // Rule 11 is the exchange's: a scope in this set is minted only to a token that carries
-        // an approval (`DEL-069`). The set is what the entry file marks destructive at the
-        // backend; an agent target marks none.
-        let destructive = self
-            .catalog
-            .backend_by_name(&req.target_backend)
+        // an approval (`DEL-069`), and so is any scope toward an external sink while the tree's
+        // taint is not known (`DEL-068`). Both are what the entry file marks at the backend; an
+        // agent target marks neither.
+        let target_backend = self.catalog.backend_by_name(&req.target_backend);
+        let destructive = target_backend
             .map(|backend| backend.destructive_scopes.clone())
             .unwrap_or_default();
+        let external_sink = target_backend.is_some_and(|backend| backend.external_sink);
         let core_target = CoreTarget {
             resource: target_uri.clone(),
             kind: callee_kind,
             policy_max,
             destructive,
             high_assurance: effective_high_assurance,
-            external_sink: false,
+            external_sink,
         };
         // F118-1: an exchange that names an operation is for a high-impact call, so it is
         // held to the dispatch intent on record for that operation: field by field as
@@ -2131,6 +2183,33 @@ impl TokenService {
         // from and the catalog carries no cumulative limit. An operation with no intent,
         // with two, or with one for another call mints nothing. Whether the operation
         // already has its token is asked where the token is stored (`commit`).
+        // An exchange that carries an approval is for the one call the approvers signed for
+        // (`ADR 0012`): the subject must name this tree, this user, this caller, this target
+        // and this tool, and the call's dispatch intent, checked below, must have been written
+        // under the same digest. `H` is computed here from the subject; no digest is taken from
+        // the request, and the ticket itself recomputes and compares at redemption.
+        let approval_h = match &req.approval {
+            Some(evidence) => {
+                if req.operation_binding.is_none() {
+                    return Err(MintError::Approval(ApprovalRefusal::NoOperation));
+                }
+                let subject = &evidence.subject;
+                let names_this_call = subject.sub == parent.sub
+                    && subject.txn == parent.txn
+                    && subject.target == target_uri
+                    && subject.backend == req.target_backend
+                    && req.target_tool.as_ref() == Some(&subject.tool)
+                    // Approval subjects list the root first. The verified parent
+                    // lists its current actor first and excludes this new hop.
+                    && subject.actor_chain.iter().rev().eq(std::iter::once(actor_spiffe)
+                        .chain(parent.act.iter().flat_map(ActorChain::actors)));
+                if !names_this_call {
+                    return Err(MintError::Approval(ApprovalRefusal::OtherCall));
+                }
+                Some(ApprovalDesk::digest(subject)?)
+            }
+            None => None,
+        };
         let lifetime = match &req.operation_binding {
             Some((operation, request_digest)) => {
                 let held = self
@@ -2154,10 +2233,10 @@ impl TokenService {
                         time_left >= MIN_TIME_BEFORE_CALL_DEADLINE,
                         IntentField::Deadline,
                     ),
-                    // The intent must name the approval the service verified, and the service
-                    // verifies none yet: an intent written under one names an approval this
-                    // token would not carry, so the call is not minted for.
-                    (intent.approval.is_none(), IntentField::Approval),
+                    // The intent must name the approval this exchange redeems, and none when
+                    // it redeems none: an intent written under an approval the token would
+                    // not carry, or under another, is not minted for.
+                    (intent.approval == approval_h, IntentField::Approval),
                 ];
                 if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
                     return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
@@ -2177,18 +2256,46 @@ impl TokenService {
             scope: Some(requested_scope.to_claim()),
             lifetime,
         };
+        // The ticket is marked redeemed here and the token that carries `H` is minted right
+        // after, as one step of this service (`ADR 0012`). Every check of this service that
+        // needs no store is above this line. Below it, a delegation rule the core mint refuses
+        // on, or a store, key or signing failure, leaves a redeemed ticket with no token: that
+        // call needs a new approval, and the ticket is never released for a second mint. The
+        // order fails closed: no token is ever released against a ticket that is not redeemed.
+        let redemption = match (&req.approval, approval_h, &req.operation_binding) {
+            (Some(evidence), Some(h), Some((operation, _))) => {
+                let redemption = self.approvals.redeem(
+                    &evidence.ticket_id,
+                    &evidence.subject,
+                    operation.clone(),
+                    now,
+                )?;
+                // The ticket compared the subject with its own `H`; this holds by construction
+                // and is checked so that the claim is never a digest the ticket did not sign.
+                if redemption.h != h {
+                    return Err(MintError::Approval(ApprovalRefusal::OtherCall));
+                }
+                Some(redemption)
+            }
+            _ => None,
+        };
         let limits: [Limit; 0] = [];
         let inputs = MintInputs {
             issuer: &self.issuer_uri,
             caller: &core_caller,
             audience_identity: audience_spiffe.as_ref(),
             target: Some(&core_target),
-            taint: TaintView::Known(TaintFlags::default()),
+            // The service reads no taint record for the tree: there is none to read, and a
+            // missing record counts as fully tainted (`DEL-068`, `ExchangeContext::taint`).
+            // Saying `Known(clean)` here would tell the exchange something the service does not
+            // know. Only rule 11's external-sink clause reads the view, so this changes nothing
+            // for a backend the entry file does not mark a sink.
+            taint: TaintView::Unknown,
             revoked: false,
-            // The service verifies no approval yet (#245), so no token it mints carries one and
-            // the core mint refuses a scope that needs one. Never the intent's `approval_h`: that
-            // is a node's claim, and only a digest the service verified for itself goes here.
-            approval: None,
+            // The `H` of the ticket this exchange redeemed, or none. Never the intent's
+            // `approval_h` or a value from the request: those are a node's claims, and only a
+            // digest the service computed and the ticket signed for goes here.
+            approval: redemption.as_ref().map(|redemption| redemption.h),
             limits: &limits,
             spend: None::<Spend<'_>>,
         };
@@ -2252,6 +2359,7 @@ impl TokenService {
             compact_jws: issued.token,
             claims: issued.claims,
             mint_record,
+            approval_use: redemption.map(|redemption| redemption.approval_use),
         })
     }
 
@@ -2383,18 +2491,21 @@ impl TokenService {
             });
         }
         // Rule 11 holds on renewal as it does at the mint: the entry file may have marked one of
-        // the token's scopes destructive since the token was minted, and a renewal re-issues the
-        // scope. The tree's ceiling above does not see that change, since marking a scope
-        // destructive does not withdraw the grant. A token that carries an approval is refused
-        // below, as not renewable at all.
+        // the token's scopes destructive, or the backend an external sink, since the token was
+        // minted, and a renewal re-issues the scope. The tree's ceiling above does not see that
+        // change, since marking does not withdraw the grant; and the tree may have read untrusted
+        // and sensitive content since the mint, which the service cannot see either. A token
+        // that carries an approval is refused below, as not renewable at all.
         if prev.approval.is_none()
             && self
                 .catalog
                 .backend_by_name(&req.target_backend)
                 .is_some_and(|backend| {
-                    prev.scope
-                        .names()
-                        .any(|scope| backend.destructive_scopes.contains(scope))
+                    backend.external_sink
+                        || prev
+                            .scope
+                            .names()
+                            .any(|scope| backend.destructive_scopes.contains(scope))
                 })
         {
             return Err(MintError::CoreMint(CoreMintError::Refused(
@@ -2533,6 +2644,7 @@ impl TokenService {
             compact_jws,
             claims,
             mint_record,
+            approval_use: None,
         })
     }
 }
