@@ -1,4 +1,4 @@
-"""Constrain two approved MPL exceptions to isolated native framework CI.
+"""Constrain approved MPL exceptions to isolated native framework CI.
 
 Reads the pinned dependency-review action's *unfiltered* dependency-changes
 output. An absent, truncated or malformed report fails closed. The action still
@@ -18,8 +18,13 @@ MANIFEST = "sdk/python/framework_tests/requirements.txt"
 MANIFEST_GRANTS = {
     MANIFEST: {"certifi", "orjson"},
     "sdk/python/adk_tests/requirements.txt": {"certifi"},
+    "sdk/python/crewai_tests/requirements.txt": {"certifi", "tqdm"},
 }
 APPROVED = {
+    "tqdm": (
+        "4.70.1",
+        "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+    ),
     "certifi": (
         "2026.11.20",
         "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
@@ -32,7 +37,7 @@ APPROVED = {
 
 
 def check_changes(raw: str) -> None:
-    """Reject additions of either excepted package outside its exact grant."""
+    """Reject additions of an excepted package outside its exact grant."""
     if not raw or len(raw) > 1_048_576:
         raise ValueError("missing or oversized dependency change report")
     changes = json.loads(raw)

@@ -84,6 +84,63 @@ class FrameworkLicenseScope(unittest.TestCase):
                 )
             )
 
+    def test_crewai_grant_is_limited_to_certifi_and_the_reviewed_tqdm_wheel(self):
+        manifest = "sdk/python/crewai_tests/requirements.txt"
+        scope.check_changes(json.dumps([change(manifest=manifest)]))
+        with self.assertRaises(ValueError):
+            scope.check_changes(json.dumps([change("orjson", manifest=manifest)]))
+        self.assertEqual(scope.MANIFEST_GRANTS[manifest], {"certifi", "tqdm"})
+        self.assertEqual(
+            scope.APPROVED["tqdm"],
+            (
+                "4.70.1",
+                "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+            ),
+        )
+        scope.check_changes(json.dumps([change("tqdm", manifest=manifest)]))
+        for override in (
+            {"manifest": scope.MANIFEST},
+            {"manifest": "sdk/python/adk_tests/requirements.txt"},
+            {"version": "4.70.2"},
+            {"package_url": "pkg:pypi/tqdm@4.70.2"},
+            {"name": "unrelated-package"},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                metadata = change("tqdm", manifest=manifest) | override
+                scope.check_changes(json.dumps([metadata]))
+
+    def test_crewai_wheel_is_checked_even_without_an_upstream_classification(self):
+        scope.check_changes("[]")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for path in scope.MANIFEST_GRANTS:
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text((ROOT / path).read_text())
+            scope.check_lock(root)
+            lock = root / "sdk/python/crewai_tests/requirements.txt"
+            content = lock.read_text()
+            for replacement in (
+                content.replace(scope.APPROVED["tqdm"][1], "0" * 64),
+                content.replace("tqdm==4.70.1", "tqdm==4.70.2"),
+                "\n".join(
+                    line
+                    for line in content.splitlines()
+                    if not line.startswith("tqdm==")
+                ),
+            ):
+                lock.write_text(replacement)
+                with self.assertRaises(ValueError):
+                    scope.check_lock(root)
+            lock.write_text(content)
+            other = root / scope.MANIFEST
+            wheel = next(
+                line for line in content.splitlines() if line.startswith("tqdm==")
+            )
+            other.write_text(other.read_text() + "\n" + wheel + "\n")
+            with self.assertRaises(ValueError):
+                scope.check_lock(root)
+
     def test_malformed_missing_or_truncated_action_output_fails_closed(self):
         for raw in ("", "null", "{}", "[", "[{}]", "[1]", "[]" + " " * 1_048_576):
             with self.subTest(raw=raw[:30]), self.assertRaises(ValueError):
@@ -146,7 +203,8 @@ class FrameworkLicenseScope(unittest.TestCase):
         )
         self.assertIn("MPL-2.0", denied)
         self.assertIn(
-            "allow-dependencies-licenses: pkg:pypi/certifi@2026.11.20, pkg:pypi/orjson@3.13.0",
+            "allow-dependencies-licenses: pkg:pypi/certifi@2026.11.20, "
+            "pkg:pypi/orjson@3.13.0, pkg:pypi/tqdm@4.70.1",
             workflow,
         )
         self.assertIn(
@@ -185,6 +243,15 @@ class FrameworkLicenseScope(unittest.TestCase):
         )
         self.assertIn(
             '"$RUNNER_TEMP/adk-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/adk_tests -v',
+            job,
+        )
+        self.assertIn('python -m venv "$RUNNER_TEMP/crewai-env"', job)
+        self.assertIn(
+            '"$RUNNER_TEMP/crewai-env/bin/python" -m pip install --only-binary=:all: --require-hashes -r sdk/python/crewai_tests/requirements.txt',
+            job,
+        )
+        self.assertIn(
+            '"$RUNNER_TEMP/crewai-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/crewai_tests -v',
             job,
         )
         for bypass in (
