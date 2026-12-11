@@ -366,36 +366,10 @@ impl InFlight {
 /// }
 /// ```
 ///
-/// Code outside this crate cannot make one, or copy one into another:
-///
-/// ```compile_fail,E0451
-/// fn forge(seen: tatarus_pep::Forward<()>) -> tatarus_pep::Forward<()> {
-///     tatarus_pep::Forward { ..seen }
-/// }
-/// ```
-///
-/// Nor can it read the payload without taking on the duty to end the call:
-///
-/// ```compile_fail,E0599
-/// fn peek(seen: &tatarus_pep::Forward<String>) -> &String {
-///     seen.payload()
-/// }
-/// ```
-///
-/// Nor can it copy one, or make one from nothing. A forward is one call,
-/// and it is sent once:
-///
-/// ```compile_fail,E0277
-/// fn twice(seen: &tatarus_pep::Forward<()>) -> tatarus_pep::Forward<()> {
-///     Clone::clone(seen)
-/// }
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn from_nothing() -> tatarus_pep::Forward<()> {
-///     Default::default()
-/// }
-/// ```
+/// Code outside this crate cannot build one by struct update (`E0451`), read
+/// the payload (`E0599`), clone one (`E0277`) or default one (`E0277`). Those
+/// failures are pinned by the trybuild tests under `tests/ui/` (`TG-AUD-082`).
+/// A bare `compile_fail` doctest is not used: rustdoc accepts any error.
 #[must_use = "a forward must be dispatched and then ended"]
 pub struct Forward<P> {
     payload: P,
@@ -679,13 +653,9 @@ impl Answered {
 /// A response the Engine released for the caller.
 ///
 /// It has no public constructor: the one place that builds it is
-/// [`Answered::record`], on an explicit release.
-///
-/// ```compile_fail,E0451
-/// fn forge(response: String, seen: tatarus_pep::Delivery<String>) -> tatarus_pep::Delivery<String> {
-///     tatarus_pep::Delivery { response, ..seen }
-/// }
-/// ```
+/// [`Answered::record`], on an explicit release. Building one by struct
+/// update fails with `E0451`, pinned in `tests/ui/forge_delivery.rs`
+/// (`TG-AUD-082`).
 #[must_use = "a released response must be returned to the caller"]
 pub struct Delivery<R> {
     response: R,
