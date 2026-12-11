@@ -735,15 +735,22 @@ pub fn check_request(
     route_name: Option<&str>,
     headers: &[(&str, &str)],
 ) -> CheckRequest {
+    let bytes: Vec<(&str, &[u8])> = headers.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+    check_request_bytes(certificate, route_name, &bytes)
+}
+
+/// `check_request` with header values that need not be UTF-8, as the raw
+/// form carries whatever bytes the caller sent.
+pub fn check_request_bytes(
+    certificate: Option<String>,
+    route_name: Option<&str>,
+    headers: &[(&str, &[u8])],
+) -> CheckRequest {
     let mut raw = vec![
         HeaderValue::raw(":method", b"POST"),
         HeaderValue::raw(":path", b"/mcp"),
     ];
-    raw.extend(
-        headers
-            .iter()
-            .map(|(k, v)| HeaderValue::raw(k, v.as_bytes())),
-    );
+    raw.extend(headers.iter().map(|(k, v)| HeaderValue::raw(k, v)));
     check_request_with(
         certificate,
         route_name,
@@ -824,12 +831,15 @@ pub fn caller_headers() -> Vec<(&'static str, &'static str)> {
 }
 
 pub fn headers_message(pairs: &[(&str, &str)], end_of_stream: bool) -> HttpHeaders {
+    let bytes: Vec<(&str, &[u8])> = pairs.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+    headers_message_bytes(&bytes, end_of_stream)
+}
+
+/// `headers_message` with values that need not be UTF-8.
+pub fn headers_message_bytes(pairs: &[(&str, &[u8])], end_of_stream: bool) -> HttpHeaders {
     HttpHeaders {
         headers: Some(EnvoyHeaderMap {
-            headers: pairs
-                .iter()
-                .map(|(k, v)| HeaderValue::raw(k, v.as_bytes()))
-                .collect(),
+            headers: pairs.iter().map(|(k, v)| HeaderValue::raw(k, v)).collect(),
         }),
         end_of_stream,
     }
@@ -849,18 +859,30 @@ pub fn request_headers(tag: &str, path: &str) -> ProcessingRequest {
 
 /// The request headers with `extra` headers after the usual ones.
 pub fn request_headers_with(tag: &str, path: &str, extra: &[(&str, &str)]) -> ProcessingRequest {
-    let mut pairs = vec![
-        (":method", "POST"),
-        (":path", path),
-        (":authority", "gateway"),
-        (":scheme", "https"),
-        ("content-type", "application/json"),
-        ("x-request-id", "req-1"),
-        ("x-tatarus-call", tag),
+    let bytes: Vec<(&str, &[u8])> = extra.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+    request_headers_with_bytes(tag, path, &bytes)
+}
+
+/// `request_headers_with` with extra values that need not be UTF-8.
+pub fn request_headers_with_bytes(
+    tag: &str,
+    path: &str,
+    extra: &[(&str, &[u8])],
+) -> ProcessingRequest {
+    let mut pairs: Vec<(&str, &[u8])> = vec![
+        (":method", b"POST".as_slice()),
+        (":path", path.as_bytes()),
+        (":authority", b"gateway".as_slice()),
+        (":scheme", b"https".as_slice()),
+        ("content-type", b"application/json".as_slice()),
+        ("x-request-id", b"req-1".as_slice()),
+        ("x-tatarus-call", tag.as_bytes()),
     ];
     pairs.extend_from_slice(extra);
     ProcessingRequest {
-        request: Some(EnvoyRequest::RequestHeaders(headers_message(&pairs, false))),
+        request: Some(EnvoyRequest::RequestHeaders(headers_message_bytes(
+            &pairs, false,
+        ))),
         observability_mode: false,
         protocol_config: Some(buffered()),
     }

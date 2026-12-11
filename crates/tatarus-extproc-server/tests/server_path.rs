@@ -13,9 +13,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::envoy::{
     BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Client, Harness, ROUTE, Script, agent,
-    caller_headers, check_request, check_request_as_map, denial_mark_of, eventually,
-    local_reply_headers, request_body, request_headers, request_headers_with, response_body,
-    response_headers, tag_of,
+    caller_headers, check_request, check_request_as_map, check_request_bytes, denial_mark_of,
+    eventually, local_reply_headers, request_body, request_headers, request_headers_with,
+    request_headers_with_bytes, response_body, response_headers, tag_of,
 };
 use common::spiffe;
 use prost::Message;
@@ -34,6 +34,13 @@ fn allowed(response: &tatarus_extproc_server::proto::CheckResponse) -> bool {
 fn denied_status(response: &tatarus_extproc_server::proto::CheckResponse) -> i32 {
     match &response.http_response {
         Some(HttpResponse::DeniedResponse(denied)) => denied.status.map_or(0, |s| s.code),
+        other => panic!("not denied: {other:?}"),
+    }
+}
+
+fn denied_body(response: &tatarus_extproc_server::proto::CheckResponse) -> &str {
+    match &response.http_response {
+        Some(HttpResponse::DeniedResponse(denied)) => denied.body.as_str(),
         other => panic!("not denied: {other:?}"),
     }
 }
@@ -1241,5 +1248,114 @@ async fn an_x_envoy_header_still_on_the_stream_after_check_named_it_is_refused_b
     }
     let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
     assert!(sorted.intents.is_empty(), "no intent was recorded");
+    harness.stop().await;
+}
+
+/// A credential whose bytes are not UTF-8. With `encode_raw_headers` Envoy
+/// carries them as the caller sent them (the map form would have rewritten
+/// them before `Check` saw anything); the server reads a credential it
+/// cannot check and refuses `401` as a decision, not a stream error, with
+/// nothing left waiting. The reason (`invalid_token`) is the server's and
+/// its log's: a `Check` has no request id, so the MCP reply is the status
+/// and headers alone, as it is for every denial at `Check`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_that_is_not_utf_8_is_refused_at_check_and_leaves_nothing_waiting() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let mut headers: Vec<(&str, &[u8])> = caller_headers()
+        .into_iter()
+        .filter(|(k, _)| *k != "authorization")
+        .map(|(k, v)| (k, v.as_bytes()))
+        .collect();
+    // Latin-1 `café`.
+    headers.push(("authorization", b"Bearer caf\xe9".as_slice()));
+    let check = envoy
+        .check(&check_request_bytes(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &headers,
+        ))
+        .await;
+    assert_eq!(check.status, 0, "a decision, not a stream error");
+    let response = check.message.unwrap();
+    assert_eq!(
+        response.status.as_ref().map(|s| s.code),
+        Some(rpc_code::PERMISSION_DENIED)
+    );
+    assert_eq!(denied_status(&response), 401);
+    assert!(
+        denied_body(&response).is_empty(),
+        "no request id, so no JSON-RPC body: {}",
+        denied_body(&response)
+    );
+    assert_eq!(harness.server.waiting(), 0);
+    assert!(harness.gateway.seen().settled.is_empty());
+    harness.stop().await;
+}
+
+/// A value that is not UTF-8 in a header the server does not read: `Check`
+/// and the stream carry it as bytes, the ports see it as the caller sent
+/// it, and the call goes through as any other. The server decodes no header
+/// value it does not need, so Envoy never gets a stream error for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_value_that_is_not_utf_8_crosses_as_bytes_and_errors_no_stream() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let note: &[u8] = b"caf\xe9";
+    let mut headers: Vec<(&str, &[u8])> = caller_headers()
+        .into_iter()
+        .map(|(k, v)| (k, v.as_bytes()))
+        .collect();
+    headers.push(("x-caller-note", note));
+    let check = envoy
+        .check(&check_request_bytes(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &headers,
+        ))
+        .await;
+    let response = check.message.expect("a CheckResponse");
+    assert!(allowed(&response), "{response:?}");
+    let tag = tag_of(&response);
+
+    let mut stream = envoy.process().await;
+    stream
+        .send(&request_headers_with_bytes(
+            &tag,
+            "/mcp",
+            &[("x-caller-note", note)],
+        ))
+        .await;
+    let reply = stream.next().await.expect("a headers response");
+    assert!(
+        matches!(reply.response, Some(EnvoyResponse::RequestHeaders(_))),
+        "{reply:?}"
+    );
+    stream.send(&request_body(CALLER_BODY)).await;
+    let reply = stream.next().await.expect("a body response");
+    let Some(EnvoyResponse::RequestBody(b)) = reply.response else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(
+        b.response.unwrap().status,
+        response_status::CONTINUE_AND_REPLACE
+    );
+    stream.send(&response_headers("200")).await;
+    stream.next().await.expect("a response headers response");
+    stream.send(&response_body(BACKEND_BODY)).await;
+    stream.next().await.expect("a response body response");
+    assert_eq!(stream.finish().await, 0);
+
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.request_headers.len(), 1);
+        assert!(
+            seen.request_headers[0].contains(&("x-caller-note".to_owned(), note.to_vec())),
+            "the ports saw the bytes as sent: {:?}",
+            seen.request_headers[0]
+        );
+        assert_eq!(seen.exchanges, 1);
+        assert_eq!(seen.records.len(), 1);
+    }
     harness.stop().await;
 }
