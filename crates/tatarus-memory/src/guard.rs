@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use tatarus_core::{Clock, DataZone, Sha256Digest, TaintFlags, UnixMillis};
+use tatarus_core::{Clock, DataZone, Sha256Digest, TaintFlags, TaintView, UnixMillis};
 use tatarus_crypto::sha256;
 use tatarus_inspection::{
     ComplianceList, DetectorPin, FastPathInput, InspectionAction, SpotlightBlock, SpotlightingMode,
@@ -9,9 +9,11 @@ use tatarus_inspection::{
 };
 use zeroize::Zeroizing;
 
+use crate::promotion::PROMOTED_ZONE;
 use crate::{
     Action, Enforcement, EntryKey, Error, Insert, MAX_ENTRY_BYTES, MAX_SEARCH_ENTRIES, Owner,
-    PartitionTrust, Provenance, Record, SCRATCHPAD_LIFETIME, Session, Source, Store, Unavailable,
+    PartitionTrust, PersonalPromotion, PromotionCommit, Provenance, Record, SCRATCHPAD_LIFETIME,
+    Session, Source, Store, Unavailable,
 };
 
 /// Trusted configuration from the policy and routing plane.
@@ -122,15 +124,99 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
                 expires_at,
                 zone,
                 digest: sha256(text.as_bytes()),
+                promotion: None,
             },
             text: Zeroizing::new(text.to_owned()),
         };
-        match self.store.insert(&record).await? {
-            Insert::Written => Ok(record.provenance),
+        let inserted = self.store.insert(&record).await?;
+        self.finish_insert(inserted, record.provenance)
+    }
+
+    /// Promotes exact personal scratchpad bytes after the owning user's signed
+    /// approval. The confirmation and the storage commit bind the same revision.
+    ///
+    /// # Errors
+    /// Refuses a different owner, stale approval, changed source revision,
+    /// unsafe content, or a store that cannot enforce the atomic commit.
+    pub async fn promote_personal(
+        &self,
+        session: &Session<'_>,
+        mut request: PersonalPromotion<'_>,
+    ) -> Result<Provenance, Error> {
+        let Owner::Personal(owner) = &request.source.partition.owner else {
+            return Err(Error::Denied);
+        };
+        if request.source.partition.trust != PartitionTrust::Scratchpad
+            || request.destination.partition.trust != PartitionTrust::Curated
+            || request.destination.partition.owner != request.source.partition.owner
+            || request.destination.partition.store != request.source.partition.store
+            || !in_scope(session, request.source)
+            || !in_scope(session, request.destination)
+            || !matches!(session.taint, TaintView::Known(_))
+            || (session.sensitive_route && !session.sensitive_memory_enabled)
+            || !self
+                .enforcement
+                .permits(session, request.source, Action::Read)?
+            || !self
+                .enforcement
+                .permits(session, request.destination, Action::Write)?
+        {
+            return Err(Error::Denied);
+        }
+        let source = self.store.get(request.source).await?.ok_or(Error::Hidden)?;
+        if &source.provenance.key != request.source || source.provenance.zone != DataZone::Zone3 {
+            return Err(Error::Hidden);
+        }
+        if self
+            .screen(session, PROMOTED_ZONE, &source.text)?
+            .is_tainted()
+        {
+            return Err(Error::Screened);
+        }
+        let now = self.clock.now();
+        if !current(&source.provenance, now) {
+            return Err(Error::Hidden);
+        }
+        let promotion = request.verify(session, &source, owner, now)?;
+        let expires_at = now.plus(self.config.curated_lifetime);
+        if expires_at <= now {
+            return Err(Error::Denied);
+        }
+        let destination = Record {
+            provenance: Provenance {
+                key: request.destination.clone(),
+                writer: session.subject.clone(),
+                actor: session.actor.clone(),
+                tree: session.tree.clone(),
+                source: Source {
+                    zone: PROMOTED_ZONE,
+                    ..source.provenance.source.clone()
+                },
+                written_at: now,
+                expires_at,
+                zone: PROMOTED_ZONE,
+                digest: source.provenance.digest,
+                promotion: Some(promotion),
+            },
+            text: source.text,
+        };
+        let valid_until = request.subject.expires_at.min(source.provenance.expires_at);
+        let inserted = self
+            .store
+            .promote(PromotionCommit {
+                source: &source.provenance,
+                destination: &destination,
+                valid_until,
+            })
+            .await?;
+        self.finish_insert(inserted, destination.provenance)
+    }
+
+    fn finish_insert(&self, inserted: Insert, provenance: Provenance) -> Result<Provenance, Error> {
+        match inserted {
+            Insert::Written => Ok(provenance),
             Insert::Existing(original) => {
-                if !original.same_operation(&record.provenance)
-                    || !current(&original, self.clock.now())
-                {
+                if !original.same_operation(&provenance) || !current(&original, self.clock.now()) {
                     return Err(Error::Conflict);
                 }
                 Ok(*original)

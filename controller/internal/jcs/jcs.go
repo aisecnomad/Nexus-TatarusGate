@@ -68,7 +68,7 @@ type ParseOptions struct {
 }
 
 // ParseStrict parses JSON bytes while enforcing byte-size limits BEFORE parsing,
-// maximum nesting depth, maximum JSON node count, strict UTF-8 validity,
+// maximum nesting depth, maximum JSON node count (including object keys), strict UTF-8 validity,
 // duplicate-key rejection at every nesting level, and zero trailing tokens.
 func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 	maxBytes := opts.MaxBytes
@@ -113,15 +113,24 @@ func parseValue(dec *json.Decoder, depth, maxDepth int, nodes *int, maxNodes int
 	if depth > maxDepth {
 		return nil, fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
 	}
-	*nodes++
-	if *nodes > maxNodes {
-		return nil, fmt.Errorf("%w: > %d", ErrTooManyNodes, maxNodes)
+	if err := countNode(nodes, maxNodes); err != nil {
+		return nil, err
 	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformedJSON, err)
 	}
 	return parseToken(dec, tok, depth, maxDepth, nodes, maxNodes)
+}
+
+func countNode(nodes *int, maxNodes int) error {
+	// Check before incrementing so even a caller-supplied MaxNodes at the
+	// largest int cannot wrap the counter and bypass the limit.
+	if *nodes >= maxNodes {
+		return fmt.Errorf("%w: > %d", ErrTooManyNodes, maxNodes)
+	}
+	*nodes++
+	return nil
 }
 
 func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *int, maxNodes int) (any, error) {
@@ -141,6 +150,9 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *i
 				key, ok := ktok.(string)
 				if !ok {
 					return nil, fmt.Errorf("%w: expected string key", ErrMalformedJSON)
+				}
+				if err := countNode(nodes, maxNodes); err != nil {
+					return nil, err
 				}
 				if _, exists := obj[key]; exists {
 					return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
