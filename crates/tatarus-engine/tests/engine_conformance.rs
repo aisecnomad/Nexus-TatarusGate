@@ -311,6 +311,7 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
         Effect::Additive,
         true,
     );
+    engine.set_advisor(true);
     let mut deny_adv = ScriptedAdvisor {
         next: Ok(AdvisorVerdict::RestrictDeny {
             rule_id: RuleId::parse("opa::sanctions-deny").unwrap(),
@@ -651,6 +652,7 @@ fn advisor_malformed_denies_with_policy_error_and_budget_denied_uses_authorize_s
         Effect::Additive,
         true,
     );
+    engine.set_advisor(true);
     let mut malformed_adv = ScriptedAdvisor {
         next: Err(AdvisorFailure::Malformed),
     };
@@ -665,6 +667,7 @@ fn advisor_malformed_denies_with_policy_error_and_budget_denied_uses_authorize_s
     ));
 
     // 2. BudgetDenied emits Stage::Authorize so PEP preserves HTTP 429 + Retry-After.
+    engine.set_advisor(false);
     let mut noop = NoOpAdvisor;
     let req_budget = make_request(
         &schema,
@@ -764,6 +767,7 @@ fn group_holds_advisor_escalation_ticketless_reply_and_arg_zones_validation_fail
         Effect::Additive,
         true,
     );
+    engine.set_advisor(true);
     let mut deny_adv = ScriptedAdvisor {
         next: Ok(AdvisorVerdict::RestrictDeny {
             rule_id: RuleId::parse("opa::sanctioned-recipient").unwrap(),
@@ -777,6 +781,7 @@ fn group_holds_advisor_escalation_ticketless_reply_and_arg_zones_validation_fail
     ));
 
     // 3. `Hold { ticket: None }` mapped via `into_pep_reply` fails closed with `Reason::PolicyError` (`AG-AUD-034`, `AG-AUD-070`).
+    engine.set_advisor(false);
     let mut req_no_ticket = make_request(
         &schema,
         &trace,
