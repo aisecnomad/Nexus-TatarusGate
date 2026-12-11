@@ -39,6 +39,10 @@
 //! | `autonomy_level` | L1, which may use read-only tools only |
 //! | `state_isolation` | `shared_mutable` |
 //! | `agentic` of a backend | agentic, so calling it spends a hop |
+//! | `assurance_profile` of a route | highest, requiring independent backend commit checks for irreversible effects |
+//! | `post_kill_execution` of a tool | unacceptable, so a write requires an ordered backend revocation check |
+//! | `revocation_check` of a backend | not ordered with its commit |
+//! | `undo_evidence` of a tool | no reviewed, release-bound proof of practical reversibility |
 //!
 //! A tool that records nothing is therefore destructive, so it needs a scope of its own, and
 //! it is in every high-impact class, so it needs a stated preview. A file that leaves these
@@ -65,6 +69,7 @@
 
 mod agent;
 mod approval;
+mod assurance;
 mod backend;
 mod drift;
 mod error;
@@ -84,7 +89,11 @@ pub use approval::{
     ApproverEntry, Credential, CredentialId, CredentialIdError, GroupEntry, RotaEntry,
     RotaSchedule, Shift,
 };
-pub use backend::{BackendEntry, CumulativeLimit, RouteEntry, SourceLabels, ToolEntry};
+pub use assurance::AssuranceDeny;
+pub use backend::{
+    AssuranceProfile, BackendEntry, CommitAuthorization, CumulativeLimit, RouteEntry, SourceLabels,
+    ToolEntry, UndoEvidence,
+};
 pub use drift::{InvalidReason, ServedTool, ToolVerdict, ToolsListVerdict};
 pub use error::{EntryKind, Helper, RegistryError, TextField, ValidationError};
 pub use file::{RegistryFile, SCHEMA};
@@ -100,7 +109,7 @@ pub use review::{
     ReviewPolicy, ReviewRenewalError, ReviewRenewalPayload, ReviewStatus,
     WRITE_APPROVAL_AFTER_DAYS, verify_review_renewal,
 };
-pub use rules::validate;
+pub use rules::{validate, validate_assurance_migration};
 pub use sign::{SignRegistryError, sign_registry};
 pub use spire::{
     CONTAINER_IMAGE_SELECTOR_PREFIX, ImageRepository, ImageRepositoryError,
