@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use common::deployment::{
     AGENT_POD, CONNECTOR_NAME, CONNECTOR_RESOURCE, OTHER_POD, PROTOCOL, READ_TOOL, ROUTE, SESSION,
-    StubExchange, World, agent, backend_result, canonical_tools_call, mcp_headers, pod, tools_call,
+    StubExchange, WRITE_TOOL, World, agent, backend_result, canonical_tools_call, mcp_headers, pod,
+    tools_call,
 };
 use common::envoy::{
     Harness, check_request, eventually, request_body, request_headers, response_body,
@@ -26,6 +27,7 @@ use tatarus_extproc_server::proto::{
     CheckResponse, HttpResponse, Mutation, ProcessingResponse, Response as EnvoyResponse,
     response_status,
 };
+use tatarus_registry::AssuranceProfile;
 use tatarus_revocation_state::revocation::{Kind, Selector};
 
 type Gateway = Arc<Deployment<StubExchange>>;
@@ -331,6 +333,137 @@ async fn an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot() {
     );
     assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
     harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_assurance_denials_precede_intent_and_exchange() {
+    let mut world = World::new();
+    let token = world.credential();
+    let (harness, gateway) = serve(&mut world, Some(600)).await;
+    let mut envoy = harness.envoy().await;
+    let route = RouteId::parse(ROUTE).unwrap();
+
+    // The team permits add_note. Change only the signed evidence for the
+    // same actor and call. The tool has no reviewed undo.
+    let mut missing = world.registry_file(Some(600));
+    missing.version = 2;
+    let backend = missing.backends.first_mut().unwrap();
+    *backend = backend.clone().without_commit_authorization();
+    let mut standard = world.registry_file(Some(600));
+    standard.version = 3;
+    let entry = standard.routes.first_mut().unwrap();
+    *entry = entry
+        .clone()
+        .with_assurance_profile(AssuranceProfile::Standard);
+    let mut unverified = world.registry_file(Some(600));
+    unverified.version = 4;
+    let tools = &mut unverified.backends.first_mut().unwrap().tools;
+    tools
+        .iter_mut()
+        .find(|tool| tool.name.as_str() == WRITE_TOOL)
+        .unwrap()
+        .backend_enforces_preview_digest = false;
+
+    let mut quarantined = world.registry_file(Some(600));
+    quarantined.version = 5;
+    let review = quarantined
+        .backends
+        .first_mut()
+        .unwrap()
+        .review
+        .as_mut()
+        .unwrap();
+    review.temporary_exception = true;
+    review.review_due_at = common::NOW;
+
+    let write = tools_call(WRITE_TOOL, "inv-2026-001", 7);
+    let read = tools_call(READ_TOOL, "inv-2026-001", 7);
+    let list = br#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#;
+    for (file, request, reason) in [
+        (missing, write.as_slice(), "tool_unavailable"),
+        (standard, &write, "tool_unavailable"),
+        (unverified, &write, "tool_unavailable"),
+        (quarantined, &read, "tool_unavailable"),
+        (world.registry_file_at(6), list, "unsupported_operation"),
+    ] {
+        world.reload_registry(&gateway, &file);
+        let (_, tag) = admitted(&mut envoy, &world, &token).await;
+        let mut stream = envoy.process().await;
+        stream.send(&request_headers(&tag, "/mcp")).await;
+        continued_request_headers(stream.next().await.unwrap());
+        stream.send(&request_body(request)).await;
+        let (status, body) = immediate_status(&stream.next().await.expect("a refusal"));
+        assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["id"], 7);
+        assert_eq!(body["error"]["data"]["reason"], reason);
+        assert_eq!(body["error"]["data"]["stage"], "gate4");
+        assert!(body.get("result").is_none());
+        assert_eq!(stream.finish().await, 0);
+        assert!(eventually(|| gateway.route_slots_taken(&route) == 0).await);
+        assert!(world.exchange.asked.lock().unwrap().is_empty());
+        assert_eq!(world.replicas.appends_attempted(), 0);
+    }
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
+    use tatarus_envoy::{ExtAuthzOutcome, InboundHeaderNames, RouteAudiencePort, check_ext_authz};
+    use tatarus_extproc_server::peer::read_forwarded_certificate;
+    use tatarus_extproc_server::{Gateway as _, RequestSink};
+    use tatarus_pep::{Call, Ports, PresentedToken, Ruling};
+
+    let mut world = World::new();
+    let token = world.credential();
+    let gateway = world.deployment(None);
+    let route = RouteId::parse(ROUTE).unwrap();
+    let mut file = world.registry_file_at(2);
+    let mut other = file.routes.first().unwrap().clone();
+    other.id = RouteId::parse("records-v2").unwrap();
+    file.routes.push(other.clone());
+    world.reload_registry(&gateway, &file);
+
+    let peer = read_forwarded_certificate(
+        &world.agent_certificate,
+        gateway.trust_domain(),
+        common::NOW,
+    )
+    .unwrap();
+    let mut parts = gateway.begin(&route, Some(&peer));
+    let call = Call {
+        trace_id: tatarus_core::TraceId::parse("0af7651916cd43dd8448eb211c80319c").unwrap(),
+        route,
+        caller: Some(peer.caller()),
+        token: Some(PresentedToken::new(&token)),
+        target: parts.target,
+    };
+    let names = InboundHeaderNames::new([":method", ":path", "authorization"]).unwrap();
+    let ExtAuthzOutcome::Allow { admitted, .. } = check_ext_authz(&call, &names, &mut parts.ports)
+    else {
+        panic!("credential should pass admission");
+    };
+    let headers = mcp_headers()
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.as_bytes().to_vec()))
+        .collect::<Vec<_>>();
+    parts
+        .ports
+        .request_arrived(&headers, &tools_call(WRITE_TOOL, "inv-2026-001", 7));
+    let reply = parts.ports.engine(&call, &admitted);
+    let Ruling::Allow(cleared) = admitted.engine(reply) else {
+        panic!("the signed proof and policy should initially allow this call");
+    };
+    // Pause after policy and before the last pre-WAL route lookup. A
+    // second signed route with the same audience cannot stand in for it.
+    assert!(parts.ports.route_audience(&call.route).is_some());
+    let redirected = parts.ports.route_audience(&other.id);
+    world.clock.set(common::NOW.plus(common::HOUR));
+    assert!(parts.ports.route_audience(&call.route).is_none());
+    assert!(redirected.is_none());
+    gateway.settle(cleared.abandon());
+    assert!(world.exchange.asked.lock().unwrap().is_empty());
+    assert_eq!(world.replicas.appends_attempted(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

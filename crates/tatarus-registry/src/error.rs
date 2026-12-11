@@ -107,6 +107,25 @@ impl fmt::Display for TextField {
 /// parsed already, so a message never echoes free text from the file.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValidationError {
+    /// Stage-two assurance validation rejects a grant that the runtime gate
+    /// would refuse. Activation follows the one-release-cycle migration.
+    #[error("assurance grant {subject} refused: {reason:?}")]
+    AssuranceGrant {
+        /// Agent/route/backend/tool path in the signed file.
+        subject: String,
+        /// The same denial the first-step runtime gate and lint report.
+        reason: crate::assurance::AssuranceDeny,
+    },
+    /// An undo declaration must identify a distinct write tool of this backend.
+    #[error(
+        "backend {backend} tool {tool}: undo_tool must name another write tool of the same backend"
+    )]
+    InvalidUndoTool {
+        /// Backend containing the declaration.
+        backend: String,
+        /// Tool claiming an undo capability.
+        tool: String,
+    },
     /// The `schema` member is not `tatarusgate/registry/v1`.
     #[error("the registry has an unknown schema")]
     Schema,

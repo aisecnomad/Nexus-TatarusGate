@@ -13,7 +13,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use tatarus_canon::to_canonical_bytes;
 use tatarus_core::{
     EnforcementMode, Namespace, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
-    TaintView, ToolName,
+    TaintView, ToolName, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
@@ -29,7 +29,7 @@ use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
     PortFailure, Ports, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
 };
-use tatarus_policy::{Permit, PolicyAction, Principal, Tool, VerifiedApprovals};
+use tatarus_policy::{DecisionInput, Permit, PolicyAction, Principal, Tool, VerifiedApprovals};
 use tatarus_registry::{AgentEntry, BackendEntry, RouteEntry, ToolEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
 use tatarus_schema::{Limits as SchemaLimits, compile};
@@ -70,7 +70,7 @@ pub struct RoutePorts {
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     verified: Option<Verified>,
-    /// The tool the Engine allowed, for the dispatch-time revocation check.
+    /// The tool the Engine allowed, for the dispatch-time revocation and assurance checks.
     allowed_tool: Option<ToolName>,
     /// The MCP headers `forward_tools_call` wrote for the allowed call.
     upstream: Vec<(String, String)>,
@@ -214,6 +214,26 @@ impl RoutePorts {
             .map_err(|_blocked| PortFailure::Unavailable)
     }
 
+    fn resolved_route(&self, route: &RouteId) -> Option<&Resolved> {
+        self.route.as_ref().filter(|r| r.route.id == *route)
+    }
+
+    // Both checks use the snapshot captured at admission. Never substitute
+    // another route to the same audience or infer the tool from its scope.
+    fn assured_route(
+        &self,
+        route: &RouteId,
+        tool: &ToolName,
+        now: UnixMillis,
+    ) -> Option<&Resolved> {
+        let resolved = self.resolved_route(route)?;
+        if let Err(reason) = self.trust.registry.assure_tool_call(route, tool, now) {
+            tracing::debug!(reason = reason.as_str(), "signed Registry assurance denied");
+            return None;
+        }
+        Some(resolved)
+    }
+
     fn tool_target(tool: &ToolEntry) -> Target {
         Target {
             kind: TargetKind::Tool,
@@ -257,6 +277,30 @@ impl RoutePorts {
         Some(to_canonical_bytes(forwarded))
     }
 
+    // Permit::covers binds the permit to the Engine's input. Also bind
+    // that input to the verified call, including its exact signed resource.
+    fn decision_matches(request: &EngineCallRequest<'_>, decision: &DecisionInput) -> bool {
+        let context = &decision.context;
+        decision.principal == request.principal
+            && decision.action == request.action
+            && decision.resource == request.tool
+            && context.sub == request.sub
+            && context.scope == request.scope
+            && context.tree == request.tree_taint
+            && context.arg_zones == request.arg_zones
+            && context.record_in_task_scope == request.record_in_task_scope
+            && context.mode == request.mode
+            && context.high_assurance == request.high_assurance
+            && context.hops_left == request.hops_left
+            && context.key_custody == request.key_custody
+            && context.approved_rules == request.approved_rules
+            && tatarus_canon::parse(request.raw_arguments_json, &tatarus_canon::Limits::DEFAULT)
+                .is_ok_and(|value| {
+                    tatarus_schema::project(request.schema, &value)
+                        .is_ok_and(|projected| projected.into_json() == context.input)
+                })
+    }
+
     fn idempotency_digest(
         tool: &ToolEntry,
         verified: &VerifiedToolsCall,
@@ -269,8 +313,8 @@ impl RoutePorts {
     #[allow(clippy::too_many_lines)]
     fn evaluate(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> EngineReply<Vec<u8>> {
         let trace = call.trace_id.clone();
-        let Some(resolved) = self.route.clone() else {
-            return Self::refuse(call, admitted, Reason::RouteForbidden, Stage::Validate);
+        let Some(resolved) = self.resolved_route(&call.route).cloned() else {
+            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Authorize);
         };
         let Some(verified) = self.verified.clone() else {
             // Gate 2 never verified a credential: the pipeline would not
@@ -352,6 +396,9 @@ impl RoutePorts {
         let operation = OperationId::from_random(operation_bytes);
         let target = Self::tool_target(&tool);
         let now = self.shared.now();
+        if self.assured_route(&call.route, &tool.name, now).is_none() {
+            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+        }
 
         let request = EngineCallRequest {
             tenant_id: self.shared.tenant(),
@@ -384,6 +431,8 @@ impl RoutePorts {
             tree_taint: TaintView::Unknown,
             record_in_task_scope: false,
             mode: EnforcementMode::Gateway,
+            // ADR 0029's backend commitment is independent of the agent's
+            // request-bound proof. This pilot has no such proof.
             high_assurance: false,
             hops_left: verified.claims.hops_left,
             key_custody: self.trust.roots.custody(),
@@ -429,7 +478,7 @@ impl RoutePorts {
             || permit.action() != request.action
             || permit.backend() != &request.tool.backend
             || permit.tool() != &request.tool.name
-            || allowed.payload.decision_input.context.sub != request.sub
+            || !Self::decision_matches(&request, &allowed.payload.decision_input)
             || !permit.covers(&allowed.payload.decision_input)
         {
             return rejected(self, Reason::PolicyError);
@@ -598,8 +647,8 @@ impl Ports<Vec<u8>> for RoutePorts {
         )
     }
 
-    fn route_rules(&mut self, _call: &Call<'_>) -> Port<RouteRules> {
-        Ok(if self.route.is_some() {
+    fn route_rules(&mut self, call: &Call<'_>) -> Port<RouteRules> {
+        Ok(if self.resolved_route(&call.route).is_some() {
             RouteRules::Pass
         } else {
             RouteRules::Fail
@@ -624,11 +673,10 @@ impl Ports<Vec<u8>> for RoutePorts {
 
 impl RouteAudiencePort for RoutePorts {
     fn route_audience(&mut self, route: &RouteId) -> Option<ResourceUri> {
-        let entry = self.trust.registry.route(route)?;
-        self.trust
-            .registry
-            .backend_by_name(&entry.backend)
-            .map(|backend| backend.resource.clone())
+        // Last Registry lookup after policy and revocation, before intent.
+        // A review or undo attestation may have expired during evaluation.
+        let resolved = self.assured_route(route, self.allowed_tool.as_ref()?, self.shared.now())?;
+        Some(resolved.backend.resource.clone())
     }
 }
 

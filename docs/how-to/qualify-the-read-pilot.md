@@ -17,7 +17,7 @@ running the private copy. From the repository root run
 
 ```sh
 export TATARUS_ENVOY_BIN=/absolute/path/to/envoy-linux-amd64
-cargo test --locked -p tatarus-extproc-server --test token_exchange --test inputs
+cargo test --locked -p tatarus-extproc-server --test deployment_path --test token_exchange --test inputs
 cargo test --locked -p tatarus-extproc --test wal_intent -p tatarus-tokend --test extproc_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
 ```
@@ -29,7 +29,17 @@ Require one passing live case. Check each observation separately.
 | Authorised read | HTTP 200 with the requested record. One backend read. The signed intent matches the canonical request digest, transaction and audience. Its operation has one committed outcome. |
 | Same read without intent quorum | HTTP 503. No further mint or backend invocation. |
 | Quorum restored, exchange unavailable | HTTP 503. A new intent closes as `NotSent`. The backend read count stays at one. |
-| Team-permitted write in the gRPC suite | No mint. Exactly one matching intent and `NotSent` outcome. |
+| Team-permitted write with current signed commitments in the gRPC suite | No mint. Exactly one matching intent and `NotSent` outcome. |
+| Same write after removing the signed commitment | HTTP 403. No further WAL append or mint. An ordinary read still succeeds. |
+| Quarantined backend or `tools/list` | HTTP 403. No intent or exchange. |
+
+The processor checks the authenticated route and exact tool against the
+signed Registry before policy and again before intent. A missing profile
+means `highest`. A `standard` route cannot carry irreversible effects.
+Investigate `tool_unavailable` at gate 4 against the signed route, review
+deadline and per-tool version enforcement. The pilot keeps writes disabled
+even with current evidence. A signed commitment alone cannot prove backend
+authorization at commit.
 
 The processor derives policy arguments from the prepared message and
 compares them to the authenticated call. Only a quorum acknowledgement
