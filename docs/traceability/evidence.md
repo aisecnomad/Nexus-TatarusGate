@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 357 of 3,889 requirements have an entry (316 of 2,757 security-critical): 4 full and 353 partial, over 744 named tests.
+Branch `main`. 360 of 3,889 requirements have an entry (319 of 2,757 security-critical): 4 full and 356 partial, over 753 named tests.
 
 ## By section
 
@@ -20,8 +20,8 @@ Branch `main`. 357 of 3,889 requirements have an entry (316 of 2,757 security-cr
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
 | Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
-| Identity and trust | IDN | 152 | 0 | 21 |
-| Delegation | DEL | 124 | 3 | 45 |
+| Identity and trust | IDN | 152 | 0 | 23 |
+| Delegation | DEL | 124 | 3 | 46 |
 | Authorization and policy | POL | 142 | 0 | 48 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
@@ -232,7 +232,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide` across bad token, revoked caller, rate/budget refusal, CEL refusal and stale-freshness scenarios. `tatarus-extproc-server` serves `envoy.service.auth.v3.Authorization/Check` as gRPC over mutual TLS (`hyper` HTTP/2 through `tatarus-net`, hand-written `prost` messages for the Envoy v3 types): the caller is read from the leaf certificate Envoy forwards (one workload SPIFFE ID in the configured trust domain, pod from the DNS SAN, `cnf` thumbprint of the DER), the route from the filter's `tatarus.route` context extension, the token from the `authorization` header; a call admitted at gate 3 is kept on its own thread under a 128-bit random single-use tag that `Check` returns as a request header with the untrusted-header removals, and a call whose `ext_proc` stream never comes is abandoned after the configured wait with its reservation handed back. A missing credential, an unnamed route, a certificate from another trust domain and a client that is not one of the configured Envoy identities are refused with nothing left waiting. `Check` writes the tag and a refusal's headers (such as `Retry-After`) to the string `value` Envoy's `ext_authz` client copies, not to `raw_value`, and reads the unary stream to its end before admitting: a second message, or a stream that ends inside one, admits nothing. `Check` reads the request's headers in Envoy's raw form only (`encode_raw_headers: true`) and refuses `403 policy_error` a request whose headers come as a map, the form that joins a repeated header into one value. A denial keeps the status `Check` chose: Envoy sends the denial's local reply through the `ext_proc` filter as a stream whose first message is the response, so `Check` marks each denial with a single-use 128-bit tag (`x-tatarus-denial`) bound to its status, kept for the pending lifetime in a table bounded at sixteen per worker; that stream passes the reply and its body unchanged, the mark removed. A response-first stream with no mark, a mark nobody issued, a mark already used, a mark on another status, the mark twice, a request after the reply, or an expired mark is refused `403`, and past the bound a denial goes out unmarked and still refused. Removing the client allowlist, the trust-domain check or the abandonment, writing the tag to `raw_value` alone, answering after the first message, or accepting the map form each makes its test fail, as does each of eight mutations of the denial mark (no mark, no pass-through, no status binding, duplicates accepted, no expiry, no bound, the pass-through not remembered, a request accepted after the reply). The `deployment` module binds the ports to a deployment: gate 2 verifies the presented token with `tatarus-token-service`'s resource-server verifier against the Token Service's published working certificates, bound to the peer's SPIFFE ID, pod and certificate thumbprint (a credential minted for another pod or another certificate, or a string that is not a token, is refused `401` with nothing waiting); gate 2 asks the revocation `Replica` for the workload, instance, transaction, user, logical-agent and backend selectors (a killed workload is refused `401` once the replica has the kill and a later heartbeat); gate 3 reserves a slot in a per-route sliding minute from the Registry route's `rate_per_minute` (the next call at the rate is refused `429` while the first still waits). Binding a constant instead of the peer thumbprint, asking with no selectors or without the workload selector, and ignoring the route rate each make a test fail. The `tatarus-extproc-server serve` binary builds this deployment from files and serves nothing until each has verified. It refuses trust roots that are not the pinned document (before any version guard is opened), roots of another trust domain, a Registry older than one the node accepted, an empty working-certificate set, an audit key that group or others can read or that has a second name, a path that names a pipe or device (refused without waiting on it), a chain that claims hardware custody for a key read from a file, and a chain that certifies the key for another workload or pod than the node's own certificate names, which every write-ahead log replica would refuse. Until the revocation feed has verified a heartbeat for the replica's head, every call is refused: the feed applies a kill as the authority commits it, an authority that refuses the node voids the proof the replica held, and an unreachable one lets the held proof age through the freshness ladder. Over the wire the binary answers a configured Envoy identity whose certificate names its pod, answers another workload `PERMISSION_DENIED`, and turns away an Envoy certificate that names no pod at TLS. `SIGHUP` reloads the trust roots, Registry and working certificates as one unit, the audit key and the workload identity, which stays pinned to the SPIFFE ID it started with; a reload that fails keeps what is in use. Removing any of these start-up or reload checks, the proof void, the pod requirement, the node identity check or the identity pin makes a test fail.
+**Shows.** `check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide` across bad token, revoked caller, rate/budget refusal, CEL refusal and stale-freshness scenarios. `tatarus-extproc-server` serves `envoy.service.auth.v3.Authorization/Check` as gRPC over mutual TLS (`hyper` HTTP/2 through `tatarus-net`, hand-written `prost` messages for the Envoy v3 types): the caller is read from the leaf certificate Envoy forwards (one workload SPIFFE ID in the configured trust domain, pod from the DNS SAN, `cnf` thumbprint of the DER), the route from the filter's `tatarus.route` context extension, the token from the `authorization` header; a call admitted at gate 3 is kept on its own thread under a 128-bit random single-use tag that `Check` returns as a request header with the untrusted-header removals, and a call whose `ext_proc` stream never comes is abandoned after the configured wait with its reservation handed back. A missing credential, an unnamed route, a certificate from another trust domain and a client that is not one of the configured Envoy identities are refused with nothing left waiting. `Check` writes the tag and a refusal's headers (such as `Retry-After`) to the string `value` Envoy's `ext_authz` client copies, not to `raw_value`, and reads the unary stream to its end before admitting: a second message, or a stream that ends inside one, admits nothing. `Check` reads the request's headers in Envoy's raw form only (`encode_raw_headers: true`) and refuses `403 policy_error` a request whose headers come as a map, the form that joins a repeated header into one value. Header values are bytes to this server: a credential that is not UTF-8 is refused `401` at `Check` (reason `invalid_token`, the reply carrying the status alone since a `Check` has no request id) with nothing waiting, and such a value in a header the server does not read reaches the ports as the caller sent it and errors no stream. A denial keeps the status `Check` chose: Envoy sends the denial's local reply through the `ext_proc` filter as a stream whose first message is the response, so `Check` marks each denial with a single-use 128-bit tag (`x-tatarus-denial`) bound to its status, kept for the pending lifetime in a table bounded at sixteen per worker; that stream passes the reply and its body unchanged, the mark removed. A response-first stream with no mark, a mark nobody issued, a mark already used, a mark on another status, the mark twice, a request after the reply, or an expired mark is refused `403`, and past the bound a denial goes out unmarked and still refused. Removing the client allowlist, the trust-domain check or the abandonment, writing the tag to `raw_value` alone, answering after the first message, or accepting the map form each makes its test fail, as does each of eight mutations of the denial mark (no mark, no pass-through, no status binding, duplicates accepted, no expiry, no bound, the pass-through not remembered, a request accepted after the reply). The `deployment` module binds the ports to a deployment: gate 2 verifies the presented token with `tatarus-token-service`'s resource-server verifier against the Token Service's published working certificates, bound to the peer's SPIFFE ID, pod and certificate thumbprint (a credential minted for another pod or another certificate, or a string that is not a token, is refused `401` with nothing waiting); gate 2 asks the revocation `Replica` for the workload, instance, transaction, user, logical-agent and backend selectors (a killed workload is refused `401` once the replica has the kill and a later heartbeat); gate 3 reserves a slot in a per-route sliding minute from the Registry route's `rate_per_minute` (the next call at the rate is refused `429` while the first still waits). Binding a constant instead of the peer thumbprint, asking with no selectors or without the workload selector, and ignoring the route rate each make a test fail. The `tatarus-extproc-server serve` binary builds this deployment from files and serves nothing until each has verified. It refuses trust roots that are not the pinned document (before any version guard is opened), roots of another trust domain, a Registry older than one the node accepted, an empty working-certificate set, an audit key that group or others can read or that has a second name, a path that names a pipe or device (refused without waiting on it), a chain that claims hardware custody for a key read from a file, and a chain that certifies the key for another workload or pod than the node's own certificate names, which every write-ahead log replica would refuse. Until the revocation feed has verified a heartbeat for the replica's head, every call is refused: the feed applies a kill as the authority commits it, an authority that refuses the node voids the proof the replica held, and an unreachable one lets the held proof age through the freshness ladder. Over the wire the binary answers a configured Envoy identity whose certificate names its pod, answers another workload `PERMISSION_DENIED`, and turns away an Envoy certificate that names no pod at TLS. `SIGHUP` reloads the trust roots, Registry and working certificates as one unit, the audit key and the workload identity, which stays pinned to the SPIFFE ID it started with; a reload that fails keeps what is in use. Removing any of these start-up or reload checks, the proof void, the pod requirement, the node identity check or the identity pin makes a test fail.
 
 **Does not show.** A live Envoy consulting the server over the network, CEL route rules (the deployment passes a route the Registry names), a Token Service client (`NoExchange` refuses every call that reaches the exchange), a policy bundle changed while the binary runs (it takes effect at the next start, because replacing the Engine would discard its in-memory budget ledger), and a write-ahead log replica reached by the binary (its test makes no call that reaches the dispatch intent). The release harness has shown Envoy 1.40.2 sending an `ext_authz` denial through `ext_proc` this way; the fix has not yet run in it.
 
@@ -269,6 +269,8 @@ Tests:
 - `tatarus-extproc-server::inputs::an_authority_that_refuses_the_gateway_voids_the_proof_it_held`
 - `tatarus-extproc-server::inputs::an_unreachable_authority_lets_the_held_proof_age`
 - `tatarus-extproc-server::server_path::a_check_with_its_headers_as_a_map_is_refused`
+- `tatarus-extproc-server::server_path::a_credential_that_is_not_utf_8_is_refused_at_check_and_leaves_nothing_waiting`
+- `tatarus-extproc-server::server_path::a_header_value_that_is_not_utf_8_crosses_as_bytes_and_errors_no_stream`
 - `tatarus-extproc-server::server_path::a_check_denial_reaches_the_caller_with_its_own_status`
 - `tatarus-extproc-server::server_path::a_response_with_no_request_and_no_live_denial_mark_is_refused`
 - `tatarus-extproc-server::server_path::a_denial_mark_expires_with_the_pending_lifetime`
@@ -1090,6 +1092,32 @@ Tests:
 - `tatarus-edge-auth::suite::review::r1_a_proof_the_lost_store_could_have_seen_is_refused_after_a_rebuild`
 - `tatarus-edge-auth::suite::review::r2_one_client_cannot_exhaust_the_replay_store`
 
+### IDN-048: A backend accepts only a delegation token issued for its own audience
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The first-party connector (`tatarus-connector`) is an OAuth resource server pinned to its own resource URI from the entry catalog. A credential the Token Service minted for the connector, exchanged at the forwarding gateway and presented by that gateway, is accepted and the record is read. The agent's own root, whose audience is the agent, is refused by the connector with `invalid_token`, as is a request without any bearer (`unauthenticated`), and nothing reaches the backend. A credential the agent exchanged itself, with the connector as audience and its own certificate as `cnf`, is refused on the agent's connection: only a forwarding gateway named in the entry catalog may present a credential, and the gateway set is replaced together with the roots and working certificates on reload, while credentials spent before the reload stay spent.
+
+**Does not show.** A token minted for another backend in the same catalog: the fixture catalog holds one backend. The connector running as the deployed service on a path with Envoy in front: the tests call the handler in process and over a loopback listener.
+
+Tests:
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+- `tatarus-connector::connector_path::the_read_returns_the_record_to_the_gateway_with_a_read_credential`
+- `tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused`
+- `tatarus-connector::connector_path::a_trust_reload_changes_the_gateway_set_and_keeps_spent_credentials`
+
+### IDN-049: Enforcement-point mutual TLS plus an audience-bound token proves the call passed a gateway
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** Over a real mutual-TLS listener the connector accepts the gateway's workload certificate and the credential bound to it, and reads the record. The agent, with a valid certificate in the same trust domain, completes the handshake and is refused when it presents the gateway's credential, because `cnf` names the gateway's certificate thumbprint. A workload of another trust domain does not complete the handshake. The connector adds no gateway marker and reads none: the two conditions are the whole check.
+
+**Does not show.** The claim that these two conditions are sufficient is a design claim; the tests show the connector enforces exactly them and nothing else. A deployed network in which the backend is reachable only from the connector is not shown.
+
+Tests:
+- `tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential`
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+
 ### IDN-099: TatarusGate is an OAuth 2.1 resource server for every MCP endpoint it exposes
 
 Partial; security-critical; components at level primitives.
@@ -1455,7 +1483,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** `cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a DPoP key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and bytes. A payload with no `cnf`, with both methods, with neither, with a padded value or with 31 bytes is refused. The Phase 0 corpus's `x5t#S256` is the SHA-256 of its peer certificate's DER.
+**Shows.** `cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a DPoP key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and bytes. A payload with no `cnf`, with both methods, with neither, with a padded value or with 31 bytes is refused. The Phase 0 corpus's `x5t#S256` is the SHA-256 of its peer certificate's DER. The first-party connector proves the `cnf` thumbprint against the live mutual-TLS peer: the gateway's credential presented by the agent, or by the gateway in another pod, is refused.
 
 **Does not show.** That the presenter must prove the key: comparing `cnf` with the connection's certificate or with the DPoP proof is gate 2's, which is not wired to `verify` yet.
 
@@ -1464,6 +1492,8 @@ Tests:
 - `tatarus-token::token_profile::absent_claims_are_left_out_and_the_rest_round_trip`
 - `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
 - `tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration`
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+- `tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential`
 
 ### DEL-029: Tokens also carry the standard claims iss, iat, exp and jti
 
@@ -1489,6 +1519,19 @@ Tests:
 - `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
 - `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
 - `tatarus-token::token_profile::claims_outside_the_platforms_bounds_are_refused_even_when_signed`
+
+### DEL-037: A token cannot be replayed on another tenant's route; exchange only for assigned namespaces
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** At the connector a credential is good for one audience and one key: presented by the agent, or by the gateway's identity in another pod with another certificate, it is refused, and so is a credential the agent exchanged for itself without the gateway. The connector also spends each credential once per body: the gateway's one retry with the same bytes is answered with the same note and no second write, and the same credential on other bytes is refused as `invalid_token` with nothing written.
+
+**Does not show.** Exchange by an enforcement point for a namespace not assigned to it: that rule is the Token Service's and is covered under its own tests.
+
+Tests:
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+- `tatarus-connector::connector_path::the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_write`
+- `tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused`
 
 ### DEL-038: The Token Service refuses any exchange that breaks an exchange rule
 
@@ -1754,7 +1797,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** When the requested audience is not the parent's, the parent's scope plays no part: the oracle property mints exactly when the request is within the ceiling and the policy maximum at the requested audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the partner hook, where the tree's ceiling lacks it. Scope is never copied from the parent: a request with no scope is refused (`MalformedScope`). A scope is compared only with scopes held at the same audience: the ceiling and the policy maximum there, and the scope an earlier token of the lineage held there, never a token's scope at another audience.
+**Shows.** When the requested audience is not the parent's, the parent's scope plays no part: the oracle property mints exactly when the request is within the ceiling and the policy maximum at the requested audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the partner hook, where the tree's ceiling lacks it. Scope is never copied from the parent: a request with no scope is refused (`MalformedScope`). A scope is compared only with scopes held at the same audience: the ceiling and the policy maximum there, and the scope an earlier token of the lineage held there, never a token's scope at another audience. The first-party connector requires the tool's scope (`records:read` for the read, `records:write` for the write) under its own audience, and refuses a credential that carries only the other scope with `insufficient_scope` before the backend is touched.
 
 **Does not show.** The typed grants that rule 12 checks narrowing on (DEL-071). The comparison here is between scope names at one audience.
 
@@ -1762,6 +1805,7 @@ Tests:
 - `tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound`
 - `tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience`
 - `tatarus-token::exchange_rules::scope_must_be_asked_for_and_well_formed`
+- `tatarus-connector::connector_path::a_credential_without_the_tools_scope_is_refused_with_insufficient_scope`
 
 ### DEL-073: A tree may make 200 calls by default
 

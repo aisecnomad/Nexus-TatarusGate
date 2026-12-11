@@ -210,7 +210,7 @@ named component on `main`.
 
 Each crate is implemented against its specification/ADR contract and reviewed
 with adversarial negative tests; unfixed findings remain recorded in
-[known limits](known-limits.md). The workspace contains **39
+[known limits](known-limits.md). The workspace contains **40
 Rust crates** under `crates/` (grouped below; 38 at `main@202b2b2`), plus the Go stdlib off-path
 reconciler under `controller/` and the Python reference gateway under
 `reference/`:
@@ -223,9 +223,9 @@ reconciler under `controller/` and the Python reference gateway under
 | **Phase 2 policy, Envoy, egress, adapters & global revocation (`9`)** | `tatarus-engine`, `tatarus-pap`, `tatarus-pep`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global` | [Phase 2](../phase-2.md) |
 | **Phase 3a / 3b kernels (`2`)** | `tatarus-approval` (WebAuthn/lanes/rotas kernel), `tatarus-inspection` (deterministic zones, spotlighting, PII/secrets/injection/MNPI scanners, risk router, streaming hold-back) | [Roadmap](../roadmap.md) |
 
-| **Release 1a path assembly (`2`)** | `tatarus-extproc` (the Envoy `ext_proc` request path with its dispatch intent on the signed Receipt WAL), `tatarus-extproc-server` (Envoy's `ext_authz` and `ext_proc` services as gRPC over mutual TLS, one call thread from `Check` to the end of its stream, behind a `Gateway`; its `deployment` module binds the ports to the signed Registry, Token Service verifier, revocation replica, route rate limiter, decision Engine and WAL recorder, with the Token Service client failing closed until R1a-4; a library, the binary is the next increment) | [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md), [release contract](../release-contract.md) |
+| **Release 1a path assembly (`3`)** | `tatarus-extproc` (the Envoy `ext_proc` request path with its dispatch intent on the signed Receipt WAL), `tatarus-extproc-server` (Envoy's `ext_authz` and `ext_proc` services as gRPC over mutual TLS, one call thread from `Check` to the end of its stream, behind a `Gateway`; its `deployment` module binds the ports to the signed Registry, Token Service verifier, revocation replica, route rate limiter, decision Engine and WAL recorder, with the Token Service client failing closed until R1a-4; a library, the binary is the next increment), `tatarus-connector` (the first-party connector: an OAuth resource server behind mutual TLS with one read and one reversible write, the backend credential held by it alone, and a `serve`/`backend` binary) | [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md), [release contract](../release-contract.md) |
 
-*(Count check: `11 + 4 + 12 + 9 + 2 + 2 = 40` crates matching `crates/*` in `Cargo.toml`.)*
+*(Count check: `11 + 4 + 12 + 9 + 2 + 3 = 41` crates matching `crates/*` in `Cargo.toml`.)*
 
 ## What is not built yet
 
