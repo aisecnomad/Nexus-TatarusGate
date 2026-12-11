@@ -32,21 +32,20 @@ fn the_envoy_lists_match_the_shared_contract() {
 #[test]
 fn separator_and_cgi_spellings_from_the_contract_are_stripped() {
     let policy = policy();
-    for spelling in &policy.untrusted_spellings {
+    for (index, spelling) in policy.untrusted_spellings.iter().enumerate() {
         let mut mutation = HeaderMutation::default();
         mutation.strip_untrusted_prefixes(&[spelling.as_str()]);
-        assert_eq!(
-            mutation.remove_headers,
-            vec![spelling.to_ascii_lowercase()],
-            "{spelling} must be stripped under the spelling the request used"
+        assert!(
+            mutation.remove_headers == [spelling.to_ascii_lowercase()],
+            "untrusted header case {index} must remove the exact request spelling"
         );
     }
-    for spelling in &policy.trusted_spellings {
+    for (index, spelling) in policy.trusted_spellings.iter().enumerate() {
         let mut mutation = HeaderMutation::default();
         mutation.strip_untrusted_prefixes(&[spelling.as_str()]);
         assert!(
             mutation.remove_headers.is_empty(),
-            "{spelling} is not an identity header"
+            "trusted header case {index} must be preserved"
         );
     }
 }

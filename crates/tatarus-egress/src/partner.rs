@@ -369,7 +369,7 @@ impl PartnerMessageVerifier {
     ///
     /// `replay_capacity` is the number of live entries one partner may hold.
     /// Other partners have the same quota of their own, up to
-    /// [`MAX_REPLAY_PARTNERS`] distinct partners, so one partner cannot fill
+    /// `MAX_REPLAY_PARTNERS` distinct partners, so one partner cannot fill
     /// a shared cache and fail the others closed (`TG-AUD-058`, `F104-6`).
     /// Call [`Self::with_max_entries_per_partner`] to configure a tighter quota.
     #[must_use]
