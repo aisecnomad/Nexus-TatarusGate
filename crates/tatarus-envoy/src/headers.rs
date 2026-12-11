@@ -98,10 +98,16 @@ fn fold_header_name(name: &str) -> String {
     unprefixed.to_owned()
 }
 
-/// Whether `name`, in any spelling [`fold_header_name`] folds, is
+/// Whether `name`, in any spelling the stripping rules fold, is
 /// `Authorization` or `Proxy-Authorization`, with or without separators
-/// (`Authoriza_tion`).
-fn is_authorization_alias(name: &str) -> bool {
+/// (`Authoriza_tion`) or a CGI `HTTP_` prefix.
+///
+/// An adapter that is shown the headers of a request after Envoy was told
+/// to strip the caller's credential uses this to see whether one survived:
+/// it is the same test the header mutation applies, so the two cannot
+/// disagree about what counts as the credential.
+#[must_use]
+pub fn is_authorization_alias(name: &str) -> bool {
     let compact = fold_header_name(name).replace('-', "");
     compact == "authorization" || compact == "proxyauthorization"
 }
@@ -490,6 +496,36 @@ mod tests {
                 hm.remove_headers.is_empty(),
                 "`{kept}` is not an untrusted header and must pass"
             );
+        }
+    }
+
+    #[test]
+    fn the_credential_is_recognised_in_every_spelling_and_nothing_else_is() {
+        for name in [
+            "authorization",
+            "Authorization",
+            "AUTHORIZATION",
+            "proxy-authorization",
+            "Proxy-Authorization",
+            "Authoriza_tion",
+            "Proxy_Authorization",
+            "HTTP_AUTHORIZATION",
+            "HTTP_PROXY_AUTHORIZATION",
+            ".authorization",
+            "authorization--",
+        ] {
+            assert!(is_authorization_alias(name), "{name}");
+        }
+        for name in [
+            "",
+            "authorize",
+            "x-authorization-hint",
+            "authorization-extra",
+            "www-authenticate",
+            "x-tatarus-subject",
+            ":path",
+        ] {
+            assert!(!is_authorization_alias(name), "{name}");
         }
     }
 

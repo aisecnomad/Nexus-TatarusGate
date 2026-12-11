@@ -353,6 +353,9 @@ pub enum LoadError {
     /// The bundle is a standalone team bundle, not a platform bundle.
     #[error("policy bundle: a platform bundle is required, with the floor and every team")]
     NotPlatformBundle,
+    /// A valid signature cannot select a different floor for this pilot.
+    #[error("policy bundle: expected the exact Release 1a platform floor")]
+    ReleaseFloorMismatch,
     /// The bundle uses annotation semantics this Engine does not implement.
     #[error("policy bundle: annotation semantics {found} is not {ANNOTATION_SEMANTICS}")]
     AnnotationSemantics {
@@ -601,7 +604,7 @@ fn load_trust(
         return Err(LoadError::NoWorkingCertificates);
     }
     Ok(TrustState {
-        registry,
+        registry: Arc::new(registry),
         roots,
         working_certificates,
     })
@@ -636,6 +639,11 @@ fn build_policy_store(
     else {
         return Err(LoadError::NotPlatformBundle);
     };
+    // Verify the signature first. Check exact source bytes before the
+    // rollback guard or persisted floor can advance, including on first boot.
+    if floor_cedar.as_bytes() != tatarus_policy::RELEASE_1A_FLOOR.as_bytes() {
+        return Err(LoadError::ReleaseFloorMismatch);
+    }
     if document.policy_schema != schema.text() {
         return Err(LoadError::SchemaMismatch {
             registry_version: trust.registry.version(),

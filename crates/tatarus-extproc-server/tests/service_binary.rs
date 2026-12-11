@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::deployment::{World, domain, egress_thumbprint, issuer, token_service_id};
+use common::deployment::{World, domain, issuer, token_service_id};
 use common::envoy::{check_request, check_request_as_map, connect, envoy};
 use common::{DOMAIN, engine, spiffe};
 use rustix::process::{Pid, Signal, kill_process};
@@ -180,7 +180,7 @@ impl Files {
             .args(["--envoy", envoy().as_str()])
             .args(["--issuer", issuer().as_str()])
             .args(["--token-service", token_service_id().as_str()])
-            .args(["--egress-thumbprint", &egress_thumbprint().to_hex()])
+            .args(["--token-service-address", NOWHERE])
             .arg("--trust-roots")
             .arg(self.path("trust-roots.json"))
             .args([
@@ -520,6 +520,33 @@ fn the_binary_refuses_an_audit_key_certified_for_another_workload() {
         "{said}"
     );
     assert!(!said.contains("serving on"), "{said}");
+}
+
+#[test]
+fn the_binary_refuses_a_message_timeout_that_leaves_no_room_for_the_exchange() {
+    let files = Files::new();
+    // The intent may take 1000 ms and the exchange 1000 ms more, with the
+    // port's 100 ms of grace: Envoy's 2000 ms would end calls still being
+    // answered.
+    let mut command = files.serve(NOWHERE);
+    command.args(["--exchange-deadline-ms", "1000"]);
+    let (succeeded, said) = Running::start(command).exit();
+    assert!(!succeeded, "{said}");
+    assert!(
+        said.contains("--message-timeout-ms must be longer"),
+        "{said}"
+    );
+    assert!(!said.contains("serving on"), "{said}");
+
+    let mut command = files.serve(NOWHERE);
+    command.args(["--exchange-deadline-ms", "0"]);
+    let (succeeded, said) = Running::start(command).exit();
+    assert!(!succeeded, "{said}");
+    assert!(
+        said.contains("--exchange-deadline-ms must be above zero"),
+        "{said}"
+    );
+    assert!(files.state_files().is_empty(), "{:?}", files.state_files());
 }
 
 #[test]

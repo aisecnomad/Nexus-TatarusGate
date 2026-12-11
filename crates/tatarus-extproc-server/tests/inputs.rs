@@ -112,6 +112,17 @@ impl Disk {
 }
 
 #[test]
+fn two_valid_signatures_cannot_substitute_a_different_release_floor() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let other = tatarus_policy::RELEASE_1A_FLOOR.replace("gateway-mode-only", "different-rule");
+    let bundle = world.bundle_with_floor(&world.schema_of(&file), 1, &other);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+    assert!(matches!(disk.open(), Err(LoadError::ReleaseFloorMismatch)));
+    assert!(!disk.state_files().contains(&POLICY_VERSION_FILE.to_owned()));
+}
+
+#[test]
 fn the_signed_state_loads_from_files_and_the_guards_record_it() {
     let world = World::new();
     let file = world.registry_file_at(1);
