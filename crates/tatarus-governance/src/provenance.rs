@@ -28,6 +28,7 @@ pub enum BuildLevel {
 }
 
 /// Security policy for one specific builder and source release.
+#[derive(Clone, PartialEq, Eq)]
 pub struct BuilderPin {
     /// Namespace allowed to use this builder pin.
     pub tenant: Namespace,

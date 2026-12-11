@@ -169,7 +169,7 @@ impl PostgresAdmission {
         };
         Ok(AdmissionState {
             held,
-            promotions_open: get::<bool>(row, 4)? && !frozen,
+            promotions_open: last_seen.is_some() && get::<bool>(row, 4)? && !frozen,
         })
     }
 }
@@ -311,7 +311,7 @@ async fn write_report(
     now: UnixMillis,
 ) -> Result<AppliedReport, LedgerError> {
     const STATE: &str =
-        "SELECT scanner, mode, generation, backend_count, last_sequence, last_seen, frozen, complete_generation
+        "SELECT scanner, mode, generation, backend_count, last_sequence, last_seen, frozen
         FROM tatarus_discovery.scope WHERE tenant = $1 AND scope = $2 FOR UPDATE";
     let tenant = view.tenant.as_str();
     let scope = view.scope.as_str();
@@ -346,6 +346,8 @@ async fn write_report(
         last_time: get::<Option<i64>>(&row, 5)?.map(UnixMillis),
         issued: decode_holds(&holds, view.tenant, &report.scanner, now)?,
     };
+    // Only the latest accepted scan can authorize promotion. A setup error,
+    // stale mesh or wrong inventory must not inherit a prior clean result.
     let complete = mode == Mode::Enforce
         && matches!(report.report.exit_code, 0 | 2)
         && report.report.inventory_generation == generation
@@ -353,7 +355,7 @@ async fn write_report(
     let complete_generation = if complete {
         Some(i64::try_from(generation).map_err(|_| EvidenceError::Scope)?)
     } else {
-        get::<Option<i64>>(&row, 7)?
+        None
     };
     let response = state.apply(report, view, mode, now)?;
     let sequence = i64::try_from(state.last_sequence).map_err(|_| EvidenceError::Format)?;
