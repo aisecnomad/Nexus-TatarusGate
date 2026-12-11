@@ -17,9 +17,10 @@
 //!   for input that a tool server makes, so a tool server never issued one
 //!   that a client could return.
 //! - Modern `_meta`: the protocol version, empty client capabilities, the
-//!   gateway as client, and the client's validated trace keys. Nothing else
-//!   from the client's `_meta` is sent, and `_meta.tatarus` never is: the
-//!   approval ticket is for the gateway.
+//!   gateway as client, and the client's validated `traceparent`. `baggage`
+//!   and `tracestate` are not sent, to an internal tool server or an external
+//!   one. Nothing else from the client's `_meta` is sent, and `_meta.tatarus`
+//!   never is: the approval ticket is for the gateway.
 //!
 //! The headers are rebuilt too. The tool server gets the protocol version,
 //! the session it issued to the gateway, `Mcp-Method` and `Mcp-Name`, the
@@ -221,7 +222,6 @@ fn modern_meta(
     revision: Revision,
     gateway: &Implementation,
     trace: Option<&crate::meta::TraceContext>,
-    include_baggage: bool,
 ) -> Object {
     let mut meta = object([
         (KEY_PROTOCOL_VERSION, text(revision.as_str())),
@@ -229,7 +229,7 @@ fn modern_meta(
         (KEY_CLIENT_INFO, gateway.to_value()),
     ]);
     if let Some(trace) = trace {
-        trace.write_into(&mut meta, include_baggage);
+        trace.write_into(&mut meta);
     }
     meta
 }
@@ -324,12 +324,7 @@ pub fn forward_tools_list(
         put(
             &mut params,
             "_meta",
-            Value::Object(modern_meta(
-                request.revision(),
-                upstream.gateway,
-                trace,
-                !upstream.external_destination,
-            )),
+            Value::Object(modern_meta(request.revision(), upstream.gateway, trace)),
         );
         add_modern_headers(&mut headers, Method::ToolsList, None)?;
     }
@@ -361,12 +356,7 @@ pub fn forward_tools_call(
         put(
             &mut params,
             "_meta",
-            Value::Object(modern_meta(
-                call.revision(),
-                upstream.gateway,
-                trace,
-                !upstream.external_destination,
-            )),
+            Value::Object(modern_meta(call.revision(), upstream.gateway, trace)),
         );
         add_modern_headers(&mut headers, Method::ToolsCall, Some(call.name().as_str()))?;
         for (name, value) in &verified.mirrored {
@@ -425,7 +415,8 @@ mod tests {
             .expect("verified");
         let gw = Implementation::new("tatarus-gate", "0.1.0").expect("gw");
 
-        // Internal upstream retains validated baggage and tracestate.
+        // An internal tool server gets `traceparent` only. Client baggage and
+        // tracestate stay at the gateway (`TG-AUD-103`).
         let internal = Upstream::new(Revision::V2026_07_28, None, &gw);
         assert!(!internal.is_external_destination());
         let fwd_in = forward_tools_call(&verified, &internal).expect("forward internal");
@@ -434,13 +425,11 @@ mod tests {
             .get("params")
             .and_then(|p| p.get("_meta"))
             .expect("_meta");
+        assert!(in_meta.get("baggage").is_none());
+        assert!(in_meta.get("tracestate").is_none());
         assert_eq!(
-            in_meta.get("baggage").and_then(Value::as_str),
-            Some("tenant=finance,clearance=high")
-        );
-        assert_eq!(
-            in_meta.get("tracestate").and_then(Value::as_str),
-            Some("vendor=ok")
+            in_meta.get("traceparent").and_then(Value::as_str),
+            Some("00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01")
         );
 
         // External / third-party SaaS upstream strips both W3C baggage and tracestate while keeping traceparent (`OBS-126`, `NTG-SWARM-030`).

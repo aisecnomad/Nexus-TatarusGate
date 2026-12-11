@@ -91,22 +91,29 @@
 
 pub mod domains;
 pub mod fast_path;
+pub mod media;
 pub mod normalize;
 pub mod router;
 pub mod spotlight;
 pub mod streaming;
+pub mod surveillance;
 pub mod zones;
 
 pub use domains::{
     BarrierSide, BarrierViolation, ComplianceList, ComplianceListError, ComplianceMatchOutcome,
     DataClass, DomainMatrix, DomainViolation, IsolationTier, ProcessingDomain, ProviderClass,
-    RetentionPolicy, SurveillanceAlert, check_information_barrier,
+    RetentionPolicy, check_information_barrier,
 };
 pub use fast_path::{
     CachedWindowVerdict, CloudGuardrailConfig, CloudGuardrailProvider, DEFAULT_CACHE_MAX_ENTRIES,
     DEFAULT_CACHE_TTL, DetectorPin, FastPathError, FastPathInput, FastPathResult, Finding,
     FindingCategory, GuardrailExtension, InspectionAction, MAX_SCORE_BPS, WindowCache,
     WindowCacheKey, iban_mod97_valid, luhn_valid, screen_fast_path,
+};
+pub use media::{
+    Conversion, ConversionRequest, ConversionUnavailable, ConversionWorker, ExtractedMedia,
+    MediaError, MediaFormat, MediaInput, MediaInspection, MediaInspector, MediaPayload,
+    ProcessWorker,
 };
 pub use normalize::{
     DEFAULT_MAX_WINDOWS, DEFAULT_OVERLAP_BYTES, DEFAULT_WINDOW_BYTES, MAX_NORMALIZE_BYTES,
@@ -135,6 +142,7 @@ pub use streaming::{
     STREAM_SCAN_WORK_PER_INPUT_BYTE, StreamAction, StreamFilter, StreamFilterConfig,
     StreamFindingKind, ToolCallDeltaBuffer, ToolDeltaError, scan_whole_tool_result,
 };
+pub use surveillance::{SurveillanceAlert, SurveillanceError, SurveillanceStore, WatchList};
 pub use zones::{
     ArgZoneIndex, ArgZoneResolution, BlockAttribution, BlockOrigin, BlockProvenanceTracker,
     DEFAULT_MAX_INDEXED_IDENTIFIERS, DEFAULT_MAX_TRACKED_BLOCKS, InputMethod,

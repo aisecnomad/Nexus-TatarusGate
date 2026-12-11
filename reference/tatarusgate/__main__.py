@@ -59,7 +59,7 @@ def main():
             )
         receipts.add_argument("--public-key", type=Path, help="trusted Ed25519 audit public key")
         receipts.add_argument("--head", required=name == "policy-shadow",
-                              help="require this independently retained terminal digest")
+                              help="independently retained terminal digest; required for export unless --allow-unanchored")
     args = parser.parse_args()
     root = args.state
     node = root / "node"
@@ -107,12 +107,15 @@ def main():
                 raise ValueError("expected an Ed25519 audit key")
             anchor_arg = None if getattr(args, "allow_unanchored", False) else (node / evidence.ANCHOR_FILENAME)
             if args.command == "export":
+                if args.head is None and not args.allow_unanchored:
+                    raise ValueError("export requires --head, an out-of-band receipt head")
                 evidence.export_verified(
                     node / "evidence.db",
                     key,
                     sys.stdout.buffer,
                     expected_head=args.head,
                     anchor_path=anchor_arg,
+                    allow_unanchored=args.allow_unanchored and args.head is None,
                 )
                 return 0
             if args.command == "policy-shadow":

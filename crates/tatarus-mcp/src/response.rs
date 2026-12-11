@@ -653,6 +653,14 @@ mod tests {
             read(SSE, "event: ping\ndata:\n\n").unwrap_err(),
             ResponseError::NotAnObject
         );
+        // An empty `event:` is the default message type (WHATWG), not a
+        // refusal (`TG-AUD-104`).
+        assert!(matches!(
+            read(SSE, &format!("event:\ndata: {RESULT}\n\n"))
+                .unwrap()
+                .response(),
+            JsonRpcResponse::Result(_)
+        ));
     }
 
     #[test]
