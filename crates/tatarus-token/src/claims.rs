@@ -134,7 +134,8 @@ pub struct DelegationClaims {
     /// asks for on a user's behalf; every exchanged token has one.
     pub act: Option<ActorChain>,
     /// `approval`: the digest H an approver signed, on a token minted for an
-    /// approved call. This crate never sets it yet.
+    /// approved call. The exchange copies it from `ExchangeContext::approval`,
+    /// which the Token Service sets only for an approval it verified itself.
     pub approval: Option<Sha256Digest>,
 }
 

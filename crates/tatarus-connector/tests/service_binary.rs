@@ -1,0 +1,71 @@
+//! The service refuses, at start, the configurations that would expose the
+//! backend credential or leave the connector unable to reach the backend.
+
+#![cfg(test)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+const CREDENTIAL: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn backend_command(credential: &Path, socket: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tatarus-connector"));
+    command
+        .arg("backend")
+        .arg("--socket")
+        .arg(socket)
+        .arg("--credential")
+        .arg(credential);
+    command
+}
+
+fn stderr_of(output: std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn a_credential_file_others_can_read_is_refused_before_anything_is_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = dir.path().join("credential");
+    fs::write(&credential, CREDENTIAL).unwrap();
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o644)).unwrap();
+    let socket = dir.path().join("backend.sock");
+
+    let output = backend_command(&credential, &socket).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = stderr_of(output);
+    assert!(stderr.contains("mode 644"), "{stderr}");
+    assert!(stderr.contains("rotated"), "{stderr}");
+    assert!(!stderr.contains(CREDENTIAL), "the credential is not echoed");
+    assert!(!socket.exists(), "nothing was bound");
+
+    // Group-readable is refused too.
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o640)).unwrap();
+    let output = backend_command(&credential, &socket).output().unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(output).contains("mode 640"));
+}
+
+#[test]
+fn a_connector_under_another_user_needs_a_shared_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = dir.path().join("credential");
+    fs::write(&credential, CREDENTIAL).unwrap();
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let socket = dir.path().join("backend.sock");
+
+    // Some user that is not this one.
+    let other_uid = u32::MAX - 2;
+    let output = backend_command(&credential, &socket)
+        .arg("--connector-uid")
+        .arg(other_uid.to_string())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = stderr_of(output);
+    assert!(stderr.contains("--socket-group"), "{stderr}");
+    assert!(!socket.exists(), "nothing was bound");
+}
