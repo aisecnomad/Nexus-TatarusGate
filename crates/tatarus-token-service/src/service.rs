@@ -28,7 +28,7 @@ use tatarus_core::limits::delegation::{
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::{
     BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
-    SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
+    SpiffeId, Subject, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
@@ -1712,16 +1712,15 @@ impl TokenService {
             });
         }
 
-        // Rule 11 (`tatarus_token::exchange`, `DEL-069`): a scope the entry file marks
-        // destructive at a backend is held only by a token that carries an approval, and no
-        // token minted through this service carries one yet. A root is signed here without the
-        // exchange rules, so the rule is applied here too: a destructive scope cannot enter a
-        // tree at its root with no approval and leave as a token no exchange would mint.
+        // A root carries no approval and bypasses the exchange rules. Apply rule 11 here too:
+        // neither a destructive scope nor a target whose taint cannot be read may gain
+        // authority through this entry point when the same exchange would require approval.
         if let Some(backend) = self.catalog.backend_by_name(&req.target_backend)
-            && req
-                .requested_scopes
-                .iter()
-                .any(|scope| backend.destructive_scopes.contains(scope))
+            && (backend.external_sink
+                || req
+                    .requested_scopes
+                    .iter()
+                    .any(|scope| backend.destructive_scopes.contains(scope)))
         {
             return Err(MintError::CoreMint(CoreMintError::Refused(
                 ExchangeError::ApprovalRequired,
@@ -2159,20 +2158,21 @@ impl TokenService {
             proof: actor_proof,
         };
         // Rule 11 is the exchange's: a scope in this set is minted only to a token that carries
-        // an approval (`DEL-069`). The set is what the entry file marks destructive at the
-        // backend; an agent target marks none.
-        let destructive = self
-            .catalog
-            .backend_by_name(&req.target_backend)
+        // an approval (`DEL-069`), and so is any scope toward an external sink while the tree's
+        // taint is not known (`DEL-068`). Both are what the entry file marks at the backend; an
+        // agent target marks neither.
+        let target_backend = self.catalog.backend_by_name(&req.target_backend);
+        let destructive = target_backend
             .map(|backend| backend.destructive_scopes.clone())
             .unwrap_or_default();
+        let external_sink = target_backend.is_some_and(|backend| backend.external_sink);
         let core_target = CoreTarget {
             resource: target_uri.clone(),
             kind: callee_kind,
             policy_max,
             destructive,
             high_assurance: effective_high_assurance,
-            external_sink: false,
+            external_sink,
         };
         // F118-1: an exchange that names an operation is for a high-impact call, so it is
         // held to the dispatch intent on record for that operation: field by field as
@@ -2285,7 +2285,12 @@ impl TokenService {
             caller: &core_caller,
             audience_identity: audience_spiffe.as_ref(),
             target: Some(&core_target),
-            taint: TaintView::Known(TaintFlags::default()),
+            // The service reads no taint record for the tree: there is none to read, and a
+            // missing record counts as fully tainted (`DEL-068`, `ExchangeContext::taint`).
+            // Saying `Known(clean)` here would tell the exchange something the service does not
+            // know. Only rule 11's external-sink clause reads the view, so this changes nothing
+            // for a backend the entry file does not mark a sink.
+            taint: TaintView::Unknown,
             revoked: false,
             // The `H` of the ticket this exchange redeemed, or none. Never the intent's
             // `approval_h` or a value from the request: those are a node's claims, and only a
@@ -2486,18 +2491,21 @@ impl TokenService {
             });
         }
         // Rule 11 holds on renewal as it does at the mint: the entry file may have marked one of
-        // the token's scopes destructive since the token was minted, and a renewal re-issues the
-        // scope. The tree's ceiling above does not see that change, since marking a scope
-        // destructive does not withdraw the grant. A token that carries an approval is refused
-        // below, as not renewable at all.
+        // the token's scopes destructive, or the backend an external sink, since the token was
+        // minted, and a renewal re-issues the scope. The tree's ceiling above does not see that
+        // change, since marking does not withdraw the grant; and the tree may have read untrusted
+        // and sensitive content since the mint, which the service cannot see either. A token
+        // that carries an approval is refused below, as not renewable at all.
         if prev.approval.is_none()
             && self
                 .catalog
                 .backend_by_name(&req.target_backend)
                 .is_some_and(|backend| {
-                    prev.scope
-                        .names()
-                        .any(|scope| backend.destructive_scopes.contains(scope))
+                    backend.external_sink
+                        || prev
+                            .scope
+                            .names()
+                            .any(|scope| backend.destructive_scopes.contains(scope))
                 })
         {
             return Err(MintError::CoreMint(CoreMintError::Refused(

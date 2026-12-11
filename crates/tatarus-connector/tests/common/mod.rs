@@ -201,6 +201,7 @@ impl World {
                 spiffe_id: self.connector.clone(),
                 resource_uri: self.resource(),
                 agentic: Some(false),
+                external_sink: false,
                 supported_scopes: scopes,
                 destructive_scopes: BTreeSet::new(),
             }],
