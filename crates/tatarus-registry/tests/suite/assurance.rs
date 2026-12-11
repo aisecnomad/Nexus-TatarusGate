@@ -2,9 +2,8 @@
 
 use tatarus_core::{ActionClass, Effect, PostKillExecution, RevocationCheck, Sha256Digest};
 use tatarus_registry::{
-    AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, ImageRepository,
-    RemoteSaasMcpEntry, ReviewPolicy, RouteEntry, UndoEvidence, lint, validate,
-    validate_assurance_migration,
+    AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, RemoteSaasMcpEntry,
+    ReviewPolicy, RouteEntry, UndoEvidence, lint, validate, validate_assurance_migration,
 };
 
 use crate::common::{
@@ -238,6 +237,26 @@ fn stale_undo_evidence_cannot_make_an_additive_tool_reversible() {
     note.backend_enforces_preview_digest = false;
     let mut evidence = reversal_proof(&mut file);
     evidence.image_digest = Sha256Digest::from_bytes([0xE5; 32]);
+    tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(evidence);
+    assert_eq!(
+        decision(&file, "add_note"),
+        Err(AssuranceDeny::VersionNotChecked)
+    );
+}
+
+#[test]
+fn reversal_requires_a_digest_pinned_workload_registration() {
+    let mut file = fully_reviewed();
+    backend_mut(&mut file, "ledger").tools.push(
+        bare_tool("undo_note", "ledger:undo")
+            .with_effect(tatarus_core::Effect::Destructive)
+            .with_action_classes(vec![ActionClass::InternalRecord]),
+    );
+    let note = tool_mut(&mut file, "ledger", "add_note");
+    note.undo_tool = Some(tool_name("undo_note"));
+    note.backend_enforces_preview_digest = false;
+    let evidence = reversal_proof(&mut file);
+    backend_mut(&mut file, "ledger").image_repository = None;
     tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(evidence);
     assert_eq!(
         decision(&file, "add_note"),

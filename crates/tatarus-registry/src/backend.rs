@@ -286,6 +286,7 @@ impl ToolEntry {
             .and_then(|name| backend.tools.iter().find(|tool| &tool.name == name))
             .is_some_and(|undo| undo.pin == evidence.undo_pin);
         !undo_pin_matches
+            || backend.image_repository.is_none()
             || self.pin != evidence.forward_pin
             || backend.image_digest.as_ref() != Some(&evidence.image_digest)
             || backend.review.as_ref().map(|r| r.review_due_at) != Some(evidence.review_due_at)
