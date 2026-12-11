@@ -219,12 +219,12 @@ pub enum ExchangeFailure {
     /// The call carries no verified token to exchange. A person's first call opens a tree at the
     /// root endpoint, which is not this path.
     NoSubjectToken,
-    /// The Engine left no facts for the operation, or another port took them.
+    /// No matching quorum acknowledgement, or another consumer took the exchange.
     NoFacts,
     /// The caller the proxy authenticated at gate 1 is not the agent the adapter forwards.
     ActorMismatch,
-    /// The Engine's facts name another destination than the audience of the exchange, or another
-    /// backend than the Registry binds that audience to.
+    /// The operation, actor, tree, subject, destination, target or request
+    /// does not match the approved and recorded call.
     FactsMismatch,
     /// The audience is not a backend this port exchanges for, or the tool has no scope in force.
     NotExchangeable,
@@ -331,7 +331,7 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
 
     /// The request the service is asked, from what the request path and the Engine agree on.
     fn ask(&self, request: &TokenExchangeRequest<'_>) -> Result<ExchangeBody, ExchangeFailure> {
-        let (Some(subject_token), Some(_verified)) = (request.subject_token, request.token) else {
+        let (Some(subject_token), Some(verified)) = (request.subject_token, request.token) else {
             return Err(ExchangeFailure::NoSubjectToken);
         };
         let Some(facts) = self.facts.take_exchange_for(request.operation) else {
@@ -364,6 +364,14 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
         }
         if request.target.classes.is_high_impact() {
             return Err(ExchangeFailure::HighImpactNotServed);
+        }
+        if facts.digest != *request.request_digest
+            || facts.resolved != *request.target
+            || facts.actor != *id
+            || facts.txn != verified.txn
+            || facts.subject != verified.subject
+        {
+            return Err(ExchangeFailure::FactsMismatch);
         }
         let backend = self
             .routes

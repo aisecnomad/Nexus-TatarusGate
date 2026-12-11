@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use tatarus_canon::{Value, to_canonical_bytes};
+use tatarus_canon::to_canonical_bytes;
 use tatarus_core::{
     EnforcementMode, Namespace, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
     TaintView, ToolName,
@@ -29,7 +29,7 @@ use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
     PortFailure, Ports, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
 };
-use tatarus_policy::{PolicyAction, Principal, Tool, VerifiedApprovals};
+use tatarus_policy::{Permit, PolicyAction, Principal, Tool, VerifiedApprovals};
 use tatarus_registry::{AgentEntry, BackendEntry, RouteEntry, ToolEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
 use tatarus_schema::{Limits as SchemaLimits, compile};
@@ -222,18 +222,39 @@ impl RoutePorts {
         }
     }
 
-    /// The versions of the policy bundles the decision used.
-    fn bundle_versions(&self, namespace: &Namespace) -> Option<BundleVersions> {
+    // Use the versions carried by the actual permit. Reading the policy
+    // store again could attribute an older decision to a newer bundle.
+    fn bundle_versions(permit: &Permit) -> Option<BundleVersions> {
         let platform = Namespace::parse(PLATFORM).ok()?;
-        let mut versions = BTreeMap::new();
-        self.shared.with_engine(|engine| {
-            let store = engine.policy_store();
-            versions.insert(platform, store.floor_version().0);
-            if let Some(team) = store.team_version(namespace) {
-                versions.insert(namespace.clone(), team.0);
+        let mut versions = BTreeMap::from([(platform, permit.floor_version().0)]);
+        for (team, version) in permit.team_versions() {
+            if versions.insert(team.clone(), version.0).is_some() {
+                return None;
             }
-        });
+        }
         BundleVersions::new(versions).ok()
+    }
+
+    // Build policy input from the exact message the adapter will release.
+    // Recheck it against the verified request, including header-bound values.
+    fn forwarded_arguments(
+        body: &[u8],
+        id: &tatarus_mcp::RequestId,
+        tool: &ToolName,
+        arguments: &tatarus_canon::Object,
+    ) -> Option<Vec<u8>> {
+        let message = tatarus_canon::parse(body, &tatarus_canon::Limits::DEFAULT).ok()?;
+        let params = message.get("params")?;
+        let forwarded = params.get("arguments")?;
+        if message.get("jsonrpc")?.as_str()? != "2.0"
+            || message.get("method")?.as_str()? != "tools/call"
+            || message.get("id")? != &id.to_value()
+            || params.get("name")?.as_str()? != tool.as_str()
+            || forwarded.as_object()? != arguments
+        {
+            return None;
+        }
+        Some(to_canonical_bytes(forwarded))
     }
 
     fn idempotency_digest(
@@ -298,8 +319,23 @@ impl RoutePorts {
         let Ok(schema) = compile(&input_schema, &SchemaLimits::DEFAULT) else {
             return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
         };
-        let raw_arguments =
-            to_canonical_bytes(&Value::Object(verified_call.call().arguments().clone()));
+        let config = self.shared.config();
+        let upstream = Upstream::new(
+            verified_call.call().revision(),
+            session.as_ref(),
+            &config.implementation,
+        );
+        let Ok(forward) = forward_tools_call(&verified_call, &upstream) else {
+            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Validate);
+        };
+        let Some(raw_arguments) = Self::forwarded_arguments(
+            forward.body(),
+            verified_call.call().id(),
+            &tool.name,
+            verified_call.call().arguments(),
+        ) else {
+            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Validate);
+        };
         let (index, key) = self.shared.zones();
         let arg_zones = match derive_arg_zones(&raw_arguments, index, key) {
             Ok(zones) => zones,
@@ -316,7 +352,6 @@ impl RoutePorts {
         let operation = OperationId::from_random(operation_bytes);
         let target = Self::tool_target(&tool);
         let now = self.shared.now();
-        let config = self.shared.config();
 
         let request = EngineCallRequest {
             tenant_id: self.shared.tenant(),
@@ -385,27 +420,26 @@ impl RoutePorts {
             });
             Self::refuse(call, admitted, reason, Stage::Authorize)
         };
-        if !allowed
-            .payload
-            .permit
-            .covers(&allowed.payload.decision_input)
+        let permit = &allowed.payload.permit;
+        if allowed.operation != operation
+            || allowed.payload.operation != operation
+            || allowed.target != request.target
+            || allowed.payload.target != request.target
+            || permit.principal() != &request.principal.id
+            || permit.action() != request.action
+            || permit.backend() != &request.tool.backend
+            || permit.tool() != &request.tool.name
+            || allowed.payload.decision_input.context.sub != request.sub
+            || !permit.covers(&allowed.payload.decision_input)
         {
             return rejected(self, Reason::PolicyError);
         }
-        let upstream = Upstream::new(
-            verified_call.call().revision(),
-            session.as_ref(),
-            &config.implementation,
-        );
-        let Ok(forward) = forward_tools_call(&verified_call, &upstream) else {
-            return rejected(self, Reason::PolicyError);
-        };
         // Checked here, before the intent is written or a credential
         // minted, by the rule the server applies when it sets them.
         let Some(upstream_headers) = upstream_headers(forward.headers()) else {
             return rejected(self, Reason::PolicyError);
         };
-        let Some(versions) = self.bundle_versions(&resolved.backend.namespace) else {
+        let Some(versions) = Self::bundle_versions(permit) else {
             return rejected(self, Reason::PolicyError);
         };
         let revocation_seq = self.shared.with_replica(|replica| replica.head().sequence);
@@ -424,7 +458,11 @@ impl RoutePorts {
             call_deadline: now.plus(config.message_timeout),
             approval_h: verified.claims.approval,
         };
-        if self.slot.put(operation.clone(), facts).is_err() {
+        if self
+            .slot
+            .put_bound(operation.clone(), facts, &request.target, forward.body())
+            .is_err()
+        {
             return rejected(self, Reason::PolicyError);
         }
         let context = ResponseContext {
@@ -597,6 +635,28 @@ impl RouteAudiencePort for RoutePorts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_to_be_sent_supplies_the_arguments_for_policy() {
+        let wire = br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_record","arguments":{"record_id":"inv-1"}}}"#;
+        let id = tatarus_mcp::RequestId::number(1).unwrap();
+        let tool = ToolName::parse("get_record").unwrap();
+        let approved = br#"{"record_id":"inv-1"}"#;
+        let arguments = tatarus_canon::parse(approved, &tatarus_canon::Limits::DEFAULT).unwrap();
+        let check = |body: &[u8]| {
+            RoutePorts::forwarded_arguments(body, &id, &tool, arguments.as_object().unwrap())
+        };
+        assert_eq!(check(wire).as_deref(), Some(approved.as_slice()));
+        for (old, new) in [
+            ("inv-1", "inv-2"),
+            ("get_record", "other"),
+            ("tools/call", "tools/list"),
+            ("1,", "2,"),
+        ] {
+            let changed = std::str::from_utf8(wire).unwrap().replace(old, new);
+            assert!(check(changed.as_bytes()).is_none(), "{old}");
+        }
+    }
 
     fn map(pairs: &[(&'static str, &[u8])]) -> HeaderMap {
         let mut headers = HeaderMap::new();

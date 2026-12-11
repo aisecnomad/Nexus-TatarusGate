@@ -18,6 +18,7 @@ running the private copy. From the repository root run
 ```sh
 export TATARUS_ENVOY_BIN=/absolute/path/to/envoy-linux-amd64
 cargo test --locked -p tatarus-extproc-server --test token_exchange --test inputs
+cargo test --locked -p tatarus-extproc --test wal_intent -p tatarus-tokend --test extproc_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
 ```
 
@@ -29,6 +30,12 @@ Require one passing live case. Check each observation separately.
 | Same read without intent quorum | HTTP 503. No further mint or backend invocation. |
 | Quorum restored, exchange unavailable | HTTP 503. A new intent closes as `NotSent`. The backend read count stays at one. |
 | Team-permitted write in the gRPC suite | No mint. Exactly one matching intent and `NotSent` outcome. |
+
+The processor derives policy arguments from the prepared message and
+compares them to the authenticated call. Only a quorum acknowledgement
+makes the matching exchange available. A second consumer, a changed
+subject or digest, or an attempt before that acknowledgement must leave
+the mint count unchanged.
 
 ## Upgrade and recovery
 

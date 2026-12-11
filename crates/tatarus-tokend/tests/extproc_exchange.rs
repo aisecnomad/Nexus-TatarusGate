@@ -12,6 +12,8 @@
 )]
 
 mod common;
+#[path = "../../tatarus-extproc/tests/common/mod.rs"]
+mod wal;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -147,6 +149,46 @@ fn intent_facts(world_root: &TokenResponse, agent: &common::Workload) -> IntentF
     }
 }
 
+// Exercise the real recorder. Fabricating a slot with matching operation
+// and payload is insufficient to authorise even a read.
+async fn recorded(root: &TokenResponse, agent: &common::Workload, call: &Call) -> FactsSlot {
+    use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
+    use tatarus_envoy::{DispatchIntentPort, DispatchIntentRequest};
+    use tatarus_extproc::WalIntentPort;
+    let mut facts = intent_facts(root, agent);
+    facts.call_deadline = wal::NOW.plus(Duration::from_secs(30));
+    let call = call.clone();
+    let runtime = Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let pki = wal::Pki::new(tatarus_core::KeyCustody::Hardware);
+        let node = pki.node(&wal::engine());
+        let replicas = wal::Replicas::new(vec![wal::Mode::Ack; 3]);
+        let recorder = DispatchRecorder::new(
+            replicas.client(2, DEADLINE),
+            pki.signer(&node),
+            std::sync::Arc::new(tatarus_core::ManualClock::new(wal::NOW)),
+            RecorderConfig::default(),
+        );
+        let slot = FactsSlot::new();
+        slot.put_bound(operation(), facts, &call.target, b"the bytes that are sent")
+            .unwrap();
+        let mut port = WalIntentPort::new(recorder, runtime, DEADLINE, slot.clone());
+        port.record_intent(&DispatchIntentRequest {
+            operation: &call.operation,
+            request_digest: &call.digest,
+            target: &call.target,
+            audience: &call.audience,
+            caller: call.caller.as_ref(),
+            token: call.token.as_ref(),
+            trace_id: &trace(),
+        })
+        .unwrap();
+        slot
+    })
+    .await
+    .unwrap()
+}
+
 /// A call from the specialist, forwarded by the egress gateway, holding a root token that is
 /// bound to the specialist's own certificate: the first hop, the one a gateway can vouch for.
 struct Setup {
@@ -160,9 +202,6 @@ impl Setup {
     async fn new() -> Self {
         let world = World::start().await;
         let root = world.self_root().await;
-        let slot = FactsSlot::new();
-        slot.put(operation(), intent_facts(&root, &world.specialist))
-            .unwrap();
         let call = Call {
             operation: operation(),
             digest: sha256(b"the bytes that are sent"),
@@ -179,6 +218,7 @@ impl Setup {
             )),
             sender: world.egress.thumbprint,
         };
+        let slot = recorded(&root, &world.specialist, &call).await;
         Self {
             world,
             root,
@@ -494,6 +534,20 @@ async fn a_call_the_port_cannot_stand_behind_is_refused_before_the_service_is_as
             |f| matches!(f, ExchangeFailure::ActorMismatch),
         ),
         case(
+            "the right operation but different bytes",
+            Box::new(|_, call| call.digest = sha256(b"not the approved bytes")),
+            Routes::registered(),
+            |f| matches!(f, ExchangeFailure::FactsMismatch),
+        ),
+        case(
+            "a different subject under the same transaction",
+            Box::new(|_, call| {
+                call.token.as_mut().unwrap().subject = Subject::Service(spiffe("finance", "other"));
+            }),
+            Routes::registered(),
+            |f| matches!(f, ExchangeFailure::FactsMismatch),
+        ),
+        case(
             "an audience the Engine's facts do not name",
             Box::new(|_, call| {
                 call.audience = ResourceUri::parse("https://elsewhere.internal/mcp").unwrap();
@@ -579,6 +633,26 @@ async fn a_call_the_port_cannot_stand_behind_is_refused_before_the_service_is_as
 }
 
 #[tokio::test]
+async fn an_unrecorded_decision_never_reaches_the_exchange_endpoint() {
+    let mut setup = Setup::new().await;
+    setup.slot = FactsSlot::new();
+    setup
+        .slot
+        .put_bound(
+            operation(),
+            intent_facts(&setup.root, &setup.world.specialist),
+            &setup.call.target,
+            b"the bytes that are sent",
+        )
+        .unwrap();
+    let (scripted, port) = silent(&setup, Routes::registered()).await;
+    let (result, failure) = exchange(port, setup.call.clone()).await;
+    assert_eq!(scripted.requests(), 0);
+    assert_eq!(result.unwrap_err(), PortFailure::Malformed);
+    assert!(matches!(failure, Some(ExchangeFailure::NoFacts)));
+}
+
+#[tokio::test]
 async fn facts_that_are_missing_or_for_another_operation_are_not_used() {
     // Another operation's facts.
     let setup = Setup::new().await;
@@ -621,6 +695,37 @@ async fn facts_that_are_missing_or_for_another_operation_are_not_used() {
         "{failure:?}"
     );
     assert_eq!(scripted.requests(), 0);
+}
+
+#[tokio::test]
+async fn two_ports_racing_for_one_recorded_call_get_one_mint() {
+    let setup = Setup::new().await;
+    assert_eq!(setup.world.harness.records().len(), 1);
+    let (first, second) = tokio::join!(
+        exchange(setup.real_port(), setup.call.clone()),
+        exchange(setup.real_port(), setup.call.clone()),
+    );
+    let (winner, refused) = if first.0.is_ok() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(winner.0.is_ok());
+    assert_eq!(refused.0.unwrap_err(), PortFailure::Malformed);
+    assert!(matches!(refused.1, Some(ExchangeFailure::NoFacts)));
+    assert_eq!(setup.world.harness.records().len(), 2);
+    // Reusing the consumed slot cannot create another credential.
+    assert!(
+        setup
+            .slot
+            .put_bound(
+                operation(),
+                intent_facts(&setup.root, &setup.world.specialist),
+                &setup.call.target,
+                b"the bytes that are sent"
+            )
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -752,16 +857,8 @@ async fn a_token_for_another_audience_tree_or_key_is_not_a_credential() {
         serde_json::to_vec(&real).unwrap(),
     ));
     // The facts slot is drawn once per call, so each call gets a fresh one.
-    let fresh = |slot: &FactsSlot| {
-        slot.put(
-            operation(),
-            intent_facts(&setup.root, &setup.world.specialist),
-        )
-        .unwrap();
-    };
     {
-        let slot = FactsSlot::new();
-        fresh(&slot);
+        let slot = recorded(&setup.root, &setup.world.specialist, &setup.call).await;
         let port = TokenServicePort::new(
             client(),
             Routes::registered(),
@@ -775,8 +872,7 @@ async fn a_token_for_another_audience_tree_or_key_is_not_a_credential() {
     }
     for (label, body, expected) in cases {
         scripted.say(Canned::json(StatusCode::OK, body));
-        let slot = FactsSlot::new();
-        fresh(&slot);
+        let slot = recorded(&setup.root, &setup.world.specialist, &setup.call).await;
         let port = TokenServicePort::new(
             client(),
             Routes::registered(),

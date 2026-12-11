@@ -21,8 +21,9 @@
 //!   as a credential bound to what the service says it is bound to.
 //!   [`RegistryRoutes`] is the lookup it uses over a loaded Registry, and
 //!   [`ForwardedActor`] is the agent and chain.
-//! - [`FactsSlot`] carries the Engine's facts for the operation from the
-//!   call's Engine port to its intent port and to its exchange port.
+//! - [`FactsSlot::put_bound`] commits to the canonical body and target.
+//!   Only a matching, quorum-acknowledged intent releases an exchange,
+//!   and only one consumer can take it. [`FactsSlot::put`] is record-only.
 //! - [`process_request`] runs `tatarus_envoy::process_ext_proc_request` with
 //!   that port and ties the recorded intent to what the request path decided.
 //! - [`SentCall`] and [`AnsweredCall`] are the response half: the call that
@@ -63,16 +64,13 @@
 //!
 //! # What this crate does not do yet
 //!
-//! It opens no socket of its own: the gRPC server for `ext_authz` and
-//! `ext_proc`, the Engine behind [`tatarus_pep::Ports`], the connector and the
-//! shipped floor are the increments that follow. Until they exist no
-//! release-contract claim is shown on a deployed path, and the contract says
-//! so.
+//! The processing server, Engine and first-party connector exercise a
+//! read over loopback. Deployment verification remains open.
 //!
 //! Nine limits are worth knowing:
 //!
-//! - The token exchange serves a call to a tool on a plain backend that is not
-//!   high-impact, which is the Release 1a path. A call to an agent is a
+//! - The token exchange serves only a low-impact read on a plain backend.
+//!   Writes remain disabled. A call to an agent is a
 //!   delegation and needs the agent's own proof. A high-impact call is
 //!   exchanged under its operation and, under a cumulative limit, with the
 //!   canonical request, and the service requires the agent's request-bound

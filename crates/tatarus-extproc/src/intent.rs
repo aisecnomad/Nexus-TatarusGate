@@ -4,12 +4,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tatarus_core::{BackendName, OperationId, Reason, ResourceUri, ToolName};
+use tatarus_core::{
+    BackendName, OperationId, Reason, ResourceUri, Sha256Digest, SpiffeId, Subject, ToolName, Txn,
+};
 use tatarus_dispatch_record::{
     CallByDigest, DispatchRecorder, IntentByDigest, IntentFacts, IntentRefused, OutcomeRecord,
 };
 use tatarus_envoy::{DispatchIntentPort, DispatchIntentRequest};
-use tatarus_pep::{Caller, Port, PortFailure};
+use tatarus_pep::{Caller, Port, PortFailure, Target};
 use tokio::runtime::Handle;
 
 use crate::blocking::run_within;
@@ -29,27 +31,48 @@ use crate::blocking::run_within;
 /// call cannot draw another's facts.
 #[derive(Clone, Default)]
 pub struct FactsSlot {
-    held: Arc<Mutex<Option<(OperationId, IntentFacts)>>>,
-    exchange: Arc<Mutex<Option<(OperationId, ExchangeFacts)>>>,
+    state: Arc<Mutex<SlotState>>,
 }
 
-/// What the token exchange of one call needs of the Engine's facts: which backend and tool the
-/// Engine resolved the call to, and the destination it resolved them to.
-///
-/// The intent port and the exchange port of a call each draw from the slot once, so one cannot
-/// take what the other is waiting for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
+enum SlotState {
+    #[default]
+    Empty,
+    Prepared(Box<Prepared>),
+    Recording,
+    Ready(OperationId, Box<ExchangeFacts>),
+    Spent,
+}
+
+struct Prepared {
+    operation: OperationId,
+    facts: IntentFacts,
+    exchange: Option<Box<ExchangeFacts>>,
+}
+
+/// Private copy of the fields the exchange port must independently check.
+/// One mutex installs both views of the same decision atomically.
 pub(crate) struct ExchangeFacts {
     pub(crate) backend: BackendName,
     pub(crate) tool: ToolName,
     pub(crate) target: ResourceUri,
+    pub(crate) actor: SpiffeId,
+    pub(crate) txn: Txn,
+    pub(crate) subject: Subject,
+    pub(crate) resolved: Target,
+    pub(crate) digest: Sha256Digest,
 }
 
 impl fmt::Debug for FactsSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let operation = match &*state {
+            SlotState::Prepared(call) => Some(&call.operation),
+            SlotState::Ready(operation, _) => Some(operation),
+            SlotState::Empty | SlotState::Recording | SlotState::Spent => None,
+        };
         f.debug_struct("FactsSlot")
-            .field("operation", &held.as_ref().map(|(operation, _)| operation))
+            .field("operation", &operation)
             .finish()
     }
 }
@@ -61,55 +84,111 @@ impl FactsSlot {
         Self::default()
     }
 
-    /// Leaves the facts of `operation`, which the Engine has just allowed.
+    /// Leaves facts for a recorder only. Without an approved body this
+    /// cannot authorise an exchange.
     ///
     /// # Errors
-    /// Returns [`SlotOccupied`] and empties the slot when it already holds
-    /// facts. An Engine port answers once per call, so a second deposit is a
-    /// defect in the assembly, and the call is refused when its intent port
-    /// finds the slot empty.
+    /// A second deposit empties both views and returns [`SlotOccupied`].
     pub fn put(&self, operation: OperationId, facts: IntentFacts) -> Result<(), SlotOccupied> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut exchange = self.exchange.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.take().is_some() | exchange.take().is_some() {
-            return Err(SlotOccupied);
+        self.install(operation, facts, None)
+    }
+
+    /// Binds the Engine's decision to the resolved target and the exact
+    /// canonical bytes used for evaluation. Neither consumer can replace
+    /// those bytes by supplying the same operation ID with a new digest.
+    ///
+    /// # Errors
+    /// A second deposit empties both views and returns [`SlotOccupied`].
+    pub fn put_bound(
+        &self,
+        operation: OperationId,
+        facts: IntentFacts,
+        resolved: &Target,
+        body: &[u8],
+    ) -> Result<(), SlotOccupied> {
+        let exchange = ExchangeFacts {
+            backend: facts.backend.clone(),
+            tool: facts.tool.clone(),
+            target: facts.target.clone(),
+            actor: facts.actor.clone(),
+            txn: facts.txn.clone(),
+            subject: facts.sub.clone(),
+            resolved: resolved.clone(),
+            digest: tatarus_crypto::sha256(body),
+        };
+        self.install(operation, facts, Some(exchange))
+    }
+
+    fn install(
+        &self,
+        operation: OperationId,
+        facts: IntentFacts,
+        exchange: Option<ExchangeFacts>,
+    ) -> Result<(), SlotOccupied> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match *state {
+            SlotState::Empty => {
+                *state = SlotState::Prepared(Box::new(Prepared {
+                    operation,
+                    facts,
+                    exchange: exchange.map(Box::new),
+                }));
+                Ok(())
+            }
+            SlotState::Prepared(_) => {
+                *state = SlotState::Empty;
+                Err(SlotOccupied)
+            }
+            SlotState::Recording | SlotState::Ready(..) | SlotState::Spent => {
+                *state = SlotState::Spent;
+                Err(SlotOccupied)
+            }
         }
-        *exchange = Some((
-            operation.clone(),
-            ExchangeFacts {
-                backend: facts.backend.clone(),
-                tool: facts.tool.clone(),
-                target: facts.target.clone(),
-            },
-        ));
-        *held = Some((operation, facts));
-        Ok(())
     }
 
-    /// The facts the token exchange needs for `operation`, once. Facts left for another
-    /// operation are dropped and `None` is returned.
-    pub(crate) fn take_exchange_for(&self, operation: &OperationId) -> Option<ExchangeFacts> {
-        let (held_for, facts) = self
-            .exchange
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
+    pub(crate) fn take_exchange_for(&self, operation: &OperationId) -> Option<Box<ExchangeFacts>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let SlotState::Ready(held_for, facts) = std::mem::replace(&mut *state, SlotState::Spent)
+        else {
+            return None;
+        };
         (held_for == *operation).then_some(facts)
     }
 
-    /// The facts left for `operation`, once. Facts left for another
-    /// operation are dropped and `None` is returned.
-    fn take_for(&self, operation: &OperationId) -> Option<IntentFacts> {
-        let (held_for, facts) = self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        (held_for == *operation).then_some(facts)
+    // Take both views off the slot while the WAL is in flight. Only the
+    // successful quorum branch below can put back an exchange capability.
+    fn take_for(
+        &self,
+        request: &DispatchIntentRequest<'_>,
+    ) -> Result<Box<Prepared>, IntentFailure> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let SlotState::Prepared(call) = std::mem::replace(&mut *state, SlotState::Spent) else {
+            return Err(IntentFailure::NoFacts);
+        };
+        if call.operation != *request.operation {
+            return Err(IntentFailure::NoFacts);
+        }
+        if let Some(binding) = &call.exchange
+            && (binding.digest != *request.request_digest || binding.resolved != *request.target)
+        {
+            return Err(IntentFailure::FactsMismatch);
+        }
+        *state = SlotState::Recording;
+        Ok(call)
+    }
+
+    fn acknowledged(&self, operation: OperationId, exchange: Option<Box<ExchangeFacts>>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, SlotState::Recording) {
+            *state = match exchange {
+                Some(binding) => SlotState::Ready(operation, binding),
+                None => SlotState::Spent,
+            };
+        }
     }
 }
 
-/// A [`FactsSlot`] was given facts twice. It has been emptied.
+/// A duplicate deposit or a deposit after recording. Neither can mint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotOccupied;
 
@@ -134,8 +213,8 @@ pub enum IntentFailure {
     /// and no subject to record it under.
     NoToken,
     /// The Engine's facts name another tree, subject or actor than the one
-    /// the adapter authenticated, or another destination than the audience
-    /// the call is forwarded to.
+    /// the adapter authenticated, or the destination, target or payload
+    /// differs from the approved call.
     FactsMismatch,
     /// The recorder's [`RecordPolicy`](tatarus_dispatch_record::RecordPolicy)
     /// does not record a call to this target, so it wrote nothing. On this
@@ -313,9 +392,14 @@ impl DispatchIntentPort for WalIntentPort {
         if std::mem::replace(&mut self.asked, true) {
             return Err(self.refuse(IntentFailure::NoFacts));
         }
-        let Some(facts) = self.facts.take_for(request.operation) else {
-            return Err(self.refuse(IntentFailure::NoFacts));
-        };
+        let Prepared {
+            operation,
+            facts,
+            exchange,
+        } = *self
+            .facts
+            .take_for(request)
+            .map_err(|failure| self.refuse(failure))?;
         let Some(token) = request.token else {
             return Err(self.refuse(IntentFailure::NoToken));
         };
@@ -350,6 +434,7 @@ impl DispatchIntentPort for WalIntentPort {
             // acknowledgement counts.
             Ok(open) if open.intent().is_some() => {
                 self.open = Some(open);
+                self.facts.acknowledged(operation, exchange);
                 Ok(())
             }
             Ok(_unwritten) => Err(self.refuse(IntentFailure::NotRecorded)),
