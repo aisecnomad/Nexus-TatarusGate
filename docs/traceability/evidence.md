@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 360 of 3,889 requirements have an entry (319 of 2,757 security-critical): 4 full and 356 partial, over 679 named tests.
+Branch `main`. 362 of 3,889 requirements have an entry (321 of 2,757 security-critical): 4 full and 358 partial, over 680 named tests.
 
 ## By section
 
@@ -29,7 +29,7 @@ Branch `main`. 360 of 3,889 requirements have an entry (319 of 2,757 security-cr
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 5 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 0 |
@@ -3064,6 +3064,29 @@ Tests:
 - `tatarus-egress::egress_security::an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopback_or_link_local`
 - `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
 - `tatarus-egress::egress_security::a_redirect_is_admitted_for_the_identity_its_approval_was_given_for`
+
+### SUP-062: Per-tool definition digests in an AgentBOM are facts that become the tool pins
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** The off-cluster verifier and the two-reviewer Registry load share a three-tool candidate fixture. All three stored pins match the reviewed inventory. Changing one live title hides that tool and the other two remain visible.
+
+**Does not show.** Applying a reviewed change through the deployed controller and serving the resulting configuration to a live gateway.
+
+Tests:
+- `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
+
+### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** The Registry agrees with the recorded peer descriptor vectors, including the approved live-read restriction for a null description. Three compiled pins pass through signed Registry loading with their original scheme and digest.
+
+**Does not show.** Deployment of an enforcing AgentBOM compiler and controller for a release.
+
+Tests:
+- `tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits`
+- `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
 
 ### SUP-108: The Registry stores the scheme's name beside every digest
 

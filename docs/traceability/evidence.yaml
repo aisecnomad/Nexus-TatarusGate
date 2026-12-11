@@ -3955,6 +3955,28 @@ evidence:
     the pinned host as SNI is a documented duty on `ApprovedEgressRequest`, not shown.
 
     '
+- requirement: SUP-062
+  covers: partial
+  tests:
+  - tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift
+  shows: >-
+    The off-cluster verifier and the two-reviewer Registry load share a three-tool
+    candidate fixture. All three stored pins match the reviewed inventory. Changing
+    one live title hides that tool and the other two remain visible.
+  not_shown: >-
+    Applying a reviewed change through the deployed controller and serving the
+    resulting configuration to a live gateway.
+- requirement: SUP-107
+  covers: partial
+  tests:
+  - tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits
+  - tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift
+  shows: >-
+    The Registry agrees with the recorded peer descriptor vectors, including the
+    approved live-read restriction for a null description. Three compiled pins
+    pass through signed Registry loading with their original scheme and digest.
+  not_shown: >-
+    Deployment of an enforcing AgentBOM compiler and controller for a release.
 - requirement: SUP-108
   covers: partial
   tests:

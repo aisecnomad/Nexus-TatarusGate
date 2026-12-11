@@ -25,6 +25,8 @@ LANES = {
     "contracts": ["tests/fixtures/contracts", "tests/check_contracts.py"],
     # TypeScript conformance vectors (Grok lane).
     "conformance": ["conformance/package.json"],
+    # Pilot deployment and its mandatory API and packet rehearsal.
+    "sidecar": ["deploy/sidecar"],
     # Requirements register, component map and evidence (PR 20's traceability).
     "traceability": ["docs/traceability/requirements", "tools/traceability"],
 }
