@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "route": "Release 1a / stock Envoy / buffered MCP tools/call / first-party connector",
+  "claims": {
+    "RC-1": ["Network security", "Attempt a direct connection from the workload and the proxy. Confirm zero effects."],
+    "RC-2": ["Policy engineering", "Test the signed floor under a permissive team policy and compare the installed digest."],
+    "RC-3": ["Identity engineering", "Compare audience, scopes, sender and expiry at each hop. Reject expansion."],
+    "RC-4": ["Gateway engineering", "Replace the proposer with an untrusted tool caller. Deny out-of-task arguments."],
+    "RC-5": ["Connector engineering", "Change body, destination and operation independently. Reconcile decision, intent, mint and effect."],
+    "RC-6": ["Site reliability", "Measure last mint, connected and disconnected dispatch, and arrival after durable revocation."],
+    "RC-7": ["Audit engineering", "Withhold quorum, then lose the outcome response. Reconcile attempts and effects by operation."],
+    "RC-8": ["Policy engineering", "Submit a weaker candidate floor and retain the failed publication checks."],
+    "RC-9": ["Audit engineering", "Compare dispatch, mint, outcome and receipt records and account for each discrepancy."],
+    "RC-10": ["Performance engineering", "Measure added route p99 with matched baselines under load and with each dependency unavailable."]
+  },
+  "phases": {
+    "0": ["Release engineering", "Build, signing and recovery", 22, 26],
+    "1": ["Identity engineering", "Delegation and durable evidence", 45, 47],
+    "2": ["Gateway engineering", "Policy and enforcement", 62, 67],
+    "3a": ["Site reliability", "Release 1a operations", 78, 81],
+    "3b": ["Inspection engineering", "Reference GPU and inspection", 92, 96],
+    "4": ["Platform engineering", "Four enforcement modes and memory", 109, 112],
+    "5": ["Release engineering", "Admission, discovery and Release 2", 122, 127]
+  },
+  "candidate": null,
+  "results": {}
+}
