@@ -14,6 +14,8 @@ import tempfile
 import tomllib
 import zipfile
 
+import capability_pack
+
 
 ROOT = Path(__file__).resolve().parents[2]
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
@@ -46,11 +48,11 @@ def verify_pins(source: Path) -> None:
             raise SystemExit(f"FIPS requires the reviewed crates.io {name} {version} pin")
 
 
-def prepare_workspace(directory: Path) -> Path:
+def prepare_workspace(directory: Path, commit: str = "HEAD") -> Path:
     source = directory / "source"
     source.mkdir()
     with tempfile.TemporaryFile() as archive:
-        subprocess.run(["git", "archive", "HEAD"], cwd=ROOT, stdout=archive, check=True)
+        subprocess.run(["git", "archive", commit], cwd=ROOT, stdout=archive, check=True)
         archive.seek(0)
         with tarfile.open(fileobj=archive) as archived:
             archived.extractall(source, filter="data")
@@ -153,16 +155,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, default=ROOT / "target" / "fips")
     parser.add_argument("--regression", action="store_true", help="Run the FIPS workspace tests")
+    parser.add_argument("--capability-report", type=Path,
+                        help="Require the five external cases and write a new evidence file")
     args = parser.parse_args()
+    if args.capability_report and not args.regression:
+        parser.error("--capability-report requires --regression")
     if sys.platform != "linux":
         parser.error("the FIPS build runs on Linux")
     target = subprocess.check_output(["rustc", "--print", "host-tuple"], text=True, cwd=ROOT).strip()
     environment = module_environment(target)
+    if args.capability_report:
+        capability_pack.prerequisites(environment)
+        if args.capability_report.exists():
+            parser.error("use a fresh capability report path")
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     directory = args.target_dir.resolve()
     common = ["--locked", "--target", target, "--target-dir", str(directory)]
     with tempfile.TemporaryDirectory(prefix="tatarus-fips-") as temporary:
         staged = Path(temporary)
-        source = prepare_workspace(staged)
+        source = prepare_workspace(staged, commit)
         module = install_module(staged, environment)
         environment["AWS_LC_FIPS_SYS_SYSTEM_DIR"] = str(module)
         environment["AWS_LC_FIPS_SYS_SYSTEM_BINDINGS"] = str(
@@ -175,10 +186,15 @@ def main() -> None:
         binary = directory / target / "release" / "tatarusctl"
         verify_artifact(binary, environment)
         if args.regression:
-            subprocess.run(
-                ["cargo", "test", *common, "--workspace", "--no-fail-fast", "--features", "tatarusctl/fips"],
-                cwd=source, env=environment, check=True,
+            cargo = ["cargo", "test", *common, "--workspace", "--no-fail-fast", "--features", "tatarusctl/fips"]
+            subprocess.run(cargo, cwd=source, env=environment, check=True)
+            cases = capability_pack.inspect_pack(
+                source, cargo, environment, execute=args.capability_report is not None,
             )
+            if args.capability_report:
+                capability_pack.record(args.capability_report, ROOT, commit, target, binary, cases)
+            else:
+                print("Five external cases listed only. Release 2 capability testing remains open.")
     print(binary)
 
 

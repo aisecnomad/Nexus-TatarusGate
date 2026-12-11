@@ -3,7 +3,9 @@
   "review_date": "2026-12-10",
   "direct_dependencies": [
     "langgraph==1.3.1",
-    "openai-agents==0.27.0"
+    "openai-agents==0.27.0",
+    "pydantic-ai-slim==2.80.0",
+    "strands-agents==1.69.0"
   ],
   "python": "3.12",
   "platform": "Linux x86_64",
@@ -31,6 +33,22 @@
       "license": "MIT",
       "sha256": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
       "advisory_source": "https://pypi.org/pypi/attrs/26.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "boto3",
+      "version": "1.44.22",
+      "license": "Apache-2.0",
+      "sha256": "f73f5901153695f79837f01ba36e2f59e7289bf55da489e752805940c8648278",
+      "advisory_source": "https://pypi.org/pypi/boto3/1.44.22/json",
+      "published_advisories": []
+    },
+    {
+      "name": "botocore",
+      "version": "1.44.22",
+      "license": "Apache-2.0",
+      "sha256": "fa327eefd8859c23fd0c0bc9868044f7ae60c180044c88fca077f54d37679d54",
+      "advisory_source": "https://pypi.org/pypi/botocore/1.44.22/json",
       "published_advisories": []
     },
     {
@@ -79,6 +97,22 @@
       "license": "Apache License, Version 2.0",
       "sha256": "7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2",
       "advisory_source": "https://pypi.org/pypi/distro/1.9.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "docstring_parser",
+      "version": "0.18.0",
+      "license": "MIT",
+      "sha256": "b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b",
+      "advisory_source": "https://pypi.org/pypi/docstring_parser/0.18.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "genai-prices",
+      "version": "0.3.0",
+      "license": "MIT",
+      "sha256": "f0a70d1116f6ec0df62986daa6f0323ba72e0f7cd6fb6877d9f08855df39475e",
+      "advisory_source": "https://pypi.org/pypi/genai-prices/0.3.0/json",
       "published_advisories": []
     },
     {
@@ -143,6 +177,14 @@
       "license": "MIT",
       "sha256": "0956b5f58b804221dfb929c120e6d4032138fed20c1cc0ef683a2d1326255e46",
       "advisory_source": "https://pypi.org/pypi/jiter/0.19.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "jmespath",
+      "version": "1.1.0",
+      "license": "MIT",
+      "sha256": "a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64",
+      "advisory_source": "https://pypi.org/pypi/jmespath/1.1.0/json",
       "published_advisories": []
     },
     {
@@ -234,6 +276,14 @@
       "published_advisories": []
     },
     {
+      "name": "logfire-api",
+      "version": "6.2.0",
+      "license": "MIT",
+      "sha256": "d3dda93e1a41c21912f54a65a27a80a2f13dcc4e222fd7c6e42b2bf4d3c490e3",
+      "advisory_source": "https://pypi.org/pypi/logfire-api/6.2.0/json",
+      "published_advisories": []
+    },
+    {
       "name": "mcp",
       "version": "2.3.0",
       "license": "MIT",
@@ -271,6 +321,38 @@
       "license": "Apache-2.0",
       "sha256": "d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5",
       "advisory_source": "https://pypi.org/pypi/opentelemetry-api/1.46.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-instrumentation",
+      "version": "0.67b1",
+      "license": "Apache-2.0",
+      "sha256": "8c4fc7146f5ff0642c2e58a7e284762f79fcb4fe09c5e436e5f062f90ea7520c",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-instrumentation/0.67b1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-instrumentation-threading",
+      "version": "0.67b1",
+      "license": "Apache-2.0",
+      "sha256": "14f32e451dd18647815659e6511f26848b1d0ae93a47f9fa8c4ec8b49ddf5f89",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-instrumentation-threading/0.67b1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-sdk",
+      "version": "1.46.1",
+      "license": "Apache-2.0",
+      "sha256": "39a60b871ead2d8679c355e1e03c03ad95a4815c36b7f6d62c9d7bcc2a72a80b",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-sdk/1.46.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-semantic-conventions",
+      "version": "0.67b1",
+      "license": "Apache-2.0",
+      "sha256": "d791e8a68949c606b1e47c0eaadca2ea7e100923852e7cd0d2957f5c6b46b19c",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-semantic-conventions/0.67b1/json",
       "published_advisories": []
     },
     {
@@ -314,6 +396,22 @@
       "published_advisories": []
     },
     {
+      "name": "pydantic-ai-slim",
+      "version": "2.80.0",
+      "license": "MIT",
+      "sha256": "5489d171e4362585de0662c5056914e08dda0fbd6b35fd48b73fdbace9bb8b48",
+      "advisory_source": "https://pypi.org/pypi/pydantic-ai-slim/2.80.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pydantic-graph",
+      "version": "2.80.0",
+      "license": "MIT",
+      "sha256": "2c8915fdb3416503296ec1fc65a44e0c704396cbe529ed043ee07dee5b45ac89",
+      "advisory_source": "https://pypi.org/pypi/pydantic-graph/2.80.0/json",
+      "published_advisories": []
+    },
+    {
       "name": "pydantic_core",
       "version": "2.50.5",
       "license": "MIT",
@@ -327,6 +425,14 @@
       "license": "MIT",
       "sha256": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193",
       "advisory_source": "https://pypi.org/pypi/PyJWT/2.15.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "python-dateutil",
+      "version": "2.9.0.post0",
+      "license": "BSD-3-Clause OR Apache-2.0 (metadata classifiers; upstream dual licence)",
+      "sha256": "a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427",
+      "advisory_source": "https://pypi.org/pypi/python-dateutil/2.9.0.post0/json",
       "published_advisories": []
     },
     {
@@ -378,6 +484,22 @@
       "published_advisories": []
     },
     {
+      "name": "s3transfer",
+      "version": "0.19.3",
+      "license": "Apache License 2.0",
+      "sha256": "24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553",
+      "advisory_source": "https://pypi.org/pypi/s3transfer/0.19.3/json",
+      "published_advisories": []
+    },
+    {
+      "name": "six",
+      "version": "1.17.0",
+      "license": "MIT",
+      "sha256": "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274",
+      "advisory_source": "https://pypi.org/pypi/six/1.17.0/json",
+      "published_advisories": []
+    },
+    {
       "name": "sniffio",
       "version": "1.3.1",
       "license": "MIT OR Apache-2.0",
@@ -399,6 +521,14 @@
       "license": "BSD-3-Clause",
       "sha256": "478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4",
       "advisory_source": "https://pypi.org/pypi/starlette/1.10.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "strands-agents",
+      "version": "1.69.0",
+      "license": "Apache-2.0",
+      "sha256": "6b814764e8679ca609b5d09df3cd8ce442cdd09f5c8d3bccecbed48ca24854b9",
+      "advisory_source": "https://pypi.org/pypi/strands-agents/1.69.0/json",
       "published_advisories": []
     },
     {
@@ -458,11 +588,27 @@
       "published_advisories": []
     },
     {
+      "name": "watchdog",
+      "version": "6.0.0",
+      "license": "Apache-2.0",
+      "sha256": "20ffe5b202af80ab4266dcd3e91aae72bf2da48c0d33bdb15c66658e685e94e2",
+      "advisory_source": "https://pypi.org/pypi/watchdog/6.0.0/json",
+      "published_advisories": []
+    },
+    {
       "name": "websockets",
       "version": "17.4",
       "license": "BSD-3-Clause",
       "sha256": "9ae1429ee9e52b139167ed0169757806a27ed7307e942e8c62037a9184e9843b",
       "advisory_source": "https://pypi.org/pypi/websockets/17.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "wrapt",
+      "version": "2.5.2",
+      "license": "BSD-2-Clause",
+      "sha256": "092472b7b1494deef40dac5e9f6295013a9d51b112b5fbc4350f64dc2574e46a",
+      "advisory_source": "https://pypi.org/pypi/wrapt/2.5.2/json",
       "published_advisories": []
     },
     {

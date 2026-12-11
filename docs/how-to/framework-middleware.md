@@ -1,14 +1,24 @@
 # Cooperative framework middleware
 
-The Python SDK checks local function tools in LangGraph 1.3.1 and OpenAI Agents
-0.27.0. Checks run before execution and before returning a tool result. The SDK
+The Python SDK checks local function tools in these tested framework versions:
+
+| Framework | Version | Native integration |
+| --- | --- | --- |
+| LangGraph | 1.3.1 | Async `ToolNode` wrapper |
+| OpenAI Agents | 0.27.0 | Copied local `FunctionTool` |
+| Pydantic AI | 2.80.0 | Wrapped async `FunctionToolset` |
+| AWS Strands | 1.69.0 | Configured native `Agent` with inspected async tools |
+| Google ADK | 2.16.0 | Non-live `LlmAgent` with inspected async JSON functions |
+| CrewAI | 1.15.51 | Configured `Crew.akickoff` with async ReAct executor nodes |
+
+Checks run before execution and before returning a tool result. The SDK
 contains no policy evaluator, token minter or receipt signing key. A separate,
 administrator-controlled Engine daemon must supply those decisions.
 
 This increment is the client and native tool adapters. A production daemon for
 the protocol below, authenticated session registration at the gateway, native
-model-call interception, native memory integration and the remaining Phase 5
-frameworks are still required. The test daemon is a protocol fixture, not an
+model-call interception, native memory integration and the Vercel adapter
+are still required. The test daemon is a protocol fixture, not an
 Engine or a deployment example. These tests do not close MODE-100..104 or
 MODE-106 in full.
 
@@ -40,12 +50,105 @@ checked = governed_function_tool(function_tool(my_local_tool), session)
 agent = Agent(name="worker", tools=[checked])
 ```
 
+For Pydantic AI, wrap the function toolset before supplying it to the agent:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.toolsets import FunctionToolset
+from tatarusgate_middleware.pydantic_ai import governed_toolset
+
+session = await client.register(framework="pydantic_ai", txn=gateway_issued_txn)
+checked = governed_toolset(FunctionToolset([my_async_tool]), session)
+agent = Agent(configured_model, toolsets=[checked])
+```
+
+For Strands, use the configured agent factory. Its native sequential executor
+is part of the supported integration:
+
+```python
+from strands import tool
+from tatarusgate_middleware.strands import governed_agent, StrandsMiddlewareStop
+
+session = await client.register(framework="strands", txn=gateway_issued_txn)
+agent = governed_agent(
+    model=configured_model, tools=[tool(my_async_tool)], session=session
+)
+try:
+    result = await agent.invoke_async(user_input)
+except StrandsMiddlewareStop:
+    # Return a controlled denial to the application; never invoke the tool here.
+    raise
+```
+
 Register once per delegation tree. Do not reuse a session across users. Obtain
 the daemon UID, socket path and gateway-issued transaction through trusted host
 configuration. The socket directory must be writable only by the administrator;
 the daemon must validate the connecting UID before reading content and map that
 peer to authenticated Registry state. A client-supplied transaction is a lookup
 hint, never proof of identity or permission.
+
+For Google ADK, register `framework="google_adk"` and use
+`tatarusgate_middleware.google_adk.governed_agent` with an explicitly configured
+`BaseLlm`, a list of native `FunctionTool` objects and the session. Run the returned
+agent with `Runner.run_async`. Only async functions accepting and returning plain
+JSON are supported. Arguments reach the function unchanged after inspection;
+ADK's implicit argument coercion is not used. Tools accepting `ToolContext`,
+streams, long-running tools and native confirmation flows are refused. Live/BIDI
+invocation stops before tool execution. Use the gateway's signed approvals.
+
+`GoogleAdkMiddlewareStop` derives from `BaseException` to bypass ADK's error
+callbacks, which can otherwise turn a denial or private exception into model
+input. Catch it only at the application boundary. Cancellation propagates.
+Do not add callbacks, plugins, delegation, code execution or other tools to the
+configured agent. Those are separate cooperative surfaces, outside this adapter.
+The ADK compatibility suite has its own hash-locked CI environment because its
+OpenTelemetry constraints differ from the other SDKs. The existing exact certifi
+version and wheel hash are approved only for these isolated test environments;
+neither the frameworks nor these CI dependencies ship in TatarusGate artifacts.
+
+For CrewAI 1.15.51, use the configured crew factory and its native `akickoff`
+entry point:
+
+```python
+from crewai.tools.base_tool import tool
+from tatarusgate_middleware.crewai import governed_crew, CrewAiMiddlewareStop
+
+session = await client.register(framework="crewai", txn=gateway_issued_txn)
+crew = governed_crew(
+    model=configured_async_model, tools=[tool(my_async_tool)], session=session,
+    role="worker", goal="Complete the approved task", backstory="Local worker",
+    task_description=approved_task, expected_output="A checked result",
+)
+try:
+    result = await crew.akickoff()
+except CrewAiMiddlewareStop:
+    raise  # Handle at the application boundary, never as a tool response.
+```
+
+The default CrewAI 1.15.51 executor runs synchronous model/tool steps even in an
+async kickoff. This factory supplies async ReAct nodes using the native async
+helpers and preserves the native flow graph explicitly; subclasses otherwise
+omit inherited flow steps in this version. Standalone `Agent.kickoff_async`
+ignores its configured executor, so it is not a supported entry point. The adapter
+refuses other CrewAI versions pending compatibility review. Do not switch the
+executor, enable caching, use native function-call dispatch, add global hooks,
+or enable planning, delegation, memory, code execution, streaming or checkpoint
+restore. Synchronous tool invocation and iteration-exhaustion fallback stop.
+
+Only async JSON `Tool` functions with stable lowercase names are accepted.
+The executor decodes the native ReAct action and invokes the checked async tool
+directly. It bypasses CrewAI's cached/repeated-call observations so every dispatch
+gets a fresh policy check, including repeated arguments. The actual arguments
+reach the function unchanged without implicit type coercion or field filtering. Tool
+exceptions are withheld, denied calls are not retried, and cancellation reaches
+the tool coroutine. Native runner tests verify zero execution on denial, no
+second model request after blocked output, and no cached-result bypass on a
+later run. The remaining model and memory surfaces are outside this increment.
+
+On 2026-12-11 the maintainer approved the pinned `tqdm==4.70.1` wheel
+(MPL-2.0 AND MIT) only in `sdk/python/crewai_tests/requirements.txt`.
+The disposable CrewAI test environment also uses the reviewed `certifi`
+wheel. Neither exception covers runtime distribution.
 
 `MiddlewareDenied`, `ApprovalRequired` and `MiddlewareUnavailable` stop an
 invocation. In OpenAI Agents 0.27.0, the runner wraps a tool exception in
@@ -54,10 +157,21 @@ from the framework cannot satisfy `ApprovalRequired`. Resolve signed approvals
 through the gateway and retry a freshly checked call. Do not catch these errors
 and execute the underlying tool.
 
+`StrandsMiddlewareStop` derives from `BaseException` because Strands turns
+ordinary tool exceptions into model-visible results. Its concurrent executor
+also collects and discards `BaseException` task failures; the factory therefore
+uses the native sequential executor. The tests assert that denial, required
+approval, outage and output blocking all prevent a second model request. Catch
+the stop at the application's outer boundary. Keep the factory's executor and
+callback configuration intact; additional hooks, middleware, background tools,
+checkpoints or automatic retries are outside this supported path.
+
 The adapters detach JSON arguments before awaiting the Engine, then execute that
 snapshot. They check a detached result before returning it. They refuse unknown
-decisions, unsupported output types and oversized JSON; they do not silently
-drop fields, stringify opaque objects or infer an allow from a missing reply.
+decisions, non-JSON adapter output and oversized JSON; they do not silently
+drop fields or infer an allow from a missing reply. A framework can normalise a
+tool result before handing it to an adapter. In Strands, for example, the SDK
+formats the result as a tool-result event; the complete JSON event is inspected.
 The SDK does not implement redaction: a daemon response requesting modification
 is refused until a byte-bound modification contract is implemented.
 
@@ -100,6 +214,10 @@ or `memory`; the native adapters here use `tool`. The generic `session.invoke`
 method is available to hosts with JSON model or memory operations, but does not
 automatically intercept a framework's model or memory APIs.
 
+Recognised registration framework names are `langgraph`, `openai_agents`,
+`pydantic_ai` and `strands`. The daemon must explicitly admit the corresponding
+installed adapter; adding a client name is not a server-side grant.
+
 Before returning allow, the Rust daemon must run the same Engine and inspection
 path as other modes, resolve identity and route metadata from trusted state,
 apply the current taint watermark, record cooperative assurance, and maintain
@@ -128,6 +246,19 @@ callbacks may observe content before an output check; configure telemetry with
 the required data-processing-domain controls. No model-stream safety or hosted
 tool coverage is claimed.
 
+Pydantic AI accepts an ordinary `FunctionToolset` containing async JSON tools.
+Synchronous tools are refused before execution so a worker thread cannot outlive
+cancellation. Tool-body exceptions, including `ModelRetry`, become a fixed
+protocol error instead of sending unchecked diagnostic text back to the model.
+Custom argument validators and injected context can execute before or outside
+the JSON tool boundary. Native output tools and hosted tools are not intercepted.
+
+Strands accepts async decorated function tools, rejects streaming/generator and
+synchronous tools, checks result correlation and emits one inspected result
+event. It does not forward the original event's exception object. Injected agent
+context and arbitrary tool code remain cooperative surfaces. Do not combine its
+internal tool wrapper with a separately constructed agent.
+
 ## Verification and dependency review
 
 The `Framework middleware` job participates in the required `Verified CI`
@@ -148,9 +279,10 @@ PYTHONPATH=sdk/python:sdk/python/tests python -m unittest discover \
 
 The external compatibility environment is locked to CPython 3.12, Linux x86_64
 wheels with exact versions and SHA-256 hashes. It is not included in a TatarusGate
-runtime build, FIPS boundary or shipped SDK dependency bundle. The two directly
-tested frameworks are MIT licensed. Their test-only dependency closure also
-includes BSD, Apache, ISC, PSF and MPL-2.0 (`certifi` and the MPL portion of
+runtime build, FIPS boundary or shipped SDK dependency bundle. LangGraph,
+OpenAI Agents and Pydantic AI are MIT licensed; Strands is Apache-2.0.
+Their test-only dependency closure also includes BSD, Apache, ISC, PSF and
+MPL-2.0 (`certifi` and the MPL portion of
 `orjson`) licences. That environment is for testing applications which already
 depend on those frameworks; it does not expand the Rust runtime licence
 allowlist. Review licences, advisories and these native API tests on every lock
@@ -158,9 +290,9 @@ update. No signature or provenance verification of those wheels is claimed.
 
 The maintainer approved a CI-only exception on 2026-12-10 for
 `certifi==2026.11.20` and `orjson==3.13.0`. Dependency review still denies MPL
-generally and checks vulnerabilities for both packages. An additional gate reads
-its unfiltered dependency-change report and rejects either exception in any
-other manifest, version or package URL; the local lock check also pins the
+generally and checks vulnerabilities for all three packages. An additional gate reads
+its unfiltered dependency-change report and checks each exception against its
+approved manifests, version and package URL. The local lock check also pins the
 reviewed wheel hashes. A version update requires a new review. The framework job
 installs these wheels into a disposable virtual environment and publishes no
 package or artifact. The grant does not authorize runtime distribution.

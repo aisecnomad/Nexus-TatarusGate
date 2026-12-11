@@ -6,6 +6,7 @@
 mod fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -159,8 +160,30 @@ fn approve(
     canonical_bytes_of(&dsse::sign(SEARCH_TYPE, &payload, signers).unwrap()).unwrap()
 }
 
+// The operator account exists only inside these disposable fixtures. Transfer
+// a logical backup between clusters, never any of the custody material.
+fn postgres_tool(program: &str, database: &Database) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("PGPASSFILE", database.root.path().join("pgpass"))
+        .env("PGSSLROOTCERT", database.root.path().join("server-ca.pem"))
+        .env("PGSSLMODE", "verify-ca")
+        .args([
+            "-w",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &database.address.port().to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            DATABASE,
+        ]);
+    command
+}
+
 #[tokio::test]
-#[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
+#[ignore = "requires PostgreSQL 17+ initdb, pg_ctl, psql, pg_dump and pg_restore on PATH"]
 async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
     let now = SystemClock.now();
     let ca = DevCa::generate(&domain()).unwrap();
@@ -279,15 +302,18 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
         person: PersonId::parse(person).unwrap(),
         key: signer.public_key(),
     };
-    let reader = Reader::attach(
-        connection(db_peer, &database).await,
-        DATABASE,
-        schedule(),
+    let roster = || {
         vec![
             enrollment("person:alice", &a),
             enrollment("person:alice", &a_second),
             enrollment("person:bob", &b),
-        ],
+        ]
+    };
+    let reader = Reader::attach(
+        connection(db_peer.clone(), &database).await,
+        DATABASE,
+        schedule(),
+        roster(),
         keys.clone(),
     )
     .await
@@ -322,6 +348,13 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
         "1"
     );
 
+    let archive = database.root.path().join("watch.dump");
+    fixture::run(
+        postgres_tool("pg_dump", &database)
+            .args(["--schema=tatarus_watch", "--format=custom", "--file"])
+            .arg(&archive),
+    );
+    let used = proof;
     clock.set(now.plus(Duration::from_secs(51)));
     let plan = schedule();
     assert_eq!(
@@ -330,7 +363,7 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
             .map(|period| &period.key),
         Some(&first)
     );
-    keys.periods.lock().unwrap().remove(&first);
+    assert!(keys.periods.lock().unwrap().remove(&first).is_some());
     let proof = approve(&analyst_id, subject, 3, now, &[&a, &b]);
     let results = reader.search(&analyst, &clock, &proof).await.unwrap();
     assert_eq!(results.len(), 1);
@@ -346,6 +379,62 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
     );
     assert_eq!(
         database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.access_ledger")
+            .trim(),
+        "2"
+    );
+
+    // Restore the pre-expiry ciphertext and the committed search audit to
+    // a new cluster. Only the independent, current key source is available.
+    let restored = Database::start(&postgres, &ca, &ca);
+    fixture::run(
+        postgres_tool("pg_restore", &restored)
+            .args(["--exit-on-error", "--single-transaction"])
+            .arg(&archive),
+    );
+    assert_eq!(
+        restored
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
+            .trim(),
+        "3"
+    );
+    let recovered = Reader::attach(
+        connection(db_peer, &restored).await,
+        DATABASE,
+        schedule(),
+        roster(),
+        keys,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        recovered.search(&analyst, &clock, &used).await,
+        Err(WatchError::Denied)
+    ));
+    let new_grant = approve(&analyst_id, subject, 4, now, &[&a, &b]);
+    // Even a stale clock cannot reopen a period missing its custody key.
+    let stale = ManualClock::new(now.plus(Duration::from_secs(2)));
+    assert!(matches!(
+        recovered.search(&analyst, &stale, &new_grant).await,
+        Err(WatchError::Unavailable)
+    ));
+    assert_eq!(
+        restored
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.access_ledger")
+            .trim(),
+        "1"
+    );
+    let visible = recovered
+        .search(&analyst, &clock, &new_grant)
+        .await
+        .unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(
+        visible.first().unwrap().alert.copy_id,
+        sha256(b"later copy")
+    );
+    assert_eq!(
+        restored
             .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.access_ledger")
             .trim(),
         "2"

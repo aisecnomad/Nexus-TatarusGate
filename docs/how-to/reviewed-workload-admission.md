@@ -26,13 +26,20 @@ Use a separate PostgreSQL login for `PostgresAdmission` with read-only
 transactions, read-committed isolation, schema USAGE and SELECT on
 `tatarus_discovery.scope` and `tatarus_discovery.hold`. Connect over mTLS to
 the pinned writable primary. On each decision the reader checks the exact
-tenant and inventory generation in one statement. The scanner ingress uses a
-different principal and `PostgresLedger::ingest` with a verified mTLS peer and
-an independently authenticated mesh snapshot. Its signed input cannot select
-the admission deployment or alter the reviewed catalog.
+tenant and inventory generation in one statement. Serve
+`discovery::webhook::Findings::handle` on a separate scanner ingress using
+its dedicated PostgreSQL writer. Pin an exact scanner SPIFFE identity and
+signing key per tenant and scope. Send the DSSE envelope to `POST /v1/findings`
+as `application/json`. A `204` means the replay watermark and response state
+committed. A `503` may include an ambiguous commit. Resolve that state through
+the durable scope before replaying an operation. Supply `MeshSource` from the
+independently authenticated Registry and mesh feed. Signed scanner inputs
+cannot select the scope or alter the reviewed catalog.
 
 An unexpired discovery hold denies creation or update for that workload.
 An incomplete scan freezes catalog promotion through `promotions_open`.
+Promotion also requires a complete scan of the active enforced generation.
+Apply the discovery completion migration before upgrading the reader or writer.
 Operators can use the last configured reviewed Pod while the freeze is active.
 For running workloads the gateway can consume the same typed hold state at
 dispatch. Keep promotion and dispatch consumers bound to the same generation.
@@ -51,3 +58,8 @@ Pod is persisted, that a changed template and a held workload are denied
 without persisting either Pod, and that the API server rejects creation when
 discovery state is unavailable. Deployment qualification still needs the
 protected Registry publisher and Engine dispatch consumers.
+
+The Kubernetes 1.37 loopback fixture sets `--endpoint-reconciler-type=none`.
+This avoids publishing a loopback address for the Kubernetes Service. The
+test continues to require authentication, RBAC and the validating webhook.
+Keep the production endpoint reconciler enabled.
