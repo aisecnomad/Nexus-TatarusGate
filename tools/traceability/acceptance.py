@@ -16,6 +16,9 @@ DOCS = Path(__file__).resolve().parents[2] / "docs"
 MATRIX = DOCS / "traceability" / "acceptance.json"
 STATES = {"Not met", "Shown in a library", "Shown on the path"}
 LEVELS = ("library", "integrated", "deployed", "independent")
+DEFERRAL_DECISION = (
+    "https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592365448"
+)
 
 
 def unique(pairs: list[tuple]) -> dict:
@@ -51,6 +54,28 @@ def required_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def stable_reference(value: str) -> bool:
+    """Keep access parameters out of the register and its JSON output."""
+    # urlsplit strips some control characters before parsing. Reject them first.
+    if not value.isprintable() or any(c.isspace() for c in value) or "\\" in value:
+        return False
+    try:
+        link = urlsplit(value)
+        port = link.port
+    except ValueError:
+        return False
+    return (
+        link.scheme == "https"
+        and bool(link.hostname)
+        and link.username is None
+        and port != 0
+        and not link.netloc.endswith(":")
+        and "%" not in link.netloc
+        and not link.query
+        and re.fullmatch(r"[a-zA-Z0-9._:-]*", link.fragment) is not None
+    )
+
+
 def verify_results(matrix: dict, gates: set[str]) -> set[str]:
     """Count only successful observations tied to a single immutable candidate."""
     candidate = matrix["candidate"]
@@ -62,9 +87,9 @@ def verify_results(matrix: dict, gates: set[str]) -> set[str]:
     if (
         not isinstance(candidate, dict)
         or set(candidate) != {"commit", "deployment_sha256", "environment"}
+        or not all(required_text(field) for field in candidate.values())
         or not re.fullmatch("[0-9a-f]{40}", candidate["commit"])
         or not re.fullmatch("[0-9a-f]{64}", candidate["deployment_sha256"])
-        or not required_text(candidate["environment"])
     ):
         raise ValueError("incomplete candidate identity")
     shown = set()
@@ -80,13 +105,7 @@ def verify_results(matrix: dict, gates: set[str]) -> set[str]:
             or not required_text(result["evidence"])
         ):
             raise ValueError(f"{gate} missing or mismatched evidence")
-        link = urlsplit(result["evidence"])
-        if (
-            link.scheme != "https"
-            or not link.hostname
-            or link.username
-            or link.password
-        ):
+        if not stable_reference(result["evidence"]):
             raise ValueError(f"{gate} invalid evidence URL")
         if (
             result["level"] in ("deployed", "independent")
@@ -94,6 +113,19 @@ def verify_results(matrix: dict, gates: set[str]) -> set[str]:
         ):
             shown.add(gate)
     return shown
+
+
+def deferred_qualification(requirements: list[dict]) -> dict:
+    # The 2026-12-10 decision concerns buildout scope. RMP-120 is a deliverable
+    # outside the exit rows. Neither a new exit nor a pass follows from deferral.
+    expected = {"RMP-112": "4", "RMP-120": "5"}
+    rows = {r["id"]: r for r in requirements if r["id"] in expected}
+    if {key: row["phase"] for key, row in rows.items()} != expected:
+        raise ValueError("deferred qualification disagrees with the roadmap")
+    return {
+        "decision": DEFERRAL_DECISION,
+        "requirements": {key: rows[key]["verification"] for key in expected},
+    }
 
 
 def report(
@@ -195,7 +227,9 @@ def load() -> dict:
         evidence.PREFIX_ORDER.update(previous)
     if errors:
         raise ValueError(errors[0])
-    return report(matrix, states, reqs, data["evidence"])
+    output = report(matrix, states, reqs, data["evidence"])
+    output["deferred_qualification"] = deferred_qualification(reqs)
+    return output
 
 
 if __name__ == "__main__":

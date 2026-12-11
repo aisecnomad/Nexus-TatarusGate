@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tatarus_core::{
     ActionClass, ActionClasses, Assurance, Clock, DataZone, EnforcementMode, ManualClock, Reason,
-    TaintFlags, TaintView, TicketId, ToolName, Txn, UnixMillis,
+    Sha256Digest, TaintFlags, TaintView, TicketId, ToolName, Txn, UnixMillis,
 };
 use tatarus_crypto::{HmacKey, Secret, sha256};
 use tatarus_inspection::{
@@ -27,10 +27,11 @@ use tatarus_inspection::{
     ProcessingDomain, ProviderClass, ReadSourceSummary, RetentionPolicy, RetryPolicyCheck,
     RouteInspectionConfig, RouterError, RouterMode, RoutingDecision, RoutingInput, SpotlightBlock,
     SpotlightingMode, SpotlightingSeed, StreamAction, StreamFilter, StreamFilterConfig,
-    StreamFindingKind, TicketRedemption, ToolCallDeltaBuffer, ToolDeltaError, ValueKind,
-    WindowCache, WindowConfig, WorkloadIsolation, apply_audit_verdict,
-    apply_content_classifier_verdict, apply_middleware_zone_hint, check_information_barrier,
-    classify_uploaded_file, classify_user_block, evaluate_modality_policy, handle_deep_path_outage,
+    StreamFindingKind, SurveillanceAlert, SurveillanceError, SurveillanceStore, TicketRedemption,
+    ToolCallDeltaBuffer, ToolDeltaError, ValueKind, WatchList, WindowCache, WindowConfig,
+    WorkloadIsolation, apply_audit_verdict, apply_content_classifier_verdict,
+    apply_middleware_zone_hint, check_information_barrier, classify_uploaded_file,
+    classify_user_block, evaluate_modality_policy, handle_deep_path_outage,
     handle_inline_timeout_or_shed, is_bare_confirmation, normalize_for_screening, normalize_url,
     prepare_auditor_view, route_inspection, scan_whole_tool_result, screen_fast_path,
     spotlight_block, strip_marker_shapes, system_prompt_instruction, verify_distinct_model_family,
@@ -454,7 +455,6 @@ fn fast_path_fails_closed_on_stale_compliance_list_and_blocks_restricted_mnpi() 
     let clock = ManualClock::new(UnixMillis(2_000_000));
     let mut list = ComplianceList::new(UnixMillis(2_000_000), Duration::from_secs(60));
     list.add_restricted("Project Valkyrie");
-    list.add_watch("WATCH-9", "Project Atlas");
 
     let pin = default_pin();
     let hit_input = FastPathInput {
@@ -476,23 +476,20 @@ fn fast_path_fails_closed_on_stale_compliance_list_and_blocks_restricted_mnpi() 
     assert_eq!(res.action, InspectionAction::Block);
     assert!(res.detected_classes.contains(&DataClass::Mnpi));
 
-    // Watch-list hit emits an isolated surveillance alert without blocking ordinary flow.
-    let watch_input = FastPathInput {
+    let ordinary_input = FastPathInput {
         content: "Status update for Project Atlas",
         ..hit_input.clone()
     };
-    let watch_res = screen_fast_path(
+    let ordinary_result = screen_fast_path(
         &clock,
         &pin,
         WindowConfig::default(),
         Some(&list),
         None,
-        &watch_input,
+        &ordinary_input,
     )
     .unwrap();
-    assert_eq!(watch_res.action, InspectionAction::Pass);
-    assert_eq!(watch_res.surveillance_alerts.len(), 1);
-    assert_eq!(watch_res.surveillance_alerts[0].entry_id, "WATCH-9");
+    assert_eq!(ordinary_result.action, InspectionAction::Pass);
 
     // Stale list fails closed.
     clock.advance(Duration::from_secs(61));
@@ -503,10 +500,98 @@ fn fast_path_fails_closed_on_stale_compliance_list_and_blocks_restricted_mnpi() 
             WindowConfig::default(),
             Some(&list),
             None,
-            &watch_input
+            &ordinary_input
         ),
         Err(FastPathError::ComplianceList(_))
     ));
+}
+
+#[derive(Default)]
+struct ControlRoomStore {
+    alerts: BTreeMap<(Sha256Digest, Sha256Digest), SurveillanceAlert>,
+    unavailable: bool,
+}
+
+impl SurveillanceStore for ControlRoomStore {
+    fn record(&mut self, alerts: &[SurveillanceAlert]) -> Result<(), SurveillanceError> {
+        if self.unavailable {
+            return Err(SurveillanceError::StoreUnavailable);
+        }
+        for alert in alerts {
+            self.alerts
+                .entry((alert.copy_id, alert.entry_id))
+                .or_insert_with(|| alert.clone());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn watch_matches_and_store_failures_stay_outside_the_fast_path() {
+    let now = UnixMillis(2_000_000);
+    let clock = ManualClock::new(now);
+    let policy_list = ComplianceList::new(now, Duration::from_secs(120));
+    let mut watch_list = WatchList::new(now, Duration::from_secs(30));
+    let rule_id = sha256(b"independent test rule id");
+    let copy_id = sha256(b"trusted test copy id");
+    assert!(watch_list.add(rule_id, "Project Atlas"));
+    let watched = FastPathInput {
+        tenant: "bank",
+        policy_bundle_digest: sha256(b"policy"),
+        zone: DataZone::Zone2,
+        is_pinned_system_prompt: false,
+        content: "Status update for Project Atlas",
+    };
+    let ordinary = FastPathInput {
+        content: "Status update for Project Aster",
+        ..watched.clone()
+    };
+    let inspect = |input: &FastPathInput<'_>| {
+        screen_fast_path(
+            &clock,
+            &default_pin(),
+            WindowConfig::default(),
+            Some(&policy_list),
+            None,
+            input,
+        )
+        .unwrap()
+    };
+    let baseline = inspect(&ordinary);
+    assert_eq!(baseline.action, InspectionAction::Pass);
+    assert_eq!(inspect(&watched), baseline);
+    assert!(!format!("{watched:?}").contains("Project Atlas"));
+
+    let mut store = ControlRoomStore::default();
+    let ordinary_id = sha256(b"ordinary test copy id");
+    watch_list
+        .screen_copy(&clock, ordinary_id, ordinary.content, &mut store)
+        .unwrap();
+    assert!(store.alerts.is_empty());
+    watch_list
+        .screen_copy(&clock, copy_id, watched.content, &mut store)
+        .unwrap();
+    clock.advance(Duration::from_secs(1));
+    watch_list
+        .screen_copy(&clock, copy_id, watched.content, &mut store)
+        .unwrap();
+    assert_eq!(store.alerts.len(), 1);
+    let alert = store.alerts.get(&(copy_id, rule_id)).unwrap();
+    assert_eq!(alert.observed_at, now);
+    assert!(!format!("{alert:?}").contains(&rule_id.to_hex()));
+
+    store.unavailable = true;
+    assert!(matches!(
+        watch_list.screen_copy(&clock, copy_id, watched.content, &mut store),
+        Err(SurveillanceError::StoreUnavailable)
+    ));
+    assert_eq!(inspect(&watched), baseline);
+    clock.advance(Duration::from_secs(31));
+    assert!(matches!(
+        watch_list.screen_copy(&clock, copy_id, watched.content, &mut store),
+        Err(SurveillanceError::Snapshot(_))
+    ));
+    assert_eq!(inspect(&watched), baseline);
 }
 
 // ============================================================================

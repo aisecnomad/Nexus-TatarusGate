@@ -10,6 +10,7 @@
 //! personal data.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,6 @@ use thiserror::Error;
 
 use crate::domains::{
     ComplianceList, ComplianceListError, DataClass, DomainMatrix, DomainViolation,
-    SurveillanceAlert,
 };
 use crate::normalize::{NormalizeError, WindowConfig, normalize_for_screening, sliding_windows};
 
@@ -473,7 +473,7 @@ impl CloudGuardrailConfig {
 }
 
 /// Input to the deterministic fast-path scanner.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FastPathInput<'a> {
     /// Tenant identifier (part of cache key).
     pub tenant: &'a str,
@@ -486,6 +486,18 @@ pub struct FastPathInput<'a> {
     pub is_pinned_system_prompt: bool,
     /// Content bytes to screen.
     pub content: &'a str,
+}
+
+impl fmt::Debug for FastPathInput<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FastPathInput")
+            .field("tenant", &self.tenant)
+            .field("policy_bundle_digest", &self.policy_bundle_digest)
+            .field("zone", &self.zone)
+            .field("is_pinned_system_prompt", &self.is_pinned_system_prompt)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Aggregated result of fast-path screening across all overlapping windows.
@@ -503,8 +515,6 @@ pub struct FastPathResult {
     pub detected_classes: BTreeSet<DataClass>,
     /// All non-sensitive finding descriptors.
     pub findings: Vec<Finding>,
-    /// Isolated compliance surveillance alerts (never returned to callers).
-    pub surveillance_alerts: Vec<SurveillanceAlert>,
     /// Total overlapping windows screened.
     pub windows_total: usize,
     /// Windows served directly from [`WindowCache`].
@@ -565,7 +575,6 @@ pub fn screen_fast_path(
         },
         detected_classes: BTreeSet::new(),
         findings: Vec::new(),
-        surveillance_alerts: Vec::new(),
         windows_total: 0,
         windows_cached: 0,
     };
@@ -646,7 +655,6 @@ pub fn screen_fast_path(
                 span: None,
             });
         }
-        result.surveillance_alerts.extend(comp.surveillance_alerts);
     }
 
     // Raw-content windows preserve original case/prefixes needed by secret

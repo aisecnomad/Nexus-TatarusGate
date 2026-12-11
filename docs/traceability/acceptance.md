@@ -12,9 +12,13 @@ The first command gives totals for the checked-out revision. The second lists th
 
 ## Interpreting results
 
+A [maintainer decision on 2026-12-10](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592365448) defers operational qualification while implementation continues. Both outputs show the required evidence under `deferred_qualification`. Phase 4 still needs measured regional failover under RMP-112. Phase 5 still needs a four-week soak, game days and the outside red-team report under RMP-120. The roadmap lists RMP-120 as a deliverable, so it remains visible separately from the 33 exit gates. Deferral grants no pass or release approval.
+
 A null candidate means no deployment was submitted. Library and integration tests can support a claim without showing it on a deployment. The requirement counts come from [named tests](evidence.yaml). A link to a test cannot close a gate. A phase can also require multiple independent exercises, a particular observation window or an external review. The matrix does not replace the missing specification control matrix or authorise release.
 
 To record a run, set `candidate` to an object with the full Git `commit`, `deployment_sha256` of the immutable deployment manifest and `environment`. Key each entry in `results` by claim or exit ID. Include the same `candidate` object, `level` (library, integrated, deployed or independent), `conditions`, `outcome` (pass, fail or inconclusive), and an HTTPS `evidence` link. An independent result means an independent review of the named deployment. Never include credentials, personal data or signed access links. Retain earlier attempts in the evidence store. Clear results when changing the candidate.
+
+Use a stable HTTPS permalink without user information or query parameters. A simple section anchor such as `#results` is allowed. Keep private reports behind authentication in the evidence store and review the path itself for sensitive data. The dashboard never fetches the link.
 
 A release reviewer must verify the linked evidence, signatures, conditions and exact binary digests. The check validates structure and consistency only. Record any deployed pass in the contract in the same change. A failed or inconclusive rerun removes the deployed designation. No check infers operational status from merged code.
 

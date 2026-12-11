@@ -30,6 +30,57 @@ class AcceptanceTests(unittest.TestCase):
         for gate in report["gates"]:
             for field in ("owner", "test", "failure", "route"):
                 self.assertTrue(gate[field].strip())
+        deferred = report["deferred_qualification"]
+        self.assertTrue(deferred["decision"].endswith("#issuecomment-7592365448"))
+        items = deferred["requirements"]
+        self.assertEqual(set(items), {"RMP-112", "RMP-120"})
+        self.assertIn("regional failover", items["RMP-112"])
+        for activity in ("four consecutive weeks", "game days", "outside red team"):
+            self.assertIn(activity, items["RMP-120"])
+        ids = [gate["id"] for gate in report["gates"]]
+        self.assertEqual(ids.count("RMP-112"), 1)
+        self.assertNotIn("RMP-120", ids)
+
+    def test_missing_or_reassigned_deferred_work_is_detected(self):
+        failover = {"id": "RMP-112", "phase": "4"}
+        misplaced = {"id": "RMP-120", "phase": "4"}
+        for rows in ([failover], [failover, misplaced]):
+            with self.assertRaisesRegex(ValueError, "deferred qualification"):
+                acceptance.deferred_qualification(rows)
+
+    def test_evidence_links_require_stable_https_references(self):
+        for link in (
+            "https://example.org/runs/1#evidence",
+            "https://[::1]:8443/runs/2",
+        ):
+            self.row["evidence"] = link
+            self.assertEqual(acceptance.verify_results(self.matrix, {"RC-1"}), {"RC-1"})
+        for link in (
+            "http://example.org/run",
+            "https://@example.org/run",
+            "https://user@example.org/run",
+            "https://example.org/run?signature=example",
+            "https://example.org/run#access_token=example",
+            "https://example.org:bad/run",
+            "https://example.org:65536/run",
+            "https://exam ple.org/run",
+            "https://example.org/\nrun",
+            "https://example.org\\other/run",
+            "https://example.org%40other/run",
+            "https://[invalid/run",
+        ):
+            with (
+                self.subTest(link=link),
+                self.assertRaisesRegex(ValueError, "^RC-1 invalid evidence URL$"),
+            ):
+                self.row["evidence"] = link
+                acceptance.verify_results(self.matrix, {"RC-1"})
+
+    def test_invalid_candidate_types_are_rejected_consistently(self):
+        for key in self.candidate:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "candidate"):
+                malformed = self.matrix | {"candidate": self.candidate | {key: 1}}
+                acceptance.verify_results(malformed, {"RC-1"})
 
     def test_mixed_revisions_and_unattributed_results_fail(self):
         for key in self.candidate:
