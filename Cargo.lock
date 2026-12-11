@@ -2535,6 +2535,10 @@ dependencies = [
 name = "tatarus-governance"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
  "serde",
  "serde_json",
  "tatarus-canon",
