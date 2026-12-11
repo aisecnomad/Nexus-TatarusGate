@@ -5,6 +5,8 @@
 //! `unwrap` in `clippy.toml` covers their helper functions as well as the tests.
 
 #[cfg(test)]
+mod assurance;
+#[cfg(test)]
 mod common;
 #[cfg(test)]
 mod contract_replay;

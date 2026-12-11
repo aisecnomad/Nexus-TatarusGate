@@ -697,6 +697,35 @@ async fn the_pilot_refuses_even_a_team_permitted_write_before_minting() {
     let outcome = sorted.outcomes[0].statement();
     assert_eq!(outcome.operation_id, intent.operation_id);
     assert_eq!(outcome.outcome, Outcome::NotSent);
+
+    // Remove the commitment in a new signed version and repeat the
+    // identical request. This refusal must precede even the WAL attempt.
+    let attempts = world.replicas.appends_attempted();
+    let mut file = world.registry_file(Some(600));
+    file.version = 2;
+    file.backends[0] = file.backends[0].clone().without_commit_authorization();
+    world.reload_registry(&harness.gateway, &file);
+    let (stream, reply) = submit(
+        &mut envoy,
+        &world,
+        &minted.compact_jws,
+        common::deployment::WRITE_TOOL,
+    )
+    .await;
+    let Some(EnvoyResponse::ImmediateResponse(denied)) = reply.response else {
+        panic!("an unproven write was not refused")
+    };
+    assert_eq!(denied.status.map(|s| s.code), Some(403));
+    assert_eq!(stream.finish().await, 0);
+    assert_eq!(world.replicas.appends_attempted(), attempts);
+    assert!(tokens.records().is_empty());
+
+    // The same backend and caller can still complete an ordinary read.
+    let (stream, reply) = read_once(&mut envoy, &world, &minted.compact_jws).await;
+    let (body, _credential) = forwarded(reply);
+    assert_eq!(body, canonical_tools_call(READ_TOOL, "inv-2026-001", 1));
+    answered(stream).await;
+    assert_eq!(tokens.records().len(), 1);
     harness.stop().await;
 }
 

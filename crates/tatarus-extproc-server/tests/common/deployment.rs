@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
     ActionClass, BackendName, DataZone, Effect, KeyCustody, ManualClock, Namespace, PersonId,
-    PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain, TrustTier,
-    UnixMillis,
+    PodUid, ResourceUri, RevocationCheck, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain,
+    TrustTier, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -36,8 +36,8 @@ use tatarus_policy::{
 };
 use tatarus_registry::pin::pin_tool_definition;
 use tatarus_registry::{
-    AgentEntry, BackendEntry, EdgeEntry, Grant, Registry, RegistryFile, RouteEntry, SourceLabels,
-    StateIsolation, ToolEntry, sign_registry,
+    AgentEntry, BackendEntry, CommitAuthorization, EdgeEntry, Grant, ImageRepository, Registry,
+    RegistryFile, ReviewPolicy, RouteEntry, SourceLabels, StateIsolation, ToolEntry, sign_registry,
 };
 use tatarus_revocation_state::revocation::{Authority, Replica};
 use tatarus_revocation_state::signing_key_from_seed;
@@ -267,7 +267,7 @@ fn entry(
     class: ActionClass,
 ) -> ToolEntry {
     let pin = pin_tool_definition(&definition).unwrap();
-    ToolEntry::new(
+    let mut entry = ToolEntry::new(
         tatarus_core::ToolName::parse(name).unwrap(),
         definition,
         pin,
@@ -277,7 +277,12 @@ fn entry(
     .with_action_classes(vec![class])
     .with_source_labels(SourceLabels::new(false, false))
     .with_output_zone(DataZone::Zone2)
-    .with_idempotent(true)
+    .with_idempotent(true);
+    if effect.is_write() {
+        entry.preview_supported = Some(true);
+        entry.backend_enforces_preview_digest = true;
+    }
+    entry
 }
 
 /// The Token Service's entry catalog, signed by both reviewers.
@@ -540,6 +545,8 @@ impl World {
 
     pub fn registry_file(&self, rate: Option<u32>) -> RegistryFile {
         let finance = Namespace::parse("finance").unwrap();
+        let image_digest = sha256(b"reviewed records connector");
+        let review_due_at = NOW.plus(super::HOUR);
         let mut backend = BackendEntry::new(
             BackendName::parse(CONNECTOR_NAME).unwrap(),
             finance.clone(),
@@ -548,22 +555,33 @@ impl World {
             ResourceUri::parse(CONNECTOR_RESOURCE).unwrap(),
         )
         .with_agentic(false)
-        .with_trust_tier(TrustTier::new(1).unwrap());
+        .with_trust_tier(TrustTier::new(1).unwrap())
+        .with_revocation_check(RevocationCheck::OrderedWithCommit)
+        .with_image(
+            ImageRepository::parse("ghcr.io/aisecnomad/records-connector").unwrap(),
+            image_digest,
+        )
+        .with_review(ReviewPolicy::new(
+            PersonId::parse("person:owner-1").unwrap(),
+            review_due_at,
+        ))
+        .with_commit_authorization(CommitAuthorization {
+            verifies_approval: true,
+            checks_version: true,
+            records_operation_and_approval: true,
+            conformance_report: sha256(b"records connector conformance"),
+            image_digest,
+            review_due_at,
+        });
         backend.tools = vec![
             tool(READ_TOOL, "records:read", Effect::ReadOnly),
             tool(WRITE_TOOL, "records:write", Effect::Additive),
-            {
-                // A high-impact tool must say whether it previews; this one
-                // declares that no preview exists.
-                let mut refund = tool_in_class(
-                    REFUND_TOOL,
-                    "records:write",
-                    Effect::Additive,
-                    ActionClass::FinancialTransaction,
-                );
-                refund.preview_supported = Some(false);
-                refund
-            },
+            tool_in_class(
+                REFUND_TOOL,
+                "records:write",
+                Effect::Additive,
+                ActionClass::FinancialTransaction,
+            ),
         ];
         let mut agent_entry = AgentEntry::new(
             BackendName::parse(AGENT_NAME).unwrap(),
@@ -606,12 +624,26 @@ impl World {
 
     /// The signed Registry, loaded as the gateway loads it.
     pub fn registry(&self, rate: Option<u32>) -> Registry {
-        let file = self.registry_file(rate);
-        let signers: [&dyn Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
-        let envelope = sign_registry(&file, &signers).unwrap();
-        let bytes = canonical_bytes_of(&envelope).unwrap();
+        self.load_registry(&self.registry_file(rate))
+    }
+
+    fn load_registry(&self, file: &RegistryFile) -> Registry {
+        let bytes = self.signed_registry(file);
         let guard = VersionGuard::open(&self._dir.path().join("registry-versions.json")).unwrap();
         Registry::load(&bytes, &self.roots, &guard, NOW).unwrap()
+    }
+
+    /// Re-sign and reload only the Registry while retaining the same
+    /// actor, credential, policy and working keys.
+    pub fn reload_registry<X: ExchangeSource>(&self, gateway: &Deployment<X>, file: &RegistryFile) {
+        let current = gateway.trust();
+        gateway
+            .replace_trust(TrustState {
+                registry: Arc::new(self.load_registry(file)),
+                roots: current.roots.clone(),
+                working_certificates: current.working_certificates.clone(),
+            })
+            .unwrap();
     }
 
     /// The policy store: a floor that forbids financial transactions, and a
