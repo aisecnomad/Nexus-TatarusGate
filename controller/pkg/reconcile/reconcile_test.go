@@ -999,6 +999,11 @@ func buildSignedRegistrySnapshot(
 ) RegistrySnapshot {
 	t.Helper()
 	payloadBytes := buildRegistryFilePayloadBytes(t, version, backends, backendNS)
+	return signRegistryPayload(t, version, parentDigest, backends, backendNS, signers, payloadBytes)
+}
+
+func signRegistryPayload(t *testing.T, version uint64, parentDigest string, backends []string, backendNS map[string]string, signers map[string][]byte, payloadBytes []byte) RegistrySnapshot {
+	t.Helper()
 	sum := sha256.Sum256(payloadBytes)
 	digestHex := hex.EncodeToString(sum[:])
 
@@ -1308,7 +1313,7 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 		t.Fatalf("read registry-v1.dsse.json: %v", err)
 	}
 	v1Digest := digestOfEnvelope(v1Env)
-	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+	v1 := RegistrySnapshot{
 		Version:          1,
 		PayloadDigestHex: v1Digest,
 		Backends:         []string{"payments", "billing"},
@@ -1317,7 +1322,8 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 			"billing":  "billing-team",
 		},
 		DSSEEnvelopeJSON: v1Env,
-	}); err != nil {
+	}
+	if err := rec.ApplyRegistrySnapshot(v1); err != nil {
 		t.Fatalf("ApplyRegistrySnapshot Rust v1 fixture: %v", err)
 	}
 
@@ -1332,7 +1338,7 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 		t.Fatalf("read registry-v2.dsse.json: %v", err)
 	}
 	v2Digest := digestOfEnvelope(v2Env)
-	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+	v2 := RegistrySnapshot{
 		Version:          2,
 		PayloadDigestHex: v2Digest,
 		ParentDigestHex:  v1Digest,
@@ -1342,7 +1348,8 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 			"saas-crm": "sales",
 		},
 		DSSEEnvelopeJSON: v2Env,
-	}); err != nil {
+	}
+	if err := rec.ApplyRegistrySnapshot(v2); err != nil {
 		t.Fatalf("ApplyRegistrySnapshot Rust v2 fixture: %v", err)
 	}
 
@@ -1353,6 +1360,10 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 	if emitted, v := rec.ReconcileRoute(crmRoute); emitted == nil || len(v) != 0 {
 		t.Fatalf("expected remote_saas_mcp route admission from Rust v2 fixture, got %v", v)
 	}
+
+	t.Run("discovery isolates unchanged payments from sales promotion", func(t *testing.T) {
+		testDiscoveryRustRegistry(t, reviewers, v1, v2, payRoute, crmRoute)
+	})
 }
 
 func TestSignedReconcilerTrustImmutabilityAndDSSEAttackCases(t *testing.T) {
