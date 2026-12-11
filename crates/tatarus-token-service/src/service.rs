@@ -2199,7 +2199,10 @@ impl TokenService {
                     && subject.target == target_uri
                     && subject.backend == req.target_backend
                     && req.target_tool.as_ref() == Some(&subject.tool)
-                    && subject.actor_chain.last() == Some(actor_spiffe);
+                    // Approval subjects list the root first. The verified parent
+                    // lists its current actor first and excludes this new hop.
+                    && subject.actor_chain.iter().rev().eq(std::iter::once(actor_spiffe)
+                        .chain(parent.act.iter().flat_map(ActorChain::actors)));
                 if !names_this_call {
                     return Err(MintError::Approval(ApprovalRefusal::OtherCall));
                 }

@@ -232,6 +232,16 @@ impl Approved {
         let owner_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let file = RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0)
             .with_backend(backend)
+            .with_agent(
+                AgentEntry::new(
+                    name("planner-agent"),
+                    spiffe("finance", "planner-agent"),
+                    ResourceUri::parse("https://planner.internal/a2a").unwrap(),
+                    owner.clone(),
+                )
+                .with_trust_tier(TrustTier::new(1).unwrap())
+                .with_autonomy_level(AutonomyLevel::L4),
+            )
             .with_agent(specialist)
             .with_approver(ApproverEntry {
                 person: PersonId::parse("person:the-user").unwrap(),
@@ -269,7 +279,10 @@ impl Approved {
             idempotency_key: None,
             target: payments(),
             sub: Subject::User(self.user.clone()),
-            actor_chain: vec![spiffe("finance", "specialist-agent")],
+            actor_chain: vec![
+                spiffe("finance", "planner-agent"),
+                spiffe("finance", "specialist-agent"),
+            ],
             txn: self.root.claims.txn.clone(),
             policy_version: "floor:v1+finance:v1".to_owned(),
             holding_rules: BTreeSet::from([rule()]),
@@ -618,6 +631,28 @@ fn a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject() {
 }
 
 #[test]
+fn approval_omitting_the_upstream_actor_cannot_authorize_the_same_caller() {
+    let mut world = Approved::new();
+    let mut subject = world.subject();
+    // The parent token delegates from the planner. Approve a different path
+    // to the same specialist and bind the durable intent to that exact ticket.
+    subject.actor_chain = vec![spiffe("finance", "specialist-agent")];
+    let ticket = world.approved_ticket(subject.clone(), 0x46);
+    let h = *ticket.h();
+    let ticket_id = ticket.ticket_id().clone();
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    world.write_intent(1, Some(h));
+    let before = world.charged();
+    assert_eq!(
+        world
+            .exchange(1, Some(evidence_for(&ticket_id, subject)))
+            .err(),
+        Some(refused(ApprovalRefusal::OtherCall))
+    );
+    assert_eq!(world.charged(), before);
+}
+
+#[test]
 fn an_approval_for_another_call_is_refused_before_the_ticket_is_touched() {
     let mut world = Approved::new();
     let subject = world.subject();
@@ -640,6 +675,13 @@ fn an_approval_for_another_call_is_refused_before_the_ticket_is_touched() {
         actor_chain: vec![spiffe("finance", "sub-specialist")],
         ..subject.clone()
     };
+    let other_upstream = ApprovalSubject {
+        actor_chain: vec![
+            spiffe("finance", "sub-specialist"),
+            spiffe("finance", "specialist-agent"),
+        ],
+        ..subject.clone()
+    };
     let other_target = ApprovalSubject {
         target: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
         ..subject.clone()
@@ -652,6 +694,7 @@ fn an_approval_for_another_call_is_refused_before_the_ticket_is_touched() {
         ("tree", other_tree),
         ("user", other_user),
         ("caller", other_caller),
+        ("upstream", other_upstream),
         ("target", other_target),
         ("tool", other_tool),
     ] {
