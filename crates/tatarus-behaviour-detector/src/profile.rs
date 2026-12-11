@@ -36,7 +36,7 @@ pub struct Profile {
     pub max_calls_per_tree: u64,
 
     /// The most calls allowed in a sliding window of
-    /// [`frequency_window_ms`] milliseconds.
+    /// [`Self::frequency_window_ms`] milliseconds.
     pub max_calls_per_window: u64,
 
     /// The width of the frequency window, in milliseconds.

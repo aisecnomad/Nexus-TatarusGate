@@ -194,8 +194,7 @@ impl AgentManifest {
         let trust_tier = resolve_trust_tier(self.requested_trust_tier, grant.trust_tier);
         let autonomy_level =
             resolve_autonomy_level(self.requested_autonomy_level, grant.autonomy_level);
-        let egress_domains =
-            resolve_egress(&self.requested_egress_domains, &grant.egress_domains);
+        let egress_domains = resolve_egress(&self.requested_egress_domains, &grant.egress_domains);
         let max_hops = resolve_hops(self.requested_max_hops, grant.max_hops);
         let max_spend = resolve_spend(self.requested_max_spend, grant.max_spend);
         CompiledConfig {

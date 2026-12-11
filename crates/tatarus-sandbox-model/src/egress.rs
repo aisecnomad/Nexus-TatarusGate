@@ -136,8 +136,14 @@ mod tests {
     #[test]
     fn allowed_destination_passes() {
         let r = rules();
-        assert_eq!(r.check("api.example.com", 443, true), EgressVerdict::Allow(0));
-        assert_eq!(r.check("metrics.internal", 9090, false), EgressVerdict::Allow(1));
+        assert_eq!(
+            r.check("api.example.com", 443, true),
+            EgressVerdict::Allow(0)
+        );
+        assert_eq!(
+            r.check("metrics.internal", 9090, false),
+            EgressVerdict::Allow(1)
+        );
     }
 
     #[test]

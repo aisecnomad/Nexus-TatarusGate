@@ -151,7 +151,10 @@ mod tests {
         state.record_pull(digest(1), UnixMillis(100_000));
         // 15 minutes + 1 ms later.
         let stale_time = 100_000 + i64::try_from(STALENESS_LIMIT_MS).unwrap_or(i64::MAX) + 1;
-        assert_eq!(state.staleness(UnixMillis(stale_time)), BundleStaleness::Stale);
+        assert_eq!(
+            state.staleness(UnixMillis(stale_time)),
+            BundleStaleness::Stale
+        );
     }
 
     #[test]
@@ -159,7 +162,10 @@ mod tests {
         let mut state = BundleState::new(DEFAULT_PULL_INTERVAL_MS);
         state.record_pull(digest(1), UnixMillis(100_000));
         let at_limit = 100_000 + i64::try_from(STALENESS_LIMIT_MS).unwrap_or(i64::MAX);
-        assert_eq!(state.staleness(UnixMillis(at_limit)), BundleStaleness::Aging);
+        assert_eq!(
+            state.staleness(UnixMillis(at_limit)),
+            BundleStaleness::Aging
+        );
     }
 
     #[test]

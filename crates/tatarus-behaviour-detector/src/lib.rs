@@ -33,7 +33,7 @@ mod verdict;
 
 pub use canary::{CanaryOutcome, CanaryProbe, CanaryRecord};
 pub use counters::{CallRecord, TreeCounters};
-pub use profile::{Profile, ProfileError, DEFAULT_PROFILE};
+pub use profile::{DEFAULT_PROFILE, Profile, ProfileError};
 pub use verdict::{Anomaly, AnomalyKind, Verdict};
 
 use tatarus_core::{Clock, SpiffeId};
@@ -166,13 +166,25 @@ mod tests {
         let mut counters = TreeCounters::new();
         let r = record();
 
-        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
-        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
-        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
         // Fourth call exceeds the budget of 3.
         assert!(matches!(
             check(&profile, &mut counters, &r, &clock),
-            Verdict::Deny(Anomaly { kind: AnomalyKind::StepBudgetExhausted, .. })
+            Verdict::Deny(Anomaly {
+                kind: AnomalyKind::StepBudgetExhausted,
+                ..
+            })
         ));
     }
 
@@ -187,16 +199,28 @@ mod tests {
         let mut counters = TreeCounters::new();
         let r = record();
 
-        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
-        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
         // Third concurrent call (none completed) hits the limit.
         assert!(matches!(
             check(&profile, &mut counters, &r, &clock),
-            Verdict::Deny(Anomaly { kind: AnomalyKind::ConcurrencyExceeded, .. })
+            Verdict::Deny(Anomaly {
+                kind: AnomalyKind::ConcurrencyExceeded,
+                ..
+            })
         ));
         // After completing one, the next call passes.
         complete(&mut counters);
-        assert!(matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass));
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
     }
 
     #[test]
@@ -209,16 +233,19 @@ mod tests {
         let mut counters = TreeCounters::new();
         let r = record();
 
-        let _ = check(&profile, &mut counters, &r, &clock);
-        let _ = check(&profile, &mut counters, &r, &clock);
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
+        assert!(matches!(
+            check(&profile, &mut counters, &r, &clock),
+            Verdict::Pass
+        ));
         // Denied but still counted in the frequency window.
         let denied = check(&profile, &mut counters, &r, &clock);
         assert!(matches!(denied, Verdict::Deny(_)));
         // The denied call's timestamp is in the window.
-        assert_eq!(
-            counters.calls_in_window(UnixMillis(100_000), 10_000),
-            3
-        );
+        assert_eq!(counters.calls_in_window(UnixMillis(100_000), 10_000), 3);
     }
 }
 
@@ -256,7 +283,7 @@ mod property_tests {
             let mut passes = 0_u64;
             for _ in 0..call_count {
                 if matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass) {
-                    passes += 1;
+                    passes = passes.checked_add(1).unwrap();
                 }
             }
             prop_assert!(passes <= budget, "got {passes} passes with budget {budget}");

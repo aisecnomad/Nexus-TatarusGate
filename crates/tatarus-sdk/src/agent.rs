@@ -21,7 +21,10 @@ impl LogicalAgent {
     /// Creates a new logical agent.
     #[must_use]
     pub fn new(identity: SpiffeId, display_name: String) -> Self {
-        Self { identity, display_name }
+        Self {
+            identity,
+            display_name,
+        }
     }
 
     /// The agent's workload identity.
@@ -52,11 +55,7 @@ pub struct AgentDeclaration {
 impl AgentDeclaration {
     /// Creates a new declaration.
     #[must_use]
-    pub fn new(
-        agent: LogicalAgent,
-        runtime_identity: SpiffeId,
-        on_behalf_of_user: bool,
-    ) -> Self {
+    pub fn new(agent: LogicalAgent, runtime_identity: SpiffeId, on_behalf_of_user: bool) -> Self {
         Self {
             agent,
             runtime_identity,

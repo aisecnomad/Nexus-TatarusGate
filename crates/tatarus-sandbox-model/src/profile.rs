@@ -177,9 +177,18 @@ mod tests {
 
     #[test]
     fn runtime_class_selection() {
-        assert_eq!(select_runtime_class(CodeOrigin::FirstParty), RuntimeClass::Gvisor);
-        assert_eq!(select_runtime_class(CodeOrigin::ThirdParty), RuntimeClass::Kata);
-        assert_eq!(select_runtime_class(CodeOrigin::Untrusted), RuntimeClass::Kata);
+        assert_eq!(
+            select_runtime_class(CodeOrigin::FirstParty),
+            RuntimeClass::Gvisor
+        );
+        assert_eq!(
+            select_runtime_class(CodeOrigin::ThirdParty),
+            RuntimeClass::Kata
+        );
+        assert_eq!(
+            select_runtime_class(CodeOrigin::Untrusted),
+            RuntimeClass::Kata
+        );
     }
 
     #[test]

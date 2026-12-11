@@ -22,13 +22,19 @@ impl MemoryScope {
     /// A scope owned by a single user with no tenant boundary.
     #[must_use]
     pub fn user(owner: Subject) -> Self {
-        Self { owner, tenant_id: None }
+        Self {
+            owner,
+            tenant_id: None,
+        }
     }
 
     /// A scope owned by a single user within a tenant.
     #[must_use]
     pub fn tenant_user(owner: Subject, tenant_id: String) -> Self {
-        Self { owner, tenant_id: Some(tenant_id) }
+        Self {
+            owner,
+            tenant_id: Some(tenant_id),
+        }
     }
 
     /// The owning subject.
@@ -98,7 +104,9 @@ pub fn check_read_access(
         }
     }
     // Check for a matching grant.
-    grants.iter().any(|g| g.reader() == reader && g.owner() == scope.owner())
+    grants
+        .iter()
+        .any(|g| g.reader() == reader && g.owner() == scope.owner())
 }
 
 #[cfg(test)]
@@ -136,14 +144,24 @@ mod tests {
     fn cross_tenant_read_is_always_denied() {
         let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
         let grant = ReadGrant::new(bob(), alice());
-        assert!(!check_read_access(&bob(), &scope, Some("tenant-b"), &[grant]));
+        assert!(!check_read_access(
+            &bob(),
+            &scope,
+            Some("tenant-b"),
+            &[grant]
+        ));
     }
 
     #[test]
     fn same_tenant_grant_works() {
         let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
         let grant = ReadGrant::new(bob(), alice());
-        assert!(check_read_access(&bob(), &scope, Some("tenant-a"), &[grant]));
+        assert!(check_read_access(
+            &bob(),
+            &scope,
+            Some("tenant-a"),
+            &[grant]
+        ));
     }
 
     #[test]

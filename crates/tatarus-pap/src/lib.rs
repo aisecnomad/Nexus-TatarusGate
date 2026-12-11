@@ -63,7 +63,6 @@ pub use advisor::{
     MAX_ADVISOR_RESPONSE_BYTES, MAX_REMOTE_DEADLINE_MS, SAME_HOST_DEADLINE_MS,
     evaluate_with_advisor, parse_advisor_response,
 };
-pub use floor::RELEASE_1A_FLOOR;
 pub use bundle::{
     ActiveBundle, BundleLoadError, BundleSignError, EngineBundleLoader, MIN_PLATFORM_SIGNERS,
     MIN_TEAM_SIGNERS, PLATFORM_VERSION_SCOPE, POLICY_BUNDLE_SCHEMA, POLICY_VERSION_KIND,
@@ -71,6 +70,7 @@ pub use bundle::{
     rollback_platform_bundle, rollback_platform_bundle_with_inventory, sign_platform_bundle,
     sign_team_bundle, team_version_scope, verify_policy_bundle_envelope,
 };
+pub use floor::RELEASE_1A_FLOOR;
 pub use proofs::{
     ConfinementAxis, ConfinementCounterexample, FloorCounterexample, OutcomeSummary,
     PapLintFinding, PapLintKind, ProofError, ProofReport, TeamInventory, lint_bundle,

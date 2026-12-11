@@ -175,7 +175,10 @@ impl HandshakeState {
             Self::Active { expires_at, .. } if now.as_millis() >= expires_at.as_millis() => {
                 Self::Expired
             }
-            other @ (Self::Unregistered | Self::Pending { .. } | Self::Active { .. } | Self::Expired) => other,
+            other @ (Self::Unregistered
+            | Self::Pending { .. }
+            | Self::Active { .. }
+            | Self::Expired) => other,
         }
     }
 }
@@ -223,21 +226,13 @@ mod tests {
 
     #[test]
     fn ack_not_expired() {
-        let ack = RegistrationAck::new(
-            test_token(),
-            "1.0.0".to_string(),
-            UnixMillis(2_000_000),
-        );
+        let ack = RegistrationAck::new(test_token(), "1.0.0".to_string(), UnixMillis(2_000_000));
         assert!(!ack.is_expired(UnixMillis(1_000_000)));
     }
 
     #[test]
     fn ack_expired() {
-        let ack = RegistrationAck::new(
-            test_token(),
-            "1.0.0".to_string(),
-            UnixMillis(2_000_000),
-        );
+        let ack = RegistrationAck::new(test_token(), "1.0.0".to_string(), UnixMillis(2_000_000));
         assert!(ack.is_expired(UnixMillis(2_000_000)));
         assert!(ack.is_expired(UnixMillis(3_000_000)));
     }
@@ -257,11 +252,7 @@ mod tests {
         let state = HandshakeState::Pending { registration: reg };
         assert!(!state.is_active());
 
-        let ack = RegistrationAck::new(
-            test_token(),
-            "1.0.0".to_string(),
-            UnixMillis(2_000_000),
-        );
+        let ack = RegistrationAck::new(test_token(), "1.0.0".to_string(), UnixMillis(2_000_000));
         let state = state.accept_ack(&ack);
         assert!(state.is_active());
 
@@ -275,11 +266,7 @@ mod tests {
 
     #[test]
     fn accept_ack_only_from_pending() {
-        let ack = RegistrationAck::new(
-            test_token(),
-            "1.0.0".to_string(),
-            UnixMillis(2_000_000),
-        );
+        let ack = RegistrationAck::new(test_token(), "1.0.0".to_string(), UnixMillis(2_000_000));
 
         let state = HandshakeState::Unregistered;
         let state = state.accept_ack(&ack);

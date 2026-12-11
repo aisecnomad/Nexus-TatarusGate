@@ -12,7 +12,7 @@ use tatarus_core::{DataZone, Sha256Digest, SpiffeId, Subject, TaintFlags, UnixMi
 
 use crate::entry::{MemoryEntry, MemoryEntryError, Provenance};
 use crate::partition::Partition;
-use crate::scope::{check_read_access, MemoryScope, ReadGrant};
+use crate::scope::{MemoryScope, ReadGrant, check_read_access};
 use crate::tombstone::Tombstone;
 
 /// Default scratchpad TTL: 7 days in milliseconds.
@@ -204,9 +204,7 @@ pub fn check_read(
     // Tombstone check: a tombstone for the entry's partition or digest
     // blocks the read.
     for ts in tombstones {
-        if ts.blocks_partition(entry.partition())
-            || ts.blocks_digest(entry.digest())
-        {
+        if ts.blocks_partition(entry.partition()) || ts.blocks_digest(entry.digest()) {
             return ReadVerdict::Deny(ReadDeny::TombstoneBlocked);
         }
     }
@@ -311,7 +309,13 @@ mod tests {
             None,
             &[],
         );
-        assert!(matches!(v, WriteVerdict::Accept { effective_zone: DataZone::Zone2, .. }));
+        assert!(matches!(
+            v,
+            WriteVerdict::Accept {
+                effective_zone: DataZone::Zone2,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -330,7 +334,10 @@ mod tests {
             &[],
         );
         match v {
-            WriteVerdict::Accept { entry, effective_zone } => {
+            WriteVerdict::Accept {
+                entry,
+                effective_zone,
+            } => {
                 assert_eq!(entry.partition(), Partition::Scratchpad);
                 assert_eq!(effective_zone, DataZone::Zone3);
             }
@@ -353,7 +360,10 @@ mod tests {
             None,
             &[],
         );
-        assert!(matches!(v, WriteVerdict::Deny(WriteDeny::TaintedTreeCuratedDenied)));
+        assert!(matches!(
+            v,
+            WriteVerdict::Deny(WriteDeny::TaintedTreeCuratedDenied)
+        ));
     }
 
     #[test]
@@ -371,7 +381,10 @@ mod tests {
             None,
             &[],
         );
-        assert!(matches!(v, WriteVerdict::Deny(WriteDeny::SensitiveRouteBlocked)));
+        assert!(matches!(
+            v,
+            WriteVerdict::Deny(WriteDeny::SensitiveRouteBlocked)
+        ));
     }
 
     #[test]
@@ -421,9 +434,8 @@ mod tests {
         );
         match v {
             WriteVerdict::Accept { entry, .. } => {
-                let expected_expiry = 100_000_i64.saturating_add(
-                    i64::try_from(DEFAULT_SCRATCHPAD_TTL_MS).unwrap_or(i64::MAX),
-                );
+                let expected_expiry = 100_000_i64
+                    .saturating_add(i64::try_from(DEFAULT_SCRATCHPAD_TTL_MS).unwrap_or(i64::MAX));
                 assert_eq!(entry.expires_at(), Some(UnixMillis(expected_expiry)));
             }
             WriteVerdict::Deny(d) => panic!("unexpected deny: {d}"),
@@ -448,18 +460,19 @@ mod tests {
             Some(3_600_000),
             &[],
         );
-        assert!(matches!(v, WriteVerdict::Accept { effective_zone: DataZone::Zone3, .. }));
+        assert!(matches!(
+            v,
+            WriteVerdict::Accept {
+                effective_zone: DataZone::Zone3,
+                ..
+            }
+        ));
     }
 
     // --- Read tests ---
 
     fn make_entry(partition: Partition, author: &Subject) -> MemoryEntry {
-        let prov = Provenance::new(
-            author.clone(),
-            tree(),
-            DataZone::Zone2,
-            UnixMillis(50_000),
-        );
+        let prov = Provenance::new(author.clone(), tree(), DataZone::Zone2, UnixMillis(50_000));
         MemoryEntry::new(
             digest_a(),
             partition,
@@ -475,7 +488,11 @@ mod tests {
         let entry = make_entry(Partition::Curated, &alice());
         let v = check_read(&read_ctx_alice(), &entry, &[], None);
         match v {
-            ReadVerdict::Accept { zone, spotlight, taints_reader } => {
+            ReadVerdict::Accept {
+                zone,
+                spotlight,
+                taints_reader,
+            } => {
                 assert_eq!(zone, DataZone::Zone2);
                 assert!(!spotlight);
                 assert!(!taints_reader);
@@ -497,7 +514,11 @@ mod tests {
         .expect("valid");
         let v = check_read(&read_ctx_alice(), &entry, &[], None);
         match v {
-            ReadVerdict::Accept { zone, spotlight, taints_reader } => {
+            ReadVerdict::Accept {
+                zone,
+                spotlight,
+                taints_reader,
+            } => {
                 assert_eq!(zone, DataZone::Zone3);
                 assert!(spotlight);
                 assert!(taints_reader);
@@ -517,7 +538,11 @@ mod tests {
         };
         let v = check_read(&ctx, &entry, &[], None);
         match v {
-            ReadVerdict::Accept { zone, spotlight, taints_reader } => {
+            ReadVerdict::Accept {
+                zone,
+                spotlight,
+                taints_reader,
+            } => {
                 assert_eq!(zone, DataZone::Zone3);
                 assert!(spotlight);
                 assert!(taints_reader);
@@ -550,12 +575,7 @@ mod tests {
     #[test]
     fn tombstone_by_digest_blocks_read() {
         let entry = make_entry(Partition::Curated, &alice());
-        let ts = Tombstone::new(
-            alice(),
-            vec![],
-            vec![digest_a()],
-            UnixMillis(90_000),
-        );
+        let ts = Tombstone::new(alice(), vec![], vec![digest_a()], UnixMillis(90_000));
         let v = check_read(&read_ctx_alice(), &entry, &[ts], None);
         assert!(matches!(v, ReadVerdict::Deny(ReadDeny::TombstoneBlocked)));
     }
@@ -590,7 +610,13 @@ mod tests {
     fn digest_match_accepted() {
         let entry = make_entry(Partition::Curated, &alice());
         let v = check_read(&read_ctx_alice(), &entry, &[], Some(&digest_a()));
-        assert!(matches!(v, ReadVerdict::Accept { zone: DataZone::Zone2, .. }));
+        assert!(matches!(
+            v,
+            ReadVerdict::Accept {
+                zone: DataZone::Zone2,
+                ..
+            }
+        ));
     }
 }
 

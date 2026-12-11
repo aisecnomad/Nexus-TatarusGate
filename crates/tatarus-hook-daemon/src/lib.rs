@@ -27,9 +27,9 @@ mod peer;
 mod session;
 mod verdict;
 
-pub use bundle::{BundleState, BundleStaleness, DEFAULT_PULL_INTERVAL_MS, STALENESS_LIMIT_MS};
-pub use peer::{verify_peer, PeerCredential, PeerVerifyError};
+pub use bundle::{BundleStaleness, BundleState, DEFAULT_PULL_INTERVAL_MS, STALENESS_LIMIT_MS};
+pub use peer::{PeerCredential, PeerVerifyError, verify_peer};
 pub use session::{SessionConfig, SessionState};
 pub use verdict::{
-    resolve_headless, resolve_offline, HookDenyReason, HookVerdict, ToolPhase, ToolRequest,
+    HookDenyReason, HookVerdict, ToolPhase, ToolRequest, resolve_headless, resolve_offline,
 };

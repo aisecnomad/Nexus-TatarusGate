@@ -86,11 +86,7 @@ fn canary_record(identity: &SpiffeId, signature: Sha256Digest) -> CallRecord {
     }
 }
 
-fn probe_step_budget(
-    profile: &Profile,
-    identity: &SpiffeId,
-    clock: &dyn Clock,
-) -> CanaryProbe {
+fn probe_step_budget(profile: &Profile, identity: &SpiffeId, clock: &dyn Clock) -> CanaryProbe {
     let mut counters = TreeCounters::new();
     counters.total_calls = profile.max_calls_per_tree;
     let record = canary_record(identity, canary_digest(1));
@@ -104,11 +100,7 @@ fn probe_step_budget(
     }
 }
 
-fn probe_frequency(
-    profile: &Profile,
-    identity: &SpiffeId,
-    clock: &dyn Clock,
-) -> CanaryProbe {
+fn probe_frequency(profile: &Profile, identity: &SpiffeId, clock: &dyn Clock) -> CanaryProbe {
     let mut counters = TreeCounters::new();
     // Fill the window with max_calls_per_window calls at the current time,
     // then one more should trigger.
@@ -129,11 +121,7 @@ fn probe_frequency(
     }
 }
 
-fn probe_tool_repetition(
-    profile: &Profile,
-    identity: &SpiffeId,
-    clock: &dyn Clock,
-) -> CanaryProbe {
+fn probe_tool_repetition(profile: &Profile, identity: &SpiffeId, clock: &dyn Clock) -> CanaryProbe {
     let mut counters = TreeCounters::new();
     counters.last_tool = Some((canary_tool(), profile.max_consecutive_same_tool));
     let record = canary_record(identity, canary_digest(3));
@@ -147,11 +135,7 @@ fn probe_tool_repetition(
     }
 }
 
-fn probe_loop(
-    profile: &Profile,
-    identity: &SpiffeId,
-    clock: &dyn Clock,
-) -> CanaryProbe {
+fn probe_loop(profile: &Profile, identity: &SpiffeId, clock: &dyn Clock) -> CanaryProbe {
     let mut counters = TreeCounters::new();
     let sig = canary_digest(4);
     counters
@@ -168,11 +152,7 @@ fn probe_loop(
     }
 }
 
-fn probe_concurrency(
-    profile: &Profile,
-    identity: &SpiffeId,
-    clock: &dyn Clock,
-) -> CanaryProbe {
+fn probe_concurrency(profile: &Profile, identity: &SpiffeId, clock: &dyn Clock) -> CanaryProbe {
     let mut counters = TreeCounters::new();
     counters.in_flight = u32::try_from(profile.max_concurrent_calls).unwrap_or(u32::MAX);
     let record = canary_record(identity, canary_digest(5));

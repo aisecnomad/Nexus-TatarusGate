@@ -160,8 +160,7 @@ when {
 mod tests {
     use super::*;
     use tatarus_policy::{
-        ANNOTATION_SEMANTICS, BundleSource, BundleVersion, PlatformFloor, PolicySchema,
-        BASE_SCHEMA,
+        ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, PlatformFloor, PolicySchema,
     };
 
     fn base_schema() -> PolicySchema {

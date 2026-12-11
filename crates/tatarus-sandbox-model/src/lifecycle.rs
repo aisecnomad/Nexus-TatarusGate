@@ -86,11 +86,9 @@ impl PodState {
                 Ok(())
             }
             Self::Running { .. } => Err(TransitionError::NotPending { current: "running" }),
-            Self::Terminated { .. } => {
-                Err(TransitionError::NotPending {
-                    current: "terminated",
-                })
-            }
+            Self::Terminated { .. } => Err(TransitionError::NotPending {
+                current: "terminated",
+            }),
         }
     }
 

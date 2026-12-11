@@ -89,7 +89,10 @@ mod tests {
         let v = check_admission(1, 1, 30_000, false, false);
         assert!(matches!(
             v,
-            ShimVerdict::Deny(ShimDenyReason::ConcurrencyExhausted { active: 1, limit: 1 })
+            ShimVerdict::Deny(ShimDenyReason::ConcurrencyExhausted {
+                active: 1,
+                limit: 1
+            })
         ));
     }
 

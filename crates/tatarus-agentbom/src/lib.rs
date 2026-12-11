@@ -23,9 +23,9 @@ mod manifest;
 
 pub use component::{AgentComponent, ComponentKind};
 pub use envelope::{
-    Envelope, EnvelopeError, EnvelopeSignature, CYCLONEDX_PREDICATE_TYPE, INTOTO_PAYLOAD_TYPE,
+    CYCLONEDX_PREDICATE_TYPE, Envelope, EnvelopeError, EnvelopeSignature, INTOTO_PAYLOAD_TYPE,
 };
-pub use field::{FieldClass, FieldEntry, FIELD_TABLE};
+pub use field::{FIELD_TABLE, FieldClass, FieldEntry};
 pub use manifest::{
-    AgentManifest, CompiledConfig, Grant, ManifestError, ToolPin, PLATFORM_HOP_CEILING,
+    AgentManifest, CompiledConfig, Grant, ManifestError, PLATFORM_HOP_CEILING, ToolPin,
 };

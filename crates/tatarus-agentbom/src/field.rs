@@ -88,7 +88,10 @@ mod tests {
             .filter(|e| e.class == FieldClass::Fact)
             .map(|e| e.name)
             .collect();
-        assert_eq!(facts, vec!["workload_spiffe_id", "per_tool_definition_digest"]);
+        assert_eq!(
+            facts,
+            vec!["workload_spiffe_id", "per_tool_definition_digest"]
+        );
     }
 
     #[test]

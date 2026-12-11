@@ -17,5 +17,5 @@ mod error;
 mod request;
 
 pub use agent::{AgentDeclaration, LogicalAgent};
-pub use error::{classify_status, GatewayError, GatewayErrorKind};
-pub use request::{interpret_http_response, GatewayRequest, GatewayResponse, ResponseStatus};
+pub use error::{GatewayError, GatewayErrorKind, classify_status};
+pub use request::{GatewayRequest, GatewayResponse, ResponseStatus, interpret_http_response};

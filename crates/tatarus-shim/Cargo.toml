@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 tatarus-core = { path = "../tatarus-core" }
-tatarus-sandbox = { path = "../tatarus-sandbox" }
+tatarus-sandbox-model = { path = "../tatarus-sandbox-model" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

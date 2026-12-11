@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::SpiffeId;
-use tatarus_sandbox::PropagationMode;
+use tatarus_sandbox_model::PropagationMode;
 
 /// Validated shim configuration.
 ///
@@ -98,9 +98,9 @@ impl ShimConfig {
 
 /// Default configuration for Release 1a.
 pub const DEFAULT_CONFIG_VALUES: (u32, u64, u32) = (
-    1,       // max_concurrent_calls (proxy_shim enforces 1)
-    30_000,  // deadline_ms (30 seconds)
-    8,       // max_pool_connections
+    1,      // max_concurrent_calls (proxy_shim enforces 1)
+    30_000, // deadline_ms (30 seconds)
+    8,      // max_pool_connections
 );
 
 #[cfg(test)]
@@ -129,49 +129,31 @@ mod tests {
 
     #[test]
     fn proxy_shim_rejects_concurrent_calls_above_one() {
-        let result = ShimConfig::new(
-            pod_id(),
-            PropagationMode::ProxyShim,
-            2,
-            30_000,
-            8,
-        );
-        assert!(matches!(result, Err(ShimConfigError::ProxyShimConcurrency(2))));
+        let result = ShimConfig::new(pod_id(), PropagationMode::ProxyShim, 2, 30_000, 8);
+        assert!(matches!(
+            result,
+            Err(ShimConfigError::ProxyShimConcurrency(2))
+        ));
     }
 
     #[test]
     fn bearer_swap_allows_multiple_concurrent_calls() {
-        let result = ShimConfig::new(
-            pod_id(),
-            PropagationMode::BearerSwap,
-            4,
-            30_000,
-            8,
-        );
+        let result = ShimConfig::new(pod_id(), PropagationMode::BearerSwap, 4, 30_000, 8);
         assert!(result.is_ok());
     }
 
     #[test]
     fn deadline_below_one_second_is_refused() {
-        let result = ShimConfig::new(
-            pod_id(),
-            PropagationMode::ProxyShim,
-            1,
-            999,
-            8,
-        );
-        assert!(matches!(result, Err(ShimConfigError::DeadlineTooShort(999))));
+        let result = ShimConfig::new(pod_id(), PropagationMode::ProxyShim, 1, 999, 8);
+        assert!(matches!(
+            result,
+            Err(ShimConfigError::DeadlineTooShort(999))
+        ));
     }
 
     #[test]
     fn zero_pool_connections_is_refused() {
-        let result = ShimConfig::new(
-            pod_id(),
-            PropagationMode::ProxyShim,
-            1,
-            30_000,
-            0,
-        );
+        let result = ShimConfig::new(pod_id(), PropagationMode::ProxyShim, 1, 30_000, 0);
         assert!(matches!(result, Err(ShimConfigError::PoolTooSmall(0))));
     }
 }

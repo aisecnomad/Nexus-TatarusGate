@@ -12,8 +12,7 @@ use serde_json::Value;
 pub const INTOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 
 /// The in-toto statement type for CycloneDX.
-pub const CYCLONEDX_PREDICATE_TYPE: &str =
-    "https://cyclonedx.org/bom/v1.7";
+pub const CYCLONEDX_PREDICATE_TYPE: &str = "https://cyclonedx.org/bom/v1.7";
 
 /// A DSSE envelope carrying an in-toto statement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,8 +83,7 @@ impl Envelope {
     ///
     /// Returns [`EnvelopeError`] when the structure is invalid.
     pub fn from_json(bytes: &[u8]) -> Result<Self, EnvelopeError> {
-        let env: Self = serde_json::from_slice(bytes)
-            .map_err(|_| EnvelopeError::InvalidJson)?;
+        let env: Self = serde_json::from_slice(bytes).map_err(|_| EnvelopeError::InvalidJson)?;
         env.validate()?;
         Ok(env)
     }

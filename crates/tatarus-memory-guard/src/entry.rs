@@ -28,7 +28,12 @@ impl Provenance {
         source_zone: DataZone,
         written_at: UnixMillis,
     ) -> Self {
-        Self { author, tree_id, source_zone, written_at }
+        Self {
+            author,
+            tree_id,
+            source_zone,
+            written_at,
+        }
     }
 
     /// The author of this entry.
@@ -110,7 +115,13 @@ impl MemoryEntry {
         if ttl_ms.is_some_and(|ttl| ttl < 60_000) {
             return Err(MemoryEntryError::TtlTooShort(ttl_ms.unwrap_or(0)));
         }
-        Ok(Self { digest, partition, scope, provenance, ttl_ms })
+        Ok(Self {
+            digest,
+            partition,
+            scope,
+            provenance,
+            ttl_ms,
+        })
     }
 
     /// The content-addressed digest.
@@ -144,9 +155,7 @@ impl MemoryEntry {
             None => false,
             Some(ttl) => {
                 let written = self.provenance.written_at.as_millis();
-                let deadline = written.saturating_add(
-                    i64::try_from(ttl).unwrap_or(i64::MAX),
-                );
+                let deadline = written.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX));
                 now.as_millis() >= deadline
             }
         }
@@ -157,9 +166,7 @@ impl MemoryEntry {
     pub fn expires_at(&self) -> Option<UnixMillis> {
         self.ttl_ms.map(|ttl| {
             let written = self.provenance.written_at.as_millis();
-            UnixMillis(written.saturating_add(
-                i64::try_from(ttl).unwrap_or(i64::MAX),
-            ))
+            UnixMillis(written.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)))
         })
     }
 }
@@ -205,7 +212,10 @@ mod tests {
             provenance(DataZone::Zone3),
             None,
         );
-        assert!(matches!(entry, Err(MemoryEntryError::CuratedFromUntrusted(3))));
+        assert!(matches!(
+            entry,
+            Err(MemoryEntryError::CuratedFromUntrusted(3))
+        ));
     }
 
     #[test]

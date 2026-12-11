@@ -40,8 +40,7 @@ impl ReceiptMeta {
         result: InterceptResult,
         decided_at: UnixMillis,
     ) -> Self {
-        let downgraded = result.lower_assurance()
-            || assurance == AssuranceLevel::Cooperative;
+        let downgraded = result.lower_assurance() || assurance == AssuranceLevel::Cooperative;
         Self {
             enforcement_id,
             assurance,

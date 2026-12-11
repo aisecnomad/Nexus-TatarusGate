@@ -131,7 +131,7 @@ mod tests {
             ComponentKind::Library,
             "execute".to_string(),
         )
-        .with_digest(digest.clone(), "rfc8785-jcs-v2".to_string());
+        .with_digest(digest, "rfc8785-jcs-v2".to_string());
         assert_eq!(comp.digest(), Some(&digest));
         assert_eq!(comp.hash_scheme(), Some("rfc8785-jcs-v2"));
     }

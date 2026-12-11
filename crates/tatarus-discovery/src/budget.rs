@@ -26,6 +26,8 @@ pub const HOLD_EXPIRY_MS: u64 = 60 * 60 * 1000;
 /// Tracks recent automatic holds and enforces the budget.
 #[derive(Debug, Clone)]
 pub struct AutomationBudget {
+    /// Never admit a hold before a time at which records have been pruned.
+    watermark: Option<UnixMillis>,
     /// Timestamps of recent holds (within the 10-minute window).
     recent_holds: Vec<UnixMillis>,
     /// Timestamps and backend counts of holds in the 1-hour window.
@@ -39,6 +41,8 @@ pub struct AutomationBudget {
 /// Why a hold was denied by the budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetDeny {
+    /// The clock moved behind the last observation.
+    ClockRollback,
     /// The 10-minute window cap was reached.
     WindowCapReached,
     /// The 1-hour backend percentage cap was reached.
@@ -50,6 +54,7 @@ impl AutomationBudget {
     #[must_use]
     pub fn new(total_backends: u32, platform_backends: u32) -> Self {
         Self {
+            watermark: None,
             recent_holds: Vec::new(),
             hourly_holds: Vec::new(),
             total_backends,
@@ -65,15 +70,17 @@ impl AutomationBudget {
 
     /// Prunes holds that have fallen outside their windows.
     fn prune(&mut self, now: UnixMillis) {
-        let window_cutoff = now.as_millis().saturating_sub(
-            i64::try_from(HOLD_WINDOW_MS).unwrap_or(i64::MAX),
-        );
+        let now = self.watermark.map_or(now, |last| last.max(now));
+        self.watermark = Some(now);
+        let window_cutoff = now
+            .as_millis()
+            .saturating_sub(i64::try_from(HOLD_WINDOW_MS).unwrap_or(i64::MAX));
         self.recent_holds
             .retain(|ts| ts.as_millis() > window_cutoff);
 
-        let hourly_cutoff = now.as_millis().saturating_sub(
-            i64::try_from(BACKEND_WINDOW_MS).unwrap_or(i64::MAX),
-        );
+        let hourly_cutoff = now
+            .as_millis()
+            .saturating_sub(i64::try_from(BACKEND_WINDOW_MS).unwrap_or(i64::MAX));
         self.hourly_holds
             .retain(|ts| ts.as_millis() > hourly_cutoff);
     }
@@ -98,6 +105,9 @@ impl AutomationBudget {
 
     /// Checks whether a new automatic hold is within budget.
     pub fn check(&mut self, now: UnixMillis) -> Result<(), BudgetDeny> {
+        if self.watermark.is_some_and(|last| now < last) {
+            return Err(BudgetDeny::ClockRollback);
+        }
         self.prune(now);
 
         // 10-minute window cap.
@@ -116,6 +126,7 @@ impl AutomationBudget {
 
     /// Records a hold that was issued.
     pub fn record_hold(&mut self, now: UnixMillis) {
+        self.watermark = Some(self.watermark.map_or(now, |last| last.max(now)));
         self.recent_holds.push(now);
         self.hourly_holds.push(now);
     }
@@ -210,6 +221,19 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_rollback_cannot_reopen_a_pruned_budget() {
+        let mut budget = AutomationBudget::new(1000, 0);
+        for _ in 0..MAX_HOLDS_PER_10_MIN {
+            budget.check(UnixMillis(0)).unwrap();
+            budget.record_hold(UnixMillis(0));
+        }
+        let later = UnixMillis(600_000);
+        assert_eq!(budget.holds_in_window(later), 0);
+        assert_eq!(budget.check(UnixMillis(0)), Err(BudgetDeny::ClockRollback));
+        assert_eq!(budget.check(later), Ok(()));
+    }
+
+    #[test]
     fn holds_in_window_counts_correctly() {
         let mut b = AutomationBudget::new(100, 0);
         b.record_hold(UnixMillis(100_000));
@@ -230,30 +254,21 @@ mod property_tests {
             timestamps in proptest::collection::vec(0_i64..1_000_000, 0..20),
         ) {
             let mut b = AutomationBudget::new(1000, 0);
-            let mut issued = 0_u32;
-            for ts in &timestamps {
-                let now = UnixMillis(*ts);
+            let mut issued = Vec::new();
+            for &ts in &timestamps {
+                let now = UnixMillis(ts);
                 if b.check(now).is_ok() {
                     b.record_hold(now);
-                    issued += 1;
+                    issued.push(ts);
                 }
             }
-            // Across any 10-minute window, at most 3 holds.
-            for window_start in &timestamps {
-                let start = *window_start;
-                let end = start.saturating_add(
-                    i64::try_from(HOLD_WINDOW_MS).unwrap_or(i64::MAX),
-                );
-                let count = b.recent_holds.iter()
-                    .chain(b.hourly_holds.iter())
-                    .filter(|ts| ts.as_millis() >= start && ts.as_millis() <= end)
-                    .count();
-                // Each hold appears in both lists, so deduplicate by
-                // using only recent_holds for the 10-min window check.
-                let _ = count;
+            // Use the full history, independent of the tracker's pruning.
+            for &end in &issued {
+                let start = end.saturating_sub(i64::try_from(HOLD_WINDOW_MS).unwrap());
+                let count = issued.iter().filter(|&&ts| ts > start && ts <= end).count();
+                prop_assert!(count <= MAX_HOLDS_PER_10_MIN as usize);
             }
-            // The total issued should be bounded.
-            prop_assert!(issued <= u32::try_from(timestamps.len()).unwrap_or(u32::MAX));
+            prop_assert!(issued.len() <= timestamps.len());
         }
 
         #[test]
@@ -262,7 +277,7 @@ mod property_tests {
         ) {
             let mut b = AutomationBudget::new(1000, 0);
             for i in 0..n_holds {
-                b.record_hold(UnixMillis(100_000 + i64::from(i) * 1000));
+                b.record_hold(UnixMillis(100_000_i64.saturating_add(i64::from(i).saturating_mul(1000))));
             }
             prop_assert_eq!(b.holds_in_window(UnixMillis(110_000)), n_holds);
         }

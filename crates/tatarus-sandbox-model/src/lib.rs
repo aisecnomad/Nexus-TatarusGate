@@ -35,7 +35,7 @@ pub mod template;
 pub use egress::{EgressDestination, EgressRuleError, EgressRuleSet, EgressVerdict};
 pub use lifecycle::{PodState, TerminationReason, TransitionError};
 pub use profile::{
-    CodeOrigin, ProfileError, PropagationMode, ResourceQuota, RuntimeClass, SandboxProfile,
-    DEFAULT_PROFILE,
+    CodeOrigin, DEFAULT_PROFILE, ProfileError, PropagationMode, ResourceQuota, RuntimeClass,
+    SandboxProfile,
 };
 pub use template::{HttpMethod, OperationTemplate, TemplateError, TemplateSet, TemplateVerdict};

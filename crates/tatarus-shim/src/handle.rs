@@ -6,7 +6,7 @@
 //! requests on behalf of this call.
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{SpiffeId, Sha256Digest, UnixMillis};
+use tatarus_core::{Sha256Digest, SpiffeId, UnixMillis};
 
 /// Lifecycle state of a single call through the shim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,8 +50,7 @@ impl CallHandle {
         now: UnixMillis,
         deadline_ms: u64,
     ) -> Self {
-        let deadline_offset = i64::try_from(deadline_ms.min(i64::MAX as u64))
-            .unwrap_or(i64::MAX);
+        let deadline_offset = i64::try_from(deadline_ms.min(i64::MAX as u64)).unwrap_or(i64::MAX);
         Self {
             tree_id,
             credential_token,

@@ -96,7 +96,10 @@ mod tests {
             true,
         );
         assert!(cfg.is_ok());
-        assert_eq!(cfg.expect("valid").listen_port(), SIDECAR_DEFAULT_LISTEN_PORT);
+        assert_eq!(
+            cfg.expect("valid").listen_port(),
+            SIDECAR_DEFAULT_LISTEN_PORT
+        );
     }
 
     #[test]
@@ -113,13 +116,7 @@ mod tests {
 
     #[test]
     fn empty_socket_is_rejected() {
-        let err = SidecarConfig::new(
-            15001,
-            String::new(),
-            "id".to_string(),
-            true,
-        )
-        .unwrap_err();
+        let err = SidecarConfig::new(15001, String::new(), "id".to_string(), true).unwrap_err();
         assert_eq!(err, SidecarConfigError::EmptySocketPath);
     }
 

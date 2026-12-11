@@ -13,6 +13,6 @@ mod boundary;
 mod config;
 mod netfilter;
 
-pub use boundary::{check_boundary_conditions, BoundaryCondition, BoundaryVerdict};
-pub use config::{SidecarConfig, SidecarConfigError, SIDECAR_DEFAULT_LISTEN_PORT};
+pub use boundary::{BoundaryCondition, BoundaryVerdict, check_boundary_conditions};
+pub use config::{SIDECAR_DEFAULT_LISTEN_PORT, SidecarConfig, SidecarConfigError};
 pub use netfilter::{EgressRule, EgressVerdict};

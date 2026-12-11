@@ -206,7 +206,7 @@ mod property_tests {
             let mut prev_seq = 0u64;
             for i in 0..flush_count {
                 pool.connection_opened();
-                let record = pool.flush(UnixMillis(i64::from(i) * 1000));
+                let record = pool.flush(UnixMillis(i64::from(i).saturating_mul(1000)));
                 prop_assert!(record.flush_sequence > prev_seq);
                 prev_seq = record.flush_sequence;
             }

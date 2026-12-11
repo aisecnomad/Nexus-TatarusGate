@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use tatarus_core::{SpiffeId, ToolName, UnixMillis};
 
-use crate::error::{classify_status, GatewayError, GatewayErrorKind};
+use crate::error::{GatewayError, GatewayErrorKind, classify_status};
 
 /// A request to the gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,19 +127,12 @@ impl GatewayResponse {
 /// This is the core of the "refusal vs outage" distinction. Status 200
 /// means allowed, 403 means denied (do not retry), and 5xx/429 means
 /// outage (retry with backoff).
-pub fn interpret_http_response(
-    status: u16,
-    body: &str,
-) -> Result<GatewayResponse, GatewayError> {
+pub fn interpret_http_response(status: u16, body: &str) -> Result<GatewayResponse, GatewayError> {
     match classify_status(status) {
         GatewayErrorKind::Refusal => Err(GatewayError::refusal(body.to_string())),
         GatewayErrorKind::Outage => Err(GatewayError::outage(body.to_string())),
-        GatewayErrorKind::ClientError => {
-            Err(GatewayError::client_error(body.to_string(), status))
-        }
-        GatewayErrorKind::ServerError => {
-            Err(GatewayError::server_error(body.to_string()))
-        }
+        GatewayErrorKind::ClientError => Err(GatewayError::client_error(body.to_string(), status)),
+        GatewayErrorKind::ServerError => Err(GatewayError::server_error(body.to_string())),
     }
 }
 

@@ -25,7 +25,7 @@ mod handle;
 mod pool;
 mod verdict;
 
-pub use config::{ShimConfig, ShimConfigError, DEFAULT_CONFIG_VALUES};
+pub use config::{DEFAULT_CONFIG_VALUES, ShimConfig, ShimConfigError};
 pub use handle::{CallHandle, HandleState};
 pub use pool::{PoolFlushRecord, PoolState};
-pub use verdict::{check_admission, ShimVerdict, ShimDenyReason};
+pub use verdict::{ShimDenyReason, ShimVerdict, check_admission};

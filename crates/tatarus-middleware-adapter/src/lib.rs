@@ -25,9 +25,7 @@ mod label;
 mod receipt;
 
 pub use config::{AdapterConfig, AdapterConfigError, AssuranceLevel, MIN_ENGINE_TIMEOUT_MS};
-pub use handshake::{
-    HandshakeError, HandshakeState, Registration, RegistrationAck,
-};
+pub use handshake::{HandshakeError, HandshakeState, Registration, RegistrationAck};
 pub use intercept::{Intercept, InterceptResult};
-pub use label::{label_content, ContentLabel, LabelError};
+pub use label::{ContentLabel, LabelError, label_content};
 pub use receipt::ReceiptMeta;

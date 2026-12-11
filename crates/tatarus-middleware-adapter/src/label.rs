@@ -117,8 +117,8 @@ mod tests {
 
     #[test]
     fn label_captures_origin() {
-        let label = label_content(DataZone::Zone1, DataZone::Zone3, "user upload".into())
-            .expect("valid");
+        let label =
+            label_content(DataZone::Zone1, DataZone::Zone3, "user upload".into()).expect("valid");
         assert_eq!(label.origin(), "user upload");
     }
 

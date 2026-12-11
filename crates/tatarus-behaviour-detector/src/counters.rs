@@ -55,11 +55,10 @@ impl TreeCounters {
 
     /// How many calls fall within the last `window_ms` milliseconds.
     pub(crate) fn calls_in_window(&mut self, now: UnixMillis, window_ms: u64) -> u64 {
-        let cutoff = now.as_millis().saturating_sub(
-            i64::try_from(window_ms).unwrap_or(i64::MAX),
-        );
-        self.recent_timestamps
-            .retain(|ts| ts.as_millis() >= cutoff);
+        let cutoff = now
+            .as_millis()
+            .saturating_sub(i64::try_from(window_ms).unwrap_or(i64::MAX));
+        self.recent_timestamps.retain(|ts| ts.as_millis() >= cutoff);
         u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
     }
 

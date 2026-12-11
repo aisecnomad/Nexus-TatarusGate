@@ -1,5 +1,5 @@
 [package]
-name = "tatarus-middleware"
+name = "tatarus-sandbox-model"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

@@ -28,9 +28,9 @@ mod tombstone;
 
 pub use entry::{MemoryEntry, MemoryEntryError, Provenance};
 pub use guard::{
-    check_read, check_write, ReadContext, ReadDeny, ReadVerdict, WriteContext, WriteDeny,
-    WriteVerdict, DEFAULT_SCRATCHPAD_TTL_MS, MIN_TTL_MS,
+    DEFAULT_SCRATCHPAD_TTL_MS, MIN_TTL_MS, ReadContext, ReadDeny, ReadVerdict, WriteContext,
+    WriteDeny, WriteVerdict, check_read, check_write,
 };
-pub use partition::{Partition, PartitionPolicy, CURATED_POLICY, SCRATCHPAD_POLICY};
-pub use scope::{check_read_access, MemoryScope, ReadGrant};
+pub use partition::{CURATED_POLICY, Partition, PartitionPolicy, SCRATCHPAD_POLICY};
+pub use scope::{MemoryScope, ReadGrant, check_read_access};
 pub use tombstone::{ErasureRecord, ErasureState, Tombstone};

@@ -82,8 +82,7 @@ impl Finding {
     /// qualify.
     #[must_use]
     pub fn eligible_for_auto_hold(&self) -> bool {
-        self.boundary == Boundary::InsideMesh
-            && self.confidence > Confidence::Unclassified
+        self.boundary == Boundary::InsideMesh && self.confidence > Confidence::Unclassified
     }
 }
 

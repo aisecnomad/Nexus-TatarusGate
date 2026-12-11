@@ -137,13 +137,8 @@ mod tests {
 
     #[test]
     fn empty_socket_is_rejected() {
-        let err = AdapterConfig::new(
-            String::new(),
-            AssuranceLevel::Cooperative,
-            5000,
-            false,
-        )
-        .unwrap_err();
+        let err = AdapterConfig::new(String::new(), AssuranceLevel::Cooperative, 5000, false)
+            .unwrap_err();
         assert_eq!(err, AdapterConfigError::EmptySocketPath);
     }
 
@@ -229,7 +224,10 @@ mod tests {
             false,
         );
         assert!(cfg.is_ok());
-        assert_eq!(cfg.expect("valid").engine_timeout_ms(), MIN_ENGINE_TIMEOUT_MS);
+        assert_eq!(
+            cfg.expect("valid").engine_timeout_ms(),
+            MIN_ENGINE_TIMEOUT_MS
+        );
     }
 
     #[test]

@@ -129,9 +129,14 @@ mod tests {
 
     #[test]
     fn headless_promotes_ask_to_deny() {
-        let v = HookVerdict::Ask { question: "run rm -rf?".to_string() };
+        let v = HookVerdict::Ask {
+            question: "run rm -rf?".to_string(),
+        };
         let resolved = resolve_headless(v);
-        assert!(matches!(resolved, HookVerdict::Deny(HookDenyReason::PolicyDenied { .. })));
+        assert!(matches!(
+            resolved,
+            HookVerdict::Deny(HookDenyReason::PolicyDenied { .. })
+        ));
     }
 
     #[test]
@@ -143,7 +148,10 @@ mod tests {
     #[test]
     fn headless_preserves_deny() {
         let v = HookVerdict::Deny(HookDenyReason::Revoked);
-        assert_eq!(resolve_headless(v), HookVerdict::Deny(HookDenyReason::Revoked));
+        assert_eq!(
+            resolve_headless(v),
+            HookVerdict::Deny(HookDenyReason::Revoked)
+        );
     }
 
     #[test]

@@ -2614,7 +2614,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tatarus-middleware"
+name = "tatarus-middleware-adapter"
 version = "0.1.0"
 dependencies = [
  "proptest",
@@ -2803,7 +2803,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tatarus-sandbox"
+name = "tatarus-sandbox-model"
 version = "0.1.0"
 dependencies = [
  "proptest",
@@ -2840,7 +2840,7 @@ dependencies = [
  "proptest",
  "serde",
  "tatarus-core",
- "tatarus-sandbox",
+ "tatarus-sandbox-model",
  "thiserror",
 ]
 
