@@ -1,0 +1,54 @@
+[package]
+name = "tatarus-tokend"
+description = "The Token Service as a process: mutual TLS endpoints for exchange, renewal and root mint over tatarus-token-service, with its Receipt WAL mint log, revocation view and dispatch-intent feed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tatarus-tokend"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-exchange-proof = { path = "../tatarus-exchange-proof", version = "0.1.0" }
+tatarus-net.workspace = true
+tatarus-revocation.workspace = true
+tatarus-revocation-api = { path = "../tatarus-revocation-api", version = "0.1.0" }
+tatarus-revocation-state.workspace = true
+tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
+tatarus-token-api = { path = "../tatarus-token-api", version = "0.1.0" }
+tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
+tatarus-trust.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+tatarus-dispatch-record = { path = "../tatarus-dispatch-record", version = "0.1.0" }
+tatarus-envoy = { path = "../tatarus-envoy", version = "0.1.0" }
+tatarus-extproc = { path = "../tatarus-extproc", version = "0.1.0" }
+tatarus-pep.workspace = true
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

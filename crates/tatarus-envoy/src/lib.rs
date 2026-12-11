@@ -112,6 +112,7 @@ pub use config::{
 pub use headers::{
     CredentialError, ExchangedCredential, HeaderMutation, InboundHeaderNames,
     MissingInboundHeaders, STRIPPED_UNTRUSTED_HEADERS, STRIPPED_UNTRUSTED_PREFIXES,
+    is_authorization_alias,
 };
 pub use server::{
     DispatchIntentPort, DispatchIntentRequest, EnvoyForward, EnvoyImmediateResponse,

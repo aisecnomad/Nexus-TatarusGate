@@ -36,11 +36,21 @@
 //! filter configured in a way the server cannot use. The process's own
 //! start, reload and feed messages are plain lines beside them.
 //!
+//! At gate 7 the server asks the Token Service, over mutual TLS, for a token
+//! for the route's backend as the agent whose certificate Envoy forwarded
+//! ([`TokenServiceExchange`]). The Token Service binds that token to the
+//! certificate this server presents to it, and the backend accepts it only
+//! from a connection that presents the same certificate. So Envoy's
+//! upstream TLS to the backend must use this server's SVID, read from the
+//! same files.
+//!
 //! Release 1a limits, stated:
 //!
-//! - The Token Service client is not built: every call that reaches the
-//!   token exchange is refused with its intent closed as not sent
-//!   ([`NoExchange`]).
+//! - Only a low-impact read on a plain backend is exchanged. All writes
+//!   are refused. Calls to agents and high-impact calls need the
+//!   agent's own request-bound proof, which no header of the call brings
+//!   to this server; it is refused at gate 7 with its intent closed as not
+//!   sent.
 //! - A changed policy bundle takes effect at the next start. Replacing the
 //!   Engine while it runs would discard its budget ledger, which is held in
 //!   memory; so does a restart.
@@ -61,7 +71,7 @@ use clap::{Parser, Subcommand};
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
 use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
-use tatarus_extproc_server::deployment::{Deployment, DeploymentConfig, NoExchange};
+use tatarus_extproc_server::deployment::{Deployment, DeploymentConfig, TokenServiceExchange};
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
     InputPaths, Inputs, check_node_identity, load_node_signer, read_public_key,
@@ -83,6 +93,11 @@ const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The name this gateway gives itself in `_meta` of forwarded calls.
 const IMPLEMENTATION_NAME: &str = "tatarus-gateway";
+
+/// How long the exchange port blocks a call beyond the exchange deadline,
+/// waiting for the client's own answer: `tatarus_extproc`'s port waits this
+/// much longer, so a message timeout must leave room for it.
+const EXCHANGE_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Parser)]
 #[command(about, version)]
@@ -124,10 +139,15 @@ struct ServeArgs {
     /// The Token Service's SPIFFE ID, which certifies the working keys.
     #[arg(long)]
     token_service: String,
-    /// The SHA-256 of the certificate Envoy presents to the route's backend,
-    /// 64 hex characters. Exchanged credentials are bound to it.
+    /// The Token Service's exchange endpoint, as host:port. It must prove
+    /// the SPIFFE ID in `--token-service`.
     #[arg(long)]
-    egress_thumbprint: String,
+    token_service_address: String,
+    /// How long one token exchange may take, in milliseconds. The
+    /// architecture gives the Token Service 250 ms; after it the call is
+    /// refused with 503.
+    #[arg(long, default_value_t = 250)]
+    exchange_deadline_ms: u64,
     /// The signed trust-roots document.
     #[arg(long)]
     trust_roots: PathBuf,
@@ -241,15 +261,37 @@ async fn run(args: ServeArgs) -> Result<()> {
         DEFAULT_MAX_CALL_WINDOW.as_millis()
     );
     ensure!(args.max_in_flight > 0, "--max-in-flight must be above zero");
+    let intent_wait = Duration::from_millis(args.intent_wait_ms);
+    let exchange_deadline = Duration::from_millis(args.exchange_deadline_ms);
+    ensure!(
+        !exchange_deadline.is_zero(),
+        "--exchange-deadline-ms must be above zero"
+    );
+    // The request body's message waits on its intent and then on its
+    // exchange. Envoy ends a stream whose message is not answered within
+    // its timeout, so a timeout shorter than both waits would end calls the
+    // server is still answering. With the bound on the message timeout
+    // above, this also bounds both waits.
+    let waits = intent_wait
+        .checked_add(exchange_deadline)
+        .and_then(|waits| waits.checked_add(EXCHANGE_GRACE))
+        .context("--intent-wait-ms and --exchange-deadline-ms")?;
+    ensure!(
+        message_timeout > waits,
+        "--message-timeout-ms must be longer than --intent-wait-ms and --exchange-deadline-ms \
+         together, plus {} ms",
+        EXCHANGE_GRACE.as_millis()
+    );
+    let token_service = SpiffeId::parse(&args.token_service).context("--token-service")?;
+    let token_service_address =
+        parse_address(&args.token_service_address).context("--token-service-address")?;
     let config = DeploymentConfig {
         issuer: ResourceUri::parse(&args.issuer).context("--issuer")?,
-        token_service: SpiffeId::parse(&args.token_service).context("--token-service")?,
-        egress_thumbprint: Sha256Digest::from_hex(&args.egress_thumbprint)
-            .context("--egress-thumbprint")?,
+        token_service: token_service.clone(),
         implementation: Implementation::new(IMPLEMENTATION_NAME, env!("CARGO_PKG_VERSION"))
             .context("implementation name")?,
         message_timeout,
-        intent_wait: Duration::from_millis(args.intent_wait_ms),
+        intent_wait,
         estimated_units: args.estimated_units,
     };
     let authority = parse_address(&args.revocation_authority).context("--revocation-authority")?;
@@ -329,6 +371,16 @@ async fn run(args: ServeArgs) -> Result<()> {
     let recorder = DispatchRecorder::new(wal, signer, clock.clone(), RecorderConfig::default());
 
     let engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
+    // The client presents this server's identity, so the token is bound to
+    // the certificate Envoy presents upstream from the same files.
+    let exchange = TokenServiceExchange::new(
+        identity.clone(),
+        token_service_address,
+        token_service,
+        tokio::runtime::Handle::current(),
+        exchange_deadline,
+        clock.clone(),
+    );
     let deployment = Arc::new(
         Deployment::new(
             config,
@@ -336,7 +388,7 @@ async fn run(args: ServeArgs) -> Result<()> {
             engine,
             replica,
             recorder.clone(),
-            NoExchange,
+            exchange,
             clock.clone(),
             tokio::runtime::Handle::current(),
         )

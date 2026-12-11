@@ -285,12 +285,14 @@ fn verify_pinned_jws(
     Ok((verified_payload, key_id, signing_digest))
 }
 
+/// Checks the credential's time window against `now` and returns when it was issued and when
+/// it expires.
 fn check_time_window(
     iat: i64,
     nbf: Option<i64>,
     exp: i64,
     now: UnixMillis,
-) -> Result<UnixMillis, FederationError> {
+) -> Result<(UnixMillis, UnixMillis), FederationError> {
     let now_s = now.as_secs();
     if iat <= 0 || exp <= iat {
         return Err(FederationError::TimeWindow);
@@ -309,7 +311,7 @@ fn check_time_window(
     if now_s >= exp {
         return Err(FederationError::TimeWindow);
     }
-    Ok(UnixMillis::from_secs(exp))
+    Ok((UnixMillis::from_secs(iat), UnixMillis::from_secs(exp)))
 }
 
 fn parse_scope_str(raw: Option<&str>) -> Result<BTreeSet<ScopeName>, FederationError> {
@@ -601,7 +603,8 @@ impl EntraAdapter {
         if !self.config.allowed_clients.contains(&azp) {
             return Err(FederationError::TenantMismatch);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let (issued_at, expires_at) = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let subject = claims.sub.clone();
         let is_app_token = claims.idtyp.as_deref() == Some("app");
         let (principal, scopes, session_id) = match expected_flow {
             AuthFlow::TwoLegged => {
@@ -666,6 +669,8 @@ impl EntraAdapter {
             issuer: claims.iss,
             tenant: self.config.namespace.clone(),
             principal,
+            subject,
+            issued_at,
             client_id: Some(azp),
             session_id,
             expires_at,
@@ -781,7 +786,8 @@ impl OktaAdapter {
         if !is_clean_segment(&claims.sub) {
             return Err(FederationError::MissingClaim);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let (issued_at, expires_at) = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let subject = claims.sub.clone();
         let scopes = parse_scope_list(&claims.scp)?;
         let is_client_creds =
             claims.uid.is_none() && claims.sub == claims.cid && claims.sid.is_none();
@@ -824,6 +830,8 @@ impl OktaAdapter {
             issuer: claims.iss,
             tenant: self.config.namespace.clone(),
             principal,
+            subject,
+            issued_at,
             client_id: Some(claims.cid),
             session_id,
             expires_at,
@@ -968,7 +976,8 @@ impl KeycloakAdapter {
         {
             return Err(FederationError::FlowMismatch);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let (issued_at, expires_at) = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let subject = claims.sub.clone();
         let scopes = parse_scope_str(claims.scope.as_deref())?;
 
         let grant = claims.gty.as_deref().or(claims.grant_type.as_deref());
@@ -1028,6 +1037,8 @@ impl KeycloakAdapter {
             issuer: claims.iss,
             tenant: self.config.namespace.clone(),
             principal,
+            subject,
+            issued_at,
             client_id: Some(claims.azp),
             session_id,
             expires_at,
@@ -1165,7 +1176,7 @@ impl AwsStsAdapter {
             return Err(FederationError::TenantMismatch);
         }
         let role_owned = role.to_owned();
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let (issued_at, expires_at) = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scopes)?;
         let replay_key = JtiReplayGuard::compute_key(
             &self.config.namespace,
@@ -1183,7 +1194,9 @@ impl AwsStsAdapter {
             flow: AuthFlow::TwoLegged,
             issuer: claims.iss,
             tenant: self.config.namespace.clone(),
+            subject: claims.arn.clone(),
             principal: claims.arn,
+            issued_at,
             client_id: Some(role_owned),
             session_id: None,
             expires_at,
@@ -1308,7 +1321,7 @@ impl GcpStsAdapter {
         {
             return Err(FederationError::MissingClaim);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let (issued_at, expires_at) = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scopes)?;
         let replay_key = JtiReplayGuard::compute_key(
             &self.config.namespace,
@@ -1326,7 +1339,9 @@ impl GcpStsAdapter {
             flow: AuthFlow::TwoLegged,
             issuer: claims.iss,
             tenant: self.config.namespace.clone(),
+            subject: claims.sub.clone(),
             principal: claims.sub,
+            issued_at,
             client_id: claims.email,
             session_id: None,
             expires_at,
