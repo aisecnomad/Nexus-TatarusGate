@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-critical): 4 full and 360 partial, over 682 named tests.
+Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-critical): 4 full and 360 partial, over 687 named tests.
 
 ## By section
 
@@ -1464,7 +1464,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** `exchange` either keeps a rule by construction or refuses with its own `ExchangeError`. Rule 1 is kept by construction: the actor is always the verified caller, nested in front of the parent's chain, and a chain that would pass eight actors is refused. Rules 2 to 9 and 12 each have a refusal and tests, listed under their own requirements. Rule 11 refuses a destructive scope, and a mint toward an external sink for a tree with untrusted content and sensitive data. Every refusal maps to one reason from the platform's list and one OAuth code, none of them an outage, and the refusal a caller sees carries only the reason and the stage.
 
-**Does not show.** Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the service verifies none yet, so through it a mint that needs one is always refused. Rule 12's typed grants are not built. Nor is the service that would call `exchange`.
+**Does not show.** Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the service gives it the `H` of a ticket it redeems at the mint (`DEL-069`) and nothing else, toward a destructive scope and toward a backend the entry file marks an external sink alike (`DEL-068`). Rule 12's typed grants are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -1692,14 +1692,19 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under `Unknown` taint, and the token carries the approval's digest.
+**Shows.** Root minting toward a declared external sink is also refused without opening a tree or changing any store count. A root toward an agent remains available under the same catalog. Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under `Unknown` taint, and the token carries the approval's digest. Through the Token Service, a backend the signed entry file marks an external sink (`MinimalBackendEntry::external_sink`) is given to the exchange as one, and the service gives the exchange `TaintView::Unknown`, because it reads no taint record and a missing record counts as fully tainted: an exchange toward the sink is refused without an approval and the tree is not charged, a backend the file does not mark is minted toward under the same view, a live token toward a backend a later file marks a sink is not renewed while a token toward an unmarked one is, and with an approval the service redeemed the token toward the sink is minted and carries `H`. A file that marks no sink refuses nothing and its canonical bytes do not change.
 
-**Does not show.** Verifying the approval: the exchange takes the digest the Token Service verified, and the service verifies none yet, so through it the mint toward a tainted sink is always refused. Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+**Does not show.** The service has no authoritative taint record. It passes `TaintView::Unknown` on exchange, so only the core tests demonstrate a clean tree reaching a sink without approval. The service relies on the signed entry file to identify external backends. These tests do not establish that its declarations match every tool marked `external_sink` in the Registry.
 
 Tests:
+- `tatarus-token-service::external_sink::a_root_toward_an_external_sink_is_refused_without_opening_a_tree`
 - `tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data`
 - `tatarus-token::exchange_rules::an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree`
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token-service::external_sink::an_exchange_toward_an_external_sink_is_refused_without_an_approval_and_the_tree_is_not_charged`
+- `tatarus-token-service::external_sink::a_file_that_marks_no_sink_refuses_nothing_and_its_bytes_do_not_change`
+- `tatarus-token-service::external_sink::a_live_token_toward_a_backend_the_file_now_marks_a_sink_is_not_renewed`
+- `tatarus-token-service::approval_redemption::an_approval_admits_the_external_sink_the_service_cannot_see_the_taint_toward`
 
 ### DEL-069: Rule 11: a destructive tool has its own scope that only an approved token receives
 

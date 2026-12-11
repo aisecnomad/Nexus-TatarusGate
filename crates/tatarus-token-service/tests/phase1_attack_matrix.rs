@@ -233,6 +233,7 @@ impl Phase1World {
             agentic: Some(false), // Deterministic tool server -> spends 0 hops!
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
             destructive_scopes: BTreeSet::new(),
+            external_sink: false,
         };
 
         let ledger_mcp = MinimalBackendEntry {
@@ -243,6 +244,7 @@ impl Phase1World {
             agentic: Some(false),
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
             destructive_scopes: BTreeSet::new(),
+            external_sink: false,
         };
 
         let specialist_agent = MinimalAgentEntry {
@@ -398,6 +400,7 @@ fn confused_deputy() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -421,6 +424,7 @@ fn confused_deputy() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -666,6 +670,7 @@ fn idp_termination() {
                 target_tool: Some(ToolName::parse("issue_refund").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -765,6 +770,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         agentic: Some(false),
         supported_scopes: BTreeSet::from([ticket_scope.clone()]),
         destructive_scopes: BTreeSet::new(),
+        external_sink: false,
     });
     doc.agents.push(MinimalAgentEntry {
         name: BackendName::parse("support-agent").unwrap(),
@@ -936,6 +942,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 target_tool: None,
                 requested_scopes: BTreeSet::from([refund_scope.clone()]),
                 operation_binding: None,
+                approval: None,
             },
             &world.roots,
             &rev_spiffe,
@@ -1373,6 +1380,7 @@ fn state_isolation() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -1418,6 +1426,7 @@ fn state_isolation() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -1496,6 +1505,7 @@ fn hop_budget() {
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -1519,6 +1529,7 @@ fn hop_budget() {
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
                 operation_binding: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -1570,6 +1581,7 @@ fn hop_budget() {
         target_tool: None,
         requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
         operation_binding: None,
+        approval: None,
     };
     svc.exchange(
         sibling,
@@ -1827,6 +1839,7 @@ proptest! {
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse(scope).unwrap()]),
                 operation_binding: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -2046,6 +2059,7 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         requested_scopes: BTreeSet::from([scope.clone()]),
         target_tool: None,
         operation_binding: None,
+        approval: None,
     };
     assert!(
         svc.exchange(
@@ -2333,6 +2347,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         target_tool: None,
         requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
         operation_binding: None,
+        approval: None,
     };
 
     // Calling `exchange` without a replay store fails closed:
@@ -2449,6 +2464,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 target_tool: Some(ToolName::parse("refund.create").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: Some((op.clone(), digest)),
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -2683,6 +2699,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                         [ScopeName::parse("payments:refund").unwrap()],
                     ),
                     operation_binding: Some((op, digest)),
+                    approval: None,
                 },
                 &world.roots,
                 &rev,
