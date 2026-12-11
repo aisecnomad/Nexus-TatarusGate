@@ -1,0 +1,23 @@
+# Release and phase evidence
+
+From the repository root, install the pinned traceability dependencies in a disposable environment. Then run
+
+```sh
+python3 tools/traceability/acceptance.py
+python3 tools/traceability/acceptance.py --json
+python3 -m unittest discover -s tools/traceability
+```
+
+The first command gives totals for the checked-out revision. The second lists the proposed responsible team, route, test, failure condition and recorded result for each gate. Traceability CI checks that the [matrix](acceptance.json) covers every [Release 1a claim](../release-contract.md) and every [roadmap exit](requirements/23-roadmap.yaml) exactly once. Team names identify responsibilities for planning. They assign no signing or release authority.
+
+## Interpreting results
+
+A null candidate means no deployment was submitted. Library and integration tests can support a claim without showing it on a deployment. The requirement counts come from [named tests](evidence.yaml). A link to a test cannot close a gate. A phase can also require multiple independent exercises, a particular observation window or an external review. The matrix does not replace the missing specification control matrix or authorise release.
+
+To record a run, set `candidate` to an object with the full Git `commit`, `deployment_sha256` of the immutable deployment manifest and `environment`. Key each entry in `results` by claim or exit ID. Include the same `candidate` object, `level` (library, integrated, deployed or independent), `conditions`, `outcome` (pass, fail or inconclusive), and an HTTPS `evidence` link. An independent result means an independent review of the named deployment. Never include credentials, personal data or signed access links. Retain earlier attempts in the evidence store. Clear results when changing the candidate.
+
+A release reviewer must verify the linked evidence, signatures, conditions and exact binary digests. The check validates structure and consistency only. Record any deployed pass in the contract in the same change. A failed or inconclusive rerun removes the deployed designation. No check infers operational status from merged code.
+
+## Performance evidence
+
+For RC-10 record the rig, software versions, signed bundle digests and rule counts, request mix, concurrency, warm-up, sample count and time window before testing. Replay the same workload with and without the gateway. Report both p99 figures, added latency, error rate and denied calls under normal load and with each dependency failing separately. Keep failures in the population. Retain raw timings and the sampling method. Compare the policy component separately against RMP-062 on its reference rig. A local component benchmark cannot establish route latency.
