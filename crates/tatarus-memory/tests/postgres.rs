@@ -423,7 +423,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             "SELECT count(*) FROM tatarus_memory.entry WHERE ciphertext IS NOT NULL"
         )
         .trim(),
-        "2"
+        "2",
+        "the late legal hold must preserve both intact ciphertexts"
     );
     db.sql(
         DATABASE,
