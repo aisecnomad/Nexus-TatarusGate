@@ -25,6 +25,17 @@ use crate::origin::PinnedOrigin;
 // A fixed, ordered profile permits both peers to reconstruct the exact signature base.
 const COVERED: &str = r#"("@method" "@target-uri" "content-digest")"#;
 
+/// RFC 9421 `@target-uri` omits the default port. `https://host:443/path` and
+/// `https://host/path` are one target (`TG-AUD-090`).
+fn signed_target_uri(origin: &PinnedOrigin, path_and_query: &str) -> String {
+    let authority = if origin.port() == 443 {
+        format!("https://{}", origin.host())
+    } else {
+        origin.canonical_string()
+    };
+    format!("{authority}{path_and_query}")
+}
+
 /// Maximum validity lifetime of a signed partner message (60 seconds).
 pub const DEFAULT_MAX_SIGNATURE_TTL: Duration = Duration::from_secs(60);
 
@@ -33,6 +44,12 @@ pub const DEFAULT_MAX_CLOCK_SKEW: Duration = Duration::from_secs(30);
 
 /// Default bounded replay-cache capacity.
 pub const DEFAULT_REPLAY_CACHE_CAPACITY: usize = 16_384;
+
+/// Most distinct partners that may hold live replay entries at once.
+/// Each partner's quota is independent, so one partner filling its own
+/// cache cannot make another partner's fresh signature fail closed
+/// (`TG-AUD-058`).
+const MAX_REPLAY_PARTNERS: usize = 64;
 
 /// Errors returned while signing or verifying a partner-route message (`RMP-055`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -199,10 +216,9 @@ impl PartnerMessageSignature {
             return Err(PartnerSignatureError::MalformedMetadata);
         }
         Ok(format!(
-            "\"@method\": {}\n\"@target-uri\": {}{}\n\"content-digest\": {}\n\"@signature-params\": {}",
+            "\"@method\": {}\n\"@target-uri\": {}\n\"content-digest\": {}\n\"@signature-params\": {}",
             msg.method,
-            msg.origin,
-            msg.path_and_query,
+            signed_target_uri(msg.origin, msg.path_and_query),
             self.content_digest(),
             self.signature_params()
         ))
@@ -330,6 +346,7 @@ pub struct PartnerMessageVerifier {
     max_ttl: Duration,
     max_clock_skew: Duration,
     replay_capacity: usize,
+    per_partner_cap: usize,
     max_per_partner: usize,
     replay_expiry: BTreeSet<(UnixMillis, Sha256Digest)>,
     replay_seen: BTreeMap<Sha256Digest, (UnixMillis, String)>,
@@ -347,21 +364,23 @@ impl Default for PartnerMessageVerifier {
 }
 
 impl PartnerMessageVerifier {
-    /// Creates a verifier with explicit TTL, clock-skew and replay-cache limits.
+    /// Creates a verifier with explicit TTL, clock-skew and per-partner
+    /// replay-cache limits.
     ///
-    /// By default, when `replay_capacity >= 4`, any single partner is capped at
-    /// `replay_capacity / 2` live replay entries so no single partner can
-    /// saturate the shared cache and starve other partners (`F104-6`). Call
-    /// [`Self::with_max_entries_per_partner`] to configure a tighter quota.
+    /// `replay_capacity` is the number of live entries one partner may hold.
+    /// Other partners have the same quota of their own, up to
+    /// `MAX_REPLAY_PARTNERS` distinct partners, so one partner cannot fill
+    /// a shared cache and fail the others closed (`TG-AUD-058`, `F104-6`).
+    /// Call [`Self::with_max_entries_per_partner`] to configure a tighter quota.
     #[must_use]
     pub fn new(max_ttl: Duration, max_clock_skew: Duration, replay_capacity: usize) -> Self {
-        let cap = replay_capacity.max(1);
-        let default_per_partner = if cap >= 4 { cap / 2 } else { cap };
+        let per_partner = replay_capacity.max(1);
         Self {
             max_ttl: max_ttl.min(DEFAULT_MAX_SIGNATURE_TTL),
             max_clock_skew,
-            replay_capacity: cap,
-            max_per_partner: default_per_partner,
+            replay_capacity: per_partner.saturating_mul(MAX_REPLAY_PARTNERS),
+            per_partner_cap: per_partner,
+            max_per_partner: per_partner,
             replay_expiry: BTreeSet::new(),
             replay_seen: BTreeMap::new(),
             partner_counts: BTreeMap::new(),
@@ -370,10 +389,10 @@ impl PartnerMessageVerifier {
 
     /// Sets an explicit maximum number of live replay-cache entries any single
     /// `partner_id` may hold concurrently (`F104-6`), clamped to
-    /// `1..=self.replay_capacity`.
+    /// `1..=` the per-partner capacity given to [`Self::new`].
     #[must_use]
     pub fn with_max_entries_per_partner(mut self, max_per_partner: usize) -> Self {
-        self.max_per_partner = max_per_partner.max(1).min(self.replay_capacity);
+        self.max_per_partner = max_per_partner.max(1).min(self.per_partner_cap);
         self
     }
 
@@ -479,6 +498,11 @@ impl PartnerMessageVerifier {
             .get(&sig.partner_id)
             .copied()
             .unwrap_or(0);
+        if !self.partner_counts.contains_key(&sig.partner_id)
+            && self.partner_counts.len() >= MAX_REPLAY_PARTNERS
+        {
+            return Err(PartnerSignatureError::ReplayCacheFull);
+        }
         if current_for_partner >= self.max_per_partner {
             return Err(PartnerSignatureError::PartnerReplayQuotaExceeded);
         }

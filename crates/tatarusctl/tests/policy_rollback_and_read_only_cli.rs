@@ -228,6 +228,8 @@ impl Cli {
         ];
         if read_only {
             args.push("--read-only-version-state");
+        } else {
+            args.push("--advance-version-state");
         }
         self.run(&args)
     }
@@ -336,6 +338,17 @@ fn a_read_only_verify_leaves_the_state_directory_as_it_found_it() {
 
     let state_dir = cli.path("state");
     let before = listing(&state_dir);
+    // Omitting both flags must leave the engine's watermark unchanged.
+    let verify_default = cli.run(&[
+        "verify",
+        "--bundle",
+        kept.to_str().unwrap(),
+        "--version-state",
+        cli.state().to_str().unwrap(),
+    ]);
+    assert_eq!(assert_success(&verify_default)["version"], 6);
+    assert_eq!(listing(&state_dir), before);
+    assert_success(&cli.verify(&v5, &cli.state(), true));
     // Checked against the copied floor record: the rollback with exceptions passes,
     // the one without is refused.
     assert_eq!(

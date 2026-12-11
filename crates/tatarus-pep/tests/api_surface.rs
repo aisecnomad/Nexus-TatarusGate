@@ -2,8 +2,9 @@
 //!
 //! The guarantees of this crate rest on what code outside it cannot do:
 //! build a `Forward` or a `Delivery`, read a payload without dispatching,
-//! or mint a tag. Those are properties of visibility, and a `compile_fail`
-//! doctest proves only the one misuse it spells out. This test reads every
+//! or mint a tag. Those are properties of visibility. The misuses are pinned
+//! by trybuild under `tests/ui/`, because a `compile_fail` doctest passes on
+//! any error. This test reads every
 //! file under `src/` and compares what it finds with the lists below:
 //!
 //! - the files themselves, so that a new module cannot go unread;

@@ -160,6 +160,7 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
             v5_path.to_str().unwrap(),
             "--version-state",
             state_path.to_str().unwrap(),
+            "--advance-version-state",
             "--as-of-ms",
             &NOW_MS.to_string(),
         ])
@@ -237,6 +238,7 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
             v6_path.to_str().unwrap(),
             "--version-state",
             state_path.to_str().unwrap(),
+            "--advance-version-state",
             "--as-of-ms",
             &NOW_MS.to_string(),
         ])

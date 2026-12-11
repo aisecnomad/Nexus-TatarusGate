@@ -1,0 +1,5 @@
+error[E0599]: no method named `payload` found for reference `&'a Cleared<'a, String>` in the current scope
+ --> tests/ui/peek_cleared.rs:4:10
+  |
+4 |     seen.payload()
+  |          ^^^^^^^ method not found in `&'a Cleared<'a, String>`

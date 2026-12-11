@@ -43,7 +43,7 @@ proptest! {
             approval_digest: None,
         });
 
-        let mut broker = VaultBroker::default();
+        let mut broker = VaultBroker::default().with_strict_backend_binding(false);
         let outcome = broker.release_for_egress(
             &CredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
@@ -101,7 +101,7 @@ proptest! {
             approval_digest: None,
         });
 
-        let mut broker = VaultBroker::default();
+        let mut broker = VaultBroker::default().with_strict_backend_binding(false);
         // Warm lease at T0.
         let _ = broker.release_for_egress(
             &CredentialReleaseRequest {

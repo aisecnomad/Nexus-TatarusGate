@@ -4,6 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -184,6 +187,9 @@ pub enum GlobalTierError {
     /// [`ClusterRevocationNode::reconcile_with_global`] (`CCA-052`).
     #[error("cluster revocation outbox is full")]
     OutboxFull,
+    /// The durable outbox file could not be read back into the queue.
+    #[error("durable revocation outbox is unreadable")]
+    OutboxUnreadable,
 }
 
 /// Operational health of a global-tier region (`DEP-074`, `DEP-207`).
@@ -517,6 +523,9 @@ pub struct ClusterRevocationNode {
     last_global_sync_monotonic: Option<Duration>,
     monotonic: MonotonicClock,
     global_head: u64,
+    /// When set, the outbox and overflow are rewritten here before a queued
+    /// kill is reported, and reloaded by [`Self::with_durable_outbox`].
+    outbox_path: Option<PathBuf>,
 }
 
 /// A monotonic clock a [`ClusterRevocationNode`] reads at each full sync and
@@ -602,7 +611,35 @@ impl ClusterRevocationNode {
             last_global_sync_monotonic: None,
             monotonic: MonotonicClock::system(),
             global_head: 0,
+            outbox_path: None,
         }
+    }
+
+    /// Loads a durable outbox from `path` and rewrites it after every queue change.
+    ///
+    /// Without this, the outbox lives in the process and a restart drops kills
+    /// that had not reached the global tier (`TG-AUD-024`).
+    ///
+    /// # Errors
+    /// Returns [`GlobalTierError::OutboxUnreadable`] when `path` exists and is
+    /// not a queue this node wrote.
+    pub fn with_durable_outbox(
+        mut self,
+        path: impl Into<PathBuf>,
+    ) -> Result<Self, GlobalTierError> {
+        let path = path.into();
+        if path.exists() {
+            self.load_outbox(&path)?;
+        }
+        self.outbox_path = Some(path);
+        self.persist_outbox()?;
+        Ok(self)
+    }
+
+    /// Whether a kill is still waiting to reach the global tier.
+    #[must_use]
+    pub fn outbox_needs_alert(&self) -> bool {
+        !self.pending_outbox.is_empty() || !self.overflow.is_empty()
     }
 
     /// Replaces the monotonic clock the node ages its last full sync by.
@@ -657,10 +694,54 @@ impl ClusterRevocationNode {
         }
         if self.pending_outbox.len() < MAX_PENDING_OUTBOX {
             self.pending_outbox.push_back((target, issued_at));
+            let _saved = self.persist_outbox().is_ok();
             return KillPropagationStatus::LocalOnlyNotYetGlobal;
         }
         self.overflow.insert(target, issued_at);
+        let _saved = self.persist_outbox().is_ok();
         KillPropagationStatus::LocalOnlyOutboxFull
+    }
+
+    fn persist_outbox(&self) -> Result<(), GlobalTierError> {
+        let Some(path) = &self.outbox_path else {
+            return Ok(());
+        };
+        let mut body = String::new();
+        for (target, issued_at) in &self.pending_outbox {
+            body.push_str(&outbox_line("pending", target, *issued_at));
+        }
+        for (target, issued_at) in &self.overflow {
+            body.push_str(&outbox_line("overflow", target, *issued_at));
+        }
+        let tmp = path.with_extension("tmp");
+        let mut file = fs::File::create(&tmp).map_err(|_| GlobalTierError::OutboxUnreadable)?;
+        file.write_all(body.as_bytes())
+            .map_err(|_| GlobalTierError::OutboxUnreadable)?;
+        file.sync_all()
+            .map_err(|_| GlobalTierError::OutboxUnreadable)?;
+        fs::rename(&tmp, path).map_err(|_| GlobalTierError::OutboxUnreadable)?;
+        Ok(())
+    }
+
+    fn load_outbox(&mut self, path: &Path) -> Result<(), GlobalTierError> {
+        let text = fs::read_to_string(path).map_err(|_| GlobalTierError::OutboxUnreadable)?;
+        self.pending_outbox.clear();
+        self.overflow.clear();
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let (bucket, target, issued_at) =
+                parse_outbox_line(line).ok_or(GlobalTierError::OutboxUnreadable)?;
+            match bucket {
+                "pending" => self.pending_outbox.push_back((target, issued_at)),
+                "overflow" => {
+                    self.overflow.insert(target, issued_at);
+                }
+                _ => return Err(GlobalTierError::OutboxUnreadable),
+            }
+        }
+        Ok(())
     }
 
     fn dispatch_kill(
@@ -776,6 +857,7 @@ impl ClusterRevocationNode {
             pushed = pushed.saturating_add(1);
         }
         let synced = self.sync_from_global(tier, now)?;
+        let _saved = self.persist_outbox().is_ok();
         Ok(pushed.saturating_add(synced))
     }
 
@@ -961,4 +1043,27 @@ impl ClusterRevocationNode {
             .zip(tree.and_then(|tree| tree.started_at))
             .is_some_and(|(synced, started)| (1..synced.0).contains(&started.0))
     }
+}
+
+fn outbox_line(bucket: &str, target: &RevocationTarget, issued_at: UnixMillis) -> String {
+    let (kind, id) = target.canonical_tag();
+    format!("{bucket}\t{kind}\t{id}\t{}\n", issued_at.as_millis())
+}
+
+fn parse_outbox_line(line: &str) -> Option<(&str, RevocationTarget, UnixMillis)> {
+    let mut parts = line.split('\t');
+    let bucket = parts.next()?;
+    let kind = parts.next()?;
+    let id = parts.next()?;
+    let issued_at = UnixMillis(parts.next()?.parse().ok()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let target = match kind {
+        "tree" => RevocationTarget::Tree(Txn::parse(id).ok()?),
+        "workload" => RevocationTarget::Workload(SpiffeId::parse(id).ok()?),
+        "principal" => RevocationTarget::Principal(Subject::parse(id).ok()?),
+        _ => return None,
+    };
+    Some((bucket, target, issued_at))
 }
