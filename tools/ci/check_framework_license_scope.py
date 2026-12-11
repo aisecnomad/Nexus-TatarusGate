@@ -1,4 +1,4 @@
-"""Constrain two approved MPL exceptions to isolated native framework CI.
+"""Constrain approved MPL exceptions to isolated native framework CI.
 
 Reads the pinned dependency-review action's *unfiltered* dependency-changes
 output. An absent, truncated or malformed report fails closed. The action still
@@ -18,10 +18,13 @@ MANIFEST = "sdk/python/framework_tests/requirements.txt"
 MANIFEST_GRANTS = {
     MANIFEST: {"certifi", "orjson"},
     "sdk/python/adk_tests/requirements.txt": {"certifi"},
-    "sdk/python/crewai_tests/requirements.txt": {"certifi"},
+    "sdk/python/crewai_tests/requirements.txt": {"certifi", "tqdm"},
 }
-PENDING_MPL = {"tqdm"}
 APPROVED = {
+    "tqdm": (
+        "4.70.1",
+        "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+    ),
     "certifi": (
         "2026.11.20",
         "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
@@ -34,7 +37,7 @@ APPROVED = {
 
 
 def check_changes(raw: str) -> None:
-    """Reject additions of either excepted package outside its exact grant."""
+    """Reject additions of an excepted package outside its exact grant."""
     if not raw or len(raw) > 1_048_576:
         raise ValueError("missing or oversized dependency change report")
     changes = json.loads(raw)
@@ -58,8 +61,6 @@ def check_changes(raw: str) -> None:
         if change["change_type"] == "removed":
             continue
         name = re.sub(r"[-_.]+", "-", change["name"].lower())
-        if name in PENDING_MPL:
-            raise ValueError("mixed-license package requires a maintainer grant")
         # Check names as well as PURLs: no alternate spelling or inconsistent
         # API metadata may evade the scope guard while matching the action.
         purl_name = change["package_url"].split("@", 1)[0]
@@ -121,7 +122,6 @@ def main() -> int:
     try:
         check_changes(os.environ.get("DEPENDENCY_CHANGES", ""))
         check_lock(Path(__file__).resolve().parents[2])
-        check_pending_licenses(Path(__file__).resolve().parents[2])
     except (ValueError, OSError, RecursionError):
         # Do not echo untrusted dependency metadata as workflow commands.
         print(
@@ -133,15 +133,6 @@ def main() -> int:
         "Exact-version MPL exceptions are confined to isolated framework CI manifests."
     )
     return 0
-
-
-def check_pending_licenses(root: Path) -> None:
-    """Do not let incomplete upstream license classification bypass the grant."""
-    for manifest in MANIFEST_GRANTS:
-        for line in (root / manifest).read_text(encoding="utf-8").splitlines():
-            name = re.sub(r"[-_.]+", "-", line.split("==", 1)[0].lower())
-            if name in PENDING_MPL:
-                raise ValueError("mixed-license package requires a maintainer grant")
 
 
 if __name__ == "__main__":

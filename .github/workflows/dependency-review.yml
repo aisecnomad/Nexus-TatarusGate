@@ -18,9 +18,9 @@ jobs:
           fail-on-severity: moderate
           fail-on-scopes: runtime, development
           deny-licenses: GPL-2.0-only, GPL-2.0-or-later, GPL-3.0-only, GPL-3.0-or-later, AGPL-3.0-only, AGPL-3.0-or-later, LGPL-2.1-only, LGPL-2.1-or-later, LGPL-3.0-only, LGPL-3.0-or-later, MPL-2.0, SSPL-1.0, BUSL-1.1
-          # Maintainer-approved 2026-12-10. The following step constrains these
-          # exact-version exceptions to sdk/python/framework_tests only.
-          allow-dependencies-licenses: pkg:pypi/certifi@2026.11.20, pkg:pypi/orjson@3.13.0
+          # The scope check binds each exception to its specific test locks and wheel.
+          # The 2026-12-11 grant for tqdm covers CrewAI CI only.
+          allow-dependencies-licenses: pkg:pypi/certifi@2026.11.20, pkg:pypi/orjson@3.13.0, pkg:pypi/tqdm@4.70.1
       - name: Confine MPL exceptions to the isolated framework test environment
         env:
           DEPENDENCY_CHANGES: ${{ steps.dependencies.outputs.dependency-changes }}

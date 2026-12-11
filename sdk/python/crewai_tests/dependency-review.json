@@ -961,11 +961,11 @@
       "published_advisories": []
     }
   ],
-  "pending_license_decision": {
+  "approved_license_exception": {
     "package": "tqdm",
     "version": "4.70.1",
     "license": "MPL-2.0 AND MIT",
     "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
-    "scope": "This isolated CI manifest only; existing policy remains enforced until approved"
+    "scope": "Approved 2026-12-11 for this wheel in sdk/python/crewai_tests/requirements.txt only"
   }
 }
