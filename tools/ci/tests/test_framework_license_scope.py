@@ -84,11 +84,19 @@ class FrameworkLicenseScope(unittest.TestCase):
                 )
             )
 
-    def test_crewai_reuses_only_the_exact_existing_certifi_grant(self):
+    def test_crewai_grant_is_limited_to_certifi_and_the_reviewed_tqdm_wheel(self):
         manifest = "sdk/python/crewai_tests/requirements.txt"
         scope.check_changes(json.dumps([change(manifest=manifest)]))
         with self.assertRaises(ValueError):
             scope.check_changes(json.dumps([change("orjson", manifest=manifest)]))
+        self.assertEqual(scope.MANIFEST_GRANTS[manifest], {"certifi", "tqdm"})
+        self.assertEqual(
+            scope.APPROVED["tqdm"],
+            (
+                "4.70.1",
+                "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+            ),
+        )
         scope.check_changes(json.dumps([change("tqdm", manifest=manifest)]))
         for override in (
             {"manifest": scope.MANIFEST},
@@ -116,7 +124,9 @@ class FrameworkLicenseScope(unittest.TestCase):
                 content.replace(scope.APPROVED["tqdm"][1], "0" * 64),
                 content.replace("tqdm==4.70.1", "tqdm==4.70.2"),
                 "\n".join(
-                    line for line in content.splitlines() if not line.startswith("tqdm==")
+                    line
+                    for line in content.splitlines()
+                    if not line.startswith("tqdm==")
                 ),
             ):
                 lock.write_text(replacement)
@@ -124,7 +134,9 @@ class FrameworkLicenseScope(unittest.TestCase):
                     scope.check_lock(root)
             lock.write_text(content)
             other = root / scope.MANIFEST
-            wheel = next(line for line in content.splitlines() if line.startswith("tqdm=="))
+            wheel = next(
+                line for line in content.splitlines() if line.startswith("tqdm==")
+            )
             other.write_text(other.read_text() + "\n" + wheel + "\n")
             with self.assertRaises(ValueError):
                 scope.check_lock(root)

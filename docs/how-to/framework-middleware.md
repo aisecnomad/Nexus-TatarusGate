@@ -145,11 +145,10 @@ the tool coroutine. Native runner tests verify zero execution on denial, no
 second model request after blocked output, and no cached-result bypass on a
 later run. The remaining model and memory surfaces are outside this increment.
 
-The isolated CrewAI test manifest contains `tqdm==4.70.1` (MPL-2.0 AND MIT).
-Its exact-version CI-only exception is pending a separate maintainer decision;
-the general dependency-review denial remains enforced and this change must not
-merge before that gate passes. The already approved certifi version and hash are
-unchanged. These third-party test dependencies are not packaged for release.
+On 2026-12-11 the maintainer approved the pinned `tqdm==4.70.1` wheel
+(MPL-2.0 AND MIT) only in `sdk/python/crewai_tests/requirements.txt`.
+The disposable CrewAI test environment also uses the reviewed `certifi`
+wheel. Neither exception covers runtime distribution.
 
 `MiddlewareDenied`, `ApprovalRequired` and `MiddlewareUnavailable` stop an
 invocation. In OpenAI Agents 0.27.0, the runner wraps a tool exception in
@@ -291,9 +290,9 @@ update. No signature or provenance verification of those wheels is claimed.
 
 The maintainer approved a CI-only exception on 2026-12-10 for
 `certifi==2026.11.20` and `orjson==3.13.0`. Dependency review still denies MPL
-generally and checks vulnerabilities for both packages. An additional gate reads
-its unfiltered dependency-change report and rejects either exception in any
-other manifest, version or package URL; the local lock check also pins the
+generally and checks vulnerabilities for all three packages. An additional gate reads
+its unfiltered dependency-change report and checks each exception against its
+approved manifests, version and package URL. The local lock check also pins the
 reviewed wheel hashes. A version update requires a new review. The framework job
 installs these wheels into a disposable virtual environment and publishes no
 package or artifact. The grant does not authorize runtime distribution.
