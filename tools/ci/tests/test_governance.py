@@ -639,6 +639,11 @@ REFERENCE = (
         ],
         ["      - run: python -m unittest discover -s tests -v"],
         [
+            "      - name: Verify cooperative SDK skill activation",
+            "        working-directory: sdk/python",
+            "        run: python -m unittest discover -s tests -v",
+        ],
+        [
             "      - name: OAuth discovery on the pinned agentgateway release",
             "        run: |",
             '          bash "$GITHUB_WORKSPACE/tools/ci/fetch_agentgateway.sh" "$RUNNER_TEMP/agentgateway"',
