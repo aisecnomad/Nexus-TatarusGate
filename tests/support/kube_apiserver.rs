@@ -125,6 +125,9 @@ impl Kube {
             path,
             "apiserver.log",
             &[
+                // This fixture has no cluster service endpoint to publish.
+                // Kubernetes 1.37 rejects loopback for a published endpoint.
+                "--endpoint-reconciler-type=none",
                 "--advertise-address=127.0.0.1",
                 "--bind-address=127.0.0.1",
                 &format!("--secure-port={port}"),

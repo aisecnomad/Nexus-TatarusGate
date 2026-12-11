@@ -9,3 +9,11 @@ Supply a compliance-approved, immutable retention schedule for each tenant and j
 Use `Schedule::due_for_destruction` to enumerate keys past their approved cutoff. The control room's quorum workflow must destroy both secrets and attest to removal from replicas, caches and backups. The store stops returning expired events even if the ciphertext persists. A database restore must reuse the current approved schedule and current key custody. Test restoration against a retired period before enabling production reads.
 
 Run `cargo test --locked -p tatarus-watch-store --test postgres -- --ignored` with PostgreSQL binaries on `PATH`. The disposable fixture tests PostgreSQL and transport mTLS, role separation, distinct people and replay denial, subject isolation, audit-before-return, and post-expiration refusal while ciphertext remains in the database. Production copy routing, key custody, key destruction and private ledger access need deployment evidence.
+
+The PostgreSQL integration case uses `pg_dump` and `pg_restore` from the
+server's major version to restore a pre-expiry snapshot into a fresh
+cluster. It checks the existing access ledger, refusal when a required
+test key is gone, and a new dual-approved search returning only retained
+events. The fixture simulates removal from custody. Production recovery
+also needs proof of key destruction and reconciliation of the access
+ledger since the backup before allowing searches.

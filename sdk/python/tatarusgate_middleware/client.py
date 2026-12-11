@@ -219,7 +219,14 @@ class EngineClient:
         The daemon must authenticate this transaction and bind it to the socket's
         peer. An adapter-supplied transaction ID alone is never authorization.
         """
-        if framework not in ("langgraph", "openai_agents") or not _text(txn):
+        if framework not in (
+            "langgraph",
+            "openai_agents",
+            "pydantic_ai",
+            "strands",
+            "google_adk",
+            "crewai",
+        ) or not _text(txn):
             raise ValueError("invalid_registration")
         started = time.monotonic()
         response = await self._exchange(
