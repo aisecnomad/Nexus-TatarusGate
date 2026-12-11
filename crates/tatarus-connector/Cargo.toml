@@ -1,0 +1,45 @@
+[package]
+name = "tatarus-connector"
+description = "The first-party connector of Release 1a: an OAuth resource server behind the gateway that offers one internal read and one reversible write, and alone holds the backend credential."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tatarus-connector"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tatarus-core.workspace = true
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+tatarus-trust.workspace = true
+tatarus-net.workspace = true
+tatarus-mcp = { path = "../tatarus-mcp", version = "0.1.0" }
+tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
+tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

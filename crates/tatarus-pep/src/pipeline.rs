@@ -561,13 +561,8 @@ impl<P> fmt::Debug for Ruling<'_, P> {
 /// here to a [`Forward`] is [`Cleared::revocation`].
 ///
 /// The payload stays inside. Code outside this crate cannot make a
-/// `Cleared`, or reach the payload of one:
-///
-/// ```compile_fail,E0599
-/// fn peek(seen: &tatarus_pep::Cleared<'_, String>) -> &String {
-///     seen.payload()
-/// }
-/// ```
+/// `Cleared`, or reach the payload of one (`E0599`, pinned in
+/// `tests/ui/peek_cleared.rs`, `TG-AUD-082`).
 #[must_use = "this call holds a reservation and an open operation: check it or abandon it"]
 pub struct Cleared<'c, P> {
     trace_id: &'c TraceId,

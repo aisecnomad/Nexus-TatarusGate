@@ -166,8 +166,10 @@ class SignedProbe(unittest.TestCase):
                 self.probe(node)
                 if mismatch == "count":
                     node.count -= 1
+                    pattern = "exported chain differs"
                 else:
                     node.head = evidence.GENESIS
-                with self.assertRaisesRegex(ValueError, "exported chain differs"):
+                    pattern = "receipt head differs from the expected head"
+                with self.assertRaisesRegex(ValueError, pattern):
                     node.export()
                 self.assertFalse((node.root / "receipts.jsonl").exists())

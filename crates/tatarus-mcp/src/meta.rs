@@ -215,21 +215,14 @@ impl TraceContext {
         })
     }
 
-    /// Adds the keys to a `_meta` object that is being built. When
-    /// `include_internal_trace` is `false` (external/SaaS destinations, `OBS-126`,
-    /// `NTG-SWARM-030`), both W3C `baggage` and `tracestate` are stripped so
-    /// vendor/tenant internal context never leaves the cluster boundary.
-    pub(crate) fn write_into(&self, meta: &mut Object, include_internal_trace: bool) {
+    /// Adds `traceparent` to a `_meta` object that is being built.
+    ///
+    /// Client `baggage` and `tracestate` are never forwarded, including to an
+    /// internal tool server. They are caller-controlled and can carry tenant
+    /// context the gateway did not set (`TG-AUD-103`, `OBS-126`).
+    pub(crate) fn write_into(&self, meta: &mut Object) {
         if let Some(traceparent) = &self.traceparent {
             wire::put(meta, "traceparent", wire::text(traceparent));
-        }
-        if include_internal_trace {
-            if let Some(tracestate) = &self.tracestate {
-                wire::put(meta, "tracestate", wire::text(tracestate));
-            }
-            if let Some(baggage) = &self.baggage {
-                wire::put(meta, "baggage", wire::text(baggage));
-            }
         }
     }
 }
