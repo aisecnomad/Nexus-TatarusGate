@@ -81,7 +81,8 @@ class ProbeNode:
     def export(self):
         """Recheck and export exactly the chain observed in this run."""
         with tempfile.NamedTemporaryFile(dir=self.root) as staged:
-            count, head = evidence.export_verified(self.db, self.key, staged)
+            count, head = evidence.export_verified(
+                self.db, self.key, staged, expected_head=self.head)
             if (count, head) != (self.count, self.head):
                 raise ValueError("exported chain differs from observed probe evidence")
             staged.flush()

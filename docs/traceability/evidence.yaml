@@ -3968,6 +3968,28 @@ evidence:
     the pinned host as SNI is a documented duty on `ApprovedEgressRequest`, not shown.
 
     '
+- requirement: SUP-062
+  covers: partial
+  tests:
+  - tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift
+  shows: >-
+    The off-cluster verifier and the two-reviewer Registry load share a three-tool
+    candidate fixture. All three stored pins match the reviewed inventory. Changing
+    one live title hides that tool and the other two remain visible.
+  not_shown: >-
+    Applying a reviewed change through the deployed controller and serving the
+    resulting configuration to a live gateway.
+- requirement: SUP-107
+  covers: partial
+  tests:
+  - tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits
+  - tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift
+  shows: >-
+    The Registry agrees with the recorded peer descriptor vectors, including the
+    approved live-read restriction for a null description. Three compiled pins
+    pass through signed Registry loading with their original scheme and digest.
+  not_shown: >-
+    Deployment of an enforcing AgentBOM compiler and controller for a release.
 - requirement: SUP-108
   covers: partial
   tests:
@@ -4380,6 +4402,20 @@ evidence:
     signs with no certificate, for the Phase 0 corpus and tests.
 
     '
+- requirement: THR-068
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export
+  - tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically
+  shows: >-
+    Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before
+    they can be signed, appended to an authenticated ledger or recovered from a historical spool.
+    Correctly labelled receipts retain their mode and label through ledger ingestion and evidence
+    export. A contradictory signed historical record is rejected without changing the chain,
+    Merkle root or open gap, while a corrected sequence recovers successfully.
+  not_shown: >-
+    That every deployed middleware, hook and cooperative-sidecar emitter selects the correct mode,
+    or that an authenticated deployment inventory agrees with the producer's self-reported mode.
 - requirement: OBS-008
   covers: partial
   tests:
@@ -4420,6 +4456,18 @@ evidence:
   not_shown: 'Cross-language canonicaliser comparison in this test file (covered separately by `tatarus-canon`).
 
     '
+- requirement: OBS-044
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export
+  - tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically
+  shows: >-
+    Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence.
+    Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those
+    modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
+  not_shown: >-
+    End-to-end receipt emission from the three deployed cooperative adapters, or independent proof
+    that the mode declared by an enrolled producer matches its runtime enforcement boundary.
 - requirement: OBS-051
   covers: partial
   tests:

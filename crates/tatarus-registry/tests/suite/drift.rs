@@ -53,6 +53,80 @@ fn a_matching_list_is_all_visible() {
 }
 
 #[test]
+fn reviewed_agentbom_pins_load_and_hide_live_descriptor_drift() {
+    use serde::Deserialize;
+    use tatarus_canon::{Limits, parse_as};
+    use tatarus_core::{Sha256Digest, SpiffeId};
+    use tatarus_registry::{ImageRepository, pin::Pin};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReviewedTool {
+        name: ToolName,
+        pin: Pin,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Candidate {
+        workload_spiffe_id: SpiffeId,
+        image_digest: String,
+        tools: Vec<ReviewedTool>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fixture {
+        served: Vec<Value>,
+        tool_pin_candidate: Candidate,
+    }
+
+    // The Python CLI test signs an inventory and its projection, then compares its
+    // entire output candidate with this same file. Deployment policy stays local.
+    let Fixture {
+        mut served,
+        tool_pin_candidate: candidate,
+    } = parse_as(
+        include_bytes!("../../../../tools/agentbom/fixtures/reviewed-tool-pins.json"),
+        &Limits::DEFAULT,
+    )
+    .unwrap();
+    let name = backend_name("summary-service");
+    let mut file = valid_file();
+    let backend = backend_mut(&mut file, name.as_str());
+    assert_eq!(candidate.workload_spiffe_id, backend.spiffe_id);
+    let image_digest = Sha256Digest::from_prefixed(&candidate.image_digest).unwrap();
+    assert_eq!(image_digest.as_bytes(), &[0xdd; 32]);
+    backend.image_repository =
+        Some(ImageRepository::parse("registry.eval.example/summary").unwrap());
+    backend.image_digest = Some(image_digest);
+    assert_eq!((candidate.tools.len(), served.len()), (3, 3));
+    backend.tools.clear();
+    for (reviewed, definition) in candidate.tools.iter().zip(&served) {
+        assert_eq!(
+            definition.get("name").and_then(Value::as_str),
+            Some(reviewed.name.as_str())
+        );
+        let mut entry = crate::common::read_tool(reviewed.name.as_str(), "summary:read");
+        entry.definition = definition.clone();
+        entry.pin = reviewed.pin.clone();
+        backend.tools.push(entry);
+    }
+    let world = World::new();
+    assert!(world.load(&world.sign(&file, &[&world.alice])).is_err());
+    let registry = world.load_file(&file).unwrap();
+    for reviewed in &candidate.tools {
+        assert_eq!(
+            registry.tool(&name, &reviewed.name).unwrap().pin,
+            reviewed.pin
+        );
+    }
+    assert!(registry.check_tools_list_at(&name, &served, T0).is_exact());
+    served[1] = with_member(&served[1], "title", Value::from("Different title"));
+    let verdict = registry.check_tools_list_at(&name, &served, T0);
+    assert_eq!(verdict.verdict(1), Some(ToolVerdict::HiddenDrifted));
+    assert_eq!(verdict.visible().collect::<Vec<_>>(), [0, 2]);
+}
+
+#[test]
 fn an_empty_list_hides_nothing_and_reports_everything_missing() {
     let verdict = registry().check_tools_list_at(&backend_name("ledger"), &[], T0);
     assert!(verdict.served().is_empty());

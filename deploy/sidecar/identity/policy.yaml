@@ -1,0 +1,85 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sidecar-identity.tatarusgate.dev
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+        scope: Namespaced
+  validations:
+    - expression: >-
+        namespaceObject != null &&
+        'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+        'pod-security.kubernetes.io/enforce-version' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'v1.37'
+      message: "Sidecar identity pilot requires Restricted Pod Security v1.37."
+    - expression: >-
+        (!has(request.subResource) || request.subResource != 'ephemeralcontainers') &&
+        (!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0) &&
+        (!has(object.spec.initContainers) || size(object.spec.initContainers) == 0)
+      message: "Sidecar identity pilot forbids extra process containers."
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':tatarus-sidecar-publisher'
+      message: "Sidecar identity pilot requires its trusted workload publisher."
+    - expression: >-
+        object.spec.serviceAccountName == 'tatarus-sidecar-workload' &&
+        has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken &&
+        has(object.spec.os) && object.spec.os.name == 'linux' &&
+        (!has(object.spec.shareProcessNamespace) || !object.spec.shareProcessNamespace) &&
+        (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+        (!has(object.spec.hostIPC) || !object.spec.hostIPC) &&
+        (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+        !has(object.spec.runtimeClassName)
+      message: "Sidecar identity pilot requires its workload account, explicit token opt-out and isolated Linux namespaces."
+    - expression: >-
+        has(object.spec.securityContext) &&
+        object.spec.securityContext.runAsNonRoot == true &&
+        object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        object.spec.securityContext.supplementalGroupsPolicy == 'Strict' &&
+        !has(object.spec.securityContext.fsGroup) &&
+        (!has(object.spec.securityContext.supplementalGroups) || size(object.spec.securityContext.supplementalGroups) == 0)
+      message: "Sidecar identity pilot requires strict groups, runtime seccomp and non-root processes."
+    - expression: >-
+        size(object.spec.containers) == 2 &&
+        object.spec.containers.exists(c, c.name == 'agent') &&
+        object.spec.containers.exists(c, c.name == 'sidecar') &&
+        object.spec.containers.all(c,
+          has(c.securityContext) &&
+          c.securityContext.runAsUser == (c.name == 'sidecar' ? 20002 : 20001) &&
+          c.securityContext.runAsGroup == (c.name == 'sidecar' ? 20002 : 20001) &&
+          c.securityContext.runAsNonRoot == true &&
+          c.securityContext.readOnlyRootFilesystem == true &&
+          c.securityContext.allowPrivilegeEscalation == false &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+          (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type == 'RuntimeDefault') &&
+          c.securityContext.capabilities.drop == ['ALL'] &&
+          (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+          (!has(c.volumeDevices) || size(c.volumeDevices) == 0) &&
+          (!has(c.envFrom) || size(c.envFrom) == 0) &&
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
+      message: "Sidecar identity pilot requires the two confined agent and sidecar OS identities."
+    - expression: >-
+        has(object.spec.volumes) && size(object.spec.volumes) == 2 &&
+        object.spec.volumes.exists(v, v.name == 'identity' && has(v.projected) &&
+          size(v.projected.sources) == 1 && v.projected.sources.all(s, has(s.serviceAccountToken) &&
+            s.serviceAccountToken.path == 'token' &&
+            s.serviceAccountToken.audience == 'tatarus-sidecar-pilot' &&
+            s.serviceAccountToken.expirationSeconds == 600)) &&
+        object.spec.volumes.exists(v, v.name == 'workload-socket' && has(v.emptyDir) && v.emptyDir.medium == 'Memory')
+      message: "Sidecar identity pilot admits only its scoped token projection and private socket volume."
+    - expression: >-
+        object.spec.containers.all(c, c.name == 'agent'
+          ? (!has(c.volumeMounts) || size(c.volumeMounts) == 0)
+          : has(c.volumeMounts) && size(c.volumeMounts) == 2 &&
+            c.volumeMounts.exists(m, m.name == 'identity' && m.mountPath == '/run/tatarus/identity' && m.readOnly) &&
+            c.volumeMounts.exists(m, m.name == 'workload-socket' && m.mountPath == '/run/tatarus/socket') &&
+            c.volumeMounts.all(m, !has(m.subPath) && !has(m.subPathExpr) &&
+              (!has(m.mountPropagation) || m.mountPropagation == 'None')))
+      message: "Sidecar identity pilot reserves both identity mounts for the sidecar."

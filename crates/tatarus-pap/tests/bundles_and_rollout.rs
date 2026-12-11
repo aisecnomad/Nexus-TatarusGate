@@ -428,7 +428,9 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
         }
     ));
     assert_eq!(
-        pipeline.freshness_bundle_fields(7).newest_bundle_version,
+        pipeline
+            .freshness_bundle_fields(7, UnixMillis(NOW_MS))
+            .newest_bundle_version,
         BundleVersion(1)
     );
 
@@ -545,26 +547,35 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
     );
 
     // 5. 15-minute rollout window & 7.5-minute alert counted strictly from `bundle_published_at` (`MODE-165..167`, `MODE-181..182`).
-    let ts = pipeline.freshness_bundle_fields(42);
-    let base_ms = ts.bundle_published_at.as_millis();
+    let base_ms = pipeline
+        .freshness_bundle_fields(42, UnixMillis(0))
+        .bundle_published_at
+        .as_millis();
+    let live = |at: i64| pipeline.freshness_bundle_fields(42, UnixMillis(at));
     let half_i64 = i64::try_from(ROLLOUT_ALERT_HALF_WINDOW_MS).unwrap();
     let full_i64 = i64::try_from(ROLLOUT_WINDOW_MS).unwrap();
 
-    // Engine already on v4 stays Fresh indefinitely even if PAP is down (`MODE-181`).
+    // A statement issued with the check is fresh when the engine is already on v4.
     assert_eq!(
-        check_engine_bundle_freshness(
-            BundleVersion(4),
-            &ts,
-            UnixMillis(base_ms.saturating_add(3_600_000)),
-        ),
+        check_engine_bundle_freshness(BundleVersion(4), &live(base_ms), UnixMillis(base_ms),),
         EngineBundleFreshness::Fresh
     );
+    // The same version in a statement issued an hour ago is not a live feed.
+    assert!(matches!(
+        check_engine_bundle_freshness(
+            BundleVersion(4),
+            &live(base_ms),
+            UnixMillis(base_ms.saturating_add(3_600_000)),
+        ),
+        EngineBundleFreshness::StaleRestrictHighImpactAndDelegations { .. }
+    ));
 
     // Engine still on v1: before 7.5 min -> InRolloutWindow; at 7.5 min -> LagAlert; past 15 min -> 503 Stale!
+    // Each check carries a statement issued at that instant, so the age bound is not what fires.
     assert!(matches!(
         check_engine_bundle_freshness(
             BundleVersion(1),
-            &ts,
+            &live(base_ms.saturating_add(half_i64.saturating_sub(1))),
             UnixMillis(base_ms.saturating_add(half_i64.saturating_sub(1))),
         ),
         EngineBundleFreshness::InRolloutWindow { .. }
@@ -572,7 +583,7 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
     assert!(matches!(
         check_engine_bundle_freshness(
             BundleVersion(1),
-            &ts,
+            &live(base_ms.saturating_add(half_i64)),
             UnixMillis(base_ms.saturating_add(half_i64)),
         ),
         EngineBundleFreshness::LagAlert { .. }
@@ -580,7 +591,7 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
     assert!(matches!(
         check_engine_bundle_freshness(
             BundleVersion(1),
-            &ts,
+            &live(base_ms.saturating_add(full_i64.saturating_add(1))),
             UnixMillis(base_ms.saturating_add(full_i64.saturating_add(1))),
         ),
         EngineBundleFreshness::StaleRestrictHighImpactAndDelegations { .. }
@@ -588,7 +599,7 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
 
     let alerts = check_fleet_rollout_lag(
         &fleet_ready,
-        &ts,
+        &live(base_ms.saturating_add(half_i64)),
         UnixMillis(base_ms.saturating_add(half_i64)),
     );
     // Both `engine-a` (v3) and `engine-b` (v1) are < v4, so 2 alerts fire (`MODE-167`)!

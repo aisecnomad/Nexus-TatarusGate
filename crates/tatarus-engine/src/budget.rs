@@ -527,6 +527,42 @@ impl BudgetLedger {
             .unwrap_or(0)
     }
 
+    fn roll_elapsed_window(&mut self, key: &BudgetKey, now: UnixMillis, window_secs: u32) {
+        if window_secs == 0 {
+            return;
+        }
+        let Some(start) = self.identities.get(key).map(|ledger| ledger.window_start) else {
+            return;
+        };
+        let end = start.plus(Duration::from_secs(u64::from(window_secs)));
+        if now.0 >= end.0
+            && let Some(ledger) = self.identities.get_mut(key)
+        {
+            ledger.start_window(now);
+        }
+    }
+
+    /// A reservation handle that is not the next integer. The nonce only
+    /// changes the input of the digest; settle accepts an id this ledger stored.
+    fn mint_reservation_id(&mut self, key: &BudgetKey, now: UnixMillis) -> u64 {
+        loop {
+            let nonce = self.next_reservation_id;
+            self.next_reservation_id = self.next_reservation_id.wrapping_add(1);
+            let mut material = Vec::new();
+            material.extend_from_slice(&nonce.to_le_bytes());
+            material.extend_from_slice(&now.0.to_le_bytes());
+            material.extend_from_slice(key.tenant_id.as_bytes());
+            material.extend_from_slice(key.subject.as_str().as_bytes());
+            let digest = sha256(&material);
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&digest.as_bytes()[..8]);
+            let id = u64::from_le_bytes(bytes);
+            if id != 0 && !self.reservations.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
     /// Reserves `estimated_units` and 1 delegation-tree call (`RMP-053`, `DEP-246`, `DEP-154`).
     ///
     /// # Errors
@@ -546,6 +582,13 @@ impl BudgetLedger {
         let eff_identity_cap = outage.effective_cap(identity_policy.unit_cap);
         let eff_call_cap =
             outage.effective_cap(policy.txn_call_cap.min(identity_policy.txn_call_cap));
+
+        // A window that has ended drops settled spend locally. An authority
+        // reset remains the backstop for a clock that runs backwards.
+        self.roll_elapsed_window(key, now, policy.window_secs);
+        if key.pod.is_some() {
+            self.roll_elapsed_window(&key.identity_scope(), now, identity_policy.window_secs);
+        }
 
         let txn_key = (key.tenant_id.clone(), txn.as_str().to_owned());
         let current_calls = self.txn_calls.get(&txn_key).copied().unwrap_or(0);
@@ -602,8 +645,7 @@ impl BudgetLedger {
         self.txn_calls
             .insert(txn_key.clone(), current_calls.saturating_add(1));
 
-        let id = self.next_reservation_id;
-        self.next_reservation_id = self.next_reservation_id.saturating_add(1);
+        let id = self.mint_reservation_id(key, now);
         self.reservations.insert(
             id,
             ActiveReservation {

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 360 of 3,889 requirements have an entry (319 of 2,757 security-critical): 4 full and 356 partial, over 684 named tests.
+Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-critical): 4 full and 360 partial, over 687 named tests.
 
 ## By section
 
@@ -29,11 +29,11 @@ Branch `main`. 360 of 3,889 requirements have an entry (319 of 2,757 security-cr
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 5 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
-| Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 27 |
+| Threat model | THR | 218 | 0 | 1 |
+| Observability and audit | OBS | 171 | 0 | 28 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
@@ -3070,6 +3070,29 @@ Tests:
 - `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
 - `tatarus-egress::egress_security::a_redirect_is_admitted_for_the_identity_its_approval_was_given_for`
 
+### SUP-062: Per-tool definition digests in an AgentBOM are facts that become the tool pins
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** The off-cluster verifier and the two-reviewer Registry load share a three-tool candidate fixture. All three stored pins match the reviewed inventory. Changing one live title hides that tool and the other two remain visible.
+
+**Does not show.** Applying a reviewed change through the deployed controller and serving the resulting configuration to a live gateway.
+
+Tests:
+- `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
+
+### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** The Registry agrees with the recorded peer descriptor vectors, including the approved live-read restriction for a null description. Three compiled pins pass through signed Registry loading with their original scheme and digest.
+
+**Does not show.** Deployment of an enforcing AgentBOM compiler and controller for a release.
+
+Tests:
+- `tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits`
+- `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
+
 ### SUP-108: The Registry stores the scheme's name beside every digest
 
 Partial; security-critical; components at level library.
@@ -3449,6 +3472,18 @@ Tests:
 - `tatarus-token::mint_transaction::certified::a_key_whose_certificate_ends_before_the_token_charges_nothing`
 - `tatarus-token::mint_transaction::a_key_that_cannot_sign_charges_nothing`
 
+### THR-068: Receipts from middleware, tool hooks and cooperative sidecars are labelled lower-assurance
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before they can be signed, appended to an authenticated ledger or recovered from a historical spool. Correctly labelled receipts retain their mode and label through ledger ingestion and evidence export. A contradictory signed historical record is rejected without changing the chain, Merkle root or open gap, while a corrected sequence recovers successfully.
+
+**Does not show.** That every deployed middleware, hook and cooperative-sidecar emitter selects the correct mode, or that an authenticated deployment inventory agrees with the producer's self-reported mode.
+
+Tests:
+- `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
+- `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
+
 ### OBS-008: One receipt is written for every vault injection
 
 Partial; security-critical; components at level library.
@@ -3492,6 +3527,18 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-044: Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence. Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
+
+**Does not show.** End-to-end receipt emission from the three deployed cooperative adapters, or independent proof that the mode declared by an enrolled producer matches its runtime enforcement boundary.
+
+Tests:
+- `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
+- `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
 
 ### OBS-051: A node killed mid-call leaves no mint that reconciliation cannot explain
 

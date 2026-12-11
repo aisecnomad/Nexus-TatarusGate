@@ -4,7 +4,7 @@ use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use clap::Subcommand;
 use serde::Serialize;
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
@@ -76,13 +76,19 @@ pub(crate) enum PolicyCommand {
         /// Path to the DSSE policy bundle JSON to verify.
         #[arg(long)]
         bundle: PathBuf,
-        /// Optional `VersionGuard` state file path to check (and by default advance) monotonic bundle state (`POL-140`).
+        /// Optional `VersionGuard` state file path. Checked against a temporary copy unless
+        /// `--advance-version-state` is set (`TG-AUD-055`).
         #[arg(long)]
         version_state: Option<PathBuf>,
         /// Check `--version-state` against a temporary copy, in a private directory outside the
-        /// state directory, without changing anything there (`AG-AUD-029`). The state file must exist.
+        /// state directory, without changing anything there (`AG-AUD-029`). This is the default.
+        /// The state file must exist.
         #[arg(long, default_value_t = false)]
         read_only_version_state: bool,
+        /// Advance `--version-state` after a successful verify. Without this flag, verify
+        /// does not move the anti-rollback guard.
+        #[arg(long, default_value_t = false)]
+        advance_version_state: bool,
         /// Optional explicit verification timestamp in Unix milliseconds.
         #[arg(long)]
         as_of_ms: Option<u64>,
@@ -195,6 +201,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             bundle,
             version_state,
             read_only_version_state,
+            advance_version_state,
             as_of_ms,
         } => {
             let roots = load_trust_roots(&trust_roots, &trust_roots_digest)?;
@@ -266,10 +273,15 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             }
 
             if let Some(state_path) = version_state {
-                if read_only_version_state {
-                    check_read_only_copy(&state_path, &doc, &verified, &roots, &env, as_of)?;
-                } else {
+                if advance_version_state && read_only_version_state {
+                    bail!(
+                        "--advance-version-state and --read-only-version-state cannot be combined"
+                    );
+                }
+                if advance_version_state {
                     check_bundle_against_guard(&doc, &verified, &roots, &env, &state_path, as_of)?;
+                } else {
+                    check_read_only_copy(&state_path, &doc, &verified, &roots, &env, as_of)?;
                 }
             }
 
