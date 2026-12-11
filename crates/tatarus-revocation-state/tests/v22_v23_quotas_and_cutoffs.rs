@@ -659,7 +659,18 @@ fn an_omitted_origin_on_a_kill_request_is_automated() -> Result<()> {
     };
     let wire = serde_json::to_value(&sent)?;
     assert_eq!(wire["kill"]["origin"], "operator");
+    let stored = serde_json::to_value(&sent.kill)?;
+    assert!(stored.get("origin").is_none());
+    let mut malformed = wire.clone();
+    malformed["kill"]["origin"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<KillRequest>(malformed).is_err());
     let received: KillRequest = serde_json::from_value(wire)?;
+    assert_eq!(serde_json::to_value(&received.kill)?, stored);
+    assert_eq!(serde_json::to_value(&request.kill)?["origin"], "automated");
+    assert_eq!(
+        serde_json::to_value(&request)?["kill"]["origin"],
+        "automated"
+    );
     assert_eq!(received.kill.origin, KillOrigin::Operator);
     Ok(())
 }

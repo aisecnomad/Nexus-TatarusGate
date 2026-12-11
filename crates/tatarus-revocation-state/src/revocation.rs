@@ -205,6 +205,12 @@ pub enum KillOrigin {
     Automated,
 }
 
+impl KillOrigin {
+    const fn is_operator(&self) -> bool {
+        matches!(self, Self::Operator)
+    }
+}
+
 /// Revocation statement committed by the local authority.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -217,10 +223,9 @@ pub struct Kill {
     pub reason_code: String,
     /// Write origin class governing journal admission quotas (V22).
     ///
-    /// Always written. A journal record from before this field existed omits it
-    /// and still reads as [`KillOrigin::Operator`]. A [`KillRequest`] that omits
-    /// it is [`KillOrigin::Automated`], so a client must send `operator` explicitly.
-    #[serde(default)]
+    /// The v1 record hash omits the operator default. Only the request
+    /// encoding may emit an explicit operator field.
+    #[serde(default, skip_serializing_if = "KillOrigin::is_operator")]
     pub origin: KillOrigin,
     /// Optional session-ending cutoff timestamp in Unix milliseconds (V23).
     ///
@@ -325,11 +330,11 @@ fn record_covers_request(committed: &Kill, requested: &Kill) -> bool {
 
 /// A request to commit a revocation to one pinned authority.
 ///
-/// Deserialising omits `kill.origin` as [`KillOrigin::Automated`]. A stored
+/// A request without `kill.origin` defaults to [`KillOrigin::Automated`]. A stored
 /// journal record that omits the field stays [`KillOrigin::Operator`], which
 /// is the canonical form written before the field existed. An explicit
 /// `operator` or `automated` value is kept.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KillRequest {
     /// Identifier of the target authority's cluster.
@@ -337,71 +342,28 @@ pub struct KillRequest {
     /// Raw Ed25519 verification key pinned by the client.
     pub authority_key: [u8; 32],
     /// Statement the client is submitting.
+    #[serde(with = "SubmittedKill")]
     pub kill: Kill,
     /// Generate a new unpredictable challenge for each request.
     pub challenge: [u8; 32],
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KillRequestWire {
-    cluster: String,
-    authority_key: [u8; 32],
-    kill: KillWire,
-    challenge: [u8; 32],
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KillWire {
+// Keep the request and signed journal encodings distinct. A remote derive
+// uses the same Rust fields in both directions without cloning the statement.
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "Kill", deny_unknown_fields)]
+struct SubmittedKill {
     selector: Selector,
     owner: String,
     reason_code: String,
-    /// Present only when the submitter wrote the field. Absence is not the
-    /// journal default: a request that omits origin is automated.
-    #[serde(default, deserialize_with = "present_origin")]
-    origin: OriginField,
-    #[serde(default)]
+    #[serde(default = "automated_origin")]
+    origin: KillOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     session_cutoff_unix_ms: Option<u64>,
 }
 
-#[derive(Default)]
-enum OriginField {
-    #[default]
-    Absent,
-    Present(KillOrigin),
-}
-
-fn present_origin<'de, D>(deserializer: D) -> Result<OriginField, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    KillOrigin::deserialize(deserializer).map(OriginField::Present)
-}
-
-impl<'de> Deserialize<'de> for KillRequest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = KillRequestWire::deserialize(deserializer)?;
-        let origin = match wire.kill.origin {
-            OriginField::Absent => KillOrigin::Automated,
-            OriginField::Present(origin) => origin,
-        };
-        Ok(Self {
-            cluster: wire.cluster,
-            authority_key: wire.authority_key,
-            kill: Kill {
-                selector: wire.kill.selector,
-                owner: wire.kill.owner,
-                reason_code: wire.kill.reason_code,
-                origin,
-                session_cutoff_unix_ms: wire.kill.session_cutoff_unix_ms,
-            },
-            challenge: wire.challenge,
-        })
-    }
+const fn automated_origin() -> KillOrigin {
+    KillOrigin::Automated
 }
 
 /// Signed receipt binding a client request to its durable revocation record.
