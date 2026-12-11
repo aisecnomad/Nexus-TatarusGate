@@ -36,11 +36,42 @@ the durable scope before replaying an operation. Supply `MeshSource` from the
 independently authenticated Registry and mesh feed. Signed scanner inputs
 cannot select the scope or alter the reviewed catalog.
 
-An unexpired discovery hold denies creation or update for that workload.
-An incomplete scan freezes catalog promotion through `promotions_open`.
-Promotion also requires a complete scan of the active enforced generation.
-Apply the discovery completion migration before upgrading the reader or writer.
-Operators can use the last configured reviewed Pod while the freeze is active.
+## Promote a reviewed workload
+
+Use `Webhook::new` only to restore an already approved catalog. Callers that
+construct a `Rule` must now supply `registry_version` from the authenticated
+Registry file. Keep the last approved rules and their nonzero versions in the
+controller's durable state. Neither the Pod nor the scanner supplies a version,
+template digest, builder pin or discovery scope.
+
+Call `Webhook::promote(expected_version, expected_template, next)` on the
+serving instance with the current rule's Registry version and template digest.
+The replacement needs a higher Registry version, the same namespace, service
+account, SPIFFE identity, publisher and discovery scope, and at least the
+current generation and build assurance. A return to an earlier template also
+needs a new version. Retrying the identical installed rule rechecks live
+authority without writing it again. Conflicting retries leave the catalog
+unchanged.
+
+The promotion decision takes effect at the primary's single read of the exact
+generation and workload hold. The webhook locks just that workload through
+the read, evidence recheck and local replacement. This orders decisions on one
+instance. The publisher remains responsible for coordinating replicas and
+restoring the last approved state after a restart.
+
+An active hold blocks promotion and Pod admission for its workload. A missing,
+failed, audit-only or incomplete scan cannot authorize promotion. An incomplete
+enforcing scan also latches a scope freeze. A later complete scan cannot lift
+that freeze. Existing Pod admission continues to require valid evidence, a
+matching active generation and no hold.
+
+Before enabling promotion, drain older writers, apply the discovery completion
+migration, upgrade the writer and require a new complete enforcing scan per
+scope. Older writers could retain completion across a scanner setup failure.
+Watch the scope's `complete_generation`, `frozen` and active holds when a
+promotion fails. Keep promotion paused if rolling back the writer. Recover
+by reconciling the approved catalog and obtaining fresh scan evidence.
+
 For running workloads the gateway can consume the same typed hold state at
 dispatch. Keep promotion and dispatch consumers bound to the same generation.
 Drain the old writer and rebind to the qualified primary during failover.

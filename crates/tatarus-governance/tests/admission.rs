@@ -18,10 +18,12 @@ use http::{Request, StatusCode, header::CONTENT_TYPE};
 use http_body_util::Full;
 use serde_json::{Value, json};
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::{Clock, Namespace, ScopeName, SpiffeId, SystemClock, TrustDomain, UnixMillis};
+use tatarus_core::{
+    Clock, Namespace, ScopeName, Sha256Digest, SpiffeId, SystemClock, TrustDomain, UnixMillis,
+};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, dsse, sha256};
 use tatarus_devpki::{DevCa, LeafTemplate};
-use tatarus_governance::admission::{Rule, Webhook};
+use tatarus_governance::admission::{HoldReader, Rule, Webhook};
 use tatarus_governance::discovery::webhook::{Findings, MeshEvidence, MeshSource};
 use tatarus_governance::discovery::{
     self, Finding, LedgerError, POSTGRES_SCHEMA, PostgresAdmission, PostgresLedger, Report,
@@ -87,11 +89,14 @@ fn sign<T: serde::Serialize>(typ: &str, value: &T, key: &SigningKey) -> Vec<u8> 
 }
 
 fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
+    release_for_image(name, now, wrong_source, sha256(name.as_bytes()))
+}
+
+fn release_for_image(name: &str, now: UnixMillis, wrong_source: bool, image: Sha256Digest) -> Rule {
     let reviewer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let builder = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let actor = identity(name);
-    let image = sha256(name.as_bytes());
-    let review = review(name);
+    let review = review_image(name, image);
     let pod = review.pointer("/request/object").unwrap();
     let document = canonical_bytes_of(&json!({
         "metadata":{"spec_version":"1.1.0"},
@@ -131,6 +136,7 @@ fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
             "materials":[{"uri":materials,"digest":{"sha1":REVISION}}]}
     });
     Rule {
+        registry_version: 1,
         namespace: tenant(),
         service_account: name.into(),
         publisher: PUBLISHER.into(),
@@ -155,13 +161,14 @@ fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
             certified_level: BuildLevel::Two,
         },
         discovery_scope: discovery_scope(),
-        discovery_generation: 1,
+        discovery_generation: 2,
     }
 }
 
 async fn database_client(
     source: Arc<IdentitySource>,
     database: &Database,
+    role: &str,
 ) -> tokio_postgres::Client {
     let tls = client_config(source, ExpectedServer::Exact(identity("postgres"))).unwrap();
     let (socket, _) = tls
@@ -173,7 +180,7 @@ async fn database_client(
         .unwrap();
     let (client, connection) = Config::new()
         .dbname(DATABASE)
-        .user(WRITER)
+        .user(role)
         .ssl_mode(SslMode::Disable)
         .connect_raw(socket, NoTls)
         .await
@@ -185,6 +192,10 @@ async fn database_client(
 }
 
 fn review(name: &str) -> Value {
+    review_image(name, sha256(name.as_bytes()))
+}
+
+fn review_image(name: &str, image: Sha256Digest) -> Value {
     json!({
         "apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{
             "uid":"evidence-1","operation":"CREATE","namespace":"finance",
@@ -194,7 +205,7 @@ fn review(name: &str) -> Value {
             "object":{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"finance",
                       "labels":{"profile":"approved"},"annotations":{"revision":"reviewed"}},
                       "spec":{"serviceAccountName":name,"terminationGracePeriodSeconds":30,"containers":[
-                         {"name":"worker","image":format!("{IMAGE}@sha256:{}",sha256(name.as_bytes()).to_hex())}
+                         {"name":"worker","image":format!("{IMAGE}@sha256:{}",image.to_hex())}
                       ]}}
         }
     })
@@ -227,7 +238,7 @@ fn scanner_report(sequence: u64, exit_code: u8, now: UnixMillis, name: &str) -> 
     Report {
         tenant: tenant(),
         scope: discovery_scope(),
-        inventory_generation: 1,
+        inventory_generation: 2,
         sequence,
         issued_at: now,
         exit_code,
@@ -261,7 +272,7 @@ impl MeshSource for TestMesh {
         Ok(MeshEvidence {
             tenant: tenant.clone(),
             scope: scope.clone(),
-            generation: 1,
+            generation: 2,
             sampled_at: self.sampled_at,
             approved: BTreeMap::new(),
             platform: BTreeSet::new(),
@@ -276,6 +287,117 @@ fn tls_policy() -> ServerTlsPolicy {
         allowed_trust_domains: BTreeSet::from([trust_domain()]),
         require_pod_uid: false,
     }
+}
+
+fn assert_decision((status, body): (StatusCode, Bytes), allowed: bool) {
+    assert_eq!(status, StatusCode::OK);
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply.pointer("/response/allowed"), Some(&json!(allowed)));
+}
+
+#[tokio::test]
+async fn promotion_refuses_invalid_enrollment_and_times_out_a_stalled_reader() {
+    struct Stalled;
+    impl HoldReader for Stalled {
+        async fn admission_state(
+            &self,
+            _: &Rule,
+            _: UnixMillis,
+        ) -> Result<discovery::AdmissionState, LedgerError> {
+            std::future::pending().await
+        }
+    }
+    let restore = |rule| Webhook::new(identity("api-server"), vec![rule], Stalled, SystemClock);
+    let current = release_rule("delta", SystemClock.now(), false);
+    let mut invalid = current.clone();
+    invalid.registry_version = 0;
+    assert!(restore(invalid).is_err());
+    let mut invalid = current.clone();
+    invalid.identity = SpiffeId::parse("spiffe://discovery.test/ns/research/sa/delta").unwrap();
+    assert!(restore(invalid).is_err());
+    let mut invalid = current.clone();
+    invalid.service_account = "other".into();
+    assert!(restore(invalid).is_err());
+
+    let webhook = restore(current.clone()).unwrap();
+    let mut next = current.clone();
+    next.registry_version = 2;
+    let result = tokio::time::timeout(PATIENCE, webhook.promote(1, current.template_digest, next))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(LedgerError::Unavailable)));
+}
+
+async fn check_promotion_guards(
+    webhook: &Webhook<Arc<PostgresAdmission>, SystemClock>,
+    database: &Database,
+    previous: &Rule,
+    next: &Rule,
+    mut alpha: Rule,
+) {
+    let promote = |rule| webhook.promote(1, previous.template_digest, rule);
+    alpha.registry_version = 2;
+    assert!(
+        webhook
+            .promote(1, alpha.template_digest, alpha)
+            .await
+            .is_err()
+    );
+    assert!(
+        webhook
+            .promote(1, next.template_digest, next.clone())
+            .await
+            .is_err()
+    );
+
+    // A different scope has its own positive result. Selecting it must fail
+    // even though that row would independently authorize the same generation.
+    database.sql(DATABASE, "INSERT INTO tatarus_discovery.scope
+        (tenant, scope, scanner, generation, backend_count, mode, last_sequence, last_seen, complete_generation)
+        SELECT tenant, 'cluster:south', scanner, generation, backend_count, mode, last_sequence, last_seen, complete_generation
+        FROM tatarus_discovery.scope WHERE scope = 'cluster:north'");
+    let mut wrong = next.clone();
+    wrong.discovery_scope = ScopeName::parse("cluster:south").unwrap();
+    assert!(promote(wrong).await.is_err());
+    let mut wrong = next.clone();
+    wrong.namespace = Namespace::parse("research").unwrap();
+    assert!(promote(wrong).await.is_err());
+    let mut wrong = next.clone();
+    wrong.discovery_generation = 1;
+    assert!(matches!(
+        promote(wrong).await,
+        Err(LedgerError::Unavailable)
+    ));
+    let mut wrong = next.clone();
+    wrong.image_digest = previous.image_digest;
+    assert!(promote(wrong).await.is_err());
+    let mut wrong = next.clone();
+    wrong.minimum_level = BuildLevel::One;
+    assert!(promote(wrong).await.is_err());
+    let mut wrong = next.clone();
+    wrong.publisher = "system:serviceaccount:finance:other".into();
+    assert!(promote(wrong).await.is_err());
+    database.sql(
+        DATABASE,
+        "UPDATE tatarus_discovery.scope SET mode = 'audit' WHERE scope = 'cluster:north'",
+    );
+    assert!(promote(next.clone()).await.is_err());
+    database.sql(
+        DATABASE,
+        "UPDATE tatarus_discovery.scope SET mode = 'enforce' WHERE scope = 'cluster:north'",
+    );
+    database.sql(
+        DATABASE,
+        "REVOKE SELECT ON tatarus_discovery.hold FROM tatarus_eraser",
+    );
+    assert!(matches!(
+        promote(next.clone()).await,
+        Err(LedgerError::Unavailable)
+    ));
+    database.sql(
+        DATABASE,
+        "GRANT SELECT ON tatarus_discovery.hold TO tatarus_eraser",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -293,18 +415,18 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         GRANT UPDATE (last_sequence, last_seen, frozen, complete_generation) ON tatarus_discovery.scope TO tatarus_writer;
         GRANT SELECT, INSERT ON tatarus_discovery.hold TO tatarus_writer;
         INSERT INTO tatarus_discovery.scope (tenant, scope, scanner, generation, backend_count, mode)
-        VALUES ('finance', 'cluster:north', 'spiffe://discovery.test/ns/finance/sa/scanner', 1, 100, 'enforce')");
+        VALUES ('finance', 'cluster:north', 'spiffe://discovery.test/ns/finance/sa/scanner', 2, 100, 'enforce')");
     let db_client = m_tls(&ca, &identity("database-client"), now);
     assert!(
         PostgresAdmission::attach(
-            database_client(db_client.clone(), &database).await,
+            database_client(db_client.clone(), &database, WRITER).await,
             DATABASE
         )
         .await
         .is_err()
     );
     let writer = PostgresLedger::attach(
-        database_client(db_client.clone(), &database).await,
+        database_client(db_client.clone(), &database, WRITER).await,
         DATABASE,
     )
     .await
@@ -334,9 +456,9 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         address: listener.local_addr().unwrap().into(),
         expected: ExpectedServer::Exact(identity("findings")),
     };
-    let (stop, shutdown) = oneshot::channel::<()>();
+    let (stop_scanner, shutdown) = oneshot::channel::<()>();
     let tls = server_config(m_tls(&ca, &identity("findings"), now), tls_policy()).unwrap();
-    let handle = tokio::spawn(serve(
+    let scanner_handle = tokio::spawn(serve(
         listener,
         tls,
         ServerLimits::default(),
@@ -369,74 +491,23 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         post(&good, &findings, path, report.clone()).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    unavailable.store(false, Ordering::SeqCst);
-    for (sequence, exit_code, generation) in [(1, 1, 1), (2, 0, 2)] {
-        let mut observed = scanner_report(sequence, exit_code, now, "alpha");
-        observed.findings.clear();
-        observed.inventory_generation = generation;
-        let signed = sign(discovery::PAYLOAD_TYPE, &observed, &signer);
-        assert_eq!(
-            post(&good, &findings, path, signed).await.0,
-            StatusCode::NO_CONTENT
-        );
-        let unopened = database.sql(
-            DATABASE,
-            "SELECT complete_generation IS NULL FROM tatarus_discovery.scope WHERE generation = 1",
-        );
-        assert_eq!(unopened.trim(), "t");
-    }
-    assert_eq!(
-        post(&good, &findings, path, report.clone()).await.0,
-        StatusCode::NO_CONTENT
-    );
-    let complete = database.sql(
-        DATABASE,
-        "SELECT complete_generation FROM tatarus_discovery.scope WHERE generation = 1",
-    );
-    assert_eq!(complete.trim(), "1");
-    assert_eq!(
-        post(&good, &findings, path, report).await.0,
-        StatusCode::FORBIDDEN
-    );
-    let incomplete = sign(
-        discovery::PAYLOAD_TYPE,
-        &scanner_report(4, 3, now, "delta"),
-        &signer,
-    );
-    assert_eq!(
-        post(&good, &findings, path, incomplete).await.0,
-        StatusCode::NO_CONTENT
-    );
-    stop.send(()).unwrap();
-    handle.await.unwrap();
-
-    // The disposable fixture uses one permitted PostgreSQL login. Reconnect
-    // after replacing its writer grants with the production reader grants.
+    // Use the fixture's second certificate-mapped login as a SELECT-only
+    // reader. The scanner retains its separate column-scoped writer session.
     database.sql(
         DATABASE,
-        "REVOKE UPDATE (last_sequence, last_seen, frozen, complete_generation)
-        ON tatarus_discovery.scope FROM tatarus_writer;
-        REVOKE INSERT ON tatarus_discovery.hold FROM tatarus_writer;
-        ALTER ROLE tatarus_writer SET default_transaction_read_only = on",
+        "CREATE ROLE tatarus_eraser LOGIN;
+        GRANT USAGE ON SCHEMA tatarus_discovery TO tatarus_eraser;
+        GRANT SELECT ON tatarus_discovery.scope, tatarus_discovery.hold TO tatarus_eraser;
+        ALTER ROLE tatarus_eraser SET default_transaction_read_only = on",
     );
     let reader = Arc::new(
-        PostgresAdmission::attach(database_client(db_client, &database).await, DATABASE)
-            .await
-            .unwrap(),
-    );
-    let state = reader
-        .state(
-            &tenant(),
-            &discovery_scope(),
-            1,
-            &identity("delta"),
-            SystemClock.now(),
+        PostgresAdmission::attach(
+            database_client(db_client, &database, "tatarus_eraser").await,
+            DATABASE,
         )
         .await
-        .unwrap();
-    assert!(!state.held);
-    assert!(!state.promotions_open);
-
+        .unwrap(),
+    );
     assert!(
         Webhook::new(
             identity("api-server"),
@@ -446,13 +517,13 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         )
         .is_err()
     );
+    let mut previous = release_rule("delta", now, false);
+    previous.discovery_generation = 1;
+    let alpha = release_rule("alpha", now, false);
     let webhook = Arc::new(
         Webhook::new(
             identity("api-server"),
-            vec![
-                release_rule("alpha", now, false),
-                release_rule("delta", now, false),
-            ],
+            vec![alpha.clone(), previous.clone()],
             reader.clone(),
             SystemClock,
         )
@@ -465,12 +536,13 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     };
     let (stop, shutdown) = oneshot::channel::<()>();
     let tls = server_config(m_tls(&ca, &identity("admission"), now), tls_policy()).unwrap();
+    let serving = webhook.clone();
     let handle = tokio::spawn(serve(
         listener,
         tls,
         ServerLimits::default(),
         move |request, peer| {
-            let webhook = webhook.clone();
+            let webhook = serving.clone();
             async move { webhook.handle(request, &peer).await }
         },
         async {
@@ -478,15 +550,142 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         },
     ));
     let api = Client::new(m_tls(&ca, &identity("api-server"), now));
-    let path = "/admit/pods";
+    let admission_path = "/admit/pods";
     let submit = |request| {
         post(
             &api,
             &destination,
-            path,
+            admission_path,
             canonical_bytes_of(&request).unwrap(),
         )
     };
+
+    let mut next = release_for_image("delta", now, false, sha256(b"delta-v2"));
+    next.registry_version = 2;
+    let promote = |rule| webhook.promote(1, previous.template_digest, rule);
+    assert!(promote(next.clone()).await.is_err());
+    unavailable.store(false, Ordering::SeqCst);
+    for (sequence, exit_code, generation) in [(1, 1, 2), (2, 0, 1)] {
+        let mut observed = scanner_report(sequence, exit_code, now, "alpha");
+        observed.findings.clear();
+        observed.inventory_generation = generation;
+        let signed = sign(discovery::PAYLOAD_TYPE, &observed, &signer);
+        assert_eq!(
+            post(&good, &findings, path, signed).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let unopened = database.sql(
+            DATABASE,
+            "SELECT complete_generation IS NULL FROM tatarus_discovery.scope WHERE generation = 2",
+        );
+        assert_eq!(unopened.trim(), "t");
+        assert!(promote(next.clone()).await.is_err());
+    }
+    assert_eq!(
+        post(&good, &findings, path, report.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let complete = database.sql(
+        DATABASE,
+        "SELECT complete_generation FROM tatarus_discovery.scope WHERE generation = 2",
+    );
+    assert_eq!(complete.trim(), "2");
+    assert_eq!(
+        post(&good, &findings, path, report).await.0,
+        StatusCode::FORBIDDEN
+    );
+    check_promotion_guards(&webhook, &database, &previous, &next, alpha).await;
+    let mut other = release_for_image("delta", now, false, sha256(b"delta-v2-other"));
+    other.registry_version = 2;
+    let (first, second) = tokio::join!(promote(next.clone()), promote(other.clone()));
+    assert_ne!(first.is_ok(), second.is_ok());
+    if second.is_ok() {
+        std::mem::swap(&mut next, &mut other);
+    }
+    promote(next.clone()).await.unwrap();
+    assert!(promote(other.clone()).await.is_err());
+    assert_decision(submit(review_image("delta", next.image_digest)).await, true);
+    assert_decision(
+        submit(review_image("delta", other.image_digest)).await,
+        false,
+    );
+    assert_decision(submit(review("delta")).await, false);
+
+    let mut restored = previous.clone();
+    restored.registry_version = 3;
+    restored.discovery_generation = 2;
+    let restore = || webhook.promote(2, next.template_digest, restored.clone());
+    for (sequence, exit_code) in [(4, 1), (5, 0)] {
+        let mut observed = scanner_report(sequence, exit_code, now, "delta");
+        observed.findings.clear();
+        let signed = sign(discovery::PAYLOAD_TYPE, &observed, &signer);
+        assert_eq!(
+            post(&good, &findings, path, signed).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let complete = database.sql(
+            DATABASE,
+            "SELECT complete_generation IS NOT NULL FROM tatarus_discovery.scope WHERE scope = 'cluster:north'",
+        );
+        assert_eq!(complete.trim(), if exit_code == 0 { "t" } else { "f" });
+        if exit_code == 1 {
+            assert!(restore().await.is_err());
+            assert_decision(submit(review_image("delta", next.image_digest)).await, true);
+        }
+    }
+    restore().await.unwrap();
+    assert_decision(submit(review("delta")).await, true);
+    // The first template is live again. Its old Registry version cannot
+    // authorize a later update even when the digest matches.
+    let mut later = next.clone();
+    later.registry_version = 4;
+    assert!(promote(later.clone()).await.is_err());
+    assert!(
+        webhook
+            .promote(3, restored.template_digest, next.clone())
+            .await
+            .is_err()
+    );
+    let advance = || webhook.promote(3, restored.template_digest, later.clone());
+    let incomplete = sign(
+        discovery::PAYLOAD_TYPE,
+        &scanner_report(6, 3, now, "delta"),
+        &signer,
+    );
+    assert_eq!(
+        post(&good, &findings, path, incomplete).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(advance().await.is_err());
+    let mut clean = scanner_report(7, 0, now, "delta");
+    clean.findings.clear();
+    let signed = sign(discovery::PAYLOAD_TYPE, &clean, &signer);
+    assert_eq!(
+        post(&good, &findings, path, signed).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(advance().await.is_err());
+    assert_decision(
+        submit(review_image("delta", later.image_digest)).await,
+        false,
+    );
+    let holds = database.sql(DATABASE, "SELECT identity FROM tatarus_discovery.hold");
+    assert_eq!(holds.trim(), identity("alpha").as_str());
+    stop_scanner.send(()).unwrap();
+    scanner_handle.await.unwrap();
+
+    let state = reader
+        .state(
+            &tenant(),
+            &discovery_scope(),
+            2,
+            &identity("delta"),
+            SystemClock.now(),
+        )
+        .await
+        .unwrap();
+    assert!(!state.held);
+    assert!(!state.promotions_open);
 
     for (name, allowed) in [("alpha", false), ("delta", true), ("unreviewed", false)] {
         let (status, body) = submit(review(name)).await;
@@ -532,7 +731,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         post(
             &wrong,
             &destination,
-            path,
+            admission_path,
             canonical_bytes_of(&review("delta")).unwrap()
         )
         .await
@@ -542,7 +741,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     qualify_kube_apiserver(&database, &ca, reader).await;
     database.sql(
         DATABASE,
-        "UPDATE tatarus_discovery.scope SET generation = 2",
+        "UPDATE tatarus_discovery.scope SET generation = 3",
     );
     assert_eq!(
         submit(review("delta")).await.0,
@@ -593,8 +792,25 @@ async fn qualify_kube_apiserver(database: &Database, ca: &DevCa, reader: Arc<Pos
         pods.insert(name, pod);
     }
 
+    let delta = pods.get("delta").unwrap();
+    let mut substituted = delta.clone();
+    *substituted
+        .pointer_mut("/spec/terminationGracePeriodSeconds")
+        .unwrap() = json!(31);
+    let dry_run = format!("{endpoint}?dryRun=All");
+    let normalized = kube.assert_status(&dry_run, Some(&substituted), 201);
+    let mut next = rules
+        .iter()
+        .find(|r| r.service_account == "delta")
+        .unwrap()
+        .clone();
+    let expected = next.template_digest;
+    next.template_digest = pod_template_digest(&normalized).unwrap();
+    assert_ne!(expected, next.template_digest);
+    next.registry_version = 2;
     let webhook =
         Arc::new(Webhook::new(identity("api-server"), rules, reader, SystemClock).unwrap());
+    assert!(webhook.promote(1, expected, next).await.is_err());
     let identity = IdentitySource::fixed(
         WorkloadIdentity::from_pem(
             cert.cert_chain_pem().as_bytes(),
@@ -621,7 +837,6 @@ async fn qualify_kube_apiserver(database: &Database, ca: &DevCa, reader: Arc<Pos
     kube.register(port);
 
     let alpha = pods.get("alpha").unwrap();
-    let dry_run = format!("{endpoint}?dryRun=All");
     let start = Instant::now();
     loop {
         let (status, response) = kube.call(&dry_run, Some(alpha));
@@ -638,18 +853,13 @@ async fn qualify_kube_apiserver(database: &Database, ca: &DevCa, reader: Arc<Pos
     let denial = kube.assert_status(endpoint, Some(alpha), 403);
     assert!(String::from_utf8_lossy(&denial).contains("DiscoveryHold"));
     kube.assert_status(&format!("{endpoint}/alpha"), None, 404);
-    let delta = pods.get("delta").unwrap();
-    let mut substituted = delta.clone();
-    *substituted
-        .pointer_mut("/spec/terminationGracePeriodSeconds")
-        .unwrap() = json!(31);
     kube.assert_status(endpoint, Some(&substituted), 403);
     kube.assert_status(&format!("{endpoint}/delta"), None, 404);
     kube.assert_status(endpoint, Some(delta), 201);
 
     database.sql(
         DATABASE,
-        "UPDATE tatarus_discovery.scope SET generation = 2",
+        "UPDATE tatarus_discovery.scope SET generation = 3",
     );
     let mut unavailable = delta.clone();
     *unavailable.pointer_mut("/metadata/name").unwrap() = json!("outage");
@@ -657,7 +867,7 @@ async fn qualify_kube_apiserver(database: &Database, ca: &DevCa, reader: Arc<Pos
     kube.assert_status(&format!("{endpoint}/outage"), None, 404);
     database.sql(
         DATABASE,
-        "UPDATE tatarus_discovery.scope SET generation = 1",
+        "UPDATE tatarus_discovery.scope SET generation = 2",
     );
     stop.send(()).unwrap();
     handle.await.unwrap();
