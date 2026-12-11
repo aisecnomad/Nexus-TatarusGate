@@ -780,7 +780,7 @@ CONTROLLER = (
 # when inventory reports its lane, and the three repository-wide jobs always run.
 LANE_OF_JOB = {
     "reference": "reference", "rust": "cargo", "deny": "cargo", "msrv": "cargo", "controller": "controller",
-    "contracts": "contracts", "conformance": "conformance", "traceability": "traceability",
+    "contracts": "contracts", "conformance": "conformance", "traceability": "traceability", "sidecar": "sidecar",
 }
 
 
@@ -805,6 +805,18 @@ class TheGatesRunWhole(unittest.TestCase):
         expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
         expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         self.assertEqual(conditions, expected)
+
+    def test_sidecar_lane_calls_the_api_and_packet_rehearsal(self):
+        header, steps = job_parts(self.code, "sidecar")
+        self.assertEqual(header, [
+            "    name: Sidecar namespace admission and packet isolation",
+            "    needs: inventory",
+            "    if: needs.inventory.outputs.has_sidecar == 'true'",
+            "    runs-on: ubuntu-24.04",
+            "    timeout-minutes: 15",
+        ])
+        for script in ("check_admission.py", "check_traffic.py", "check_identity.py"):
+            self.assertIn(f'          python3 -I deploy/sidecar/{script} "$config" "kind-$name"', steps[-1])
 
     def test_the_workflow_environment_is_exactly_this(self):
         top = self.code[: self.code.index("jobs:")]
