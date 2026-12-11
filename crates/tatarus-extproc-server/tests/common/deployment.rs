@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
     ActionClass, BackendName, DataZone, Effect, KeyCustody, ManualClock, Namespace, PersonId,
-    PodUid, ResourceUri, RouteId, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain,
-    TrustTier, UnixMillis,
+    PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain, TrustTier,
+    UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -585,17 +585,21 @@ impl World {
         );
         edge_entry.client_ids = vec!["edge-web".to_owned()];
         edge_entry.may_start = vec![BackendName::parse(AGENT_NAME).unwrap()];
+        // Load the original signed route shape through the Registry decoder.
+        // An absent assurance profile must retain the Registry's restrictive default.
+        let mut route: RouteEntry = serde_json::from_value(serde_json::json!({
+            "id": ROUTE,
+            "namespace": finance,
+            "backend": CONNECTOR_NAME,
+            "asynchronous": false,
+        }))
+        .unwrap();
+        route.rate_per_minute = rate;
         let mut file = RegistryFile::new(self.registry_version, domain(), NOW)
             .with_backend(backend)
             .with_agent(agent_entry)
             .with_edge(edge_entry)
-            .with_route(RouteEntry {
-                id: RouteId::parse(ROUTE).unwrap(),
-                namespace: finance,
-                backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
-                asynchronous: false,
-                rate_per_minute: rate,
-            });
+            .with_route(route);
         file.generated_at = NOW;
         file
     }
