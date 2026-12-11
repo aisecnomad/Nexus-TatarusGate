@@ -18,7 +18,9 @@ use std::time::Duration;
 use tatarus_core::{OperationId, RouteId, TrustDomain, UnixMillis};
 use tatarus_envoy::{ExchangeBinding, RouteAudiencePort, StreamSettings, TokenExchangePort};
 use tatarus_extproc::{BackendResult, OutcomeRecord, WalIntentPort};
-use tatarus_pep::{CallTag, Orphan, Port, Ports, ResponseReply, Target};
+use tatarus_pep::{CallTag, Orphan, Port, Ports, Reservation, ResponseReply, Target};
+
+use crate::peer::PresentedPeer;
 
 /// How a route is configured on Envoy, as far as the server cannot observe
 /// it on the stream.
@@ -166,10 +168,18 @@ pub trait Gateway: Send + Sync + 'static {
     /// The time, for certificate validity and the ports.
     fn now(&self) -> UnixMillis;
 
-    /// Makes the parts for a call on `route`. Called on the call's own
-    /// thread, before gate 1; it may block briefly, for instance on a
-    /// Registry read lock.
-    fn begin(&self, route: &RouteId) -> CallParts<Self>;
+    /// Makes the parts for a call on `route` from `peer`, the workload whose
+    /// certificate Envoy forwarded, or `None` when it forwarded none. Called
+    /// on the call's own thread, before gate 1; it may block briefly, for
+    /// instance on a Registry read lock. The parts see the peer here and
+    /// not through [`tatarus_pep::Call`], which carries the caller's
+    /// identity but not the certificate thumbprint a token is bound to.
+    fn begin(&self, route: &RouteId, peer: Option<&PresentedPeer>) -> CallParts<Self>;
+
+    /// Takes the reservation of a call whose response was released to the
+    /// caller: the operation is closed as committed or rejected, as the
+    /// response hooks said, and the reservation is settled. Must not block.
+    fn delivered(&self, operation: &OperationId, settled: Reservation);
 
     /// Takes a reservation the pipeline could not settle itself: a call
     /// abandoned because Envoy never opened its stream, or a refusal's

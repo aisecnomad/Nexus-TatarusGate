@@ -369,6 +369,7 @@ async fn response_trailers_with_no_body_before_them_do_not_skip_gate_8() {
         assert_eq!(seen.responses.len(), 1, "Gate 8 ruled on the response");
         assert_eq!(seen.records.len(), 1);
         assert!(matches!(seen.records[0], OutcomeRecord::Durable(_)));
+        assert_eq!(seen.delivered.len(), 1, "the empty response was released");
     }
     harness.stop().await;
 }
@@ -394,6 +395,10 @@ async fn a_body_released_in_reply_to_trailers_is_withheld_and_recorded_so() {
     assert_eq!(sorted.outcomes.len(), 1, "the sent call is recorded");
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
     assert!(sorted.outcomes[0].statement().response_withheld);
+    assert!(
+        harness.gateway.seen().delivered.is_empty(),
+        "a withheld response is not delivered"
+    );
     harness.stop().await;
 }
 
@@ -479,6 +484,21 @@ async fn an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway()
         harness.gateway.seen().records[0],
         OutcomeRecord::Unrecorded(_)
     ));
+    // An outcome that is not durable does not keep the backend's answer
+    // from the caller, so the call was released: its reservation reaches
+    // the gateway's `delivered` hook from the record's task, with the
+    // stream gone.
+    assert!(
+        eventually(|| harness.gateway.seen().delivered.len() == 1).await,
+        "the released call's reservation reached the gateway after the stream ended"
+    );
+    {
+        let seen = harness.gateway.seen();
+        let OutcomeRecord::Unrecorded(pending) = &seen.records[0] else {
+            panic!("{:?}", seen.records);
+        };
+        assert_eq!(&seen.delivered[0].0, pending.operation());
+    }
     harness.stop().await;
 }
 

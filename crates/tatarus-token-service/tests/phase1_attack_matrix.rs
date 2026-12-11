@@ -27,7 +27,9 @@ use tatarus_crypto::{
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ReplayError, ReplayStore, sign as sign_exchange_proof,
 };
-use tatarus_net::{IdentitySource, WorkloadIdentity};
+use tatarus_net::{
+    ExpectedServer, IdentitySource, ServerTlsPolicy, WorkloadIdentity, client_config, server_config,
+};
 use tatarus_registry::StateIsolation;
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
@@ -80,37 +82,49 @@ fn cnf_for(tag: &[u8]) -> Confirmation {
     Confirmation::SvidThumbprint(sha256(tag))
 }
 
-fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
-    use std::sync::Arc;
-    use tatarus_core::ManualClock;
-    use tatarus_net::{
-        ExpectedServer, IdentitySource, ServerTlsPolicy, WorkloadIdentity, client_config,
-        server_config,
-    };
+/// A certificate for `id` on `pod`, issued by `ca`.
+fn issue(
+    ca: &tatarus_devpki::DevCa,
+    id: &SpiffeId,
+    pod: Option<&PodUid>,
+) -> tatarus_devpki::IssuedIdentity {
+    ca.issue_workload(id, pod, Duration::from_secs(3_600), T0)
+        .unwrap()
+}
+
+fn workload_of(
+    ca: &tatarus_devpki::DevCa,
+    issued: &tatarus_devpki::IssuedIdentity,
+) -> WorkloadIdentity {
+    WorkloadIdentity::from_pem(
+        issued.cert_chain_pem().as_bytes(),
+        issued.private_key_pem().as_bytes(),
+        ca.bundle_pem().as_bytes(),
+    )
+    .unwrap()
+}
+
+/// The peer the Token Service learns when the holder of `client` connects to it.
+fn peer_of(
+    ca: &tatarus_devpki::DevCa,
+    client: &tatarus_devpki::IssuedIdentity,
+) -> tatarus_net::PeerIdentity {
     let domain = TrustDomain::parse(DOMAIN).unwrap();
     let clock = Arc::new(ManualClock::new(T0));
-    let source = |name: &SpiffeId, pod| {
-        let issued = ca
-            .issue_workload(name, pod, Duration::from_secs(3_600), T0)
-            .unwrap();
-        let workload = WorkloadIdentity::from_pem(
-            issued.cert_chain_pem().as_bytes(),
-            issued.private_key_pem().as_bytes(),
-            ca.bundle_pem().as_bytes(),
-        )
-        .unwrap();
-        IdentitySource::fixed(workload, clock.clone())
-    };
     let server_id = spiffe("tatarus-system", "token-service");
     let server = server_config(
-        source(&server_id, None),
+        IdentitySource::fixed(workload_of(ca, &issue(ca, &server_id, None)), clock.clone()),
         ServerTlsPolicy {
             allowed_trust_domains: BTreeSet::from([domain]),
             require_pod_uid: true,
         },
     )
     .unwrap();
-    let client = client_config(source(id, Some(pod)), ExpectedServer::Exact(server_id)).unwrap();
+    let client = client_config(
+        IdentitySource::fixed(workload_of(ca, client), clock),
+        ExpectedServer::Exact(server_id),
+    )
+    .unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -122,6 +136,31 @@ fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_
             client_result.unwrap();
             server_result.unwrap().1
         })
+}
+
+/// The actor a gateway names when it forwards the certificate `client`, read the way the service
+/// reads a forwarded chain: against its own trust anchors, for exactly this identity and pod. The
+/// actor did not connect, so it is a [`tatarus_net::ForwardedActor`] and not a peer.
+fn forwarded_of(
+    ca: &tatarus_devpki::DevCa,
+    client: &tatarus_devpki::IssuedIdentity,
+    id: &SpiffeId,
+    pod: &PodUid,
+) -> tatarus_net::ForwardedActor {
+    let service = workload_of(
+        ca,
+        &issue(ca, &spiffe("tatarus-system", "token-service"), None),
+    );
+    let chain = [CertificateDer::from(client.certificate_der().to_vec())];
+    service
+        .verify_forwarded_svid(&chain, id, pod, T0)
+        .unwrap()
+        .actor()
+        .clone()
+}
+
+fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
+    peer_of(ca, &issue(ca, id, Some(pod)))
 }
 
 fn edge_peer(world: &Phase1World) -> tatarus_net::PeerIdentity {
@@ -232,7 +271,10 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
             agentic: Some(false), // Deterministic tool server -> spends 0 hops!
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
             destructive_scopes: BTreeSet::new(),
+            external_sink: false,
         };
 
         let ledger_mcp = MinimalBackendEntry {
@@ -242,7 +284,10 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
             agentic: Some(false),
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
             destructive_scopes: BTreeSet::new(),
+            external_sink: false,
         };
 
         let specialist_agent = MinimalAgentEntry {
@@ -377,6 +422,8 @@ fn confused_deputy() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -398,6 +445,8 @@ fn confused_deputy() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            canonical_request: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -421,6 +470,8 @@ fn confused_deputy() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            canonical_request: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -466,6 +517,8 @@ fn audience_replay() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -638,6 +691,8 @@ fn idp_termination() {
                 high_assurance: false,
                 advisory_label: Some("assistant-v2".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -666,6 +721,8 @@ fn idp_termination() {
                 target_tool: Some(ToolName::parse("issue_refund").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: None,
+                canonical_request: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -717,6 +774,8 @@ fn idp_termination() {
                 high_assurance: false,
                 advisory_label: Some("assistant-v2".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -764,7 +823,10 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         resource_uri: ResourceUri::parse("https://support.internal/mcp").unwrap(),
         agentic: Some(false),
         supported_scopes: BTreeSet::from([ticket_scope.clone()]),
+        cumulative_limits: BTreeMap::new(),
+        high_impact_tools: BTreeSet::new(),
         destructive_scopes: BTreeSet::new(),
+        external_sink: false,
     });
     doc.agents.push(MinimalAgentEntry {
         name: BackendName::parse("support-agent").unwrap(),
@@ -831,6 +893,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: Some("label-alpha".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &empty_rev,
@@ -858,6 +922,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: Some("label-beta".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &empty_rev,
@@ -936,6 +1002,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 target_tool: None,
                 requested_scopes: BTreeSet::from([refund_scope.clone()]),
                 operation_binding: None,
+                canonical_request: None,
+                approval: None,
             },
             &world.roots,
             &rev_spiffe,
@@ -966,6 +1034,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_spiffe,
@@ -998,6 +1068,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_pod,
@@ -1028,6 +1100,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_pod,
@@ -1102,6 +1176,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_tool_and_backend,
@@ -1132,6 +1208,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_tool_and_backend,
@@ -1167,6 +1245,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_ns,
@@ -1197,6 +1277,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_ns,
@@ -1227,6 +1309,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev_ns,
@@ -1314,6 +1398,8 @@ fn state_isolation() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1345,6 +1431,8 @@ fn state_isolation() {
             high_assurance: false,
             advisory_label: None,
             operation_binding: None,
+
+            session: None,
         },
         &world.roots,
         &rev,
@@ -1373,6 +1461,8 @@ fn state_isolation() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            canonical_request: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -1399,6 +1489,8 @@ fn state_isolation() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1418,6 +1510,8 @@ fn state_isolation() {
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             operation_binding: None,
+            canonical_request: None,
+            approval: None,
         },
         &world.roots,
         &rev,
@@ -1471,6 +1565,8 @@ fn hop_budget() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1496,6 +1592,8 @@ fn hop_budget() {
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: None,
+                canonical_request: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -1519,6 +1617,8 @@ fn hop_budget() {
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
                 operation_binding: None,
+                canonical_request: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -1570,6 +1670,8 @@ fn hop_budget() {
         target_tool: None,
         requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
         operation_binding: None,
+        canonical_request: None,
+        approval: None,
     };
     svc.exchange(
         sibling,
@@ -1616,6 +1718,8 @@ fn hop_budget() {
             high_assurance: false,
             advisory_label: None,
             operation_binding: None,
+
+            session: None,
         },
         &world.roots,
         (&bench_edge, &bench_actor),
@@ -1680,6 +1784,8 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1728,6 +1834,8 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1804,7 +1912,9 @@ proptest! {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
-            },
+
+                session: None,
+},
             &world.roots,
             &rev,
             T0,
@@ -1827,6 +1937,8 @@ proptest! {
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse(scope).unwrap()]),
                 operation_binding: None,
+                canonical_request: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -1890,6 +2002,8 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 high_assurance: false,
                 advisory_label: Some("lbl-protected".to_owned()),
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1922,6 +2036,8 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -1999,10 +2115,18 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         .unwrap();
 
     let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000017").unwrap();
-    let actor = tls_peer(
+    // One certificate, seen two ways: as the peer of a connection the agent opens itself, and as
+    // the actor a gateway forwards. They are different types and carry the same certificate.
+    let actor_cert = issue(
         &world.transport_ca,
         &spiffe("finance", "specialist-agent"),
-        &pod,
+        Some(&pod),
+    );
+    let actor = peer_of(&world.transport_ca, &actor_cert);
+    let forwarded = forwarded_of(&world.transport_ca, &actor_cert, actor.spiffe_id(), &pod);
+    assert_eq!(
+        forwarded.certificate_thumbprint(),
+        actor.certificate_thumbprint()
     );
     let gateway_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000018").unwrap();
     let gateway = tls_peer(
@@ -2030,6 +2154,8 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         high_assurance: false,
         advisory_label: None,
         operation_binding: None,
+
+        session: None,
     };
     let root = svc
         .mint_root(root_request.clone(), &world.roots, &revocations, T0)
@@ -2040,12 +2166,14 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         subject_token: token.to_owned(),
         caller: ExchangeCaller::Gateway {
             peer: peer.clone(),
-            actor: actor.clone(),
+            actor: forwarded.clone(),
         },
         target_backend: target.clone(),
         requested_scopes: BTreeSet::from([scope.clone()]),
         target_tool: None,
         operation_binding: None,
+        canonical_request: None,
+        approval: None,
     };
     assert!(
         svc.exchange(
@@ -2262,7 +2390,13 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         PrivatePkcs8KeyDer::from_pem_slice(actor_issued.private_key_pem().as_bytes()).unwrap();
     let actor_signer =
         SigningKey::from_pkcs8(SignatureAlgorithm::Es256, actor_pkcs8.secret_pkcs8_der()).unwrap();
-    let actor_peer = tls_peer(&world.transport_ca, &actor_spiffe, &actor_pod);
+    // The actor is read from the chain it is proved by, as the service's adapter reads it.
+    let actor = forwarded_of(
+        &world.transport_ca,
+        &actor_issued,
+        &actor_spiffe,
+        &actor_pod,
+    );
 
     let gateway_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000082").unwrap();
     let gateway_peer = tls_peer(
@@ -2295,7 +2429,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
                 session_ends_at: Some(SESSION_END),
                 entry_agent: name.clone(),
                 agent_pod_uid: actor_pod,
-                agent_cnf: Confirmation::SvidThumbprint(*actor_peer.certificate_thumbprint()),
+                agent_cnf: Confirmation::SvidThumbprint(*actor.certificate_thumbprint()),
                 target_backend: name,
                 target_tool: None,
                 requested_scopes: BTreeSet::from([invoke]),
@@ -2304,6 +2438,8 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
                 high_assurance: true,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -2321,7 +2457,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         subject_token: ha_root.compact_jws.clone(),
         caller: ExchangeCaller::GatewayWithProof {
             peer: gateway_peer.clone(),
-            actor: actor_peer.clone(),
+            actor: actor.clone(),
             proof: ForwardedProof {
                 chain: vec![actor_leaf],
                 compact_proof,
@@ -2333,6 +2469,8 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         target_tool: None,
         requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
         operation_binding: None,
+        canonical_request: None,
+        approval: None,
     };
 
     // Calling `exchange` without a replay store fails closed:
@@ -2428,6 +2566,8 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world.roots,
             &rev,
@@ -2449,6 +2589,8 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 target_tool: Some(ToolName::parse("refund.create").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: Some((op.clone(), digest)),
+                canonical_request: None,
+                approval: None,
             },
             &world.roots,
             &rev,
@@ -2509,6 +2651,8 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 high_assurance: false,
                 advisory_label: None,
                 operation_binding: None,
+
+                session: None,
             },
             &world2.roots,
             &rev,
@@ -2647,6 +2791,8 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                     high_assurance: false,
                     advisory_label: None,
                     operation_binding: None,
+
+                    session: None,
                 },
                 &world.roots,
                 &rev,
@@ -2683,6 +2829,8 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                         [ScopeName::parse("payments:refund").unwrap()],
                     ),
                     operation_binding: Some((op, digest)),
+                    canonical_request: None,
+                    approval: None,
                 },
                 &world.roots,
                 &rev,

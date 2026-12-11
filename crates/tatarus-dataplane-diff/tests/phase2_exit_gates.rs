@@ -14,17 +14,19 @@ use proptest::prelude::*;
 use tatarus_canon::{Limits, Value, canonical_bytes_of, parse_as};
 use tatarus_core::{
     ActionClass, ActionClasses, BackendName, Effect, KeyCustody, Namespace, OperationId, Outcome,
-    PersonId, PodUid, Reason, Refusal, ResourceUri, RouteId, ScopeName, Sha256Digest, SpiffeId,
-    Stage, Subject, TicketId, ToolName, TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
+    PersonId, PodUid, Reason, Refusal, ResourceUri, RevocationCheck, RouteId, ScopeName,
+    Sha256Digest, SpiffeId, Stage, Subject, TicketId, ToolName, TraceId, TrustDomain, TrustTier,
+    Txn, UnixMillis,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_dataplane_diff::replay::RecordedGate8Decision;
 use tatarus_dataplane_diff::{
     DifferentialFailure, DivergenceField, DriftKind, EnvoyFilterSettings, Gate7ExchangeBinding,
-    ObservedBudgetOutcome, ObservedVerdictKind, PinGateError, PlainEnvoyFaultInjection,
-    RecordedBackendOutcome, RecordedEngineDecision, RecordedTrafficVector, SUPPORTED_DATA_PLANES,
-    TrafficProtocol, evaluate_conformance_matrix, mediate_tool_call, mediate_tools_list,
-    run_differential_replay, run_fork_dataplane, run_phase2_cedar_scenarios,
+    ObservedBudgetOutcome, ObservedVerdictKind, PinGateError, PinGateTarget,
+    PlainEnvoyFaultInjection, RecordedBackendOutcome, RecordedEngineDecision,
+    RecordedTrafficVector, SUPPORTED_DATA_PLANES, TrafficProtocol, evaluate_conformance_matrix,
+    mediate_tool_call, mediate_tools_list, run_differential_replay, run_fork_dataplane,
+    run_phase2_cedar_scenarios,
 };
 use tatarus_mcp::Era;
 use tatarus_pep::{
@@ -32,7 +34,10 @@ use tatarus_pep::{
     RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
 };
 use tatarus_registry::pin::pin_tool_definition;
-use tatarus_registry::{BackendEntry, Registry, RegistryFile, ToolEntry, sign_registry};
+use tatarus_registry::{
+    AssuranceProfile, BackendEntry, CommitAuthorization, ImageRepository, Registry, RegistryFile,
+    ReviewPolicy, RouteEntry, ToolEntry, sign_registry,
+};
 use tatarus_trust::{
     Role, TRUST_ROOTS_SCHEMA, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard,
 };
@@ -494,7 +499,8 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
     )
     .with_action_classes(vec![ActionClass::FinancialTransaction])
     .with_effect(Effect::Additive);
-    refund_entry.preview_supported = Some(false);
+    refund_entry.preview_supported = Some(true);
+    refund_entry.backend_enforces_preview_digest = true;
 
     let lookup_entry = ToolEntry::new(
         ToolName::parse("get_invoice").unwrap(),
@@ -505,6 +511,8 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
     .with_action_classes(vec![ActionClass::InternalRecord])
     .with_effect(Effect::ReadOnly);
 
+    let review_due_at = T0.plus(Duration::from_secs(3600));
+    let image_digest = sha256(b"reviewed ERP image");
     let mut backend = BackendEntry::new(
         BackendName::parse("erp").unwrap(),
         Namespace::parse("finance").unwrap(),
@@ -513,11 +521,47 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
         ResourceUri::parse("https://erp.internal/mcp").unwrap(),
     )
     .with_agentic(false)
-    .with_trust_tier(TrustTier::new(1).unwrap());
+    .with_trust_tier(TrustTier::new(1).unwrap())
+    .with_revocation_check(RevocationCheck::OrderedWithCommit)
+    .with_image(
+        ImageRepository::parse("ghcr.io/aisecnomad/erp").unwrap(),
+        image_digest,
+    )
+    .with_review(ReviewPolicy::new(
+        PersonId::parse("person:owner-1").unwrap(),
+        review_due_at,
+    ))
+    .with_commit_authorization(CommitAuthorization {
+        verifies_approval: true,
+        checks_version: true,
+        records_operation_and_approval: true,
+        conformance_report: sha256(b"ERP conformance report"),
+        image_digest,
+        review_due_at,
+    });
     backend.tools = vec![refund_entry, lookup_entry];
 
-    let reg_file =
-        RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0).with_backend(backend);
+    let highest = RouteId::parse("erp-reviewed").unwrap();
+    let standard = RouteId::parse("erp-standard").unwrap();
+    let route = |id| RouteEntry::new(id, backend.namespace.clone(), backend.name.clone(), false);
+    // Another signed backend offers the same tools under the same pins.
+    let alternate = RouteId::parse("erp-alternate").unwrap();
+    let mut other = backend.clone();
+    other.name = BackendName::parse("other").unwrap();
+    other.spiffe_id = spiffe("finance", "other");
+    other.resource = ResourceUri::parse("https://other.internal/mcp").unwrap();
+    other.address = "other.finance.svc.cluster.local:8443".to_owned();
+    let reg_file = RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0)
+        .with_route(RouteEntry::new(
+            alternate.clone(),
+            other.namespace.clone(),
+            other.name.clone(),
+            false,
+        ))
+        .with_backend(other)
+        .with_route(route(highest.clone()))
+        .with_route(route(standard.clone()).with_assurance_profile(AssuranceProfile::Standard))
+        .with_backend(backend);
     let signers: [&dyn tatarus_crypto::Signer; 2] = [&reviewer_a, &reviewer_b];
     let signed_envelope = sign_registry(&reg_file, &signers).unwrap();
     let signed_bytes = canonical_bytes_of(&signed_envelope).unwrap();
@@ -549,9 +593,50 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
     )
     .unwrap();
 
+    // A matching pin alone never authorizes the irreversible tool.
+    let reviewed = PinGateTarget::on_route(&highest, &backend_name);
+    let allowed = BTreeSet::from([refund_tool.clone(), lookup_tool.clone()]);
+    let live = [approved_refund_def.clone(), approved_lookup_def.clone()];
+    let wrong = PinGateTarget::on_route(&alternate, &backend_name);
+    let list =
+        mediate_tools_list(&registry, wrong, &clean_served_list, None, Era::Modern, T0).unwrap();
+    assert_eq!(list.filtered.kept(), 0);
+    assert!(mediate_tool_call(&registry, wrong, &refund_tool, &live, &trace_id, T0).is_err());
+    for (target, now) in [
+        (PinGateTarget::from(&backend_name), T0),
+        (PinGateTarget::on_route(&standard, &backend_name), T0),
+        (reviewed, review_due_at),
+    ] {
+        let list = mediate_tools_list(
+            &registry,
+            target,
+            &clean_served_list,
+            Some(&allowed),
+            Era::Modern,
+            now,
+        )
+        .unwrap();
+        assert_eq!(list.filtered.kept(), 1);
+        assert_eq!(list.filtered.hidden(), 1);
+        assert_eq!(
+            list.approved_visible_tools,
+            BTreeSet::from([lookup_tool.clone()])
+        );
+        let tools = list
+            .filtered
+            .result()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(tools, std::slice::from_ref(&approved_lookup_def));
+        assert!(mediate_tool_call(&registry, target, &refund_tool, &live, &trace_id, now).is_err());
+        assert!(mediate_tool_call(&registry, target, &lookup_tool, &live, &trace_id, now).is_ok());
+    }
+
     let clean_mediated = mediate_tools_list(
         &registry,
-        &backend_name,
+        reviewed,
         &clean_served_list,
         None,
         Era::Modern,
@@ -565,7 +650,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
     assert!(
         mediate_tool_call(
             &registry,
-            &backend_name,
+            reviewed,
             &refund_tool,
             &[approved_refund_def, approved_lookup_def.clone()],
             &trace_id,
@@ -608,7 +693,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
     //     and hides `issue_refund` so it is NEVER served to the model, while keeping `get_invoice`!
     let drifted_mediated = mediate_tools_list(
         &registry,
-        &backend_name,
+        reviewed,
         &drifted_served_list,
         None,
         Era::Modern,
@@ -638,7 +723,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
     //     with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`, while `get_invoice` succeeds!
     let call_err = mediate_tool_call(
         &registry,
-        &backend_name,
+        reviewed,
         &refund_tool,
         &[drifted_refund_def, approved_lookup_def.clone()],
         &trace_id,
@@ -658,7 +743,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
     assert!(
         mediate_tool_call(
             &registry,
-            &backend_name,
+            reviewed,
             &lookup_tool,
             &[approved_lookup_def],
             &trace_id,

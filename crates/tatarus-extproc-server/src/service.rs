@@ -1080,6 +1080,10 @@ impl<G: Gateway> Stream<G> {
             gateway.outcome_recorded(record);
             match outcome {
                 tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
+                    // Released: the hooks closed the operation, and the
+                    // route's slot is settled here, with the stream or
+                    // without it.
+                    gateway.delivered(delivery.operation(), delivery.settled());
                     Ruled::Deliver(delivery.into_response())
                 }
                 tatarus_envoy::ExtProcResponseOutcome::Withhold {

@@ -10,17 +10,18 @@
 
 mod support;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use support::wal::{attested_intent, engine, intent};
 use support::{
-    Phase1World, T0, catalog_with_self_grant, cnf_for, edge_peer, name, pod, scopes, service_root,
-    spiffe, tls_peer,
+    Phase1World, T0, catalog_with_self_grant, cnf_for, edge_peer, forwarded_actor, name, pod,
+    scopes, service_root, spiffe, tls_peer,
 };
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{ResourceUri, Subject, ToolName, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, Signer, sha256};
-use tatarus_net::PeerIdentity;
+use tatarus_net::{ForwardedActor, PeerIdentity};
 use tatarus_registry::StateIsolation;
 use tatarus_token::{MAX_PINNED_KEYS, MAX_TARGETS};
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
@@ -50,6 +51,8 @@ fn exchange_to(
         target_tool: None,
         requested_scopes: scopes(scope),
         operation_binding: None,
+        canonical_request: None,
+        approval: None,
     }
 }
 
@@ -78,9 +81,11 @@ fn a_gateway_cannot_exchange_a_self_held_token_for_another_replica() {
     let mut svc = service_with_self_entry(&world);
     let rev = RevocationSet::new();
     let agent = spiffe("finance", "specialist-agent");
-    let holder = tls_peer(&world.transport_ca, &agent, &pod(17));
-    let other_replica = tls_peer(&world.transport_ca, &agent, &pod(19));
-    let reissued = tls_peer(&world.transport_ca, &agent, &pod(17));
+    // The agent as a gateway forwards it: three certificates for one identity, which differ in
+    // the pod they are for or in the certificate itself.
+    let holder = forwarded_actor(&world.transport_ca, &agent, &pod(17));
+    let other_replica = forwarded_actor(&world.transport_ca, &agent, &pod(19));
+    let reissued = forwarded_actor(&world.transport_ca, &agent, &pod(17));
     let gateway = tls_peer(
         &world.transport_ca,
         &spiffe("tatarus-system", "gateway-egress"),
@@ -93,7 +98,7 @@ fn a_gateway_cannot_exchange_a_self_held_token_for_another_replica() {
             &world,
             "specialist-agent",
             &pod(17),
-            thumbprint(&holder),
+            Confirmation::SvidThumbprint(*holder.certificate_thumbprint()),
             "specialist-agent",
             &["a2a:invoke"],
         ),
@@ -101,7 +106,7 @@ fn a_gateway_cannot_exchange_a_self_held_token_for_another_replica() {
         T0,
     )
     .unwrap();
-    let forwarded = |actor: &PeerIdentity| {
+    let forwarded = |actor: &ForwardedActor| {
         exchange_to(
             &root.compact_jws,
             ExchangeCaller::Gateway {
@@ -225,6 +230,7 @@ fn an_operation_bound_token_is_not_renewed() {
             ExchangeRequest {
                 target_tool: Some(tool),
                 operation_binding: Some(operation),
+                approval: None,
                 ..exchange_to(
                     &root.compact_jws,
                     ExchangeCaller::Direct(specialist.clone()),
@@ -272,7 +278,10 @@ fn a_large_catalog_does_not_stop_root_mints() {
             .unwrap(),
             agentic: Some(false),
             supported_scopes: scopes(&["bulk:read"]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
             destructive_scopes: std::collections::BTreeSet::new(),
+            external_sink: false,
         });
     }
     svc.update_catalog(world.sign_and_load_catalog(&doc).1)
@@ -552,7 +561,10 @@ fn an_entry_agent_reaching_too_many_targets_is_refused_by_name() {
             .unwrap(),
             agentic: Some(false),
             supported_scopes: scopes(&["bulk:read"]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
             destructive_scopes: std::collections::BTreeSet::new(),
+            external_sink: false,
         });
         doc.agents
             .iter_mut()

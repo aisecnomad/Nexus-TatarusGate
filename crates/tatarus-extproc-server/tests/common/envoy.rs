@@ -37,8 +37,8 @@ use tatarus_extproc_server::proto::{
     ProtocolConfiguration, Request as EnvoyRequest, body_send_mode,
 };
 use tatarus_extproc_server::{
-    BackendResponse, CallParts, Gateway, ProcessingServer, RequestSink, ResponseHooks,
-    RouteSettings, ServerSettings,
+    BackendResponse, CallParts, Gateway, PresentedPeer, ProcessingServer, RequestSink,
+    ResponseHooks, RouteSettings, ServerSettings,
 };
 use tatarus_net::{
     ClientTls, ExpectedServer, IdentitySource, ServerLimits, ServerTlsPolicy, WorkloadIdentity,
@@ -166,6 +166,8 @@ pub struct Seen {
     pub exchanges: usize,
     /// Backend responses the hooks classified.
     pub responses: Vec<BackendResponse>,
+    /// Operations whose response was delivered, with the reservation settled.
+    pub delivered: Vec<(OperationId, Reservation)>,
 }
 
 pub struct ScriptedGateway {
@@ -377,7 +379,7 @@ impl Gateway for ScriptedGateway {
         self.clock.now()
     }
 
-    fn begin(&self, route_id: &RouteId) -> CallParts<Self> {
+    fn begin(&self, route_id: &RouteId, _peer: Option<&PresentedPeer>) -> CallParts<Self> {
         let slot = FactsSlot::new();
         let known = *route_id == route();
         CallParts {
@@ -425,6 +427,14 @@ impl Gateway for ScriptedGateway {
         self.seen.lock().unwrap().settled.push(orphan);
     }
 
+    fn delivered(&self, operation: &OperationId, settled: Reservation) {
+        self.seen
+            .lock()
+            .unwrap()
+            .delivered
+            .push((operation.clone(), settled));
+    }
+
     fn outcome_recorded(&self, record: OutcomeRecord) {
         self.seen.lock().unwrap().records.push(record);
     }
@@ -432,9 +442,9 @@ impl Gateway for ScriptedGateway {
 
 // ---- The server and its client --------------------------------------------
 
-pub struct Harness {
-    pub gateway: Arc<ScriptedGateway>,
-    pub server: ProcessingServer<ScriptedGateway>,
+pub struct Harness<G: Gateway = ScriptedGateway> {
+    pub gateway: Arc<G>,
+    pub server: ProcessingServer<G>,
     pub ca: DevCa,
     pub addr: SocketAddr,
     pub clock: Arc<ManualClock>,
@@ -442,23 +452,29 @@ pub struct Harness {
     served: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl Harness {
-    pub async fn start(script: Script) -> Self {
-        Self::start_with(script, |settings| settings).await
-    }
-
-    pub async fn start_with(
-        script: Script,
+impl<G: Gateway> Harness<G> {
+    /// Serves `gateway` on a loopback port with an identity from `ca`.
+    pub async fn start_gateway(
+        gateway: Arc<G>,
+        ca: DevCa,
+        clock: Arc<ManualClock>,
         adjust: impl FnOnce(ServerSettings) -> ServerSettings,
     ) -> Self {
-        let gateway = Arc::new(ScriptedGateway::new(
-            script,
-            tokio::runtime::Handle::current(),
-        ));
-        let clock = gateway.clock.clone();
-        let ca = DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
-        let identity = issue(&ca, &server_id(), None, clock.now());
-        let source = IdentitySource::fixed(identity, clock.clone());
+        let source = identity_of(&ca, &server_id(), None, &clock);
+        Self::start_gateway_as(gateway, ca, clock, source, adjust).await
+    }
+
+    /// Serves `gateway` on a loopback port as `source`, which must be an
+    /// identity for [`server_id`] from `ca`. The binary serves Envoy and
+    /// calls the Token Service with one SVID, and a test of the exchange
+    /// does the same.
+    pub async fn start_gateway_as(
+        gateway: Arc<G>,
+        ca: DevCa,
+        clock: Arc<ManualClock>,
+        source: Arc<IdentitySource>,
+        adjust: impl FnOnce(ServerSettings) -> ServerSettings,
+    ) -> Self {
         let tls = server_config(
             source,
             ServerTlsPolicy {
@@ -499,24 +515,19 @@ impl Harness {
     pub async fn client_as(&self, id: &SpiffeId) -> Client {
         let identity = issue(&self.ca, id, None, self.clock.now());
         let source = IdentitySource::fixed(identity, self.clock.clone());
-        let tls: ClientTls = client_config(source, ExpectedServer::Exact(server_id())).unwrap();
-        let tcp = TcpStream::connect(self.addr).await.unwrap();
-        let (stream, _server) = tls.connect(tcp).await.unwrap();
-        let (send, connection) = http2::Builder::new(TokioExecutor::new())
-            .handshake::<_, GrpcBody>(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _closed = connection.await;
-        });
-        Client { send }
+        connect(self.addr, source, &server_id()).await.unwrap()
     }
 
     /// The caller's certificate, as Envoy forwards it.
     pub fn caller_certificate(&self) -> String {
+        self.certificate_of(&agent(), None)
+    }
+
+    /// The certificate of `id` in `pod`, as Envoy forwards it.
+    pub fn certificate_of(&self, id: &SpiffeId, pod: Option<&PodUid>) -> String {
         let issued = self
             .ca
-            .issue_workload(&agent(), None, Duration::from_secs(3600), self.clock.now())
+            .issue_workload(id, pod, Duration::from_secs(3600), self.clock.now())
             .unwrap();
         tatarus_extproc_server::peer::percent_encode(issued.cert_chain_pem())
     }
@@ -531,6 +542,35 @@ impl Harness {
     }
 }
 
+impl Harness<ScriptedGateway> {
+    pub async fn start(script: Script) -> Self {
+        Self::start_with(script, |settings| settings).await
+    }
+
+    pub async fn start_with(
+        script: Script,
+        adjust: impl FnOnce(ServerSettings) -> ServerSettings,
+    ) -> Self {
+        let gateway = Arc::new(ScriptedGateway::new(
+            script,
+            tokio::runtime::Handle::current(),
+        ));
+        let clock = gateway.clock.clone();
+        let ca = DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
+        Self::start_gateway(gateway, ca, clock, adjust).await
+    }
+}
+
+/// An identity for `id` in `pod` from `ca`, judged by `clock`.
+pub fn identity_of(
+    ca: &DevCa,
+    id: &SpiffeId,
+    pod: Option<&PodUid>,
+    clock: &Arc<ManualClock>,
+) -> Arc<IdentitySource> {
+    IdentitySource::fixed(issue(ca, id, pod, clock.now()), clock.clone())
+}
+
 fn issue(ca: &DevCa, id: &SpiffeId, pod: Option<&PodUid>, now: UnixMillis) -> WorkloadIdentity {
     let issued = ca
         .issue_workload(id, pod, Duration::from_secs(3600), now)
@@ -541,6 +581,35 @@ fn issue(ca: &DevCa, id: &SpiffeId, pod: Option<&PodUid>, now: UnixMillis) -> Wo
         ca.bundle_pem().as_bytes(),
     )
     .unwrap()
+}
+
+/// Connects to `addr` as the holder of `identity`, and expects the server
+/// to prove `server`.
+///
+/// # Errors
+/// Says where TLS or HTTP/2 refused the connection.
+pub async fn connect(
+    addr: SocketAddr,
+    identity: Arc<IdentitySource>,
+    server: &SpiffeId,
+) -> Result<Client, String> {
+    let tls: ClientTls = client_config(identity, ExpectedServer::Exact(server.clone()))
+        .map_err(|error| format!("client TLS: {error}"))?;
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|error| format!("connect: {error}"))?;
+    let (stream, _server) = tls
+        .connect(tcp)
+        .await
+        .map_err(|error| format!("TLS: {error}"))?;
+    let (send, connection) = http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, GrpcBody>(TokioIo::new(stream))
+        .await
+        .map_err(|error| format!("HTTP/2: {error}"))?;
+    tokio::spawn(async move {
+        let _closed = connection.await;
+    });
+    Ok(Client { send })
 }
 
 pub struct Client {
@@ -560,33 +629,57 @@ impl Client {
         self.unary(CHECK_PATH, request).await
     }
 
+    /// One `Check`, or why no answer came.
+    pub async fn try_check(
+        &mut self,
+        request: &CheckRequest,
+    ) -> Result<Unary<CheckResponse>, String> {
+        self.try_unary(CHECK_PATH, request).await
+    }
+
     /// One unary call on `path`.
     pub async fn unary<Req: Message, Resp: Message + Default>(
         &mut self,
         path: &str,
         request: &Req,
     ) -> Unary<Resp> {
+        self.try_unary(path, request).await.unwrap()
+    }
+
+    /// One unary call on `path`, or why no answer came.
+    pub async fn try_unary<Req: Message, Resp: Message + Default>(
+        &mut self,
+        path: &str,
+        request: &Req,
+    ) -> Result<Unary<Resp>, String> {
         // The message goes into the body's channel before the request is
         // sent: a unary server reads the body before it answers.
         let (sender, body) = client_body();
-        sender.send(request).await.unwrap();
+        sender
+            .send(request)
+            .await
+            .map_err(|error| format!("request body: {error:?}"))?;
         drop(sender);
-        let response = self.start(path, body).await;
+        let response = tokio::time::timeout(GENEROUS, self.send.send_request(post(path, body)))
+            .await
+            .map_err(|_elapsed| "no answer in time".to_owned())?
+            .map_err(|error| format!("request: {error}"))?;
         let http_status = response.status().as_u16();
         let header_status = grpc_status(response.headers());
         let mut reader = MessageReader::new(response.into_body(), GrpcLimits::default());
-        let message = reader.next::<Resp>().await.unwrap();
-        while reader.next::<Resp>().await.unwrap().is_some() {}
+        let unreadable = |error| format!("response: {error:?}");
+        let message = reader.next::<Resp>().await.map_err(unreadable)?;
+        while reader.next::<Resp>().await.map_err(unreadable)?.is_some() {}
         let status = reader
             .trailers()
             .and_then(grpc_status)
             .or(header_status)
             .unwrap_or(-1);
-        Unary {
+        Ok(Unary {
             message,
             status,
             http_status,
-        }
+        })
     }
 
     /// Sends raw bytes as the body of a call on `path` and returns the
@@ -640,16 +733,20 @@ impl Client {
     }
 
     async fn start(&mut self, path: &str, body: GrpcBody) -> http::Response<hyper::body::Incoming> {
-        let request = Request::post(format!("https://processing{path}"))
-            .header(CONTENT_TYPE, CONTENT_TYPE_GRPC)
-            .header("te", "trailers")
-            .body(body)
-            .unwrap();
-        tokio::time::timeout(GENEROUS, self.send.send_request(request))
+        tokio::time::timeout(GENEROUS, self.send.send_request(post(path, body)))
             .await
             .expect("the server answers")
             .unwrap()
     }
+}
+
+/// A gRPC request on `path` with `body`.
+fn post(path: &str, body: GrpcBody) -> Request<GrpcBody> {
+    Request::post(format!("https://processing{path}"))
+        .header(CONTENT_TYPE, CONTENT_TYPE_GRPC)
+        .header("te", "trailers")
+        .body(body)
+        .unwrap()
 }
 
 fn client_body() -> (MessageSender, GrpcBody) {

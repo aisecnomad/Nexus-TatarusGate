@@ -189,7 +189,7 @@ pub(crate) fn run_call<G: Gateway>(
         }
     };
 
-    let mut parts: CallParts<G> = gateway.begin(&route);
+    let mut parts: CallParts<G> = gateway.begin(&route, input.peer.as_ref());
     let call = Call {
         trace_id: trace_id.clone(),
         route,

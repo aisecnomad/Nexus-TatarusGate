@@ -77,6 +77,12 @@ impl From<X509Error> for PeerIdentityError {
 /// either step. It comes from the TLS session and from nothing else: never
 /// from a header, a DNS name or a network address (Architecture
 /// specification, "Identity and trust", identity rule 4).
+///
+/// A certificate chain that a request carries for a workload that did not
+/// connect is checked by [`WorkloadIdentity::verify_forwarded_svid`](crate::WorkloadIdentity::verify_forwarded_svid)
+/// and comes out as a [`ForwardedActor`](crate::ForwardedActor), which is a
+/// different type: nothing has shown that such a workload holds the key, so it
+/// cannot stand where a peer is required.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
     spiffe_id: SpiffeId,

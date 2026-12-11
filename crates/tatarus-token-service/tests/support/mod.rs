@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls_pki_types::CertificateDer;
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
     BackendName, KeyCustody, ManualClock, Namespace, PersonId, PodUid, ResourceUri, ScopeName,
@@ -49,31 +50,49 @@ pub(crate) fn cnf_for(tag: &[u8]) -> Confirmation {
     Confirmation::SvidThumbprint(sha256(tag))
 }
 
-pub(crate) fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> PeerIdentity {
+/// A certificate for `id` on `pod`, issued by `ca`.
+pub(crate) fn issue(
+    ca: &tatarus_devpki::DevCa,
+    id: &SpiffeId,
+    pod: Option<&PodUid>,
+) -> tatarus_devpki::IssuedIdentity {
+    ca.issue_workload(id, pod, Duration::from_secs(3_600), T0)
+        .unwrap()
+}
+
+fn workload_of(
+    ca: &tatarus_devpki::DevCa,
+    issued: &tatarus_devpki::IssuedIdentity,
+) -> WorkloadIdentity {
+    WorkloadIdentity::from_pem(
+        issued.cert_chain_pem().as_bytes(),
+        issued.private_key_pem().as_bytes(),
+        ca.bundle_pem().as_bytes(),
+    )
+    .unwrap()
+}
+
+/// The peer the Token Service learns when the holder of `client` connects to it.
+pub(crate) fn peer_of(
+    ca: &tatarus_devpki::DevCa,
+    client: &tatarus_devpki::IssuedIdentity,
+) -> PeerIdentity {
     let domain = TrustDomain::parse(DOMAIN).unwrap();
     let clock = Arc::new(ManualClock::new(T0));
-    let source = |name: &SpiffeId, pod| {
-        let issued = ca
-            .issue_workload(name, pod, Duration::from_secs(3_600), T0)
-            .unwrap();
-        let workload = WorkloadIdentity::from_pem(
-            issued.cert_chain_pem().as_bytes(),
-            issued.private_key_pem().as_bytes(),
-            ca.bundle_pem().as_bytes(),
-        )
-        .unwrap();
-        IdentitySource::fixed(workload, clock.clone())
-    };
     let server_id = spiffe("tatarus-system", "token-service");
     let server = server_config(
-        source(&server_id, None),
+        IdentitySource::fixed(workload_of(ca, &issue(ca, &server_id, None)), clock.clone()),
         ServerTlsPolicy {
             allowed_trust_domains: BTreeSet::from([domain]),
             require_pod_uid: true,
         },
     )
     .unwrap();
-    let client = client_config(source(id, Some(pod)), ExpectedServer::Exact(server_id)).unwrap();
+    let client = client_config(
+        IdentitySource::fixed(workload_of(ca, client), clock),
+        ExpectedServer::Exact(server_id),
+    )
+    .unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -85,6 +104,40 @@ pub(crate) fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) 
             client_result.unwrap();
             server_result.unwrap().1
         })
+}
+
+/// The actor a gateway names when it forwards the certificate `client`, read the way the service
+/// reads a forwarded chain: against its own trust anchors, for exactly this identity and pod. The
+/// actor did not connect, so it is a [`tatarus_net::ForwardedActor`] and not a peer.
+pub(crate) fn forwarded_of(
+    ca: &tatarus_devpki::DevCa,
+    client: &tatarus_devpki::IssuedIdentity,
+    id: &SpiffeId,
+    pod: &PodUid,
+) -> tatarus_net::ForwardedActor {
+    let service = workload_of(
+        ca,
+        &issue(ca, &spiffe("tatarus-system", "token-service"), None),
+    );
+    let chain = [CertificateDer::from(client.certificate_der().to_vec())];
+    service
+        .verify_forwarded_svid(&chain, id, pod, T0)
+        .unwrap()
+        .actor()
+        .clone()
+}
+
+pub(crate) fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> PeerIdentity {
+    peer_of(ca, &issue(ca, id, Some(pod)))
+}
+
+/// A forwarded actor with a certificate of its own for `id` on `pod`.
+pub(crate) fn forwarded_actor(
+    ca: &tatarus_devpki::DevCa,
+    id: &SpiffeId,
+    pod: &PodUid,
+) -> tatarus_net::ForwardedActor {
+    forwarded_of(ca, &issue(ca, id, Some(pod)), id, pod)
 }
 
 pub(crate) fn edge_peer(world: &Phase1World) -> PeerIdentity {
@@ -195,7 +248,10 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
             agentic: Some(false), // Deterministic tool server -> spends 0 hops!
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
             destructive_scopes: BTreeSet::new(),
+            external_sink: false,
         };
 
         let ledger_mcp = MinimalBackendEntry {
@@ -205,7 +261,10 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
             agentic: Some(false),
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
             destructive_scopes: BTreeSet::new(),
+            external_sink: false,
         };
 
         let specialist_agent = MinimalAgentEntry {
@@ -358,6 +417,8 @@ pub(crate) fn service_root(
         high_assurance: false,
         advisory_label: None,
         operation_binding: None,
+
+        session: None,
     }
 }
 

@@ -184,6 +184,17 @@ async fn a_call_is_checked_forwarded_and_its_response_released() {
     assert_eq!(sorted.intents.len(), 1);
     assert_eq!(sorted.outcomes.len(), 1);
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    // The released call's reservation reached the gateway once, under the
+    // operation its outcome was recorded under: `Gateway::delivered` is how
+    // a deployment settles the route's slot.
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.delivered.len(), 1, "{:?}", seen.delivered);
+        assert_eq!(
+            seen.delivered[0].0,
+            sorted.outcomes[0].statement().operation_id
+        );
+    }
     harness.stop().await;
 }
 
@@ -759,6 +770,11 @@ async fn a_withheld_response_is_an_immediate_response_and_the_outcome_is_recorde
         let seen = harness.gateway.seen();
         assert_eq!(seen.records.len(), 1);
         assert_eq!(seen.settled.len(), 0, "{:?}", seen.settled);
+        assert!(
+            seen.delivered.is_empty(),
+            "a withheld response is not delivered: {:?}",
+            seen.delivered
+        );
     }
     harness.stop().await;
 }
