@@ -1,0 +1,39 @@
+[package]
+name = "tatarus-envoy-grpc"
+description = "The gRPC wire server for unmodified Envoy's ext_authz and ext_proc filters: HTTP/2 framing, the Envoy v3 messages Release 1a uses, the single-use join of the two filters on one request, and the translation to tatarus-envoy's state machines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-envoy = { path = "../tatarus-envoy", version = "0.1.0" }
+tatarus-net.workspace = true
+tatarus-pep.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+tatarus-devpki.workspace = true
+tatarus-revocation.workspace = true
+hyper-util.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

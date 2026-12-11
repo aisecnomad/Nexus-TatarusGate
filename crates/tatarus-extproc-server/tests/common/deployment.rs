@@ -1,7 +1,8 @@
 //! A Release 1a deployment in miniature behind the real processing server:
 //! trust roots and a Token Service with a signed entry catalog, a signed
 //! Registry, a policy store, a revocation authority with a replica, and WAL
-//! replicas. Only the Token Service's wire client is a stub.
+//! replicas. The token exchange is a stub ([`StubExchange`]) unless a test
+//! builds the deployment over the real one ([`World::deployment_with`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -10,22 +11,28 @@ use std::time::{Duration, Instant};
 use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
     ActionClass, BackendName, DataZone, Effect, KeyCustody, ManualClock, Namespace, PersonId,
-    PodUid, ResourceUri, RouteId, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain,
-    TrustTier,
+    PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain, TrustTier,
+    UnixMillis,
 };
+use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
+    AccessPolicy, KeyManager, PublicKey, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
     SoftwareKeyStore, sha256,
 };
 use tatarus_devpki::DevCa;
 use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
-use tatarus_extproc_server::deployment::{Deployment, DeploymentConfig, TrustState};
+use tatarus_extproc_server::deployment::{
+    CallExchange, Deployment, DeploymentConfig, ExchangeSource, TrustState,
+};
 use tatarus_mcp::Implementation;
+use tatarus_pap::bundle::SignPlatformRequest;
+use tatarus_pap::{TeamBundleEntry, TeamInventory, generate_policy_schema, sign_platform_bundle};
 use tatarus_pep::{Port, PortFailure};
 use tatarus_policy::{
-    ANNOTATION_SEMANTICS, BundleSource, BundleVersion, PlatformFloor, PolicyStore, TeamPolicy,
+    ANNOTATION_SEMANTICS, BundleSource, BundleVersion, PlatformFloor, PolicySchema, PolicyStore,
+    TeamPolicy,
 };
 use tatarus_registry::pin::pin_tool_definition;
 use tatarus_registry::{
@@ -40,7 +47,9 @@ use tatarus_token_service::{
     RevocationSet, RootMintRequest, SignedEntryCatalog, TokenService, sign_minimal_entry_catalog,
 };
 use tatarus_trust::{
-    Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard,
+    CertificateRequest, NodeCertificateRequest, NodeChain, Role, TRUST_ROOTS_SCHEMA, TrustRoot,
+    TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard, WorkingKeyClass,
+    issue_key_certificate, issue_node_certificate,
 };
 use tempfile::TempDir;
 
@@ -63,6 +72,28 @@ pub const SESSION: &str = "sess-0001";
 pub const PROTOCOL: &str = "2025-11-25";
 const ENTRY_SEED: [u8; 32] = [21; 32];
 const FRESHNESS_SEED: [u8; 32] = [22; 32];
+
+/// Use the exact floor the deployment loads from its signed bundle.
+pub const FLOOR_POLICY: &str = tatarus_policy::RELEASE_1A_FLOOR;
+
+/// The finance team's policy: internal-record tools, to a caller whose
+/// credential carries the agent's own scope. It names its own namespace on
+/// both axes, as the signer's confinement proof requires of a team rule.
+pub const TEAM_POLICY: &str = r#"
+@id("finance.team-permit-records")
+permit (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    principal.namespace == "finance" &&
+    resource.namespace == "finance" &&
+    context.scope.contains("a2a:invoke") &&
+    resource.classes.contains("internal_record") &&
+    resource.name != "delete_record"
+};
+"#;
 
 pub fn agent() -> SpiffeId {
     spiffe("finance", AGENT_NAME)
@@ -94,16 +125,18 @@ pub fn egress_thumbprint() -> Sha256Digest {
 
 /// A caller's request body for `tool` with `id`.
 pub fn tools_call(tool: &str, id: &str, request_id: u64) -> Vec<u8> {
+    let argument = if tool == READ_TOOL { "record_id" } else { "id" };
     format!(
-        r#"{{"jsonrpc":"2.0","id":{request_id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{"id":"{id}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":{request_id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{"{argument}":"{id}"}}}}}}"#
     )
     .into_bytes()
 }
 
 /// What the Engine forwards for [`tools_call`]: the canonical form.
 pub fn canonical_tools_call(tool: &str, id: &str, request_id: u64) -> Vec<u8> {
+    let argument = if tool == READ_TOOL { "record_id" } else { "id" };
     format!(
-        r#"{{"id":{request_id},"jsonrpc":"2.0","method":"tools/call","params":{{"arguments":{{"id":"{id}"}},"name":"{tool}"}}}}"#
+        r#"{{"id":{request_id},"jsonrpc":"2.0","method":"tools/call","params":{{"arguments":{{"{argument}":"{id}"}},"name":"{tool}"}}}}"#
     )
     .into_bytes()
 }
@@ -149,11 +182,38 @@ impl TokenExchangePort for StubExchange {
     }
 }
 
+/// Every call gets a copy of the stub, bound to [`egress_thumbprint`].
+impl ExchangeSource for StubExchange {
+    type Port = Self;
+
+    fn sender_key(&self) -> Sha256Digest {
+        egress_thumbprint()
+    }
+
+    fn port(&self, _call: CallExchange<'_>) -> Self {
+        self.clone()
+    }
+}
+
 fn definition(name: &str) -> Value {
-    let mut id = Object::new();
-    id.insert("type", Value::from("string")).unwrap();
+    if name == READ_TOOL {
+        let definition = tatarus_connector::tools::Tool::GetRecord.definition();
+        return tatarus_canon::from_serde_json(&definition).unwrap();
+    }
+    definition_with(name, &[])
+}
+
+/// A tool definition whose input is `id` and each of `extra`, an argument
+/// name and its JSON Schema type.
+fn definition_with(name: &str, extra: &[(&str, &str)]) -> Value {
     let mut properties = Object::new();
-    properties.insert("id", Value::Object(id)).unwrap();
+    for (argument, json_type) in std::iter::once(&("id", "string")).chain(extra) {
+        let mut property = Object::new();
+        property.insert("type", Value::from(*json_type)).unwrap();
+        properties
+            .insert(*argument, Value::Object(property))
+            .unwrap();
+    }
     let mut schema = Object::new();
     schema.insert("type", Value::from("object")).unwrap();
     schema
@@ -174,12 +234,38 @@ fn definition(name: &str) -> Value {
     Value::Object(object)
 }
 
-fn tool(name: &str, scope_name: &str, effect: Effect) -> ToolEntry {
+pub fn tool(name: &str, scope_name: &str, effect: Effect) -> ToolEntry {
     tool_in_class(name, scope_name, effect, ActionClass::InternalRecord)
 }
 
+/// A tool whose input carries `argument`, a string, beside `id`: a Registry
+/// with it generates a wider Cedar schema than one without.
+pub fn tool_with_argument(
+    name: &str,
+    scope_name: &str,
+    effect: Effect,
+    argument: &str,
+) -> ToolEntry {
+    entry(
+        name,
+        definition_with(name, &[(argument, "string")]),
+        scope_name,
+        effect,
+        ActionClass::InternalRecord,
+    )
+}
+
 fn tool_in_class(name: &str, scope_name: &str, effect: Effect, class: ActionClass) -> ToolEntry {
-    let definition = definition(name);
+    entry(name, definition(name), scope_name, effect, class)
+}
+
+fn entry(
+    name: &str,
+    definition: Value,
+    scope_name: &str,
+    effect: Effect,
+    class: ActionClass,
+) -> ToolEntry {
     let pin = pin_tool_definition(&definition).unwrap();
     ToolEntry::new(
         tatarus_core::ToolName::parse(name).unwrap(),
@@ -194,12 +280,125 @@ fn tool_in_class(name: &str, scope_name: &str, effect: Effect, class: ActionClas
     .with_idempotent(true)
 }
 
+/// The Token Service's entry catalog, signed by both reviewers.
+fn signed_catalog(roots: &TrustRoots, reviewers: [&SigningKey; 2]) -> SignedEntryCatalog {
+    let finance = Namespace::parse("finance").unwrap();
+    let scopes = BTreeSet::from([scope("records:read"), scope("records:write")]);
+    let doc = MinimalEntryCatalogDoc {
+        schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
+        version: 1,
+        trust_domain: domain(),
+        edge_initiators: BTreeSet::from([edge()]),
+        // The processing server asks for each backend's credential as
+        // the agent whose certificate Envoy forwarded (ADR 0006).
+        forwarding_gateways: BTreeSet::from([engine()]),
+        agents: vec![MinimalAgentEntry {
+            name: BackendName::parse(AGENT_NAME).unwrap(),
+            namespace: finance.clone(),
+            spiffe_id: agent(),
+            resource_uri: Some(ResourceUri::parse(AGENT_RESOURCE).unwrap()),
+            image_digest: sha256(b"refund-agent-image-v1"),
+            state_isolation: Some(StateIsolation::SingleUser),
+            max_hops: Some(2),
+            supported_scopes: BTreeSet::from([scope(SELF_SCOPE)]),
+            allowed_targets: BTreeMap::from([
+                (
+                    BackendName::parse(AGENT_NAME).unwrap(),
+                    BTreeSet::from([scope(SELF_SCOPE)]),
+                ),
+                (BackendName::parse(CONNECTOR_NAME).unwrap(), scopes.clone()),
+            ]),
+        }],
+        backends: vec![MinimalBackendEntry {
+            name: BackendName::parse(CONNECTOR_NAME).unwrap(),
+            namespace: finance,
+            spiffe_id: connector(),
+            resource_uri: ResourceUri::parse(CONNECTOR_RESOURCE).unwrap(),
+            agentic: Some(false),
+            supported_scopes: scopes,
+            cumulative_limits: std::collections::BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
+            destructive_scopes: BTreeSet::new(),
+            external_sink: false,
+            // Each tool behind the connector records its effect (a read and an
+            // additive write), so no scope covers a destructive tool and none
+            // needs an approval at mint.
+        }],
+    };
+    let [first, second] = reviewers;
+    let signers: [&dyn Signer; 2] = [first, second];
+    let bytes = sign_minimal_entry_catalog(&doc, roots, &signers, 2, NOW).unwrap();
+    SignedEntryCatalog::load_from_bytes(&bytes, roots, 2, NOW).unwrap()
+}
+
+/// A Token Service over the deployment's keys and catalog. Each one makes
+/// a working key of its own at start, so a credential verifies only against
+/// the working certificate of the service that minted it.
+fn token_service(
+    km: &SoftwareKeyStore,
+    roots: &TrustRoots,
+    reviewers: [&SigningKey; 2],
+) -> TokenService {
+    TokenService::new(
+        token_service_id(),
+        issuer(),
+        SignatureAlgorithm::Es256,
+        km,
+        signed_catalog(roots, reviewers),
+        NOW,
+    )
+    .unwrap()
+}
+
+/// The edge's request for the agent's root credential in `pod_uid`, bound
+/// to the certificate whose SHA-256 is `thumbprint`.
+pub fn root_request(pod_uid: &PodUid, thumbprint: Sha256Digest) -> RootMintRequest {
+    RootMintRequest {
+        edge_caller: edge(),
+        client_id: "edge-web".to_owned(),
+        sub: Subject::Service(spiffe("finance", "scheduler")),
+        session_started_at: None,
+        session_ends_at: Some(NOW.plus(Duration::from_secs(7 * 24 * 3_600))),
+        entry_agent: BackendName::parse(AGENT_NAME).unwrap(),
+        agent_pod_uid: pod_uid.clone(),
+        agent_cnf: Confirmation::SvidThumbprint(thumbprint),
+        target_backend: BackendName::parse(AGENT_NAME).unwrap(),
+        target_tool: None,
+        requested_scopes: BTreeSet::from([scope(SELF_SCOPE)]),
+        requested_hops: Some(2),
+        requested_tree_ttl: None,
+        high_assurance: false,
+        advisory_label: None,
+        operation_binding: None,
+        session: None,
+    }
+}
+
+/// The agent's root credential in `pod_uid`, minted by `service`.
+pub fn mint_credential(
+    service: &mut TokenService,
+    roots: &TrustRoots,
+    pod_uid: &PodUid,
+    thumbprint: Sha256Digest,
+) -> MintedToken {
+    service
+        .mint_root(
+            root_request(pod_uid, thumbprint),
+            roots,
+            &RevocationSet::new(),
+            NOW,
+        )
+        .unwrap()
+}
+
 /// The deployment: everything the gateway is built from, kept so that tests
 /// can mint credentials, revoke, and read the log back.
 pub struct World {
     _dir: TempDir,
     pub roots: TrustRoots,
-    pub km: SoftwareKeyStore,
+    /// The trust-roots document the roots were loaded from.
+    pub roots_bytes: Vec<u8>,
+    pub km: Arc<SoftwareKeyStore>,
     pub reviewer_a: SigningKey,
     pub reviewer_b: SigningKey,
     pub token_service: TokenService,
@@ -235,7 +434,7 @@ impl World {
             approval_code: spiffe("tatarus-system", "approval-verifier"),
             subject_map: token_service_id(),
         };
-        let km = SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap();
+        let km = Arc::new(SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap());
         let days_100 = Duration::from_secs(100 * 24 * 60 * 60);
         let root_entries: Vec<TrustRoot> = RootKeyClass::ALL
             .into_iter()
@@ -251,7 +450,8 @@ impl World {
         let signer = |key: &SigningKey, id: &str| TrustSigner {
             subject: PersonId::parse(id).unwrap(),
             key: key.public_key(),
-            roles: BTreeSet::from([Role::RegistryReviewer]),
+            // The reviewers sign the Registry and the policy bundle.
+            roles: BTreeSet::from([Role::RegistryReviewer, Role::PolicySigner]),
             not_after: NOW.plus(days_100),
         };
         let doc = TrustRootsDocument {
@@ -265,62 +465,11 @@ impl World {
                 signer(&reviewer_b, "person:7f3a9c02"),
             ],
         };
-        let bytes = canonical_bytes_of(&doc).unwrap();
-        let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
+        let roots_bytes = canonical_bytes_of(&doc).unwrap();
+        let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
 
         // The Token Service with its signed entry catalog.
-        let catalog = {
-            let finance = Namespace::parse("finance").unwrap();
-            let scopes = BTreeSet::from([scope("records:read"), scope("records:write")]);
-            let doc = MinimalEntryCatalogDoc {
-                schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
-                version: 1,
-                trust_domain: domain(),
-                edge_initiators: BTreeSet::from([edge()]),
-                forwarding_gateways: BTreeSet::from([spiffe("tatarus-system", "gateway-egress")]),
-                agents: vec![MinimalAgentEntry {
-                    name: BackendName::parse(AGENT_NAME).unwrap(),
-                    namespace: finance.clone(),
-                    spiffe_id: agent(),
-                    resource_uri: Some(ResourceUri::parse(AGENT_RESOURCE).unwrap()),
-                    image_digest: sha256(b"refund-agent-image-v1"),
-                    state_isolation: Some(StateIsolation::SingleUser),
-                    max_hops: Some(2),
-                    supported_scopes: BTreeSet::from([scope(SELF_SCOPE)]),
-                    allowed_targets: BTreeMap::from([
-                        (
-                            BackendName::parse(AGENT_NAME).unwrap(),
-                            BTreeSet::from([scope(SELF_SCOPE)]),
-                        ),
-                        (BackendName::parse(CONNECTOR_NAME).unwrap(), scopes.clone()),
-                    ]),
-                }],
-                backends: vec![MinimalBackendEntry {
-                    name: BackendName::parse(CONNECTOR_NAME).unwrap(),
-                    namespace: finance,
-                    spiffe_id: connector(),
-                    resource_uri: ResourceUri::parse(CONNECTOR_RESOURCE).unwrap(),
-                    agentic: Some(false),
-                    supported_scopes: scopes,
-                    // Each tool behind the connector records its effect (a read and an
-                    // additive write), so no scope covers a destructive tool and none
-                    // needs an approval at mint.
-                    destructive_scopes: BTreeSet::new(),
-                }],
-            };
-            let signers: [&dyn Signer; 2] = [&reviewer_a, &reviewer_b];
-            let bytes = sign_minimal_entry_catalog(&doc, &roots, &signers, 2, NOW).unwrap();
-            SignedEntryCatalog::load_from_bytes(&bytes, &roots, 2, NOW).unwrap()
-        };
-        let token_service = TokenService::new(
-            token_service_id(),
-            issuer(),
-            SignatureAlgorithm::Es256,
-            &km,
-            catalog,
-            NOW,
-        )
-        .unwrap();
+        let token_service = token_service(&km, &roots, [&reviewer_a, &reviewer_b]);
 
         // The revocation authority and a fresh replica of it.
         let journal = dir.path().join("kills");
@@ -368,6 +517,7 @@ impl World {
         Self {
             _dir: dir,
             roots,
+            roots_bytes,
             km,
             reviewer_a,
             reviewer_b,
@@ -388,7 +538,7 @@ impl World {
         }
     }
 
-    fn registry_file(&self, rate: Option<u32>) -> RegistryFile {
+    pub fn registry_file(&self, rate: Option<u32>) -> RegistryFile {
         let finance = Namespace::parse("finance").unwrap();
         let mut backend = BackendEntry::new(
             BackendName::parse(CONNECTOR_NAME).unwrap(),
@@ -435,17 +585,21 @@ impl World {
         );
         edge_entry.client_ids = vec!["edge-web".to_owned()];
         edge_entry.may_start = vec![BackendName::parse(AGENT_NAME).unwrap()];
+        // Load the original signed route shape through the Registry decoder.
+        // An absent assurance profile must retain the Registry's restrictive default.
+        let mut route: RouteEntry = serde_json::from_value(serde_json::json!({
+            "id": ROUTE,
+            "namespace": finance,
+            "backend": CONNECTOR_NAME,
+            "asynchronous": false,
+        }))
+        .unwrap();
+        route.rate_per_minute = rate;
         let mut file = RegistryFile::new(self.registry_version, domain(), NOW)
             .with_backend(backend)
             .with_agent(agent_entry)
             .with_edge(edge_entry)
-            .with_route(RouteEntry {
-                id: RouteId::parse(ROUTE).unwrap(),
-                namespace: finance,
-                backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
-                asynchronous: false,
-                rate_per_minute: rate,
-            });
+            .with_route(route);
         file.generated_at = NOW;
         file
     }
@@ -469,17 +623,7 @@ impl World {
             annotation_semantics: ANNOTATION_SEMANTICS,
             version: BundleVersion(1),
             schema: &schema,
-            policies: r#"
-@id("platform.floor-no-financial-transactions")
-forbid (
-    principal is Tatarus::Agent,
-    action == Tatarus::Action::"tools/call",
-    resource is Tatarus::Tool
-)
-when {
-    resource.classes.contains("financial_transaction")
-};
-"#,
+            policies: FLOOR_POLICY,
         })
         .unwrap();
         let team = TeamPolicy::load(
@@ -488,23 +632,118 @@ when {
                 annotation_semantics: ANNOTATION_SEMANTICS,
                 version: BundleVersion(1),
                 schema: &schema,
-                policies: r#"
-@id("finance.team-permit-records")
-permit (
-    principal is Tatarus::Agent,
-    action == Tatarus::Action::"tools/call",
-    resource is Tatarus::Tool
-)
-when {
-    context.scope.contains("a2a:invoke") &&
-    resource.classes.contains("internal_record") &&
-    resource.name != "delete_record"
-};
-"#,
+                policies: TEAM_POLICY,
             },
         )
         .unwrap();
         PolicyStore::new(domain(), floor, [team]).unwrap()
+    }
+
+    /// The Registry file at `version`.
+    pub fn registry_file_at(&self, version: u64) -> RegistryFile {
+        let mut file = self.registry_file(None);
+        file.version = version;
+        file
+    }
+
+    /// The Registry file at `version`, with one more tool behind the
+    /// connector. The tool takes an argument no other tool takes, so the
+    /// Cedar schema the file generates is another: a tool with only the
+    /// shared `id` argument would leave it as it is.
+    pub fn registry_file_with_more_tools(&self, version: u64) -> RegistryFile {
+        let mut file = self.registry_file_at(version);
+        file.backends
+            .first_mut()
+            .unwrap()
+            .tools
+            .push(tool_with_argument(
+                "archive_record",
+                "records:write",
+                Effect::Additive,
+                "reason",
+            ));
+        file
+    }
+
+    /// The Cedar schema `file` generates, through the loaded Registry.
+    pub fn schema_of(&self, file: &RegistryFile) -> PolicySchema {
+        let dir = TempDir::new().unwrap();
+        let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
+        let registry =
+            Registry::load(&self.signed_registry(file), &self.roots, &guard, NOW).unwrap();
+        generate_policy_schema(&registry).unwrap()
+    }
+
+    /// `file` signed by both reviewers: the bytes of its envelope, as a
+    /// Registry file on disk holds them.
+    pub fn signed_registry(&self, file: &RegistryFile) -> Vec<u8> {
+        let signers: [&dyn Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
+        canonical_bytes_of(&sign_registry(file, &signers).unwrap()).unwrap()
+    }
+
+    /// The platform policy bundle of `version`: the floor and the finance
+    /// team, proved against `schema` and signed by both reviewers.
+    pub fn policy_bundle(&self, schema: &PolicySchema, version: u64) -> Envelope {
+        self.bundle_with_floor(schema, version, FLOOR_POLICY)
+    }
+
+    pub fn bundle_with_floor(&self, schema: &PolicySchema, version: u64, floor: &str) -> Envelope {
+        let signers: [&dyn Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
+        let (envelope, _report, _signers) = sign_platform_bundle(SignPlatformRequest {
+            trust_domain: domain(),
+            version: BundleVersion(version),
+            schema,
+            floor_cedar: floor.to_owned(),
+            teams: vec![TeamBundleEntry {
+                namespace: Namespace::parse("finance").unwrap(),
+                cedar: TEAM_POLICY.to_owned(),
+            }],
+            previous_floor: None,
+            floor_exceptions: Vec::new(),
+            inventory: &TeamInventory::default(),
+            recorded_corpus: &[],
+            roots: &self.roots,
+            signers: &signers,
+            as_of: NOW,
+        })
+        .unwrap();
+        envelope
+    }
+
+    /// A chain that certifies `key` as the audit key of `subject`, from the
+    /// deployment's enrolment root, valid for some hours around `at`.
+    pub fn node_chain(&self, subject: &SpiffeId, key: PublicKey, at: UnixMillis) -> NodeChain {
+        let hour = Duration::from_secs(60 * 60);
+        let enrolment_id = spiffe("tatarus-system", "enrolment");
+        let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let enrolment_certificate = issue_key_certificate(
+            self.km.as_ref(),
+            RootKeyClass::Enrolment,
+            &enrolment_id,
+            CertificateRequest {
+                class: WorkingKeyClass::EnrolmentSigning,
+                key: enrolment_key.public_key(),
+                subject: enrolment_id.clone(),
+                pod_uid: None,
+                issued_at: at.minus(hour.saturating_mul(2)),
+                not_before: at.minus(hour.saturating_mul(2)),
+                not_after: at.plus(hour.saturating_mul(10)),
+            },
+        )
+        .unwrap();
+        issue_node_certificate(
+            &enrolment_key,
+            &enrolment_certificate,
+            NodeCertificateRequest {
+                key,
+                subject: subject.clone(),
+                pod_uid: None,
+                issued_at: at.minus(hour),
+                not_before: at.minus(hour),
+                not_after: at.plus(hour.saturating_mul(9)),
+            },
+        )
+        .unwrap()
     }
 
     pub fn engine(registry: &Registry) -> DecisionEngine {
@@ -518,7 +757,6 @@ when {
         DeploymentConfig {
             issuer: issuer(),
             token_service: token_service_id(),
-            egress_thumbprint: egress_thumbprint(),
             implementation: Implementation::new("tatarus-gateway", "0.1.0").unwrap(),
             message_timeout: GENEROUS,
             intent_wait: Duration::from_secs(2),
@@ -526,8 +764,24 @@ when {
         }
     }
 
-    /// Builds the gateway. The route admits `rate` calls per minute.
+    /// Builds the gateway over the stub exchange. The route admits `rate`
+    /// calls per minute.
     pub fn deployment(&self, rate: Option<u32>) -> Arc<Deployment<StubExchange>> {
+        self.deployment_with(
+            rate,
+            self.exchange.clone(),
+            self.token_service.published_working_certificates().to_vec(),
+        )
+    }
+
+    /// Builds the gateway over `exchange`. Credentials are verified against
+    /// `working_certificates`: those of the Token Service that minted them.
+    pub fn deployment_with<X: ExchangeSource>(
+        &self,
+        rate: Option<u32>,
+        exchange: X,
+        working_certificates: Vec<Envelope>,
+    ) -> Arc<Deployment<X>> {
         let registry = self.registry(rate);
         let engine_state = Self::engine(&registry);
         let node = self.pki.node(&engine());
@@ -541,17 +795,14 @@ when {
             Deployment::new(
                 Self::config(),
                 TrustState {
-                    registry,
+                    registry: Arc::new(registry),
                     roots: self.roots.clone(),
-                    working_certificates: self
-                        .token_service
-                        .published_working_certificates()
-                        .to_vec(),
+                    working_certificates,
                 },
                 engine_state,
                 self.replica.clone(),
                 recorder,
-                self.exchange.clone(),
+                exchange,
                 self.clock.clone(),
                 tokio::runtime::Handle::current(),
             )
@@ -566,31 +817,13 @@ when {
 
     /// A root credential for the agent in `pod`, bound to `thumbprint`.
     pub fn credential_for(&mut self, pod_uid: &PodUid, thumbprint: Sha256Digest) -> MintedToken {
-        self.token_service
-            .mint_root(
-                RootMintRequest {
-                    edge_caller: edge(),
-                    client_id: "edge-web".to_owned(),
-                    sub: Subject::Service(spiffe("finance", "scheduler")),
-                    session_started_at: None,
-                    session_ends_at: Some(NOW.plus(Duration::from_secs(7 * 24 * 3_600))),
-                    entry_agent: BackendName::parse(AGENT_NAME).unwrap(),
-                    agent_pod_uid: pod_uid.clone(),
-                    agent_cnf: Confirmation::SvidThumbprint(thumbprint),
-                    target_backend: BackendName::parse(AGENT_NAME).unwrap(),
-                    target_tool: None,
-                    requested_scopes: BTreeSet::from([scope(SELF_SCOPE)]),
-                    requested_hops: Some(2),
-                    requested_tree_ttl: None,
-                    high_assurance: false,
-                    advisory_label: None,
-                    operation_binding: None,
-                },
-                &self.roots,
-                &RevocationSet::new(),
-                NOW,
-            )
-            .unwrap()
+        mint_credential(&mut self.token_service, &self.roots, pod_uid, thumbprint)
+    }
+
+    /// A second Token Service from the same keys and catalog, with a
+    /// working key of its own: the one a test serves over mutual TLS.
+    pub fn another_token_service(&self) -> TokenService {
+        token_service(&self.km, &self.roots, [&self.reviewer_a, &self.reviewer_b])
     }
 
     /// The agent's own credential, as it presents it to the gateway.

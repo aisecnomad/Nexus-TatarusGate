@@ -1,21 +1,199 @@
-//! The Token Service client this increment ships: none.
+//! Gate 7: the token exchange of each call, against the Token Service.
 //!
-//! The processing server asks the Token Service for a credential bound to
-//! the route's backend only after the intent is on the write-ahead log. Until
-//! the Token Service process and its wire client exist (the next increment
-//! of the Release 1a path), the exchange answers that the service is
-//! unavailable, and the pipeline refuses the call with its intent closed as
-//! not sent. Nothing is forwarded on a made-up credential.
+//! The processing server is the forwarding gateway of ADR 0006. A call's
+//! agent presented its delegation token to Envoy, whose audience is the
+//! agent's own resource; gate 2 verified it. At gate 7 the server asks the
+//! Token Service for a token for the route's backend, as that agent, and
+//! sends nothing on until it has one.
+//!
+//! The deployment asks an [`ExchangeSource`] for one port per call.
+//! [`TokenServiceExchange`] gives a [`TokenServicePort`] that asks the Token
+//! Service's exchange endpoint over mutual TLS (`tatarus-token-api`,
+//! ADR 0015) for one token, for the backend and tool the Engine resolved and
+//! the scope the Registry gives that tool, as the agent whose certificate
+//! Envoy forwarded. The Token Service checks that certificate against its
+//! own trust bundle for exactly the agent and pod gate 1 saw, so the server
+//! cannot name an agent it holds no certificate for.
+//!
+//! # Whose key the token is bound to
+//!
+//! The Token Service binds the token (`cnf`) to the certificate its caller
+//! presented: this server's. The backend accepts the token only from a
+//! connection that presents that same certificate, and that connection is
+//! Envoy's. So Envoy's upstream TLS and this server use one SVID, read from
+//! the same files. [`ExchangeSource::sender_key`] is that certificate's
+//! thumbprint as this server presents it now, and the request path refuses a
+//! credential bound to anything else. When the SVID rotates, a call whose
+//! exchange straddles the rotation is refused, not sent with a token the
+//! backend would refuse.
+//!
+//! # What is refused here, before the Token Service is asked
+//!
+//! - A call whose caller forwarded no certificate, or one that names no pod:
+//!   the Token Service holds an agent by its pod (`RMP-029`).
+//! - What [`TokenServicePort`] refuses itself: a call to an agent, which is a
+//!   delegation and needs the agent's own proof; a high-impact call, whose
+//!   exchange needs the request's bytes and the agent's request-bound proof;
+//!   a tool the Registry gives no scope in force.
 
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tatarus_core::{Clock, Sha256Digest, SpiffeId};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
+use tatarus_extproc::{FactsSlot, ForwardedActor, RegistryRoutes, TokenServicePort};
+use tatarus_net::{Address, Client, IdentitySource};
 use tatarus_pep::{Port, PortFailure};
+use tatarus_token_api::TokenServiceClient;
+use tokio::runtime::Handle;
 
-/// A Token Service that is never reachable.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NoExchange;
+use super::TrustState;
+use crate::peer::PresentedPeer;
 
-impl TokenExchangePort for NoExchange {
-    fn exchange(&mut self, _request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
-        Err(PortFailure::Unavailable)
+/// What a call's exchange port is made from.
+#[derive(Clone, Copy)]
+pub struct CallExchange<'a> {
+    /// The trust the call started with: its route, backend and tools are
+    /// read from this Registry and no other.
+    pub trust: &'a Arc<TrustState>,
+    /// Where the call's Engine port leaves the facts of the operation.
+    pub facts: &'a FactsSlot,
+    /// The workload whose certificate Envoy forwarded, if any.
+    pub peer: Option<&'a PresentedPeer>,
+}
+
+/// Where a deployment's calls get their token exchange.
+pub trait ExchangeSource: Send + Sync + 'static {
+    /// The exchange port of one call.
+    type Port: TokenExchangePort + Send + 'static;
+
+    /// The thumbprint of the certificate the exchanged credential must be
+    /// bound to now: the one the backend will see on Envoy's connection.
+    fn sender_key(&self) -> Sha256Digest;
+
+    /// The exchange port for one call.
+    fn port(&self, call: CallExchange<'_>) -> Self::Port;
+}
+
+/// The Token Service's exchange endpoint, for each call.
+pub struct TokenServiceExchange {
+    client: TokenServiceClient,
+    identity: Arc<IdentitySource>,
+    runtime: Handle,
+    deadline: Duration,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for TokenServiceExchange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenServiceExchange")
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenServiceExchange {
+    /// The Token Service at `address`, which must prove `service`, asked as
+    /// `identity` with `deadline` for each call.
+    ///
+    /// The client is made here from `identity`, so the certificate the
+    /// Token Service binds a token to is the one [`ExchangeSource::sender_key`]
+    /// names: no caller can pair a client with another identity's key.
+    /// `runtime` runs the call while the request path's thread waits.
+    #[must_use]
+    pub fn new(
+        identity: Arc<IdentitySource>,
+        address: Address,
+        service: SpiffeId,
+        runtime: Handle,
+        deadline: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let client = TokenServiceClient::new(Client::new(identity.clone()), address, service);
+        Self {
+            client,
+            identity,
+            runtime,
+            deadline,
+            clock,
+        }
+    }
+}
+
+impl ExchangeSource for TokenServiceExchange {
+    type Port = ServicePort;
+
+    fn sender_key(&self) -> Sha256Digest {
+        *self.identity.current().certificate_thumbprint()
+    }
+
+    fn port(&self, call: CallExchange<'_>) -> ServicePort {
+        let Some(peer) = call.peer else {
+            return ServicePort::NoActor;
+        };
+        let Some(pod) = peer.pod_uid() else {
+            return ServicePort::NoActor;
+        };
+        let Ok(actor) =
+            ForwardedActor::new(peer.spiffe_id().clone(), pod.clone(), [peer.leaf_der()])
+        else {
+            return ServicePort::NoActor;
+        };
+        ServicePort::Ask(Box::new(TokenServicePort::new(
+            self.client.clone(),
+            RegistryRoutes::new(call.trust.registry.clone(), self.clock.clone()),
+            self.runtime.clone(),
+            self.deadline,
+            call.facts.clone(),
+            actor,
+        )))
+    }
+}
+
+/// One call's exchange.
+pub enum ServicePort {
+    /// Ask the Token Service.
+    Ask(Box<TokenServicePort<RegistryRoutes>>),
+    /// Envoy forwarded no certificate for the call, or one that names no
+    /// pod or is too large to forward, so there is no agent to exchange
+    /// for. Gate 2 already refuses such a call; this is the port's own
+    /// refusal, so that no exchange is ever asked without an actor.
+    NoActor,
+}
+
+impl fmt::Debug for ServicePort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ask(port) => f.debug_tuple("Ask").field(port).finish(),
+            Self::NoActor => f.write_str("NoActor"),
+        }
+    }
+}
+
+impl TokenExchangePort for ServicePort {
+    fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
+        match self {
+            Self::Ask(port) => {
+                let answer = port.exchange(request);
+                // The request path can say only "unavailable", "deadline" or
+                // "malformed"; the true reason is kept for the operator.
+                if let Some(failure) = port.take_failure() {
+                    tracing::warn!(
+                        trace_id = %request.trace_id,
+                        ?failure,
+                        "the token exchange was refused"
+                    );
+                }
+                answer
+            }
+            Self::NoActor => {
+                tracing::warn!(
+                    trace_id = %request.trace_id,
+                    "no token exchange: no forwarded certificate names the agent's pod"
+                );
+                Err(PortFailure::Malformed)
+            }
+        }
     }
 }

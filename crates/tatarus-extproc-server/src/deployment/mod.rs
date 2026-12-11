@@ -27,7 +27,9 @@
 //!   rules and a policy hold is refused rather than paused.
 //! - Zones: argument zones are derived against an empty literal index, so
 //!   `arg_zones` carries no entries and policies that need one deny.
-//! - Token exchange: see [`NoExchange`].
+//! - Token exchange: a call to a tool on a plain backend that is not
+//!   high-impact is exchanged at the Token Service; every other call is
+//!   refused at gate 7. See [`TokenServiceExchange`].
 
 mod exchange;
 mod limiter;
@@ -39,14 +41,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tatarus_core::{
-    Clock, OperationId, Outcome, ResourceUri, RouteId, Sha256Digest, SpiffeId, TrustDomain,
-    UnixMillis,
+    Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{HmacKey, Secret};
 use tatarus_dispatch_record::{DispatchRecorder, OutcomeRecord};
 use tatarus_engine::DecisionEngine;
-use tatarus_envoy::{ExchangeBinding, TokenExchangePort};
+use tatarus_envoy::ExchangeBinding;
 use tatarus_extproc::{FactsSlot, WalIntentPort};
 use tatarus_inspection::{ArgZoneIndex, WorkloadIsolation};
 use tatarus_mcp::Implementation;
@@ -58,7 +59,7 @@ use tokio::runtime::Handle;
 
 use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
-pub use exchange::NoExchange;
+pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
 pub use response::RouteResponse;
@@ -71,10 +72,6 @@ pub struct DeploymentConfig {
     /// The Token Service's own workload identity, which certifies the
     /// working keys that sign credentials.
     pub token_service: SpiffeId,
-    /// The thumbprint of the certificate Envoy presents to backends. The
-    /// exchanged credential is bound to it, so it must be the certificate
-    /// of the egress listener in front of the route's backend.
-    pub egress_thumbprint: Sha256Digest,
     /// The name of this gateway in `_meta` of forwarded calls.
     pub implementation: Implementation,
     /// How long Envoy may hold a body before it times out the stream; the
@@ -89,8 +86,9 @@ pub struct DeploymentConfig {
 /// The signed state a deployment trusts, replaced as a whole on reload.
 #[derive(Debug)]
 pub struct TrustState {
-    /// The signed Registry.
-    pub registry: Registry,
+    /// The signed Registry. Shared, so that a call's token exchange reads
+    /// the same version as the call's other ports.
+    pub registry: Arc<Registry>,
     /// The trust roots that signed the Registry, the working keys and the
     /// policy bundle.
     pub roots: TrustRoots,
@@ -177,12 +175,12 @@ impl Shared {
 }
 
 /// The gateway of a Release 1a deployment.
-pub struct Deployment<E: TokenExchangePort + Clone + Send + Sync + 'static = NoExchange> {
+pub struct Deployment<X: ExchangeSource> {
     shared: Arc<Shared>,
-    exchange: E,
+    exchange: X,
 }
 
-impl<E: TokenExchangePort + Clone + Send + Sync + 'static> std::fmt::Debug for Deployment<E> {
+impl<X: ExchangeSource> std::fmt::Debug for Deployment<X> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Deployment")
             .field("trust_domain", &self.shared.trust_domain)
@@ -190,7 +188,7 @@ impl<E: TokenExchangePort + Clone + Send + Sync + 'static> std::fmt::Debug for D
     }
 }
 
-impl<E: TokenExchangePort + Clone + Send + Sync + 'static> Deployment<E> {
+impl<X: ExchangeSource> Deployment<X> {
     /// Builds a deployment. `replica` is the revocation replica the
     /// deployment's feed keeps current; `recorder` writes to the
     /// write-ahead log; `runtime` runs the recorder's futures while a call's
@@ -202,7 +200,7 @@ impl<E: TokenExchangePort + Clone + Send + Sync + 'static> Deployment<E> {
         engine: DecisionEngine,
         replica: Arc<Mutex<Replica>>,
         recorder: DispatchRecorder,
-        exchange: E,
+        exchange: X,
         clock: Arc<dyn Clock>,
         runtime: Handle,
     ) -> Result<Self, DeploymentError> {
@@ -301,9 +299,9 @@ impl<E: TokenExchangePort + Clone + Send + Sync + 'static> Deployment<E> {
     }
 }
 
-impl<E: TokenExchangePort + Clone + Send + Sync + 'static> Gateway for Deployment<E> {
+impl<X: ExchangeSource> Gateway for Deployment<X> {
     type Ports = RoutePorts;
-    type Exchange = E;
+    type Exchange = X::Port;
     type Response = RouteResponse;
 
     fn trust_domain(&self) -> &TrustDomain {
@@ -323,10 +321,15 @@ impl<E: TokenExchangePort + Clone + Send + Sync + 'static> Gateway for Deploymen
             .and_then(|entry| trust.registry.backend_by_name(&entry.backend))
             .map(|backend| ExchangeBinding {
                 audience: backend.resource.clone(),
-                sender_cnf_thumbprint: self.shared.config.egress_thumbprint,
+                sender_cnf_thumbprint: self.exchange.sender_key(),
                 hops_left: tatarus_core::limits::delegation::HOPS_CEILING,
             });
         let target = Self::route_target(&trust, route);
+        let exchange = self.exchange.port(CallExchange {
+            trust: &trust,
+            facts: &slot,
+            peer,
+        });
         let (ports, response) = RoutePorts::begin(
             self.shared.clone(),
             trust,
@@ -336,7 +339,7 @@ impl<E: TokenExchangePort + Clone + Send + Sync + 'static> Gateway for Deploymen
         );
         CallParts {
             ports,
-            exchange: self.exchange.clone(),
+            exchange,
             intent: WalIntentPort::new(
                 self.shared.recorder.clone(),
                 self.shared.runtime.clone(),

@@ -20,6 +20,9 @@
 //! the certificate is absent the call has no workload caller, and gate 1
 //! refuses it unless the route takes edge users.
 
+use std::fmt;
+use std::sync::Arc;
+
 use tatarus_core::{PodUid, Sha256Digest, SpiffeId, TrustDomain, UnixMillis};
 use tatarus_pep::Caller;
 use x509_parser::extensions::GeneralName;
@@ -27,11 +30,25 @@ use x509_parser::prelude::FromDer;
 use x509_parser::prelude::X509Certificate;
 
 /// The identity a forwarded certificate carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PresentedPeer {
     spiffe_id: SpiffeId,
     pod_uid: Option<PodUid>,
     thumbprint: Sha256Digest,
+    /// The leaf as Envoy forwarded it. The token exchange forwards it to the
+    /// Token Service, which checks it against its own trust bundle for this
+    /// identity and pod (ADR 0006).
+    leaf: Arc<[u8]>,
+}
+
+impl fmt::Debug for PresentedPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresentedPeer")
+            .field("spiffe_id", &self.spiffe_id)
+            .field("pod_uid", &self.pod_uid)
+            .field("thumbprint", &self.thumbprint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PresentedPeer {
@@ -51,6 +68,12 @@ impl PresentedPeer {
     #[must_use]
     pub const fn thumbprint(&self) -> &Sha256Digest {
         &self.thumbprint
+    }
+
+    /// The leaf's DER, as Envoy forwarded it.
+    #[must_use]
+    pub fn leaf_der(&self) -> &[u8] {
+        &self.leaf
     }
 
     /// The caller gate 1 sees.
@@ -181,6 +204,7 @@ pub fn read_leaf_der(
         spiffe_id,
         pod_uid,
         thumbprint: tatarus_crypto::sha256(der),
+        leaf: Arc::from(der),
     })
 }
 
