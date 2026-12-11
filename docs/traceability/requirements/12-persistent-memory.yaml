@@ -141,18 +141,14 @@ issues:
       whether an inventory is complete.
   - id: "MEM-Q12"
     description: >-
-      A curated entry may be written "by a promotion that a person approved", and team curated
-      memory needs a promotion approved by a member of the owning group. The section does not say
-      who may approve a promotion into personal curated memory, whether a promotion uses the
-      signed approval flow (approval ticket, Approval Verifier and independent notice) or a
-      lighter one, or which zone a promoted entry takes. Line 1160 says a memory entry takes the
-      least trusted zone its tree had taken in when it wrote, so content promoted from a tainted
-      tree would be Zone 3 inside a partition whose reads do not taint.
+      For personal scratchpad-to-curated promotion the product owner selected the owning
+      user and an approval bound to the exact entry (coordination issue 1, comment
+      7589189118), then selected the signed Approval Verifier flow and Zone 2 for the
+      exact owner-reviewed bytes (comment 7591887592).
     spec_lines: [1519, 1521]
     impact: >-
-      The promotion workflow, the approver check for personal memory and the label of a promoted
-      entry cannot be implemented, and it is undecided whether a promotion is a route by which
-      Zone 3 text becomes able to instruct.
+      MEM-045 specifies the commit check for personal promotion. The separate team
+      promotion rules and the trust checks on subsequent reads still apply.
   - id: "MEM-Q13"
     description: >-
       A personal entry that "a different principal" wrote is Zone 3 to its reader. "Principal" is
@@ -1106,7 +1102,12 @@ requirements:
     title: "A curated entry is written only by an untainted tree or by a promotion a person approved"
     statement: >-
       An entry enters the curated partition in only two ways: it is written by a delegation tree
-      that is not tainted, or it is promoted and a person approved the promotion.
+      that is not tainted, or it is promoted and a person approved the promotion. For personal
+      scratchpad-to-curated promotion the owning user signs through the Approval Verifier
+      and the Token Service verifies the assertion under ADR 0012. At commit the guard
+      checks that the verified approval binds the promotion action, tenant, owner subject,
+      entry, revision and exact reviewed bytes. Only those bytes may enter personal
+      curated memory as Zone 2. Scratchpad content remains Zone 3.
     spec_ref: "Persistent memory > Partitions > Curated memory stays clean"
     spec_lines: [1519, 1519]
     kind: invariant
@@ -1117,8 +1118,18 @@ requirements:
       Audit every entry in a curated partition after a mixed workload: each has provenance showing
       either an untainted writing tree or an approved promotion with its approver. A write from a
       tainted tree and a promotion with no approval both fail to produce a curated entry.
+      Have the owner sign for a personal entry through the Approval Verifier. Promote it
+      through the guard. With a store granted Zone 2 and all read checks satisfied, read
+      the curated entry as the owner and verify its bytes equal the reviewed bytes and its
+      zone is 2. Read an unpromoted scratchpad entry and verify Zone 3. Exercise each
+      refusal with a fresh request, changing one condition at a time. Try an unsigned
+      approval, an invalid signature, another action, another user (including an
+      administrator), the same subject in a different tenant, a different entry with
+      identical content, a superseded revision with identical bytes, and content changed
+      after approval.
+      Each denial leaves the curated destination unchanged.
     security_critical: true
-    notes: "Who approves a promotion into personal curated memory is not stated; see MEM-Q12."
+    notes: "MEM-Q12 records the personal promotion decision. The read path still enforces the store grant, provenance, screening and reader checks."
   - id: "MEM-046"
     title: "Reading a curated entry does not taint a new session"
     statement: >-
@@ -1185,7 +1196,7 @@ requirements:
       memory by its members do not return it. After the promotion is approved the same read
       returns it.
     security_critical: true
-    notes: "The approval mechanism used for a promotion is not named; see MEM-Q12."
+    notes: "The team promotion ceremony is unspecified. MEM-Q12 decides personal promotion only."
   - id: "MEM-050"
     title: "A promotion into team curated memory is approved by a member of the owning group"
     statement: >-
