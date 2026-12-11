@@ -74,8 +74,13 @@ impl WatchList {
     }
 
     /// Registers a normalized term by its opaque compliance identifier.
-    /// Returns false for a term that normalizes to empty.
+    /// Returns false without replacing the previous term when the input exceeds
+    /// [`MAX_NORMALIZE_BYTES`] or normalizes to empty. Never enroll a prefix.
+    #[must_use]
     pub fn add(&mut self, entry_id: Sha256Digest, term: &str) -> bool {
+        if term.len() > MAX_NORMALIZE_BYTES {
+            return false;
+        }
         let normalized = normalize_for_screening(term).text;
         if normalized.trim().is_empty() {
             return false;
@@ -143,6 +148,34 @@ mod tests {
     use tatarus_core::{ManualClock, Sha256Digest, UnixMillis};
 
     use super::{MAX_NORMALIZE_BYTES, SurveillanceError, WatchList};
+
+    #[test]
+    fn rejected_term_keeps_the_complete_prior_rule() {
+        let now = UnixMillis::from_secs(1);
+        let clock = ManualClock::new(now);
+        let mut list = WatchList::new(now, Duration::from_secs(10));
+        let rule = Sha256Digest::from_bytes([1; 32]);
+        let copy = Sha256Digest::from_bytes([2; 32]);
+        let original = "complete term";
+        let at_limit = original.to_owned() + &" ".repeat(MAX_NORMALIZE_BYTES - original.len());
+        assert!(list.add(rule, &at_limit));
+
+        // The final two-byte character straddles the normalization boundary.
+        // Accepting a prefix would silently replace the enrolled rule.
+        let prefix = "prefix";
+        let replacement =
+            prefix.to_owned() + &" ".repeat(MAX_NORMALIZE_BYTES - prefix.len() - 1) + "é";
+        assert_eq!(replacement.len(), MAX_NORMALIZE_BYTES + 1);
+        assert!(!list.add(rule, &replacement));
+        assert!(!list.add(rule, "  "));
+        assert!(list.match_copy(&clock, copy, prefix).unwrap().is_empty());
+        let hits = list.match_copy(&clock, copy, original).unwrap();
+        let [hit] = hits.as_slice() else {
+            panic!("expected one alert for the retained rule");
+        };
+        assert_eq!(hit.entry_id, rule);
+        assert_eq!(hit.copy_id, copy);
+    }
 
     #[test]
     fn oversized_copy_is_not_reported_as_screened() {

@@ -20,7 +20,7 @@ use tatarus_crypto::{
     HmacKey, Secret, SignatureAlgorithm, Signer, SigningKey, aead::SealingKey, dsse, sha256,
 };
 use tatarus_devpki::DevCa;
-use tatarus_inspection::WatchList;
+use tatarus_inspection::{MAX_NORMALIZE_BYTES, SurveillanceError, WatchList};
 use tatarus_net::{
     ExpectedServer, IdentitySource, PeerIdentity, ServerTlsPolicy, WorkloadIdentity, client_config,
     server_config,
@@ -245,7 +245,14 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
 
     let clock = ManualClock::new(now);
     let mut watcher = WatchList::new(now, TTL);
-    watcher.add(sha256(b"opaque watch entry"), "cedar-account");
+    let rule = sha256(b"opaque watch entry");
+    assert!(watcher.add(rule, "cedar-account"));
+    let oversized = "x".repeat(MAX_NORMALIZE_BYTES + 1);
+    assert!(!watcher.add(rule, &oversized));
+    assert!(matches!(
+        watcher.match_copy(&clock, sha256(b"oversized"), &oversized),
+        Err(SurveillanceError::CopyTooLarge)
+    ));
     let subject = sha256(b"fixture subject one");
     let unrelated = sha256(b"fixture subject two");
     let events = |copy, subject| {
