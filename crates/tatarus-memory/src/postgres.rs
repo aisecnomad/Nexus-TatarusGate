@@ -11,19 +11,25 @@ use tatarus_net::{ExpectedServer, IdentitySource, PeerIdentity, WorkloadIdentity
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_postgres::{Client, Config, NoTls, config::SslMode};
+use tokio_postgres::{Client, Config, NoTls, Row, config::SslMode};
 use zeroize::Zeroizing;
 
 use crate::{
-    EntryKey, Insert, MAX_ENTRY_BYTES, Partition, PartitionTrust, Provenance, Record, Store,
-    Unavailable,
+    EntryKey, Insert, MAX_ENTRY_BYTES, Partition, PartitionTrust, PromotionCommit, Provenance,
+    Record, Store, Unavailable,
 };
 
 /// Migration for the dedicated memory database. Apply it as the migration
 /// owner, then grant a separate service role `USAGE` on the schema and `SELECT`
-/// and `INSERT` on the table. A separate erasure role may replace a record's
+/// on the entry and tombstone tables and `EXECUTE` on `tatarus_memory.put`.
+/// Grant `EXECUTE` on `tatarus_memory.promote` to the authorized promotion service.
+/// A separate erasure role may replace a record's
 /// ciphertext with NULL to retain its tombstone.
-pub const POSTGRES_SCHEMA: &str = include_str!("../sql/memory.sql");
+pub const POSTGRES_SCHEMA: &str = concat!(
+    include_str!("../sql/memory.sql"),
+    include_str!("../sql/erasure.sql"),
+    include_str!("../sql/promotion.sql")
+);
 
 const MAX_SEALED_BYTES: usize = 212_992;
 const DEADLINE: Duration = Duration::from_millis(250);
@@ -78,6 +84,7 @@ impl<K: MemoryKeys> PostgresStore<K> {
         const CHECK: &str = "SELECT current_database() = $1::text
             AND NOT pg_catalog.pg_is_in_recovery()
             AND current_setting('transaction_read_only') = 'off'
+            AND current_setting('default_transaction_isolation') = 'read committed'
             AND current_setting('fsync') = 'on'
             AND current_setting('synchronous_commit') = 'on'
             AND ssl AND version = 'TLSv1.3' AND client_dn IS NOT NULL
@@ -85,8 +92,14 @@ impl<K: MemoryKeys> PostgresStore<K> {
             AND has_schema_privilege(current_user, 'tatarus_memory', 'USAGE')
             AND NOT has_schema_privilege(current_user, 'tatarus_memory', 'CREATE')
             AND has_table_privilege(current_user, 'tatarus_memory.entry', 'SELECT')
-            AND has_table_privilege(current_user, 'tatarus_memory.entry', 'INSERT')
-            AND NOT has_table_privilege(current_user, 'tatarus_memory.entry', 'DELETE,TRUNCATE,TRIGGER')
+            AND has_table_privilege(current_user, 'tatarus_memory.tombstone', 'SELECT')
+            AND has_function_privilege(current_user, 'tatarus_memory.put(bytea,bytea,text,bytea)', 'EXECUTE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.entry', 'INSERT,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE')
+            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,boolean)', 'EXECUTE')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.entry', 'UPDATE,REFERENCES')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";
@@ -164,20 +177,32 @@ impl<K> Drop for PostgresStore<K> {
     }
 }
 
-impl<K: MemoryKeys> Store for PostgresStore<K> {
-    async fn get(&self, key: &EntryKey) -> Result<Option<Record>, Unavailable> {
-        let before = self.session_time()?;
-        let digest = entry_address(key)?;
+impl<K: MemoryKeys> PostgresStore<K> {
+    async fn get_row(
+        &self,
+        digest: &Sha256Digest,
+        partition: &Sha256Digest,
+    ) -> Result<Option<Row>, Unavailable> {
         let digest_bytes: &[u8] = digest.as_bytes();
-        let record = database_call(self.client.query_opt(
-            "SELECT key_id, ciphertext FROM tatarus_memory.entry WHERE address = $1",
-            &[&digest_bytes],
+        let partition_bytes: &[u8] = partition.as_bytes();
+        database_call(self.client.query_opt(
+            "SELECT e.key_id, e.ciphertext, e.promoted_from_partition, e.promoted_from_entry
+             FROM tatarus_memory.entry AS e WHERE e.address = $1 AND e.partition_address = $2
+             AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone AS t
+                 WHERE (t.partition_address = $2 AND t.entry_address IN ($1, '\\x'::bytea))
+                    OR (t.partition_address = e.promoted_from_partition
+                        AND t.entry_address IN (e.promoted_from_entry, '\\x'::bytea)))",
+            &[&digest_bytes, &partition_bytes],
         ))
-        .await?;
-        if self.session_time()? < before {
-            return Err(Unavailable);
-        }
-        let Some(row) = record else { return Ok(None) };
+        .await
+    }
+
+    fn open_row(
+        &self,
+        key: &EntryKey,
+        digest: &Sha256Digest,
+        row: &Row,
+    ) -> Result<Option<Record>, Unavailable> {
         let Some(ciphertext) = row
             .try_get::<_, Option<&[u8]>>(1)
             .map_err(|_| Unavailable)?
@@ -189,29 +214,125 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         };
         let zone = partition_zone(&key.partition);
         let protector = self.keys.by_id(&key.partition, zone, &version)?;
-        Ok(open_record(protector, &version, key, &digest, ciphertext))
+        let Some(record) = open_record(protector, &version, key, digest, ciphertext) else {
+            return Ok(None);
+        };
+        let lineage_partition: Option<&[u8]> = row.try_get(2).map_err(|_| Unavailable)?;
+        let lineage_entry: Option<&[u8]> = row.try_get(3).map_err(|_| Unavailable)?;
+        if let Some(promotion) = &record.provenance.promotion {
+            let original_partition = partition_address(&promotion.source.partition)?;
+            let original_address = entry_address(&promotion.source)?;
+            if lineage_partition != Some(original_partition.as_bytes().as_slice())
+                || lineage_entry != Some(original_address.as_bytes().as_slice())
+            {
+                return Ok(None);
+            }
+        } else if lineage_partition.is_some() || lineage_entry.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    async fn insertion_result(
+        &self,
+        key: &EntryKey,
+        written: Row,
+        before: UnixMillis,
+    ) -> Result<Insert, Unavailable> {
+        if self.session_time()? < before {
+            return Err(Unavailable);
+        }
+        match written.try_get::<_, i32>(0).map_err(|_| Unavailable)? {
+            1 => return Ok(Insert::Written),
+            0 => {}
+            _ => return Err(Unavailable),
+        }
+        let stored = self.get(key).await?.ok_or(Unavailable)?;
+        Ok(Insert::Existing(Box::new(stored.provenance)))
+    }
+}
+
+impl<K: MemoryKeys> Store for PostgresStore<K> {
+    async fn get(&self, key: &EntryKey) -> Result<Option<Record>, Unavailable> {
+        let before = self.session_time()?;
+        let digest = entry_address(key)?;
+        let partition = partition_address(&key.partition)?;
+        let row = self.get_row(&digest, &partition).await?;
+        if self.session_time()? < before {
+            return Err(Unavailable);
+        }
+        row.as_ref()
+            .map_or(Ok(None), |row| self.open_row(key, &digest, row))
     }
 
     async fn insert(&self, record: &Record) -> Result<Insert, Unavailable> {
         let before = self.session_time()?;
+        if record.provenance.promotion.is_some() {
+            return Err(Unavailable);
+        }
         let key = &record.provenance.key;
         let digest = entry_address(key)?;
+        let partition = partition_address(&key.partition)?;
         let zone = partition_zone(&key.partition);
         let (version, protector) = self.keys.active(&key.partition, zone)?;
         let sealed = seal_record(protector, &version, &digest, record)?;
         let digest_bytes: &[u8] = digest.as_bytes();
-        let written = database_call(self.client.execute(
-            "INSERT INTO tatarus_memory.entry (address, key_id, ciphertext) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-            &[&digest_bytes, &version.as_str(), &sealed],
-        )).await?;
-        if self.session_time()? < before {
+        let partition_bytes: &[u8] = partition.as_bytes();
+        let written = database_call(self.client.query_one(
+            "SELECT tatarus_memory.put($1, $2, $3, $4)",
+            &[&digest_bytes, &partition_bytes, &version.as_str(), &sealed],
+        ))
+        .await?;
+        self.insertion_result(key, written, before).await
+    }
+
+    async fn promote(&self, commit: PromotionCommit<'_>) -> Result<Insert, Unavailable> {
+        let before = self.session_time()?;
+        let source = commit.source();
+        let destination = commit.destination();
+        let proof = destination
+            .provenance
+            .promotion
+            .as_ref()
+            .ok_or(Unavailable)?;
+        let source_address = entry_address(&source.key)?;
+        let source_partition = partition_address(&source.key.partition)?;
+        let row = self
+            .get_row(&source_address, &source_partition)
+            .await?
+            .ok_or(Unavailable)?;
+        let previous = self
+            .open_row(&source.key, &source_address, &row)?
+            .ok_or(Unavailable)?;
+        if previous.provenance != *source || previous.text != destination.text {
             return Err(Unavailable);
         }
-        if written == 1 {
-            return Ok(Insert::Written);
-        }
-        let stored = self.get(key).await?.ok_or(Unavailable)?;
-        Ok(Insert::Existing(Box::new(stored.provenance)))
+        let source_key: &str = row.try_get(0).map_err(|_| Unavailable)?;
+        let source_ciphertext: &[u8] = row.try_get(1).map_err(|_| Unavailable)?;
+        let key = &destination.provenance.key;
+        let address = entry_address(key)?;
+        let partition = partition_address(&key.partition)?;
+        let zone = partition_zone(&key.partition);
+        let (version, protector) = self.keys.active(&key.partition, zone)?;
+        let sealed = seal_record(protector, &version, &address, destination)?;
+        let written = database_call(self.client.query_one(
+            "SELECT tatarus_memory.promote($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            &[
+                &key.partition.tenant.as_str(),
+                &proof.approver.as_str(),
+                &source_partition.as_bytes().as_slice(),
+                &source_address.as_bytes().as_slice(),
+                &source_key,
+                &source_ciphertext,
+                &partition.as_bytes().as_slice(),
+                &address.as_bytes().as_slice(),
+                &version.as_str(),
+                &sealed,
+                &commit.valid_until().as_millis(),
+            ],
+        ))
+        .await?;
+        self.insertion_result(key, written, before).await
     }
 }
 
@@ -228,7 +349,12 @@ struct OpenedEntry {
     text: String,
 }
 
-fn entry_address(key: &EntryKey) -> Result<Sha256Digest, Unavailable> {
+pub(crate) fn entry_address(key: &EntryKey) -> Result<Sha256Digest, Unavailable> {
+    let encoded = canonical_bytes_of(key).map_err(|_| Unavailable)?;
+    Ok(sha256(&encoded))
+}
+
+pub(crate) fn partition_address(key: &Partition) -> Result<Sha256Digest, Unavailable> {
     let encoded = canonical_bytes_of(key).map_err(|_| Unavailable)?;
     Ok(sha256(&encoded))
 }

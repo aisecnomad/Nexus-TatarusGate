@@ -12,13 +12,42 @@ partition rejects tainted writes and direct team writes. Scratchpad entries expi
 after seven days. When the shipped screening code detects sensitive data, this
 path refuses the write until an authorized redaction step can supply safe text.
 
+The personal promotion guard accepts a signed Approval Verifier ticket from the
+owning user. The route must recompute the approval subject from live policy and
+the exact source bytes, source revision and destination. Use
+`PromotionBinding::for_record` for the arguments and the commit-time digest of
+the owner's canonical JSON preview with its single `text` field. The caller needs
+permission to read the scratchpad source and write the curated destination in
+the same tenant, processing domain and store. Each promotion re-screens the
+approved bytes. The curated copy is Zone 2 and records the source revision and
+the signed approval commitment. Reading the original scratchpad still taints the
+caller. Promotion leaves that source intact and never extends its retention.
+
 `PostgresStore::connect` opens direct TLS to a pinned PostgreSQL 17+ SPIFFE
-identity. Apply `sql/memory.sql` to the dedicated database through a migration
-role. Grant the certificate-mapped service role `USAGE` on the schema and only
-`SELECT` and `INSERT` on `tatarus_memory.entry`. Supply a `MemoryKeys` adapter
-backed by the tenant's key manager. The encrypted record authenticates its
-store key and key version. A separately authorized erasure process can set its
-ciphertext to `NULL` and preserve the entry address as a tombstone.
+identity. Apply `sql/memory.sql`, `sql/erasure.sql` and `sql/promotion.sql` in that
+order to the dedicated database through a migration role. Apply only the last
+migration to an existing database with erasure installed. Budget for its table
+lock when scheduling the migration. Grant the writer `USAGE` on the schema,
+`SELECT` on `entry` and `tombstone`, and `EXECUTE` on `tatarus_memory.put`.
+Grant `EXECUTE` on `tatarus_memory.promote` only to the identity serving the
+signed promotion route. Release that route after all readers and erasers
+understand promotion lineage. For rollback, disable the promotion route and
+retain the upgraded reader and eraser while any promoted copies are present.
+Supply a `MemoryKeys` adapter backed by the tenant's key manager. The encrypted
+record authenticates its store key and key version.
+
+The native erasure journal records the operator-authorized plan and partition
+tombstones before it deletes bytes. A scratchpad tombstone immediately hides
+its promoted copies. Erasure deletes and reads back both the original and its
+copies within the native store.
+The legal-hold role uses `tatarus_memory.set_legal_hold`. It shares a subject lock
+with the eraser, so a hold committed first suspends the deletion. The dedicated
+mTLS erasure role needs `USAGE` on the schema, `SELECT` on `entry`, `erasure`
+and `legal_hold`, `INSERT` on `erasure` and `tombstone`, and column-level
+`UPDATE` on `entry.ciphertext` and `erasure.completed`. Grant `EXECUTE` on
+`lock_subject` and `lock_partition` to that role. Completion reads storage
+directly and retains the tombstones. Multi-provider deletion, key destruction
+and restoration from an independent tombstone record still require qualification.
 
 The acceptance test uses a disposable PostgreSQL instance, a development CA,
 and loopback TLS. Put the PostgreSQL 17+ `initdb`, `pg_ctl` and `psql` binaries on
@@ -30,5 +59,5 @@ cargo test --locked -p tatarus-memory --test postgres -- --ignored
 ```
 
 Phase 4 qualification still requires gateway and framework integration,
-authoritative taint through commit, reviewed promotion, and provenance for
-managed providers that rewrite stored records.
+authoritative taint through commit, team promotion, and provenance for managed
+providers that rewrite stored records.
