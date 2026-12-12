@@ -31,8 +31,10 @@ commit a backend transaction.
    **before acknowledging upstream**. The log syncs before the local
    `audit-head` commit. File locks protect one filesystem only. Restoring both
    volumes together can hide progress newer than the external witness.
-   Countersign retries can preserve progress on healthy replicas when another
-   replica rejects the retry. Check the head even after a refusal.
+   When the Key Manager returns, call `countersign_pending_checkpoints`.
+   It commits at most 64 checkpoints per batch on each replica. A refusal
+   on one replica allows the others to continue. Check the head even after
+   a refusal.
 
 ## Recover and verify
 
@@ -43,6 +45,12 @@ history without re-signing it. A lost acknowledgement can leave a newer
 committed head. Compare the original receipt and chain link against the
 verified ledger before retrying. A repeated sequence is refused. Never
 repeat a backend effect to repair evidence.
+
+If a countersignature retry stops partway through, reopen with the last
+independent witness, retain the recovered head and retry outstanding work.
+Recovery preserves the exact signatures from each committed batch. The
+reader accepts earlier whole-ledger retries. After a batched retry, use
+a reader that understands the recorded checkpoint ranges.
 
 Stop serving on storage or authentication failure. Never fall back to
 `create`. For `Tail`, preserve both files for investigation and independently
@@ -63,6 +71,14 @@ before promoting a replacement. A full union detects disappearance of a
 previously seen verified statement. It cannot establish per-replica order
 or reveal a statement withheld by every replica before the first scan.
 
-Run `cargo test --locked -p tatarus-audit-ledger --test journal --test reconciliation`
+`UnionReader` checks every writer certificate at one trusted verification
+time. An expired certificate or retired grant can remove a previously
+verified statement from the verified union even when no bytes were lost.
+This also raises `ReplicaRegression`. Plan an independently verified archive
+and migration before the oldest writer certificate expires. Preserve the
+last accepted witness and investigate the rejected records. Never backdate
+a live scan or reset the journal to clear the alert.
+
+Run `cargo test --locked -p tatarus-audit-ledger --lib --test journal --test reconciliation`
 for local recovery and three loopback mTLS WAL servers. Exercise storage
 failure domains, external fencing and custody separately before production.

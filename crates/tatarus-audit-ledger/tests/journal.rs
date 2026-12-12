@@ -383,6 +383,106 @@ fn wrong_signing_root_on_retry_never_commits_an_unverifiable_checkpoint() {
 }
 
 #[test]
+fn interrupted_countersigning_recovers_the_committed_batch_and_retries_only_the_rest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tatarus_core::{KeyCustody, SpiffeId};
+    use tatarus_crypto::{DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass};
+
+    // Return an unrelated signature on the first call of the second batch.
+    struct Interrupted<'a> {
+        manager: &'a dyn KeyManager,
+        calls: AtomicUsize,
+    }
+    impl KeyManager for Interrupted<'_> {
+        fn custody(&self) -> KeyCustody {
+            self.manager.custody()
+        }
+        fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+            self.manager.root_public_key(class)
+        }
+        fn sign_with_root(
+            &self,
+            class: RootKeyClass,
+            caller: &SpiffeId,
+            message: &[u8],
+        ) -> Result<Vec<u8>, KeyManagerError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 64 {
+                return self.manager.sign_with_root(class, caller, b"unrelated");
+            }
+            self.manager.sign_with_root(class, caller, message)
+        }
+        fn derive(
+            &self,
+            master: DerivationMaster,
+            caller: &SpiffeId,
+            info: &[&[u8]],
+        ) -> Result<Secret<32>, KeyManagerError> {
+            self.manager.derive(master, caller, info)
+        }
+    }
+
+    let f = Fixture::new();
+    let (node, key, enrolled) = f.world.enrol_node("pilot", T0);
+    let mut journal = DurableAuditLedger::create(f.config()).unwrap();
+    journal.register_node_chain(enrolled.chain, T0).unwrap();
+    let receipt = first(&key);
+    journal.append_receipt(receipt.clone(), T0).unwrap();
+    f.world.km.set_unavailable(true);
+    for seq in 1..=65 {
+        journal
+            .submit_checkpoint(checkpoint(&key, seq, &receipt), &f.world.km, at(2))
+            .unwrap();
+    }
+    let floor = journal.head().unwrap();
+    f.world.km.set_unavailable(false);
+    let interrupted = Interrupted {
+        manager: &f.world.km,
+        calls: AtomicUsize::new(0),
+    };
+    assert!(
+        journal
+            .countersign_pending_checkpoints(&interrupted, at(3))
+            .is_err()
+    );
+    assert!(matches!(journal.ledger(), Err(Error::Unavailable)));
+    drop(journal);
+
+    let mut journal = DurableAuditLedger::open(f.config(), floor).unwrap();
+    let records = journal.ledger().unwrap().checkpoints(&node);
+    assert_eq!(records.len(), 65);
+    assert!(records[..64].iter().all(|cp| matches!(
+        cp.status,
+        CheckpointStatus::Countersigned { countersigned_at, .. } if countersigned_at == at(3)
+    )));
+    assert_eq!(
+        records[64].status,
+        CheckpointStatus::PendingCountersignature
+    );
+    assert_eq!(
+        journal
+            .countersign_pending_checkpoints(&f.world.km, at(4))
+            .unwrap(),
+        1
+    );
+    let finished = journal.head().unwrap();
+    drop(journal);
+
+    f.world.km.set_unavailable(true);
+    let mut journal = DurableAuditLedger::open(f.config(), finished).unwrap();
+    assert!(matches!(
+        journal.ledger().unwrap().checkpoints(&node)[64].status,
+        CheckpointStatus::Countersigned { countersigned_at, .. } if countersigned_at == at(4)
+    ));
+    assert_eq!(
+        journal
+            .countersign_pending_checkpoints(&f.world.km, at(5))
+            .unwrap(),
+        0
+    );
+    assert_eq!(journal.head().unwrap(), finished);
+}
+
+#[test]
 fn redundant_registration_and_oversized_spool_keep_the_head_and_writer_usable() {
     let f = Fixture::new();
     let mut same = f.config();

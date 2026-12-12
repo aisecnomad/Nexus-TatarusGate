@@ -1891,7 +1891,7 @@ impl AuditLedger {
         key_manager: &dyn KeyManager,
         as_of: UnixMillis,
     ) -> Result<usize, LedgerError> {
-        self.retry_with(as_of, |id, _, input| {
+        self.retry_with(as_of, None, |id, _, input| {
             try_countersign(id, key_manager, input)
         })
     }
@@ -1899,6 +1899,7 @@ impl AuditLedger {
     fn retry_with(
         &mut self,
         as_of: UnixMillis,
+        batch: Option<(&NodeInstanceId, std::ops::Range<usize>)>,
         mut sign: impl FnMut(
             &SpiffeId,
             &CheckpointPayload,
@@ -1907,9 +1908,20 @@ impl AuditLedger {
     ) -> Result<usize, LedgerError> {
         let mut count: usize = 0;
         let mut first_error: Option<LedgerError> = None;
-        for state in self.nodes.values_mut() {
-            let mut previous = None;
-            for cp in &mut state.checkpoints {
+        let (nodes, bounds) = match batch {
+            Some((id, range)) => (self.nodes.range_mut::<NodeInstanceId, _>(id..=id), range),
+            None => (self.nodes.range_mut::<NodeInstanceId, _>(..), 0..usize::MAX),
+        };
+        for (_, state) in nodes {
+            // A resumed batch still checks the first prefix against its predecessor.
+            // Active checkpoints stay sorted but can have holes after quarantine.
+            let mut remaining = state.checkpoints.iter_mut();
+            let mut previous = bounds
+                .start
+                .checked_sub(1)
+                .and_then(|index| remaining.nth(index))
+                .map(|cp| &cp.payload);
+            for cp in remaining.take(bounds.len()) {
                 if cp.status == CheckpointStatus::PendingReceiptVerification {
                     if cp.payload.tree_size > state.merkle.len() {
                         // Checkpoint sizes are nondecreasing on each replica.

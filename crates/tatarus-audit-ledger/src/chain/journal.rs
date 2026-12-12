@@ -94,6 +94,10 @@ pub enum AuditStorageError {
 
 use AuditStorageError as Error;
 
+// A verified reply has at most one 64 KiB payload plus base64 and DSSE metadata.
+// Leave room within the 8 MiB frame even at that limit.
+const RETRY_BATCH: usize = 64;
+
 // These entries are private to the storage boundary. Callers cannot supply pre-verified
 // statements, a replay clock, a saved signer response or a replacement ledger.
 #[derive(Serialize, Deserialize)]
@@ -105,6 +109,10 @@ enum Event {
     Checkpoint(SignedCheckpoint, UnixMillis, CheckpointStatus),
     Retry {
         at: UnixMillis,
+        // Legacy records visited every replica in one pass. New records name the
+        // exact range of active checkpoints at this position in the event stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch: Option<(NodeInstanceId, std::ops::Range<usize>)>,
         replies: Vec<Option<CheckpointStatus>>,
         partial: bool,
     },
@@ -328,7 +336,8 @@ impl<'a> DurableAuditLedger<'a> {
         Ok(result)
     }
 
-    /// Retry deferred signatures. Preserve the original signer replies for replay.
+    /// Retry deferred signatures in bounded, independently committed batches.
+    /// Preserve the original signer replies for replay.
     ///
     /// # Errors
     /// A rejected replica does not discard other replicas' progress. Read back the head
@@ -339,34 +348,58 @@ impl<'a> DurableAuditLedger<'a> {
         at: UnixMillis,
     ) -> Result<usize, Error> {
         self.ready()?;
-        self.unavailable = true;
-        let mut replies = Vec::new();
-        let mut changed = Vec::new();
-        let result = self.ledger.retry_with(at, |id, payload, input| {
-            let attempt = try_countersign(id, manager, input);
-            if matches!(attempt, Ok(CheckpointStatus::Countersigned { .. })) {
-                changed.push((payload.instance_id(), payload.checkpoint_seq));
+        let replicas: Vec<_> = self
+            .ledger
+            .nodes
+            .iter()
+            .map(|(id, state)| (id.clone(), state.checkpoints.len()))
+            .collect();
+        let mut count = 0usize;
+        let mut first_error = None;
+        for (instance, len) in replicas {
+            for start in (0..len).step_by(RETRY_BATCH) {
+                let end = start.saturating_add(RETRY_BATCH).min(len);
+                self.unavailable = true;
+                let mut replies = Vec::new();
+                let mut changed = Vec::new();
+                let result = self.ledger.retry_with(
+                    at,
+                    Some((&instance, start..end)),
+                    |id, payload, input| {
+                        let attempt = try_countersign(id, manager, input);
+                        if matches!(attempt, Ok(CheckpointStatus::Countersigned { .. })) {
+                            changed.push(payload.checkpoint_seq);
+                        }
+                        replies.push(attempt.as_ref().ok().cloned());
+                        attempt
+                    },
+                );
+                for seq in changed {
+                    self.ledger
+                        .verify_stored_checkpoint(&instance, seq, self.roots)?;
+                }
+                // Prefix verification can advance a checkpoint before the clock
+                // check refuses the signer. Persist that even without replies.
+                if !replies.is_empty() || result.is_err() {
+                    self.commit(Event::Retry {
+                        at,
+                        batch: Some((instance.clone(), start..end)),
+                        replies,
+                        partial: result.is_err(),
+                    })?;
+                }
+                match result {
+                    Ok(done) => count = count.saturating_add(done),
+                    Err(err) => {
+                        // Stop only this replica. Other replicas can still advance.
+                        first_error.get_or_insert(err);
+                        break;
+                    }
+                }
             }
-            // A refused signer stops this replica only. Replay advances the same
-            // independent replicas even when the overall call returned an error.
-            replies.push(attempt.as_ref().ok().cloned());
-            attempt
-        });
-        for (instance, seq) in changed {
-            self.ledger
-                .verify_stored_checkpoint(&instance, seq, self.roots)?;
-        }
-        // Prefix verification can advance a checkpoint before a clock check
-        // refuses to call the signer. Replay that transition even without replies.
-        if !replies.is_empty() || result.is_err() {
-            self.commit(Event::Retry {
-                at,
-                replies,
-                partial: result.is_err(),
-            })?;
         }
         self.unavailable = false;
-        result.map_err(Error::from)
+        first_error.map_or(Ok(count), |err| Err(Error::Rejected(err)))
     }
 
     /// Set aside stalled checkpoints under an independently authorized operator order.
@@ -497,12 +530,23 @@ impl Event {
             }
             Self::Retry {
                 at,
+                batch,
                 replies,
                 partial,
             } => {
+                if let Some((instance, range)) = &batch
+                    && (range.is_empty()
+                        || ledger
+                            .nodes
+                            .get(instance)
+                            .is_none_or(|state| range.end > state.checkpoints.len()))
+                {
+                    return Err(Error::Mismatch);
+                }
+                let scope = batch.as_ref().map(|(id, bounds)| (id, bounds.clone()));
                 let mut replies = replies.into_iter();
                 let mut missing = false;
-                let result = ledger.retry_with(at, |_, _, _| {
+                let result = ledger.retry_with(at, scope, |_, _, _| {
                     let Some(reply) = replies.next() else {
                         missing = true;
                         return Err(missing_signature());
@@ -534,4 +578,13 @@ impl Event {
         }
         Ok(())
     }
+}
+
+#[test]
+fn legacy_retry_frame_keeps_its_full_replica_scope() {
+    let original =
+        br#"{"Retry":{"at":123,"replies":["pending_countersignature",null],"partial":true}}"#;
+    let event: Event = serde_json::from_slice(original).unwrap();
+    assert!(matches!(event, Event::Retry { batch: None, .. }));
+    assert_eq!(storage::encode(&event).unwrap().as_slice(), original);
 }
