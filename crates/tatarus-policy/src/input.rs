@@ -215,6 +215,28 @@ impl DecisionInput {
     /// or an integer beyond 2^53 - 1 in magnitude, which canonical JSON
     /// refuses so that no two parsers can read it differently.
     pub(crate) fn digest(&self) -> Result<Sha256Digest, NotCanonical> {
+        Ok(tatarus_crypto::sha256(&self.canonical_bytes()?))
+    }
+
+    /// The decision input as one document: the RFC 8785 canonical JSON of
+    /// every fact that policy may read, in the layout named by its `format`
+    /// member (`tatarus-policy/decision-input/1`).
+    ///
+    /// These are the bytes whose SHA-256 is [`Permit::input_digest`], so a
+    /// party that is sent them (the external policy advisor, `POL-029`) is
+    /// sent what the Engine evaluated and nothing else. The layout is a
+    /// contract: a change to it takes a new `format` name.
+    ///
+    /// `None` for an input that has no canonical form, which
+    /// [`evaluate`](crate::evaluate) denies.
+    ///
+    /// [`Permit::input_digest`]: crate::Permit::input_digest
+    #[must_use]
+    pub fn canonical_document(&self) -> Option<Vec<u8>> {
+        self.canonical_bytes().ok()
+    }
+
+    fn canonical_bytes(&self) -> Result<Vec<u8>, NotCanonical> {
         let context = &self.context;
         check_bounds(&context.input, &context.arg_zones).map_err(|_| NotCanonical)?;
         if has_float(&context.input) || has_float(&context.arg_zones) {
@@ -261,9 +283,7 @@ impl DecisionInput {
             },
         });
         let value = tatarus_canon::from_serde_json(&document).map_err(|_| NotCanonical)?;
-        Ok(tatarus_crypto::sha256(&tatarus_canon::to_canonical_bytes(
-            &value,
-        )))
+        Ok(tatarus_canon::to_canonical_bytes(&value))
     }
 }
 
@@ -690,6 +710,16 @@ mod tests {
             input.digest().unwrap(),
             tatarus_crypto::sha256(expected.as_bytes())
         );
+        // The document a party outside the Engine is sent is those bytes.
+        assert_eq!(input.canonical_document().unwrap(), expected.as_bytes());
+    }
+
+    #[test]
+    fn an_input_without_a_canonical_form_has_no_document() {
+        let mut input = decision_input();
+        input.context.input = json!({ "amount": 1.5 });
+        assert_eq!(input.digest(), Err(NotCanonical));
+        assert_eq!(input.canonical_document(), None);
     }
 
     #[test]

@@ -59,7 +59,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
 | `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
 | `fast-path` | library | `tatarus-inspection`, `tatarus-inference`, `tatarus-net`, `tatarus-inspectd` | none | 207 |
-| `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto`, `tatarus-legal-hold` | none | 200 |
+| `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-receipt-spool`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto`, `tatarus-legal-hold` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
 | `memory-guard` | library | `tatarus-memory`, `tatarus-memory-guard` | none | 161 |
 | `pap` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-trust`, `tatarus-registry` | none | 161 |
@@ -67,8 +67,8 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `hook-daemon` | library | `tatarus-hook-daemon` | none | 142 |
 | `egress` | library | `tatarus-core`, `tatarus-net`, `tatarus-egress` | none | 137 |
 | `approval-verifier` | library | `tatarus-approval`, `tatarus-registry`, `tatarus-trust`, `tatarus-crypto`, `tatarus-approval-verifier`, `tatarus-net`, `tatarus-approval-drill` | none | 128 |
-| `vault` | library | `tatarus-vault` | none | 113 |
-| `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | none | 105 |
+| `vault` | library | `tatarus-vault`, `tatarus-vault-hashicorp` | none | 113 |
+| `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record`, `tatarus-wald` | none | 105 |
 | `sidecar` | library | `tatarus-sidecar`, `tatarus-crypto`, `tatarus-net`, `tatarus-engined` | none | 95 |
 | `sandbox` | library | `tatarus-sandbox-model` | none | 87 |
 | `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
@@ -77,12 +77,12 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
 | `agentbom-compiler` | library | `tatarus-agentbom`, `tatarus-governance` | none | 57 |
 | `discovery-scanner` | library | `tatarus-discovery`, `tatarus-governance` | none | 38 |
-| `policy-advisor` | library | `tatarus-pap`, `tatarus-policy` | none | 38 |
+| `policy-advisor` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-advisor-opa` | none | 38 |
 | `shim` | library | `tatarus-shim` | none | 26 |
-| `relationship-store` | library | `tatarus-relationship` | none | 25 |
+| `relationship-store` | library | `tatarus-relationship`, `tatarus-relationship-openfga` | none | 25 |
 | `sdk` | library | `tatarus-sdk` | none | 20 |
 | `behaviour-detector` | library | `tatarus-behaviour-detector` | none | 14 |
-| `pep` | primitives | `tatarus-pep`, `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth` | none | 948 |
+| `pep` | primitives | `tatarus-pep`, `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth`, `tatarus-trace`, `tatarus-receipt-spool` | none | 948 |
 | `docs` | none | none | none | 364 |
 | `operations` | none | none | none | 347 |
 | `deployment` | none | none | none | 246 |

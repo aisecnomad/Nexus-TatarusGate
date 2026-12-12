@@ -10,35 +10,35 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 6 full and 405 partial, over 855 named tests.
+Branch `main`. 435 of 3,889 requirements have an entry (377 of 2,757 security-critical): 6 full and 429 partial, over 992 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 4 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 5 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 11 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
-| Request lifecycle | LIFE | 236 | 0 | 23 |
-| Identity and trust | IDN | 152 | 0 | 23 |
+| Request lifecycle | LIFE | 236 | 0 | 25 |
+| Identity and trust | IDN | 152 | 0 | 25 |
 | Delegation | DEL | 124 | 3 | 46 |
-| Authorization and policy | POL | 142 | 0 | 48 |
+| Authorization and policy | POL | 142 | 0 | 49 |
 | Human approval | APR | 129 | 3 | 27 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 14 |
-| Data protection | DAT | 172 | 0 | 0 |
+| Data protection | DAT | 172 | 0 | 1 |
 | Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
 | Revocation and kill switch | REV | 151 | 0 | 22 |
 | Key management | KEY | 146 | 0 | 13 |
 | Threat model | THR | 218 | 0 | 2 |
-| Observability and audit | OBS | 171 | 0 | 30 |
-| Deployment, availability and performance | DEP | 310 | 0 | 34 |
+| Observability and audit | OBS | 171 | 0 | 40 |
+| Deployment, availability and performance | DEP | 310 | 0 | 37 |
 | Operations | OPS | 122 | 0 | 14 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 40 |
+| Roadmap | RMP | 171 | 0 | 43 |
 
 ## The entries
 
@@ -95,6 +95,18 @@ Tests:
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
 
+### PRIN-120: Capability 8: tracing uses OpenTelemetry and W3C trace context
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** tatarus-trace reads a W3C traceparent and sends the next hop a traceparent of the same trace with the gateway span as parent. Spans are exported as OTLP/HTTP JSON over mutual TLS, carry the trace ID of the inbound traceparent, and name their parent span; spans inside the gateway span are in the same trace under it.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, require explicit selection and TATARUS_OTELCOL_BIN. Local verification used the core binary from archive v0.120.0, which reports 0.120.1 (TR9).
+
+Tests:
+- `tatarus-trace::context::a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_hop`
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
+
 ### PRIN-133: The Token Service brokers third-party credentials that agents never read
 
 Partial; security-critical; components at level library.
@@ -111,12 +123,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort` for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats them strictly for egress header injection.
+**Shows.** `VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort` for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats them strictly for egress header injection. With `tatarus-vault-hashicorp` as the port, the credential comes from a HashiCorp Vault (a scripted one in this test) and is released to the egress gateway only.
 
-**Does not show.** Live network adapters to external vault products and the Phase 4 native Token Vault store.
+**Does not show.** An upstream call that succeeds with the credential attached at a deployed egress path (VH1), and the Phase 4 native Token Vault store. By hand only: a database credential from Vault 1.18.5 released through the broker logs in to PostgreSQL 16.15 (tests/live_vault.rs, ignored). Adapters to external vault products other than HashiCorp Vault.
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
+- `tatarus-vault-hashicorp::vault::the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent`
 
 ### ARCH-072: Agents never read third-party credentials
 
@@ -158,13 +171,17 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose expiry lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens, long-lived static secrets, over-TTL expiries and already-expired credentials.
+**Shows.** `EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose expiry lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens, long-lived static secrets, over-TTL expiries and already-expired credentials. The HashiCorp Vault adapter releases only a reply with a lease and dates the credential from the lease, or from what is left of the life of the token that read it if that is shorter: stored key value secrets (version 1 with or without a ttl, version 2) and replies that carry a Vault token or a wrapping token are refused, and a lease longer than the ceiling of the broker is refused by the broker. It reads only from a mount whose type is the configured engine, which it asks Vault once for each token: a key value mount with leased_passthrough, which answers with a lease of a stored value, is never read, also from a server that does not name the engine in its replies, as OpenBao does not, and a reply that names another engine is refused. The configuration refuses the key value engine and cubbyhole.
 
-**Does not show.** Verifying that a live third-party API rejects the released credential after its expiry time.
+**Does not show.** In CI, a third-party service that refuses the credential after its expiry. By hand only (tests/live_vault.rs, ignored), against Vault 1.18.5 and OpenBao 2.7.3 with PostgreSQL 16.15: a released database password logs in, and stops working once Vault ends its lease (revoked with -sync rather than waited out); a credential of a four-minute lease read with a 20-second token is gone from PostgreSQL when the token ends; a leased_passthrough mount and a transit key are refused. That a lease ends the credential is taken from Vault, and an engine of the configured type that leases a value it does not end would be released (VH6).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversal`
 - `tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug`
+- `tatarus-vault-hashicorp::vault::a_value_vault_stores_is_never_released_as_a_short_lived_one`
+- `tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine`
+- `tatarus-vault-hashicorp::vault::a_credential_does_not_outlive_the_token_that_read_it`
+- `tatarus-vault-hashicorp::vault::a_lease_longer_than_the_brokers_ceiling_is_refused_by_the_broker`
 
 ### ARCH-179: The vault component is on the request path at credentialed egress
 
@@ -181,13 +198,29 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `RelationshipAdapter::evaluate` queries `RelationshipStorePort` for both user-to-record relationship and task-scope membership, allowing a record when both hold and returning 403 `PolicyDenied` when either is absent.
+**Shows.** `RelationshipAdapter::evaluate` queries `RelationshipStorePort` for both user-to-record relationship and task-scope membership, allowing a record when both hold and returning 403 `PolicyDenied` when either is absent. `OpenFgaStore`, the port over the HTTP API of OpenFGA, sends both questions as one batch check and returns each answer for its own question, against a scripted server behind mutual TLS.
 
-**Does not show.** Calling a live external OpenFGA service over HTTP/gRPC from a running Engine process.
+**Does not show.** Calling OpenFGA from a running Engine process: no Engine or binary runs Gate 5 (RS1). A real OpenFGA in CI: the four tests in `tests/live_openfga.rs` are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0.
 
 Tests:
 - `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
 - `tatarus-relationship::rebac_conformance::cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected`
+- `tatarus-relationship-openfga::store::both_questions_go_out_as_one_batch_check_under_the_pinned_model`
+- `tatarus-relationship-openfga::store::each_question_has_its_own_answer`
+
+### ARCH-182: The relationship store is OpenFGA, an external component
+
+Partial; not security-critical; components at level library.
+
+**Shows.** The relationship store is reached as an external OpenFGA server through its HTTP API: `POST /stores/<store>/batch-check` under a pinned authorization model, and an answer counts only when OpenFGA names that model in `Openfga-Authorization-Model-Id`. The startup probe checks the model ID in the JSON response and rejects responses over 1 MiB. The scripted server in these tests uses the response format of OpenFGA 1.23.0.
+
+**Does not show.** A real OpenFGA in CI: the four tests in `tests/live_openfga.rs` are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0. A deployment that runs OpenFGA beside an Engine (RS1).
+
+Tests:
+- `tatarus-relationship-openfga::store::both_questions_go_out_as_one_batch_check_under_the_pinned_model`
+- `tatarus-relationship-openfga::store::an_answer_under_another_model_is_refused`
+- `tatarus-relationship-openfga::store::a_probe_finds_a_store_or_a_model_that_is_not_there`
+- `tatarus-relationship-openfga::store::probe_requires_the_pinned_model_in_a_bounded_response`
 
 ### ARCH-183: The relationship store is optional per route
 
@@ -681,6 +714,23 @@ Tests:
 - `tatarus-edge-auth::suite::proofs::the_header_carries_a_public_key_and_the_type`
 - `tatarus-edge-auth::suite::proofs::the_claims_are_present_once_with_their_types`
 
+### LIFE-016: Gate 1 validates inbound trace context
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** SpanContext::accept, the check Gate 1 is to make, continues a well formed context and starts a new trace for 29 malformed traceparent values, for bytes that are not text and for two traceparent values; none of the received IDs or the tracestate that came with them is in the outbound headers. A span made from each of the 29 refused contexts reaches the collector with none of those IDs or that tracestate in its bytes and with no parent. A tracestate over 512 bytes or 32 members, with a repeated key or outside the grammar is dropped while the trace continues; empty members, which the W3C text requires a receiver to accept, are accepted and not sent on.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). Receipts: the library does not write them, so that no malformed value reaches a receipt is not shown.
+
+Tests:
+- `tatarus-trace::context::a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_hop`
+- `tatarus-trace::context::a_traceparent_that_is_not_version_00_exactly_starts_a_new_trace_and_none_of_it_is_kept`
+- `tatarus-trace::context::two_traceparents_start_a_new_trace_even_when_each_is_well_formed`
+- `tatarus-trace::context::a_tracestate_that_is_not_accepted_is_discarded_and_the_trace_continues`
+- `tatarus-trace::context::empty_members_are_accepted_and_not_kept_however_the_lines_are_split`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+- `tatarus-trace::export::no_part_of_a_refused_traceparent_reaches_the_collector`
+
 ### LIFE-017: A gate 1 failure refuses the connection or returns 401
 
 Partial; security-critical; components at level primitives.
@@ -816,6 +866,20 @@ Tests:
 - `tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing`
 - `tatarus-token::running_totals::a_store_that_cannot_answer_for_its_totals_reserves_nothing`
 - `tatarus-token::running_totals::an_operation_reserves_once`
+
+### LIFE-112: Gate 8 emits spans
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Spans recorded into the exporter reach the collector under the trace ID of the inbound context. Recording never waits: ten thousand spans into a full queue return at once and are counted as dropped, and recording while an export hangs does not wait for it. A collector that refuses or is late costs only those batches.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The Engine does not emit spans at Gate 8. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, require explicit selection and TATARUS_OTELCOL_BIN. Local verification used the core binary from archive v0.120.0, which reports 0.120.1 (TR9).
+
+Tests:
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
+- `tatarus-trace::export::a_full_queue_drops_and_counts_and_never_waits`
+- `tatarus-trace::export::recording_does_not_wait_for_a_collector_that_does_not_answer`
+- `tatarus-trace::export::a_collector_that_refuses_or_is_late_costs_only_those_batches`
 
 ### LIFE-114: A response that fails gate 8 is withheld
 
@@ -1190,6 +1254,53 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-edge-auth::suite::register::idn_101_the_token_must_name_this_resource`
 - `tatarus-edge-auth::suite::access::the_audience_is_this_resource_alone`
+
+### IDN-113: The egress contract is separate from storage: one broker interface in front of every vault
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `tatarus_vault::conformance` is one suite for every adapter of `ExternalVaultPort`: one `VaultBroker` configuration, one set of requests and one set of expected outcomes. Only a backend that plants the secrets (short-lived ones of two tenants, a long-lived one and one to withdraw), withdraws the gateway's access to one, silences the vault and stops it changes from one vault to the next. It checks that a request by an agent workload is refused before the vault is asked; that a short-lived credential reaches the egress gateway on a tool route in the header and with the prefix the vault names, after one call from the broker to the adapter, is the value the vault issued when the backend can tell, there and again on a model route, and lives no longer than the vault gives it; that a second tenant's secret at the same path is released for it with its own value, where the backend can tell, and that the path under a tenant with nothing planted, under either tenant's ID in another case and under another kind of vault, and the first tenant's other path under the second tenant, are `SecretNotFound`; that a missing secret is `SecretNotFound` and a long-lived value `NonCompliantCredential`; that access the vault withdrew is `SecretNotFound`, which ends a model route's lease; that a vault that does not answer, and a stopped one, is `Unavailable` or `Timeout`, each a 503 on a tool route, while a model route continues on its lease; and that each release answers within 250 ms plus 100 ms. The in-memory vault and the HashiCorp Vault adapter pass it with no change to the suite or the broker. Eighteen altered adapters that each break one rule are each stopped by the check for that rule, among them one that refuses a tenant it holds nothing for but serves the first secret at a path to a known tenant, one that normalises the case of the tenant's ID, one that swaps two tenants, and one that releases another value only on the model route. Which checks bind the adapter and which only the broker is written in the module's documentation.
+
+**Does not show.** That the egress enforcement point and the Token Service reach every vault through the broker: nothing outside tatarus-vault calls the broker yet (VH1), so the swap is shown at the port. Adapters for AWS AgentCore Identity, the Entra token vault and the Auth0 token vault (IDN-115 to IDN-117) do not exist. The native vault is not an `ExternalVaultPort` and is not run through the suite. The suite cannot see whether a vault really ends a credential when it says so: each adapter shows that in its own tests. An adapter that shortens the life it reports passes the check of the life, and only the adapter's own tests show that a credential does not outlive what reads it. How many requests an adapter makes to its vault for one call. In CI the HashiCorp runs are made again when their only failures are timeouts, up to three times.
+
+Tests:
+- `tatarus-vault::conformance::the_in_memory_vault_conforms`
+- `tatarus-vault::conformance::a_vault_that_answers_in_150_ms_conforms`
+- `tatarus-vault::conformance::an_adapter_that_ignores_the_tenant_fails`
+- `tatarus-vault::conformance::an_adapter_that_finds_a_known_tenants_secret_by_its_path_fails`
+- `tatarus-vault::conformance::an_adapter_that_ignores_the_kind_of_vault_fails`
+- `tatarus-vault::conformance::an_adapter_that_releases_another_value_fails`
+- `tatarus-vault::conformance::an_adapter_that_drops_the_prefix_fails`
+- `tatarus-vault::conformance::an_adapter_that_reports_a_withdrawal_as_an_outage_fails`
+- `tatarus-vault::conformance::an_adapter_that_waits_for_a_silent_vault_past_the_deadline_fails`
+- `tatarus-vault::conformance::an_adapter_that_reports_a_stopped_vault_as_a_missing_secret_fails`
+- `tatarus-vault::conformance::an_adapter_that_lengthens_a_life_fails`
+- `tatarus-vault::conformance::an_adapter_that_shortens_a_long_lived_value_to_pass_it_fails`
+- `tatarus-vault::conformance::an_adapter_that_reports_a_missing_secret_as_an_outage_fails`
+- `tatarus-vault::conformance::an_adapter_that_changes_the_header_fails`
+- `tatarus-vault::conformance::an_adapter_that_keeps_the_caller_waiting_past_the_deadline_fails`
+- `tatarus-vault::conformance::an_adapter_that_keeps_serving_a_stopped_vaults_secret_fails`
+- `tatarus-vault::conformance::an_adapter_that_reports_a_silent_vault_as_a_missing_secret_fails`
+- `tatarus-vault::conformance::an_adapter_that_normalises_the_case_of_the_tenant_fails`
+- `tatarus-vault::conformance::an_adapter_that_swaps_two_tenants_fails`
+- `tatarus-vault::conformance::an_adapter_that_releases_another_value_on_a_model_route_fails`
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_vault`
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_openbao`
+
+### IDN-114: External vault adapter: HashiCorp Vault or OpenBao
+
+Partial; security-critical; components at level library.
+
+**Shows.** `tatarus-vault-hashicorp` is an adapter of the broker interface for HashiCorp Vault and OpenBao. It passes the broker conformance suite against a scripted server that answers as Vault 1.18.5 does and against one that answers as OpenBao 2.7.3 does, without `mount_type`. In both, the released header is the password the server issued from the role of the tenant asked for: two tenants name their credentials by one reference, each gets the password of its own role, and the reference is not found under a tenant with nothing configured, under either tenant's ID in another case or under another kind of vault, nor is a reference neither tenant has, without a read or a question about a mount reaching the server; the value of a key value mount with `leased_passthrough`, configured as a secret of the database engine, is refused from what is mounted at its path and never read; a path the policy stops allowing is not found after one new login, and the model route's lease ends; a server that holds every read is a timeout within the deadline and a sealed one an outage, during which a model route continues on its lease. A configuration that names one Vault path for two tenants is refused before anything starts; paths that differ and reach one role are not caught (VH15).
+
+**Does not show.** A HashiCorp Vault or OpenBao instance in CI. By hand only (VH12): `live_the_broker_conformance_suite_passes` passed against Vault 1.18.5 and against OpenBao 2.7.3, seventeen releases each, on development servers with in-memory storage and PostgreSQL 16.15 on one container, with the password released for each tenant logging in to PostgreSQL as that tenant's database role, the reports reference refused under the second tenant, the reports role withdrawn from the policy, and the server paused with SIGSTOP (three runs each of an earlier shape of the suite that checked only the first tenant's value, one each of this one). OpenBao was built from its Go module source at v2.7.3 and is not the release binary of the project. Servers with HA storage, namespaces or performance replicas.
+
+Tests:
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_vault`
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_openbao`
+- `tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine`
+- `tatarus-vault-hashicorp::vault::a_configuration_is_checked_before_anything_starts`
+- `tatarus-vault-hashicorp::vault::a_reference_that_is_not_configured_is_not_asked_about`
 
 ### IDN-128: Credential injection runs with redirects disabled
 
@@ -2132,68 +2243,103 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `AdvisorRequest::from_input` serializes every field of `DecisionInput` in RFC 8785 canonical JSON under `tatarusgate/policy-advisor-request/v1`.
+**Shows.** `AdvisorRequest::from_input` serializes every field of `DecisionInput` in RFC 8785 canonical JSON under `tatarusgate/policy-advisor-request/v1`. On a Unix socket, `tatarus-advisor-opa` sends `POST <decision path>` with the body `{"input":<document>}` where the document is `DecisionInput::canonical_document()` byte for byte; through the real `DecisionEngine`, the SHA-256 of the document a scripted advisor received equals the `input_digest` of the decision record, and the document of an input hashes to the digest its permit carries.
 
-**Does not show.** mTLS wire framing to a remote OPA service.
+**Does not show.** mTLS wire framing to a remote OPA service. No shipped binary consults an advisor (`OA1`), and CI does not run a real OPA (`OA8`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::advisor::the_advisor_is_sent_the_document_the_permit_digest_covers`
+- `tatarus-advisor-opa::engine::the_advisor_is_asked_about_exactly_what_the_engine_evaluated`
+- `tatarus-policy::permit_binding::the_document_of_an_input_hashes_to_the_digest_its_permit_carries`
+
+### POL-030: The advisor answers allow, deny or require_approval
+
+Partial; not security-critical; components at level library.
+
+**Shows.** A scripted advisor on a Unix socket answers each of `allow`, `deny` and `require_approval` in the contract of `tatarus-advisor-opa`, and the real `DecisionEngine` acts on them as no objection, a deny (`PolicyDenied`) and a hold (`ApprovalPendingGroup`) for a call Cedar permits.
+
+**Does not show.** A real OPA in CI: the three decisions were read from OPA 1.4.2 by hand with the ignored `live_opa` tests (`OA8`). No shipped binary consults an advisor (`OA1`).
+
+Tests:
+- `tatarus-advisor-opa::advisor::a_deny_and_a_hold_keep_what_the_advisor_named`
+- `tatarus-advisor-opa::engine::an_advisor_deny_denies_a_call_cedar_permits`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
 
 ### POL-031: An advisor allow means only no objection and never turns a Cedar deny into a permit
 
 Partial; security-critical; components at level library.
 
-**Shows.** Advisor `"allow"` (`AdvisorVerdict::NoObjection`) never turns a Cedar `Deny` into `Allow` and never lifts a Cedar `RequireApproval` hold.
+**Shows.** Advisor `"allow"` (`AdvisorVerdict::NoObjection`) never turns a Cedar `Deny` into `Allow` and never lifts a Cedar `RequireApproval` hold. With the OPA adapter on the port of the real `DecisionEngine`, an advisor that answers `allow` is not asked about a call the floor forbids, which stays denied, and does not lift a Cedar hold; only the exact answer `{"decision":"allow"}` is read as no objection.
 
-**Does not show.** Full gateway end-to-end request lifecycle.
+**Does not show.** Full gateway end-to-end request lifecycle: no shipped binary consults an advisor (`OA1`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 - `tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
+- `tatarus-advisor-opa::advisor::an_answer_that_is_not_one_of_the_three_denies_and_is_never_no_objection`
 
 ### POL-033: Advisor deadline is 5 ms on the same host and at most 50 ms for a remote advisor
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50 ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline miss.
+**Shows.** `AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50 ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline miss. `OpaConfig::local` sets 5 ms; `OpaAdvisor::start` refuses a deadline under 1 ms or over 50 ms; a scripted advisor on a Unix socket that never answers is a `Timeout` at the configured deadline and the next consultation is answered; an answer 5 ms into a 50 ms deadline is used, and one 15 ms after it is a `Timeout` that is not delivered to the next consultation.
 
-**Does not show.** Asynchronous socket/HTTP cancellation timer.
+**Does not show.** A remote advisor: the adapter speaks only to a local Unix socket (`OA3`). The 5 ms deadline against a real OPA was measured by hand on one container and not on the reference rig (`OA4`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::advisor::an_advisor_that_does_not_answer_is_a_timeout_at_the_deadline`
+- `tatarus-advisor-opa::advisor::a_deadline_outside_the_allowed_range_is_refused_at_start`
+- `tatarus-advisor-opa::advisor::an_answer_inside_the_deadline_is_used_and_one_after_it_is_never_used`
 
 ### POL-034: An advisor that misses its deadline gives 503
 
 Partial; security-critical; components at level library.
 
-**Shows.** Exceeding the advisor deadline returns `ComposedOutcome::DependencyUnavailable` (`http_status: 503` with `retry_after_secs`), never `policy_error` and never `Allow`.
+**Shows.** Exceeding the advisor deadline returns `ComposedOutcome::DependencyUnavailable` (`http_status: 503` with `retry_after_secs`), never `policy_error` and never `Allow`. Through the OPA adapter and the real `DecisionEngine`, an advisor that is silent or absent ends the call as an outage with `DependencyUnavailable` and no permit; a missing socket, an abandoned socket, a connection closed without an answer, a listener under another account, and the statuses 429, 502, 503 and 504 are `Unavailable` or `Timeout` and never `Malformed` or no objection.
 
-**Does not show.** HTTP wire response writer.
+**Does not show.** HTTP wire response writer on a deployed path (`OA1`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::engine::an_advisor_that_does_not_answer_is_an_outage_and_the_call_does_not_run`
+- `tatarus-advisor-opa::advisor::a_status_other_than_200_is_never_an_answer`
+- `tatarus-advisor-opa::advisor::an_advisor_that_is_not_there_is_an_outage`
+- `tatarus-advisor-opa::advisor::a_connection_that_ends_without_an_answer_is_an_outage`
+- `tatarus-advisor-opa::advisor::a_listener_that_runs_as_another_account_is_asked_nothing`
 
 ### POL-035: An unusable advisor answer is a deny with policy_error, not a miss
 
 Partial; security-critical; components at level library.
 
-**Shows.** Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny` with `Reason::PolicyError` (`403`) and never `503`.
+**Shows.** Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny` with `Reason::PolicyError` (`403`) and never `503`. Through the OPA adapter, some fifty bodies that are not the contract (not JSON, a repeated member, an unknown member, a member that is null, an empty object for an undefined rule, another spelling of a decision, a member that does not belong to the decision, an answer over 4,096 bytes, bytes that are not HTTP, a status such as 400 or 500), and an input over the configured size, which is not sent, are `Malformed`, and the real `DecisionEngine` denies them with `PolicyError`.
 
-**Does not show.** HTTP wire response writer.
+**Does not show.** HTTP wire response writer on a deployed path (`OA1`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::engine::an_answer_that_cannot_be_used_denies_with_policy_error`
+- `tatarus-advisor-opa::advisor::an_answer_that_is_not_one_of_the_three_denies_and_is_never_no_objection`
+- `tatarus-advisor-opa::advisor::an_answer_too_large_to_be_a_decision_denies`
+- `tatarus-advisor-opa::advisor::bytes_that_are_not_an_http_answer_deny_and_an_answer_cut_short_is_an_outage`
+- `tatarus-advisor-opa::advisor::an_input_over_the_limit_is_denied_unasked_and_one_under_it_is_asked`
+- `tatarus-advisor-opa::advisor::an_input_with_no_canonical_form_is_denied_and_nothing_is_sent`
 
 ### POL-036: An advisor require_approval that names no rule is a deny with policy_error
 
 Partial; security-critical; components at level library.
 
-**Shows.** `require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule.
+**Shows.** `require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule. Through the OPA adapter, `require_approval` without a rule, without approvers, without a count of 1 or 2, with two approvers of `self`, or with a rule whose owner is not the configured one is `Malformed`; a hold with a rule opens `ApprovalPendingGroup` in the real `DecisionEngine` for the group, rota and count the advisor named.
 
-**Does not show.** Ticket creation in the Token Service from the resulting `HeldCall`.
+**Does not show.** Ticket creation in the Token Service from the resulting `HeldCall`. Nothing checks that the configured rule owner is distinct from a team namespace (`OA7`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::advisor::a_deny_and_a_hold_keep_what_the_advisor_named`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
 
 ### POL-039: The platform floor contains only forbid policies
 
@@ -2499,13 +2645,16 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** All four truth-table combinations of `(user_has_relationship, record_in_task_scope)` are exercised: only `(true, true)` passes; `(true, false)`, `(false, true)` and `(false, false)` are all refused with HTTP 403 `PolicyDenied` naming the missing condition.
+**Shows.** All four truth-table combinations of `(user_has_relationship, record_in_task_scope)` are exercised: only `(true, true)` passes; `(true, false)`, `(false, true)` and `(false, false)` are all refused with HTTP 403 `PolicyDenied` naming the missing condition. Over the OpenFGA client, each of the two questions gets its own answer from the tuples of a scripted server, another user, relation, record or task does not satisfy either, and an answer without exactly one boolean for each question is refused and never read as a relationship.
 
-**Does not show.** Running against a live external OpenFGA server inside the Engine binary.
+**Does not show.** Gate 5 inside the Engine binary (RS1), and a real OpenFGA in CI: the tests against one are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0.
 
 Tests:
 - `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
 - `tatarus-relationship::property_invariants::record_ref_rejects_tuple_injection_characters`
+- `tatarus-relationship-openfga::store::each_question_has_its_own_answer`
+- `tatarus-relationship-openfga::store::an_answer_that_is_not_two_booleans_is_never_a_relationship`
+- `tatarus-relationship-openfga::adapter::a_relationship_that_is_removed_denies_the_next_call`
 
 ### POL-131: The platform bundle needs two signers
 
@@ -3291,6 +3440,19 @@ Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
 
+### DAT-170: Local spools on a node or workstation are encrypted under a key sealed to the node
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Every frame of the spool is sealed with AES-256-GCM under the key the node gives, with the stream, the segment and the frame's place as associated data. A segment file holding five receipts contains none of the receipt's schema, SPIFFE ID, backend, tool, subject or field names in the clear. The directory does not open under another key, nor as another stream's spool under the right key (`WrongKey`), and does open under its own. One bit flipped in the third frame is reported as damage at that frame, and a frame changed in the middle of a segment refuses both `read_spool` and `open`. The directory is created `0700`, a wider mode refuses both, and a second opener is refused while the first holds the lock.
+
+**Does not show.** A key sealed to the node: the key is an argument of `Spool::open`, and whoever has the directory and the key reads it (RS2). The copy to another machine is a read with another key and another stream on the same container. The offline policy cache the requirement also names is another component. A last frame whose bytes were changed is cut as a torn tail, not reported (RS6).
+
+Tests:
+- `tatarus-receipt-spool::spool::a_copy_of_the_spool_opens_only_under_its_key_for_its_stream`
+- `tatarus-receipt-spool::spool::a_torn_tail_is_cut_on_the_next_open_and_the_chain_continues`
+- `tatarus-receipt-spool::spool::the_directory_is_locked_and_must_be_private`
+
 ### MEM-036: A personal entry is read only on an exact match on sub
 
 Partial; security-critical; components at level library.
@@ -3982,6 +4144,17 @@ Tests:
 - `tatarus-approval-verifier::payment::a_plain_assertion_on_a_payment_ticket_is_refused_by_name`
 - `tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows`
 
+### OBS-003: By default neither receipts nor traces carry raw personal data out of the boundary
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A span of tatarus-trace has a fixed name and a closed set of typed attributes, none of which takes free text, and no field for baggage or a tracestate. Seeded tracestate values and the IDs of refused traceparent values are absent from every byte the collector received. Seeded baggage, including a member holding an e-mail address, is absent too, by the type: the test cannot hand it to the exporter.
+
+**Does not show.** Traces only, and only spans made by this library: receipts, metrics, logs and the baggage sent to internal hops are not covered (TR5). The seeded prompt, tool arguments, tool result and user token of the verification are not sent through a gateway, because none calls the library (TR1). The attribute types check shape and not origin, so a caller that sets one from a request field exports it (TR11).
+
+Tests:
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
 ### OBS-008: One receipt is written for every vault injection
 
 Partial; security-critical; components at level library.
@@ -4048,6 +4221,78 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-058: All other receipts are written first to a local spool on the node
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the ledger unreachable, 1,000 receipts handed to the recorder are written to the spool, where `read_spooled` finds all 1,000 while the ledger holds none, and the spool reports the ledger unreachable once. The shipper reads only bytes the writer has synchronised, so a receipt is in the spool before any copy of it is sent; once the ledger is reachable all 1,000 arrive and verify. Two receipts written and never shipped are read back from the directory with nothing running.
+
+**Does not show.** An enforcement point producing receipts outside the first class: the receipts are made by the test. The order of events while the ledger is reachable is shown by the writer publishing only synchronised bytes to the shipper, not by a tap on the link that compares the file and the wire; the tests show it in the outage case. The link is in process, and no network stream to a ledger exists (RS1).
+
+Tests:
+- `tatarus-receipt-spool::spool::a_thousand_receipts_made_while_the_ledger_is_down_all_arrive_later`
+- `tatarus-receipt-spool::spool::a_receipt_survives_a_restart_in_the_spool_and_is_delivered_by_the_next_run`
+
+### OBS-059: The local receipt spool is shipped continuously
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the ledger reachable, 200 receipts recorded in a burst arrive at the ledger while the spool runs, with no operator action and no shutdown; the spool's fill returns to zero, its status reports 200 written and 200 delivered, the level normal and the link connected, and the ledger records no gap. With 64 KiB segments, 600 receipts fill several segment files; once the ledger holds them the shipper deletes every segment but the live one, and the chain continues across the deleted ones to 610 receipts and a flushed shutdown.
+
+**Does not show.** Steady load over time: the tests record bursts and wait. No figure for how soon a receipt leaves the node is measured, and the specification gives none (`OBS-Q9`); `near zero` is shown as a fill of zero after the test's wait. The ledger is in process (RS1).
+
+Tests:
+- `tatarus-receipt-spool::spool::receipts_are_shipped_continuously_and_the_spool_stays_near_empty`
+- `tatarus-receipt-spool::spool::delivered_segments_are_deleted_and_the_chain_continues_across_them`
+
+### OBS-060: Writing a standard receipt adds no wait on the request path
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** With the node's audit key behind a gate the test holds shut, which stops the writer at its first signature as a disk that does not answer would, and the ledger unreachable, twenty calls to `Recorder::record` return within one second in all: eight are taken, which is the queue's limit (`max_queued` 8), and twelve are refused at once as `Full` rather than waited for. Nothing is written while the gate is shut. Once it opens, the eight are written, and once the ledger is reachable the ledger holds them.
+
+**Does not show.** A slow disk: the writer is held at the signature, before the write, which stops it in the same place. The latency a gateway adds to a call is not measured: no request path calls the recorder (RS1), and the bound shown is a second for twenty calls on one container, not a per-call figure.
+
+Tests:
+- `tatarus-receipt-spool::spool::recording_returns_at_once_while_the_writer_and_the_ledger_are_stuck`
+
+### OBS-061: Alerts fire when the local spool is 70% and 90% full
+
+Partial; not security-critical; components at level library, none, primitives.
+
+**Shows.** With the ledger unreachable and a capacity of 10, the observer is told once that the spool is at warning when the seventh receipt is accepted (70%), once that it is critical at the ninth (90%), and once that it is full at the tenth; each report names the level before it. When the ledger is reachable again and the spool drains, the level returns to normal and is reported, and each report follows from the one before.
+
+**Does not show.** An alerting pipeline: the alerts are values given to a `SpoolObserver`. The capacity is the configuration's count of entries, because the specification gives no figure (`OBS-Q9`, RS9). A fill that crosses two levels within 20 ms is reported as one change.
+
+Tests:
+- `tatarus-receipt-spool::spool::the_fill_is_reported_at_each_level_and_a_full_spool_refuses`
+
+### OBS-062: When the local spool is full, high-impact calls get 503
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** While the spool is full, `Recorder::admit_high_impact` answers `Refuse` with the configured `Retry-After` of 7 seconds and `record` answers `Full`; at every level under full it answers `Admit`. Once the ledger takes the backlog and the spool drains, high-impact calls are admitted again and a receipt is taken.
+
+**Does not show.** A high-impact call, a `503` to a caller, and a backend that receives nothing: no enforcement point asks the recorder (RS1). The spool does not know which calls are high-impact. A full spool records no gap marker for the receipts it refuses (`OBS-063`, RS4).
+
+Tests:
+- `tatarus-receipt-spool::spool::the_fill_is_reported_at_each_level_and_a_full_spool_refuses`
+
+### OBS-064: A node that shuts down gracefully flushes its spool before closing its ledger stream
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `Spool::shutdown` on a spool with fifty receipts writes them and a final checkpoint whose tree size is 50, delivers everything, and only then calls the link's `close_flushed` once: the ledger holds the chain to receipt 50, one countersigned checkpoint that is not marked late, and no gap; the report says flushed, 50 receipts, nothing undelivered and nothing lost. A recorder used after is refused as closed. The directory is left holding only the chain's end, and reads back empty. After an outage of 1,000 receipts the same shutdown ends with a countersigned checkpoint at 1,000. With the ledger unreachable, a shutdown with a 300 ms deadline returns in time without a flush, never calls `close_flushed`, and reports six undelivered entries that the next run delivers. A spool full at three entries still writes its final checkpoint, in the one place beyond the capacity kept for it, and the stream is closed with a checkpoint at tree size 3. A shutdown returns, without a flush, after the shipper's thread died in a panicking observer.
+
+**Does not show.** A termination signal: the process is the test, which calls `shutdown` itself. The stream to the ledger is in process (RS1), so the ledger is told of the close by a method call, not by a stream that ends.
+
+Tests:
+- `tatarus-receipt-spool::spool::a_graceful_shutdown_flushes_everything_and_closes_the_stream`
+- `tatarus-receipt-spool::spool::a_thousand_receipts_made_while_the_ledger_is_down_all_arrive_later`
+- `tatarus-receipt-spool::spool::a_shutdown_the_ledger_misses_keeps_the_undelivered_entries_for_the_next_run`
+- `tatarus-receipt-spool::spool::a_full_spool_still_writes_its_final_checkpoint_at_shutdown`
+- `tatarus-receipt-spool::spool::a_panic_on_a_spool_thread_does_not_hang_the_shutdown`
 
 ### OBS-065: An unflushed stream end makes the ledger mark the node's chain as a gap
 
@@ -4297,16 +4542,62 @@ Tests:
 - `tatarus-legal-hold::legal_hold::obs_111_placing_and_lifting_each_leave_a_receipt`
 - `tatarus-legal-hold::legal_hold::receipt_bytes_are_deterministic_across_registers_and_target_order`
 
+### OBS-115: Inbound trace headers are validated
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** Malformed, oversized and syntactically invalid traceparent and tracestate values are not propagated as received: a refused traceparent starts a new trace and none of its bytes reaches the outbound headers or an exported span, and a refused tracestate is dropped. A tracestate without a traceparent is dropped.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). Receipts are not written by the library.
+
+Tests:
+- `tatarus-trace::context::a_traceparent_that_is_not_version_00_exactly_starts_a_new_trace_and_none_of_it_is_kept`
+- `tatarus-trace::context::two_traceparents_start_a_new_trace_even_when_each_is_well_formed`
+- `tatarus-trace::context::no_traceparent_starts_a_new_trace_and_a_tracestate_alone_is_discarded`
+- `tatarus-trace::context::a_tracestate_that_is_not_accepted_is_discarded_and_the_trace_continues`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+- `tatarus-trace::export::no_part_of_a_refused_traceparent_reaches_the_collector`
+
+### OBS-116: Trace baggage is restricted to an allowlist
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** BaggagePolicy keeps only allowlisted keys, matched exactly, and drops their properties; the other members are absent from the baggage sent on. A list that is malformed, over 8192 bytes or 180 members, or naming an allowed key twice is dropped whole, and so is one with an empty member, which the baggage grammar does not have. A Span has no field that takes baggage, so no member can be exported: that holds by the type, and the test of the collector bytes does not hand baggage to the exporter.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The value of an allowed key is carried as sent and is not checked (TR5).
+
+Tests:
+- `tatarus-trace::baggage::only_the_allowed_keys_are_kept_and_their_properties_are_not`
+- `tatarus-trace::baggage::keys_are_matched_exactly`
+- `tatarus-trace::baggage::a_list_that_does_not_follow_the_format_is_dropped_whole`
+- `tatarus-trace::baggage::an_allowed_key_named_twice_keeps_nothing`
+- `tatarus-trace::baggage::a_list_over_a_limit_is_dropped_whole`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
+### OBS-120: The user attribute on spans is the opaque sub
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The only user attribute a span can carry is user.id, typed as the opaque UserHandle; the collector receives it equal to the handle, and a seeded e-mail address sent as baggage is absent.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). A token with an opaque sub and an e-mail claim is not sent through a gateway, so that the handle is taken from the sub is not shown.
+
+Tests:
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
 ### OBS-126: Trace baggage is never forwarded to an external destination
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** EgressGateway strips all inbound baggage headers before forwarding requests to external destinations.
+**Shows.** EgressGateway strips all inbound baggage headers before forwarding requests to external destinations. In tatarus-trace, kept baggage and the caller tracestate are given only for a hop marked internal; for an external hop there is no baggage and only traceparent.
 
-**Does not show.** Live HTTP proxy forwarding and OpenTelemetry collector verification.
+**Does not show.** Live HTTP proxy forwarding and OpenTelemetry collector verification. The tracing library is not called by any binary (TR1), and which hops are external is the caller of the library to say (TR4).
 
 Tests:
 - `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+- `tatarus-trace::baggage::baggage_is_never_sent_outside_the_boundary`
+- `tatarus-trace::context::the_callers_tracestate_is_not_sent_outside_the_boundary`
 
 ### OBS-161: Declaring partition mode needs two people
 
@@ -4477,61 +4768,81 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503).
+**Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503). The HashiCorp Vault adapter waits at most the shorter of the deadline of the caller and 250 ms, also when the caller offers more, and a Vault that answers in 400 ms is a timeout at about 250 ms. A value Vault issued and answered after the deadline is not used: the next read gets another. Logins run beside the reads: a read during a 700 ms replacement of the token is answered at once with the token in hand, and a login slower than the deadline of a read goes on and serves the next read, with no second login.
 
-**Does not show.** Measuring wall-clock network timeouts against a live delayed external vault server.
+**Does not show.** The 240 ms and 260 ms delays of the verification against a real vault: the delay here is a scripted one. By hand only, against Vault 1.18.5 and OpenBao 2.7.3 on one container (VH12), three runs against each: a database credential in a median of 4.7 to 5.3 ms (slowest 11.4 ms) and a read of a transit key in a median of 0.99 to 1.36 ms (99th percentile 2.4 to 5.3 ms, slowest 12.4 ms).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
 - `tatarus-vault::property_invariants::deadline_is_strictly_250_ms`
+- `tatarus-vault-hashicorp::vault::the_deadline_holds_and_a_late_answer_is_not_used`
+- `tatarus-vault-hashicorp::vault::a_replacement_does_not_hold_up_the_reads`
+- `tatarus-vault-hashicorp::vault::a_login_slower_than_a_read_goes_on_and_serves_the_next_read`
 
 ### DEP-121: Calls that need a third-party credential get 503 when the vault is down or late
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route, `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential.
+**Shows.** When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route, `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential. The HashiCorp Vault adapter reads a sealed (503), failing, rate-limiting or redirecting Vault as unavailable, and through the broker a tool route gets 503 when Vault answers with a value it stores.
 
-**Does not show.** Stopping a live external vault server behind a running egress proxy.
+**Does not show.** Stopping a live external vault server behind a running egress proxy (VH1). By hand only: a sealed Vault 1.18.5 is unavailable to the adapter (tests/live_vault.rs, ignored).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
 - `tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease`
+- `tatarus-vault-hashicorp::vault::what_each_status_means`
+- `tatarus-vault-hashicorp::vault::the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent`
 
 ### DEP-122: Model routes continue for one 60-second lease while the vault is down
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** While the vault is unavailable, a `ModelProvider` route continues on its existing provider credential lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE` (60,000 ms), and strictly returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease).
+**Shows.** While the vault is unavailable, a `ModelProvider` route continues on its existing provider credential lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE` (60,000 ms), and strictly returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease). With the HashiCorp Vault adapter as the port, a sealed Vault is an outage that the lease covers, and a Vault that no longer admits the gateway is not: the refused login ends the lease. The refusal stands until a login succeeds, for every reference and whether a read or the token's replacement met it: a Vault sealed or unreachable after it is `SecretNotFound` too, and the lease of a reference that no read had yet found refused is not served but ends; once a login succeeds, an outage is one again. A path the policy stops allowing is not an outage either while the login its `403` started takes longer than the read may wait (700 ms): the read is `SecretNotFound` and the lease ends. After a refused login, a read whose login has not ended in time is `SecretNotFound` too. A path the policy refused stays `SecretNotFound` through a sealed Vault, under the reference that met the `403` and under another reference to the same path, while a path Vault did not refuse is `Unavailable`; a read of it that succeeds makes an outage one again. A login Vault refuses while a read waits on a held Vault ends that read as `SecretNotFound` within its deadline.
 
-**Does not show.** Wall-clock lease expiry against a live LLM provider proxy.
+**Does not show.** Wall-clock lease expiry against a live LLM provider proxy. A refusal the worker answers after the caller stopped waiting at the deadline is lost and reaches the caller as a timeout, which the lease covers for at most its minute (VH14); the 50 ms margin is not measured under load. The broker keys a lease by the reference as the route names it, so a reference named both bound to its backend and unbound holds two leases; a per-path withdrawal seen through one form ends the other at its next read, and the other is served until then (VH16).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
 - `tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease`
+- `tatarus-vault-hashicorp::vault::a_model_routes_lease_covers_an_outage_and_not_a_withdrawal`
+- `tatarus-vault-hashicorp::vault::a_withdrawal_stands_while_the_login_it_started_goes_on`
+- `tatarus-vault-hashicorp::vault::after_a_refused_login_one_that_has_not_ended_is_not_an_outage`
+- `tatarus-vault-hashicorp::vault::a_refusal_stands_through_an_outage_until_a_login_succeeds`
+- `tatarus-vault-hashicorp::vault::a_refusal_only_the_tokens_replacement_met_is_not_undone_by_a_sealed_vault`
+- `tatarus-vault-hashicorp::vault::a_refusal_only_the_tokens_replacement_met_is_not_undone_by_an_unreachable_vault`
+- `tatarus-vault-hashicorp::vault::a_refusal_one_reference_met_stands_for_another`
+- `tatarus-vault-hashicorp::vault::a_path_vault_refused_stays_refused_through_an_outage_for_every_reference_to_it`
+- `tatarus-vault-hashicorp::vault::a_login_refused_while_vault_holds_a_read_ends_the_read_as_not_found`
 
 ### DEP-126: The relationship store's deadline is 50 ms
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms) as `StoreError::Timeout` (HTTP 503).
+**Shows.** `RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms) as `StoreError::Timeout` (HTTP 503). On the wall clock, a check through the OpenFGA client of a server that stays silent for 400 ms returns `Timeout` after at least 50 ms and well before the answer, a caller that asks for 30 s still gets 50 ms, and the late answer is not returned for the next question. A check that finds the worker busy with checks given up on is a timeout only once its own 50 ms have passed.
 
-**Does not show.** Measuring wall-clock network latency against a live delayed OpenFGA server.
+**Does not show.** A server delayed by 45 ms and by 55 ms on the wall clock: the boundary is shown with reported times only. A delayed real OpenFGA, and the deadline on the reference rig (RS4).
 
 Tests:
 - `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
 - `tatarus-relationship::property_invariants::deadline_is_strictly_50_ms`
+- `tatarus-relationship-openfga::store::a_store_that_does_not_answer_is_a_timeout_at_the_deadline`
+- `tatarus-relationship-openfga::store::a_question_is_never_refused_with_time_left`
 
 ### DEP-127: Calls that need a relationship check get 503 when the store is down or late
 
 Partial; security-critical; components at level library.
 
-**Shows.** When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive` or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never allowing the call.
+**Shows.** When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive` or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never allowing the call. With the OpenFGA client as the port and its server stopped, a call to a tool that is not read-only gets that 503, and so does every call when the store answers with something that is not an answer. If one answer is negative and the other is an internal error or hits the traversal limit, the matching cached decision is discarded. A later outage leaves a separate task eligible for fallback.
 
-**Does not show.** Stopping a live OpenFGA container and verifying the HTTP `Retry-After` header at the gateway edge.
+**Does not show.** Verifying the HTTP `Retry-After` header at the gateway edge, and that the backend receives nothing: no Engine or binary runs Gate 5 (RS1). Stopping a real OpenFGA in CI: that test is ignored without `TATARUS_OPENFGA_BIN` and was run by hand.
 
 Tests:
 - `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
 - `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
+- `tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most`
+- `tatarus-relationship-openfga::adapter::an_answer_that_cannot_be_used_is_not_covered_by_an_earlier_one`
+- `tatarus-relationship-openfga::adapter::a_partial_denial_invalidates_only_the_matching_cached_answer`
+- `tatarus-relationship-openfga::store::a_store_that_is_not_there_is_an_outage`
 
 ### DEP-128: Cached relationship answers are used only for read-only tools
 
@@ -4544,6 +4855,7 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
 - `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
+- `tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most`
 
 ### DEP-129: A cached relationship answer is used for up to 5 seconds
 
@@ -4556,6 +4868,7 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
 - `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
+- `tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most`
 
 ### DEP-153: The Valkey security instance's deadline is 10 ms
 
@@ -4579,6 +4892,40 @@ Partial; security-critical; components at level library, primitives.
 Tests:
 - `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 - `tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap`
+
+### DEP-162: With the Audit Ledger down, receipts and checkpoints spool to local disk
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the link to the ledger returning unavailable, 1,000 receipts are recorded and written to the spool on disk, each signed with the node's audit key and chained to the one before; the ledger holds none and the spool holds all 1,000. When the link answers again, all 1,000 arrive in order, every one verifies against the chain (`append_receipt`), and the ledger records no gap; a flushed shutdown then delivers a checkpoint over all 1,000 that the ledger countersigns. A checkpoint signed on time while the ledger was unreachable waits in the spool and arrives when the ledger is back, verified and countersigned.
+
+**Does not show.** A ledger process stopped and started: the link is in process and is told to fail (RS1). The clock is manual, so the 1,000 receipts are covered by the final checkpoint alone; a checkpoint written during an outage is shown in the second test with one receipt. Receipts and checkpoints of one stream; 1,000 decisions on a node are 1,000 receipt bodies the test makes.
+
+Tests:
+- `tatarus-receipt-spool::spool::a_thousand_receipts_made_while_the_ledger_is_down_all_arrive_later`
+- `tatarus-receipt-spool::spool::a_checkpoint_spooled_through_an_outage_is_marked_late_and_a_prompt_one_is_not`
+
+### DEP-163: A checkpoint that arrives late is marked
+
+Partial; security-critical; components at level library.
+
+**Shows.** A checkpoint signed 10 s after the spool opened, with the ledger reachable, arrives at once and the ledger stores it without a late mark. The next, signed at 20 s while the ledger is unreachable, waits in the spool and arrives at 35 s, and the ledger stores it marked late, with the time it was signed and the time it arrived as the test set them. Both are countersigned.
+
+**Does not show.** Several intervals' worth of checkpoints: one is spooled. When a burst of spooled checkpoints arrives together the ledger marks late only the first, since it measures the arrival against the previous arrival (`OBS-085`, RS5); that is the ledger's rule and is not tested here. The outage is a link that answers unavailable, not a stopped ledger (RS1).
+
+Tests:
+- `tatarus-receipt-spool::spool::a_checkpoint_spooled_through_an_outage_is_marked_late_and_a_prompt_one_is_not`
+
+### DEP-164: High-impact calls get 503 once the local spool is full
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the ledger unreachable and the spool at its capacity, `Recorder::admit_high_impact` answers `Refuse` with a `Retry-After` of the configured 7 seconds, and `record` answers `Full`; under the capacity it admits. Once the ledger is reachable and the spool drains, it admits again.
+
+**Does not show.** A `503` on the wire, a `Retry-After` header and a backend that receives nothing: the answer is a value for an enforcement point that does not yet ask (RS1). The ledger is a link told to fail, not a stopped process.
+
+Tests:
+- `tatarus-receipt-spool::spool::the_fill_is_reported_at_each_level_and_a_full_spool_refuses`
 
 ### DEP-165: The primary database's deadline is 50 ms
 
@@ -4932,6 +5279,18 @@ Tests:
 - `tatarus-revocation-api::no_audit_mode::signed_revocation_reader_policy_refuses_every_audit_or_log_only_key`
 - `tatarus-revocation-api::no_audit_mode::revocation_wire_and_kill_schemas_reject_audit_and_log_only_keys`
 
+### RMP-014: Phase 0 delivers tracing
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** Phase 0 has a tracing library: W3C trace context in and out, and spans exported to an OpenTelemetry collector over mutual TLS. A gateway request span and the spans inside it reach the collector in one trace.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The verification, one trace for a request through the Phase 0 deployment retrieved from the trace backend, is not met. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, require explicit selection and TATARUS_OTELCOL_BIN. Local verification used the core binary from archive v0.120.0, which reports 0.120.1 (TR9).
+
+Tests:
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
+- `tatarus-trace::context::a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_hop`
+
 ### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
 
 Partial; security-critical; components at level library, none.
@@ -4945,6 +5304,21 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-016: Phase 0 delivers the local receipt spool
+
+Partial; security-critical; components at level library.
+
+**Shows.** `tatarus-receipt-spool` is a local receipt spool on the node's disk. Two receipts recorded while the ledger is unreachable are written, and the spool is then dropped without closing the stream; the drop writes what is queued and a final checkpoint, which a killed process would not (the torn tail below is what a kill leaves). With nothing running, `read_spool` reads the directory and finds both, in order, numbered 1 and 2; the next run of the spool on the same directory delivers them to the ledger and continues the chain with receipt 3. Five receipts and a final checkpoint that a shutdown could not deliver in 300 ms are still in the spool after it, the ledger holds only the twenty before them, and the next run delivers them, closes the gap the ledger had opened, and goes on. A frame that a crash left partly written at the end of the last segment, whether its length runs past the end or zero bytes follow it, is ignored by `read_spool` and cut by the next `open`, and the chain continues. A crash between the segment a compaction writes and the removal of the segments it replaces leaves both on disk; the next `open` reads them all, accepts the new header as the old chain with its checkpoints resumed, compacts again and continues, and `read_spool` reads them. A node whose clock is stepped back ten seconds behind the last checkpoint the ledger holds, coming back with a new key, signs its next checkpoint no earlier than that one, and the ledger countersigns it.
+
+**Does not show.** A Phase 0 node process. The decision is a `ReceiptBody` the test hands to `Recorder::record`; nothing decides a request. The process is not restarted: the spool is dropped and opened again in one process, which exercises the same recovery path. Whether the directory survives a replacement of the pod depends on the volume (`DEP-Q1`); the tests use a temporary directory on one container.
+
+Tests:
+- `tatarus-receipt-spool::spool::a_receipt_survives_a_restart_in_the_spool_and_is_delivered_by_the_next_run`
+- `tatarus-receipt-spool::spool::a_shutdown_the_ledger_misses_keeps_the_undelivered_entries_for_the_next_run`
+- `tatarus-receipt-spool::spool::a_torn_tail_is_cut_on_the_next_open_and_the_chain_continues`
+- `tatarus-receipt-spool::spool::a_crash_between_compaction_and_the_removal_of_the_old_segments_is_recovered`
+- `tatarus-receipt-spool::spool::a_node_whose_clock_is_behind_the_ledgers_last_checkpoint_resumes_after_it`
 
 ### RMP-020: Phase 0 writes the token profile as a conformance suite
 
@@ -5050,9 +5424,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent` (binding the forward's operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal` replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas, quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`, or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome` in reconciliation until a byte-identical retry on the same node succeeds. On the Envoy `ext_proc` request path, run in process through `tatarus_extproc::process_request`, the intent port is the recorder itself (`record_by_digest`): the signed, verified `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward (a digest fixed in the test from `sha256sum`) and a quorum acknowledged it before the token exchange was asked; with no quorum the exchange is never asked and the call ends `503 record_unavailable`; an intent written before a Token Service outage, or one that became durable after the port stopped waiting, gets a signed `not_sent` outcome. On that path a call the recorder's policy would leave unrecorded (a harmless read under `StateChangingOrHighImpact`) is refused with nothing written and no exchange asked, with the replicas down or up; and a `not_sent` close that lost its quorum is handed to the caller whole, and a retry makes it durable. The response half of that path ends a sent call once: a committed call whose response gate 8 releases is recorded `committed` before the response is handed back; one whose response gate 8 withholds is recorded `committed` with `response_withheld`; no answer is recorded `unknown` and the caller is told `outcome_unknown`; a reply that never reached Envoy is recorded `not_sent`; when the WAL is lost after the backend acted the response is still delivered, the signed outcome is returned to retry and reconciliation reports the intent until it is durable; when the node key is no longer in force the response is delivered and the outcome is returned unsigned and not retryable; a sent call that is dropped is reported by reconciliation.
+**Shows.** The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent` (binding the forward's operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal` replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas, quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`, or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome` in reconciliation until a byte-identical retry on the same node succeeds. On the Envoy `ext_proc` request path, run in process through `tatarus_extproc::process_request`, the intent port is the recorder itself (`record_by_digest`): the signed, verified `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward (a digest fixed in the test from `sha256sum`) and a quorum acknowledged it before the token exchange was asked; with no quorum the exchange is never asked and the call ends `503 record_unavailable`; an intent written before a Token Service outage, or one that became durable after the port stopped waiting, gets a signed `not_sent` outcome. On that path a call the recorder's policy would leave unrecorded (a harmless read under `StateChangingOrHighImpact`) is refused with nothing written and no exchange asked, with the replicas down or up; and a `not_sent` close that lost its quorum is handed to the caller whole, and a retry makes it durable. The response half of that path ends a sent call once: a committed call whose response gate 8 releases is recorded `committed` before the response is handed back; one whose response gate 8 withholds is recorded `committed` with `response_withheld`; no answer is recorded `unknown` and the caller is told `outcome_unknown`; a reply that never reached Envoy is recorded `not_sent`; when the WAL is lost after the backend acted the response is still delivered, the signed outcome is returned to retry and reconciliation reports the intent until it is durable; when the node key is no longer in force the response is delivered and the outcome is returned unsigned and not retryable; a sent call that is dropped is reported by reconciliation. A replica also runs as a process: three `tatarus-wald` binaries, each started from files on its own directory, acknowledge a mint record on a quorum over mutual TLS; with one stopped the write still succeeds, with two stopped it fails `record_unavailable`, and a replica that is restarted or killed still holds what it acknowledged. The process takes its grants from an access document signed by a platform administrator of the pinned trust roots: a writer with a valid certificate and audit key but no grant for the kind, and a workload the document does not name, are refused, as is a granted writer whose audit key is certified under other roots or whose certificate comes from another authority; the configuration schema has no member that names a grantee, so a configuration with `writers` or `readers` is refused; the process does not start, does not open its log and writes nothing to its state directory on a document signed by another role or an unknown key, carrying the signature of another document, for another deployment, not naming this replica, making a replica a writer, or older than one it accepted. A start that fails later (address in use, a log directory that is not private) leaves the version of the document unrecorded, and a `SIGTERM` during a start that waits on the Workload API ends the process. Both `check-config` and `serve` reject PEM certificates that expired an hour ago or take effect in an hour. They also reject two paths to the same directory for the log and version state.
 
-**Does not show.** A deployed gateway process wiring `DispatchRecorder` into agentgateway or Envoy live traffic (the Envoy path is exercised in process, with scripted replicas, Engine and Token Service), three-zone physical WAL deployment, or continuous production reconciliation. On the Envoy path only the intent and the outcome are written: no mint record, approval-use record or receipt, so reconciliation of a committed high-impact call there reports those three as missing. What the backend did is the adapter's reading of the response and nothing checks it. Nothing retries an unrecorded outcome on its own.
+**Does not show.** A deployed gateway process wiring `DispatchRecorder` into agentgateway or Envoy live traffic (the Envoy path is exercised in process, with scripted replicas, Engine and Token Service), three-zone physical WAL deployment, or continuous production reconciliation. On the Envoy path only the intent and the outcome are written: no mint record, approval-use record or receipt, so reconciliation of a committed high-impact call there reports those three as missing. What the backend did is the adapter's reading of the response and nothing checks it. Nothing retries an unrecorded outcome on its own. The replica process is not deployed by any manifest or CI rig, runs on loopback in one machine in these tests, reads its access document only at start, and replicas on different versions of it are not detected (`WD1`, `WD2`). Its configuration file chooses the trust-root pin and the version state and is trusted (`WD9`), and a caller it turns away leaves no line in its log (`WD10`).
 
 Tests:
 - `tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile`
@@ -5078,6 +5452,24 @@ Tests:
 - `tatarus-extproc::wal_intent::a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry`
 - `tatarus-extproc::wal_intent::a_sent_call_that_is_dropped_leaves_its_intent_for_reconciliation_to_report`
 - `tatarus-extproc::wal_intent::an_outcome_the_node_key_will_not_sign_is_reported_and_is_not_retryable`
+- `tatarus-wald::replica_process::three_processes_hold_a_quorum_through_a_stop_and_keep_their_log`
+- `tatarus-wald::replica_process::only_the_grants_of_the_signed_document_are_applied`
+- `tatarus-wald::replica_process::a_document_the_replica_must_not_run_on_stops_the_start`
+- `tatarus-wald::replica_process::a_withdrawn_grant_cannot_be_put_back_with_the_older_document`
+- `tatarus-wald::replica_process::the_configuration_has_no_member_that_names_a_grantee`
+- `tatarus-wald::replica_process::check_config_records_nothing_and_runs_beside_a_serving_replica`
+- `tatarus-wald::replica_process::check_config_and_serve_reject_a_pem_identity_outside_its_validity_window`
+- `tatarus-wald::replica_process::check_config_and_serve_reject_two_names_for_the_same_state_directory`
+- `tatarus-wald::replica_process::a_caller_whose_certificate_names_no_pod_is_turned_away_unless_configured`
+- `tatarus-wald::replica_process::a_second_replica_on_the_same_directories_does_not_start`
+- `tatarus-wald::replica_process::a_start_that_fails_after_the_checks_does_not_make_its_document_the_floor`
+- `tatarus-wald::replica_process::a_signal_during_a_slow_start_ends_the_process`
+- `tatarus-wald::replica_process::a_workload_api_identity_without_the_agents_account_is_refused`
+- `tatarus-wal::suite::access_document::a_signed_document_gives_each_workload_its_own_grant_and_no_other`
+- `tatarus-wal::suite::access_document::a_document_nobody_with_the_role_signed_is_refused`
+- `tatarus-wal::suite::access_document::a_document_changed_after_signing_is_refused`
+- `tatarus-wal::suite::access_document::a_document_that_grants_too_much_or_says_it_twice_is_refused`
+- `tatarus-wal::suite::access_document::an_older_document_is_refused_after_a_newer_one_across_restarts`
 
 ### RMP-036: Phase 1 delivers the Audit Ledger and checkpoints
 
@@ -5230,14 +5622,22 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors. Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits.
+**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors. Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits. The advisor port has an adapter to an Open Policy Agent: `tatarus-advisor-opa` asks the Data API of an OPA on a local Unix socket, only when the listener runs as the configured account, sends the document whose SHA-256 is the input digest of the permit, and through the real `DecisionEngine` a deny denies, a hold holds for the approvers named, an allow permits nothing Cedar forbids, an unusable answer denies with `policy_error`, and a silent or absent advisor is an outage.
 
-**Does not show.** Live external OPA sidecar transport and full deployed Engine service.
+**Does not show.** No shipped binary consults the advisor (`OA1`), so the full deployed Engine service with a Rego advisor is not shown. CI runs the adapter against a scripted server, and a real OPA 1.4.2 only by hand (`OA8`). The remote mTLS advisor is not built (`OA3`).
 
 Tests:
 - `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 - `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
+- `tatarus-advisor-opa::engine::the_advisor_is_asked_about_exactly_what_the_engine_evaluated`
+- `tatarus-advisor-opa::engine::an_advisor_deny_denies_a_call_cedar_permits`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
+- `tatarus-advisor-opa::engine::an_answer_that_cannot_be_used_denies_with_policy_error`
+- `tatarus-advisor-opa::engine::an_advisor_that_does_not_answer_is_an_outage_and_the_call_does_not_run`
+- `tatarus-advisor-opa::advisor::a_listener_that_runs_as_another_account_is_asked_nothing`
+- `tatarus-advisor-opa::advisor::the_platforms_own_rule_owner_is_refused_at_start`
 
 ### RMP-049: Phase 2 delivers publish-time proofs built on the Engine's own evaluation code
 
@@ -5337,18 +5737,46 @@ Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence`
 - `tatarus-dataplane-diff::phase2_exit_gates::prop_differential_replay_catches_every_single_plane_mutation`
 
+### RMP-057: Phase 2 delivers the relationship store adapter
+
+Partial; security-critical; components at level library.
+
+**Shows.** `tatarus-relationship-openfga` is the relationship store port over the HTTP API of OpenFGA: one batch check of both questions under a pinned authorization model, over mutual TLS to a server that proved a configured SPIFFE ID, inside 50 ms. Through the Gate 5 adapter, a relationship that is removed denies the next call although an earlier answer is cached, a store that is stopped refuses a call to a tool that is not read-only with 503, and a store that does not answer is a timeout at the deadline. An answer under another model, an answer that is not two booleans, a question the store calls invalid and a non-200 status other than 429 or a 5xx are refused without cache fallback. A 429 or 5xx indicates unavailability and can allow a valid cached answer for a read-only call. A server with another SPIFFE ID, or with a certificate from another authority, is sent nothing. The server in these tests is a scripted one that answers in the shape OpenFGA 1.23.0 answers in and, like the TLS listener of OpenFGA, speaks HTTP/1.1 without ALPN; one test repeats the main outcomes over HTTP/2. A question asked while the worker still holds questions that were given up on waits for its turn inside its own deadline and is never refused with time left (the test fails five runs of five against the earlier code, which refused at once).
+
+**Does not show.** Gate 5 in an Engine or a binary: nothing outside `tatarus-relationship` calls the adapter, so no shipped path asks a relationship store (RS1). A real OpenFGA in CI: the four tests in `tests/live_openfga.rs` are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0. Authentication of the adapter to OpenFGA (RS2). The deadline on the reference rig or against a production datastore (RS4).
+
+Tests:
+- `tatarus-relationship-openfga::adapter::a_relationship_that_is_removed_denies_the_next_call`
+- `tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most`
+- `tatarus-relationship-openfga::adapter::an_answer_that_cannot_be_used_is_not_covered_by_an_earlier_one`
+- `tatarus-relationship-openfga::store::both_questions_go_out_as_one_batch_check_under_the_pinned_model`
+- `tatarus-relationship-openfga::store::an_answer_that_is_not_two_booleans_is_never_a_relationship`
+- `tatarus-relationship-openfga::store::a_server_that_cannot_prove_the_stores_identity_is_asked_nothing`
+- `tatarus-relationship-openfga::store::a_store_that_does_not_answer_is_a_timeout_at_the_deadline`
+- `tatarus-relationship-openfga::store::a_question_is_never_refused_with_time_left`
+- `tatarus-relationship-openfga::store::the_same_answers_over_http2`
+
 ### RMP-058: Phase 2 delivers external vault adapters
 
 Partial; security-critical; components at level library.
 
-**Shows.** Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at the egress boundary while refusing direct agent reads and scrubbing echoed credentials.
+**Shows.** Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at the egress boundary while refusing direct agent reads and scrubbing echoed credentials. `tatarus-vault-hashicorp` is the port over the HTTP API of HashiCorp Vault and OpenBao: a login through the certificate auth method with the SVID of the workload, so that no Vault credential is configured, then, once for each token, a question about what is mounted at the path, and a GET of the path the configuration names for the reference, over mutual TLS to a server that proved a configured SPIFFE ID. A reference that is not configured, or not a HashiCorp Vault one, is not asked about, nor is one tenant's reference under another configured tenant, and a server with another identity or from another authority is sent nothing. Only a reply with a lease, from a mount of the configured engine, is released, with the lease as its life. A revoked token is replaced by one new login; a 403 keeps the token in hand and starts at most one login every ten seconds for each path; a login Vault refused is a refusal, not an outage, and stands through a later outage until a login succeeds. Through `VaultBroker`, the leased credential goes to the egress gateway in the configured header and is scrubbed from text echoed back, and a request by an agent is refused before Vault is asked. The Vault in these tests is a scripted one that answers in the shapes Vault 1.18.5 answers in.
 
-**Does not show.** Concrete HTTP/TLS wire clients for HashiCorp Vault, AWS Secrets Manager and GCP Secret Manager.
+**Does not show.** The broker on a deployed egress path: no crate outside tatarus-vault calls it, so no tool call through a gateway gets a credential from Vault (VH1). A real Vault or OpenBao in CI: the ten tests in tests/live_vault.rs are ignored without TATARUS_VAULT_BIN and were run by hand against Vault 1.18.5 and OpenBao 2.7.3 with PostgreSQL 16.15 (VH12). Adapters for AWS Secrets Manager, GCP Secret Manager and Azure Key Vault. Credentials that Vault issues without a lease (VH4). Access taken away at the role ends only when the token in hand is replaced or revoked (VH13).
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
 - `tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed`
 - `tatarus-vault::property_invariants::secret_ref_rejects_traversal_and_unsafe_paths`
+- `tatarus-vault-hashicorp::vault::a_leased_secret_is_released_with_its_lease_as_its_life`
+- `tatarus-vault-hashicorp::vault::the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent`
+- `tatarus-vault-hashicorp::vault::a_value_vault_stores_is_never_released_as_a_short_lived_one`
+- `tatarus-vault-hashicorp::vault::a_reference_that_is_not_configured_is_not_asked_about`
+- `tatarus-vault-hashicorp::vault::a_server_that_is_not_the_configured_vault_is_asked_nothing`
+- `tatarus-vault-hashicorp::vault::a_revoked_token_is_replaced_by_one_new_login`
+- `tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine`
+- `tatarus-vault-hashicorp::vault::a_403_keeps_the_token_in_hand_and_each_path_has_its_own_budget`
+- `tatarus-vault-hashicorp::vault::a_refused_login_is_a_refusal_and_is_not_tried_again_at_once`
 
 ### RMP-059: Phase 2 delivers the global revocation tier and partition mode
 

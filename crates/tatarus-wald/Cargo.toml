@@ -1,0 +1,38 @@
+[package]
+name = "tatarus-wald"
+description = "A Receipt WAL replica as a process: tatarus-wal's replica endpoints over SPIFFE mutual TLS, with its grants taken from a signed, versioned access document"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tatarus-wald"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-net.workspace = true
+tatarus-revocation-state.workspace = true
+tatarus-trust.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+
+[dev-dependencies]
+rustix.workspace = true
+serde_json.workspace = true
+tatarus-crypto.workspace = true
+tatarus-devpki.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

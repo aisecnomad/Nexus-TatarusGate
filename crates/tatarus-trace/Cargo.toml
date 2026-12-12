@@ -1,0 +1,32 @@
+[package]
+name = "tatarus-trace"
+description = "Tracing for the gateway: W3C trace context validated at Gate 1, baggage held to an allowlist, spans with a closed set of typed attributes, and an OTLP/HTTP JSON exporter that never blocks or fails a request"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+
+[dev-dependencies]
+hyper.workspace = true
+serde_json.workspace = true
+tatarus-devpki.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

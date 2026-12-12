@@ -16,11 +16,14 @@
 //!   single **60-second** provider credential lease continuation for model
 //!   routes only (`DEP-122`), and zero vault calls on uncredentialed routes
 //!   (`ARCH-179`).
+//! - [`conformance`]: the broker conformance suite every adapter of
+//!   [`ExternalVaultPort`] runs from its tests (`IDN-113`, `IDN-114`).
 
 #![forbid(unsafe_code)]
 
 pub mod auth;
 pub mod broker;
+pub mod conformance;
 pub mod credential;
 pub mod native;
 

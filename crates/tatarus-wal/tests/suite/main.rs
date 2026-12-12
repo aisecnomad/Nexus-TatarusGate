@@ -6,6 +6,8 @@
 //! as the test functions, as it does in the other crates' test suites.
 
 #[cfg(test)]
+mod access_document;
+#[cfg(test)]
 mod attribution;
 #[cfg(test)]
 mod common;
