@@ -43,10 +43,11 @@ be in someone else's hands.
    the same way by every desk, so it proves nothing. A desk that has the new
    Registry refuses it with 403 `assertion_refused`. If a desk accepts it, or
    refuses it as `approver_not_eligible`, that desk still holds the old
-   Registry. Do not use a live ticket: each refused assertion counts against
-   the ticket's limit of 16, and the 16th voids the ticket (429
-   `exhausted`). Do not use a drill ticket either: an approval on one counts
-   as a false accept for its group. Keep any unverified desk out of service.
+   Registry. Do not use a live ticket: each assertion that a desk refuses
+   with 403 `assertion_refused` counts against the ticket's limit of 16. The
+   16th refusal is answered with 429 `exhausted` and voids the ticket. Do not
+   use a drill ticket either: an approval on one counts as a false accept for
+   its group. Keep any unverified desk out of service.
 
 3. Identify affected tickets from the intake caller's own records: the
    ticket ids it registered and each intake receipt (`recipients`,
@@ -113,11 +114,12 @@ be in someone else's hands.
 ## Exit check
 
 - Every desk refuses assertions from the approver's old credentials.
-- No pending ticket can still be approved by the revoked approver. Every
-  desk refuses their credentials (first bullet), and the deployment's own
-  ticket records show no pending ticket notified to them, or each such
-  ticket is cancelled or has expired. A reload does not change a ticket's
-  notified approvers; the desk refuses the revoked approver at the assertion.
+- No pending ticket can still reach `approved` with the revoked approver's
+  approval. Every desk refuses their credentials (first bullet), and the
+  deployment's own ticket records show no pending ticket notified to them, or
+  each such ticket is cancelled or has expired. A reload does not change a
+  ticket's notified approvers; the desk refuses the revoked approver at the
+  assertion.
 - The redeemer holds the higher Registry (or, until it does, the revocation
   in `live_revoked_people`), and redemption was unblocked only after that was
   confirmed.
@@ -155,8 +157,8 @@ check exists only in a redeemer the deployment builds on the library.
 
 The Registry publisher, cancellation and redemption controls and durable
 approval history, including the authenticator counter of each approval,
-require deployment integrations (`OPS-069`). The quarterly revoked-credential
-check (see Drill) has no tool behind it. The re-enrolment ceremony runs on
+require deployment integrations. The 5-minute target of `OPS-069` depends on
+them. The quarterly revoked-credential check (see Drill) has no tool behind it. The re-enrolment ceremony runs on
 the Verifier ([enrol an approver](enrol-an-approver.md)), but the identity
 provider's sign-in, the bridge that signs the enrolment grant, the
 two-signer Registry signing of the result and dropping the replaced
