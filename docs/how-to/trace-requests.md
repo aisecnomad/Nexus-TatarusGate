@@ -111,7 +111,8 @@ receiver above and a file exporter, export spans, and compare what the collector
 was sent, field by field. Select these ignored tests explicitly and point
 `TATARUS_OTELCOL_BIN` at a collector with the OTLP receiver and file exporter. Both tests passed
 locally with the Linux amd64 core distribution from the checksum-verified `v0.120.0` archive.
-The binary in that archive reports `otelcol version 0.120.1`.
+The [Linux FIPS candidate](release-2-capability-pack.md) pins that archive.
+Its binary reports `otelcol version 0.120.1`.
 
 ```bash
 TATARUS_OTELCOL_BIN=/path/to/otelcol cargo test -p tatarus-trace --test live_collector -- --ignored

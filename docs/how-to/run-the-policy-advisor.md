@@ -187,8 +187,9 @@ real `DecisionEngine`: the document sent hashes to the permit's input digest,
 each answer of the contract, some fifty answers that are not, an answer just
 inside the deadline and one just after it, the input limit, and each outage.
 
-To run it against a real OPA (the tests are skipped without one, and CI does
-not run them, [OA8](../kernel/known-limits.md#tatarus-advisor-opa)):
+The [Linux FIPS candidate](release-2-capability-pack.md) runs the four live
+tests with OPA 1.4.2. Run them against your own version before upgrading
+([OA8](../kernel/known-limits.md#tatarus-advisor-opa)).
 
 ```bash
 TATARUS_OPA_BIN=/path/to/opa cargo test --locked -p tatarus-advisor-opa --test live_opa -- --ignored --nocapture

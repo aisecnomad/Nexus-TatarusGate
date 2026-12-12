@@ -20,7 +20,7 @@ access and renewal of a token issued before payment protection was enabled.
   race detector and checks ten exact rollout, admission, discovery and route
   publication tests. The Go test binary has its own digest and makes
   no FIPS claim. Install the workflow's Go toolchain and a C compiler.
-  It inventories the 39 external tests and three
+  It inventories the 63 external tests and four
   release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
@@ -42,6 +42,14 @@ replay tests. Use Go 1.26.11 with `GOTOOLCHAIN=local` and set
 [the stock Envoy 1.40.2 workflow](../../.github/workflows/envoy-wire-server.yml).
 Set `TATARUS_SPIRE_ARCHIVE` to the absolute path of the Linux
 amd64 musl archive pinned by the [SPIRE rehearsal](../../examples/spire-workload-api/rehearse.py).
+Use the Linux amd64 OPA 1.4.2 static build, OpenFGA 1.23.0, OpenTelemetry
+Collector 0.120.0 archive and OpenBao 2.7.3 pinned by the fixture script.
+Set `TATARUS_OPA_BIN`, `TATARUS_OPENFGA_BIN`, `TATARUS_OTELCOL_BIN` and
+`TATARUS_VAULT_BIN` to their absolute executable paths. Leave
+`TATARUS_VAULT_POSTGRES_URL` unset. Each database lease test provisions
+its own password-protected PostgreSQL cluster on loopback and stops it
+after the test. Require all twenty adapter cases and verify the executable
+digests in `adapter_sha256`.
 Configure the checksum-verified binaries in
 [`TATARUS_KUBE_FIXTURES`](reviewed-workload-admission.md) and all paths
 and the model digest in the [media fixture guide](media-inspection.md).
@@ -58,7 +66,7 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
 The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
 and saves a version 2 report after all checks pass. Inspect the result against
 the manifest. Require every row from 1 through 13, the separate governance
-group and exactly 39 external passes. Each named case must run once in
+group and exactly 63 external passes. Each named case must run once in
 the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
 an ordinary library in place of a test binary and changed executable hashes.
 
@@ -69,8 +77,8 @@ the five durable exchange-proof cases, native PostgreSQL replay, SPIRE
 rotation and withdrawal, and SPIRE outage and recovery. Require all 15 stock
 Envoy wire cases, the signed read, annotation and outage case, grpc-go
 interoperability, the relay read and mint outage, a network-isolated Docker
-workspace read, six live taint checks and the token service nonce restart
-and session-loss check. Three of the live taint checks cover [protected recordings](protected-recordings.md).
+workspace read, ten live taint checks and the token service nonce restart
+and session-loss check. Six of the live taint checks cover [protected recordings](protected-recordings.md).
 They exercise separate conversion and release decisions, durable MNPI taint
 on withheld results, and refusal of late, mismatched or unacknowledged results.
 Compare the commit, parents, OS, kernel, target and executable hashes against the
@@ -80,7 +88,7 @@ supply an independent audit or establish a deployment result.
 
 ## Release measurements
 
-Hosted CI lists the three release-only measurements in
+Hosted CI lists the four release-only measurements in
 `release_measurements_pending`. It cannot establish timing on the reference
 hardware. On a dedicated, quiet reference worker, use the same fixtures
 and commit with a fresh target and report path.
@@ -94,8 +102,8 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" --regression \
 ```
 
 This uses the release test profile throughout. It requires the signing,
-hook-cost and Cedar latency tests to run, prints their measurements, and
-will only publish a report with an empty pending list after all three pass.
+paired exchange, hook-cost and Cedar latency tests to run, prints their measurements, and
+will only publish a report with an empty pending list after all four pass.
 Keep the raw timings and reference worker configuration with the result.
 
 ## Interpreting a candidate

@@ -287,7 +287,9 @@ loaded to hand the answer over in those 50 ms
 
 ## Run the tests against your Vault or OpenBao
 
-The ordinary tests use a scripted Vault. The tests in
+The ordinary tests use a scripted Vault. The [Linux FIPS candidate](release-2-capability-pack.md)
+uses OpenBao 2.7.3 and an isolated PostgreSQL cluster per database case.
+Use a disposable database for local runs as well. The tests in
 `tests/live_vault.rs` start a real development server for each test, with a
 listener like the one above, and configure it as root:
 

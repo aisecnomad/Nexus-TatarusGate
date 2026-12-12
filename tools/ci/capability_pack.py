@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
 import platform
 import re
+import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -50,8 +53,15 @@ SPIRE = (
     ("tatarus-net", "workload_api", "live_spire_socket_rotates_and_withdraws_the_selected_credential"),
     ("tatarus-net", "workload_api", "live_spire_outage_stops_serving_at_expiry_and_recovers_after_renewal"),
 )
-# These three explicitly require release optimizations and an isolated host.
+ADAPTER_DIGESTS = {
+    "TATARUS_OPA_BIN": "2c0ccdbbe0b8e2a5d12d9c42d92f1f34f494ffb32d1f3c4ddc36101be637d66f",
+    "TATARUS_OPENFGA_BIN": "af0ca4f72c868c1011efac696f3aadd2a13892feb842cc4311fc77e69fdf594d",
+    "TATARUS_OTELCOL_BIN": "c729697d220edd302d4be1465092a5c8f6a4e72a9f7c42f1cf020a079f97feb1",
+    "TATARUS_VAULT_BIN": "3bc86bbae4adaa1c79bb84670a09d4add3a4a4533d8f7eae95e23127a64a6ff8",
+}
+# These require release optimizations and an isolated host.
 MEASUREMENTS = (
+    ("tatarus-tokend", "forwarded_proof", "local_paired_exchange_cost"),
     ("tatarus-exchange-proof", "exchange", "high_assurance_cost"),
     ("tatarus-pep", "cost", "what_the_hook_costs_per_call"),
     ("tatarus-policy", "latency", "policy_evaluation_meets_the_release_gate"),
@@ -82,8 +92,40 @@ MEDIA_FILES = tuple(
     for kind in ("recorded", "injected")
 )
 
+VAULT_DATABASE_TESTS = (
+    "live_a_database_credential_is_released_with_its_lease_and_ends_with_it",
+    "live_a_database_credential_ends_with_the_token_that_read_it",
+    "live_the_broker_conformance_suite_passes",
+)
+
 # (crate directory, integration-test target or None for lib, exact libtest name)
 REQUIRED = (
+    *(("tatarus-advisor-opa", "live_opa", name) for name in (
+        "a_real_opa_answers_each_of_the_three_decisions_and_a_stopped_one_is_an_outage",
+        "a_real_opa_asked_for_a_rule_it_does_not_define_denies_every_call",
+        "a_real_opa_whose_policy_fails_to_evaluate_denies",
+        "a_real_opa_whose_deny_rule_hits_a_builtin_error_denies_and_does_not_fall_through_to_allow",
+    )),
+    *(("tatarus-relationship-openfga", "live_openfga", name) for name in (
+        "a_real_openfga_answers_both_questions_and_a_removed_tuple_denies_the_next_call",
+        "a_real_openfga_refuses_what_its_model_does_not_define_and_the_adapter_says_so",
+        "a_real_openfga_that_gives_up_on_a_deep_question_is_not_read_as_no_relationship",
+        "a_real_openfga_answers_inside_the_deadline_and_a_stopped_one_is_an_outage",
+    )),
+    *(("tatarus-trace", "live_collector", name) for name in (
+        "a_real_collector_reads_every_field_as_it_was_meant",
+        "a_real_collector_that_stops_costs_spans_and_never_a_wait",
+    )),
+    *(("tatarus-vault-hashicorp", "live_vault", name) for name in (
+        "live_a_value_vault_stores_is_never_released",
+        "live_a_passthrough_lease_is_what_it_looks_like",
+        "live_only_the_configured_identity_logs_in",
+        "live_the_listener_must_prove_the_configured_identity",
+        "live_a_revoked_token_is_replaced",
+        "live_a_sealed_vault_is_an_outage",
+        "live_reads_answer_inside_the_deadline",
+        *VAULT_DATABASE_TESTS,
+    )),
     (
         "tatarus-memory",
         "postgres",
@@ -129,6 +171,10 @@ REQUIRED = (
         "live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage",
     ),
     ("tatarus-extproc-server", "devproxy", "isolated_workbench_read_reaches_the_engine"),
+    ("tatarus-state-store", "live_taint", "media::upgrade_refuses_foreign_schema_and_table_owners_before_backfill"),
+    ("tatarus-state-store", "live_taint", "media::hosted_dispatch_cannot_borrow_classes_from_prior_reads_or_siblings"),
+    ("tatarus-state-store", "live_taint", "media::sensitive_writes_need_their_own_sensitive_class"),
+    ("tatarus-state-store", "live_taint", "login::the_binding_admits_only_the_exact_login"),
     ("tatarus-state-store", "live_taint", "concurrent_read_and_commit_use_one_database_authority"),
     (
         "tatarus-state-store",
@@ -192,6 +238,13 @@ def prerequisites(environment: dict[str, str]) -> dict[str, str]:
     if (not envoy.is_absolute() or not envoy.is_file()
             or not os.access(envoy, os.X_OK) or digest(envoy) != ENVOY_DIGEST):
         raise ValueError("missing or unpinned TATARUS_ENVOY_BIN")
+    if "TATARUS_VAULT_POSTGRES_URL" in environment:
+        raise ValueError("the candidate must use a disposable Vault database")
+    for key, expected in ADAPTER_DIGESTS.items():
+        path = Path(environment.get(key, ""))
+        if (not path.is_absolute() or not path.is_file()
+                or not os.access(path, os.X_OK) or digest(path) != expected):
+            raise ValueError(f"missing or unpinned {key}")
     archive = Path(environment.get("TATARUS_SPIRE_ARCHIVE", ""))
     if not archive.is_absolute() or not archive.is_file() or digest(archive) != SPIRE_DIGEST:
         raise ValueError("missing or unpinned TATARUS_SPIRE_ARCHIVE")
@@ -337,6 +390,37 @@ def check_controller(source: Path, environment: dict[str, str]) -> list[dict]:
         return results
 
 
+@contextmanager
+def vault_database(environment: dict[str, str]):
+    """Give one live adapter test a fresh, loopback-only PostgreSQL cluster."""
+    with tempfile.TemporaryDirectory() as scratch:
+        db = Path(scratch) / "data"
+        password = secrets.token_hex(32)
+        with tempfile.NamedTemporaryFile(mode="w", dir=scratch) as bootstrap:
+            bootstrap.write(password + "\n")
+            bootstrap.flush()
+            subprocess.run(
+                ["initdb", "-D", db, "-U", "postgres", "-A", "scram-sha-256",
+                 "--pwfile", bootstrap.name, "--no-sync"],
+                env=environment, check=True, timeout=60, stdout=subprocess.DEVNULL,
+            )
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        # If another process took the port, pg_ctl fails before the test runs.
+        control = ["pg_ctl", "-D", db, "-w", "-t", "30"]
+        subprocess.run(
+            [*control, "-l", Path(scratch) / "postgres.log", "-o",
+             f"-h 127.0.0.1 -p {port} -c unix_socket_directories=", "start"],
+            env=environment, check=True, timeout=45,
+        )
+        try:
+            url = f"postgresql://postgres:{password}@127.0.0.1:{port}/postgres?sslmode=disable"
+            yield dict(environment, TATARUS_VAULT_POSTGRES_URL=url)
+        finally:
+            subprocess.run([*control, "-m", "fast", "stop"], env=environment, check=True, timeout=45)
+
+
 def inspect_pack(
     source: Path, cargo: list[str], environment: dict[str, str], *, execute: bool,
     measurements: bool = False,
@@ -382,15 +466,13 @@ def inspect_pack(
                 argv.append("--test-threads=1")
         checksum = digest(binary)
         print(f"[{row}] {package}/{target or 'lib'} {name}", flush=True)
-        completed = subprocess.run(
-            argv,
-            text=True,
-            stdout=subprocess.PIPE,
-            env=environment,
-            cwd=source / "crates" / package,
-            timeout=300,
-            check=False,
-        )
+        database = run and target == "live_vault" and name in VAULT_DATABASE_TESTS
+        fixture = vault_database(environment) if database else nullcontext(environment)
+        with fixture as env:
+            completed = subprocess.run(
+                argv, text=True, stdout=subprocess.PIPE, env=env,
+                cwd=source / "crates" / package, timeout=300, check=False,
+            )
         if completed.returncode:
             raise RuntimeError(
                 f"{package}/{target} {name} exited {completed.returncode}"
@@ -480,6 +562,7 @@ def record(
         "spire_archive_sha256": SPIRE_DIGEST,
         "envoy_sha256": ENVOY_DIGEST,
         "devcontainer_image": DEVCONTAINER_IMAGE,
+        "adapter_sha256": ADAPTER_DIGESTS,
         "media_model_sha256": MODEL_DIGEST,
         "capabilities": {str(k): v[0] for k, v in capability_matrix.MATRIX.items()},
         "commit": commit,

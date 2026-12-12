@@ -90,7 +90,7 @@ class CapabilityPackTests(unittest.TestCase):
             }
             for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 39)
+        self.assertEqual(len(pack.select(items, root)), 63)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
@@ -135,11 +135,11 @@ class CapabilityPackTests(unittest.TestCase):
         groups = {}
         for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
             groups.setdefault(case[:2], []).append(case[2])
-        self.assertEqual(len(pack.MEASUREMENTS), 3)
+        self.assertEqual(len(pack.MEASUREMENTS), 4)
         self.assertEqual(len(pack.SPIRE), 2)
         live_taint = groups["tatarus-state-store", "live_taint"]
-        self.assertEqual(len(live_taint), 6)
-        self.assertEqual(sum(name.startswith("media::") for name in live_taint), 3)
+        self.assertEqual(len(live_taint), 10)
+        self.assertEqual(sum(name.startswith("media::") for name in live_taint), 6)
         for target, names in groups.items():
             lines = [f"{name}: test" for name in names]
             pack.check_ignored(target, "\n".join(lines))
@@ -234,6 +234,35 @@ class CapabilityPackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ENVOY_BIN"):
                 pack.prerequisites(dict(env, TATARUS_DEVCONTAINER_IMAGE=pack.DEVCONTAINER_IMAGE))
         self.assertIn(pack.DEVCONTAINER_IMAGE, Path(pack.__file__).with_name("phase5-fixtures.sh").read_text())
+
+    def test_external_adapters_require_pinned_binaries_and_a_private_database(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            env = dict(TATARUS_KUBE_FIXTURES=work, TATARUS_MEDIA_FIXTURES=work,
+                       TATARUS_DEVCONTAINER_IMAGE=pack.DEVCONTAINER_IMAGE)
+            for name in ("kube-apiserver", "etcd"):
+                (root / name).touch(mode=0o700)
+            env["TATARUS_ENVOY_BIN"] = str(root / "etcd")
+            with patch.object(pack, "ENVOY_DIGEST", pack.digest(root / "etcd")):
+                with self.assertRaisesRegex(ValueError, "disposable Vault database"):
+                    pack.prerequisites(dict(env, TATARUS_VAULT_POSTGRES_URL="external"))
+                for key in tuple(pack.ADAPTER_DIGESTS):
+                    with self.assertRaisesRegex(ValueError, key):
+                        pack.prerequisites(dict(env, **{key: str(root / "etcd")}))
+                    env[key] = str(root / "etcd")
+                    self.enterContext(patch.dict(pack.ADAPTER_DIGESTS, {key: pack.ENVOY_DIGEST}))
+                with self.assertRaisesRegex(ValueError, "SPIRE_ARCHIVE"):
+                    pack.prerequisites(env)
+
+    def test_vault_database_stops_on_failure_without_exporting_the_url(self):
+        env = {}
+        with patch.object(pack.subprocess, "run") as run, self.assertRaises(RuntimeError):
+            with pack.vault_database(env) as fixture:
+                self.assertIn("@127.0.0.1:", fixture["TATARUS_VAULT_POSTGRES_URL"])
+                raise RuntimeError("test failure")
+        self.assertEqual(env, {})
+        self.assertEqual(run.call_args.args[0][-1], "stop")
+        self.assertNotIn("postgresql://", str(run.call_args_list))
 
     def test_partial_run_cannot_publish_a_report(self):
         with tempfile.TemporaryDirectory() as path:
@@ -362,7 +391,7 @@ class CapabilityPackTests(unittest.TestCase):
                 pack.record(*args)
                 report = json.loads(output.read_text())
                 self.assertEqual(report["parents"], {"source": parent})
-                self.assertEqual(len(report["release_measurements_pending"]), 3)
+                self.assertEqual(len(report["release_measurements_pending"]), 4)
                 release = root / "release.json"
                 with self.assertRaisesRegex(ValueError, "incomplete"):
                     pack.record(release, *args[1:], measurements=True)

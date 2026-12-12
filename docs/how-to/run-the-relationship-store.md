@@ -236,8 +236,9 @@ original expiry.
 
 ## Run the tests against your OpenFGA
 
-CI runs the adapter against a scripted server. Four tests start a real
-OpenFGA and are ignored unless you name the binary:
+The ordinary suite uses a scripted server. The [Linux FIPS candidate](release-2-capability-pack.md)
+runs four live tests with OpenFGA 1.23.0. To exercise your deployment
+version locally, select its executable and run those tests explicitly.
 
 ```bash
 TATARUS_OPENFGA_BIN=/path/to/openfga cargo test -p tatarus-relationship-openfga --test live_openfga -- --ignored --nocapture

@@ -58,7 +58,7 @@ jobs:
           digest="$(sha256sum < "$binary")"
           printf '### Linux FIPS candidate regression\n\nCommit `%s`\n\nTree `%s`\n\nTarget `%s`\n\ntatarusctl SHA-256 `%s`\n' \
             "$commit" "$tree" "$target" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
-          echo 'All 13 rows and 39 external tests passed. Release-only timings and deployment qualification remain open.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'All 13 rows and 63 external tests passed. Release-only timings and deployment qualification remain open.' >> "$GITHUB_STEP_SUMMARY"
       - name: Retain the unsigned candidate report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

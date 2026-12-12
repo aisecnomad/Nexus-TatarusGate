@@ -21,6 +21,20 @@ download https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.4
   envoy-linux-amd64 "$envoy_digest"
 chmod 0500 envoy-linux-amd64
 
+# Match the Linux builds exercised by the adapter integration suites.
+download https://github.com/open-policy-agent/opa/releases/download/v1.4.2/opa_linux_amd64_static \
+  opa 2c0ccdbbe0b8e2a5d12d9c42d92f1f34f494ffb32d1f3c4ddc36101be637d66f
+download https://github.com/openfga/openfga/releases/download/v1.23.0/openfga_1.23.0_linux_amd64.tar.gz \
+  openfga.tar.gz 06a02dc0034188eb35004aed0a010f41d332e31a6b4db4c75e1d89de05fc1441
+download https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.120.0/otelcol_0.120.0_linux_amd64.tar.gz \
+  otelcol.tar.gz 542120312dd55a68239aef9e28a8516ff5024e92c9b58679511c0adcf4511694
+download https://github.com/openbao/openbao/releases/download/v2.7.3/openbao_2.7.3_linux_amd64.tar.gz \
+  bao.tar.gz 131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd
+for tool in openfga otelcol bao; do
+  tar -xzf "$tool.tar.gz" "$tool"
+done
+chmod 0500 opa openfga otelcol bao
+
 # Use the PGDG signing key only for the PostgreSQL package source.
 download https://www.postgresql.org/media/keys/ACCC4CF8.asc pgdg.asc \
   0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76
@@ -68,6 +82,10 @@ ffmpeg -nostdin -loglevel error -f lavfi \
 ffmpeg -nostdin -loglevel error -i injected.mp4 -frames:v 1 -threads 1 injected.png
 ffmpeg -nostdin -loglevel error -i injected.png -threads 1 injected.jpg
 {
+  echo "TATARUS_OPA_BIN=$work/opa"
+  echo "TATARUS_OPENFGA_BIN=$work/openfga"
+  echo "TATARUS_OTELCOL_BIN=$work/otelcol"
+  echo "TATARUS_VAULT_BIN=$work/bao"
   echo "TATARUS_DEVCONTAINER_IMAGE=$workspace_image"
   echo "TATARUS_ENVOY_BIN=$work/envoy-linux-amd64"
   echo "TATARUS_KUBE_FIXTURES=$work"
