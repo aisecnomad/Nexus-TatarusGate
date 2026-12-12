@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.store.memory import InMemoryStore
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 
 from tatarusgate_middleware import MiddlewareDenied, ProtocolError
 from tatarusgate_middleware import langgraph, openai_agents
@@ -217,6 +217,68 @@ class NativeModelMemoryTests(unittest.IsolatedAsyncioTestCase):
             await history.clear_session()
         with self.assertRaises(ProtocolError):
             await history.pop_item()
+
+    async def test_openai_changed_history_during_append_cannot_report_success(self):
+        class ReboundSession(SQLiteSession):
+            async def add_items(self, items):
+                await super().add_items(items)
+                self.session_id = "other"
+
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        store = ReboundSession("original")
+        self.addCleanup(store.close)
+        history = openai_agents.GovernedHistory(store, session, route="notes")
+        items = [{"role": "user", "content": "text"}]
+        with self.assertRaises(ProtocolError):
+            await history.add_items(items)
+        self.assertEqual([r.get("phase") for r in self.daemon.messages], [None, "before"])
+        self.assertEqual(await store.get_items(), [])
+        store.session_id = "original"
+        self.assertEqual(await store.get_items(), items)
+
+    async def test_openai_requires_local_input_before_model_or_history_dispatch(self):
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        store = SQLiteSession("local")
+        self.addCleanup(store.close)
+        history = openai_agents.GovernedHistory(store, session, route="notes")
+        answer = ResponseOutputMessage(
+            id="msg_answer", role="assistant", status="completed", type="message",
+            content=[ResponseOutputText(type="output_text", text="done", annotations=[])],
+        )
+        model = ScriptedModel([[answer]])
+        agent = Agent(name="worker", model=openai_agents.governed_model(model, session, route="chat"))
+        config = RunConfig(tracing_disabled=True)
+        local = {"id": "msg_local", "role": "user", "content": "test"}
+        for reference in (
+            {"id": "msg_remote", "type": "item_reference"},
+            {"id": "msg_remote"},
+            {"id": "msg_remote", "type": None},
+        ):
+            for target in (None, history):
+                with self.subTest(reference=reference, history=target is not None):
+                    with self.assertRaisesRegex(ProtocolError, "unsupported_history_reference"):
+                        await Runner.run(agent, [local, reference], session=target, run_config=config)
+                    self.assertEqual(len(model.calls), 0)
+                    self.assertEqual(await store.get_items(), [])
+        self.assertFalse(any(r.get("kind") == "model" for r in self.daemon.messages))
+        result = await Runner.run(agent, [local], session=history, run_config=config)
+        self.assertEqual(result.final_output, "done")
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual(model.calls[0].input, [local])
+
+    async def test_openai_rejects_a_reference_in_existing_history_before_appending(self):
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        store = SQLiteSession("existing")
+        self.addCleanup(store.close)
+        initial = [{"id": "msg_remote", "type": "item_reference"}]
+        await store.add_items(initial)
+        history = openai_agents.GovernedHistory(store, session, route="notes")
+        model = ScriptedModel([])
+        agent = Agent(name="worker", model=openai_agents.governed_model(model, session, route="chat"))
+        with self.assertRaisesRegex(ProtocolError, "unsupported_history_reference"):
+            await Runner.run(agent, "test", session=history, run_config=RunConfig(tracing_disabled=True))
+        self.assertEqual(len(model.calls), 0)
+        self.assertEqual(await store.get_items(), initial)
 
     async def test_openai_unsupported_transport_and_provider_errors_stop_at_model(self):
         from agents import ModelSettings

@@ -1,4 +1,4 @@
-"""OpenAI Agents local function-tool adapter (qualified against 0.27.0)."""
+"""OpenAI Agents local tools, buffered models and history (qualified against 0.27.0)."""
 
 from __future__ import annotations
 
@@ -54,6 +54,19 @@ def governed_function_tool(tool: Any, session: EngineSession) -> Any:
     )
 
 
+def _require_local_items(items: Any) -> None:
+    """Responses item references can omit their type. A local message can also have an ID."""
+    if type(items) is list and any(
+        type(item) is dict
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and "id" in item and "role" not in item)
+        )
+        for item in items
+    ):
+        raise ProtocolError("unsupported_history_reference")
+
+
 class GovernedHistory:
     """Runner session protocol for a host-bound conversation history.
 
@@ -76,11 +89,15 @@ class GovernedHistory:
     async def get_items(self, limit: int | None = None) -> list[Any]:
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ProtocolError("invalid_history_limit")
-        return await self._check("read", {"limit": limit})
+        items = await self._check("read", {"limit": limit})
+        _require_local_items(items)
+        return items
 
     async def add_items(self, items: list[Any]) -> None:
         if type(items) is not list or any(type(item) is not dict for item in items):
             raise ProtocolError("invalid_history_items")
+        # Runner may append the new input before it asks the model.
+        _require_local_items(items)
         await self._check("append", {"items": items})
 
     async def pop_item(self) -> None:
@@ -96,14 +113,16 @@ class GovernedHistory:
             try:
                 if args["operation"] == "append":
                     await self._history.add_items(args["items"])
-                    return None
-                items = await self._history.get_items(limit=args["limit"])
-                if (
-                    self._history.session_id == args["history_id"]
-                    and type(items) is list
-                    and all(type(item) is dict for item in items)
-                ):
-                    return items
+                    if self._history.session_id == args["history_id"]:
+                        return None
+                else:
+                    items = await self._history.get_items(limit=args["limit"])
+                    if (
+                        self._history.session_id == args["history_id"]
+                        and type(items) is list
+                        and all(type(item) is dict for item in items)
+                    ):
+                        return items
             except Exception:
                 pass
             raise ProtocolError("history_unavailable")
@@ -149,6 +168,7 @@ def governed_model(model: Any, session: EngineSession, *, route: str) -> Any:
             ):
                 raise ProtocolError("unsupported_model_request")
 
+            _require_local_items(input)
             settings = deepcopy(model_settings)
             request = {
                 "instructions": system_instructions,

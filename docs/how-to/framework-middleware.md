@@ -1,26 +1,25 @@
 # Cooperative framework middleware
 
-The Python SDK checks local function tools in these tested framework versions:
+The Python SDK supports these integrations in the tested framework versions.
 
 | Framework | Version | Native integration |
 | --- | --- | --- |
-| LangGraph | 1.3.1 | Async `ToolNode` wrapper |
-| OpenAI Agents | 0.27.0 | Copied local `FunctionTool` |
+| LangGraph | 1.3.1 | Async `ToolNode`, buffered chat node and single-key store operations |
+| OpenAI Agents | 0.27.0 | Copied local `FunctionTool`, buffered model and conversation history |
 | Pydantic AI | 2.80.0 | Wrapped async `FunctionToolset` |
 | AWS Strands | 1.69.0 | Configured native `Agent` with inspected async tools |
 | Google ADK | 2.16.0 | Non-live `LlmAgent` with inspected async JSON functions |
 | CrewAI | 1.15.51 | Configured `Crew.akickoff` with async ReAct executor nodes |
 
-Checks run before execution and before returning a tool result. The SDK
+Checks run before execution and before returning a result. The SDK
 contains no policy evaluator, token minter or receipt signing key. A separate,
 administrator-controlled Engine daemon must supply those decisions.
 
-This increment is the client and native tool adapters. A production daemon for
-the protocol below, authenticated session registration at the gateway, native
-model-call interception, native memory integration and the Vercel adapter
-are still required. The test daemon is a protocol fixture, not an
-Engine or a deployment example. These tests do not close MODE-100..104 or
-MODE-106 in full.
+Model and memory checks require the explicit adapters described below.
+Other frameworks still need those integrations. A production daemon for
+the protocol below, authenticated session registration at the gateway and
+the Vercel adapter are still required. The test daemon is a protocol fixture.
+These tests do not close MODE-100..104 or MODE-106 in full.
 
 ## Use the adapters
 
@@ -277,12 +276,16 @@ The model wrapper checks the buffered request, including local function
 schemas, and checks text and function-call outputs. It refuses provider
 history references, uninspected request overrides, hosted tools, handoffs
 and streaming. Only the Runner should invoke tools. The history wrapper
-checks reads and appends and refuses destructive operations. OpenAI Agents
-0.27.0 can append an independently approved user message **before** its
-model request. A later model refusal leaves that message in history.
+checks reads and appends and refuses destructive operations. Both wrappers
+reject provider item references, including references supplied by ID alone.
+An ordinary message can carry its own ID alongside its role and content.
+OpenAI Agents 0.27.0 can append an independently approved user message
+**before** its model request. A later model refusal leaves that message in
+history.
 
-If an after decision fails, withhold the result. Reconcile the operation
-against the backing store before any retry. Neither wrapper retries a call
+If an after decision fails or the history ID changes during a storage
+operation, withhold the result. Reconcile the operation against the backing
+store before any retry. Neither wrapper retries a call
 or rolls back an already committed write. Monitor incomplete checks, refusal
 rates and first-party gateway receipts. Disable the affected route before
 rolling back an adapter. Keep unchecked stores and raw providers inaccessible.
