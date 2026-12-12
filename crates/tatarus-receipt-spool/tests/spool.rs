@@ -11,9 +11,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{
-    Alerts, HeldSigner, Ledger, Node, OnRelease, PATIENCE, T0, record_many, spool_key, wait_until,
-};
+use common::{Alerts, HeldSigner, Ledger, Node, PATIENCE, T0, record_many, spool_key, wait_until};
 use tatarus_audit_ledger::CheckpointStatus;
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::limits::audit::CHECKPOINT_INTERVAL;
@@ -1029,42 +1027,40 @@ fn a_full_spool_still_writes_its_final_checkpoint_at_shutdown() {
     assert_eq!(checkpoint.payload.tree_size, 3);
 }
 
-/// `RS3`: a writer that cannot go on stops for good. The spool takes nothing
-/// more (`RecordError::Failed`), tells the observer (`WriterFailed`), counts
-/// every receipt it had accepted and not written as lost (`ReceiptsLost`,
-/// `status().lost`), and still ships what it wrote. The same holds when the
-/// signer the node supplies fails, and when it panics.
-fn a_stopped_writer_reports_what_it_lost(how: OnRelease) {
+#[test]
+fn a_signer_panic_counts_the_unpublished_batch_and_queue_once() {
     let ledger = Ledger::new();
     let mut node = Node::new(&ledger);
     ledger.clock.advance(Duration::from_millis(1));
     let key = ledger.enrol(&node.sa_name, node.stream.pod_uid.clone(), ledger.now());
-    let held = HeldSigner::new(key);
-    node.audit_key = Arc::clone(&held) as Arc<dyn Signer>;
-
+    let signer = HeldSigner::new(key);
+    node.audit_key = signer.clone();
     let alerts = Alerts::new();
-    let spool = node.open_observed(100, alerts.clone());
+    let mut config = node.config(100);
+    config.batch_receipts = 1;
+    ledger.set_down(true);
+    let spool = node.open_with(config, spool_key(1), alerts.clone());
     let recorder = spool.recorder();
-    // Every receipt is accepted before the first signature is attempted: the
-    // writer is held at the first, with the rest still queued.
-    held.hold(true);
-    held.on_release(how);
-    assert_eq!(record_many(&node, &recorder, 5), 5);
-    held.hold(false);
+    recorder.record(node.receipt(1)).unwrap();
+    wait_until("one durable receipt", || spool.status().receipts == 1);
 
-    wait_until("the writer's failure to be reported", || {
-        alerts.count(|a| matches!(a, SpoolAlert::WriterFailed { .. })) == 1
+    // One receipt in the signer, two waiting behind it. The durable prefix
+    // is still awaiting delivery and must not be included in the loss.
+    signer.hold(true);
+    let accepted = record_many(&node, &recorder, 3);
+    signer.panic_on_release();
+    assert_eq!(accepted, 3);
+    wait_until("writer failure", || {
+        matches!(recorder.admit_high_impact(), Admission::Refuse { .. })
     });
-    wait_until("the lost receipts to be reported", || {
-        alerts.count(|a| matches!(a, SpoolAlert::ReceiptsLost { count: 5 })) == 1
-    });
-    assert_eq!(spool.status().lost, 5);
-    assert_eq!(spool.status().receipts, 0);
-    assert!(matches!(
-        recorder.record(node.receipt(99)),
-        Err(RecordError::Failed)
-    ));
-    // Each alert once, and nothing counted twice.
+    assert_eq!(recorder.record(node.receipt(5)), Err(RecordError::Failed));
+    ledger.set_down(false);
+    let report = spool.shutdown(PATIENCE);
+    assert_eq!(report.lost, 3);
+    assert_eq!(report.receipts, 1);
+    assert_eq!(report.undelivered, 0);
+    assert!(!report.flushed);
+    assert_eq!(ledger.chain_len(&node.stream), 1);
     assert_eq!(
         alerts.count(|a| matches!(a, SpoolAlert::WriterFailed { .. })),
         1
@@ -1073,66 +1069,39 @@ fn a_stopped_writer_reports_what_it_lost(how: OnRelease) {
         alerts.count(|a| matches!(a, SpoolAlert::ReceiptsLost { .. })),
         1
     );
-    let started = Instant::now();
-    let report = spool.shutdown(Duration::from_secs(2));
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(report.lost, 5, "{report:?}");
+    assert!(
+        alerts
+            .all()
+            .contains(&SpoolAlert::ReceiptsLost { count: 3 })
+    );
 }
 
 #[test]
-fn a_writer_whose_signer_fails_reports_the_failure_and_the_receipts_it_lost() {
-    a_stopped_writer_reports_what_it_lost(OnRelease::Fail);
-}
-
-#[test]
-fn a_writer_whose_signer_panics_reports_the_failure_and_the_receipts_it_lost() {
-    a_stopped_writer_reports_what_it_lost(OnRelease::Panic);
-}
-
-/// An observer that panics when it is told the writer failed: the second
-/// panic on the writer's thread. What the spool counted is already published,
-/// the writer's end is marked, and a shutdown returns.
-struct PanicsOnWriterFailed;
-
-impl tatarus_receipt_spool::SpoolObserver for PanicsOnWriterFailed {
-    fn alert(&self, alert: &SpoolAlert) {
-        if matches!(alert, SpoolAlert::WriterFailed { .. }) {
-            panic!("the observer panics on purpose");
-        }
-    }
-}
-
-#[test]
-fn an_observer_that_panics_on_the_writers_failure_does_not_undo_the_count() {
+fn a_signer_panic_on_the_final_checkpoint_loses_no_durable_receipts() {
     let ledger = Ledger::new();
     let mut node = Node::new(&ledger);
     ledger.clock.advance(Duration::from_millis(1));
     let key = ledger.enrol(&node.sa_name, node.stream.pod_uid.clone(), ledger.now());
-    let held = HeldSigner::new(key);
-    node.audit_key = Arc::clone(&held) as Arc<dyn Signer>;
-
-    let spool = node.open_with(
-        node.config(100),
-        spool_key(1),
-        Arc::new(PanicsOnWriterFailed),
+    let signer = HeldSigner::new(key);
+    node.audit_key = signer.clone();
+    let alerts = Alerts::new();
+    let spool = node.open_observed(100, alerts.clone());
+    spool.recorder().record(node.receipt(1)).unwrap();
+    wait_until("one durable receipt", || spool.status().receipts == 1);
+    signer.panic_on_release();
+    let report = spool.shutdown(PATIENCE);
+    assert!(!report.flushed);
+    assert_eq!(report.lost, 0);
+    assert_eq!(report.undelivered, 0);
+    assert_eq!(ledger.chain_len(&node.stream), 1);
+    assert_eq!(
+        alerts.count(|a| matches!(a, SpoolAlert::WriterFailed { .. })),
+        1
     );
-    let recorder = spool.recorder();
-    held.hold(true);
-    held.on_release(OnRelease::Fail);
-    assert_eq!(record_many(&node, &recorder, 4), 4);
-    held.hold(false);
-
-    wait_until("the lost receipts to be counted", || {
-        spool.status().lost == 4
-    });
-    assert!(matches!(
-        recorder.record(node.receipt(99)),
-        Err(RecordError::Failed)
-    ));
-    let started = Instant::now();
-    let report = spool.shutdown(Duration::from_secs(2));
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(report.lost, 4, "{report:?}");
+    assert_eq!(
+        alerts.count(|a| matches!(a, SpoolAlert::ReceiptsLost { .. })),
+        0
+    );
 }
 
 /// An observer the node supplies that panics. The spool's thread ends, and

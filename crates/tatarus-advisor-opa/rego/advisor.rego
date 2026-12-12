@@ -27,18 +27,38 @@ package tatarus.advisor
 
 blocked_notes := {"chargeback-dispute"}
 
-# Refunds of 500.00 USD or more need two people from the finance group.
-large_refund_usd := 500
+# Refunds of 500.00 or more need two people from the finance group.
+large_refund_cents := 50000
 
-# The refund's amount in USD. The Engine writes a decimal argument into the
-# input in Cedar's extension form, `{"__extn": {"fn": "decimal", "arg":
-# "600.0000"}}`, under the tool schema's own name for it, here `amount_usd`.
-# It is undefined for any other shape (no amount, a bare number, a string),
-# and the chain below refuses such a refund: a rule that read a name the
-# call does not carry would find nothing to object to and end in `allow`.
-# Read the name and the form your own tool schema sends.
-refund_usd := to_number(input.context.input.amount_usd["__extn"].arg) if {
-	input.context.input.amount_usd["__extn"].fn == "decimal"
+# Require exactly one spelling, even when a second value is null or false.
+refund_field := key if {
+	args := input.context.input
+	is_object(args)
+	keys := object.keys(args) & {"amount_cents", "amount_usd_cents", "amount_usd"}
+	count(keys) == 1
+	some key in keys
+}
+
+# The Engine projects a USD number as a Cedar Decimal4 extension. Preserve
+# all four places through the comparison, including sub-cent amounts.
+refund_cents := cents if {
+	key := refund_field
+	key != "amount_usd"
+	cents := input.context.input[key]
+	is_number(cents)
+	cents >= 0
+	cents <= 9007199254740991
+	floor(cents) == cents
+} else := cents if {
+	refund_field == "amount_usd"
+	usd := input.context.input.amount_usd
+	arg := usd.__extn.arg
+	usd == {"__extn": {"fn": "decimal", "arg": arg}}
+	is_string(arg)
+	regex.match(`^(0|[1-9][0-9]{0,14})[.][0-9]{4}$`, arg)
+	value := to_number(arg)
+	value <= 922337203685477.5807
+	cents := value * 100
 }
 
 decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
@@ -46,9 +66,9 @@ decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 } else := {"decision": "deny", "rule": "opa::blocked-note"} if {
 	input.resource.name == "issue_refund"
 	input.context.input.note in blocked_notes
-} else := {"decision": "deny", "rule": "opa::refund-amount-unreadable"} if {
+} else := {"decision": "deny", "rule": "opa::invalid-refund-amount"} if {
 	input.resource.name == "issue_refund"
-	not refund_usd
+	not refund_cents
 } else := {
 	"decision": "require_approval",
 	"rule": "opa::large-refund",
@@ -58,5 +78,5 @@ decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 	"approver_count": 2,
 } if {
 	input.resource.name == "issue_refund"
-	refund_usd >= large_refund_usd
+	refund_cents >= large_refund_cents
 } else := {"decision": "allow"}

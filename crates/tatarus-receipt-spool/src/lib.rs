@@ -21,6 +21,10 @@
 //!   chain so far. It synchronises the file before anything it wrote can be
 //!   shipped, so the ledger never holds a receipt that a crash could take
 //!   from the node and the node then number again.
+//!   On error or an unwinding panic it stops admission, reports
+//!   [`SpoolAlert::WriterFailed`] and counts any accepted, unpublished
+//!   receipts in [`SpoolAlert::ReceiptsLost`]. A process abort (including
+//!   a panic in this workspace's release profile) cannot emit these alerts.
 //! - **The shipper thread** asks the ledger where its copy of the chain ends,
 //!   sends what follows in order and deletes the segments the ledger holds.
 //!   When the ledger is down it keeps asking, and the spool fills.
@@ -225,10 +229,6 @@ pub enum SpoolError {
     /// A spool thread could not be started, or stopped unexpectedly.
     #[error("a spool thread could not be started or stopped unexpectedly")]
     Thread,
-    /// The writer thread panicked: in the signer, the link or the observer
-    /// the node supplied. Reported as the reason of `WriterFailed`.
-    #[error("the spool's writer panicked")]
-    Panicked,
 }
 
 /// Why [`Recorder::record`] did not take a receipt. The receipt is not

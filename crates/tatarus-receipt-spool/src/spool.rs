@@ -394,7 +394,6 @@ impl Spool {
             opened_at,
             segment_bytes: config.segment_bytes,
             batch_receipts: config.batch_receipts,
-            in_flight: 0,
         };
         let shipper = Shipper {
             shared: Arc::clone(&shared),

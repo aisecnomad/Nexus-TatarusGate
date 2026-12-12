@@ -123,7 +123,7 @@ spool refuses (`OBS-063`, `RS4`).
 | `LedgerUnreachable` / `LedgerReachable` | The link returned `Unavailable`; the spool keeps everything and retries. | — |
 | `LedgerRefused { reason }` | The ledger refused an entry. Shipping stops at it and is retried every 5 s. Nothing after it ships. | Read the reason. A receipt the ledger refuses for good blocks the chain until the ledger side is repaired (`RS7`). |
 | `LedgerDiverged { ledger_receipts, spool_receipts }` | The ledger holds more of this stream than the spool wrote, or lacks what the spool no longer has. Nothing ships. | The spool directory is not the one the ledger knows (a fresh directory for a stream the ledger has seen), or something else wrote as this stream. Investigate; do not delete either side. |
-| `WriterFailed { reason }` | The disk failed, the key refused to seal, the audit key refused to sign, or the signer, link or observer panicked (where panics unwind). The spool takes nothing more; what it wrote is still shipped. | Restart the process once the cause is fixed. Receipts accepted and not written are reported as `ReceiptsLost` (`RS3`). |
+| `WriterFailed { reason }` | An I/O, sealing or signing error or an unwinding panic stopped the writer. Admission stops and durable entries still ship. A process abort cannot emit this alert. | Check the final checkpoint even if no receipts were lost. Restart after fixing the cause. Monitor process exits separately (`RS3`, `RS12`). |
 | `Unreadable { reason }` | A segment could not be read for shipping. | Stop the node and read the spool with `read_spool`. |
 | `ReceiptsLost { count }` | Receipts that were accepted will never reach the ledger. | Record the count in the incident. |
 

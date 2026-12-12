@@ -432,25 +432,13 @@ impl SpoolObserver for Alerts {
     }
 }
 
-/// What a held signer does when its hold is released.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnRelease {
-    /// Sign.
-    Sign,
-    /// Answer that signing failed.
-    Fail,
-    /// Panic, as a signer the node supplies may.
-    Panic,
-}
-
 /// A signer that can be held: every signature waits until it is released.
 /// Stands in for a slow disk, since the writer signs and writes in one go.
-/// It can also be made to fail, or to panic, once it is released.
 pub(crate) struct HeldSigner {
     inner: SigningKey,
     held: Mutex<bool>,
-    on_release: Mutex<OnRelease>,
     released: Condvar,
+    panic_on_sign: AtomicBool,
 }
 
 impl HeldSigner {
@@ -458,8 +446,8 @@ impl HeldSigner {
         Arc::new(Self {
             inner,
             held: Mutex::new(false),
-            on_release: Mutex::new(OnRelease::Sign),
             released: Condvar::new(),
+            panic_on_sign: AtomicBool::new(false),
         })
     }
 
@@ -468,9 +456,9 @@ impl HeldSigner {
         self.released.notify_all();
     }
 
-    /// What the held signatures do when the hold ends.
-    pub(crate) fn on_release(&self, what: OnRelease) {
-        *self.on_release.lock().unwrap() = what;
+    pub(crate) fn panic_on_release(&self) {
+        self.panic_on_sign.store(true, Ordering::SeqCst);
+        self.hold(false);
     }
 }
 
@@ -490,12 +478,8 @@ impl Signer for HeldSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         let held = self.held.lock().unwrap();
         drop(self.released.wait_while(held, |held| *held).unwrap());
-        let what = *self.on_release.lock().unwrap();
-        match what {
-            OnRelease::Sign => self.inner.sign(message),
-            OnRelease::Fail => Err(SignError::Failed),
-            OnRelease::Panic => panic!("the signer panics on purpose"),
-        }
+        assert!(!self.panic_on_sign.load(Ordering::SeqCst), "signer panic");
+        self.inner.sign(message)
     }
 }
 

@@ -34,16 +34,8 @@ pub(crate) fn owner() -> Namespace {
     Namespace::parse("opa").unwrap()
 }
 
-/// What the Engine writes into `context.input` for a decimal argument such as
-/// `{"amount_usd": 125.00}`: Cedar's extension form, with four decimals. The
-/// Engine's own test (`tests/engine.rs`) pins that this is what it sends.
-pub(crate) fn usd(cents: u64) -> serde_json::Value {
-    json!({ "__extn": { "fn": "decimal", "arg": format!("{}.{:02}00", cents / 100, cents % 100) } })
-}
-
-/// An agent of the finance team asking to refund `cents` cents, in the shape
-/// the Engine sends a refund tool's arguments.
-pub(crate) fn refund(cents: u64) -> DecisionInput {
+/// An agent of the finance team asking to refund `amount` cents.
+pub(crate) fn refund(amount: u64) -> DecisionInput {
     DecisionInput {
         principal: Principal {
             id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/refund-bot").unwrap(),
@@ -65,8 +57,8 @@ pub(crate) fn refund(cents: u64) -> DecisionInput {
             sub: Subject::parse("usr_3f9a1c2b7d4e5f60").unwrap(),
             scope: BTreeSet::from([ScopeName::parse("ledger:write").unwrap()]),
             tree: TaintView::Known(TaintFlags::CLEAN),
-            input: json!({ "amount_usd": usd(cents), "note": "line one\nline \"two\"" }),
-            arg_zones: json!({ "amount_usd": 1, "note": 2 }),
+            input: json!({ "amount_cents": amount, "note": "line one\nline \"two\"" }),
+            arg_zones: json!({ "amount_cents": 2, "note": 2 }),
             record_in_task_scope: true,
             mode: EnforcementMode::Gateway,
             high_assurance: false,

@@ -92,6 +92,8 @@ fn the_binding_admits_only_the_exact_login() {
     let world = World::new();
     let nonce = fresh_nonce();
     as_login(&world, "tatarus_writer", &open("shop", TREE));
+    let observe = observe_step("shop");
+    as_login(&world, "tatarus_writer", &observe);
     let oid: u32 = world
         .query("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'tatarus_writer'")
         .parse()
@@ -118,7 +120,6 @@ fn the_binding_admits_only_the_exact_login() {
                 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA tatarus_taint TO writer_member",
             );
         }
-        let observe = observe_step("shop");
         refused(&world, &login, &observe, "taint request refused");
         let begin = step("shop", "begin", &nonce, "60000");
         refused(&world, &login, &begin, "taint request refused");
@@ -165,9 +166,8 @@ fn the_binding_admits_only_the_exact_login() {
     as_login(&world, "tatarus_writer", &finish_first);
     assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
 
-    // `regrole` input misreads these names: digits become an OID, capitals are
-    // folded and a dot is a qualifier. Each login still passes its own binding,
-    // and its lease is recorded under its own role.
+    // A regrole cast reads digits as an OID, folds capitals and rejects an
+    // unquoted dotted name. Exact lookup binds each login to its own role.
     for (login, tenant) in [
         ("20001", "digits"),
         ("Svc_Collector", "mixed"),
