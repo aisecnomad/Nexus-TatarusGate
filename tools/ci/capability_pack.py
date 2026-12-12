@@ -70,6 +70,13 @@ ENVOY_LIVE = (
     "when_the_server_is_gone_the_call_fails_closed_with_a_503",
 )
 
+MEDIA_CASE = ("tatarus-inspection", "media", "inspected_media_uses_the_real_conversion_executable")
+MEDIA_FILES = tuple(
+    f"{kind}.{extension}"
+    for extension in ("png", "jpg", "wav", "mp4")
+    for kind in ("recorded", "injected")
+)
+
 # (crate directory, integration-test target or None for lib, exact libtest name)
 REQUIRED = (
     (
@@ -92,11 +99,7 @@ REQUIRED = (
         "postgres",
         "watch_store_requires_two_people_audits_reads_and_fences_expiry",
     ),
-    (
-        "tatarus-inspection",
-        "media",
-        "inspected_media_uses_the_real_conversion_executable",
-    ),
+    MEDIA_CASE,
     ("tatarus-postgres-replay", "postgres", "native_postgres_exchange"),
     ("tatarus-exchange-proof", "exchange", "postgres::durable_nonce_consumption"),
     ("tatarus-exchange-proof", "exchange", "postgres::caller_expiry_cannot_steer_the_collection_cutoff"),
@@ -146,7 +149,8 @@ def check_model(environment: dict[str, str]) -> None:
         raise ValueError("missing or unpinned TATARUS_MEDIA_MODEL")
 
 
-def prerequisites(environment: dict[str, str]) -> None:
+def prerequisites(environment: dict[str, str]) -> dict[str, str]:
+    """Check the external fixtures and return the initial media digest snapshot."""
     # The regular PostgreSQL test can run without Kubernetes. That would
     # silently skip the API-server assertions in a qualification run.
     for key in ("TATARUS_KUBE_FIXTURES", "TATARUS_MEDIA_FIXTURES"):
@@ -173,21 +177,20 @@ def prerequisites(environment: dict[str, str]) -> None:
     data = Path(environment.get("TATARUS_MEDIA_TESSDATA", ""))
     if not data.is_absolute() or not (data / "eng.traineddata").is_file():
         raise ValueError("require English data in TATARUS_MEDIA_TESSDATA")
-    media_inputs(Path(environment["TATARUS_MEDIA_FIXTURES"]))
+    return media_inputs(Path(environment["TATARUS_MEDIA_FIXTURES"]))
 
 
 def media_inputs(root: Path) -> dict[str, str]:
-    """Require independent, non-empty control and denial samples for each codec."""
+    """Require byte-distinct, non-empty control and denial samples for each codec."""
     checked = {}
-    for extension in ("png", "jpg", "wav", "mp4"):
-        for kind in ("recorded", "injected"):
-            path = root / f"{kind}.{extension}"
-            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
-                raise ValueError(f"missing or invalid {path.name}")
-            checksum = digest(path)
-            if checksum in checked.values():
-                raise ValueError(f"duplicate media sample {path.name}")
-            checked[path.name] = checksum
+    for name in MEDIA_FILES:
+        path = root / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"missing or invalid {name}")
+        checksum = digest(path)
+        if checksum in checked.values():
+            raise ValueError(f"duplicate media sample {name}")
+        checked[name] = checksum
     return checked
 
 
@@ -311,9 +314,7 @@ def inspect_pack(
     measurements: bool = False,
 ) -> list[dict]:
     if execute:
-        prerequisites(environment)
-        fixtures = Path(environment["TATARUS_MEDIA_FIXTURES"])
-        original = media_inputs(fixtures)
+        original = prerequisites(environment)
     raw = subprocess.check_output(
         [*cargo, "--no-run", "--message-format=json"],
         cwd=source,
@@ -395,10 +396,10 @@ def inspect_pack(
             }
         )
     if execute:
-        if media_inputs(fixtures) != original:
+        if media_inputs(Path(environment["TATARUS_MEDIA_FIXTURES"])) != original:
             raise ValueError("media samples changed during qualification")
         for result in results:
-            if result["test"] == "inspected_media_uses_the_real_conversion_executable":
+            if (result["package"], result["target"], result["test"]) == MEDIA_CASE:
                 result["fixture_sha256"] = original
     return results
 
@@ -425,6 +426,18 @@ def record(
             or binaries.setdefault(case[:2], checksum) != checksum
         ):
             raise ValueError("cannot record an incomplete or inconsistent capability run")
+        if case == MEDIA_CASE:
+            fixtures = result.get("fixture_sha256")
+            if (
+                not isinstance(fixtures, dict)
+                or fixtures.keys() != set(MEDIA_FILES)
+                or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+                           for v in fixtures.values())
+                or len(set(fixtures.values())) != len(MEDIA_FILES)
+            ):
+                raise ValueError("incomplete or invalid media fixture digests")
+        elif "fixture_sha256" in result:
+            raise ValueError("media fixture digests on an unrelated test")
         seen.add(case)
     if seen != expected.keys():
         raise ValueError("cannot record an incomplete capability run")

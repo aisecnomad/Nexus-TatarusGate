@@ -1,5 +1,6 @@
 """The capability pack cannot pass by filtering out or skipping a required case."""
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -11,6 +12,15 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import capability_pack as pack
 
+MEDIA_CASE = ("tatarus-inspection", "media", "inspected_media_uses_the_real_conversion_executable")
+MEDIA_DIGESTS = {
+    name: hashlib.sha256(name.encode()).hexdigest()
+    for name in (
+        "recorded.png", "recorded.jpg", "recorded.wav", "recorded.mp4",
+        "injected.png", "injected.jpg", "injected.wav", "injected.mp4",
+    )
+}
+
 
 class CapabilityPackTests(unittest.TestCase):
     def test_image_qualification_requires_distinct_positive_and_negative_samples(self):
@@ -19,7 +29,7 @@ class CapabilityPackTests(unittest.TestCase):
             for ext in ("png", "jpg", "wav", "mp4"):
                 for name in ("recorded", "injected"):
                     (root / f"{name}.{ext}").write_bytes(f"{name}.{ext}".encode())
-            self.assertEqual(len(pack.media_inputs(root)), 8)
+            self.assertEqual(pack.media_inputs(root), MEDIA_DIGESTS)
             for bad in (b"", b"recorded.jpg", b"injected.png"):
                 (root / "injected.jpg").write_bytes(bad)
                 with self.assertRaises(ValueError):
@@ -27,6 +37,43 @@ class CapabilityPackTests(unittest.TestCase):
             (root / "injected.jpg").unlink()
             with self.assertRaises(ValueError):
                 pack.media_inputs(root)
+            (root / "original").write_bytes(b"injected.jpg")
+            (root / "injected.jpg").symlink_to(root / "original")
+            with self.assertRaises(ValueError):
+                pack.media_inputs(root)
+
+    def test_media_digests_only_label_the_executed_case_and_must_survive_the_pack(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name in MEDIA_DIGESTS:
+                (root / name).write_bytes(name.encode())
+            binary = root / "test"
+            binary.write_bytes(b"harness")
+            env = {"TATARUS_MEDIA_FIXTURES": work}
+            other = ("other-package", "media", MEDIA_CASE[2])
+            passed = f"test {MEDIA_CASE[2]} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;"
+            with (
+                patch.object(pack, "prerequisites", return_value=MEDIA_DIGESTS),
+                patch.object(pack, "check_controller", side_effect=lambda *_: []),
+                patch.object(pack, "select", return_value={MEDIA_CASE: binary, other: binary}),
+                patch.object(pack.subprocess, "check_output", return_value=""),
+                patch.object(pack.subprocess, "run") as run,
+            ):
+                run.return_value = subprocess.CompletedProcess([], 0, f"{MEDIA_CASE[2]}: test")
+                listed = pack.inspect_pack(root, ["cargo"], {}, execute=False)
+                self.assertTrue(all("fixture_sha256" not in row for row in listed))
+                run.return_value = subprocess.CompletedProcess([], 0, passed)
+                media, unrelated = pack.inspect_pack(root, ["cargo"], env, execute=True)
+                self.assertEqual(media["fixture_sha256"], MEDIA_DIGESTS)
+                self.assertNotIn("fixture_sha256", unrelated)
+
+                def change_fixture(*args, **kwargs):
+                    (root / "injected.jpg").write_bytes(b"changed")
+                    return subprocess.CompletedProcess([], 0, passed)
+
+                run.side_effect = change_fixture
+                with self.assertRaisesRegex(ValueError, "media samples changed"):
+                    pack.inspect_pack(root, ["cargo"], env, execute=True)
 
     def test_package_and_target_both_matter(self):
         root = Path("/test-workspace")
@@ -180,12 +227,52 @@ class CapabilityPackTests(unittest.TestCase):
                 "test": name,
                 "result": "passed",
                 "sha256": "0" * 64,
+                **({"fixture_sha256": MEDIA_DIGESTS} if (package, target, name) == MEDIA_CASE else {}),
             }
             for (package, target, name), row in {
                 **pack.capability_matrix.manifest(), **dict.fromkeys(pack.REQUIRED, "external"),
                 **dict.fromkeys(pack.CONTROLLER, "governance")
             }.items()
         ]
+
+    def test_report_requires_exactly_eight_distinct_media_digests_on_the_media_row(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, "PARENTS", {}):
+            root = Path(directory)
+            binary = root / "cli"
+            binary.write_bytes(b"fixture")
+            rows = self.all_results()
+            media = next(row for row in rows if "fixture_sha256" in row)
+            other = next(row for row in rows if "fixture_sha256" not in row)
+            partial = MEDIA_DIGESTS.copy()
+            del partial["injected.jpg"]
+            invalid = {
+                "absent": None,
+                "non-mapping": [],
+                "missing": partial,
+                "extra": {**MEDIA_DIGESTS, "extra.jpg": "a" * 64},
+                "renamed": {**partial, "unexpected.jpg": "a" * 64},
+                "duplicate": {**partial, "injected.jpg": MEDIA_DIGESTS["recorded.png"]},
+                "uppercase": {**partial, "injected.jpg": "A" * 64},
+                "short": {**partial, "injected.jpg": "a" * 63},
+                "non-string": {**partial, "injected.jpg": []},
+            }
+            for label, value in invalid.items():
+                with self.subTest(label=label):
+                    media.pop("fixture_sha256", None)
+                    if value is not None:
+                        media["fixture_sha256"] = value
+                    with self.assertRaisesRegex(ValueError, "media"):
+                        pack.record(root / label, root, "1" * 40, "linux", binary, rows)
+                    self.assertFalse((root / label).exists())
+            media["fixture_sha256"] = MEDIA_DIGESTS
+            other["fixture_sha256"] = MEDIA_DIGESTS
+            with self.assertRaisesRegex(ValueError, "media"):
+                pack.record(root / "misplaced", root, "1" * 40, "linux", binary, rows)
+            del other["fixture_sha256"]
+            pack.record(root / "valid", root, "1" * 40, "linux", binary, rows)
+            report = json.loads((root / "valid").read_text())
+            maps = [row["fixture_sha256"] for row in report["tests"] if "fixture_sha256" in row]
+            self.assertEqual(maps, [MEDIA_DIGESTS])
 
     def test_all_thirteen_rows_and_external_cases_are_mandatory(self):
         rows = self.all_results()
