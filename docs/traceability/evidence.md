@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 377 of 3,889 requirements have an entry (333 of 2,757 security-critical): 4 full and 373 partial, over 703 named tests.
+Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 375 partial, over 710 named tests.
 
 ## By section
 
@@ -32,8 +32,8 @@ Branch `main`. 377 of 3,889 requirements have an entry (333 of 2,757 security-cr
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
-| Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 27 |
+| Threat model | THR | 218 | 0 | 1 |
+| Observability and audit | OBS | 171 | 0 | 28 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
@@ -1479,7 +1479,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** `exchange` either keeps a rule by construction or refuses with its own `ExchangeError`. Rule 1 is kept by construction: the actor is always the verified caller, nested in front of the parent's chain, and a chain that would pass eight actors is refused. Rules 2 to 9 and 12 each have a refusal and tests, listed under their own requirements. Rule 11 refuses a destructive scope, and a mint toward an external sink for a tree with untrusted content and sensitive data. Every refusal maps to one reason from the platform's list and one OAuth code, none of them an outage, and the refusal a caller sees carries only the reason and the stage.
 
-**Does not show.** Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the service verifies none yet, so through it a mint that needs one is always refused. Rule 12's typed grants are not built. Nor is the service that would call `exchange`.
+**Does not show.** Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the service gives it the `H` of a ticket it redeems at the mint (`DEL-069`) and nothing else, toward a destructive scope and toward a backend the entry file marks an external sink alike (`DEL-068`). Rule 12's typed grants are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -1707,14 +1707,19 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under `Unknown` taint, and the token carries the approval's digest.
+**Shows.** Root minting toward a declared external sink is also refused without opening a tree or changing any store count. A root toward an agent remains available under the same catalog. Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under `Unknown` taint, and the token carries the approval's digest. Through the Token Service, a backend the signed entry file marks an external sink (`MinimalBackendEntry::external_sink`) is given to the exchange as one, and the service gives the exchange `TaintView::Unknown`, because it reads no taint record and a missing record counts as fully tainted: an exchange toward the sink is refused without an approval and the tree is not charged, a backend the file does not mark is minted toward under the same view, a live token toward a backend a later file marks a sink is not renewed while a token toward an unmarked one is, and with an approval the service redeemed the token toward the sink is minted and carries `H`. A file that marks no sink refuses nothing and its canonical bytes do not change.
 
-**Does not show.** Verifying the approval: the exchange takes the digest the Token Service verified, and the service verifies none yet, so through it the mint toward a tainted sink is always refused. Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+**Does not show.** The service has no authoritative taint record. It passes `TaintView::Unknown` on exchange, so only the core tests demonstrate a clean tree reaching a sink without approval. The service relies on the signed entry file to identify external backends. These tests do not establish that its declarations match every tool marked `external_sink` in the Registry.
 
 Tests:
+- `tatarus-token-service::external_sink::a_root_toward_an_external_sink_is_refused_without_opening_a_tree`
 - `tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data`
 - `tatarus-token::exchange_rules::an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree`
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token-service::external_sink::an_exchange_toward_an_external_sink_is_refused_without_an_approval_and_the_tree_is_not_charged`
+- `tatarus-token-service::external_sink::a_file_that_marks_no_sink_refuses_nothing_and_its_bytes_do_not_change`
+- `tatarus-token-service::external_sink::a_live_token_toward_a_backend_the_file_now_marks_a_sink_is_not_renewed`
+- `tatarus-token-service::approval_redemption::an_approval_admits_the_external_sink_the_service_cannot_see_the_taint_toward`
 
 ### DEL-069: Rule 11: a destructive tool has its own scope that only an approved token receives
 
@@ -3626,6 +3631,18 @@ Tests:
 - `tatarus-token::mint_transaction::certified::a_key_whose_certificate_ends_before_the_token_charges_nothing`
 - `tatarus-token::mint_transaction::a_key_that_cannot_sign_charges_nothing`
 
+### THR-068: Receipts from middleware, tool hooks and cooperative sidecars are labelled lower-assurance
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before they can be signed, appended to an authenticated ledger or recovered from a historical spool. Correctly labelled receipts retain their mode and label through ledger ingestion and evidence export. A contradictory signed historical record is rejected without changing the chain, Merkle root or open gap, while a corrected sequence recovers successfully.
+
+**Does not show.** That every deployed middleware, hook and cooperative-sidecar emitter selects the correct mode, or that an authenticated deployment inventory agrees with the producer's self-reported mode.
+
+Tests:
+- `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
+- `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
+
 ### OBS-008: One receipt is written for every vault injection
 
 Partial; security-critical; components at level library.
@@ -3669,6 +3686,18 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-044: Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence. Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
+
+**Does not show.** End-to-end receipt emission from the three deployed cooperative adapters, or independent proof that the mode declared by an enrolled producer matches its runtime enforcement boundary.
+
+Tests:
+- `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
+- `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
 
 ### OBS-051: A node killed mid-call leaves no mint that reconciliation cannot explain
 

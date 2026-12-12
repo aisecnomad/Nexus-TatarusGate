@@ -83,6 +83,31 @@ pub fn validate(file: &RegistryFile) -> Result<(), ValidationError> {
     build(file).map(|_| ())
 }
 
+/// Previews the next release's mandatory assurance rule after the one-cycle
+/// migration. It uses the same signed route/tool preflight as the current
+/// runtime gate and lint. The current [`validate`] and [`crate::Registry::load`]
+/// still accept the file during the first cycle so read traffic can migrate.
+///
+/// # Errors
+/// Returns the ordinary validation error first, or the first denied grant with
+/// its path and reason. The next release must call this in the loader's build
+/// path; this preparatory API does not activate stage two by itself.
+pub fn validate_assurance_migration(
+    file: &RegistryFile,
+    now: tatarus_core::UnixMillis,
+) -> Result<(), ValidationError> {
+    validate(file)?;
+    for finding in crate::lint::lint(file, now) {
+        if let crate::lint::FindingCode::AssuranceGap(reason) = finding.code {
+            return Err(ValidationError::AssuranceGrant {
+                subject: finding.subject,
+                reason,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn review_window_rules(
     kind: EntryKind,
     name: &str,
@@ -705,6 +730,25 @@ fn helper_rules(
     tool: &ToolEntry,
     by_name: &BTreeMap<ToolName, usize>,
 ) -> Result<(), ValidationError> {
+    if tool.undo_evidence.is_some() && tool.undo_tool.is_none() {
+        return Err(ValidationError::InvalidUndoTool {
+            backend: backend_name.to_owned(),
+            tool: tool.name.as_str().to_owned(),
+        });
+    }
+    if let Some(undo) = &tool.undo_tool {
+        let valid = undo != &tool.name
+            && by_name
+                .get(undo)
+                .and_then(|position| tools.get(*position))
+                .is_some_and(|target| target.effect().is_write());
+        if !valid {
+            return Err(ValidationError::InvalidUndoTool {
+                backend: backend_name.to_owned(),
+                tool: tool.name.as_str().to_owned(),
+            });
+        }
+    }
     for (helper_kind, named) in [
         (Helper::Preview, &tool.preview_tool),
         (Helper::Status, &tool.status_tool),

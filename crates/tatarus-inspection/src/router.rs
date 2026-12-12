@@ -641,71 +641,13 @@ fn canonical_model_families(raw: &str) -> Option<BTreeSet<String>> {
             families.insert("amazon-bedrock".to_owned());
         }
     }
-    if !families.is_empty() {
-        return Some(families);
-    }
-
-    // Generic/custom family identifiers: strip version/size/tier suffixes (`v1`,
-    // `3`, `70b`, `mini`, `pro`, `instruct`, `latest`, `preview`) so
-    // `custom-alpha-v1` and `custom-alpha-v2` resolve to `custom-alpha`.
-    let mut roots: Vec<String> = Vec::new();
-    for &seg in &segments {
-        if is_model_version_or_tier_suffix(seg) && !roots.is_empty() {
-            break;
-        }
-        let alpha_prefix: String = seg.chars().take_while(|c| c.is_alphabetic()).collect();
-        if !alpha_prefix.is_empty() {
-            roots.push(alpha_prefix);
-        } else {
-            roots.push(seg.to_owned());
-        }
-    }
-    if roots.is_empty() {
+    if families.is_empty() {
+        // A free-form name is not a family. Two unknown strings must not count
+        // as distinct families (`TG-AUD-088`).
         None
     } else {
-        Some(BTreeSet::from([roots.join("-")]))
+        Some(families)
     }
-}
-
-fn is_model_version_or_tier_suffix(seg: &str) -> bool {
-    if seg.chars().all(|c| c.is_ascii_digit()) {
-        return true;
-    }
-    if let Some(rest) = seg.strip_prefix('v')
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
-    if let Some(rest) = seg.strip_suffix(['b', 'm'])
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
-    matches!(
-        seg,
-        "mini"
-            | "nano"
-            | "micro"
-            | "small"
-            | "medium"
-            | "large"
-            | "pro"
-            | "ultra"
-            | "flash"
-            | "lite"
-            | "sonnet"
-            | "haiku"
-            | "opus"
-            | "turbo"
-            | "instruct"
-            | "chat"
-            | "base"
-            | "latest"
-            | "preview"
-            | "exp"
-    )
 }
 
 /// Fixed three-value verdict schema returned by the deep-path auditor
@@ -1767,6 +1709,8 @@ mod tests {
         assert!(verify_distinct_model_family("gpt-4o", "gpt-4o-mini").is_err());
         assert!(verify_distinct_model_family("openai/gpt-4o", "o3-mini").is_err());
         assert!(verify_distinct_model_family("claude-3-7-sonnet", "qwen-2.5-72b").is_ok());
+        assert!(verify_distinct_model_family("custom-alpha-v1", "custom-beta").is_err());
+        assert!(verify_distinct_model_family("gpt-4o", "not-a-known-model").is_err());
 
         let rt = evaluate_modality_policy(
             ContentModality::RealtimeAudioVideo,

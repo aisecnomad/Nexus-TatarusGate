@@ -17,6 +17,7 @@ use tatarus_core::{
 use tatarus_engine::{
     BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy, OutageShare, StreamBudgetVerdict,
 };
+use tatarus_pep::Reservation;
 use tatarus_policy::Decision;
 
 // ===========================================================================
@@ -238,6 +239,38 @@ fn inv_017_category_flag_mapping() {
 // ===========================================================================
 // INVARIANT GROUP 5: Budget Safety
 // ===========================================================================
+
+/// A settled window that has ended does not keep the identity over budget.
+#[test]
+fn a_budget_window_rolls_when_it_ends() {
+    let mut ledger = BudgetLedger::new(BudgetPolicy {
+        unit_cap: 100,
+        txn_call_cap: 200,
+        window_secs: 60,
+    });
+    let key = BudgetKey {
+        tenant_id: "t-inv".into(),
+        subject: tatarus_core::Subject::parse("usr_0000000000000009").unwrap(),
+        pod: None,
+    };
+    let txn = tatarus_core::Txn::parse("del-00000000-0000-4000-8000-000000000009").unwrap();
+    let now = UnixMillis(1_800_000_000_000);
+    let held = ledger
+        .reserve(&key, &txn, 100, OutageShare::CONNECTED, now)
+        .unwrap();
+    assert!(ledger.settle(held, 100));
+    assert!(
+        ledger
+            .reserve(&key, &txn, 1, OutageShare::CONNECTED, now)
+            .is_err()
+    );
+    let later = UnixMillis(now.0 + 60_000);
+    let again = ledger
+        .reserve(&key, &txn, 1, OutageShare::CONNECTED, later)
+        .unwrap();
+    assert!(ledger.release(again));
+    assert!(!ledger.settle(Reservation(1), 1));
+}
 
 /// INV-018: Over-budget reservation is denied, not allowed with negative balance.
 #[test]

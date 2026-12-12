@@ -14,7 +14,10 @@ import tempfile
 import tomllib
 import zipfile
 
-import capability_pack
+if __package__:
+    from . import capability_pack
+else:
+    import capability_pack
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +30,14 @@ LOCK_PINS = {
     "aws-lc-fips-sys": (
         "0.14.4",
         "b744eed18cd75d814effdf2aba2880f912abe0fe1c327b361341d31aba9a7005",
+    ),
+    "bindgen": (
+        "0.73.2",
+        "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa",
+    ),
+    "prettyplease": (
+        "0.2.37",
+        "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b",
     ),
 }
 STARTUP_EVIDENCE = "AWS-LC FIPS 4.0.0 startup checks passed"

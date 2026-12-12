@@ -354,6 +354,9 @@ pub struct DecisionEngine {
     policy_store: PolicyStore,
     budgets: BudgetLedger,
     open_operations: BTreeMap<OperationId, Reservation>,
+    /// Whether Gate 5b consults the advisor. This is deployment configuration.
+    /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
+    advisor_required: bool,
 }
 
 impl DecisionEngine {
@@ -364,7 +367,22 @@ impl DecisionEngine {
             policy_store,
             budgets,
             open_operations: BTreeMap::new(),
+            advisor_required: false,
         }
+    }
+
+    /// Sets whether every call consults the external advisor (`TG-AUD-094`).
+    ///
+    /// A request cannot choose this. The deployment does.
+    #[must_use]
+    pub const fn with_advisor(mut self, required: bool) -> Self {
+        self.advisor_required = required;
+        self
+    }
+
+    /// Same choice as [`Self::with_advisor`] for an engine that already exists.
+    pub fn set_advisor(&mut self, required: bool) {
+        self.advisor_required = required;
     }
 
     /// Borrow the underlying [`PolicyStore`].
@@ -555,7 +573,7 @@ impl DecisionEngine {
         // Cedar hold to `RestrictDeny` or union an additional advisor hold, while NEVER lifting
         // a Cedar hold.
         let mut advisor_hold: Option<Box<AdvisorHold>> = None;
-        if req.consult_advisor {
+        if self.advisor_required {
             match advisor.consult(&decision_input) {
                 Ok(AdvisorVerdict::NoObjection) => {}
                 Ok(AdvisorVerdict::RestrictDeny { .. }) => {

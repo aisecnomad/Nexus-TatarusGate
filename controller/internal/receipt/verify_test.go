@@ -65,21 +65,29 @@ func TestStreamingAndKeyRingAgreeOnGatewayExport(t *testing.T) {
 	}
 	id := sha256.Sum256(der)
 	ring := map[string]ed25519.PublicKey{hex.EncodeToString(id[:]): key}
-	result, err := receipts.Verify(raw, ring)
+	result, err := receipts.Verify(raw, ring, receipts.ExpectedHead{Count: referenceHead.Count, LastHash: referenceHead.Hash})
 	if err != nil {
 		t.Fatal(err)
 	}
 	head, err := VerifyChain(iotest.OneByteReader(bytes.NewReader(raw)), key, &referenceHead)
-	if err != nil || result.Count != head.Count || result.LastHash != head.Hash {
+	if err != nil || result.Count != head.Count || result.LastHash != head.Hash || len(result.SignerSpans) != 1 {
 		t.Fatalf("key ring %+v, streaming head %+v, error %v", result, head, err)
 	}
 	unavailable := errors.New("export interrupted")
 	stream := io.MultiReader(bytes.NewReader(raw), iotest.ErrReader(unavailable))
+	blank := append(append([]byte{}, raw...), '\n')
+	if _, err := receipts.Verify(blank, ring, receipts.ExpectedHead{Count: referenceHead.Count, LastHash: referenceHead.Hash}); err == nil {
+		t.Fatal("blank line was accepted")
+	}
+	short := receipts.ExpectedHead{Count: referenceHead.Count - 1, LastHash: referenceHead.Hash}
+	if _, err := receipts.Verify(raw, ring, short); err == nil {
+		t.Fatal("a shorter expected head was accepted")
+	}
 	if head, err := VerifyChain(stream, key, nil); head != (Head{}) || !errors.Is(err, unavailable) {
 		t.Fatalf("incomplete stream returned %+v, %v", head, err)
 	}
 	encodedSpace := append([]byte("\u00a0\n"), raw...)
-	if _, err := receipts.Verify(encodedSpace, ring); err == nil {
+	if _, err := receipts.Verify(encodedSpace, ring, receipts.ExpectedHead{Count: referenceHead.Count, LastHash: referenceHead.Hash}); err == nil {
 		t.Fatal("key-ring verifier accepted a non-JSON Unicode separator")
 	}
 	if _, err := VerifyChain(bytes.NewReader(encodedSpace), key, nil); err == nil {

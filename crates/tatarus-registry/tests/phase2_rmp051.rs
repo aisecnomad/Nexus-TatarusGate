@@ -249,13 +249,13 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         backend: BackendName::parse("saas-crm").unwrap(),
         scopes: vec![ScopeName::parse("crm:read").unwrap()],
     });
-    let sales_route = RouteEntry {
-        id: tatarus_core::RouteId::parse("saas-crm-route").unwrap(),
-        namespace: Namespace::parse("sales").unwrap(),
-        backend: BackendName::parse("saas-crm").unwrap(),
-        asynchronous: false,
-        rate_per_minute: Some(120),
-    };
+    let mut sales_route = RouteEntry::new(
+        tatarus_core::RouteId::parse("saas-crm-route").unwrap(),
+        Namespace::parse("sales").unwrap(),
+        BackendName::parse("saas-crm").unwrap(),
+        false,
+    );
+    sales_route.rate_per_minute = Some(120);
     let full_remote_file = RegistryFile::new(1, domain(), NOW)
         .with_remote_saas_mcp(valid_remote_entry())
         .with_agent(sales_agent)

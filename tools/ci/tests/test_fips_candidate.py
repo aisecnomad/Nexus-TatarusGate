@@ -8,6 +8,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from tools.ci import build_fips
+
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = (ROOT / ".github/workflows/fips-candidate.yml").read_text()
@@ -16,6 +18,13 @@ TARGET = "x86_64-unknown-linux-gnu"
 
 
 class FipsCandidateTests(unittest.TestCase):
+    def test_workspace_patch_applies_to_the_exact_checkout_and_pins_fips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = build_fips.prepare_workspace(Path(tmp))
+            manifest = (source / "Cargo.toml").read_text()
+            self.assertIn('features = ["fips"]', manifest)
+            build_fips.verify_pins(source)
+
     def test_full_candidate_runs_for_pull_requests_and_protected_main(self):
         events = WORKFLOW.split("\non:\n", 1)[1].split("\n\n", 1)[0]
         self.assertRegex(events + "\n", r"(?m)^  pull_request:\n(?=  \S|\Z)")

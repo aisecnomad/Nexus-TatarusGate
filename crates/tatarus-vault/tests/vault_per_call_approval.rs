@@ -138,7 +138,9 @@ fn assert_digest_denied(outcome: &ReleaseOutcome) {
 
 /// A broker whose route needs approval but pins no digest (require-only mode).
 fn require_only_broker(sref: &VaultSecretRef) -> VaultBroker {
-    let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
+    let mut broker = VaultBroker::default()
+        .with_strict_backend_binding(false)
+        .with_approval_hasher(deterministic_digest);
     broker.require_approval_for_route(backend(), sref);
     broker
 }
@@ -203,7 +205,7 @@ fn a_require_only_route_without_a_recomputable_digest_denies_even_when_the_echo_
     ));
 
     // 2. Action data present but no hasher configured on the broker.
-    let mut unhashed = VaultBroker::default();
+    let mut unhashed = VaultBroker::default().with_strict_backend_binding(false);
     unhashed.require_approval_for_route(backend(), &sref);
     assert_digest_denied(&release(
         &mut unhashed,
@@ -245,7 +247,9 @@ fn a_pinned_digest_also_requires_the_recomputed_digest_to_match_the_pin() {
     let sref = secret_ref();
     let (a, b) = (action(0xA1), action(0xB2));
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
+    let mut broker = VaultBroker::default()
+        .with_strict_backend_binding(false)
+        .with_approval_hasher(deterministic_digest);
     let pinned = broker.bind_route_approval_action_with(backend(), &sref, &a, deterministic_digest);
     // Even a proof carrying the pinned digest is refused for another action,
     // or with no action data at all: the pin is not a static pass.
@@ -263,7 +267,7 @@ fn a_pinned_digest_also_requires_the_recomputed_digest_to_match_the_pin() {
 fn a_token_without_an_approval_digest_stays_reusable_on_a_route_without_approval() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let proof = token("jti_plain", T0.plus(Duration::from_secs(60)), None);
     for _ in 0..3 {
         let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
@@ -275,7 +279,7 @@ fn a_token_without_an_approval_digest_stays_reusable_on_a_route_without_approval
 fn a_consumed_call_handle_never_shadows_a_token_with_the_same_identifier() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expires_at = T0.plus(Duration::from_secs(60));
     let h = approval_for(&sref, &action(1));
     let first = handle("shared-id", expires_at, None);
@@ -290,7 +294,7 @@ fn a_consumed_call_handle_never_shadows_a_token_with_the_same_identifier() {
 fn malformed_token_identifiers_are_denied_before_the_vault_is_contacted() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let h = approval_for(&sref, &action(1));
     for id in [String::new(), "x".repeat(MAX_REF_LEN + 1)] {
         let proof = token(&id, T0.plus(Duration::from_secs(60)), Some(h));
@@ -314,7 +318,7 @@ fn malformed_token_identifiers_are_denied_before_the_vault_is_contacted() {
 fn a_full_tenant_share_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expires_at = T0.plus(Duration::from_secs(60));
     let h = approval_for(&sref, &action(1));
 
@@ -357,7 +361,9 @@ fn a_pin_refuses_another_action_even_when_the_proof_was_approved_for_it() {
     let sref = secret_ref();
     let (a, b) = (action(0xA1), action(0xB2));
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
+    let mut broker = VaultBroker::default()
+        .with_strict_backend_binding(false)
+        .with_approval_hasher(deterministic_digest);
     broker.bind_route_approval_action_with(backend(), &sref, &a, deterministic_digest);
     let proof = token(
         "jti_b",
@@ -409,7 +415,7 @@ fn an_approval_bound_token_is_single_use_even_on_a_route_without_approval() {
     // presented, so a route that ignores the digest still spends it.
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let h = approval_for(&sref, &action(1));
     let proof = token("jti_bound", T0.plus(Duration::from_secs(60)), Some(h));
     let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
@@ -432,7 +438,7 @@ fn an_approval_bound_token_is_single_use_even_on_a_route_without_approval() {
 fn a_reusable_token_with_a_malformed_identifier_is_refused() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     for id in [String::new(), "x".repeat(MAX_REF_LEN + 1)] {
         let proof = token(&id, T0.plus(Duration::from_secs(60)), None);
         let out = release(&mut broker, &mut vault, &sref, &proof, None, None);

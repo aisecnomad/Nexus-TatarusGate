@@ -10,7 +10,9 @@
 //!   (spends a hop).
 //! - A backend's [`destructive_scopes`](MinimalBackendEntry::destructive_scopes) are the scopes
 //!   that only a token carrying an approval may hold (rule 11, `DEL-069`). Each must be one the
-//!   backend accepts.
+//!   backend accepts. A backend marked [`external_sink`](MinimalBackendEntry::external_sink)
+//!   sends data out, and with no taint record to read the service treats every tree as fully
+//!   tainted toward it, so only a token carrying an approval reaches it (rule 11, `DEL-068`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -111,6 +113,20 @@ pub struct MinimalBackendEntry {
     /// reader from before the member refuses a file that carries it.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub destructive_scopes: BTreeSet<ScopeName>,
+    /// Whether the backend sends data out of the deployment (the Registry's `external_sink`
+    /// action class), as the reviewers mark it. Rule 11 (`DEL-068`) admits a mint toward a sink
+    /// for a tree that holds untrusted content and sensitive data only with an approval, and a
+    /// taint record the service cannot read counts as fully tainted. The service reads no taint
+    /// record, so a token toward a marked backend is minted or renewed only with an approval.
+    ///
+    /// A declaration, as `destructive_scopes` is. A file that marks none refuses nothing, and a
+    /// file that omits the member has the canonical bytes it had before the member existed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external_sink: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl MinimalBackendEntry {

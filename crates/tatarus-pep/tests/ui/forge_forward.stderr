@@ -1,0 +1,5 @@
+error[E0451]: fields `payload`, `target` and `flight` of struct `tatarus_pep::Forward` are private
+ --> tests/ui/forge_forward.rs:4:30
+  |
+4 |     tatarus_pep::Forward { ..seen }
+  |                              ^^^^ fields `payload`, `target` and `flight` are private
