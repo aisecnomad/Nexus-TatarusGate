@@ -19,7 +19,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::{
     AttestationOptions, BuiltAttestation, RP_ID, T0, TestWorld, Transport, build_es256_attestation,
-    enrolment_grant, group_hold_wire, loopback, signed_grant,
+    enrolment_grant, group_hold_wire, loopback, payment_enrolment_grant, signed_grant,
 };
 use http::header::CONTENT_TYPE;
 use http::{HeaderValue, Method, Request, StatusCode};
@@ -29,7 +29,8 @@ use tatarus_approval_verifier::enrol::{document_digest, is_session_token};
 use tatarus_approval_verifier::{
     ApproverEnrolment, AttestationError, AttestationOutcome, AttestationSubmission, DeskApi,
     DeskLimits, ENROLMENT_GRANT_PAYLOAD_TYPE, EnrolError, EnrolmentApi, EnrolmentDesk,
-    EnrolmentLimits, EnrolmentOpened, EnrolmentState, EnrolmentStatus, LocalDesk, Notifier,
+    EnrolmentGrant, EnrolmentLimits, EnrolmentOpened, EnrolmentState, EnrolmentStatus, LocalDesk,
+    Notifier,
 };
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{Clock, ManualClock, TrustDomain};
@@ -40,6 +41,7 @@ use tatarus_net::{
     Address, Client, Destination, ExpectedServer, PeerIdentity, ServerLimits, ServerTlsPolicy,
     serve, server_config,
 };
+use tatarus_registry::{Credential, CredentialId};
 use tokio::sync::oneshot;
 
 const TEN_MINUTES: Duration = Duration::from_secs(600);
@@ -77,7 +79,7 @@ fn open(
     clock: &ManualClock,
     bridge: &SigningKey,
     person: &str,
-    nonce: u8,
+    number: u8,
 ) -> Result<EnrolmentOpened, EnrolError> {
     let now = clock.now();
     desk.open(&enrolment_grant(
@@ -86,7 +88,7 @@ fn open(
         common::ORIGIN,
         now,
         now.plus(TEN_MINUTES),
-        &[nonce; 16],
+        number,
     ))
 }
 
@@ -421,8 +423,8 @@ fn grants_are_verified_before_a_session_opens() {
     let other = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let soon = T0.plus(TEN_MINUTES);
 
-    let grant = |signer: &SigningKey, origin: &str, issued, expires, nonce: u8| {
-        enrolment_grant(signer, "person:erin", origin, issued, expires, &[nonce; 16])
+    let grant = |signer: &SigningKey, origin: &str, issued, expires, number: u8| {
+        enrolment_grant(signer, "person:erin", origin, issued, expires, number)
     };
     assert!(matches!(
         desk.open(&grant(&other, common::ORIGIN, T0, soon, 1)),
@@ -521,6 +523,7 @@ fn grants_are_verified_before_a_session_opens() {
         issued_at: T0,
         expires_at: soon,
         nonce: b64url_encode(&[2; 16]),
+        payment: false,
     })
     .unwrap();
     assert!(matches!(
@@ -566,14 +569,21 @@ fn grants_are_verified_before_a_session_opens() {
         Err(EnrolError::GrantMalformed(_))
     ));
     // A nonce that is too short, and an envelope that is not one.
+    let short = canonical_bytes_of(&EnrolmentGrant {
+        person: tatarus_core::PersonId::parse("person:erin").unwrap(),
+        user: None,
+        origin: common::ORIGIN.to_owned(),
+        issued_at: T0,
+        expires_at: soon,
+        nonce: b64url_encode(&common::nonce_of(3)[..8]),
+        payment: false,
+    })
+    .unwrap();
     assert!(matches!(
-        desk.open(&enrolment_grant(
+        desk.open(&signed_grant(
             &bridge,
-            "person:erin",
-            common::ORIGIN,
-            T0,
-            soon,
-            &[3; 8]
+            ENROLMENT_GRANT_PAYLOAD_TYPE,
+            &short
         )),
         Err(EnrolError::GrantMalformed("nonce"))
     ));
@@ -682,6 +692,365 @@ fn a_re_enrolment_names_the_credentials_it_replaces() {
     assert!(document.replaces.is_empty());
 }
 
+/// A credential for `person` in a Registry file: the identifier is the byte
+/// `seed` sixteen times, as the test world writes them.
+fn credential_of(seed: u8, key: &SigningKey) -> Credential {
+    Credential {
+        credential_id: CredentialId::parse(&b64url_encode(&[seed; 16])).unwrap(),
+        public_key: key.public_key(),
+        rp_id: RP_ID.to_owned(),
+        enrolled_at: T0,
+    }
+}
+
+fn replaced_by(document: &ApproverEnrolment) -> BTreeSet<String> {
+    document
+        .replaces
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect()
+}
+
+#[test]
+fn replaces_is_read_when_the_attestation_arrives_not_when_the_session_opened() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let desk = desk(Some(&world), &clock, &bridge, EnrolmentLimits::default());
+
+    // The session opens while Alice holds two credentials. A Registry file
+    // that gives her a third is loaded before she answers (`KEY-086`).
+    let opened = open(&desk, &clock, &bridge, "person:alice", 1).unwrap();
+    desk.challenge(&opened.session).unwrap();
+    let third = authenticator();
+    desk.replace_registry(world.registry_with(|file| {
+        let alice = file
+            .approvers
+            .iter_mut()
+            .find(|approver| approver.person.as_str() == "person:alice")
+            .unwrap();
+        alice.credentials.push(credential_of(0x0b, &third));
+    }));
+    attest(&desk, &opened.session, &authenticator(), &CREDENTIAL_ID, |_| {}).unwrap();
+
+    // The document names all three, so that the signers drop all three.
+    let document = desk.status(&opened.session).unwrap().document.unwrap();
+    assert!(document.registry_checked);
+    let mut held: BTreeSet<String> = [0x02_u8, 0x03]
+        .iter()
+        .map(|seed| b64url_encode(&[*seed; 16]))
+        .collect();
+    held.insert(b64url_encode(&[0x0b; 16]));
+    assert_eq!(replaced_by(&document), held);
+}
+
+#[test]
+fn a_registry_that_arrives_after_the_session_opened_is_still_consulted() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    // The desk starts without a Registry, as it does when no local desk
+    // supplies one, and is given one before the approver answers.
+    let desk = desk(None, &clock, &bridge, EnrolmentLimits::default());
+    let opened = open(&desk, &clock, &bridge, "person:alice", 1).unwrap();
+    desk.replace_registry(world.registry_with(|_| {}));
+    attest(&desk, &opened.session, &authenticator(), &CREDENTIAL_ID, |_| {}).unwrap();
+
+    let document = desk.status(&opened.session).unwrap().document.unwrap();
+    assert!(document.registry_checked);
+    assert_eq!(replaced_by(&document).len(), 2);
+}
+
+#[test]
+fn a_person_spelled_differently_from_the_registry_is_refused() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let limits = EnrolmentLimits {
+        max_refused_attestations: 2,
+        ..EnrolmentLimits::default()
+    };
+    let desk = desk(Some(&world), &clock, &bridge, limits);
+
+    // The Registry holds `person:alice`. A grant for `person:Alice` would be
+    // a second approver that the exact-case lookup does not see, so the
+    // document would claim to replace nothing, with the Registry checked.
+    let opened = open(&desk, &clock, &bridge, "person:Alice", 1).unwrap();
+    let refused = attest(&desk, &opened.session, &authenticator(), &CREDENTIAL_ID, |_| {});
+    assert!(
+        matches!(refused, Err(EnrolError::GrantRefused(_))),
+        "{refused:?}"
+    );
+    let status = desk.status(&opened.session).unwrap();
+    assert!(status.document.is_none());
+    assert_ne!(status.state, EnrolmentState::Attested);
+    // The refusal is counted like any other, so a grant that can never
+    // succeed does not keep the approver pressing the button.
+    assert!(matches!(
+        attest(&desk, &opened.session, &authenticator(), &CREDENTIAL_ID, |_| {}),
+        Err(EnrolError::Exhausted)
+    ));
+
+    // The exact spelling is the person the Registry holds, and enrols.
+    let exact = open(&desk, &clock, &bridge, "person:alice", 2).unwrap();
+    attest(&desk, &exact.session, &authenticator(), &[0x5e; 32], |_| {}).unwrap();
+    let document = desk.status(&exact.session).unwrap().document.unwrap();
+    assert_eq!(replaced_by(&document).len(), 2);
+}
+
+#[test]
+fn a_credential_the_registry_already_holds_cannot_be_enrolled_again() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let limits = EnrolmentLimits {
+        max_refused_attestations: 100,
+        ..EnrolmentLimits::default()
+    };
+    let lenient = desk(Some(&world), &clock, &bridge, limits);
+    let opened = open(&lenient, &clock, &bridge, "person:erin", 1).unwrap();
+    let session = opened.session.as_str();
+    let already = |outcome: Result<AttestationOutcome, EnrolError>| {
+        assert!(
+            matches!(
+                outcome,
+                Err(EnrolError::Attestation(AttestationError::AlreadyEnrolled))
+            ),
+            "{outcome:?}"
+        );
+    };
+
+    // With attestation format `none` nothing proves the authenticator holds
+    // the key, so Erin can write down what the Registry file shows. Bob's
+    // identifier under a key of her own:
+    already(attest(&lenient, session, &authenticator(), &[0x04; 16], |_| {}));
+    // Bob's key under an identifier of her own, with and without the
+    // self-attestation signature that proves possession of that key:
+    already(attest(
+        &lenient,
+        session,
+        &world.keys.bob,
+        &CREDENTIAL_ID,
+        |_| {},
+    ));
+    already(attest(
+        &lenient,
+        session,
+        &world.keys.bob,
+        &CREDENTIAL_ID,
+        |options| options.format = "packed",
+    ));
+    // Her own credential, if she held one, would be refused as well: a
+    // re-enrolment is a new key.
+    let alice = open(&lenient, &clock, &bridge, "person:alice", 2).unwrap();
+    already(attest(
+        &lenient,
+        &alice.session,
+        &world.keys.alice_primary,
+        &[0x02; 16],
+        |_| {},
+    ));
+    assert!(lenient.status(session).unwrap().document.is_none());
+    assert!(lenient.status(&alice.session).unwrap().document.is_none());
+
+    // A credential of her own still enrols.
+    let outcome = attest(&lenient, session, &authenticator(), &CREDENTIAL_ID, |_| {}).unwrap();
+    assert_eq!(outcome.state, EnrolmentState::Attested);
+
+    // The refusals are counted: a grant that keeps presenting enrolled
+    // credentials is void after the limit.
+    let limits = EnrolmentLimits {
+        max_refused_attestations: 2,
+        ..EnrolmentLimits::default()
+    };
+    let strict = desk(Some(&world), &clock, &bridge, limits);
+    let opened = open(&strict, &clock, &bridge, "person:erin", 3).unwrap();
+    already(attest(
+        &strict,
+        &opened.session,
+        &authenticator(),
+        &[0x04; 16],
+        |_| {},
+    ));
+    assert!(matches!(
+        attest(
+            &strict,
+            &opened.session,
+            &authenticator(),
+            &[0x04; 16],
+            |_| {}
+        ),
+        Err(EnrolError::Exhausted)
+    ));
+}
+
+#[test]
+fn without_a_registry_there_is_nothing_to_collide_with() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let desk = desk(None, &clock, &bridge, EnrolmentLimits::default());
+    let opened = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
+    // The document says the Registry was not consulted, so the signers look
+    // for existing credentials themselves.
+    attest(&desk, &opened.session, &authenticator(), &[0x04; 16], |_| {}).unwrap();
+    let document = desk.status(&opened.session).unwrap().document.unwrap();
+    assert!(!document.registry_checked);
+}
+
+#[test]
+fn an_answer_spends_its_challenge_even_when_it_is_refused() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let desk = desk(None, &clock, &bridge, EnrolmentLimits::default());
+    let key = authenticator();
+    let opened = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
+    let session = opened.session.as_str();
+
+    let challenge = desk.challenge(session).unwrap();
+    let raw = b64url_decode_strict(&challenge.challenge).unwrap();
+    let mut wrong = AttestationOptions::standard(&raw);
+    wrong.origin = "https://evil.example";
+    let wrong = build_es256_attestation(&rp(), &key, &CREDENTIAL_ID, &wrong);
+    assert!(matches!(
+        desk.attest(session, submission(&wrong, &CREDENTIAL_ID)),
+        Err(EnrolError::Attestation(AttestationError::OriginMismatch))
+    ));
+    // No challenge is out any more.
+    assert_eq!(desk.status(session).unwrap().state, EnrolmentState::Open);
+
+    // The conforming answer to that same challenge is too late: a challenge
+    // answers once, as the how-to says.
+    let right = build_es256_attestation(
+        &rp(),
+        &key,
+        &CREDENTIAL_ID,
+        &AttestationOptions::standard(&raw),
+    );
+    assert!(matches!(
+        desk.attest(session, submission(&right, &CREDENTIAL_ID)),
+        Err(EnrolError::Attestation(AttestationError::NoChallenge))
+    ));
+    assert!(desk.status(session).unwrap().document.is_none());
+
+    // The page asks again when the approver presses the button again, and a
+    // fresh challenge answered rightly enrols.
+    let outcome = attest(&desk, session, &key, &CREDENTIAL_ID, |_| {}).unwrap();
+    assert_eq!(outcome.state, EnrolmentState::Attested);
+}
+
+#[test]
+fn a_payment_grant_asks_the_page_for_a_payment_credential_and_a_plain_grant_does_not() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let desk = desk(None, &clock, &bridge, EnrolmentLimits::default());
+    let now = clock.now();
+    let soon = now.plus(TEN_MINUTES);
+
+    let plain = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
+    let paying = desk
+        .open(&payment_enrolment_grant(
+            &bridge,
+            "person:frank",
+            common::ORIGIN,
+            now,
+            soon,
+            2,
+        ))
+        .unwrap();
+    let plain_challenge = desk.challenge(&plain.session).unwrap();
+    let paying_challenge = desk.challenge(&paying.session).unwrap();
+    assert!(!plain_challenge.payment);
+    assert!(paying_challenge.payment);
+    // What the page reads: the member is there for a payment grant, and the
+    // rest of the challenge is the same kind of document.
+    let json = serde_json::to_value(&paying_challenge).unwrap();
+    assert_eq!(json["payment"], true);
+    assert_eq!(json["algorithms"], serde_json::json!([-7]));
+    assert_eq!(
+        serde_json::to_value(&plain_challenge).unwrap()["payment"],
+        false
+    );
+
+    // The attestation is verified the same way for both: a conforming answer
+    // enrols, and the document does not say which kind it was.
+    let key = authenticator();
+    attest(&desk, &plain.session, &key, &CREDENTIAL_ID, |_| {}).unwrap();
+    attest(&desk, &paying.session, &authenticator(), &[0x5d; 32], |_| {}).unwrap();
+    let plain_document = desk.status(&plain.session).unwrap().document.unwrap();
+    let paying_document = desk.status(&paying.session).unwrap().document.unwrap();
+    assert_eq!(plain_document.attestation_format, "none");
+    assert_eq!(paying_document.attestation_format, "none");
+    // A payment credential is checked against the same limits: a
+    // backup-eligible one is refused for a payment grant too (`KEY-084`).
+    let third = desk
+        .open(&payment_enrolment_grant(
+            &bridge,
+            "person:grace",
+            common::ORIGIN,
+            now,
+            soon,
+            3,
+        ))
+        .unwrap();
+    assert!(matches!(
+        attest(&desk, &third.session, &authenticator(), &[0x5f; 32], |options| {
+            options.flags = 0x4d;
+        }),
+        Err(EnrolError::Attestation(AttestationError::NotDeviceBound))
+    ));
+}
+
+#[test]
+fn the_payment_member_is_written_only_when_it_is_true_so_older_grants_stay_valid() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let desk = desk(None, &clock, &bridge, EnrolmentLimits::default());
+    let grant = |payment| EnrolmentGrant {
+        person: tatarus_core::PersonId::parse("person:erin").unwrap(),
+        user: None,
+        origin: common::ORIGIN.to_owned(),
+        issued_at: T0,
+        expires_at: T0.plus(TEN_MINUTES),
+        nonce: b64url_encode(&common::nonce_of(7)),
+        payment,
+    };
+    let plain = String::from_utf8(canonical_bytes_of(&grant(false)).unwrap()).unwrap();
+    assert!(!plain.contains("payment"), "{plain}");
+    let paying = String::from_utf8(canonical_bytes_of(&grant(true)).unwrap()).unwrap();
+    assert!(paying.contains(r#""payment":true"#), "{paying}");
+
+    // A grant as the bridge wrote it before the member existed still opens a
+    // session, and it asks for no payment credential.
+    let before = format!(
+        r#"{{"expires_at":{},"issued_at":{},"nonce":"{}","origin":"{}","person":"person:erin"}}"#,
+        T0.plus(TEN_MINUTES).as_millis(),
+        T0.as_millis(),
+        b64url_encode(&common::nonce_of(7)),
+        common::ORIGIN
+    );
+    assert_eq!(before, plain);
+    let opened = desk
+        .open(&signed_grant(
+            &bridge,
+            ENROLMENT_GRANT_PAYLOAD_TYPE,
+            before.as_bytes(),
+        ))
+        .unwrap();
+    assert!(!desk.challenge(&opened.session).unwrap().payment);
+
+    // A member that is not a boolean, or a member under another name, is
+    // refused as the grant's shape always was.
+    let wrong_type = paying.replace("true", "\"yes\"");
+    assert!(matches!(
+        desk.open(&signed_grant(
+            &bridge,
+            ENROLMENT_GRANT_PAYLOAD_TYPE,
+            wrong_type.as_bytes()
+        )),
+        Err(EnrolError::GrantMalformed(_))
+    ));
+}
+
 /// Serves `handler` behind mutual TLS as the `approval-desk` identity.
 async fn serve_mtls<H, Fut>(
     transport: &Transport,
@@ -773,7 +1142,7 @@ async fn only_enrolment_callers_open_sessions_through_the_api() {
         common::ORIGIN,
         now,
         now.plus(TEN_MINUTES),
-        &[4; 16],
+        4,
     );
     let timeout = Duration::from_secs(5);
 
@@ -943,7 +1312,7 @@ async fn the_desk_api_serves_the_enrolment_routes_once_attached() {
         common::ORIGIN,
         now,
         now.plus(TEN_MINUTES),
-        &[5; 16],
+        5,
     );
 
     // Intake and ceremony callers are not enrolment callers, and the other
@@ -1011,3 +1380,130 @@ async fn the_desk_api_serves_the_enrolment_routes_once_attached() {
     stop.send(()).ok();
     task.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_identity_listed_to_enrol_is_served_in_no_other_role_on_the_desk_api() {
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let bridge = bridge();
+    let enrolment = Arc::new(EnrolmentDesk::new(
+        rp(),
+        bridge.public_key(),
+        transport.clock.clone(),
+        EnrolmentLimits::default(),
+    ));
+    let desk = Arc::new(LocalDesk::new(
+        world.registry_with(|_| {}),
+        rp(),
+        Secret::new(&[7; 32]),
+        transport.clock.clone(),
+        DeskLimits::default(),
+    ));
+    // Two identities are listed in two roles each, as a mistake in the
+    // configuration would list them. The API serves neither of them in
+    // either role.
+    let api = Arc::new(DeskApi::new(
+        desk.clone(),
+        Arc::new(Delivered),
+        BTreeSet::from([transport.spiffe("engine"), transport.spiffe("intake-and-enrol")]),
+        BTreeSet::from([
+            transport.spiffe("approval-verifier"),
+            transport.spiffe("ceremony-and-enrol"),
+        ]),
+    ));
+    assert!(api.attach_enrolment(Arc::new(EnrolmentApi::new(
+        enrolment.clone(),
+        BTreeSet::from([
+            transport.spiffe("idp-bridge"),
+            transport.spiffe("intake-and-enrol"),
+            transport.spiffe("ceremony-and-enrol"),
+        ]),
+    ))));
+    let served = api.clone();
+    let (destination, stop, task) = serve_mtls(&transport, move |request, peer| {
+        let api = served.clone();
+        async move { api.handle(request, &peer).await }
+    })
+    .await;
+    let timeout = Duration::from_secs(5);
+    let now = transport.clock.now();
+    let grant = |number: u8| {
+        enrolment_grant(
+            &bridge,
+            "person:alice",
+            common::ORIGIN,
+            now,
+            now.plus(TEN_MINUTES),
+            number,
+        )
+    };
+    let intake = serde_json::to_vec(&world.intake(
+        common::TICKET_ID,
+        vec![group_hold_wire(
+            "finance::transfer_approval",
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    ))
+    .unwrap();
+
+    // Listed to take in tickets and to enrol: neither is served.
+    let intake_and_enrol = Client::new(transport.source("intake-and-enrol"));
+    let refused = intake_and_enrol
+        .send(&destination, post_bytes("/v1/enrolments", grant(6)), timeout)
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = intake_and_enrol
+        .send(&destination, post_bytes("/v1/tickets", intake.clone()), timeout)
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(enrolment.held(), 0);
+    assert_eq!(desk.held(), 0);
+
+    // The Engine, listed for intake alone, registers the ticket.
+    let engine = Client::new(transport.source("engine"));
+    let taken = engine
+        .send(&destination, post_bytes("/v1/tickets", intake), timeout)
+        .await
+        .unwrap();
+    assert_eq!(taken.status(), StatusCode::CREATED);
+
+    // Listed to run the ceremony and to enrol: neither is served.
+    let page = format!("/v1/tickets/{}/page", common::TICKET_ID);
+    let ceremony_and_enrol = Client::new(transport.source("ceremony-and-enrol"));
+    let refused = ceremony_and_enrol
+        .send(&destination, get(&page), timeout)
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = ceremony_and_enrol
+        .send(&destination, post_bytes("/v1/enrolments", grant(7)), timeout)
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(enrolment.held(), 0);
+
+    // The Verifier, listed for the ceremony alone, reads the page, and the
+    // bridge, listed for enrolment alone, opens a session.
+    let verifier = Client::new(transport.source("approval-verifier"));
+    let served_page = verifier
+        .send(&destination, get(&page), timeout)
+        .await
+        .unwrap();
+    assert_eq!(served_page.status(), StatusCode::OK);
+    let idp = Client::new(transport.source("idp-bridge"));
+    let opened = idp
+        .send(&destination, post_bytes("/v1/enrolments", grant(8)), timeout)
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), StatusCode::CREATED);
+    assert_eq!(enrolment.held(), 1);
+
+    stop.send(()).ok();
+    task.await.unwrap();
+}
+

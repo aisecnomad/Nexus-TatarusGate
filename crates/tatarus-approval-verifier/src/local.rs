@@ -333,9 +333,15 @@ impl LocalDesk {
     /// subject that is not a USD transfer of its pinned shape, a credential
     /// that is not enrolled, and a tool that is not a financial transaction.
     ///
+    /// Only an approver who holds one of the route's credentials can approve
+    /// the ticket, so only those are notified, and each rule needs as many of
+    /// them, eligible for it, as it has approvers to give.
+    ///
     /// # Errors
-    /// [`IntakeError`] as for [`LocalDesk::intake`], and
-    /// [`IntakeError::Refused`] when the library refuses the payment binding.
+    /// [`IntakeError`] as for [`LocalDesk::intake`], [`IntakeError::Refused`]
+    /// when the library refuses the payment binding, and
+    /// [`IntakeError::NoRecipient`] when a rule has fewer eligible approvers
+    /// holding a route credential than it needs.
     pub fn intake_payment(
         &self,
         intake: TicketIntake,
@@ -412,6 +418,15 @@ impl LocalDesk {
         let key = self.code_key(&ticket)?;
         let (_, notice) =
             render_views(&ticket, &display, Some(&key)).map_err(IntakeError::Refused)?;
+        // A payment ticket takes the browser's confirmation under the route's
+        // credentials and no others (`APR-077`). Only a person who holds one
+        // of them can approve it, so only those are told, and enough of
+        // them must be eligible for every rule: otherwise the notices go
+        // out, the other approvers' assertions fail as unknown credentials
+        // and are counted against the ticket, and the quorum is out of reach.
+        let on_route: Option<BTreeSet<&CredentialId>> = ticket
+            .payment()
+            .map(|payment| payment.credential_ids().collect());
         let mut by_rule = BTreeMap::new();
         for (rule, hold) in ticket.holds() {
             let mut eligible = ticket
@@ -423,14 +438,20 @@ impl LocalDesk {
                     .approver_by_person(person)
                     .is_some_and(|approver| {
                         approver.credentials.iter().any(|credential| {
-                            credential.rp_id == self.rp.rp_id() && credential.enrolled_at <= now
+                            credential.rp_id == self.rp.rp_id()
+                                && credential.enrolled_at <= now
+                                && on_route
+                                    .as_ref()
+                                    .is_none_or(|ids| ids.contains(&credential.credential_id))
                         })
                     })
             });
             if eligible.len() < usize::from(hold.approver_count.get()) {
-                return Err(IntakeError::NoRecipient(
-                    "not enough eligible approvers with an enrolled authenticator",
-                ));
+                return Err(IntakeError::NoRecipient(if on_route.is_some() {
+                    "not enough eligible approvers hold a credential on the payment route"
+                } else {
+                    "not enough eligible approvers with an enrolled authenticator"
+                }));
             }
             by_rule.insert(rule.clone(), eligible);
         }

@@ -776,6 +776,8 @@ pub async fn loopback() -> (TcpListener, u16) {
 // ---------------------------------------------------------------------------
 // Enrolment (`APR-017`) and Secure Payment Confirmation (`APR-077`) helpers.
 
+use std::sync::OnceLock;
+
 use tatarus_approval_verifier::wire::PaymentWire;
 use tatarus_approval_verifier::{ENROLMENT_GRANT_PAYLOAD_TYPE, EnrolmentGrant};
 use tatarus_canon::{from_serde_json, to_canonical_bytes};
@@ -956,15 +958,54 @@ pub fn signed_grant(bridge: &SigningKey, payload_type: &str, payload: &[u8]) -> 
     serde_json::to_vec(&envelope).unwrap()
 }
 
+/// Entry `number` of a table of 16-byte nonces drawn at random once per
+/// process. The same number gives the same nonce for the life of a test
+/// binary, so a test that presents one grant twice still replays it, and
+/// different numbers give different nonces. No literal is ever a nonce.
+pub fn nonce_of(number: u8) -> [u8; 16] {
+    static NONCES: OnceLock<Vec<[u8; 16]>> = OnceLock::new();
+    let table = NONCES.get_or_init(|| {
+        (0..=u8::MAX)
+            .map(|_| tatarus_crypto::random::random_array::<16>().unwrap())
+            .collect()
+    });
+    *table.get(usize::from(number)).unwrap()
+}
+
 /// What the IdP bridge issues after a sign-in: a grant for `person` to enrol
-/// at `origin`, signed by `bridge`.
+/// at `origin`, signed by `bridge`, with the nonce that `nonce_of(number)`
+/// names.
 pub fn enrolment_grant(
     bridge: &SigningKey,
     person: &str,
     origin: &str,
     issued_at: UnixMillis,
     expires_at: UnixMillis,
-    nonce: &[u8],
+    number: u8,
+) -> Vec<u8> {
+    grant_for(bridge, person, origin, issued_at, expires_at, number, false)
+}
+
+/// The same grant for an authenticator that is to confirm payments.
+pub fn payment_enrolment_grant(
+    bridge: &SigningKey,
+    person: &str,
+    origin: &str,
+    issued_at: UnixMillis,
+    expires_at: UnixMillis,
+    number: u8,
+) -> Vec<u8> {
+    grant_for(bridge, person, origin, issued_at, expires_at, number, true)
+}
+
+fn grant_for(
+    bridge: &SigningKey,
+    person: &str,
+    origin: &str,
+    issued_at: UnixMillis,
+    expires_at: UnixMillis,
+    number: u8,
+    payment: bool,
 ) -> Vec<u8> {
     let grant = EnrolmentGrant {
         person: PersonId::parse(person).unwrap(),
@@ -972,7 +1013,8 @@ pub fn enrolment_grant(
         origin: origin.to_owned(),
         issued_at,
         expires_at,
-        nonce: b64url_encode(nonce),
+        nonce: b64url_encode(&nonce_of(number)),
+        payment,
     };
     signed_grant(
         bridge,

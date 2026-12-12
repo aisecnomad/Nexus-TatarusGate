@@ -10,7 +10,9 @@
 //! `serve` also runs the enrolment desk when `--idp-bridge-key` names the key
 //! that signs enrolment grants (`APR-017`): the enrolment page is served on the
 //! origin, and `--enrolment-caller` identities open sessions through the desk
-//! API on `--desk-listen`, with or without a local ticket desk.
+//! API on `--desk-listen`, with or without a local ticket desk. No identity
+//! may be listed for enrolment and for intake or the ceremony: the start-up
+//! refuses it, and the desk API serves such an identity in no role.
 //!
 //! The workload identity is re-read every [`IDENTITY_RELOAD_INTERVAL`] and on
 //! `SIGHUP`, which also reloads the Registry in a local desk and in the
@@ -171,7 +173,8 @@ struct ServeArgs {
     #[arg(long, requires = "desk_listen")]
     idp_bridge_key: Option<PathBuf>,
     /// A SPIFFE ID that may open enrolment sessions with a signed grant.
-    /// Repeatable.
+    /// Repeatable. It may not also be an `--intake-caller` or a
+    /// `--ceremony-caller`.
     #[arg(long)]
     enrolment_caller: Vec<String>,
     /// How many enrolment sessions are held at once.
@@ -234,6 +237,11 @@ fn enrolment_desk(
         ),
     }
     let callers = spiffe_set(&args.enrolment_caller, "--enrolment-caller")?;
+    ensure_roles_disjoint(
+        &spiffe_set(&args.local.intake_caller, "--intake-caller")?,
+        &spiffe_set(&args.local.ceremony_caller, "--ceremony-caller")?,
+        &callers,
+    )?;
     if callers.is_empty() {
         eprintln!(
             "tatarus-approval-verifier: no --enrolment-caller; nobody can open an enrolment session"
@@ -307,6 +315,30 @@ fn spiffe_set(ids: &[String], flag: &str) -> Result<BTreeSet<SpiffeId>> {
         .collect()
 }
 
+/// Refuses an identity that is listed for more than one role on the desk
+/// API. The page's identity must never be able to register a ticket
+/// (`APR-012`), and the caller that opens enrolment sessions (`APR-017`) is
+/// neither of the other two.
+fn ensure_roles_disjoint(
+    intake: &BTreeSet<SpiffeId>,
+    ceremony: &BTreeSet<SpiffeId>,
+    enrolment: &BTreeSet<SpiffeId>,
+) -> Result<()> {
+    ensure!(
+        intake.is_disjoint(ceremony),
+        "intake and ceremony identities must be disjoint"
+    );
+    ensure!(
+        enrolment.is_disjoint(intake),
+        "enrolment and intake identities must be disjoint"
+    );
+    ensure!(
+        enrolment.is_disjoint(ceremony),
+        "enrolment and ceremony identities must be disjoint"
+    );
+    Ok(())
+}
+
 fn destination_for(address: &str, spiffe_id: &str, flag: &str) -> Result<Destination> {
     let (host, port) = address
         .rsplit_once(':')
@@ -351,10 +383,7 @@ fn local_desk(
 ) -> Result<LocalDeskParts> {
     let intake_callers = spiffe_set(&args.intake_caller, "--intake-caller")?;
     let ceremony_callers = spiffe_set(&args.ceremony_caller, "--ceremony-caller")?;
-    ensure!(
-        intake_callers.is_disjoint(&ceremony_callers),
-        "intake and ceremony identities must be disjoint"
-    );
+    ensure_roles_disjoint(&intake_callers, &ceremony_callers, &BTreeSet::new())?;
     let files = RegistryFiles {
         registry: args.registry.clone().context("--registry")?,
         trust_roots: args.trust_roots.clone().context("--trust-roots")?,
@@ -680,4 +709,51 @@ fn read_secret(path: &Path) -> Result<Secret<32>> {
     let digest = Sha256Digest::from_hex(text.trim())
         .context("the secret is neither 32 bytes nor 64 hex characters")?;
     Ok(Secret::new(digest.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(names: &[&str]) -> BTreeSet<SpiffeId> {
+        names
+            .iter()
+            .map(|name| {
+                SpiffeId::parse(&format!("spiffe://eval.example/ns/tatarus-system/sa/{name}"))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_identity_holds_two_roles_on_the_desk_api() {
+        let none = BTreeSet::new();
+        assert!(
+            ensure_roles_disjoint(&ids(&["engine"]), &ids(&["verifier"]), &ids(&["bridge"]))
+                .is_ok()
+        );
+        assert!(ensure_roles_disjoint(&none, &none, &none).is_ok());
+        assert!(ensure_roles_disjoint(&ids(&["engine"]), &none, &ids(&["bridge"])).is_ok());
+
+        // Intake and ceremony, as before.
+        assert!(ensure_roles_disjoint(&ids(&["engine"]), &ids(&["engine"]), &none).is_err());
+        // The enrolment role beside either of the other two.
+        assert!(
+            ensure_roles_disjoint(&ids(&["engine"]), &ids(&["verifier"]), &ids(&["engine"]))
+                .is_err()
+        );
+        assert!(
+            ensure_roles_disjoint(&ids(&["engine"]), &ids(&["verifier"]), &ids(&["verifier"]))
+                .is_err()
+        );
+        // One shared identity among several is enough to refuse.
+        assert!(
+            ensure_roles_disjoint(
+                &ids(&["engine", "other"]),
+                &ids(&["verifier"]),
+                &ids(&["bridge", "other"])
+            )
+            .is_err()
+        );
+    }
 }

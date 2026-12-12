@@ -135,6 +135,22 @@ pub struct EnrolmentGrant {
     pub expires_at: UnixMillis,
     /// 16 to 64 random bytes, base64url. A nonce is accepted once.
     pub nonce: String,
+    /// Whether the authenticator is enrolled to confirm payments through
+    /// Secure Payment Confirmation. The enrolment page then asks the browser
+    /// for a platform authenticator and the payment extension, which is how
+    /// the W3C specification and Chromium create a credential that the
+    /// browser offers on a payment ticket's page. Absent means `false`: a
+    /// grant without the member is the grant this desk accepted before the
+    /// member existed, and a grant that is not for a payment is written
+    /// without it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub payment: bool,
+}
+
+/// Whether `flag` is `false`, so that a grant that is not for a payment is
+/// written without the member.
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// What the enrolment desk keeps bounded.
@@ -225,6 +241,14 @@ pub enum AttestationError {
     /// The COSE key is malformed or not on the curve.
     #[error("the credential public key is invalid")]
     InvalidPublicKey,
+    /// The credential identifier or the public key is already enrolled in
+    /// the Registry the desk holds, for this person or another. With
+    /// attestation format `none` nothing proves the authenticator holds the
+    /// key, so a copy of an enrolled credential could otherwise be written
+    /// into a document, and the Registry loader would refuse the whole file
+    /// that carried it.
+    #[error("the credential identifier or public key is already enrolled in the Registry")]
+    AlreadyEnrolled,
 }
 
 /// Why the enrolment desk did not do what was asked.
@@ -341,6 +365,11 @@ pub struct RegistrationChallenge {
     pub user_display_name: String,
     /// The COSE algorithms accepted: ES256 only.
     pub algorithms: Vec<i64>,
+    /// Whether the grant is for a payment credential. The page then adds the
+    /// payment extension and asks for a platform authenticator; otherwise it
+    /// asks for neither.
+    #[serde(default)]
+    pub payment: bool,
     /// How long the challenge may be used, in milliseconds.
     pub expires_in_ms: u64,
 }
@@ -452,8 +481,6 @@ struct Session {
     challenge: Option<([u8; 32], UnixMillis)>,
     refused: u8,
     void: bool,
-    replaces: Vec<CredentialId>,
-    registry_checked: bool,
     document: Option<(ApproverEnrolment, Sha256Digest)>,
 }
 
@@ -632,22 +659,6 @@ impl EnrolmentDesk {
         }
         let session =
             b64url_encode(&random::random_array::<32>().map_err(|_| EnrolError::Unavailable)?);
-        let (replaces, registry_checked) = match &inner.registry {
-            Some(registry) => (
-                registry
-                    .approver_by_person(&grant.person)
-                    .map(|approver| {
-                        approver
-                            .credentials
-                            .iter()
-                            .map(|credential| credential.credential_id.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                true,
-            ),
-            None => (Vec::new(), false),
-        };
         let opened = EnrolmentOpened {
             session: session.clone(),
             page_url: format!("{}/enrol/{session}", self.rp.origin()),
@@ -663,8 +674,6 @@ impl EnrolmentDesk {
                 challenge: None,
                 refused: 0,
                 void: false,
-                replaces,
-                registry_checked,
                 document: None,
             },
         );
@@ -740,6 +749,7 @@ impl EnrolmentDesk {
             user_name: held.grant.person.as_str().to_owned(),
             user_display_name: held.grant.person.as_str().to_owned(),
             algorithms: vec![COSE_ALG_ES256],
+            payment: held.grant.payment,
             expires_in_ms: millis(REGISTRATION_CHALLENGE_TTL),
         })
     }
@@ -773,41 +783,62 @@ impl EnrolmentDesk {
         )?;
 
         let mut inner = self.lock();
-        let held = inner
-            .sessions
+        let Inner {
+            sessions, registry, ..
+        } = &mut *inner;
+        let registry = registry.as_ref();
+        let held = sessions
             .get_mut(session)
             .ok_or(EnrolError::UnknownSession)?;
         held.open_for_steps(now)?;
-        let challenge = match held.challenge {
+        // A challenge answers once. It is taken here, so that an answer that
+        // is refused spends it as an answer that holds does: the page asks
+        // for a fresh one when the approver presses the button again.
+        let challenge = match held.challenge.take() {
             Some((challenge, issued_at))
                 if now >= issued_at && now.since(issued_at) <= REGISTRATION_CHALLENGE_TTL =>
             {
                 challenge
             }
-            Some(_) | None => {
-                held.challenge = None;
-                return Err(EnrolError::Attestation(AttestationError::NoChallenge));
-            }
+            Some(_) | None => return Err(EnrolError::Attestation(AttestationError::NoChallenge)),
         };
-        let attested = match verify_attestation(
-            &self.rp,
-            &challenge,
-            &submission.credential_id,
-            &attestation_object,
-            &client_data_json,
-        ) {
+        // The Registry is read as it stands now, not as it stood when the
+        // session opened: a reload in between may have changed what the
+        // person holds (`KEY-086`).
+        let checked = match registry {
+            Some(registry) if spelled_differently(registry, &held.grant.person) => Err(
+                EnrolError::GrantRefused("person is spelled differently in the Registry"),
+            ),
+            _ => verify_attestation(
+                &self.rp,
+                &challenge,
+                &submission.credential_id,
+                &attestation_object,
+                &client_data_json,
+            )
+            .map_err(EnrolError::Attestation)
+            .and_then(|attested| match registry {
+                Some(registry) if already_enrolled(registry, &attested) => {
+                    Err(EnrolError::Attestation(AttestationError::AlreadyEnrolled))
+                }
+                _ => Ok(attested),
+            }),
+        };
+        let attested = match checked {
             Ok(attested) => attested,
-            Err(error) => {
+            Err(refusal) => {
                 held.refused = held.refused.saturating_add(1);
                 if held.refused >= self.limits.max_refused_attestations {
                     held.void = true;
-                    held.challenge = None;
                     return Err(EnrolError::Exhausted);
                 }
-                return Err(EnrolError::Attestation(error));
+                return Err(refusal);
             }
         };
-        held.challenge = None;
+        let (replaces, registry_checked) = match registry {
+            Some(registry) => (credentials_held(registry, &held.grant.person), true),
+            None => (Vec::new(), false),
+        };
 
         let document = ApproverEnrolment {
             approver: ApproverEntry {
@@ -825,8 +856,8 @@ impl EnrolmentDesk {
             sign_count: attested.sign_count,
             attestation_format: attested.format.to_owned(),
             grant_sha256: held.grant_digest.to_prefixed(),
-            registry_checked: held.registry_checked,
-            replaces: held.replaces.clone(),
+            registry_checked,
+            replaces,
         };
         let digest = sha256(&canonical_bytes_of(&document).map_err(|_| EnrolError::Unavailable)?);
         let outcome = AttestationOutcome {
@@ -864,6 +895,54 @@ pub fn document_digest(
 #[must_use]
 pub fn is_session_token(text: &str) -> bool {
     text.len() == 43 && b64url_decode_strict(text).is_ok_and(|bytes| bytes.len() == 32)
+}
+
+/// The identifiers of the credentials `person` holds in `registry`, which a
+/// re-enrolment replaces. A revoked approver's are included: revocation is
+/// how a lost authenticator is replaced.
+fn credentials_held(registry: &Registry, person: &PersonId) -> Vec<CredentialId> {
+    registry
+        .approver_by_person(person)
+        .map(|approver| {
+            approver
+                .credentials
+                .iter()
+                .map(|credential| credential.credential_id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `registry` holds an approver whose name differs from `person`
+/// only in the case of its letters. The Registry compares names exactly and
+/// the ticket rules compare them without regard to case, so a name spelled
+/// the other way would be a second approver to the first and one person to
+/// the second. The lookup for what the person replaces would find nothing
+/// and say so with the Registry checked, so the grant is refused instead.
+fn spelled_differently(registry: &Registry, person: &PersonId) -> bool {
+    registry.approvers().iter().any(|approver| {
+        approver.person != *person
+            && approver
+                .person
+                .as_str()
+                .eq_ignore_ascii_case(person.as_str())
+    })
+}
+
+/// Whether the attested credential's identifier or public key is already in
+/// `registry`, under any approver. These are the two things the Registry
+/// loader refuses to see twice (`CredentialIdShared`, `CredentialKeyShared`):
+/// a document that repeats either could not be signed into a file that loads.
+fn already_enrolled(registry: &Registry, attested: &Attested) -> bool {
+    let key = attested.public_key.key_id();
+    registry
+        .approver_by_credential_id(&attested.credential_id)
+        .is_some()
+        || registry
+            .approvers()
+            .iter()
+            .flat_map(|approver| approver.credentials.iter())
+            .any(|credential| credential.public_key.key_id() == key)
 }
 
 fn decode_field(text: &str, max_bytes: usize, name: &'static str) -> Result<Vec<u8>, EnrolError> {

@@ -323,6 +323,119 @@ async fn a_challenge_is_single_use_and_dies_after_five_minutes() {
 }
 
 #[tokio::test]
+async fn a_signature_is_accepted_until_its_challenge_is_five_minutes_old() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let (receipt, _) = desk
+        .intake(world.intake(
+            TICKET_ID,
+            vec![group_hold_wire(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                2,
+            )],
+            true,
+        ))
+        .unwrap();
+    let page = desk.page(&ticket()).await.unwrap();
+    let submit = |challenge_id: String, person: &str, count: u32| {
+        let built = sign_challenge(
+            desk.relying_party(),
+            world.key_of(person),
+            &challenge_id,
+            &page.h,
+            count,
+        );
+        AssertionSubmission {
+            rule: RULE.to_owned(),
+            decision: Decision::Approve,
+            challenge_id,
+            credential_id: world.credential_of(person),
+            authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+            client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+            signature: tatarus_crypto::b64url_encode(&built.signature_der),
+            entry_code: Some(receipt.notice.code.clone()),
+            spc_used: false,
+        }
+    };
+
+    // Alice signs four minutes after her challenge was issued.
+    let alices = desk.challenge(&ticket(), &rule()).await.unwrap();
+    clock.advance(Duration::from_secs(4 * 60));
+    let first = desk
+        .submit(&ticket(), submit(alices.challenge_id, "person:alice", 1))
+        .await
+        .unwrap();
+    assert_eq!(first.outcome, OutcomeKind::Recorded);
+
+    // Bob signs one second before his challenge turns five minutes old.
+    let bobs = desk.challenge(&ticket(), &rule()).await.unwrap();
+    clock.advance(CHALLENGE_TTL - Duration::from_secs(1));
+    let done = desk
+        .submit(&ticket(), submit(bobs.challenge_id, "person:bob", 1))
+        .await
+        .unwrap();
+    assert_eq!(done.outcome, OutcomeKind::Approved);
+}
+
+#[tokio::test]
+async fn a_page_for_another_digest_shows_a_code_that_does_not_match_the_notice() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let other_id = "apr-43434343-4343-4343-8343-434343434343";
+
+    let (receipt, _) = desk
+        .intake(world.intake(
+            TICKET_ID,
+            vec![self_hold_wire(RULE, CodeModeWire::Compare)],
+            false,
+        ))
+        .unwrap();
+    // A second call for the same rule with one argument changed, so its digest differs.
+    let mut other = world.intake(
+        other_id,
+        vec![self_hold_wire(RULE, CodeModeWire::Compare)],
+        false,
+    );
+    other.subject.arguments = serde_json::json!({
+        "amount_minor": 250001,
+        "currency": "USD",
+        "destination": "acct_991",
+        "idempotencyKey": "idem-001"
+    });
+    other.subject.ticket_nonce = "5b".repeat(32);
+    let (other_receipt, _) = desk.intake(other).unwrap();
+
+    let page = desk.page(&ticket()).await.unwrap();
+    let other_page = desk.page(&TicketId::parse(other_id).unwrap()).await.unwrap();
+    assert_ne!(page.h, other_page.h);
+    // Each page shows the code of its own digest, and the notice of that call carries the same.
+    assert_eq!(
+        page.code,
+        CodeWire::Compare {
+            code: receipt.notice.code.clone()
+        }
+    );
+    assert_eq!(
+        other_page.code,
+        CodeWire::Compare {
+            code: other_receipt.notice.code.clone()
+        }
+    );
+    // A page for one call beside the notice for the other shows two different codes.
+    assert_ne!(receipt.notice.code, other_receipt.notice.code);
+    assert_ne!(
+        page.code,
+        CodeWire::Compare {
+            code: other_receipt.notice.code.clone()
+        }
+    );
+}
+
+#[tokio::test]
 async fn an_assertion_from_another_origin_or_an_unknown_credential_is_refused_and_counted() {
     let world = TestWorld::new();
     let clock = Arc::new(ManualClock::new(T0));

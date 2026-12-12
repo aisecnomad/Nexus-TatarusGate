@@ -8,7 +8,10 @@
 //! Nobody else gets past `403`, and the two sets are configured apart so that
 //! the page's identity can never register a ticket (`APR-012`). When an
 //! [`EnrolmentApi`] is attached, its routes under `/v1/enrolments` are served
-//! here too, for its own allowlist of callers (`APR-017`).
+//! here too, for its own allowlist of callers (`APR-017`). That list is kept
+//! apart from the other two as well: an identity that sits on more than one
+//! of the three lists is refused on every route, whatever the start-up
+//! checks let through.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -108,7 +111,7 @@ impl DeskApi {
             .filter(|segment| !segment.is_empty())
             .collect();
         let caller = peer.spiffe_id();
-        if self.intake_callers.contains(caller) && self.ceremony_callers.contains(caller) {
+        if self.holds_two_roles(caller) {
             return error(StatusCode::FORBIDDEN, "caller_not_allowed");
         }
         match (parts.method.clone(), segments.as_slice()) {
@@ -198,6 +201,18 @@ impl DeskApi {
             }
             _ => error(StatusCode::NOT_FOUND, "no_such_route"),
         }
+    }
+
+    /// Whether `caller` is listed for more than one of intake, ceremony and
+    /// enrolment. Such an identity is served in none of them.
+    fn holds_two_roles(&self, caller: &SpiffeId) -> bool {
+        let intake = self.intake_callers.contains(caller);
+        let ceremony = self.ceremony_callers.contains(caller);
+        let enrolment = self
+            .enrolment
+            .get()
+            .is_some_and(|enrolment| enrolment.allows(caller));
+        (intake && ceremony) || (intake && enrolment) || (ceremony && enrolment)
     }
 
     async fn intake(&self, intake: TicketIntake) -> Response<Full<Bytes>> {
