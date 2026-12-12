@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::{BackendName, Namespace, ResourceUri, SpiffeId, UnixMillis};
+use tatarus_core::{BackendName, Namespace, ResourceUri, SpiffeId, UnixMillis, UserHandle};
 use tatarus_crypto::{PublicKey, rsa::RsaPublicKey};
 use tatarus_edge_auth::{
     EdgeConfig, EdgeSpec, IssuerKey, IssuerSpec, MAX_ISSUERS, MAX_KEYS_PER_ISSUER, PinnedKey,
@@ -22,6 +22,7 @@ use tatarus_federation::{
 };
 use tatarus_idp_events::IssuerName;
 use tatarus_idp_session::{SessionPolicy, Signals};
+use tatarus_token::Confirmation;
 
 use crate::{CatalogError, FederatedRootMintRequest, MintError, SignedEntryCatalog};
 
@@ -77,7 +78,28 @@ impl PublicJwk {
     }
 }
 
-/// An authorization server, the one edge allowed to present its user access
+/// Explicit service-account mapping in the reviewed catalog. The owner's
+/// handle records accountability and grants no delegated user authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadBinding {
+    /// Exact provider subject (sub).
+    pub subject: String,
+    /// Must equal the signed entry agent's identity, including after reload.
+    pub spiffe_id: SpiffeId,
+    /// Opaque reference to the human owner on record.
+    pub owner: UserHandle,
+    /// Exact service principal object ID. Required for Entra only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entra_object_id: Option<String>,
+}
+
+// Omission preserves the original user route. Explicit null is a configuration error.
+fn workload<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WorkloadBinding>, D::Error> {
+    WorkloadBinding::deserialize(d).map(Some)
+}
+
+/// An authorization server, the one edge allowed to present its access
 /// tokens and the one client and entry agent those tokens may start trees for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +110,7 @@ pub struct Binding {
     pub edge: SpiffeId,
     /// The entry agent determines the tenant.
     pub entry_agent: BackendName,
-    /// Provider-specific user profile.
+    /// Provider-specific claim profile.
     pub provider: Provider,
     /// Exact issuer URL.
     pub issuer: ResourceUri,
@@ -98,6 +120,13 @@ pub struct Binding {
     pub client_id: BackendName,
     /// One to eight issuer keys, by exact key ID.
     pub keys: BTreeMap<String, PublicJwk>,
+    /// Absent selects users only. Present selects the named workload only.
+    #[serde(
+        default,
+        deserialize_with = "workload",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workload: Option<WorkloadBinding>,
 }
 
 pub(crate) struct Routes {
@@ -111,6 +140,29 @@ struct Check {
     client: BackendName,
     policy: IssuerName,
     verifier: EdgeConfig,
+    workload: Option<WorkloadGrant>,
+}
+
+pub(crate) struct WorkloadGrant {
+    subject: String,
+    principal: String,
+    spiffe_id: SpiffeId,
+}
+
+impl WorkloadGrant {
+    pub(crate) fn resolve(
+        &self,
+        identity: &tatarus_federation::FederatedIdentity,
+    ) -> Result<SpiffeId, MintError> {
+        if identity.flow != AuthFlow::TwoLegged
+            || identity.subject != self.subject
+            || identity.principal != self.principal
+            || identity.session_id.is_some()
+        {
+            return Err(FederationError::FlowMismatch.into());
+        }
+        Ok(self.spiffe_id.clone())
+    }
 }
 
 impl Routes {
@@ -170,6 +222,7 @@ impl Routes {
                     client: binding.client_id.clone(),
                     policy,
                     verifier,
+                    workload: binding.workload_grant(&agent.spiffe_id)?,
                 },
             );
         }
@@ -179,6 +232,7 @@ impl Routes {
     pub(crate) fn policies(&self) -> BTreeMap<IssuerName, SessionPolicy> {
         self.checks
             .values()
+            .filter(|check| check.workload.is_none())
             .map(|check| {
                 (
                     check.policy.clone(),
@@ -192,7 +246,7 @@ impl Routes {
         &self,
         req: &mut FederatedRootMintRequest,
         now: UnixMillis,
-    ) -> Result<(), MintError> {
+    ) -> Result<Option<&WorkloadGrant>, MintError> {
         let route = self
             .checks
             .get(&(req.tenant.clone(), req.provider))
@@ -200,7 +254,7 @@ impl Routes {
         if req.edge_caller != route.edge
             || req.entry_agent != route.agent
             || req.client_id != route.client.as_str()
-            || req.flow != AuthFlow::ThreeLegged
+            || (req.flow == AuthFlow::TwoLegged) != route.workload.is_some()
             || req
                 .session_issuer
                 .as_ref()
@@ -215,15 +269,69 @@ impl Routes {
         if token.bound_key().is_some() || token.client_id() != req.client_id {
             return Err(FederationError::FlowMismatch.into());
         }
+        if let Some(grant) = &route.workload {
+            if req.session_issuer.is_some()
+                || req.session_started_at.is_some()
+                || !matches!(req.agent_cnf, Confirmation::SvidThumbprint(_))
+                || token.subject() != grant.subject
+                || token.session_id().is_some()
+                || token.auth_time().is_some()
+            {
+                return Err(FederationError::FlowMismatch.into());
+            }
+            return Ok(Some(grant));
+        }
         if let Some(start) = token.auth_time() {
             req.session_started_at = Some(req.session_started_at.map_or(start, |at| at.min(start)));
         }
         req.session_issuer = Some(route.policy.clone());
-        Ok(())
+        Ok(None)
     }
 }
 
 impl Binding {
+    // Pin both the token subject and the provider's stable account identity.
+    // Entra identifies an application by directory and object ID, not sub alone.
+    fn workload_grant(&self, agent: &SpiffeId) -> Result<Option<WorkloadGrant>, CatalogError> {
+        let Some(pin) = &self.workload else {
+            return Ok(None);
+        };
+        let sub = &pin.subject;
+        if pin.spiffe_id != *agent
+            || sub.is_empty()
+            || sub.len() > 512
+            || sub
+                .chars()
+                .any(|c| c == ':' || c.is_control() || c.is_whitespace())
+        {
+            return Err(CatalogError::InvalidFederation);
+        }
+        let client = self.client_id.as_str();
+        let principal = match (self.provider, pin.entra_object_id.as_deref()) {
+            (Provider::Keycloak, None) => format!("keycloak:sa:{client}:{sub}"),
+            (Provider::Okta, None) if sub == client => format!("okta:client:{client}"),
+            (Provider::Entra, Some(oid)) if guid(oid) => {
+                let tenant = self.directory()?;
+                format!("entra:app:{tenant}:{oid}")
+            }
+            _ => return Err(CatalogError::InvalidFederation),
+        };
+        Ok(Some(WorkloadGrant {
+            subject: sub.clone(),
+            principal,
+            spiffe_id: agent.clone(),
+        }))
+    }
+
+    fn directory(&self) -> Result<&str, CatalogError> {
+        self.issuer
+            .as_str()
+            .strip_prefix("https://login.microsoftonline.com/")
+            .and_then(|rest| rest.strip_suffix("/v2.0"))
+            .filter(|id| guid(id))
+            .ok_or(CatalogError::InvalidFederation)
+    }
+
     fn register(
         &self,
         router: &mut FederationRouter,
@@ -241,7 +349,13 @@ impl Binding {
                     .register_keycloak(KeycloakAdapter::new(KeycloakConfig {
                         issuer,
                         audience,
-                        two_legged_clients: BTreeSet::new(),
+                        // The dual-profile adapter requires a positive service-account
+                        // marker. bind() selects exactly one flow before verification.
+                        two_legged_clients: if self.workload.is_some() {
+                            allowed_clients.clone()
+                        } else {
+                            BTreeSet::new()
+                        },
                         three_legged_clients: allowed_clients,
                         allowed_typs,
                         namespace,
@@ -251,23 +365,7 @@ impl Binding {
                 Ok(ProviderKind::Keycloak)
             }
             Provider::Entra => {
-                let tenant_id = issuer
-                    .strip_prefix("https://login.microsoftonline.com/")
-                    .and_then(|rest| rest.strip_suffix("/v2.0"))
-                    // The route must name one directory. Shared endpoints such
-                    // as /common or /organizations identify no particular tenant.
-                    .filter(|id| {
-                        id.len() == 36
-                            && id.bytes().enumerate().all(|(index, octet)| {
-                                if matches!(index, 8 | 13 | 18 | 23) {
-                                    octet == b'-'
-                                } else {
-                                    octet.is_ascii_hexdigit()
-                                }
-                            })
-                    })
-                    .ok_or(CatalogError::InvalidFederation)?
-                    .to_owned();
+                let tenant_id = self.directory()?.to_owned();
                 router
                     .register_entra(EntraAdapter::new(EntraConfig {
                         tenant_id,
@@ -296,4 +394,15 @@ impl Binding {
             }
         }
     }
+}
+
+fn guid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, octet)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                octet == b'-'
+            } else {
+                octet.is_ascii_hexdigit()
+            }
+        })
 }
