@@ -52,6 +52,48 @@ impl Peer {
     }
 }
 
+/// Kernel credentials of the exact hook connection. Keep process identity
+/// out of framework session keys, which are deliberately account-scoped.
+#[derive(Clone, Copy)]
+pub struct HookPeer {
+    account: Peer,
+    pid: u32,
+}
+
+impl HookPeer {
+    /// Obtain credentials from a connected Linux socket, never from the host event.
+    ///
+    /// # Errors
+    /// Refuses missing process identity or an inaccessible socket.
+    pub fn from_stream(stream: &UnixStream) -> Result<Self, ServerError> {
+        let cred = stream.peer_cred().map_err(|_| ServerError::Peer)?;
+        let pid = cred
+            .pid()
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id != 0)
+            .ok_or(ServerError::Peer)?;
+        Ok(Self {
+            account: Peer {
+                uid: cred.uid(),
+                gid: cred.gid(),
+            },
+            pid,
+        })
+    }
+
+    /// Kernel process ID of the hook client.
+    #[must_use]
+    pub const fn pid(self) -> u32 {
+        self.pid
+    }
+
+    /// Kernel account obtained with the process ID.
+    #[must_use]
+    pub const fn account(self) -> Peer {
+        self.account
+    }
+}
+
 /// Supported Phase 4 framework adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +186,16 @@ pub trait Authority: Send + Sync + 'static {
     /// input and invocation. Missing registration or unsupported agents deny.
     fn hook(&self, _peer: Peer, _event: &hooks::Event) -> impl Future<Output = Decision> + Send {
         async { Decision::Deny }
+    }
+
+    /// Override for managed workstation hooks that require a kernel PID.
+    /// Existing account-scoped policies retain their admission and audit path.
+    fn authenticated_hook(
+        &self,
+        peer: HookPeer,
+        event: &hooks::Event,
+    ) -> impl Future<Output = Decision> + Send {
+        self.hook(peer.account(), event)
     }
 
     /// Refuses an unconfigured peer before the transport reads any bytes.
@@ -325,7 +377,11 @@ impl<A: Authority> Server<A> {
                 request_id,
                 event,
             } if transport_id(&request_id) && event.valid() => {
-                let decision = self.authority.hook(peer, &event).await;
+                let caller = HookPeer::from_stream(stream)?;
+                if caller.account() != peer {
+                    return Err(ServerError::Peer);
+                }
+                let decision = self.authority.authenticated_hook(caller, &event).await;
                 serde_json::to_vec(&Reply::Checked {
                     v: 1,
                     request_id: &request_id,
