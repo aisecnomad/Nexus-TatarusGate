@@ -367,14 +367,17 @@ impl<K: Custody> Recorder<K> {
     /// association for an opaque copy/entry pair is preserved across retries.
     ///
     /// # Errors
-    /// Refuses unauthorized collectors, invalid event periods, missing keys
-    /// or database failure.
+    /// Refuses more than 64 events, unauthorized collectors, invalid event
+    /// periods, missing keys or database failure.
     pub async fn record(
         &self,
         peer: &PeerIdentity,
         clock: &dyn Clock,
         alerts: &[IndexedAlert],
     ) -> Result<(), WatchError> {
+        if alerts.len() > MAX_BATCH {
+            return Err(WatchError::Evidence);
+        }
         self.record_before(peer, clock, alerts, clock.now(), peer.not_after())
             .await
     }
@@ -396,9 +399,6 @@ impl<K: Custody> Recorder<K> {
         {
             return Err(WatchError::Denied);
         }
-        if alerts.len() > MAX_BATCH {
-            return Err(WatchError::Evidence);
-        }
         let work = async {
             let mut client = self.client.lock().await;
             let transaction = client
@@ -406,33 +406,49 @@ impl<K: Custody> Recorder<K> {
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
             let mut deadline = peer.not_after().min(expires);
-            for event in alerts {
-                let period = self.schedule.period(event.alert.observed_at, now)?;
-                deadline = deadline.min(period.destroy_at);
-                let keys = self
-                    .keys
-                    .period(
-                        &self.schedule.tenant,
-                        &self.schedule.jurisdiction,
-                        &period.key,
-                    )
-                    .await?
-                    .ok_or(WatchError::Unavailable)?;
-                let identifier = address(&self.schedule, &event.alert)?;
-                let subject = index(&self.schedule, period, &keys, event.subject);
-                let aad = event_aad(&self.schedule, period, identifier, subject)?;
-                let bytes =
-                    Zeroizing::new(canonical_bytes_of(event).map_err(|_| WatchError::Evidence)?);
-                let sealed = keys
-                    .sealing
-                    .seal(&aad, &bytes)
-                    .map_err(|_| WatchError::Unavailable)?;
+            // Bound each SQL write, not the number of matches in an authorized
+            // copy. Keep all chunks in this transaction so a failed late write
+            // or an expired grant cannot leave a committed prefix.
+            for chunk in alerts.chunks(MAX_BATCH) {
+                let mut addresses = Vec::with_capacity(chunk.len());
+                let mut periods = Vec::with_capacity(chunk.len());
+                let mut subjects = Vec::with_capacity(chunk.len());
+                let mut ciphertexts = Vec::with_capacity(chunk.len());
+                for event in chunk {
+                    let period = self.schedule.period(event.alert.observed_at, now)?;
+                    deadline = deadline.min(period.destroy_at);
+                    let keys = self
+                        .keys
+                        .period(
+                            &self.schedule.tenant,
+                            &self.schedule.jurisdiction,
+                            &period.key,
+                        )
+                        .await?
+                        .ok_or(WatchError::Unavailable)?;
+                    let identifier = address(&self.schedule, &event.alert)?;
+                    let subject = index(&self.schedule, period, &keys, event.subject);
+                    let aad = event_aad(&self.schedule, period, identifier, subject)?;
+                    let bytes = Zeroizing::new(
+                        canonical_bytes_of(event).map_err(|_| WatchError::Evidence)?,
+                    );
+                    let sealed = keys
+                        .sealing
+                        .seal(&aad, &bytes)
+                        .map_err(|_| WatchError::Unavailable)?;
+                    addresses.push(identifier.as_bytes().to_vec());
+                    periods.push(period.id.as_str());
+                    subjects.push(subject.as_bytes().to_vec());
+                    ciphertexts.push(sealed);
+                }
                 transaction.execute(
                     "INSERT INTO tatarus_watch.event (tenant,jurisdiction,address,period,subject_index,sealed)
-                     VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+                     SELECT $1::text,$2::text,b.address,b.period,b.subject_index,b.sealed
+                     FROM ROWS FROM (pg_catalog.unnest($3::bytea[]), pg_catalog.unnest($4::text[]),
+                                     pg_catalog.unnest($5::bytea[]), pg_catalog.unnest($6::bytea[]))
+                     AS b(address,period,subject_index,sealed) ON CONFLICT DO NOTHING",
                     &[&self.schedule.tenant.as_str(), &self.schedule.jurisdiction.as_str(),
-                      &identifier.as_bytes().as_slice(), &period.id.as_str(),
-                      &subject.as_bytes().as_slice(), &sealed],
+                      &addresses, &periods, &subjects, &ciphertexts],
                 ).await.map_err(|_| WatchError::Unavailable)?;
             }
             let completed = clock.now();

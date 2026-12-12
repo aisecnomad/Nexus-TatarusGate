@@ -15,9 +15,11 @@ An independent authority signs a `CopyGrant` under `COPY_TYPE`. Derive the
 subject, copy ID, workload pins, domain, full class set and exact content
 digest from trusted state. Reuse a copy ID only for a retry of the same
 message and subject. The route takes the current matrix and carried classes
-from the trusted sender. Bind the send callback to the same authenticated
-connection that supplied the peer. Never deliver a queued message using
-a previously checked peer after a reconnect.
+from the trusted sender. For a tree confirmed to carry no labels, require
+an explicit signed `{Public}` classification and matrix permission for
+`Public`. Refuse unknown classifications. Implement `intake::CopyDestination`
+on the authenticated connection that delivers the bytes. Never reconnect
+inside `send`. Run `forward` again on the new connection.
 
 Install `intake::Intake` inside the control room with its own route,
 workload identity, current matrix, watch list and insert-only recorder.
@@ -25,15 +27,18 @@ Call `consume` with the authenticated sender. The worker rechecks the
 signed grant, jurisdiction, all classes and content before matching.
 The worker uses one trusted matching timestamp for the grant, watch-list
 freshness and retention period. A clock rollback or expiry at the final
-transaction check prevents commit. Only opaque matches
-reach the encrypted event table. Do not expose the lower-level recorder
-as an RPC. Repeated copy and rule pairs preserve the first committed event.
+transaction check prevents commit. The worker writes encrypted matches in
+groups of at most 64 inside one transaction. A failed write rolls back the
+entire copy. Direct `Recorder::record` calls remain limited to 64 events.
+Do not expose the lower-level recorder as an RPC. Repeated copy and rule
+pairs preserve the first committed event.
 
 Provision the receiver first. Test a denied class and an expired grant
-before enabling the sender. A stale list, rejected grant or unconfirmed
-commit pages compliance privately. Never propagate matching status,
-delay, queue pressure or errors to the initiating request. Reconcile an
-ambiguous commit using the same identifiers. Stop the sender and isolate
+before enabling the sender. Page compliance privately on every
+`consume` error, including a stale list, rejected grant or unconfirmed
+commit. Never propagate matching status, delay, queue pressure or errors
+to the initiating request. Reconcile an ambiguous commit using the same
+identifiers and a current grant. Stop the sender and isolate
 its queue before reverting a worker. Keep existing custody and audit data.
 
 The PostgreSQL lifecycle test exercises both ends with disposable mTLS
