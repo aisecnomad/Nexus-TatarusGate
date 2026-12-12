@@ -22,6 +22,15 @@ class PublishedStatements(unittest.TestCase):
             self.assertIn("agentic: true", body, relative)
             self.assertIn("do not", body, relative)
 
+    def test_deployment_distinguishes_the_default_hop_budget_from_the_ceiling(self):
+        limits = read("crates/tatarus-core/src/limits.rs")
+        topology = read("docs/deployment.md")
+        row = next(line for line in topology.splitlines() if line.startswith("| **Multi-agent orchestrator**"))
+        self.assertIn("HOPS_DEFAULT: u8 = 2;", limits)
+        self.assertIn("HOPS_CEILING: u8 = 3;", limits)
+        self.assertIn("default of 2 hops", row)
+        self.assertIn("ceiling of 3", row)
+
     def test_core_includes_the_open_weight_auditor(self):
         readme = read("README.md")
         self.assertIn("| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |", readme)

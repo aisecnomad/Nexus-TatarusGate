@@ -1,6 +1,6 @@
 # Deployment, Operations & Availability
 
-> **Pre-Release 1a.** No Helm chart or production runbook bundle published yet. See [Kernel Status](kernel/status.md). Everything below is the target operational contract.
+> **Pre-Release 1a.** No Helm chart or production runbook bundle published yet. See [Kernel Status](kernel/status.md). These are target topologies. The [Release 1a contract](release-contract.md) covers only the stock Envoy path on one cluster. The fork and sidecar remain experimental.
 
 For the engineer who deploys, operates, and gets paged for TatarusGate. See also [Architecture](architecture.md) and [Roadmap](roadmap.md).
 
@@ -23,10 +23,10 @@ Different agent architectures present different control surfaces. The topology m
 
 | Archetype | Primary enforcement | Key controls | Why |
 |-----------|-------------------|--------------|-----|
-| **RAG assistant** | Gateway | Data zones, spotlighting, taint, fast-path inspection | Retrieval content is Zone 3 (untrusted). Every document the agent reads can carry an injection. Spotlighting and taint tracking are the primary defences. |
+| **RAG assistant** | Gateway | Data zones, spotlighting, taint, fast-path inspection | Use the verified source and signed grant to assign a zone. Treat content without a valid source grant as Zone 3. Spotlighting and taint tracking limit how the agent can use it. |
 | **Browser / computer-use agent** | Gateway + boundary sidecar | Sandbox, egress enforcement, action classes, human approval | The agent can reach arbitrary URLs and interact with live systems. Egress default-deny and sandbox isolation bound the blast radius. |
-| **Coding agent (IDE / CI)** | Tool hook + gateway for high-impact | Tool pins, code-execution action class, hop budget, kill switch | The agent executes code in the developer's environment. The hook enforces policy locally; high-impact actions (production deploy, credential use) route through a gateway. |
-| **Multi-agent orchestrator** | Gateway | Delegation tokens, hop budget, per-tree taint, kill by tree | Each agent-to-agent call exchanges a narrower token. A compromised inner agent cannot exceed the authority its parent delegated. The hop budget (default: 3) limits delegation depth. |
+| **Coding agent (IDE / CI)** | Advisory hook + gateway or boundary sidecar | Tool pins, code-execution action class, hop budget, kill switch | A hook can advise and record. Require remote high-impact actions to cross a gateway or a sidecar that meets the boundary conditions in the [specification](spec/architecture.md). |
+| **Multi-agent orchestrator** | Gateway | Delegation tokens, hop budget, per-tree taint, kill by tree | Each delegation narrows authority. The [hop budget](spec/architecture.md#what-spends-a-hop) has a default of 2 hops and a ceiling of 3. Calls to agents and agentic tool servers spend a hop. |
 
 ---
 

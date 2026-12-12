@@ -1,14 +1,18 @@
 # Roadmap
 
-Three releases over seven phases. One rule: **deploy, observe, and kill before anything enforces.**
+Three releases span seven phases. Provide deployment, monitoring and a way to stop traffic before enabling tunable controls.
 
-New tunable controls ship off → audit mode for two weeks → enforce, with automatic rollback if availability budgets burn. Foundations (authentication, token checks, default deny, pins, revocation, receipts, Receipt WAL) enforce from the first request.
+Start new tunable controls disabled, run them in audit mode for two weeks and then enforce them. Roll back automatically if availability budgets burn. Authentication, token checks, default deny, pins, revocation, receipts and the Receipt WAL apply from the first request.
+
+> Capability numbers follow the specification’s [product capabilities](spec/architecture.md#product-capabilities). The README groups capabilities separately.
 
 ---
 
 ## Current status
 
-> Libraries merged ≠ controls shipped. Progress toward Release 1a is the number of [release contract](release-contract.md) claims shown on the deployed path: **0 of 10** ([ADR 0027](adr/0027-release-1a-is-one-qualified-path.md)). Coverage: [58.8% component-level](traceability/coverage.md) across 3,889 requirements, [342 with test evidence](traceability/evidence.md).
+> Release 1a requires evidence on the [deployed path](release-contract.md). The contract records **0 of 10** claims shown on that path ([ADR 0027](adr/0027-release-1a-is-one-qualified-path.md)). The [component map](traceability/coverage.md) sets an upper bound on coverage. The [test evidence](traceability/evidence.md) lists each claim and its limits.
+
+The library figures below are a historical snapshot at `202b2b2`. Operational exit gates require separate verification.
 
 | Phase | Libraries | Exit gate | Details |
 |-------|-----------|-----------|---------|

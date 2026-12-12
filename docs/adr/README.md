@@ -28,12 +28,12 @@ Immutable once accepted. To change a decision, add a new record that supersedes 
 | [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
 | [0023](0023-identity-provider-events.md) | IdP events are signed security event tokens, checked against pinned issuers | Accepted |
 | [0024](0024-session-check-and-expiry-rule.md) | The session check and the expiry rule | Accepted |
-| [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server with pinned RFC 9068 tokens and DPoP | Accepted; decision 5 pending |
+| [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server with pinned RFC 9068 tokens and DPoP when offered, key-bound thereafter | Accepted, decision 5 pending and IDN-Q13 open |
 | [0026](0026-phase2-fork-retention.md) | Phase 2: thin fork retention vs unmodified upstream | Accepted |
 | [0027](0027-release-1a-is-one-qualified-path.md) | Release 1a is one qualified path on stock Envoy | Accepted; amends 0026 |
-| [0028](0028-policy-evaluation-target.md) | Policy-evaluation release gate: ≤ 600 µs | Accepted |
-| [0029](0029-irreversible-effects-need-backend-authorization.md) | Irreversible effects need backend authorization | Proposed (V12, issue #240) |
-| [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A task is authorized by a signed grant | Proposed (V13, issue #238) |
+| [0028](0028-policy-evaluation-target.md) | Policy evaluation p99 ≤ 600 µs for small and typical bundles | Accepted |
+| [0029](0029-irreversible-effects-need-backend-authorization.md) | Highest-assurance irreversible effects need backend authorization | Proposed (V12, issue #240) |
+| [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A signed TaskGrant authorizes work within its recorded scope | Proposed (V13, issue #238) |
 | [0031](0031-payment-confirmation.md) | Require the native payment ceremony at ticket recording and mint | Proposed |
 
 ## ADR-M001 — Language follows the plane
@@ -44,4 +44,4 @@ The record is the rows both texts share, plus the items the session ballot appro
 
 ## Scope
 
-These records cover the Rust workspace (`crates/`) and repository-wide decisions (`0001`, `0026`, `0027`). The Python reference gateway, TypeScript conformance suite, and Go controller make package-level decisions coordinated through the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+These records cover the Rust workspace (`crates/`) and repository-wide decisions (`0001`, `0026`, `0027`). The Python reference gateway, TypeScript conformance suite, and Go packages under `controller/` and `contracts/` make package-level decisions coordinated through the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
