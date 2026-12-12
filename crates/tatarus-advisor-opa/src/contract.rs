@@ -53,7 +53,7 @@
 use std::time::Duration;
 
 use serde::Deserialize;
-use tatarus_canon::{Limits, parse_as};
+use tatarus_canon::{Limits, Value, from_value, parse};
 use tatarus_core::{GroupName, Namespace, RuleId};
 use tatarus_engine::{AdvisorFailure, AdvisorVerdict};
 use tatarus_policy::{ApproverCount, Approvers};
@@ -207,8 +207,13 @@ fn owned_rule(rule: &str, owner: &Namespace) -> Result<RuleId, AdvisorFailure> {
 /// the contract's answers. No other failure is returned, and no body is read
 /// as "no objection" except `{"result":{"decision":"allow"}}`.
 pub fn read_answer(body: &[u8], owner: &Namespace) -> Result<AdvisorVerdict, AdvisorFailure> {
-    let response: Response =
-        parse_as(body, &ANSWER_LIMITS).map_err(|_| AdvisorFailure::Malformed)?;
+    let document = parse(body, &ANSWER_LIMITS).map_err(|_| AdvisorFailure::Malformed)?;
+    // Serde also accepts a struct as a positional sequence. Both the
+    // envelope and the decision must be JSON objects on this wire.
+    if !matches!(document.get("result"), Some(Value::Object(_))) {
+        return Err(AdvisorFailure::Malformed);
+    }
+    let response: Response = from_value(&document).map_err(|_| AdvisorFailure::Malformed)?;
     let Answer {
         decision,
         rule,

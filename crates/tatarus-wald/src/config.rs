@@ -42,6 +42,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,7 +53,7 @@ use tatarus_canon::{Limits, parse_as};
 use tatarus_core::{Clock, Sha256Digest, SpiffeId, SystemClock};
 use tatarus_net::{
     IdentityPaths, IdentitySource, ServerLimits, ServerTls, ServerTlsPolicy, ShutdownReport,
-    WorkloadIdentity, server_config,
+    server_config,
 };
 use tatarus_revocation_state::local_file;
 use tatarus_trust::{TrustRoots, VersionGuard};
@@ -82,12 +83,14 @@ struct PemFiles {
 }
 
 impl PemFiles {
-    fn paths(&self) -> IdentityPaths {
-        IdentityPaths {
+    fn load(&self) -> Result<Arc<IdentitySource>> {
+        let paths = IdentityPaths {
             certificate_chain: self.certificate_chain.clone(),
             private_key: self.private_key.clone(),
             trust_bundle: self.trust_bundle.clone(),
-        }
+        };
+        IdentitySource::from_files_pinned(paths, Arc::new(SystemClock))
+            .context("load the workload identity files")
     }
 }
 
@@ -148,22 +151,18 @@ impl IdentityFiles {
     fn expected_id(&self) -> Result<SpiffeId> {
         match self {
             Self::Workload(files) => Ok(files.spiffe_id.clone()),
-            Self::Pem(files) => Ok(WorkloadIdentity::from_files(&files.paths())
-                .context("load the workload identity files")?
-                .spiffe_id()
-                .clone()),
+            Self::Pem(files) => Ok(files.load()?.current().spiffe_id().clone()),
         }
     }
 
     async fn load(&self) -> Result<Arc<IdentitySource>> {
-        let clock = Arc::new(SystemClock);
         match self {
             Self::Workload(files) => {
                 let policy = files.peer_policy()?;
                 Ok(IdentitySource::from_workload_api_with_peer_policy(
                     files.workload_api_socket.clone(),
                     files.spiffe_id.clone(),
-                    clock,
+                    Arc::new(SystemClock),
                     WORKLOAD_BOOTSTRAP_TIMEOUT,
                     Some(policy),
                 )
@@ -171,8 +170,7 @@ impl IdentityFiles {
                 .context("fetch the workload identity from the Workload API")?)
             }
             Self::Pem(files) => {
-                let source = IdentitySource::from_files_pinned(files.paths(), clock)
-                    .context("load the workload identity files")?;
+                let source = files.load()?;
                 // The reloader holds a weak reference to the source and stops with it.
                 drop(source.spawn_reloader(RELOAD_INTERVAL));
                 Ok(source)
@@ -322,8 +320,9 @@ impl Config {
     /// Reads the configuration at `path`.
     ///
     /// # Errors
-    /// The file is not a regular file owned by this account, is over 64 KiB, is not canonical
-    /// JSON within the parser's limits, or has a member this version does not know.
+    /// The file is not a regular file owned by this account, is over 64 KiB, is not strict
+    /// JSON within the parser's limits, or has a member this version does not know. The log
+    /// and version state must be in separate directories.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = read_bounded(path, "configuration", MAX_CONFIG_BYTES)?;
         let config: Self = parse_as(
@@ -335,8 +334,20 @@ impl Config {
         )
         .context("parse the configuration")?;
         config.identity.validate()?;
+        // The log may be created on first start. For an existing log, compare the directories
+        // themselves so that aliases such as state/../state cannot hide a shared directory.
+        let same_directory = match std::fs::metadata(&config.log_dir) {
+            Ok(log) => {
+                let state = std::fs::metadata(&config.state_dir).context("inspect state_dir")?;
+                (log.dev(), log.ino()) == (state.dev(), state.ino())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                config.log_dir == config.state_dir
+            }
+            Err(error) => return Err(error).context("inspect log_dir"),
+        };
         ensure!(
-            config.log_dir != config.state_dir,
+            !same_directory,
             "log_dir and state_dir must be different directories: the log owns every file in its \
              directory"
         );

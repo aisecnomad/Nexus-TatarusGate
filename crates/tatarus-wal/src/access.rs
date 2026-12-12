@@ -346,7 +346,7 @@ impl SignedAccess {
     /// a platform administrator, over a payload in canonical form with no
     /// unknown member. Every identity is inside the roots' trust domain. No
     /// list repeats a workload, no writer has an empty grant, a resolver
-    /// holds no other grant, and a replica holds no grant to write.
+    /// holds no other write grant, and a replica holds no grant to write.
     ///
     /// # Errors
     /// Returns [`AccessDocumentError`] for each of those, checked in that

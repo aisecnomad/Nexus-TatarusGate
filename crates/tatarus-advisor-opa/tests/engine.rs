@@ -196,6 +196,8 @@ fn an_answer_that_cannot_be_used_denies_with_policy_error() {
         "{}",
         r#"{"result":{"decision":"permit"}}"#,
         r#"{"result":{"decision":"require_approval","approvers":"self","approver_count":1}}"#,
+        r#"{"result":["allow"]}"#,
+        r#"["id",{"decision":"allow"}]"#,
         // A hold that names a rule of the platform floor.
         r#"{"result":{"decision":"require_approval","rule":"platform::two-person","approvers":"self","approver_count":1}}"#,
     ] {

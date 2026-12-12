@@ -18,9 +18,8 @@
 //! its deadline would otherwise turn every such call into an outage that a
 //! retry cannot end.
 //!
-//! The calling thread is blocked for the wait. With the deadline of an
-//! advisor on the same host that is at most five milliseconds on the routes
-//! that consult it.
+//! The calling thread blocks during the wait. The default deadline for a
+//! local advisor is five milliseconds.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
@@ -102,10 +101,12 @@ pub enum OpaAdvisorError {
     Worker(#[source] std::io::Error),
 }
 
+type Reply = Result<AdvisorVerdict, AdvisorFailure>;
+
 struct Job {
     body: Bytes,
     deadline: Instant,
-    reply: SyncSender<Result<AdvisorVerdict, AdvisorFailure>>,
+    reply: SyncSender<Reply>,
 }
 
 /// The policy advisor port over a local OPA.
@@ -174,9 +175,7 @@ impl OpaAdvisor {
                 // Ends when the adapter, which holds the only sender, is dropped.
                 for job in queue {
                     let answer = runtime.block_on(worker.ask(job.body, job.deadline));
-                    // The caller may have stopped waiting. Its answer was a
-                    // timeout, and this one is dropped.
-                    drop(job.reply.try_send(answer));
+                    send_reply(&job.reply, job.deadline, answer);
                 }
             })
             .map_err(OpaAdvisorError::Worker)?;
@@ -314,10 +313,35 @@ impl PolicyAdvisorPort for OpaAdvisor {
                 TrySendError::Full(_) => AdvisorFailure::Timeout,
                 TrySendError::Disconnected(_) => AdvisorFailure::Unavailable,
             })?;
-        match answer.recv_timeout(self.deadline) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match answer.recv_timeout(remaining) {
             Ok(answer) => answer,
             Err(RecvTimeoutError::Timeout) => Err(AdvisorFailure::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(AdvisorFailure::Unavailable),
         }
+    }
+}
+
+// Check completion on the worker. A late verdict must time out even if
+// the caller has yet to start waiting or is slow to resume.
+fn send_reply(reply: &SyncSender<Reply>, deadline: Instant, answer: Reply) {
+    let answer = if Instant::now() >= deadline {
+        Err(AdvisorFailure::Timeout)
+    } else {
+        answer
+    };
+    drop(reply.try_send(answer));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_allow_times_out_even_when_the_caller_is_still_listening() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let expired = Instant::now();
+        send_reply(&sender, expired, Ok(AdvisorVerdict::NoObjection));
+        assert_eq!(receiver.try_recv(), Ok(Err(AdvisorFailure::Timeout)));
     }
 }

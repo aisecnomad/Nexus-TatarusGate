@@ -220,6 +220,10 @@ const UNUSABLE: &[&str] = &[
     r#"{"result":true}"#,
     r#"{"result":null}"#,
     r#"{"result":[{"decision":"allow"}]}"#,
+    // The envelope and its result are objects, even if a sequence has
+    // the same fields in declaration order.
+    r#"["id",{"decision":"allow"}]"#,
+    r#"{"result":["allow"]}"#,
     // The path names a rule the policy does not define: OPA answers `{}`.
     "{}",
     r#"{"decision_id":"4ca636c1-55e4-417a-b1d8-4aceb67960d1"}"#,
