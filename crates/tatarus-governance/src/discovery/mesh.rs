@@ -22,7 +22,7 @@ pub struct MeshCatalog {
     pub tenant: Namespace,
     /// Scope of the observer that collected these connections.
     pub scope: ScopeName,
-    /// Exact Registry inventory generation.
+    /// Exact Registry inventory generation, representable in a signed report.
     pub generation: u64,
     /// Workload trust domain enrolled for this scope.
     pub trust_domain: TrustDomain,
@@ -62,6 +62,7 @@ impl<C: Clock> AttestedMesh<C> {
                 && id.namespace().as_ref() == Some(&catalog.tenant)
         };
         if catalog.generation == 0
+            || tatarus_canon::Number::from_u64(catalog.generation).is_err()
             || peers.is_empty()
             || peers.len() > MAX_SAMPLE
             || !fresh(sampled_at, now)
@@ -127,7 +128,7 @@ impl<C: Clock> AttestedMesh<C> {
             if report.findings.len() == MAX_FINDINGS {
                 report.findings.clear();
                 report.exit_code = 3;
-                return Ok(report);
+                break;
             }
             let digest = sha256(id.as_str().as_bytes()).to_hex();
             report.findings.push(Finding {
@@ -142,7 +143,8 @@ impl<C: Clock> AttestedMesh<C> {
         if complete && !report.findings.is_empty() {
             report.exit_code = 2;
         }
-        if serde_json::to_vec(&report)
+        // Check the exact encoding used for signing, even on incomplete reports.
+        if tatarus_canon::canonical_bytes_of(&report)
             .map_err(|_| EvidenceError::Format)?
             .len()
             > MAX_PAYLOAD
@@ -180,13 +182,13 @@ impl<C: Clock> MeshSource for AttestedMesh<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tatarus_canon::{Limits, Number, canonical_bytes_of, parse_as};
     use tatarus_core::ManualClock;
 
-    #[test]
     #[allow(clippy::unwrap_used)]
-    fn scan_never_truncates_into_a_complete_report_or_refreshes_evidence() {
+    fn overfull_survey() -> AttestedMesh<ManualClock> {
         let sampled_at = UnixMillis(1_000);
-        let mut survey = AttestedMesh {
+        AttestedMesh {
             catalog: MeshCatalog {
                 tenant: Namespace::parse("finance").unwrap(),
                 scope: ScopeName::parse("runtime").unwrap(),
@@ -204,7 +206,39 @@ mod tests {
             sampled_at,
             expires: sampled_at.plus(MAX_REPORT_AGE),
             clock: ManualClock::new(sampled_at),
-        };
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn scan_metadata_must_round_trip_through_the_signed_report_format() {
+        let max = u64::try_from(Number::MAX_SAFE_INTEGER).unwrap();
+        let mut survey = overfull_survey();
+        // An incomplete report and a clean one both carry the same counters.
+        for exit in [3, 0] {
+            survey.catalog.generation = max;
+            let report = survey.scan(max, true).unwrap();
+            let payload = canonical_bytes_of(&report).unwrap();
+            let read: Report = parse_as(&payload, &Limits::new(MAX_PAYLOAD, 16, 20_000)).unwrap();
+            assert_eq!(read.exit_code, exit);
+            assert_eq!((read.sequence, read.inventory_generation), (max, max));
+            for invalid in [max.saturating_add(1), u64::MAX] {
+                survey.catalog.generation = max;
+                assert!(matches!(
+                    survey.scan(invalid, true),
+                    Err(EvidenceError::Format)
+                ));
+                survey.catalog.generation = invalid;
+                assert!(matches!(survey.scan(max, true), Err(EvidenceError::Format)));
+            }
+            survey.catalog.platform.clone_from(&survey.mesh);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn scan_never_truncates_into_a_complete_report_or_refreshes_evidence() {
+        let mut survey = overfull_survey();
         let overflow = survey.scan(1, true).unwrap();
         assert_eq!(overflow.exit_code, 3);
         assert!(overflow.findings.is_empty());

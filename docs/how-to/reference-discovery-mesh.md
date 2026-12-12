@@ -31,19 +31,31 @@ holds and counts downstream calls separately from HTTP responses.
    the scanner pins, database roles and signed findings ingress. Derive
    `MeshCatalog` from the trusted Registry and security configuration. Bind
    one tenant, trust domain, scope and inventory generation to each observer.
-   Count approved backends independently of peer traffic.
+   Set `backend_count` to the approved backend count for that scope, independent
+   of peer traffic. The governance ledger rounds 5% of that count down for
+   the hourly limit and allows at most three automatic holds in ten minutes.
+   With 19, 20 and 21 backends the hourly limits are zero, one and one.
+   The separate `tatarus_discovery::AutomationBudget` rounds up after
+   subtracting platform backends. Use the ledger for enforcement.
 2. Capture a complete sweep with `AttestedMesh::capture` from the local
    listener's authenticated `PeerIdentity` values. Use the start of collection
    as the sample time. The scanner calls `scan` with a durable increasing
-   sequence and marks any known coverage gap incomplete. Sign the returned
-   report. A report that exceeds the findings or payload budget becomes
-   incomplete. Never split one observation into several complete reports.
+   sequence and marks any known coverage gap incomplete. The signed format
+   requires both generation and sequence to be integers from 1 through
+   9,007,199,254,740,991. Sign the returned report. A report that exceeds the
+   findings or payload budget becomes incomplete. Never split one observation
+   into several complete reports.
 3. Supply the controller's separate sample to `Findings` as its `MeshSource`.
    Replace the immutable sample on every sweep or catalog change. Withdraw
    it on observer failure. Old samples expire after five minutes or earlier
    with the first peer certificate. Empty, foreign or oversized samples
    fail. Bound collection to 4,096 observations per scope.
-4. Before dispatch, call `PostgresAdmission::hold_for_peer` with the original
+4. Pause promotions on feed loss or expiry. The receiver needs independent
+   evidence even to record an incomplete scan. A refused upload can leave
+   an earlier completion marker in place. Resume only after a fresh complete
+   enforcing scan for the active generation and operator resolution of any
+   latched freeze. Check live admission state on the primary at each decision.
+5. Before dispatch, call `PostgresAdmission::hold_for_peer` with the original
    authenticated peer and the locally resolved scope and generation. Refuse
    holds and errors. A clear result removes only this restriction. Keep live
    policy, token, proof and revocation checks in place.
