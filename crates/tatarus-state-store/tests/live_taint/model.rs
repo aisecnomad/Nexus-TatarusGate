@@ -1,0 +1,313 @@
+//! Model admission and release on independent sessions of the real primary.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
+use tatarus_core::{ActionClass, ActionClasses, BackendName, Namespace, SystemClock, TaintFlags};
+use tatarus_crypto::sha256;
+use tatarus_inspection::{
+    DataClass, DetectorPin, DomainMatrix, InputMethod, IsolationTier, PastedContentPolicy,
+    ProcessingDomain, ProviderClass, RetentionPolicy, RouteInspectionConfig, RouterMode,
+    RoutingDecision,
+};
+use tatarus_state_store::live_taint::{
+    Scope,
+    hosted::Scanner,
+    model::{Authorization, Block, Context, Route, Turn},
+};
+
+use super::{WRITER, World, open, sensitive};
+
+const SYSTEM: &str = "Summarize the maintenance window.";
+
+fn route() -> Route {
+    let actions = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
+    Route {
+        backend: BackendName::parse("internal-model").unwrap(),
+        prompt: sha256(SYSTEM.as_bytes()),
+        bundle: sha256(b"policy"),
+        domain: "internal".into(),
+        classes: BTreeSet::from([DataClass::Internal]),
+        requires_compliance: false,
+        paste: PastedContentPolicy::Demote,
+        router: RouteInspectionConfig::new(RouterMode::DeepOnRisk, None, actions.clone()).unwrap(),
+        actions,
+    }
+}
+
+fn turn<'a>(scope: &'a Scope, matrix: &'a DomainMatrix, blocks: &'a [Block<'a>]) -> Turn<'a> {
+    Turn {
+        scope,
+        system: SYSTEM,
+        blocks,
+        matrix,
+        audit: false,
+    }
+}
+
+pub(super) async fn exercise() {
+    let world = World::new();
+    let mut db = world.connect(WRITER).await.unwrap();
+    let observer = world.connect(WRITER).await.unwrap();
+    let mut matrix = DomainMatrix::new();
+    matrix.register_domain(ProcessingDomain {
+        id: "internal".into(),
+        jurisdiction: "gb".into(),
+        provider_class: ProviderClass::SelfHosted,
+        retention_policy: RetentionPolicy::ZeroRetention,
+        isolation_tier: IsolationTier::Confidential,
+    });
+    assert!(matrix.allow(DataClass::Internal, "internal"));
+    let scope = open(&db, 61).await;
+    let mut context = Context::new(scope.clone(), route()).unwrap();
+    let detector = DetectorPin::new("local", "1", "norm", 5000, 8000).unwrap();
+    let scanner = || Scanner {
+        detector: &detector,
+        bundle: sha256(b"policy"),
+        compliance: None,
+        cache: None,
+        clock: &SystemClock,
+    };
+    let blocks = [
+        Block::User("Summarize all changes", InputMethod::Typed),
+        Block::User("Pasted schedule", InputMethod::Pasted),
+        Block::External("Maintenance report"),
+    ];
+    let sent = Cell::new(0_u8);
+    let transmit = |_: &BackendName, _: &[u8]| {
+        sent.set(sent.get().saturating_add(1));
+        Ok(())
+    };
+    let mut foreign = scope.clone();
+    foreign.tenant = Namespace::parse("other").unwrap();
+    let mut changed = turn(&scope, &matrix, &blocks);
+    changed.system = "Changed";
+    for invalid in [changed, turn(&foreign, &matrix, &blocks)] {
+        assert!(
+            context
+                .send(
+                    &mut db,
+                    invalid,
+                    scanner(),
+                    |_, _| Authorization::Permit,
+                    transmit
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        observer.sink_view(&scope).await.effective(),
+        TaintFlags::CLEAN
+    );
+    for authorization in [
+        Authorization::Deny,
+        Authorization::Permit,
+        Authorization::Audited {
+            body: sha256(b"other payload"),
+            revision: 1,
+        },
+    ] {
+        assert!(
+            context
+                .send(
+                    &mut db,
+                    turn(&scope, &matrix, &blocks),
+                    scanner(),
+                    |_, plan| {
+                        assert!(matches!(
+                            plan.routing,
+                            RoutingDecision::EscalateToDeepPath { .. }
+                        ));
+                        authorization
+                    },
+                    transmit
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        observer
+            .sink_view(&scope)
+            .await
+            .effective()
+            .untrusted_content
+    );
+    assert_eq!(sent.get(), 0);
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+    let mut payload = Vec::new();
+    let digest = Cell::new(None);
+    let mut reply = context
+        .send(
+            &mut db,
+            turn(&scope, &matrix, &blocks),
+            scanner(),
+            |state, plan| {
+                assert!(state.exposure.flags.untrusted_content);
+                digest.set(Some(plan.body));
+                Authorization::Audited {
+                    body: plan.body,
+                    revision: state.scope.minimum,
+                }
+            },
+            |model, bytes| {
+                assert_eq!(model.as_str(), "internal-model");
+                assert_eq!(digest.get(), Some(sha256(bytes)));
+                payload.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "1");
+    let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    let info = request.get("blocks").unwrap().as_array().unwrap();
+    let zones: Vec<_> = info
+        .iter()
+        .map(|v| v.as_str().unwrap().split(':').nth(1).unwrap())
+        .collect();
+    assert_eq!(zones, ["Z2", "Z3", "Z3"]);
+    reply.push("Reviewed ");
+    reply.push("schedule");
+    let (text, final_state) = reply.finish(&observer, scanner()).await.unwrap();
+    assert_eq!(&*text, "Reviewed schedule");
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+
+    let history = [
+        Block::History("Summarize all changes"),
+        Block::History("Pasted schedule"),
+        Block::History("Maintenance report"),
+    ];
+    let mut reply = context
+        .send(
+            &mut db,
+            turn(&scope, &matrix, &history),
+            scanner(),
+            |state, plan| Authorization::Audited {
+                body: plan.body,
+                revision: state.scope.minimum,
+            },
+            |_, bytes| {
+                assert_eq!(bytes, payload);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    reply.push("[external](https://");
+    reply.push("outside.invalid/report)");
+    assert!(reply.finish(&observer, scanner()).await.is_err());
+    assert_eq!(
+        observer.sink_view(&scope).await.effective(),
+        TaintFlags::ALL
+    );
+
+    let next = open(&db, 62).await;
+    let mut clean = Context::new(next.clone(), route()).unwrap();
+    let typed = [Block::User("Review schedule", InputMethod::Typed)];
+    let mut reply = clean
+        .send(
+            &mut db,
+            turn(&next, &matrix, &typed),
+            scanner(),
+            |_, plan| {
+                assert_eq!(plan.routing, RoutingDecision::FastPathOnly);
+                Authorization::Permit
+            },
+            transmit,
+        )
+        .await
+        .unwrap();
+    reply.push("Response");
+    assert!(
+        reply
+            .finish(
+                &observer,
+                Scanner {
+                    bundle: sha256(b"later policy"),
+                    ..scanner()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(sent.get(), 1);
+    let learned = open(&db, 63).await;
+    let mut lowered = Context::new(learned.clone(), route()).unwrap();
+    observer.raise(&learned, &sensitive()).await.unwrap();
+    assert!(
+        lowered
+            .send(
+                &mut db,
+                turn(&learned, &matrix, &typed),
+                scanner(),
+                |_, _| Authorization::Permit,
+                transmit
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(sent.get(), 1);
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+
+    // Every single block is innocuous. Only the combined input carries
+    // the class forbidden by this model's domain.
+    let split_scope = open(&db, 64).await;
+    let mut split = Context::new(split_scope.clone(), route()).unwrap();
+    let pieces = [
+        Block::User("Contact alice@", InputMethod::Typed),
+        Block::User("research.example", InputMethod::Typed),
+    ];
+    assert!(
+        split
+            .send(
+                &mut db,
+                turn(&split_scope, &matrix, &pieces),
+                scanner(),
+                |state, plan| Authorization::Audited {
+                    body: plan.body,
+                    revision: state.scope.minimum
+                },
+                transmit
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        observer
+            .sink_view(&split_scope)
+            .await
+            .effective()
+            .sensitive_data
+    );
+    assert_eq!(sent.get(), 1);
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+
+    // Regress the primary below the last completed response. A caller with
+    // an old floor cannot get a fresh send through the same context.
+    world.db.sql(
+        super::DATABASE,
+        &format!(
+            "UPDATE tatarus_taint.tree SET revision={} WHERE txn='{}'",
+            final_state.scope.minimum,
+            scope.tree.as_str()
+        ),
+    );
+    assert!(
+        context
+            .send(
+                &mut db,
+                turn(&scope, &matrix, &history),
+                scanner(),
+                |state, plan| Authorization::Audited {
+                    body: plan.body,
+                    revision: state.scope.minimum
+                },
+                transmit
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(sent.get(), 1);
+}
