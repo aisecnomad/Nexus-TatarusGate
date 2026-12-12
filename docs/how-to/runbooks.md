@@ -6,11 +6,11 @@ commands or manual steps, exit checks and affected operations
 (`OPS-045`, `OPS-082`). Review each drill receipt and record any missed
 target and corrective action (`OPS-046`, `OPS-047`, `OPS-084`). The Drill
 column gives the cadence the specification sets, or the test the runbook
-names. Each runbook's Drill section says what exists to run it.
+names. A runbook that has a Drill section says there what exists to run it.
 
 | Runbook | Trigger | Owner | Target | What stops while it runs | Drill |
 |---|---|---|---|---|---|
-| [Suspected compromise of an enforcement point](recover-node-state.md) | Integrity alert, reconciliation mismatch, or an abnormal pattern of exchanges from one node | Platform security on-call | Contained in 5 minutes; state re-signed in 15 minutes per tenant | Trees the node served are tainted until re-signed; trees it could renew in the last 15 minutes are killed | Quarterly (`OPS-095`) |
+| [Suspected compromise of an enforcement point](recover-node-state.md) | Integrity alert, reconciliation mismatch, or an abnormal pattern of exchanges from one node | Platform security on-call | Contained in 5 minutes; state re-signed in 15 minutes per tenant | Trees the node served are tainted until re-signed; trees it could renew in the last 15 minutes are killed | Quarterly (`OPS-095`). The page has no Drill section, so nothing here says how it is run |
 | [Tenant re-key](rekey-a-tenant.md) | Suspected exposure of a tenant key, or offboarding | Two key custodians and platform security | 1 hour | That tenant's vault releases and stored content pause; third-party grants are revoked | Twice a year (`OPS-099`) |
 | [Emergency issuer re-key](emergency-issuer-rekey.md) | Suspected exposure of a Token Service key | Two key custodians and the incident commander | 1 hour | Every token issued under the old key stops being accepted within 60 seconds of the new key set reaching verifiers; brief 503s | Twice a year (`OPS-098`) |
 | [Revocation partition](revocation-partition.md) | Sustained-partition page at 30 seconds of staleness | Platform on-call | Decision within 15 minutes | From 5 seconds the affected cluster refuses every write, high-impact call and new delegation and starts no new tree; reads on live trees continue until their token expires | Twice a year (`OPS-100`) |
