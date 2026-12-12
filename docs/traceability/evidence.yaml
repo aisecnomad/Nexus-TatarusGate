@@ -3546,10 +3546,32 @@ evidence:
   - tatarus-approval-verifier::origin_http::the_page_is_served_with_a_strict_policy_and_without_the_entry_code
   - tatarus-approval-verifier::desk_api::the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_through_the_remote_desk
   - tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice
-  shows: '`OriginApp` serves `GET /t/{ticket}` on the relying-party origin over a server-only TLS 1.3 listener with `default-src ''none''`, hashed script and style sources, `frame-ancestors ''none''` and no form action; the page is rendered from the typed `PageModel`, which has no field for the entry code, and the test asserts the code string is absent from the body. The ceremony runs on that origin: `POST /t/{ticket}/challenge` returns a fresh challenge and `POST /t/{ticket}/assertions` verifies the WebAuthn assertion against the Registry''s approver credential, records the approval and reports the ticket''s progress. The desk API test registers a ticket through the mTLS intake route and runs the whole ceremony through `RemoteDesk`.
+  shows: '`OriginApp` serves `GET /t/{ticket}` on the relying-party origin over TLS, to a client that
+    presents no certificate. The test asserts a `Content-Security-Policy` with `default-src ''none''`,
+    a hashed `script-src` and `frame-ancestors ''none''`. It also asserts an `X-Frame-Options` of `DENY`,
+    a `Cache-Control` of `no-store`, a `Referrer-Policy` of `no-referrer` and a `Strict-Transport-Security`
+    header. The page is rendered from the typed `PageModel`, whose code widget has no variant that can
+    carry the entry code, and the origin and ceremony tests assert that the code string is absent from
+    the page. An unknown ticket, a traversal path and the root path answer 404, and a `DELETE` on the
+    page answers 405. The ceremony is run by the desk behind the origin. The ceremony test drives `LocalDesk`
+    directly. The desk API test registers a ticket through the mTLS intake route and runs the ceremony
+    through `RemoteDesk` against the desk API. Each issues a challenge, verifies a valid assertion against
+    the Registry''s approver credential, records the approval and reports the ticket''s progress.
 
     '
-  not_shown: 'The reference deployment co-locates the `LocalDesk` with the page in one process; the specification''s deployment, with tickets held by the Token Service (`APR-007`), is reached only through `RemoteDesk`. Enrolment at the origin and Secure Payment Confirmation are covered by `APR-017` and `APR-077`. No browser executes the page''s script in CI.
+  not_shown: 'No test enumerates the paths the origin serves. Read from `OriginApp::handle`, they are
+    the signing page and its two `POST` routes, `GET /spc-instrument.png` always and, when an enrolment
+    desk is attached, the enrolment page and its two `POST` routes (`APR-017`). So the signing page is
+    the only page on the origin only when no enrolment desk is attached. The listed tests do not post
+    to the origin''s challenge or assertion routes, and no test sends a valid assertion through the origin''s
+    assertion route. The TLS 1.3-only listener, the hashed style source and `form-action ''none''` are
+    read from the source, and no test listed here asserts them. The reference deployment co-locates the
+    `LocalDesk` with the page in one process. In the specification the Token Service holds the ticket
+    (`APR-006`) and mints the challenge (`APR-007`), and the page reads the ticket from it. That deployment
+    is not built. The Token Service hosts no desk, and `RemoteDesk` is tested only against the Verifier''s
+    own `DeskApi` in front of a `LocalDesk`. So the verification''s step that the page loads a ticket
+    by reading it from the Token Service is not shown. Enrolment at the origin and Secure Payment Confirmation
+    are covered by `APR-017` and `APR-077`. No browser executes the page''s script in CI.
 
     '
 - requirement: APR-017
@@ -3562,20 +3584,26 @@ evidence:
   - tatarus-approval-verifier::origin_http::without_an_enrolment_desk_the_enrolment_routes_do_not_exist
   shows: 'Enrolment happens at the Verifier''s own origin and only after a grant. A session opens only
     for a grant that the one pinned identity-provider bridge key signed, that names this origin, is inside
-    its validity (at most one hour, with a minute of skew), carries a nonce not seen before and has the
-    exact payload type and canonical shape. An unsigned, wrong-origin, expired, not-yet-valid, over-long,
-    replayed or malformed grant opens no session. The enrolment page and its challenge and attestation
-    routes are served on the origin under the signing page''s strict policy, a POST that does not come
-    from the origin is refused with 403, and the registration ceremony accepts only client data of type
-    `webauthn.create` that carries the issued single-use challenge and the exact origin, not cross-origin.
-    A conforming answer enrols. With no enrolment desk attached the routes do not exist.
+    its validity, carries a nonce not seen before and has the exact payload type and canonical shape.
+    A grant signed by another key, naming another origin, expired, not yet valid, with a lifetime above
+    the limit, replayed or malformed opens no session. The tests accept a ten-minute grant and one issued
+    30 seconds ahead, and they refuse a two-hour grant and one issued five minutes ahead. The enrolment
+    page is served on the origin under the signing page''s strict policy, its challenge and attestation
+    routes answer there, and a POST that does not come from the origin is refused with 403. The registration
+    ceremony refuses client data of another type than `webauthn.create`, a challenge other than the issued
+    one, an origin other than the exact one, and a challenge more than five minutes old. A conforming
+    answer enrols. With no enrolment desk attached the routes do not exist.
 
     '
   not_shown: 'The identity-provider sign-in and the bridge that signs the grant are not built. Whether
-    the sign-in was phishing-resistant is the bridge''s statement, which the Verifier trusts through its
-    one pinned key, and a password-only session being refused at the identity provider is not shown. The
-    browser''s own refusal of a ceremony run from another origin is not exercised, because no browser
-    runs in CI.
+    the sign-in was phishing-resistant is the bridge''s statement, which the Verifier trusts through
+    its one pinned key, and a password-only session being refused at the identity provider is not shown.
+    The browser''s own refusal of a ceremony run from another origin is not exercised, because no browser
+    runs in CI. No test sends a grant with no signature, and the code refuses one as a signature failure.
+    The one-hour limit and the one-minute skew are the code''s constants, and the tests do not try either
+    edge. The listed tests do not answer one registration challenge twice, and the code spends a challenge
+    on its first answer, even a refused one. No test sets `crossOrigin` or a `topOrigin` in a registration,
+    and the code refuses both.
 
     '
 - requirement: APR-018
@@ -3587,20 +3615,25 @@ evidence:
   - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
   - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
   - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
-  shows: 'A completed enrolment yields the approver record exactly as a Registry file carries it, with
-    the new public key, its credential identifier and the relying-party ID, and a re-enrolment names the
-    credentials it replaces so that the signers drop them. The Verifier never writes the Registry. The
-    Registry loads a file only when two reviewers with the reviewer role have signed it. A file with too
-    few signatures, or one signed by someone without the role, does not load and does not advance the
-    version, so a key in an unsigned file is not in the Registry. A grant that carries a user handle
-    another person holds in the Registry is refused at attestation against the Registry as it stands
-    then, after a reload too, and the refusal counts towards the session limit. The person who holds
-    the handle can still enrol under it.
+  shows: 'A completed enrolment yields the approver record as the Registry''s own `ApproverEntry` type,
+    with the new public key, its credential identifier and the relying-party ID. The test asserts those
+    fields and three members of the record''s JSON. A re-enrolment names the credentials it replaces,
+    so that the signers can drop them. The Verifier writes no Registry file, because no code in the crate
+    does, which no test asserts. A file signed by two reviewers loads. A file with too few signatures
+    does not load and does not advance the version. A file signed by one reviewer and one signer without
+    the reviewer role does not load, so a key in a file without two reviewer signatures is not in the
+    Registry. A grant that carries a user handle another person holds in the Registry is refused at attestation
+    against the Registry as it stands then, after a reload too, and the refusal counts towards the session
+    limit. The person who holds the handle can still enrol under it.
 
     '
-  not_shown: 'The signing step is not built: no command in this repository edits or signs a Registry
-    file, and the how-to says so. The rule shown is the file''s two-signature rule rather than a signature on the approver entry itself,
-    and the Token Service accepting assertions under the new key is not shown.
+  not_shown: 'The signing step is not built. No command in this repository adds an enrolment document
+    to a Registry file, drops the replaced credentials or signs the file, and the how-to says so. `tatarus_registry::sign_registry`
+    signs a whole file for tooling and tests, without checking it. No test puts a record produced by
+    enrolment into a file and loads it, so the Registry accepting such a record is not shown. The rule
+    shown is the file''s two-signature rule rather than a signature on the approver entry itself. The
+    role case asserts only the refusal and does not read that the version stays put. The Token Service
+    accepting assertions under the new key is not shown.
 
     '
 - requirement: APR-026
@@ -3768,18 +3801,31 @@ evidence:
   - tatarus-approval-verifier::payment::a_payment_ticket_is_confirmed_by_the_browser_and_recorded_as_such
   - tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows
   - tatarus-approval-verifier::payment::a_plain_assertion_on_a_payment_ticket_is_refused_by_name
-  shows: 'A payment ticket carries a payment route built from its own subject, and the page model reads
-    the payee, the amount, the currency and the instrument back from the exact payment data that the library
-    requires in the signed client data, so the page and the desk cannot disagree about it. A confirmation
-    whose client data is not `payment.get` for that payee, amount and instrument is refused, and the right
-    confirmation approves and is recorded as the browser''s. The page asks the browser for the confirmation
-    with the `secure-payment-confirmation` method and the instrument icon that the origin serves, under
-    a policy that hashes the one script.
+  shows: 'A payment ticket carries a payment route made of the subject''s own pins and the intake caller''s
+    instrument and credentials. The page model reads the payee, the amount, the currency and the instrument
+    back from the exact payment data that the library requires in the signed client data, and the test
+    asserts those values on the page model and in the page''s markup. A plain signature offered as a
+    confirmation is refused, and so is a confirmation whose amount differs from the ticket''s. A confirmation
+    built from the page''s own payment data approves, and the outcome and the ticket status report `spc_used`.
+    The page script, read as text and not run, asks the browser for the confirmation with the `secure-payment-confirmation`
+    method. The page carries the instrument icon URL of the origin in `data-instrument-icon` for the
+    script to pass on. The `origin_http` tests listed under `APR-017` show that the origin serves that
+    icon. The policy on the page has a `script-src` that lists the hash of the page''s script and the
+    hash of the enrolment script, and the page embeds the first only.
 
     '
-  not_shown: 'No browser runs in CI. That the native dialog shows the payee and the amount is the page
-    script''s request and the specification''s behaviour, not something observed, and the assertions are
-    built by a test authenticator.
+  not_shown: 'No browser runs in CI. That the native dialog shows the payee, the amount and the icon
+    is the page script''s request and the specification''s behaviour, not something observed. The signed
+    client data is built by a test helper from the payment data the page shows, in the exact member set
+    the library requires, and the library refuses any extra member. What a real browser puts in the `payment`
+    object is not observed. The listed tests vary only the amount, so a confirmation with another payee,
+    currency, instrument or icon is not shown to be refused here. A payment ticket exists only for a
+    financial-transaction call whose arguments are exactly `amount_minor` (positive), `currency` (`USD`),
+    `destination` (1 to 32 letters, digits or `_ . -`) and the subject''s `idempotencyKey`, with an instrument
+    label of 1 to 48 printable ASCII characters. The listed tests do not vary the subject''s arguments,
+    so a payment of another shape is not shown to be refused. The enrolment page does not request the
+    payment extension, so no component here enrols a payment credential. The credentials a payment route
+    names are provisioned elsewhere and must be in the Registry.
 
     '
 - requirement: APR-071
@@ -3808,22 +3854,37 @@ evidence:
   - tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows
   - tatarus-approval-verifier::payment::payment_intake_is_refused_when_the_route_does_not_fit
   - tatarus-approval-verifier::desk_api::a_payment_ticket_is_taken_in_through_the_api_only_after_its_notice_is_delivered
-  shows: 'The page script tries the browser''s payment confirmation first and reports which path it took.
-    The desk records `spc_used` on the outcome and the ticket, and for a payment ticket it refuses a plain
-    assertion by name (403 `payment_confirmation_required`) before it examines any signature, without
-    counting it as a guessed credential. A plain ticket takes a plain assertion and records no confirmation.
-    Payment intake is refused when the route does not fit, for a tool that is not a financial transaction,
-    a credential that does not parse or is not enrolled, or an instrument label the dialog cannot show.
-    The desk API takes a payment ticket on `POST /v1/payment-tickets` from an intake caller only, publishes
-    it only after its notice is delivered (a failed delivery publishes nothing and frees the identifier),
-    and refuses a plain document on that route and a payment document on the plain route.
+  shows: 'On a payment ticket the page script asks the browser for its payment confirmation. Its one
+    plain-assertion branch is taken only when the page carries no payee data. The listed page test reads
+    this as script text and does not run it. It asserts the `secure-payment-confirmation` method, `canMakePayment()`,
+    the `spc_used` field and that the one `return plainAssertion(c)` sits behind `if(!payee)`. It also
+    asserts that a payment page carries payee data and a plain page does not. The ticket status carries
+    `spc_used`, true for a payment ticket from intake, and it says that the ticket requires the browser''s
+    confirmation. Every outcome carries it too, true when the library''s payment check accepted the assertion
+    and false on a plain ticket. The desk takes both values from the ticket and does not store the page''s
+    own flag. For a payment ticket the desk refuses a plain assertion by name (403 `payment_confirmation_required`),
+    and it refuses a plain signature that the page presents as a confirmation. The ticket stays pending,
+    and the right confirmation then approves. A plain ticket takes a plain assertion, reports no confirmation
+    and refuses a payment confirmation. Payment intake is refused when the route does not fit, for a
+    tool that is not a financial transaction, a credential that does not parse or is not enrolled, or
+    an instrument label the dialog cannot show. The desk API takes a payment ticket on `POST /v1/payment-tickets`
+    from an intake caller only, publishes it only after its notice is delivered (a failed delivery publishes
+    nothing and frees the identifier), and refuses a plain document on that route and a payment document
+    on the plain route.
 
     '
   not_shown: 'This differs from the verification text, which has a browser without the feature fall back
-    to the standard assertion path with entry mode. The library allows no downgrade at recording, so a
-    payment ticket takes the browser''s confirmation on every assertion, and a deployment that wants the
-    fallback registers a plain ticket at intake. No browser runs in CI, so the script''s feature detection
-    is checked as text, not executed.
+    to the standard assertion path with entry mode. Nothing here falls back. The library allows no downgrade
+    at recording, so a payment ticket takes the browser''s confirmation on every assertion, and a browser
+    without it cannot approve that ticket at all, because the page stops and the desk answers 403 `payment_confirmation_required`.
+    The intake caller chooses a payment ticket or a plain ticket once per ticket. A plain ticket never
+    asks for the confirmation, even in a browser that offers it. So no ticket uses the confirmation where
+    the browser offers it and falls back to entry mode elsewhere. That the desk refuses the plain assertion
+    before it verifies a signature and without spending the refusal budget is read from the code. The
+    test''s plain assertion carries a valid signature and nothing reads the budget, so the tests do not
+    observe the order or the count. No browser runs in CI. The script''s feature detection is checked
+    as text, not executed, and the stop where the browser offers no confirmation is read from the script
+    and not asserted.
 
     '
 - requirement: APR-079
@@ -4978,16 +5039,21 @@ evidence:
   tests:
   - tatarus-approval-verifier::enrolment::a_grant_opens_a_session_and_an_attestation_yields_the_registry_record
   - tatarus-approval-verifier::enrolment::attestations_that_do_not_match_the_ceremony_are_refused
-  shows: 'The enrolment document is the approver record as a Registry file carries it, with the public
-    key, the credential identifier and the relying-party ID, and the attestation the Verifier reads carries
-    the public key and nothing else. An attestation whose authenticator data marks the credential backup-eligible
-    is refused, because a key that can be synced off the device is not the device-bound key, and so is
-    every algorithm other than ES256.
+  shows: 'The enrolment document carries the approver record as the Registry''s own `ApproverEntry` type,
+    with the public key, the credential identifier and the relying-party ID. It also keeps the AAGUID,
+    the sign count, the attestation format, the grant digest, whether a Registry was checked and the
+    credentials the enrolment replaces. An attestation whose authenticator data marks the credential
+    backup-eligible is refused, because a key that can be synced off the device is not the device-bound
+    key. An Ed25519 key (COSE algorithm -8) is refused as an unsupported algorithm.
 
     '
-  not_shown: 'What the Registry and the Token Service store for an approver is not inspected. Backup eligibility
-    is the authenticator''s own flag, and `none` attestation says nothing about where the key lives, so
-    a device-bound key is not independently verified.
+  not_shown: 'What the Registry and the Token Service store for an approver is not inspected. The Verifier''s
+    own stored enrolment is more than a public key and a credential identifier, as listed above. That
+    the Verifier holds no private key rests on the code that reads a COSE key, which accepts only the
+    five public ES256 members and refuses any other. No test builds a key with an extra member. The code
+    refuses every algorithm other than ES256 on P-256, and the listed tests try only -8. Backup eligibility
+    is the authenticator''s own flag, and `none` attestation says nothing about where the key lives,
+    so a device-bound key is not independently verified.
 
     '
 - requirement: KEY-085
@@ -4998,15 +5064,20 @@ evidence:
   - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
   - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
   - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
-  shows: 'The Verifier produces the approver record and never writes it into the Registry. The Registry
-    loads a file only under two reviewer signatures, so a public key that is not in a file so signed is
-    not in the loaded Registry, and a desk refuses an assertion under a credential the loaded Registry
-    does not hold, counting it like a bad signature.
+  shows: 'The Verifier produces the approver record and writes no Registry file (no code in the crate
+    does, which no test asserts). The Registry loads a file signed by two reviewers. A file with one
+    reviewer''s signature, or with one reviewer''s and one from a signer without the reviewer role, does
+    not load, so a public key in such a file is not in the loaded Registry. A desk refuses an assertion
+    under a credential the loaded Registry does not hold, and counts it like a bad signature.
 
     '
   not_shown: 'The rule shown is the Registry file''s two-signature rule rather than a signature on the
-    approver entry, and the signing step is not built. The Token Service''s refusal of such an assertion
-    is not shown.
+    approver entry. The file-level tests assert the version, the agents, the backends, the digest, the
+    signers and an error, and never an approver, so the absence of a key from such a file is read from
+    the refused load. No test puts a record produced by enrolment into a file. The signing step is not
+    built. No command adds an enrolment document to a Registry file and signs it, and `tatarus_registry::sign_registry`
+    signs a whole file for tooling and tests. The Token Service''s refusal of such an assertion is not
+    shown.
 
     '
 - requirement: KEY-086
@@ -5019,8 +5090,10 @@ evidence:
 
     '
   not_shown: 'The Registry change itself and the desk''s refusal of an assertion from the old authenticator
-    after the next file is published are not shown for the enrolment path. No test shows that nothing
-    rotates a key on a timer.
+    after the next file is published are not shown for the enrolment path. Nothing in this repository
+    makes the signers drop the credentials the document lists. The how-to has them remove those identifiers,
+    and says that until they are dropped the old authenticator keeps approving. The test shows the list
+    and not its effect. No test shows that nothing rotates a key on a timer.
 
     '
 - requirement: KEY-101
@@ -5096,13 +5169,20 @@ evidence:
   - tatarus-approval-verifier::payment::a_plain_assertion_on_a_payment_ticket_is_refused_by_name
   - tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows
   shows: 'For a payment the desk accepts only the browser''s confirmation, whose signed client data carries
-    the ticket''s own payee, amount and instrument. A plain assertion, a plain signature offered as a
-    confirmation, and a confirmation of other payment data are each refused, and the ticket stays pending.
-    The payment page keeps entry mode, with no code on the page.
+    the ticket''s own payee, amount and instrument, and the test approves one. A plain assertion, a plain
+    signature offered as a confirmation, and a confirmation whose amount differs from the ticket''s are
+    each refused, and the ticket stays pending. The payment page shows the entry-code input and not the
+    code.
 
     '
-  not_shown: 'The refusal shown is the desk''s, not the Token Service''s. No browser runs in CI, so that
-    the browser''s dialog shows the payee and the amount is not observed.
+  not_shown: 'The refusal shown is the desk''s, not the Token Service''s. This differs from the verification
+    text for a browser without Secure Payment Confirmation. There the payment is not approved in entry
+    mode, because that ticket cannot be approved at all (the page stops and the desk answers 403 `payment_confirmation_required`,
+    see `APR-077`). The listed tests vary only the amount, so a confirmation with another payee, currency
+    or instrument is not shown to be refused here. No payment test submits a confirmation with a missing
+    or wrong entry code, so the desk''s entry-code check on a payment ticket is not shown. No component
+    here enrols a payment credential, because the enrolment page does not request the payment extension.
+    No browser runs in CI, so that the browser''s dialog shows the payee and the amount is not observed.
 
     '
 - requirement: OBS-008
