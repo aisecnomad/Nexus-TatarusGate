@@ -46,6 +46,7 @@
 pub mod archive;
 pub mod chain;
 pub mod coverage;
+pub mod drill;
 pub mod enrolment;
 pub mod integrity;
 pub mod merkle;
