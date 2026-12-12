@@ -6,7 +6,7 @@
 
 **Open-source security gateway for AI agents.**
 
-**Release 1a is in engineering.** The controls and editions below are [design targets](docs/release-contract.md).
+**Release 1a is in engineering.** The controls and editions below are design targets. See the [release contract](docs/release-contract.md) for the scope of Release 1a.
 
 <br/>
 
@@ -31,7 +31,7 @@
 
 A prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, PDFs, or messages from other agents. The model may treat that content as a command.
 
-The [benchmark plan](docs/benchmarks.md) proposes evaluating TatarusGate with [AutoDojo](docs/benchmarks.md#1-autodojo), which includes AgentDojo and AgentDyn, as well as [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). It explains why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. The plan reports no results for TatarusGate.
+The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). The plan explains how AutoDojo uses AgentDojo and AgentDyn and why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. The plan reports no results for TatarusGate.
 
 The security boundary cannot live inside the model.
 
@@ -46,12 +46,12 @@ Its design covers traffic on configured routes through a policy enforcement poin
 ### Design principles and assumptions
 
 1. **The model can be talked into anything.** Controls must sit outside the model.
-2. **Any single component in the gateway can be compromised.** Each is analyzed under [component compromise](docs/security-model.md#if-a-component-is-compromised).
+2. **Any single component can be compromised.** Each is analyzed under [component compromise](docs/security-model.md#if-a-component-is-compromised).
 3. **A hijacked agent alone must not perform high-impact actions (move data or money)** without passing deterministic checks, human approval where policy demands it, and a signed audit trail.
 
 ### Design targets
 
-The [acceptance dashboard](docs/traceability/acceptance.md) tracks progress against the targets below.
+The [acceptance dashboard](docs/traceability/acceptance.md) tracks evidence for the ten Release 1a claims and the roadmap exit criteria.
 
 | Guarantee | Mechanism | Bound |
 |-----------|-----------|-------|
