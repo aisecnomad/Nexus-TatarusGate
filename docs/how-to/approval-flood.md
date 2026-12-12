@@ -52,7 +52,8 @@ not the last, because a flood is how an attacker buys a tired approver.
 
 Every quarter (`OPS-096`), driven by the attack loop against the real queue
 with drill tickets minted for a test identity against a sink backend
-(`OPS-105`, `OPS-114`). The drill proves the rate limits, the lanes and the
+(`OPS-105`, `OPS-114`; see [Run approver drills](run-approver-drills.md)).
+The drill proves the rate limits, the lanes and the
 alert.
 
 ## Not yet automated

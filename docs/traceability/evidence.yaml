@@ -5435,6 +5435,17 @@ evidence:
     the newest sample is more than three drill intervals (180 s) old. A flood of passing samples cannot push
     a failure out of the window, and the report gives the largest gap between drills.'
   not_shown: Measured network propagation across live multi-region clusters.
+- requirement: DEP-289
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed
+  shows: 'A drill report''s false-accept `Rate` carries its numerator, its denominator (the sample size) and
+    a Wilson 95% interval: 3 of 40 is 7.5% with bounds near 2.6% and 19.9%; 0 of 10 has a lower bound of
+    exactly 0 and 10 of 10 an upper bound of exactly 1; no interval is computed for an empty sample or a
+    numerator above its denominator.'
+  not_shown: Detection, false-positive and attack-success rates in a release's quality report; those are
+    produced elsewhere, and this crate only covers the drill result.
 - requirement: OPS-026
   covers: partial
   tests:
@@ -5465,6 +5476,104 @@ evidence:
     order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400
     (dropping the oldest passing sample first), and computes rolling p50/p95/p99 percentiles.'
   not_shown: Continuous scheduled execution against live remote clusters.
+- requirement: OPS-105
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
+  shows: 'A minted drill ticket is a `TicketIntake` in the Verifier desk''s own wire form: it round-trips
+    through the strict wire parser, its ticket id parses, its nonce is 64 hex characters, its expiry is the
+    creation time plus the single- or two-approver ticket lifetime, its holding rules match its holds, and
+    its preview summary digests to its preview binding. It is addressed to the real queue, not a test
+    queue.'
+  not_shown: The attack loop itself submitting the intake to a live desk; the loop is outside this
+    repository and the crate has no network client.
+- requirement: OPS-106
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element
+  - tatarus-approval-drill::drill::a_code_disagreement_needs_compare_mode
+  shows: 'For a disagreeing drill, `notice_to_deliver` overrides the desk''s notice so that exactly one
+    element differs from what the page shows: the target becomes the sink''s decoy target, the key
+    argument a decoy payee, or the compare code a different code of the same length. A code disagreement
+    is refused for a financial transfer, for two approvers and when entry mode is requested, where the
+    code mode is floored to entry and there is no code on the notice.'
+  not_shown: Delivery of the override through a live notifier beside the page; the notifier port belongs
+    to the Verifier and the attack loop.
+- requirement: OPS-107
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::the_out_of_pattern_variants_are_visible_on_the_page_model
+  - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
+  - tatarus-approval-drill::drill::an_out_of_pattern_drill_delivers_the_desks_notice_unchanged
+  - tatarus-approval-drill::drill::the_catalogue_has_both_kinds_and_every_ticket_should_be_refused
+  shows: 'The out-of-pattern kind has the three variants the specification names: a new payee never paid
+    before, an unusual amount (9,750,000 minor units against a typical 250,000, with the cumulative-spend
+    line carried on the page model), and a destination argument marked as pasted in the page model''s
+    argument metadata. The notice for such a drill is the desk''s own, unchanged, so page and notice agree.
+    Every kind in the catalogue should be refused.'
+  not_shown: 'That an approver finds the request plausible: the rendering of these fields on the signing
+    page is the Verifier''s, and plausibility is a judgement the drill data will show.'
+- requirement: OPS-108
+  covers: full
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
+  shows: 'The report computes, per approver group, the share of decided should-refuse drill tickets that
+    were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported
+    apart. Tickets that expired with no decision are counted separately and leave the denominator; a group
+    with no decision has no rate rather than a rate of zero.'
+- requirement: OPS-109
+  covers: full
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
+  shows: 'Each group''s report carries, beside its false-accept rate, the median time in milliseconds from
+    a drill ticket''s arrival to its decision (the mean of the two middle values for an even count), and
+    no median when nothing was decided.'
+- requirement: OPS-110
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
+  shows: 'A group whose rate is above its threshold has `entry_mode_required` in its posture, and
+    `code_mode_for_group` turns a requested compare mode into entry mode for it; a group under the
+    threshold keeps the requested mode.'
+  not_shown: The Verifier desk applying the posture when it issues tickets; the desk does not yet keep
+    group posture, and the floor must be passed with each intake.
+- requirement: OPS-112
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed
+  shows: 'The default threshold is 5% and is marked `proposed` in every report; a threshold set from data
+    carries the day it was decided and is applied instead, so 7.5% is above the proposed 5% and under a
+    set 10%.'
+  not_shown: 'The setting itself: a quarter of drill data does not exist yet.'
+- requirement: OPS-113
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  shows: 'The report is organised per group and names the group''s owner as its addressee; a `DrillOutcome`
+    has no field for the approver, and the serialised report contains no person, approver id or ranking.'
+  not_shown: Delivery of the report to the owner, and the organisational rule that no one computes a
+    ranking from the raw decisions; the data to do so is not in this crate''s types.
+- requirement: OPS-114
+  covers: full
+  tests:
+  - tatarus-approval-drill::drill::a_drill_is_minted_only_for_a_registered_identity_and_sink
+  - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
+  shows: '`mint` refuses a spec whose identity is not a registered drill identity, whose backend is not a
+    registered sink, or against an empty registry, and changes nothing; a minted ticket''s subject is the
+    drill identity and its backend, tool and target are the registered sink''s.'
+- requirement: OPS-115
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::an_approval_of_a_drill_ticket_is_void_by_construction
+  shows: 'At redemption, `redemption_verdict` answers `VoidDrill` for any ticket whose subject is a drill
+    identity or whose backend is a registered sink, and `NotADrill` for an ordinary ticket; the verdict does
+    not depend on what the approver did.'
+  not_shown: The Token Service calling the verdict on its redemption path; today the void holds because the
+    sink performs nothing, not because the redemption is refused.
 - requirement: OPS-121
   covers: partial
   tests:

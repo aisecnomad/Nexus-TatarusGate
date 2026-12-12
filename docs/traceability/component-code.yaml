@@ -15,7 +15,9 @@ components:
       fail-closed errors-deny, action-class decision recording, identity-keyed multi-tenant budgets (reserve/settle/release,
       streaming cut, 200-call txn cap, Valkey outage per-node shares, asymmetric node vs Token Service
       signing authority), and tatarus-pep EngineReply bridging. Live service deployment and Valkey/PostgreSQL
-      storage adapters are separate.
+      storage adapters are separate. The egress module (tatarus-engine::egress) is the Engine side of the boundary sidecar egress
+      authority: a deterministic decision from a bounded destination table, the delegation tree revocation and taint state,
+      the shared freshness ladder and the static taint floor, served by the tatarus-engined binary.
   pep:
     level: primitives
     crates:
@@ -60,7 +62,8 @@ components:
     - tatarus-crypto
     - tatarus-approval-verifier
     - tatarus-net
-    note: 'WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page view rendering and sanitisation in tatarus-approval. tatarus-approval-verifier adds the service: the signing page on the relying-party origin (server-only TLS 1.3 listener, strict CSP, same-origin check, per-address connection slots), the TicketDesk port with a LocalDesk (intake, challenge, assertion verification, deny, refusal budget, entry-code key derivation per tenant and UTC day) and a RemoteDesk client, the mTLS desk API with separate intake and ceremony caller allowlists, the independent-notice Notifier port (webhook and redacted log), a serve/desk binary with SIGHUP identity and Registry reload. 17 integration tests. Recorded deviation: the LocalDesk may be co-located with the page in one process for the reference deployment (APR-007, APR-009 ask for the Token Service to hold tickets); the enrolment ceremony and Secure Payment Confirmation are not built.'
+    - tatarus-approval-drill
+    note: 'WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page view rendering and sanitisation in tatarus-approval. tatarus-approval-verifier adds the service: the signing page on the relying-party origin (server-only TLS 1.3 listener, strict CSP, same-origin check, per-address connection slots), the TicketDesk port with a LocalDesk (intake, challenge, assertion verification, deny, refusal budget, entry-code key derivation per tenant and UTC day) and a RemoteDesk client, the mTLS desk API with separate intake and ceremony caller allowlists, the independent-notice Notifier port (webhook and redacted log), a serve/desk binary with SIGHUP identity and Registry reload. 17 integration tests. tatarus-approval-drill mints approver drill tickets for registered drill identities against registered sink backends, overrides one notice element for the disagreeing kind, recognises a drill at redemption, and reports per-group false-accept rates with Wilson 95% intervals and median time to decision; no binary, and the desk does not yet consult it. Recorded deviation: the LocalDesk may be co-located with the page in one process for the reference deployment (APR-007, APR-009 ask for the Token Service to hold tickets); the enrolment ceremony and Secure Payment Confirmation are not built.'
   revocation:
     level: library
     crates:
@@ -233,8 +236,8 @@ components:
       with automatic assurance downgrade for cooperative mode and fail-open. 29 tests.'
   sidecar:
     level: library
-    crates: [tatarus-sidecar, tatarus-crypto]
-    note: 'Boundary sidecar enforcement point: the three boundary conditions (separate identity, network isolation, exclusive credentials), validated configuration, default-deny egress filtering with domain-port rules, and the tatarus-sidecar binary: CONNECT and absolute-URI forward proxy, the Authority port that asks the Engine over its Unix socket before any egress, nftables ruleset rendering with a golden digest, a bounded egress recorder, and the pod manifest under deploy/sidecar. 75 tests. The Engine endpoint the sidecar consults (/v1/egress/authorize) is specified in authority.rs and not yet served by the Engine; the pod manifest is not exercised in CI.'
+    crates: [tatarus-sidecar, tatarus-crypto, tatarus-engined]
+    note: 'Boundary sidecar enforcement point: the three boundary conditions (separate identity, network isolation, exclusive credentials), validated configuration, default-deny egress filtering with domain-port rules, and the tatarus-sidecar binary: CONNECT and absolute-URI forward proxy, the Authority port that asks the Engine over its Unix socket before any egress, nftables ruleset rendering with a golden digest, a bounded egress recorder, and the pod manifest under deploy/sidecar. 75 tests. The Engine endpoint the sidecar consults (/v1/egress/authorize) is specified in authority.rs and served by tatarus-engined, which answers it over a peer-checked Unix socket from the tatarus-engine egress module and a signed state document, and whose integration tests drive it with the sidecar own UdsAuthority; the pod manifest is not exercised in CI.'
   memory-guard:
     level: library
     crates: [tatarus-memory, tatarus-memory-guard]

@@ -2332,6 +2332,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-approval-drill"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "tatarus-approval",
+ "tatarus-approval-verifier",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-approval-verifier"
 version = "0.1.0"
 dependencies = [
