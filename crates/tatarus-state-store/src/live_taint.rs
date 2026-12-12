@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::{Client, Config, GenericClient, NoTls, Transaction, config::SslMode};
 
+pub mod audit;
 pub mod hosted;
 
 /// Apply once with an isolated migration role.
@@ -292,21 +294,50 @@ impl Authority {
     /// A sink that cannot obtain a trusted reading in time uses both flags.
     /// This is a read-only decision aid. Use `decide` for a privileged commit.
     pub async fn sink_view(&self, scope: &Scope) -> TaintView {
+        self.sink_snapshot(scope)
+            .await
+            .map_or(TaintView::Unknown, |state| state.view())
+    }
+
+    /// Obtain the flags, labels and confirmed revision for a non-mint sink
+    /// after all pending reads resolve. A snapshot is never a mint permit.
+    ///
+    /// # Errors
+    /// Fails on timeout, rollback, an invalid scope or uncertain storage.
+    pub async fn sink_snapshot(&self, scope: &Scope) -> Result<Snapshot, Unavailable> {
+        self.sink_snapshot_tracked(scope, &AtomicI64::new(scope.minimum))
+            .await
+    }
+
+    /// As [`Self::sink_snapshot`], retaining each confirmed revision even
+    /// while a read is pending. Use one monotonic minimum per trusted tree
+    /// across timeouts, cancellations and retries.
+    ///
+    /// # Errors
+    /// Refuses an unavailable authority or a revision below either minimum.
+    pub async fn sink_snapshot_tracked(
+        &self,
+        scope: &Scope,
+        minimum: &AtomicI64,
+    ) -> Result<Snapshot, Unavailable> {
         let read = async {
+            let mut floor = scope.clone();
             loop {
-                let Ok(state) = self
-                    .change(scope, "observe", None, 0, &Exposure::default())
-                    .await
-                else {
-                    return TaintView::Unknown;
-                };
+                floor.minimum = floor.minimum.max(minimum.load(Ordering::Acquire));
+                let state = self
+                    .change(&floor, "observe", None, 0, &Exposure::default())
+                    .await?;
+                let revision = state.scope.minimum;
+                if revision < minimum.fetch_max(revision, Ordering::AcqRel) {
+                    return Err(Unavailable);
+                }
                 if !state.pending {
-                    return state.view();
+                    return Ok(state);
                 }
                 sleep(Duration::from_millis(20)).await;
             }
         };
-        timeout(SINK_WAIT, read).await.unwrap_or(TaintView::Unknown)
+        timeout(SINK_WAIT, read).await.map_err(|_| Unavailable)?
     }
 
     /// Run a trusted, database-only policy and commit callback under the tree
@@ -323,12 +354,14 @@ impl Authority {
         apply: impl AsyncFnOnce(&Snapshot, &Transaction<'_>) -> Result<T, Unavailable>,
     ) -> Result<T, Unavailable> {
         let run = async {
+            let mut floor = scope.clone();
             loop {
                 self.check()?;
                 let tx = self.client.transaction().await.map_err(|_| Unavailable)?;
-                let state = step(&tx, scope, "observe", None, 0, &Exposure::default()).await?;
+                let state = step(&tx, &floor, "observe", None, 0, &Exposure::default()).await?;
                 if state.pending {
                     tx.commit().await.map_err(|_| Unavailable)?;
+                    floor = state.scope;
                     sleep(Duration::from_millis(20)).await;
                     continue;
                 }
