@@ -43,7 +43,7 @@ In `rig` include `id`, `cpu_model`, `kernel`, the eight `cpu_ids` from effective
 the effective `cpu_max` quota and period. In `workload` include `boundary` as
 `in-process-gates-1-3`, `body_bytes`, `offered_rps`, `warm_caches`, the `request_mix` description
 and `collector_sha256`. The collector records both CPU affinity and the tightest applicable
-quota. Both reports use the same rig, workload and sampling interval.
+quota. Both reports must have the same configuration SHA-256, rig, workload and sampling interval. If the configuration changes, capture both runs again.
 
 ```sh
 python3 tools/ci/reference_rig.py upstream.json fork.json \

@@ -66,12 +66,19 @@ func configuration(backend string, id *identity) ([]byte, error) {
 }
 
 func probe(client *http.Client, token string) (int, string, error) {
+	return sendProbe(client, token, "")
+}
+
+func sendProbe(client *http.Client, token, forwarded string) (int, string, error) {
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return 0, "", err
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if forwarded != "" {
+		req.Header.Set("X-Forwarded-Client-Cert", forwarded)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -226,8 +233,8 @@ func trial(variant string, cfg []byte, id *identity, backend *fixture, rate, war
 }
 
 func run() error {
-	if len(os.Args) != 2 || (os.Args[1] != "smoke" && os.Args[1] != "reference" && os.Args[1] != "capacity") {
-		return errors.New("choose smoke, reference or capacity")
+	if len(os.Args) != 2 || (os.Args[1] != "smoke" && os.Args[1] != "reference" && os.Args[1] != "capacity" && os.Args[1] != "wire") {
+		return errors.New("choose smoke, reference, capacity or wire")
 	}
 	hardware, err := readCapacity()
 	if err != nil {
@@ -271,6 +278,9 @@ func run() error {
 	server := &http.Server{Handler: backend, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	go func() { _ = server.Serve(listener) }()
 	defer server.Close()
+	if os.Args[1] == "wire" {
+		return replay("/rig/fork", "/rig/envoy", id, backend, listener.Addr().(*net.TCPAddr).Port, os.Stdout)
+	}
 	cfg, err := configuration(listener.Addr().String(), id)
 	if err != nil {
 		return err
