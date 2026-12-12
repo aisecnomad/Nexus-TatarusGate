@@ -21,6 +21,7 @@ tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 tatarus-approval = { path = "../tatarus-approval", version = "0.1.0" }
 tatarus-exchange-proof = { path = "../tatarus-exchange-proof", version = "0.1.0" }
+tatarus-edge-auth = { path = "../tatarus-edge-auth", version = "0.1.0" }
 tatarus-federation = { path = "../tatarus-federation", version = "0.1.0" }
 tatarus-idp-events.workspace = true
 tatarus-idp-session = { path = "../tatarus-idp-session", version = "0.1.0" }

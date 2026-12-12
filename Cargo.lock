@@ -2916,6 +2916,7 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
+ "tatarus-edge-auth",
  "tatarus-exchange-proof",
  "tatarus-federation",
  "tatarus-idp-events",

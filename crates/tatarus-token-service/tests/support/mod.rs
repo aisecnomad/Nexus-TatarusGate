@@ -326,6 +326,7 @@ impl Phase1World {
         };
 
         MinimalEntryCatalogDoc {
+            federation: Vec::new(),
             schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
             version: 1,
             trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
