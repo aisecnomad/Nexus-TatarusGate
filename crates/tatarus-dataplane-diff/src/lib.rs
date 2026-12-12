@@ -33,7 +33,8 @@ pub use cedar_scenarios::{
     CedarScenarioOutcome, CedarScenarioResult, Phase2CedarSuiteReport, run_phase2_cedar_scenarios,
 };
 pub use pin_gate::{
-    DriftFinding, DriftKind, MediatedToolsList, PinGateError, mediate_tool_call, mediate_tools_list,
+    DriftFinding, DriftKind, MediatedToolsList, PinGateError, PinGateTarget, mediate_tool_call,
+    mediate_tools_list,
 };
 pub use replay::{
     ConformanceMatrixReport, DataPlaneObservation, DataPlaneRow, DecisionDivergence,

@@ -101,6 +101,7 @@ fn exchange(
 ) -> Result<MintedToken, MintError> {
     svc.exchange(
         ExchangeRequest {
+            canonical_request: None,
             subject_token: root.compact_jws.clone(),
             caller: ExchangeCaller::Direct(caller.clone()),
             target_backend: name(backend),

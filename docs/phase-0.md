@@ -30,7 +30,17 @@ The latency drill runs once a minute until stopped. Each round launches a dispos
 
 The authority timestamps a new record immediately after the journal sync, before publishing its head. The drill matches that head to the signed acknowledgment. Each watcher timestamps its first denial of the same head. All timestamps use the host's monotonic clock, so CLI startup, log collection, and wall-clock adjustments stay outside the measured interval. Retried kills keep their original commit identity and emit no new commit timing.
 
-The JSON output gives the slowest measured watcher for each round and the nearest-rank p99 of measured watcher and round pairs in the rolling 30-day window. Each watcher contributes an outcome. A process with no signal or one that exited before commit counts as disconnected. An unavailable or expired precommit observation is counted separately from a watcher that was clear but missed the denial deadline. Invalid timing and missing commit evidence are also counted. A reported local target pass requires complete evidence and p99 below one second.
+The JSON output gives the slowest measured watcher for each round and the nearest-rank p99 of measured watcher and round pairs in the rolling 30-day window. Each watcher contributes an outcome. A process with no signal or one that exited before commit counts as disconnected. An unavailable or expired precommit observation is counted separately from a watcher that was clear but missed the denial deadline. Invalid timing and missing commit evidence are also counted. `rolling.meets_local_target` checks that every sampled watcher denied and p99 was below one second. Even a single successful round can satisfy this sample check.
+
+For the sustained check, run the default 60-second schedule into its own evidence file. Monitor `sustained.meets_sustained_local_target`. It requires exactly one round per closed UTC minute for the last 30 days (43,200 minutes), all watchers denied and p99 strictly below one second. The current minute is still open. Inspect `missing_minutes`, `extra_rounds` and `outcomes` when the check fails. A burst cannot replace a missed minute. Use a separate file for short rehearsals.
+
+To check a consistent snapshot or stopped drill without starting any processes, use the original watcher count and the same transport option (`--tls-fixture` for mTLS).
+
+```bash
+python3 -B examples/revocation_latency.py --gateways 4 --evidence ./revocation-drill.jsonl --check-window
+```
+
+The checker returns zero only for a passing sustained local window. It refuses an active writer, a file another account can write, or inconsistent history. Restart the default drill with the same command and file. It waits for the next scheduled round and keeps prior failures. If the log has a torn final line, preserve it for investigation and recover an intact copy from a trusted snapshot. Missing minutes remain gaps. The operator controls the local clock and file. This check cannot authenticate an exported measurement.
 
 This drill measures a single host's reference revocation gate with disposable keys. The deployed acceptance run needs the actual gateway dispatch paths, cluster membership and authenticated time across nodes, plus evidence for stream reset, mint refusal, and regional propagation.
 

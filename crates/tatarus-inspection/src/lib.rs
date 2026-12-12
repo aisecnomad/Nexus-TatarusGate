@@ -89,6 +89,7 @@
 //! separate services or adapters and feed their verdicts into the restrict-only
 //! types and state machines defined here.
 
+pub mod admission;
 pub mod domains;
 pub mod fast_path;
 pub mod media;

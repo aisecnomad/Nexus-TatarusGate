@@ -2301,6 +2301,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ac9aa371f599d22256307c24a9d748c041e548cbf599f35d890f9d365361790"
 
 [[package]]
+name = "tatarus-agentbom"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-approval"
 version = "0.1.0"
 dependencies = [
@@ -2332,6 +2344,16 @@ dependencies = [
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-behaviour-detector"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
  "thiserror",
 ]
 
@@ -2434,6 +2456,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-discovery"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-dispatch-record"
 version = "0.1.0"
 dependencies = [
@@ -2509,6 +2541,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-envoy-grpc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-envoy",
+ "tatarus-net",
+ "tatarus-pep",
+ "tatarus-revocation",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-exchange-proof"
 version = "0.1.0"
 dependencies = [
@@ -2528,17 +2587,68 @@ dependencies = [
 name = "tatarus-extproc"
 version = "0.1.0"
 dependencies = [
+ "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-dispatch-record",
  "tatarus-envoy",
  "tatarus-net",
  "tatarus-pep",
+ "tatarus-registry",
  "tatarus-revocation",
+ "tatarus-token-api",
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "tatarus-extproc-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "rustix",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-connector",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-dispatch-record",
+ "tatarus-engine",
+ "tatarus-envoy",
+ "tatarus-extproc",
+ "tatarus-inspection",
+ "tatarus-mcp",
+ "tatarus-net",
+ "tatarus-pap",
+ "tatarus-pep",
+ "tatarus-policy",
+ "tatarus-registry",
+ "tatarus-revocation",
+ "tatarus-revocation-api",
+ "tatarus-revocation-state",
+ "tatarus-schema",
+ "tatarus-token",
+ "tatarus-token-api",
+ "tatarus-token-service",
+ "tatarus-tokend",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -2550,6 +2660,39 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-governance"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
+]
+
+[[package]]
+name = "tatarus-hook-daemon"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
  "thiserror",
 ]
 
@@ -2615,6 +2758,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-memory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-approval",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-inspection",
+ "tatarus-net",
+ "tatarus-registry",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
+]
+
+[[package]]
+name = "tatarus-memory-guard"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-middleware"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "tatarus-middleware-adapter"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-net"
 version = "0.1.0"
 dependencies = [
@@ -2625,6 +2824,7 @@ dependencies = [
  "hyper-util",
  "proptest",
  "prost",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -2795,6 +2995,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-sandbox-model"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-schema"
 version = "0.1.0"
 dependencies = [
@@ -2802,6 +3012,36 @@ dependencies = [
  "serde_json",
  "tatarus-canon",
  "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-sdk"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-shim"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-sandbox-model",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-sidecar"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
  "thiserror",
 ]
 
@@ -2840,6 +3080,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-token-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-net",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-token-service"
 version = "0.1.0"
 dependencies = [
@@ -2853,7 +3111,11 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
+ "tatarus-edge-auth",
  "tatarus-exchange-proof",
+ "tatarus-federation",
+ "tatarus-idp-events",
+ "tatarus-idp-session",
  "tatarus-net",
  "tatarus-registry",
  "tatarus-token",
@@ -2865,10 +3127,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-tokend"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-dispatch-record",
+ "tatarus-envoy",
+ "tatarus-exchange-proof",
+ "tatarus-extproc",
+ "tatarus-net",
+ "tatarus-pep",
+ "tatarus-postgres-replay",
+ "tatarus-registry",
+ "tatarus-revocation",
+ "tatarus-revocation-api",
+ "tatarus-revocation-state",
+ "tatarus-token",
+ "tatarus-token-api",
+ "tatarus-token-service",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tatarus-trust"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tatarus-canon",

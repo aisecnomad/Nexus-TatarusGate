@@ -970,6 +970,87 @@ async fn federated_trust_bundles_block_cross_domain_ca_impersonation() {
     ));
 }
 
+#[tokio::test]
+async fn a_forwarded_actor_is_read_the_way_a_connection_from_it_would_be() {
+    // The chain a gateway forwards and the certificate a workload connects with go through the
+    // same extraction rules, so the two cannot be read as different workloads. The actor is
+    // still a different type from the peer: only the connection signed a handshake.
+    let pki = Pki::new();
+    let agent_cert = pki.issue(&spiffe("agent"), Some(&pod(1)));
+    let server_cert = pki.issue(&spiffe("backend"), Some(&pod(2)));
+
+    let pair = handshake(
+        &client_tls(&pki.source(&agent_cert), &spiffe("backend")),
+        &server_tls(&pki.source(&server_cert), true),
+    )
+    .await;
+    let peer = pair.server.unwrap();
+
+    let chain = [rustls::pki_types::CertificateDer::from(
+        agent_cert.certificate_der().to_vec(),
+    )];
+    let verifier = pki.identity(&server_cert);
+    let proven = verifier
+        .verify_forwarded_svid(&chain, &spiffe("agent"), &pod(1), NOW)
+        .unwrap();
+    let actor = proven.actor();
+    assert_eq!(actor.spiffe_id(), peer.spiffe_id());
+    assert_eq!(Some(actor.pod_uid()), peer.pod_uid());
+    assert_eq!(
+        actor.certificate_thumbprint(),
+        peer.certificate_thumbprint()
+    );
+    assert_eq!(actor.not_before(), peer.not_before());
+    assert_eq!(actor.not_after(), peer.not_after());
+}
+
+#[test]
+fn a_forwarded_leaf_without_the_intermediate_that_signed_it_is_refused() {
+    // SPIRE under an upstream authority signs an SVID through an intermediate, and the trust
+    // bundle holds the upstream root alone. A forwarded chain that is the leaf only, which is all
+    // that Envoy's ext_authz hands an enforcement point, cannot be built to the root, so the
+    // service refuses it and does not guess an issuer. The same leaf with its intermediate is
+    // accepted. Nothing in the bundle is loosened to make the short chain work.
+    let ca = DevCa::generate_with_intermediate(&trust_domain()).unwrap();
+    let service_cert = ca
+        .issue_workload(&spiffe("token-service"), None, HOUR, NOW)
+        .unwrap();
+    let service = identity_trusting(&service_cert, ca.bundle_pem());
+    let agent = spiffe("payments");
+    let agent_pod = pod(7);
+    let issued = ca
+        .issue_workload(&agent, Some(&agent_pod), HOUR, NOW)
+        .unwrap();
+    // Read with a parser that is not the one under test.
+    let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+        x509_parser::pem::Pem::iter_from_buffer(issued.cert_chain_pem().as_bytes())
+            .map(|block| rustls::pki_types::CertificateDer::from(block.unwrap().contents))
+            .collect();
+    assert_eq!(chain.len(), 2, "the leaf and its intermediate");
+
+    assert!(
+        service
+            .verify_forwarded_svid(&chain[..1], &agent, &agent_pod, NOW)
+            .is_err(),
+        "a leaf whose intermediate the bundle does not hold was accepted"
+    );
+    // The intermediate alone says nothing about the agent.
+    assert!(
+        service
+            .verify_forwarded_svid(&chain[1..], &agent, &agent_pod, NOW)
+            .is_err()
+    );
+    let proven = service
+        .verify_forwarded_svid(&chain, &agent, &agent_pod, NOW)
+        .unwrap();
+    assert_eq!(proven.actor().spiffe_id(), &agent);
+    assert_eq!(proven.actor().pod_uid(), &agent_pod);
+    assert_eq!(
+        proven.thumbprint(),
+        &tatarus_crypto::sha256(issued.certificate_der())
+    );
+}
+
 #[test]
 fn a_forwarded_svid_is_verified_against_the_own_domains_anchors_only() {
     // `CC-SWARM-003`: the Token Service's bundle holds the local root and a
@@ -1029,6 +1110,12 @@ fn a_forwarded_svid_is_verified_against_the_own_domains_anchors_only() {
         proven.thumbprint(),
         &tatarus_crypto::sha256(honest.certificate_der())
     );
+    // The actor is the workload the chain names: its SPIFFE ID, its pod instance and its
+    // certificate. It is a `ForwardedActor` and not a `PeerIdentity`: no handshake was signed
+    // with its key.
+    assert_eq!(proven.actor().spiffe_id(), &victim);
+    assert_eq!(proven.actor().pod_uid(), &victim_pod);
+    assert_eq!(proven.actor().certificate_thumbprint(), proven.thumbprint());
 
     // An unpartitioned bundle that holds both roots cannot tell them apart,
     // and the own domain's SPIFFE ID in the leaf does not make the partner

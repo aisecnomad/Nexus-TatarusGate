@@ -21,6 +21,22 @@ pub fn open_trusted_read(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Open a regular file for reading that only its owner may use: owned by the current account
+/// and not readable, writable or executable by group or other.
+///
+/// A secret key is read through this and a public key through [`open_trusted_read`]: a public
+/// key may be published, and a secret key that another account can read is a key that account can
+/// use.
+pub fn open_private_read(path: &Path) -> Result<File> {
+    let (file, metadata) = open_regular(path, OFlags::RDONLY, Mode::empty())?;
+    require_operator_control(&metadata)?;
+    ensure!(
+        metadata.mode() & 0o077 == 0,
+        "a private file must not be accessible to group or other"
+    );
+    Ok(file)
+}
+
 pub(crate) fn open_journal(path: &Path, create: bool) -> Result<File> {
     let mut flags = OFlags::RDWR | OFlags::APPEND;
     if create {
