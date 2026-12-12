@@ -1,5 +1,6 @@
 //! A hold, what it names, and who placed it.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -157,18 +158,20 @@ impl HoldSpec {
         reason: &str,
     ) -> Result<Self, LegalHoldError> {
         let reason = HoldReason::new(reason)?;
-        let mut names: Vec<HoldTarget> = targets.into_iter().collect();
-        names.sort();
-        names.dedup();
-        if names.is_empty() {
+        let mut distinct = BTreeSet::new();
+        for target in targets {
+            distinct.insert(target);
+            if distinct.len() > MAX_TARGETS_PER_HOLD {
+                return Err(LegalHoldError::TooManyTargets {
+                    max: MAX_TARGETS_PER_HOLD,
+                    given: distinct.len(),
+                });
+            }
+        }
+        if distinct.is_empty() {
             return Err(LegalHoldError::Empty);
         }
-        if names.len() > MAX_TARGETS_PER_HOLD {
-            return Err(LegalHoldError::TooManyTargets {
-                max: MAX_TARGETS_PER_HOLD,
-                given: names.len(),
-            });
-        }
+        let names = distinct.into_iter().collect();
         Ok(Self { names, reason })
     }
 

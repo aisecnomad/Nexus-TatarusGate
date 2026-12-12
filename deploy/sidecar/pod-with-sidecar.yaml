@@ -9,12 +9,12 @@
 # HTTPS_PROXY and HTTP_PROXY, and the ruleset drops every other packet its
 # uid sends, DNS included.
 #
-# This is a sample, not a tested manifest: the pilot CI exercises the
-# namespace, admission and identity manifests in this directory and not this
-# Pod. Replace the images, the configuration ConfigMap and the Engine
-# container before use. The Engine is expected to serve the egress authority
-# on the Unix socket in the `engine` volume as uid 20002; it is not in this
-# sample.
+# Design example only. The Restricted pilot rejects this init container
+# and the identity pilot forbids init containers and these volumes. Its
+# network policy also excludes DNS and this example's destination. Keep
+# those policies intact. CI covers the pilot, not this separate design.
+# Replace the images and ConfigMap and supply the missing Engine before
+# use. The Engine must serve the Unix socket in `engine` as uid 20002.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -43,10 +43,6 @@ spec:
           tatarus-sidecar ruleset --config /etc/tatarus/sidecar.json > /run/tatarus/ruleset.nft
           nft -f /run/tatarus/ruleset.nft
           chmod 0444 /run/tatarus/ruleset.nft
-          # The credential directory the sidecar checks: 0700 and owned by
-          # the sidecar's uid. An emptyDir is root-owned and world-writable
-          # at its root, so the directory is made one level down.
-          install -d -m 0700 -o 20002 -g 20002 /var/run/tatarus/credentials
       securityContext:
         runAsUser: 0
         runAsNonRoot: false
@@ -61,12 +57,18 @@ spec:
           readOnly: true
         - name: ruleset
           mountPath: /run/tatarus
-        - name: credentials
-          mountPath: /var/run/tatarus
   containers:
     - name: sidecar
       image: REPLACE_ME/tatarus-sidecar:VERSION
-      args: ["serve", "--config", "/etc/tatarus/sidecar.json"]
+      # Create the private directory as its owner, without CAP_CHOWN.
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          umask 077
+          mkdir -p /run/tatarus-private/credentials
+          chmod 0700 /run/tatarus-private/credentials
+          exec tatarus-sidecar serve --config /etc/tatarus/sidecar.json
       securityContext:
         runAsUser: 20002
         runAsGroup: 20002
@@ -84,12 +86,12 @@ spec:
         # The Engine's Unix socket. The agent container does not mount it.
         - name: engine
           mountPath: /run/tatarus-engine
-        # The sidecar's credentials: /var/run/tatarus/credentials, mode
+        # The sidecar's credentials: /run/tatarus-private/credentials, mode
         # 0700, owned by uid 20002, mounted nowhere else in the Pod. What
         # fills it (a Workload API fetch, a projected token the sidecar
         # copies) is the deployment's choice.
         - name: credentials
-          mountPath: /var/run/tatarus
+          mountPath: /run/tatarus-private
       readinessProbe:
         exec:
           command: ["tatarus-sidecar", "check-boundary", "--config", "/etc/tatarus/sidecar.json"]
@@ -149,7 +151,7 @@ data:
       "agent_uid": 20001,
       "sidecar_uid": 20002,
       "engine_uid": 20002,
-      "credential_dir": "/var/run/tatarus/credentials",
+      "credential_dir": "/run/tatarus-private/credentials",
       "ruleset_path": "/run/tatarus/ruleset.nft",
       "rules": [
         { "domain": "api.example.com", "port": 443 }

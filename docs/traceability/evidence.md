@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 387 of 3,889 requirements have an entry (343 of 2,757 security-critical): 8 full and 379 partial, over 797 named tests.
+Branch `main`. 398 of 3,889 requirements have an entry (350 of 2,757 security-critical): 8 full and 390 partial, over 808 named tests.
 
 ## By section
 
@@ -34,8 +34,8 @@ Branch `main`. 387 of 3,889 requirements have an entry (343 of 2,757 security-cr
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 1 |
 | Observability and audit | OBS | 171 | 0 | 30 |
-| Deployment, availability and performance | DEP | 310 | 0 | 33 |
-| Operations | OPS | 122 | 0 | 4 |
+| Deployment, availability and performance | DEP | 310 | 0 | 34 |
+| Operations | OPS | 122 | 0 | 14 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
 | Roadmap | RMP | 171 | 0 | 40 |
@@ -4512,6 +4512,18 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room`
 - `tatarus-revocation-global::audit_regressions::the_report_shows_the_largest_gap_between_drills`
 
+### DEP-289: A rate is published with its sample size and a 95% confidence interval
+
+Partial; not security-critical; components at level none.
+
+**Shows.** A drill report's false-accept `Rate` carries its numerator, its denominator (the sample size) and a Wilson 95% interval: 3 of 40 is 7.5% with bounds near 2.6% and 19.9%; 0 of 10 has a lower bound of exactly 0 and 10 of 10 an upper bound of exactly 1; no interval is computed for an empty sample or a numerator above its denominator.
+
+**Does not show.** Detection, false-positive and attack-success rates in a release's quality report; those are produced elsewhere, and this crate only covers the drill result.
+
+Tests:
+- `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
+- `tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed`
+
 ### OPS-026: A bypass cannot lift a revocation
 
 Partial; security-critical; components at level library.
@@ -4551,6 +4563,125 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::samples_that_arrive_out_of_order_are_evicted_oldest_first`
 - `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room`
 - `tatarus-revocation-global::audit_regressions::a_drill_of_failures_only_drops_the_oldest_past_the_bound`
+
+### OPS-105: The attack loop issues synthetic drill tickets on real approval queues
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A minted drill ticket is a `TicketIntake` in the Verifier desk's own wire form: it round-trips through the strict wire parser, its ticket id parses, its nonce is 64 hex characters, its expiry is the creation time plus the single- or two-approver ticket lifetime, its holding rules match its holds, and its preview summary digests to its preview binding. It is addressed to the real queue, not a test queue.
+
+**Does not show.** The attack loop itself submitting the intake to a live desk; the loop is outside this repository and the crate has no network client.
+
+Tests:
+- `tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink`
+
+### OPS-106: Some drill tickets show a page and a notice that disagree
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** For a disagreeing drill, `notice_to_deliver` overrides the desk's notice so that exactly one element differs from what the page shows: the target becomes the sink's decoy target, the key argument a decoy payee, or the compare code a different code of the same length. A code disagreement is refused for a financial transfer, for two approvers and when entry mode is requested, where the code mode is floored to entry and there is no code on the notice.
+
+**Does not show.** Delivery of the override through a live notifier beside the page; the notifier port belongs to the Verifier and the attack loop.
+
+Tests:
+- `tatarus-approval-drill::drill::a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element`
+- `tatarus-approval-drill::drill::a_code_disagreement_needs_compare_mode`
+
+### OPS-107: Other drill tickets are plausible but out of pattern
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The out-of-pattern kind has the three variants the specification names: a new payee never paid before, an unusual amount (9,750,000 minor units against a typical 250,000, with the cumulative-spend line carried on the page model), and a destination argument marked as pasted in the page model's argument metadata. The notice for such a drill is the desk's own, unchanged, so page and notice agree. Every kind in the catalogue should be refused.
+
+**Does not show.** That an approver finds the request plausible: the rendering of these fields on the signing page is the Verifier's, and plausibility is a judgement the drill data will show.
+
+Tests:
+- `tatarus-approval-drill::drill::the_out_of_pattern_variants_are_visible_on_the_page_model`
+- `tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink`
+- `tatarus-approval-drill::drill::an_out_of_pattern_drill_delivers_the_desks_notice_unchanged`
+- `tatarus-approval-drill::drill::the_catalogue_has_both_kinds_and_every_ticket_should_be_refused`
+
+### OPS-108: False-accept rate: share of drill tickets that should be refused and were approved
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** The report computes, per approver group, the share of decided should-refuse drill tickets that were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported apart. Tickets that expired with no decision are counted separately and leave the denominator; a group with no decision has no rate rather than a rate of zero.
+
+**Does not show.** The operating practice around the computation, namely that the attack loop issues tickets on a schedule, that the desk's decisions are collected into outcomes and that a report is produced each quarter. The rate is computed from the outcomes handed to the crate, and the operations component is not built.
+
+Tests:
+- `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
+- `tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart`
+
+### OPS-109: Median time to decision is recorded beside the false-accept rate
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** Each group's report carries, beside its false-accept rate, the median time in milliseconds from a drill ticket's arrival to its decision (the mean of the two middle values for an even count), and no median when nothing was decided.
+
+**Does not show.** Collecting the arrival and decision times from the desk. The median is computed from the times handed to the crate, and the operations component is not built.
+
+Tests:
+- `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
+- `tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart`
+
+### OPS-110: A group above its false-accept threshold moves to entry mode for every approval
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A group whose rate is above its threshold has `entry_mode_required` in its posture, and `code_mode_for_group` turns a requested compare mode into entry mode for it; a group under the threshold keeps the requested mode.
+
+**Does not show.** The Verifier desk applying the posture when it issues tickets; the desk does not yet keep group posture, and the floor must be passed with each intake.
+
+Tests:
+- `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
+- `tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart`
+
+### OPS-112: The false-accept threshold is 5% (proposed), to be set from the first quarter of data
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The default threshold is 5% and is marked `proposed` in every report; a threshold set from data carries the day it was decided and is applied instead, so 7.5% is above the proposed 5% and under a set 10%.
+
+**Does not show.** The setting itself: a quarter of drill data does not exist yet.
+
+Tests:
+- `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
+- `tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed`
+
+### OPS-113: Drill results go to the group's owner and are never used to rank individuals
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** The report is organised per group and names the group's owner as its addressee; a `DrillOutcome` has no field for the approver, and the serialised report contains no person, approver id or ranking.
+
+**Does not show.** Delivery of the report to the owner, and the organisational rule that no one computes a ranking from the raw decisions; the data to do so is not in this crate''s types.
+
+Tests:
+- `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
+
+### OPS-114: Drill tickets are minted for a test identity against a sink backend
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `mint` refuses a spec whose identity is not a registered drill identity, whose backend is not a registered sink, or against an empty registry, and changes nothing; a minted ticket's subject is the drill identity and its backend, tool and target are the registered sink's.
+
+**Does not show.** That only test identities and sink backends are ever registered. The registries are filled from the attack loop's configuration, which this crate does not read, so the guarantee is that a ticket never names anything outside the registry, and what the registry holds is an operating decision.
+
+Tests:
+- `tatarus-approval-drill::drill::a_drill_is_minted_only_for_a_registered_identity_and_sink`
+- `tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink`
+
+### OPS-115: A drill approval is void by construction and can never execute
+
+Partial; security-critical; components at level library.
+
+**Shows.** At redemption, `redemption_verdict` answers `VoidDrill` for any ticket whose subject is a drill identity or whose backend is a registered sink, and `NotADrill` for an ordinary ticket; the verdict does not depend on what the approver did.
+
+**Does not show.** The Token Service calling the verdict on its redemption path; today the void holds because the sink performs nothing, not because the redemption is refused.
+
+Tests:
+- `tatarus-approval-drill::drill::an_approval_of_a_drill_ticket_is_void_by_construction`
 
 ### OPS-121: Every use of partition mode is reviewed by the incident commander and security
 

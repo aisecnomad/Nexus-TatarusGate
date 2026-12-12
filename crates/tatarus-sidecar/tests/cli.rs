@@ -30,6 +30,10 @@ struct Fixture {
 /// credential directory, and the ruleset file the init container would have
 /// left, so that every check passes.
 fn fixture() -> Fixture {
+    fixture_on(15_001)
+}
+
+fn fixture_on(listen_port: u16) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     // The directory was just created by this process, so its owner is this
     // process's uid.
@@ -43,7 +47,7 @@ fn fixture() -> Fixture {
     let expected_text = render_ruleset(&RulesetSpec {
         agent_uid: agent,
         sidecar_uid: me,
-        listen_port: 15_001,
+        listen_port,
         rules: &rules,
     })
     .unwrap();
@@ -52,7 +56,7 @@ fn fixture() -> Fixture {
     fs::write(
         &config,
         serde_json::json!({
-            "listen_port": 15001,
+            "listen_port": listen_port,
             "engine_socket": dir.path().join("engine.sock"),
             "sidecar_identity": "spiffe://example.org/ns/agents/sa/sidecar",
             "exclusive_credentials": true,
@@ -142,4 +146,54 @@ fn an_invalid_configuration_is_refused_by_every_command() {
     }
     let output = run(&["ruleset"], &dir.path().join("absent.json"));
     assert!(!output.status.success());
+}
+
+#[tokio::test]
+async fn serve_records_a_refusal_without_logging_request_headers() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture_on(address.port());
+    let mut child = tokio::process::Command::new(BIN)
+        .args(["serve", "--config"])
+        .arg(&fixture.config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut diagnostics = BufReader::new(child.stderr.take().unwrap()).lines();
+        let ready = diagnostics.next_line().await.unwrap().unwrap();
+        assert!(ready.contains("serving"), "{ready}");
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"CONNECT other.example:443 HTTP/1.1\r\nX-Test: omitted-value\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = BufReader::new(client).lines();
+        assert!(
+            response
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("HTTP/1.1 403 ")
+        );
+        let mut records = BufReader::new(child.stdout.take().unwrap()).lines();
+        let line = records.next_line().await.unwrap().unwrap();
+        assert!(!line.contains("omitted-value"));
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["request"]["host"], "other.example");
+        assert_eq!(event["status"], 403);
+        assert_eq!(event["outcome"], "denied_by_rules");
+    })
+    .await
+    .expect("the service should emit the decision without a tracing subscriber");
+    child.kill().await.unwrap();
 }

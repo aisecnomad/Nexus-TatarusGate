@@ -2,38 +2,44 @@
 
 | | |
 |---|---|
-| Trigger | An advisory about an upstream builder, or a provenance mismatch found by `tatarusctl verify release`, by admission or by the independent rebuild (`OPS-075`) |
+| Trigger | An advisory about an upstream builder, or a provenance mismatch found by the release gate, admission or independent rebuild (`OPS-075`) |
 | Owner | Release engineering and platform security |
 | Target | The running fleet verified against known-good digests within 1 hour |
 | What stops while it runs | No build is promoted to a later stage or to release (`OPS-076`). Credentials reachable from an affected artifact are rotated |
 
 ## Steps
 
-1. Freeze promotion. The release workflow refuses to promote while the freeze
-   file exists on the release branch; it is a one-line commit by release
-   engineering.
+1. Freeze promotion through the deployment's protected release gates.
+   Confirm that queued and running jobs cannot publish. Record the
+   enforcement evidence independently. No repository workflow reads a
+   freeze branch or an empty commit as a publication control.
+2. Verify the current and last trusted source archives using the
+   [independent source rebuild](verify-independent-source-rebuild.md).
+   That comparison covers `source.tar.gz` only. Establish trusted image
+   digests separately from reviewed provenance and admission records.
+3. Inventory the actual container image IDs in each cluster, including init
+   and ephemeral containers. Record only identifiers in restricted storage.
 
    ```bash
-   git -C "$RELEASE_REPO" commit --allow-empty -m "release: freeze promotions ($INCIDENT)" && git -C "$RELEASE_REPO" push origin release-freeze
+   set -euo pipefail
+   umask 077
+   kubectl get pods -A -o json |
+   jq -r '.items[] as $p | ($p.status |
+     (.initContainerStatuses[]?, .containerStatuses[]?, .ephemeralContainerStatuses[]?))
+     | [$p.metadata.namespace, $p.metadata.name, .name, .imageID] | @tsv' > "$INCIDENT_DIR/running.tsv"
    ```
 
-2. Establish the known-good digests. The independent source rebuild gives a
-   second builder's digest for every release artifact; a release is known
-   good only when both builders agree. Follow
-   `verify-independent-source-rebuild.md` for the current release and for the
-   last release before the advisory's window.
-3. Verify the running fleet. For every running image, compare its digest with
-   the known-good set. An image not in the set is affected.
-
-   ```bash
-   kubectl get pods -A -o jsonpath='{range .items[*].spec.containers[*]}{.image}{"\n"}{end}' | sort -u > "$INCIDENT_DIR/running.txt"
-   comm -23 "$INCIDENT_DIR/running.txt" "$INCIDENT_DIR/known-good.txt" > "$INCIDENT_DIR/affected-images.txt"
-   ```
+   Match status entries against the expected workload and container
+   inventory. Resolve runtime-specific IDs to authenticated image digests
+   and compare with the trusted set. Quarantine unknown or missing images.
+   A configured image tag is insufficient evidence of the running bytes.
 
 4. Roll back every affected workload to the last known-good release. The
-   rollback drill runs on every release, so the rollback path is exercised
-   (`OPS-088`). Rolling back the policy bundle, if its signer was reachable
-   from the compromised pipeline, is a two-signer operation:
+   release process should rehearse rollback on every release (`OPS-088`).
+   Rolling back the policy bundle, if its signer was reachable
+   from the compromised pipeline, requires two trusted signers. Replace
+   compromised signing authority first. Verify and deploy the resulting
+   bundle separately after generating it.
 
    ```bash
    tatarusctl policy rollback --trust-roots "$TRUST_ROOTS" --trust-roots-digest "$TRUST_ROOTS_SHA256" \
@@ -69,8 +75,6 @@ at release and again at admission.
 
 ## Not yet automated
 
-`tatarusctl verify release` is named by the specification and not yet a
-subcommand; today the independent rebuild's comparison is the release
-verification. The promotion freeze is a convention of the reference
-deployment's release workflow. Steps 3, 4 and the exit check's `policy
-verify` run today.
+`tatarusctl` supports policy rollback and verification. Image provenance,
+a publication freeze and deployment rollback require independent release
+controls. The source comparison alone cannot clear the running fleet.

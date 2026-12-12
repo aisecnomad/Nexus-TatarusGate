@@ -5514,7 +5514,7 @@ evidence:
   not_shown: 'That an approver finds the request plausible: the rendering of these fields on the signing
     page is the Verifier''s, and plausibility is a judgement the drill data will show.'
 - requirement: OPS-108
-  covers: full
+  covers: partial
   tests:
   - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
   - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
@@ -5522,14 +5522,20 @@ evidence:
     were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported
     apart. Tickets that expired with no decision are counted separately and leave the denominator; a group
     with no decision has no rate rather than a rate of zero.'
+  not_shown: The operating practice around the computation, namely that the attack loop issues tickets on a
+    schedule, that the desk's decisions are collected into outcomes and that a report is produced each
+    quarter. The rate is computed from the outcomes handed to the crate, and the operations component is
+    not built.
 - requirement: OPS-109
-  covers: full
+  covers: partial
   tests:
   - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
   - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
   shows: 'Each group''s report carries, beside its false-accept rate, the median time in milliseconds from
     a drill ticket''s arrival to its decision (the mean of the two middle values for an even count), and
     no median when nothing was decided.'
+  not_shown: Collecting the arrival and decision times from the desk. The median is computed from the
+    times handed to the crate, and the operations component is not built.
 - requirement: OPS-110
   covers: partial
   tests:
@@ -5558,13 +5564,16 @@ evidence:
   not_shown: Delivery of the report to the owner, and the organisational rule that no one computes a
     ranking from the raw decisions; the data to do so is not in this crate''s types.
 - requirement: OPS-114
-  covers: full
+  covers: partial
   tests:
   - tatarus-approval-drill::drill::a_drill_is_minted_only_for_a_registered_identity_and_sink
   - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
   shows: '`mint` refuses a spec whose identity is not a registered drill identity, whose backend is not a
     registered sink, or against an empty registry, and changes nothing; a minted ticket''s subject is the
     drill identity and its backend, tool and target are the registered sink''s.'
+  not_shown: That only test identities and sink backends are ever registered. The registries are filled from
+    the attack loop's configuration, which this crate does not read, so the guarantee is that a ticket never
+    names anything outside the registry, and what the registry holds is an operating decision.
 - requirement: OPS-115
   covers: partial
   tests:

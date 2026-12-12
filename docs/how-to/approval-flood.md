@@ -12,22 +12,21 @@ not the last, because a flood is how an attacker buys a tired approver.
 
 ## Steps
 
-1. Tell the affected approver group to pause. The independent notice channel
-   carries the pause; the signing page of every open ticket in that queue
-   shows it too, so an approver who missed the notice sees it before signing.
-2. Identify the source. The Approval Verifier's desk status endpoint lists the
-   open tickets of a tenant with their subject and requesting workload;
-   group by `sub` and by `actor_chain` and take the top entry.
-
-   ```bash
-   for id in $(cat "$INCIDENT_DIR/open-tickets.txt"); do
-     tatarus-desk-get "https://$DESK/v1/tickets/$id" ; done | jq -r '[.subject.sub, .subject.actor_chain[-1]] | @tsv' | sort | uniq -c | sort -rn | head
-   ```
+1. Pause the affected queue using the deployment's intake and redemption
+   controls. Notify its approvers on the independent channel and confirm
+   the pause before investigating.
+2. Use authenticated intake records to correlate the tenant, ticket ID,
+   subject, requesting workload and logical agent. Verify the suspected
+   source against the live tree inventory before revoking anything. The
+   desk's `GET /v1/tickets/{id}` returns ticket status. Its response
+   contains neither the subject nor the actor chain.
 
 3. Quarantine the source. Kill its delegation trees by logical agent (every
-   tree the agent holds) or by workload (one instance) with the reason code
+   tree the agent holds) or target one specific `instance`. A `workload`
+   selector spans instances. Record the reason code
    `approval_flood`. Then void the pending tickets of those trees at the
-   desk, so that no approver signs for a tree that is already dead.
+   authoritative approval store. If cancellation is unavailable, block
+   redemption until the affected tickets have expired.
 
    ```bash
    tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
@@ -58,11 +57,8 @@ alert.
 
 ## Not yet automated
 
-The approval-pressure alert, the per-queue pause flag and the throughput
-lanes are not yet built in `tatarus-approval` or the Verifier; the desk
-status endpoint returns one ticket by id, and there is no listing by tenant,
-so the `open-tickets.txt` input in step 2 comes today from the Token
-Service's ticket table. `tatarus-desk-get` stands for an mTLS GET with the
-operator's workload identity against the desk API. The desk does not yet
-learn of a tree's end, so the void in step 3 is one explicit void per ticket.
-Each gap is tracked against `OPS-067`; the kill in step 3 runs today.
+The deployment supplies the queue telemetry, pause controls, intake
+inventory and cancellation workflow (`OPS-067`). The desk HTTP API has
+no tenant listing or operator void route. A successful CLI kill confirms a
+local authority commit. Verify that all relevant gateways apply that
+selector and that redemption stays blocked before lifting the pause.

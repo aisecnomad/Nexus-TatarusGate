@@ -176,6 +176,13 @@ fn obs_110_hold_suspends_deletion_for_named_subject_and_tree_until_lifted() {
 fn obs_111_placing_and_lifting_each_leave_a_receipt() {
     let mut register = register();
     let spec = HoldSpec::new([HoldTarget::Subject(user(3))], "matter 2026-018").unwrap();
+    // No receipt may claim a different time because RFC 3339 clamped it.
+    assert!(
+        register
+            .place(spec.clone(), &officer(), UnixMillis(i64::MAX))
+            .is_err()
+    );
+    assert!(register.is_empty());
     let (hold_id, placed) = register
         .place(spec, &officer(), T0.plus(Duration::from_secs(1)))
         .unwrap();
@@ -322,6 +329,9 @@ fn a_hold_cannot_be_lifted_twice_and_an_unknown_hold_cannot_be_lifted() {
     let spec = HoldSpec::new([HoldTarget::Tree(tree(7))], "x").unwrap();
     let (hold_id, _) = register.place(spec, &officer(), T0).unwrap();
     assert!(register.is_tree_held(&tree(7)));
+    assert!(register.lift(hold_id, &officer(), T0.minus(DAY)).is_err());
+    assert!(register.is_tree_held(&tree(7)));
+    assert!(register.get(hold_id).unwrap().is_active());
     register.lift(hold_id, &officer(), T0).unwrap();
     assert!(!register.is_tree_held(&tree(7)));
     assert_eq!(
@@ -415,6 +425,17 @@ fn a_specification_is_bounded() {
             given: MAX_TARGETS_PER_HOLD + 1,
         })
     );
+    // Stop at the first excess distinct target, even if the list is much longer.
+    let mut read_tail = false;
+    let oversized = (0..=u8::MAX)
+        .map(|n| HoldTarget::Subject(user(n)))
+        .chain([HoldTarget::Tree(tree(0))])
+        .chain(std::iter::once_with(|| {
+            read_tail = true;
+            HoldTarget::Tree(tree(1))
+        }));
+    assert!(HoldSpec::new(oversized, "x").is_err());
+    assert!(!read_tail);
     let at_bound = (0..=u8::MAX).map(|n| HoldTarget::Subject(user(n)));
     assert_eq!(
         HoldSpec::new(at_bound, "x").unwrap().names().len(),

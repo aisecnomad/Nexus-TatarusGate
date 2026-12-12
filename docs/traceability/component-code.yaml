@@ -15,9 +15,7 @@ components:
       fail-closed errors-deny, action-class decision recording, identity-keyed multi-tenant budgets (reserve/settle/release,
       streaming cut, 200-call txn cap, Valkey outage per-node shares, asymmetric node vs Token Service
       signing authority), and tatarus-pep EngineReply bridging. Live service deployment and Valkey/PostgreSQL
-      storage adapters are separate. The egress module (tatarus-engine::egress) is the Engine side of the boundary sidecar egress
-      authority: a deterministic decision from a bounded destination table, the delegation tree revocation and taint state,
-      the shared freshness ladder and the static taint floor, served by the tatarus-engined binary.
+      storage adapters are separate.
   pep:
     level: primitives
     crates:
@@ -63,7 +61,7 @@ components:
     - tatarus-approval-verifier
     - tatarus-net
     - tatarus-approval-drill
-    note: 'WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page view rendering and sanitisation in tatarus-approval. tatarus-approval-verifier adds the service: the signing page on the relying-party origin (server-only TLS 1.3 listener, strict CSP, same-origin check, per-address connection slots), the TicketDesk port with a LocalDesk (intake, challenge, assertion verification, deny, refusal budget, entry-code key derivation per tenant and UTC day) and a RemoteDesk client, the mTLS desk API with separate intake and ceremony caller allowlists, the independent-notice Notifier port (webhook and redacted log), a serve/desk binary with SIGHUP identity and Registry reload. 17 integration tests. tatarus-approval-drill mints approver drill tickets for registered drill identities against registered sink backends, overrides one notice element for the disagreeing kind, recognises a drill at redemption, and reports per-group false-accept rates with Wilson 95% intervals and median time to decision; no binary, and the desk does not yet consult it. Recorded deviation: the LocalDesk may be co-located with the page in one process for the reference deployment (APR-007, APR-009 ask for the Token Service to hold tickets); the enrolment ceremony and Secure Payment Confirmation are not built.'
+    note: 'WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page view rendering and sanitisation in tatarus-approval. tatarus-approval-verifier adds the service: the signing page on the relying-party origin (server-only TLS 1.3 listener, strict CSP, same-origin check, per-address connection slots), the TicketDesk port with a LocalDesk (intake, challenge, assertion verification, deny, refusal budget, entry-code key derivation per tenant and UTC day) and a RemoteDesk client, the mTLS desk API with separate intake and ceremony caller allowlists, the independent-notice Notifier port (webhook delivery, with redacted logging for diagnostics only), a serve/desk binary with SIGHUP identity and Registry reload. tatarus-approval-drill mints approver drill tickets for registered drill identities against registered sink backends, overrides one notice element for the disagreeing kind, recognises a drill at redemption, and reports per-group false-accept rates with Wilson 95% intervals and median time to decision; no binary, and the desk does not yet consult it. Recorded deviation: the LocalDesk may be co-located with the page in one process for the reference deployment (APR-007, APR-009 ask for the Token Service to hold tickets); the enrolment ceremony and Secure Payment Confirmation are not built.'
   revocation:
     level: library
     crates:
@@ -112,8 +110,8 @@ components:
       Phase 3a legal holds (OBS-110, OBS-111), a bounded register of holds naming subjects or delegation
       trees, a retention sweep under the 400-day/30-day default policy that keeps held records past their
       period and deletes them at the next sweep after the hold is lifted, RFC 8785 canonical SHA-256
-      digested receipts for placing and lifting, is_held queries for the memory-guard erasure path, and
-      authorisation as a port because OBS-Q16 leaves the role open (10 tests). No network server or
+      digested receipts for placing and lifting, is_held queries for callers to apply during erasure, and
+      authorisation as a port because OBS-Q16 leaves the role open. No network server or
       external database is built here.
   egress:
     level: library
@@ -140,14 +138,14 @@ components:
     - tatarus-inspection
     - tatarus-inference
     - tatarus-net
-    note: 'Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking in tatarus-inspection. tatarus-inference adds the pinned classifier client over mTLS: model pin (family, id, digest) checked on every answer, bounded JSON answers, fail-closed outcomes on timeout, transport fault, pin mismatch or malformed answer. No GPU/ONNX in-process inference; the classifier is a pinned remote endpoint.'
+    note: 'Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking in tatarus-inspection. tatarus-inference adds the pinned classifier client over mTLS: the detector pin is checked on each bounded answer. Timeouts, transport faults, pin mismatches and malformed replies preserve local and cached restrictions and signal unavailability with taint. No GPU/ONNX in-process inference; the classifier is a pinned remote endpoint.'
   deep-path:
     level: library
     crates:
     - tatarus-inspection
     - tatarus-inference
     - tatarus-net
-    note: 'Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules and multimodal policy in tatarus-inspection. tatarus-inference adds the auditor client: inline and hold deadlines, the hold continuation with a pending audit handle, the view sent as zones and sources never values, pin and family checks on the answer, malformed answers read as unsure (INS-Q18), and the approver-availability rule for an outage on a high-impact call. 31 tests across pin, transport, auditor and classifier. No tatarus-inspectd service binary yet.'
+    note: 'Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules and multimodal policy in tatarus-inspection. tatarus-inference adds the auditor client: inline and hold deadlines, the hold continuation with a pending audit handle, the view sent as zones and sources never values, pin and family checks on the answer, malformed answers read as unsure (INS-Q18), and the approver-availability rule for an outage on a high-impact call. No tatarus-inspectd service binary yet.'
   approval-broker:
     level: library
     crates:
@@ -236,8 +234,8 @@ components:
       with automatic assurance downgrade for cooperative mode and fail-open. 29 tests.'
   sidecar:
     level: library
-    crates: [tatarus-sidecar, tatarus-crypto, tatarus-engined]
-    note: 'Boundary sidecar enforcement point: the three boundary conditions (separate identity, network isolation, exclusive credentials), validated configuration, default-deny egress filtering with domain-port rules, and the tatarus-sidecar binary: CONNECT and absolute-URI forward proxy, the Authority port that asks the Engine over its Unix socket before any egress, nftables ruleset rendering with a golden digest, a bounded egress recorder, and the pod manifest under deploy/sidecar. 75 tests. The Engine endpoint the sidecar consults (/v1/egress/authorize) is specified in authority.rs and served by tatarus-engined, which answers it over a peer-checked Unix socket from the tatarus-engine egress module and a signed state document, and whose integration tests drive it with the sidecar own UdsAuthority; the pod manifest is not exercised in CI.'
+    crates: [tatarus-sidecar, tatarus-crypto]
+    note: 'Boundary sidecar enforcement point: the three boundary conditions (separate identity, network isolation, exclusive credentials), validated configuration, default-deny egress filtering with domain-port rules, and the tatarus-sidecar binary: CONNECT and absolute-URI forward proxy, the Authority port that asks the Engine over its Unix socket before any egress, nftables ruleset rendering with a golden digest, a bounded egress recorder, and the pod manifest under deploy/sidecar. The Engine endpoint the sidecar consults (/v1/egress/authorize) is specified in authority.rs and not yet served by the Engine; the pod manifest is not exercised in CI.'
   memory-guard:
     level: library
     crates: [tatarus-memory, tatarus-memory-guard]
@@ -297,7 +295,7 @@ components:
   behaviour-detector:
     level: library
     crates: [tatarus-behaviour-detector]
-    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition, loop detection, concurrency, with the conservative Release 1a profile (200 calls/tree, 20/window, 10s window) and the hourly control canary. The Engine now runs the detector in its decision path as Gate 5d (tatarus-engine/src/behaviour.rs): after the budget reservation, errors deny, per-tree counters bounded at 65,536 trees, anomalies recorded in the decision record. 6 detector tests and 15 Engine wiring tests. Tension recorded: OBS-143 and OBS-150 describe detection off the request path; the roadmap''s Phase 3a deliverable is enforcement with fixed thresholds, which is what the in-path gate provides.'
+    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition, loop detection, concurrency, with the conservative Release 1a profile (200 calls/tree, 20/window, 10s window) and the hourly control canary. The Engine now runs the detector in its decision path as Gate 5d (tatarus-engine/src/behaviour.rs): after the budget reservation, errors deny, per-tree counters bounded at 65,536 trees, anomalies recorded in the decision record. The count of open operations survives eviction of the bounded history. Tension recorded: OBS-143 and OBS-150 describe detection off the request path; the roadmap''s Phase 3a deliverable is enforcement with fixed thresholds, which is what the in-path gate provides.'
   state-store:
     level: library
     crates:
