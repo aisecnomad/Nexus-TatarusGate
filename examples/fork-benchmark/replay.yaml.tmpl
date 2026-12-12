@@ -1,0 +1,104 @@
+# For the private replay only. One client, one token profile, one backend.
+static_resources:
+  listeners:
+  - name: fixture
+    address: {socket_address: {address: 127.0.0.1, port_value: 3030}}
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          require_client_certificate: true
+          common_tls_context:
+            tls_params: {tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3}
+            tls_certificates:
+            - certificate_chain: {filename: gateway.pem}
+              private_key: {filename: gateway.key}
+            validation_context: {trusted_ca: {filename: ca.pem}}
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: fixture
+          # Gate 2 returns 401 for verification failures, including an
+          # invalid audience. Do not change RBAC refusals from gate 3.
+          local_reply_config:
+            mappers:
+            - filter:
+                metadata_filter:
+                  match_if_key_not_found: false
+                  matcher:
+                    filter: envoy.filters.http.jwt_authn
+                    path: [{key: verification_error}, {key: code}]
+                    value: {present_match: true}
+              status_code: 401
+          forward_client_cert_details: SANITIZE_SET
+          set_current_client_cert_details: {uri: true}
+          route_config:
+            name: fixture
+            virtual_hosts:
+            - name: local
+              domains: ["*"]
+              routes:
+              - match: {path: /fixture}
+                route: {cluster: backend}
+          http_filters:
+          - name: envoy.filters.http.jwt_authn
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+              providers:
+                fixture:
+                  issuer: "{{.Issuer}}"
+                  audiences: ["{{.Audience}}"]
+                  local_jwks: {filename: jwks.json}
+                  payload_in_metadata: claims
+                  failed_status_in_metadata: verification_error
+              rules:
+              - match: {prefix: /}
+                requires: {provider_name: fixture}
+          - name: envoy.filters.http.rbac
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+              rules:
+                action: ALLOW
+                policies:
+                  read:
+                    permissions:
+                    - header: {name: ":method", string_match: {exact: POST}}
+                    principals:
+                    - and_ids:
+                        ids:
+                        - header:
+                            name: x-forwarded-client-cert
+                            string_match: {safe_regex: {regex: "(.*;)?Hash={{.Digest}}(;.*)?"}}
+                        - sourced_metadata:
+                            metadata_source: DYNAMIC
+                            metadata_matcher:
+                              filter: envoy.filters.http.jwt_authn
+                              path: [{key: claims}, {key: sub}]
+                              value: {string_match: {exact: "{{.Actor}}"}}
+                        - sourced_metadata:
+                            metadata_source: DYNAMIC
+                            metadata_matcher:
+                              filter: envoy.filters.http.jwt_authn
+                              path: [{key: claims}, {key: scope}]
+                              value: {string_match: {exact: "fixture:read"}}
+                        - sourced_metadata:
+                            metadata_source: DYNAMIC
+                            metadata_matcher:
+                              filter: envoy.filters.http.jwt_authn
+                              path: [{key: claims}, {key: cnf}, {key: "x5t#S256"}]
+                              value: {string_match: {exact: "{{.Binding}}"}}
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: backend
+    type: STATIC
+    connect_timeout: 1s
+    load_assignment:
+      cluster_name: backend
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {socket_address: {address: 127.0.0.1, port_value: {{.Port}}}}
