@@ -290,6 +290,7 @@ fn signed_catalog(roots: &TrustRoots, reviewers: [&SigningKey; 2]) -> SignedEntr
     let finance = Namespace::parse("finance").unwrap();
     let scopes = BTreeSet::from([scope("records:read"), scope("records:write")]);
     let doc = MinimalEntryCatalogDoc {
+        federation: Vec::new(),
         schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
         version: 1,
         trust_domain: domain(),

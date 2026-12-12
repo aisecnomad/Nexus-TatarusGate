@@ -1635,6 +1635,8 @@ pub struct TokenService {
     edge_sessions_required: bool,
     /// The adapters that verify federated credentials, by tenant and provider.
     federation: Option<FederationRouter>,
+    /// The signed catalog takes precedence over any programmatic router.
+    signed_routes: Option<crate::oidc::Routes>,
     /// The approval tickets held for redemption at the mint, and the Registry their approvers
     /// are checked against.
     approvals: ApprovalDesk,
@@ -1680,7 +1682,14 @@ impl TokenService {
         )
         .map_err(|e: CertificateError| MintError::KeyManagement(e.to_string()))?;
 
+        let signed_routes = crate::oidc::Routes::compile(&catalog)
+            .map_err(|_| MintError::InvalidParameter("invalid signed federation routes"))?;
+        let session_policies = signed_routes
+            .as_ref()
+            .map(crate::oidc::Routes::policies)
+            .unwrap_or_default();
         Ok(Self {
+            signed_routes,
             service_spiffe,
             issuer_uri,
             working_key,
@@ -1692,7 +1701,7 @@ impl TokenService {
             store: TransactionalStore::default(),
             intent_capacity: MAX_INTENTS_ON_RECORD,
             pod_isolation: BTreeMap::new(),
-            session_policies: BTreeMap::new(),
+            session_policies,
             sessions: BTreeMap::new(),
             tree_sessions: BTreeMap::new(),
             edge_sessions_required: false,
@@ -1809,11 +1818,19 @@ impl TokenService {
     /// strictly higher `version` (`RMP-043` anti-rollback).
     ///
     /// # Errors
-    /// Returns [`MintError::InvalidParameter`] if `next.version() <= self.catalog.version()`.
+    /// Returns [`MintError::InvalidParameter`] if the version does not increase
+    /// or the federation bindings change. Restart to change a binding, after
+    /// draining credentials as described in the federation runbook.
     pub fn update_catalog(&mut self, next: SignedEntryCatalog) -> Result<(), MintError> {
         if next.version() <= self.catalog.version() {
             return Err(MintError::InvalidParameter(
                 "entry catalog version must strictly increase",
+            ));
+        }
+        // Rebuilding the router here would clear its replay cache.
+        if self.catalog.federation != next.federation {
+            return Err(MintError::InvalidParameter(
+                "changing federation bindings requires restart",
             ));
         }
         self.catalog = next;
@@ -1861,15 +1878,28 @@ impl TokenService {
     /// `now` is taken as given. A time ahead of the real one drops trees that are still live,
     /// and their tokens are refused from then on: pass the clock the mints are given.
     pub fn drop_ended_trees(&mut self, now: UnixMillis) -> usize {
+        let dropped = self.expire_trees(now);
+        self.prune_sessions(now);
+        dropped
+    }
+
+    // A mint only visits the sessions of trees whose deadline passed. The
+    // full sweep also collects ended sessions past their retention period.
+    fn expire_trees(&mut self, now: UnixMillis) -> usize {
         let dropped = self.store.drop_ended_trees(now);
         for txn in &dropped {
             if let Some(key) = self.tree_sessions.remove(txn)
                 && let Some(session) = self.sessions.get_mut(&key)
             {
                 session.end_tree(txn);
+                if !session.is_ended()
+                    && session.live_trees().is_empty()
+                    && session.trees_to_end().is_empty()
+                {
+                    self.sessions.remove(&key);
+                }
             }
         }
-        self.prune_sessions(now);
         dropped.len()
     }
 
@@ -2525,8 +2555,22 @@ impl TokenService {
     /// ungranted scopes, invalid `client_id`/TTL/hops, a missing or ended session, a working
     /// certificate the roots do not vouch for, active revocation, or state-isolation conflict.
     /// A request that names an operation is refused with [`CoreMintError::NoIntent`]: see
-    /// [`RootMintRequest::operation_binding`].
+    /// [`RootMintRequest::operation_binding`]. A catalog with federation bindings
+    /// only opens trees through [`TokenService::mint_root_federated`].
     pub fn mint_root(
+        &mut self,
+        req: RootMintRequest,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<MintedToken, MintError> {
+        if self.signed_routes.is_some() {
+            return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
+        }
+        self.open_root(req, roots, revocations, now)
+    }
+
+    fn open_root(
         &mut self,
         req: RootMintRequest,
         roots: &TrustRoots,
@@ -2538,7 +2582,7 @@ impl TokenService {
         }
         // Every tree that is opened makes room first, so the store holds the live trees and not
         // every tree there has been. An ended tree mints nothing, so this refuses nobody.
-        self.store.drop_ended_trees(now);
+        self.expire_trees(now);
         // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
         revocations.check_workload(&req.edge_caller)?;
         // A token for one operation is the token of a high-impact call, and is minted only
@@ -2840,6 +2884,7 @@ impl TokenService {
 
     /// Gives the service the adapters that verify federated credentials
     /// ([`TokenService::mint_root_federated`]). Returns the router replaced, if any.
+    /// This fallback is never consulted for a catalog with signed federation routes.
     pub fn set_federation_router(&mut self, router: FederationRouter) -> Option<FederationRouter> {
         self.federation.replace(router)
     }
@@ -2864,7 +2909,7 @@ impl TokenService {
     /// errors of [`TokenService::mint_root`].
     pub fn mint_root_federated(
         &mut self,
-        req: FederatedRootMintRequest,
+        mut req: FederatedRootMintRequest,
         key_manager: &dyn KeyManager,
         roots: &TrustRoots,
         revocations: &RevocationSet,
@@ -2873,10 +2918,16 @@ impl TokenService {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
-        let router = self
-            .federation
-            .as_ref()
-            .ok_or(MintError::FederationNotConfigured)?;
+        let router = match &self.signed_routes {
+            Some(routes) => {
+                routes.bind(&mut req, now)?;
+                &routes.router
+            }
+            None => self
+                .federation
+                .as_ref()
+                .ok_or(MintError::FederationNotConfigured)?,
+        };
         // Before the credential is handed to a provider's adapter, which may call out.
         check_advisory_label(req.advisory_label.as_deref())?;
         let agent_namespace = self
@@ -2920,6 +2971,14 @@ impl TokenService {
             return Err(MintError::FederatedTenantMismatch {
                 credential: identity.tenant,
                 agent: req.tenant,
+            });
+        }
+        // The provider's verified scope and the signed agent grant both
+        // constrain a federated root. Neither may widen the other.
+        if self.signed_routes.is_some() && !req.requested_scopes.is_subset(&identity.scopes) {
+            return Err(MintError::UnauthorizedScopes {
+                agent: req.entry_agent,
+                target: req.target_backend,
             });
         }
         if bootstrap.max_tree_ends_at <= now {
@@ -2972,7 +3031,7 @@ impl TokenService {
             .map_or(identity.issued_at, |started| {
                 started.min(identity.issued_at)
             });
-        let token = self.mint_root(
+        let token = self.open_root(
             RootMintRequest {
                 edge_caller: req.edge_caller,
                 client_id: req.client_id,
