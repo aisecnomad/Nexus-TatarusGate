@@ -25,6 +25,14 @@ target and corrective action (`OPS-046`, `OPS-047`, `OPS-084`).
 | [Restore from backup within a region](restore-from-backup.md) | PostgreSQL lost beyond its replicas, or a region lost in Release 1a | Platform on-call | Ordinary calls on restore; high-impact only after revocation replay | High-impact calls and new delegations until replay completes | Once before Phase 3a exits (`RMP-080`) |
 | [Legal holds](legal-holds.md) | A hold is requested or lifted | Platform security with the requesting authority | Hold in force before the next retention run | Deletion for the named subjects and trees | Each release and before enabling deletion |
 
+## Drills of the people
+
+[Run approver drills](run-approver-drills.md) is the procedure for the
+attack loop's synthetic approval tickets (`OPS-104` to `OPS-115`): what a
+drill ticket is, how it is minted so that it can never execute, and how
+each group's false-accept rate is reported to its owner with its sample
+size and interval.
+
 ## Status
 
 CLI checks and library tests cover only the operations they exercise.

@@ -72,6 +72,13 @@ pub struct AssertionSubmission {
     /// The code typed from the independent notice, in entry mode (`APR-033`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_code: Option<String>,
+    /// Whether the page obtained the assertion through the browser's own
+    /// payment confirmation (Secure Payment Confirmation, `APR-077`). The
+    /// desk does not believe this flag: it verifies the client data's type
+    /// and payment fields itself, and uses the flag only to name the refusal
+    /// precisely when a payment ticket gets a plain assertion.
+    #[serde(default)]
+    pub spc_used: bool,
 }
 
 impl fmt::Debug for AssertionSubmission {
@@ -86,6 +93,7 @@ impl fmt::Debug for AssertionSubmission {
                 "entry_code",
                 &self.entry_code.as_ref().map(|_| "<redacted>"),
             )
+            .field("spc_used", &self.spc_used)
             .finish_non_exhaustive()
     }
 }
@@ -113,6 +121,11 @@ pub struct AssertionOutcome {
     /// Whether any approver of this ticket decided faster than the minimum
     /// reading time (`APR-118`).
     pub fast_decision: bool,
+    /// Whether the assertion was verified as the browser's own payment
+    /// confirmation: its client data is of type `payment.get` and carries
+    /// the ticket's payee, amount and instrument (`APR-069`, `APR-077`).
+    #[serde(default)]
+    pub spc_used: bool,
 }
 
 /// A ticket's lifecycle state, as the page and the status API show it.
@@ -224,6 +237,28 @@ pub struct HoldWire {
     pub recorded: usize,
 }
 
+/// What the browser's own payment confirmation shows and signs (`APR-069`,
+/// `APR-077`). Every field is the Token Service's: it is derived from the
+/// ticket's canonical arguments and the route's instrument, never from the
+/// page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentWire {
+    /// The payee, as the browser's dialog names it (`payeeName`).
+    pub payee: String,
+    /// The amount in major units with two decimals, as the dialog shows it.
+    pub amount: String,
+    /// The ISO 4217 currency.
+    pub currency: String,
+    /// The operator's label of the funding instrument.
+    pub instrument: String,
+    /// The instrument icon the dialog fetches, on this origin.
+    pub instrument_icon: String,
+    /// The credentials the browser may use, base64url: the enrolled payment
+    /// credentials of the route's approvers.
+    pub credential_ids: Vec<String>,
+}
+
 /// Everything the signing page shows, and nothing it must not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +302,10 @@ pub struct PageModel {
     pub sanitized_chars: usize,
     /// Fields the sanitiser truncated.
     pub truncated_fields: usize,
+    /// The payment the browser's own confirmation shows and signs, when the
+    /// ticket requires it. Absent for every other ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment: Option<PaymentWire>,
 }
 
 /// How the preview is bound into `H` (`APR-050`).
@@ -489,6 +528,40 @@ pub struct TicketIntake {
     pub exclusions: ExclusionsWire,
 }
 
+/// The payment route of a ticket that requires the browser's own confirmation
+/// (`APR-069`, `APR-077`, `THR-088`).
+///
+/// The desk builds a [`tatarus_approval::payment::PaymentRoute`] from this
+/// and the ticket's subject, so the payee and the amount come from the
+/// canonical arguments the approver signs for, and the instrument and the
+/// credentials from the authenticated intake caller. A page can change none
+/// of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentIntake {
+    /// The operator's label of the funding instrument, as the browser's
+    /// dialog shows it: 1 to 48 printable ASCII characters.
+    pub instrument: String,
+    /// The enrolled payment credentials that may confirm, base64url: 1 to 64.
+    pub credential_ids: Vec<String>,
+}
+
+/// A ticket that requires the browser's own payment confirmation on every
+/// assertion. The library binds the ceremony at registration
+/// (`Ticket::register_payment`), so such a ticket never accepts a plain
+/// assertion: a browser without Secure Payment Confirmation is refused with
+/// `payment_confirmation_required`, and a route that must work in such a
+/// browser is registered as an ordinary [`TicketIntake`] instead, whose page
+/// shows the payee and the amount itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentTicketIntake {
+    /// The ticket.
+    pub ticket: TicketIntake,
+    /// The payment route.
+    pub payment: PaymentIntake,
+}
+
 /// The independent notice (`APR-025`, `APR-065`): what the Token Service sends
 /// each approver through a channel this service does not control.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,6 +649,10 @@ pub struct TicketStatus {
     pub approvals: Vec<ApprovalWire>,
     /// Wrong entry codes so far.
     pub wrong_code_attempts: u8,
+    /// Whether the ticket requires the browser's own payment confirmation,
+    /// so that every approval recorded on it was confirmed that way.
+    #[serde(default)]
+    pub spc_used: bool,
 }
 
 /// An error document: a short code, never a message with internals.

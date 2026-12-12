@@ -8,6 +8,13 @@
 //! head, the body, the request and the life of the connection. Every response
 //! carries the headers that keep the page from being framed, cached or scripted
 //! by anyone but itself.
+//!
+//! The listener serves two pages: the signing page under `/t/{ticket}` with
+//! its challenge and assertion routes, and, when an [`EnrolmentDesk`] is
+//! attached, the enrolment page under `/enrol/{session}` with its challenge
+//! and attestation routes (`APR-017`). Both state-changing route sets apply
+//! the same same-origin rule. The instrument icon the browser's payment dialog
+//! fetches is served at [`SPC_INSTRUMENT_ICON_PATH`].
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -40,7 +47,13 @@ use tokio::sync::Semaphore;
 
 use crate::desk::TicketDesk;
 use crate::desk_api::{error, json};
-use crate::page::{content_security_policy, render_not_found, render_page};
+use crate::enrol::{AttestationSubmission, EnrolmentDesk, is_session_token};
+use crate::enrol_api::enrol_result;
+use crate::local::SPC_INSTRUMENT_ICON_PATH;
+use crate::page::{
+    SPC_INSTRUMENT_ICON, content_security_policy, render_enrol_not_found, render_enrol_page,
+    render_not_found, render_page,
+};
 use crate::wire::{AssertionSubmission, ChallengeRequest};
 
 /// The most certificates a chain may hold.
@@ -169,6 +182,7 @@ pub struct OriginReport {
 pub struct OriginApp {
     desk: Arc<dyn TicketDesk>,
     rp: RelyingParty,
+    enrolment: Option<Arc<EnrolmentDesk>>,
     max_body_bytes: usize,
     csp: HeaderValue,
 }
@@ -204,9 +218,18 @@ impl OriginApp {
         Ok(Self {
             desk,
             rp,
+            enrolment: None,
             max_body_bytes: limits.max_body_bytes,
             csp,
         })
+    }
+
+    /// Serves the enrolment page and its ceremony for `enrolment` too
+    /// (`APR-017`).
+    #[must_use]
+    pub fn with_enrolment(mut self, enrolment: Arc<EnrolmentDesk>) -> Self {
+        self.enrolment = Some(enrolment);
+        self
     }
 
     /// Answers one request from a browser.
@@ -280,13 +303,68 @@ impl OriginApp {
                     }
                 }
             }
+            (Method::GET, [icon]) if format!("/{icon}") == SPC_INSTRUMENT_ICON_PATH => {
+                let mut response =
+                    Response::new(Full::new(Bytes::from_static(SPC_INSTRUMENT_ICON)));
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));
+                response
+            }
+            (Method::GET, ["enrol", session]) => match self.enrolment_session(session) {
+                Ok((enrolment, session)) => match enrolment.page(session) {
+                    Ok(model) => html(StatusCode::OK, render_enrol_page(&model)),
+                    Err(_) => html(StatusCode::NOT_FOUND, render_enrol_not_found()),
+                },
+                Err(_) => html(StatusCode::NOT_FOUND, render_enrol_not_found()),
+            },
+            (Method::POST, ["enrol", session, "challenge"]) => {
+                if let Err(refused) = self.same_origin(&parts.headers) {
+                    return self.finish(refused);
+                }
+                let (enrolment, session) = match self.enrolment_session(session) {
+                    Ok(found) => found,
+                    Err(refused) => return self.finish(refused),
+                };
+                enrol_result(enrolment.challenge(session), StatusCode::CREATED)
+            }
+            (Method::POST, ["enrol", session, "attestation"]) => {
+                if let Err(refused) = self.same_origin(&parts.headers) {
+                    return self.finish(refused);
+                }
+                let (enrolment, session) = match self.enrolment_session(session) {
+                    Ok(found) => found,
+                    Err(refused) => return self.finish(refused),
+                };
+                let submission: AttestationSubmission = match self.read_json(body).await {
+                    Ok(submission) => submission,
+                    Err(refused) => return self.finish(refused),
+                };
+                enrol_result(enrolment.attest(session, submission), StatusCode::OK)
+            }
             (Method::GET | Method::POST, _) => error(StatusCode::NOT_FOUND, "no_such_route"),
             _ => error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
         };
         self.finish(response)
     }
 
-    /// Require one exact Origin for both POST routes. Fetch metadata can
+    /// The enrolment desk and a well-formed session token, or the refusal:
+    /// `no_such_route` when no desk is attached, `unknown_session` when the
+    /// token is not one this desk could have issued.
+    fn enrolment_session<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> Result<(&'a EnrolmentDesk, &'a str), Response<Full<Bytes>>> {
+        let Some(enrolment) = &self.enrolment else {
+            return Err(error(StatusCode::NOT_FOUND, "no_such_route"));
+        };
+        if !is_session_token(session) {
+            return Err(error(StatusCode::NOT_FOUND, "unknown_session"));
+        }
+        Ok((enrolment.as_ref(), session))
+    }
+
+    /// Require one exact Origin for every POST route. Fetch metadata can
     /// contradict a request but cannot establish its origin by itself.
     fn same_origin(&self, headers: &http::HeaderMap) -> Result<(), Response<Full<Bytes>>> {
         let mut origins = headers.get_all(ORIGIN).iter();
@@ -341,7 +419,9 @@ impl OriginApp {
         );
         headers.insert(
             PERMISSIONS_POLICY,
-            HeaderValue::from_static("publickey-credentials-get=(self)"),
+            HeaderValue::from_static(
+                "publickey-credentials-get=(self), publickey-credentials-create=(self), payment=(self)",
+            ),
         );
         response
     }

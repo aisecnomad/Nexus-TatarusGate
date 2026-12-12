@@ -128,6 +128,8 @@ def compare(baseline, candidate, upstream_revision, candidate_revision):
     validate(candidate, candidate_revision)
     require(all(baseline[name] == candidate[name] for name in ("rig", "workload", "duration_ms")),
             "upstream and fork measurements must use the same rig, workload and sampling interval")
+    require(baseline["configuration_sha256"] == candidate["configuration_sha256"],
+            "upstream and fork must use the same configuration")
     upstream = percentiles(baseline["latencies_ns"])
     fork = percentiles(candidate["latencies_ns"])
     within_upstream_budget = 100 * fork["p99_ns"] <= 115 * upstream["p99_ns"]

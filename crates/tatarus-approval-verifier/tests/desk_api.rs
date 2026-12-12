@@ -209,6 +209,7 @@ async fn the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_throug
                 client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
                 signature: tatarus_crypto::b64url_encode(&built.signature_der),
                 entry_code: Some(receipt.notice.code.clone()),
+                spc_used: false,
             },
         )
         .await

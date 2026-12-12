@@ -1,0 +1,24 @@
+[package]
+name = "tatarus-approval-drill"
+description = "Approver drills for Nexus TatarusGate: synthetic approval tickets minted for a test identity against a sink backend and void by construction, the two drill kinds, and per-group false-accept accounting with sample sizes and confidence intervals."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-approval = { path = "../tatarus-approval", version = "0.1.0" }
+tatarus-approval-verifier = { path = "../tatarus-approval-verifier", version = "0.1.0" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

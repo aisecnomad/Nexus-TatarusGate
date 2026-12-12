@@ -7,9 +7,15 @@
 //! what that deviates from). `desk` runs the desk alone behind its mutual-TLS
 //! API, for a Token Service host.
 //!
+//! `serve` also runs the enrolment desk when `--idp-bridge-key` names the key
+//! that signs enrolment grants (`APR-017`): the enrolment page is served on the
+//! origin, and `--enrolment-caller` identities open sessions through the desk
+//! API on `--desk-listen`, with or without a local ticket desk.
+//!
 //! The workload identity is re-read every [`IDENTITY_RELOAD_INTERVAL`] and on
-//! `SIGHUP`, which also reloads the Registry in a local desk. A reload that
-//! fails keeps what is in use and says so on stderr.
+//! `SIGHUP`, which also reloads the Registry in a local desk and in the
+//! enrolment desk. A reload that fails keeps what is in use and says so on
+//! stderr.
 
 #![expect(
     clippy::print_stderr,
@@ -27,13 +33,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use rustls::pki_types::SubjectPublicKeyInfoDer;
+use rustls::pki_types::pem::PemObject;
 use tatarus_approval::RelyingParty;
 use tatarus_approval_verifier::{
-    DeskApi, DeskLimits, LocalDesk, Notifier, OriginApp, OriginLimits, OriginTls,
-    RedactedLogNotifier, RemoteDesk, TicketDesk, WebhookNotifier, serve_origin,
+    DeskApi, DeskLimits, EnrolmentApi, EnrolmentDesk, EnrolmentLimits, LocalDesk, Notifier,
+    OriginApp, OriginLimits, OriginTls, RedactedLogNotifier, RemoteDesk, TicketDesk,
+    WebhookNotifier, serve_origin,
 };
 use tatarus_core::{Clock, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
-use tatarus_crypto::Secret;
+use tatarus_crypto::{PublicKey, Secret};
 use tatarus_net::{
     Address, Client, Destination, ExpectedServer, IdentityPaths, IdentitySource, ServerLimits,
     ServerTlsPolicy, serve, server_config,
@@ -100,8 +109,9 @@ struct LocalDeskArgs {
     /// readable by this user alone.
     #[arg(long, requires = "registry")]
     code_master_secret: Option<PathBuf>,
-    /// The address to serve the desk API on, for intake and ceremony callers.
-    #[arg(long, requires = "registry")]
+    /// The address to serve the desk API on, for intake, ceremony and
+    /// enrolment callers.
+    #[arg(long)]
     desk_listen: Option<SocketAddr>,
     /// A SPIFFE ID that may register tickets. Repeatable.
     #[arg(long)]
@@ -156,6 +166,92 @@ struct ServeArgs {
     /// How many connections one remote address may hold.
     #[arg(long, default_value_t = 32)]
     max_connections_per_address: usize,
+    /// The public key that signs enrolment grants: a PEM `PUBLIC KEY` or a
+    /// JWK. Starts the enrolment desk; needs `--desk-listen`.
+    #[arg(long, requires = "desk_listen")]
+    idp_bridge_key: Option<PathBuf>,
+    /// A SPIFFE ID that may open enrolment sessions with a signed grant.
+    /// Repeatable.
+    #[arg(long)]
+    enrolment_caller: Vec<String>,
+    /// How many enrolment sessions are held at once.
+    #[arg(long, default_value_t = 256)]
+    max_enrolment_sessions: usize,
+}
+
+/// The enrolment desk and its API (`APR-017`).
+struct Enrolment {
+    desk: Arc<EnrolmentDesk>,
+    api: Arc<EnrolmentApi>,
+}
+
+/// Reads the IdP-bridge public key: PEM `PUBLIC KEY` (SubjectPublicKeyInfo)
+/// or a JWK document.
+fn read_public_key(path: &Path) -> Result<PublicKey> {
+    let bytes = read_bounded(path)?;
+    if bytes.starts_with(b"-----BEGIN") {
+        let spki = SubjectPublicKeyInfoDer::from_pem_slice(&bytes).map_err(|error| {
+            anyhow::anyhow!("{}: not a PEM PUBLIC KEY: {error}", path.display())
+        })?;
+        return PublicKey::from_spki_der(&spki)
+            .with_context(|| format!("{}: unsupported public key", path.display()));
+    }
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("{}: neither PEM PUBLIC KEY nor JWK", path.display()))
+}
+
+/// The enrolment desk, when `--idp-bridge-key` is given. `registry` is the
+/// local desk's Registry, loaded again for this desk, so that a re-enrolment
+/// can name the credentials it replaces; without one the document says the
+/// Registry was not checked.
+fn enrolment_desk(
+    args: &ServeArgs,
+    rp: &RelyingParty,
+    clock: &Arc<dyn Clock>,
+    registry: Option<Registry>,
+) -> Result<Option<Enrolment>> {
+    let Some(key_path) = &args.idp_bridge_key else {
+        ensure!(
+            args.enrolment_caller.is_empty(),
+            "--enrolment-caller needs --idp-bridge-key"
+        );
+        return Ok(None);
+    };
+    let bridge_key = read_public_key(key_path).context("--idp-bridge-key")?;
+    let mut desk = EnrolmentDesk::new(
+        rp.clone(),
+        bridge_key,
+        clock.clone(),
+        EnrolmentLimits {
+            max_open_sessions: args.max_enrolment_sessions,
+            ..EnrolmentLimits::default()
+        },
+    );
+    match registry {
+        Some(registry) => desk = desk.with_registry(registry),
+        None => eprintln!(
+            "tatarus-approval-verifier: enrolment runs without a Registry; a re-enrolment cannot report the credentials it replaces"
+        ),
+    }
+    let callers = spiffe_set(&args.enrolment_caller, "--enrolment-caller")?;
+    if callers.is_empty() {
+        eprintln!(
+            "tatarus-approval-verifier: no --enrolment-caller; nobody can open an enrolment session"
+        );
+    }
+    let desk = Arc::new(desk);
+    Ok(Some(Enrolment {
+        api: Arc::new(EnrolmentApi::new(desk.clone(), callers)),
+        desk,
+    }))
+}
+
+/// What the desk API listener serves: the ticket desk's API, which carries
+/// the enrolment routes when attached, or the enrolment API alone.
+#[derive(Clone)]
+enum Api {
+    Desk(Arc<DeskApi>),
+    Enrolment(Arc<EnrolmentApi>),
 }
 
 #[derive(clap::Args)]
@@ -313,7 +409,7 @@ async fn serve_desk_api(
     listen: SocketAddr,
     identity: Arc<IdentitySource>,
     trust_domain: TrustDomain,
-    api: Arc<DeskApi>,
+    api: Api,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     let tls = server_config(
@@ -330,7 +426,12 @@ async fn serve_desk_api(
     eprintln!("tatarus-approval-verifier: desk API on {listen}");
     let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
         let api = api.clone();
-        async move { api.handle(request, &peer).await }
+        async move {
+            match api {
+                Api::Desk(api) => api.handle(request, &peer).await,
+                Api::Enrolment(api) => api.handle(request, &peer).await,
+            }
+        }
     };
     let report = serve(listener, tls, ServerLimits::default(), handler, shutdown).await;
     eprintln!(
@@ -373,13 +474,34 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             eprintln!(
                 "tatarus-approval-verifier: the desk runs in this process; this deviates from APR-007 and APR-009, see the crate documentation"
             );
-            let parts = local_desk(&args.local, rp, &identity, &clock)?;
+            let parts = local_desk(&args.local, rp.clone(), &identity, &clock)?;
             let desk = parts.desk.clone();
             local = Some(parts);
             desk
         }
     };
-    let app = Arc::new(OriginApp::new(desk, &args.origin, &limits).map_err(anyhow::Error::msg)?);
+    // The enrolment desk takes its own copy of the local desk's Registry;
+    // the two are reloaded together.
+    let enrolment_registry = match &local {
+        Some(parts) => Some(parts.files.load(clock.now())?),
+        None => None,
+    };
+    let enrolment = enrolment_desk(&args, &rp, &clock, enrolment_registry)?;
+    let mut app = OriginApp::new(desk, &args.origin, &limits).map_err(anyhow::Error::msg)?;
+    if let Some(enrolment) = &enrolment {
+        app = app.with_enrolment(enrolment.desk.clone());
+        if let Some(parts) = &local {
+            ensure!(
+                parts.api.attach_enrolment(enrolment.api.clone()),
+                "the desk API already serves an enrolment API"
+            );
+        }
+        eprintln!(
+            "tatarus-approval-verifier: enrolment page under {}/enrol/",
+            args.origin
+        );
+    }
+    let app = Arc::new(app);
 
     let listener = TcpListener::bind(args.listen)
         .await
@@ -390,14 +512,19 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     );
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let desk_api = match (&local, args.local.desk_listen) {
-        (Some(parts), Some(listen)) => {
+    let api = match (&local, &enrolment) {
+        (Some(parts), _) => Some(Api::Desk(parts.api.clone())),
+        (None, Some(enrolment)) => Some(Api::Enrolment(enrolment.api.clone())),
+        (None, None) => None,
+    };
+    let desk_api = match (api, args.local.desk_listen) {
+        (Some(api), Some(listen)) => {
             let mut stop = stop_rx.clone();
             Some(tokio::spawn(serve_desk_api(
                 listen,
                 identity.clone(),
                 trust_domain,
-                parts.api.clone(),
+                api,
                 async move {
                     drop(stop.wait_for(|stopped| *stopped).await);
                 },
@@ -410,6 +537,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         local
             .as_ref()
             .map(|parts| (parts.desk.clone(), &parts.files)),
+        enrolment.as_ref().map(|enrolment| enrolment.desk.clone()),
         clock.clone(),
     );
     let mut stop = stop_rx.clone();
@@ -445,20 +573,23 @@ async fn run_desk(args: DeskArgs) -> Result<()> {
     let reloads = reload_task(
         identity.clone(),
         Some((parts.desk.clone(), &parts.files)),
+        None,
         clock.clone(),
     );
     tokio::select! {
-        served = serve_desk_api(listen, identity.clone(), trust_domain, parts.api.clone(), terminate()) => served?,
+        served = serve_desk_api(listen, identity.clone(), trust_domain, Api::Desk(parts.api.clone()), terminate()) => served?,
         () = reloads => bail!("the reload task ended"),
     }
     identity_reloader.abort();
     Ok(())
 }
 
-/// Reloads the identity, and the Registry of a local desk, on `SIGHUP`.
+/// Reloads the identity, and the Registry of a local desk and of the
+/// enrolment desk, on `SIGHUP`.
 async fn reload_task(
     identity: Arc<IdentitySource>,
     local: Option<(Arc<LocalDesk>, &RegistryFiles)>,
+    enrolment: Option<Arc<EnrolmentDesk>>,
     clock: Arc<dyn Clock>,
 ) {
     let mut hangup = match signal(SignalKind::hangup()) {
@@ -485,6 +616,16 @@ async fn reload_task(
                 Err(error) => eprintln!(
                     "tatarus-approval-verifier: registry not reloaded, the loaded registry stays in use: {error:#}"
                 ),
+            }
+            // The Registry is not shared between the two desks, so the
+            // enrolment desk loads its own copy of the same files.
+            if let Some(enrolment) = &enrolment {
+                match files.load(clock.now()) {
+                    Ok(registry) => enrolment.replace_registry(registry),
+                    Err(error) => eprintln!(
+                        "tatarus-approval-verifier: enrolment registry not reloaded: {error:#}"
+                    ),
+                }
             }
         }
     }

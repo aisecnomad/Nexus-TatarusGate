@@ -48,9 +48,60 @@
 //! Nothing here is an approval until `tatarus_approval` says so: every refusal
 //! from the library is passed through as a refusal, every transport failure is
 //! `503`, and no error path ever reports a ticket as approved.
+//!
+//! # Enrolment
+//!
+//! Authenticators are enrolled at this origin, after a phishing-resistant
+//! sign-in at the identity provider (`APR-017`). The sign-in is outside this
+//! crate: the deployment's IdP bridge attests it by signing an
+//! [`EnrolmentGrant`] (person, origin, a short validity, a nonce) with the one
+//! key the Verifier pins (`--idp-bridge-key`), and an allowlisted enrolment
+//! caller presents the grant over the desk API. The [`EnrolmentDesk`] opens a
+//! bounded, single-use session, serves the enrolment page under
+//! `/enrol/{session}`, issues the registration challenge and verifies the
+//! attestation: `webauthn.create` at this exact origin, this relying party's
+//! ID hash, user presence and verification, a device-bound (not
+//! backup-eligible) credential of 16 to 1023 bytes with an ES256 key, and an
+//! attestation format of `none` or packed self-attestation. The result is an
+//! [`ApproverEnrolment`]: the approver record exactly as the Registry file
+//! carries it, with the credentials the person already holds that a
+//! re-enrolment replaces (`KEY-086`), and its SHA-256. The Verifier never
+//! writes the Registry: two administrators sign the record into the next
+//! Registry file out of band (`APR-018`, `KEY-085`), and until they do the
+//! new key approves nothing. The Verifier holds the public key only
+//! (`KEY-084`).
+//!
+//! # Payments
+//!
+//! A payment ticket ([`PaymentTicketIntake`], `POST /v1/payment-tickets`) is
+//! registered through [`tatarus_approval::Ticket::register_payment`], which
+//! binds the browser's own confirmation into the ticket. Its signing page
+//! carries the payee, the amount and the instrument ([`PaymentWire`]), and
+//! its script asks the browser for Secure Payment Confirmation through the
+//! Payment Request API, so the payee and the amount are shown by the browser
+//! and signed into the client data (`APR-069`, `APR-077`, `THR-088`); the
+//! desk verifies the assertion with the library's payment verifier, which
+//! demands client data of type `payment.get` carrying exactly the ticket's
+//! payment fields, and records `spc_used`. If the browser cannot offer
+//! confirmation, the page stops. A plain assertion sent to the desk for a
+//! payment ticket still receives `403 payment_confirmation_required`.
+//! The intake caller selects a payment route per ticket and must supply
+//! previously provisioned payment credentials. The ordinary enrolment page
+//! does not request the WebAuthn payment extension.
+//!
+//! # Out of scope
+//!
+//! The IdP sign-in and the bridge that signs grants after it; the second
+//! administrator's signing of the Registry, and the tooling that drops a
+//! replaced credential from the file; evaluation of authenticator attestation
+//! certificate chains; and a per-browser fallback from the browser's payment
+//! confirmation to the plain ceremony on one ticket, which the library's
+//! no-downgrade rule forbids.
 
 pub mod desk;
 pub mod desk_api;
+pub mod enrol;
+pub mod enrol_api;
 pub mod local;
 pub mod notify;
 pub mod origin;
@@ -60,11 +111,18 @@ pub mod wire;
 
 pub use desk::{BoxFuture, DeskError, TicketDesk};
 pub use desk_api::DeskApi;
-pub use local::{DeskLimits, IntakeError, LocalDesk};
+pub use enrol::{
+    ApproverEnrolment, AttestationError, AttestationOutcome, AttestationSubmission,
+    ENROLMENT_GRANT_PAYLOAD_TYPE, EnrolError, EnrolmentDesk, EnrolmentGrant, EnrolmentLimits,
+    EnrolmentOpened, EnrolmentState, EnrolmentStatus, RegistrationChallenge,
+};
+pub use enrol_api::EnrolmentApi;
+pub use local::{DeskLimits, IntakeError, LocalDesk, SPC_INSTRUMENT_ICON_PATH};
 pub use notify::{Notice, Notifier, NotifyError, RedactedLogNotifier, WebhookNotifier};
 pub use origin::{OriginApp, OriginLimits, OriginReport, OriginTls, OriginTlsError, serve_origin};
 pub use remote::RemoteDesk;
 pub use wire::{
     AssertionOutcome, AssertionSubmission, Decision, IntakeReceipt, IssuedChallenge, OutcomeKind,
-    PageModel, StateWire, TicketIntake, TicketStatus,
+    PageModel, PaymentIntake, PaymentTicketIntake, PaymentWire, StateWire, TicketIntake,
+    TicketStatus,
 };

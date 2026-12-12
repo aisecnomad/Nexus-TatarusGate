@@ -2,13 +2,16 @@
 //! and the ceremony for the Verifier's page.
 //!
 //! Who may do what is decided by SPIFFE ID, which the handshake proved:
-//! intake callers may register tickets and read their state; ceremony callers
-//! may read a page model, ask for a challenge and submit an assertion. Nobody
-//! else gets past `403`, and the two sets are configured apart so that the
-//! page's identity can never register a ticket (`APR-012`).
+//! intake callers may register tickets, plain or payment
+//! (`POST /v1/payment-tickets`, `APR-077`), and read their state; ceremony
+//! callers may read a page model, ask for a challenge and submit an assertion.
+//! Nobody else gets past `403`, and the two sets are configured apart so that
+//! the page's identity can never register a ticket (`APR-012`). When an
+//! [`EnrolmentApi`] is attached, its routes under `/v1/enrolments` are served
+//! here too, for its own allowlist of callers (`APR-017`).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -20,9 +23,12 @@ use tatarus_core::{RuleId, SpiffeId, TicketId};
 use tatarus_net::{PeerIdentity, json_response, read_limited, strip_untrusted_headers};
 
 use crate::desk::{DeskError, TicketDesk};
-use crate::local::{IntakeError, LocalDesk};
+use crate::enrol_api::EnrolmentApi;
+use crate::local::{IntakeError, LocalDesk, PendingIntake};
 use crate::notify::Notifier;
-use crate::wire::{AssertionSubmission, ChallengeRequest, ErrorWire, TicketIntake};
+use crate::wire::{
+    AssertionSubmission, ChallengeRequest, ErrorWire, PaymentTicketIntake, TicketIntake,
+};
 
 /// The largest intake document: 64 arguments of a few kilobytes each.
 const MAX_INTAKE_BYTES: usize = 256 * 1024;
@@ -35,6 +41,9 @@ pub struct DeskApi {
     notifier: Arc<dyn Notifier>,
     intake_callers: BTreeSet<SpiffeId>,
     ceremony_callers: BTreeSet<SpiffeId>,
+    /// The enrolment routes, attached once at start-up when the Verifier
+    /// enrols authenticators.
+    enrolment: OnceLock<Arc<EnrolmentApi>>,
 }
 
 impl std::fmt::Debug for DeskApi {
@@ -42,6 +51,7 @@ impl std::fmt::Debug for DeskApi {
         f.debug_struct("DeskApi")
             .field("intake_callers", &self.intake_callers)
             .field("ceremony_callers", &self.ceremony_callers)
+            .field("enrolment", &self.enrolment.get())
             .finish_non_exhaustive()
     }
 }
@@ -62,6 +72,7 @@ impl DeskApi {
             notifier,
             intake_callers,
             ceremony_callers,
+            enrolment: OnceLock::new(),
         }
     }
 
@@ -69,6 +80,19 @@ impl DeskApi {
     #[must_use]
     pub fn desk(&self) -> &Arc<LocalDesk> {
         &self.desk
+    }
+
+    /// Serves `enrolment`'s routes under `/v1/enrolments` too (`APR-017`).
+    /// An API takes one enrolment API; a second call changes nothing and
+    /// returns `false`.
+    pub fn attach_enrolment(&self, enrolment: Arc<EnrolmentApi>) -> bool {
+        self.enrolment.set(enrolment).is_ok()
+    }
+
+    /// The enrolment API attached to this one, when there is one.
+    #[must_use]
+    pub fn enrolment(&self) -> Option<&Arc<EnrolmentApi>> {
+        self.enrolment.get()
     }
 
     /// Answers one request from `peer`.
@@ -152,6 +176,26 @@ impl DeskApi {
                     };
                 desk_result(self.desk.submit(&ticket, submission).await, StatusCode::OK)
             }
+            (Method::POST, ["v1", "payment-tickets"]) => {
+                if !self.intake_callers.contains(caller) {
+                    return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+                }
+                let intake: PaymentTicketIntake = match read_json(body, MAX_INTAKE_BYTES).await {
+                    Ok(intake) => intake,
+                    Err(response) => return response,
+                };
+                self.intake_payment(intake).await
+            }
+            (Method::POST, ["v1", "enrolments"]) | (Method::GET, ["v1", "enrolments", _]) => {
+                match self.enrolment.get() {
+                    Some(enrolment) => {
+                        enrolment
+                            .route(&parts.method, &segments, body, caller)
+                            .await
+                    }
+                    None => error(StatusCode::NOT_FOUND, "no_such_route"),
+                }
+            }
             _ => error(StatusCode::NOT_FOUND, "no_such_route"),
         }
     }
@@ -164,6 +208,24 @@ impl DeskApi {
                 return error(refusal.status(), refusal.code());
             }
         };
+        self.notify_then_publish(pending).await
+    }
+
+    /// Takes in a payment ticket as [`DeskApi::intake`] takes in a plain one:
+    /// the notice goes out first, and a ticket nobody was told about is never
+    /// published.
+    async fn intake_payment(&self, intake: PaymentTicketIntake) -> Response<Full<Bytes>> {
+        let pending = match self.desk.prepare_payment(intake.ticket, intake.payment) {
+            Ok(pending) => pending,
+            Err(refusal) => {
+                tracing::info!(code = refusal.code(), %refusal, "payment ticket not taken in");
+                return error(refusal.status(), refusal.code());
+            }
+        };
+        self.notify_then_publish(pending).await
+    }
+
+    async fn notify_then_publish(&self, pending: PendingIntake<'_>) -> Response<Full<Bytes>> {
         if let Err(failure) = self.notifier.notify(&pending.notices).await {
             tracing::warn!(%failure, "notice not delivered, ticket discarded");
             return error(StatusCode::SERVICE_UNAVAILABLE, "notice_failed");

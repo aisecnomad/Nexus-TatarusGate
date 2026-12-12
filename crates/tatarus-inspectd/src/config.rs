@@ -1,0 +1,509 @@
+//! The configuration file: one JSON document, strict.
+//!
+//! A member the process does not know is an error, so a misspelt setting
+//! cannot be ignored. [`Config::load`] reads and parses; [`Config::check`]
+//! verifies everything that needs no network: the pins, the model families,
+//! the shares, the callers against the tenants and the trust domains, and the
+//! identity files, which must load and whose private key must be readable by
+//! its owner alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::num::NonZeroU16;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use tatarus_core::{Namespace, SpiffeId, TrustDomain};
+use tatarus_inference::ModelPin;
+use tatarus_inspection::admission::Unavailable;
+use tatarus_inspection::{
+    DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_MAX_WINDOWS, DEFAULT_WINDOW_BYTES, DetectorPin,
+    FastPathError, RouterError, verify_distinct_model_family,
+};
+use tatarus_net::{
+    Address, AddressError, Destination, ExpectedServer, IdentityError, IdentityPaths, ServerLimits,
+    ServerTlsPolicy, WorkloadIdentity,
+};
+use thiserror::Error;
+
+use crate::deep_path::{
+    AdmissionShares, DEFAULT_HOLD_CONTINUATION, DEFAULT_UPSTREAM_MARGIN, DeepPathConfig,
+    TenantShare, check_upstream_model,
+};
+use crate::fast_path::FastPathLimits;
+use crate::server::BodyLimits;
+
+/// The largest configuration file.
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
+
+/// Why the configuration cannot be used.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// A file could not be read.
+    #[error("cannot read {path}")]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The configuration file is over the bound.
+    #[error("{path} is larger than {max} bytes")]
+    TooLarge {
+        /// The file.
+        path: PathBuf,
+        /// The bound.
+        max: usize,
+    },
+    /// The configuration is not the schema.
+    #[error("the configuration is not the schema: {0}")]
+    Parse(String),
+    /// A member has a value the service cannot serve.
+    #[error("{0}")]
+    Invalid(String),
+    /// The private key is readable by others.
+    #[error("{path} is readable by group or others; make it mode 0600")]
+    PrivateKeyMode {
+        /// The key file.
+        path: PathBuf,
+    },
+    /// The identity files do not load.
+    #[error("workload identity")]
+    Identity(#[source] IdentityError),
+    /// The detector pin is not a valid pin.
+    #[error("detector_pin")]
+    DetectorPin(#[source] FastPathError),
+    /// A model family is not distinct from the proposer's, or unknown.
+    #[error("{which} model family")]
+    Family {
+        /// Which pin.
+        which: &'static str,
+        /// The cause.
+        #[source]
+        source: RouterError,
+    },
+    /// The shares cannot be served.
+    #[error("admission")]
+    Admission(#[source] Unavailable),
+    /// The upstream address is not usable.
+    #[error("upstream_auditor address")]
+    Address(#[source] AddressError),
+}
+
+/// The configuration file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The address to listen on.
+    pub listen: SocketAddr,
+    /// This workload's identity files.
+    pub identity: IdentityFiles,
+    /// The trust domains callers may be in. Never empty.
+    pub allowed_trust_domains: BTreeSet<TrustDomain>,
+    /// Whether a caller's certificate must carry a pod instance.
+    #[serde(default)]
+    pub require_pod_uid: bool,
+    /// The SPIFFE IDs that may post to `/v1/classify`.
+    #[serde(default)]
+    pub classify_callers: BTreeSet<SpiffeId>,
+    /// The SPIFFE IDs that may post to `/v1/audit`, each with the tenant
+    /// whose share it is admitted under.
+    #[serde(default)]
+    pub audit_callers: BTreeMap<SpiffeId, Namespace>,
+    /// The detector bundle the fast path serves.
+    pub detector_pin: DetectorPinConfig,
+    /// The model pin the deep path answers under.
+    pub model_pin: ModelPin,
+    /// The model family of the agents whose actions are audited.
+    pub proposer_family: String,
+    /// The upstream auditor model, when the deep path is model-backed.
+    #[serde(default)]
+    pub upstream_auditor: Option<UpstreamConfig>,
+    /// Admission capacity and the tenants' shares.
+    pub admission: AdmissionConfig,
+    /// Bounds. Every member has a default.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// PEM files that a sidecar rotates.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityFiles {
+    /// The certificate chain, leaf first.
+    pub certificate_chain: PathBuf,
+    /// The private key. Must be mode 0600 or 0400.
+    pub private_key: PathBuf,
+    /// The trust bundle peers are verified against.
+    pub trust_bundle: PathBuf,
+}
+
+/// The served detector pin, as the client configures its own.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectorPinConfig {
+    /// The detector bundle's name.
+    pub model_id: String,
+    /// Its version.
+    pub version: String,
+    /// The normaliser or tokenizer version.
+    pub tokenizer_id: String,
+    /// Scores at or above this and below the block threshold are uncertain.
+    pub uncertain_low_bps: u16,
+    /// Scores at or above this block.
+    pub block_threshold_bps: u16,
+}
+
+/// Where the upstream auditor is and what it must prove.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    /// Its host.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+    /// The SPIFFE ID it must prove.
+    pub spiffe_id: SpiffeId,
+    /// The pin it must echo. Only its model identifier may differ from `model_pin`.
+    pub pin: ModelPin,
+}
+
+/// Admission capacity and shares.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionConfig {
+    /// Workers per pool.
+    pub workers: NonZeroU16,
+    /// A conservative estimate of one audit end to end, in milliseconds. The
+    /// queue sheds an inline request that would finish after its deadline
+    /// at this rate, so it must be well under the callers' inline deadline.
+    pub service_time_ms: u64,
+    /// Each tenant's share. Every audit caller's tenant must be here.
+    pub tenants: BTreeMap<Namespace, ShareConfig>,
+}
+
+/// One tenant's share.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareConfig {
+    /// Concurrent audits guaranteed when the tenant has work ready.
+    pub reserved: NonZeroU16,
+    /// Relative weight for surplus worker time.
+    pub weight: NonZeroU16,
+    /// Most outstanding audits, queued and running.
+    pub limit: NonZeroU16,
+}
+
+/// Bounds. Every member has a default.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// The largest classification request body.
+    pub max_classify_body_bytes: usize,
+    /// The largest audit request body.
+    pub max_audit_body_bytes: usize,
+    /// The most windows in one classification request.
+    pub max_windows: usize,
+    /// The longest window, in bytes.
+    pub max_window_bytes: usize,
+    /// The most verdicts the window cache retains.
+    pub cache_max_entries: usize,
+    /// The safety margin taken off the caller's deadline for the upstream.
+    pub upstream_margin_ms: u64,
+    /// How long a hold-mode audit may run past the caller's hold deadline.
+    pub hold_continuation_ms: u64,
+    /// How many connections are served at once.
+    pub max_connections: usize,
+    /// How many connections one caller may hold.
+    pub max_connections_per_peer: usize,
+    /// The listener's own deadline for a whole request.
+    pub request_timeout_ms: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        let body = BodyLimits::default();
+        let server = ServerLimits::default();
+        Self {
+            max_classify_body_bytes: body.max_classify_body_bytes,
+            max_audit_body_bytes: body.max_audit_body_bytes,
+            max_windows: DEFAULT_MAX_WINDOWS,
+            max_window_bytes: DEFAULT_WINDOW_BYTES,
+            cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
+            upstream_margin_ms: u64::try_from(DEFAULT_UPSTREAM_MARGIN.as_millis())
+                .unwrap_or(u64::MAX),
+            hold_continuation_ms: u64::try_from(DEFAULT_HOLD_CONTINUATION.as_millis())
+                .unwrap_or(u64::MAX),
+            max_connections: server.max_connections,
+            max_connections_per_peer: server.max_connections_per_peer,
+            request_timeout_ms: u64::try_from(server.request_timeout.as_millis())
+                .unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// The upstream auditor as the deep path reaches it.
+#[derive(Debug, Clone)]
+pub struct UpstreamTarget {
+    /// Where, and who must answer.
+    pub destination: Destination,
+    /// The pin it must echo.
+    pub pin: ModelPin,
+}
+
+/// A configuration whose every input that needs no network has been verified.
+#[derive(Debug)]
+pub struct Checked {
+    /// The address to listen on.
+    pub listen: SocketAddr,
+    /// The identity files.
+    pub identity: IdentityPaths,
+    /// This workload's own SPIFFE ID, from its certificate.
+    pub spiffe_id: SpiffeId,
+    /// Which callers the listener admits.
+    pub tls_policy: ServerTlsPolicy,
+    /// The classify callers.
+    pub classify_callers: BTreeSet<SpiffeId>,
+    /// The audit callers and their tenants.
+    pub audit_callers: BTreeMap<SpiffeId, Namespace>,
+    /// The served detector pin.
+    pub detector_pin: DetectorPin,
+    /// The fast path's bounds.
+    pub fast_path_limits: FastPathLimits,
+    /// The deep path.
+    pub deep_path: DeepPathConfig,
+    /// The upstream auditor, when configured.
+    pub upstream: Option<UpstreamTarget>,
+    /// The body bounds.
+    pub body_limits: BodyLimits,
+    /// The listener's bounds.
+    pub server_limits: ServerLimits,
+}
+
+impl Config {
+    /// Reads and parses the configuration at `path`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] when the file cannot be read, is over the
+    /// bound, or is not the schema.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let read = |source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut bytes = Vec::new();
+        File::open(path)
+            .map_err(read)?
+            .take(u64::try_from(MAX_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX))
+            .read_to_end(&mut bytes)
+            .map_err(read)?;
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge {
+                path: path.to_path_buf(),
+                max: MAX_CONFIG_BYTES,
+            });
+        }
+        tatarus_canon::parse_as::<Self>(
+            &bytes,
+            &tatarus_canon::Limits {
+                max_bytes: MAX_CONFIG_BYTES,
+                ..tatarus_canon::Limits::DEFAULT
+            },
+        )
+        .map_err(|error| ConfigError::Parse(error.to_string()))
+    }
+
+    /// Verifies everything that needs no network and loads the identity.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] naming the member that cannot be served.
+    pub fn check(self) -> Result<Checked, ConfigError> {
+        if self.allowed_trust_domains.is_empty() {
+            return Err(invalid(
+                "allowed_trust_domains must name at least one trust domain",
+            ));
+        }
+        for caller in self
+            .classify_callers
+            .iter()
+            .chain(self.audit_callers.keys())
+        {
+            if !self
+                .allowed_trust_domains
+                .iter()
+                .any(|domain| domain.as_str() == caller.trust_domain())
+            {
+                return Err(invalid(format!(
+                    "caller {caller} is outside allowed_trust_domains and could never connect"
+                )));
+            }
+        }
+        for (caller, tenant) in &self.audit_callers {
+            if !self.admission.tenants.contains_key(tenant) {
+                return Err(invalid(format!(
+                    "audit caller {caller} is mapped to tenant {} which has no share under admission.tenants",
+                    tenant.as_str()
+                )));
+            }
+        }
+        let detector_pin = DetectorPin::new(
+            self.detector_pin.model_id,
+            self.detector_pin.version,
+            self.detector_pin.tokenizer_id,
+            self.detector_pin.uncertain_low_bps,
+            self.detector_pin.block_threshold_bps,
+        )
+        .map_err(ConfigError::DetectorPin)?;
+        verify_distinct_model_family(&self.proposer_family, self.model_pin.model_family())
+            .map_err(|source| ConfigError::Family {
+                which: "model_pin",
+                source,
+            })?;
+        let upstream = match self.upstream_auditor {
+            None => None,
+            Some(upstream) => {
+                verify_distinct_model_family(&self.proposer_family, upstream.pin.model_family())
+                    .map_err(|source| ConfigError::Family {
+                        which: "upstream_auditor.pin",
+                        source,
+                    })?;
+                check_upstream_model(&self.model_pin, &upstream.pin)
+                    .map_err(|error| invalid(error.to_string()))?;
+                Some(UpstreamTarget {
+                    destination: Destination {
+                        address: Address::new(&upstream.host, upstream.port)
+                            .map_err(ConfigError::Address)?,
+                        expected: ExpectedServer::Exact(upstream.spiffe_id),
+                    },
+                    pin: upstream.pin,
+                })
+            }
+        };
+        if self.admission.service_time_ms == 0 {
+            return Err(invalid("admission.service_time_ms must be positive"));
+        }
+        let admission = AdmissionShares {
+            workers: self.admission.workers,
+            service_time: Duration::from_millis(self.admission.service_time_ms),
+            tenants: self
+                .admission
+                .tenants
+                .iter()
+                .map(|(tenant, share)| {
+                    (
+                        tenant.clone(),
+                        TenantShare {
+                            reserved: share.reserved,
+                            weight: share.weight,
+                            limit: share.limit,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        admission.validate().map_err(ConfigError::Admission)?;
+        let limits = self.limits;
+        if limits.max_windows == 0 || limits.max_window_bytes == 0 || limits.cache_max_entries == 0
+        {
+            return Err(invalid(
+                "limits.max_windows, max_window_bytes and cache_max_entries must be positive",
+            ));
+        }
+        if limits.max_connections == 0 || limits.max_connections_per_peer == 0 {
+            return Err(invalid(
+                "limits.max_connections and max_connections_per_peer must be positive",
+            ));
+        }
+        if limits.request_timeout_ms == 0 {
+            return Err(invalid("limits.request_timeout_ms must be positive"));
+        }
+
+        let identity = IdentityPaths {
+            certificate_chain: self.identity.certificate_chain,
+            private_key: self.identity.private_key,
+            trust_bundle: self.identity.trust_bundle,
+        };
+        check_private(&identity.private_key)?;
+        let workload = WorkloadIdentity::from_files(&identity).map_err(ConfigError::Identity)?;
+
+        Ok(Checked {
+            listen: self.listen,
+            spiffe_id: workload.spiffe_id().clone(),
+            identity,
+            tls_policy: ServerTlsPolicy {
+                allowed_trust_domains: self.allowed_trust_domains,
+                require_pod_uid: self.require_pod_uid,
+            },
+            classify_callers: self.classify_callers,
+            audit_callers: self.audit_callers,
+            detector_pin,
+            fast_path_limits: FastPathLimits {
+                max_windows: limits.max_windows,
+                max_window_bytes: limits.max_window_bytes,
+                cache_max_entries: limits.cache_max_entries,
+            },
+            deep_path: DeepPathConfig {
+                pin: self.model_pin,
+                proposer_family: self.proposer_family,
+                admission,
+                upstream_margin: Duration::from_millis(limits.upstream_margin_ms),
+                hold_continuation: Duration::from_millis(limits.hold_continuation_ms),
+            },
+            upstream,
+            body_limits: BodyLimits {
+                max_classify_body_bytes: limits.max_classify_body_bytes,
+                max_audit_body_bytes: limits.max_audit_body_bytes,
+            },
+            server_limits: ServerLimits {
+                max_connections: limits.max_connections,
+                max_connections_per_peer: limits.max_connections_per_peer,
+                request_timeout: Duration::from_millis(limits.request_timeout_ms),
+                ..ServerLimits::default()
+            },
+        })
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid(message.into())
+}
+
+/// A file that holds private material must be readable by its owner alone.
+fn check_private(path: &Path) -> Result<(), ConfigError> {
+    let metadata = std::fs::metadata(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.mode() & 0o077 != 0 {
+        return Err(ConfigError::PrivateKeyMode {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_limits_are_the_crates_defaults() {
+        let limits = LimitsConfig::default();
+        assert_eq!(limits.max_windows, DEFAULT_MAX_WINDOWS);
+        assert_eq!(limits.max_window_bytes, DEFAULT_WINDOW_BYTES);
+        assert_eq!(limits.upstream_margin_ms, 100);
+        assert_eq!(limits.hold_continuation_ms, 30_000);
+    }
+
+    #[test]
+    fn an_unknown_member_is_not_the_schema() {
+        let text = br#"{"listen": "127.0.0.1:1", "surprise": true}"#;
+        let error = tatarus_canon::parse_as::<Config>(text, &tatarus_canon::Limits::DEFAULT);
+        assert!(error.is_err());
+    }
+}
