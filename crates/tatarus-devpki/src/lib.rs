@@ -149,8 +149,10 @@ pub struct IssuedIdentity {
 }
 
 impl IssuedIdentity {
-    /// The certificate chain a TLS endpoint presents: the leaf alone, because
-    /// the development authority signs leaves directly.
+    /// The certificate chain a TLS endpoint presents: the leaf alone when the
+    /// development authority signs leaves directly, and the leaf followed by
+    /// the intermediate when it was made by [`DevCa::generate_with_intermediate`],
+    /// as a SPIRE server with an upstream authority issues an X.509-SVID.
     #[must_use]
     pub fn cert_chain_pem(&self) -> &str {
         &self.cert_chain_pem
@@ -190,9 +192,13 @@ impl fmt::Debug for IssuedIdentity {
 /// A development certificate authority for one trust domain.
 pub struct DevCa {
     trust_domain: TrustDomain,
+    /// The certificate that signs leaves: the root, or the intermediate below it.
     params: CertificateParams,
     key: KeyPair,
     bundle_pem: String,
+    /// The intermediate's certificate, PEM encoded, which follows the leaf in every chain this
+    /// authority issues. `None` when the root signs leaves itself.
+    intermediate_pem: Option<String>,
 }
 
 impl DevCa {
@@ -229,6 +235,55 @@ impl DevCa {
             params,
             key,
             bundle_pem,
+            intermediate_pem: None,
+        })
+    }
+
+    /// Creates an authority whose root signs one intermediate and whose
+    /// intermediate signs the leaves.
+    ///
+    /// The trust bundle ([`DevCa::bundle_pem`]) holds the root alone, and every
+    /// chain it issues is the leaf followed by the intermediate. That is the
+    /// shape of a SPIRE server that runs under an upstream authority: workloads
+    /// receive the intermediate with their SVID, and a verifier whose bundle is
+    /// the upstream root cannot build the chain from the leaf alone. It exists so
+    /// that a verifier can be tested on a leaf that arrives without its
+    /// intermediate.
+    ///
+    /// # Errors
+    /// Returns [`DevPkiError::Generation`] when a key cannot be generated or a
+    /// certificate cannot be signed.
+    pub fn generate_with_intermediate(trust_domain: &TrustDomain) -> Result<Self, DevPkiError> {
+        let root_key =
+            KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(DevPkiError::Generation)?;
+        let mut root_params = CertificateParams::default();
+        root_params.distinguished_name =
+            subject(&format!("development root CA for {trust_domain}"));
+        // The root may sign one authority, and that authority signs leaves only.
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+        root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let bundle_pem = root_params
+            .self_signed(&root_key)
+            .map_err(DevPkiError::Generation)?
+            .pem();
+
+        let key =
+            KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(DevPkiError::Generation)?;
+        let mut params = CertificateParams::default();
+        params.distinguished_name =
+            subject(&format!("development intermediate CA for {trust_domain}"));
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let intermediate_pem = params
+            .signed_by(&key, &Issuer::from_params(&root_params, &root_key))
+            .map_err(DevPkiError::Generation)?
+            .pem();
+        Ok(Self {
+            trust_domain: trust_domain.clone(),
+            params,
+            key,
+            bundle_pem,
+            intermediate_pem: Some(intermediate_pem),
         })
     }
 
@@ -238,7 +293,9 @@ impl DevCa {
         &self.trust_domain
     }
 
-    /// The trust bundle: the authority's own certificate, PEM encoded.
+    /// The trust bundle: the authority's own certificate, PEM encoded. For an
+    /// authority with an intermediate it is the root, and the intermediate is
+    /// not in it.
     #[must_use]
     pub fn bundle_pem(&self) -> &str {
         &self.bundle_pem
@@ -431,8 +488,12 @@ impl DevCa {
         let certificate = params
             .signed_by(&key, &issuer)
             .map_err(DevPkiError::Generation)?;
+        let mut cert_chain_pem = certificate.pem();
+        if let Some(intermediate) = &self.intermediate_pem {
+            cert_chain_pem.push_str(intermediate);
+        }
         Ok(IssuedIdentity {
-            cert_chain_pem: certificate.pem(),
+            cert_chain_pem,
             certificate_der: certificate.der().to_vec(),
             private_key_pem: Zeroizing::new(key.serialize_pem()),
             not_after: UnixMillis::from_secs(i64::try_from(not_after_secs).unwrap_or(i64::MAX)),
@@ -577,6 +638,55 @@ mod tests {
             "1.2.840.10045.2.1"
         );
         assert_eq!(ca.trust_domain(), &trust_domain());
+    }
+
+    #[test]
+    fn an_authority_with_an_intermediate_bundles_the_root_and_chains_the_leaf_through_it() {
+        let ca = DevCa::generate_with_intermediate(&trust_domain()).unwrap();
+
+        // The bundle is the root alone, and the root may sign one authority below it.
+        let root_der = pem_to_der(ca.bundle_pem());
+        let root = parse(&root_der);
+        assert_eq!(root.subject(), root.issuer());
+        let constraints = root.basic_constraints().unwrap().unwrap();
+        assert!(constraints.value.ca);
+        assert_eq!(constraints.value.path_len_constraint, Some(1));
+
+        // A chain is the leaf and then the intermediate, and nothing else.
+        let issued = ca
+            .issue_workload(&agent(), Some(&pod()), HOUR, NOW)
+            .unwrap();
+        let blocks: Vec<_> = {
+            let mut rest = issued.cert_chain_pem().as_bytes();
+            let mut out = Vec::new();
+            while !rest.iter().all(u8::is_ascii_whitespace) {
+                let (next, block) = x509_parser::pem::parse_x509_pem(rest).unwrap();
+                assert_eq!(block.label, "CERTIFICATE");
+                out.push(block.contents);
+                rest = next;
+            }
+            out
+        };
+        assert_eq!(blocks.len(), 2, "the leaf and its intermediate");
+        assert_eq!(blocks[0], issued.certificate_der());
+        let leaf = parse(&blocks[0]);
+        let intermediate = parse(&blocks[1]);
+
+        // The leaf is not an authority. The intermediate is one that signs leaves only, and its
+        // issuer is the root.
+        assert!(
+            leaf.basic_constraints()
+                .unwrap()
+                .is_none_or(|c| !c.value.ca)
+        );
+        let constraints = intermediate.basic_constraints().unwrap().unwrap();
+        assert!(constraints.value.ca);
+        assert_eq!(constraints.value.path_len_constraint, Some(0));
+        assert_eq!(leaf.issuer(), intermediate.subject());
+        assert_eq!(intermediate.issuer(), root.subject());
+        assert_ne!(intermediate.subject(), root.subject());
+        let subject = intermediate.subject().to_string();
+        assert!(subject.contains(DEVELOPMENT_ORGANISATION), "{subject}");
     }
 
     #[test]

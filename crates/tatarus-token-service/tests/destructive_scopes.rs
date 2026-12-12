@@ -116,6 +116,7 @@ fn exchange_by(
             target_tool: None,
             requested_scopes: scopes(scope),
             operation_binding: None,
+            canonical_request: None,
             approval: None,
         },
         &world.roots,

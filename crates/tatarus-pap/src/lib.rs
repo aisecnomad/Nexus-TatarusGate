@@ -51,6 +51,7 @@
 
 pub mod advisor;
 pub mod bundle;
+pub mod floor;
 pub mod proofs;
 pub mod rollout;
 pub mod schema_gen;
@@ -69,6 +70,7 @@ pub use bundle::{
     rollback_platform_bundle, rollback_platform_bundle_with_inventory, sign_platform_bundle,
     sign_team_bundle, team_version_scope, verify_policy_bundle_envelope,
 };
+pub use floor::RELEASE_1A_FLOOR;
 pub use proofs::{
     ConfinementAxis, ConfinementCounterexample, FloorCounterexample, OutcomeSummary,
     PapLintFinding, PapLintKind, ProofError, ProofReport, TeamInventory, lint_bundle,

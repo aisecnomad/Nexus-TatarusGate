@@ -121,6 +121,7 @@
 
 mod claims;
 mod config;
+pub mod directory;
 mod ports;
 pub mod push;
 mod receiver;

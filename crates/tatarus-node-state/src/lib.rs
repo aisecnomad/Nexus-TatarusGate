@@ -16,8 +16,8 @@ pub mod state;
 pub mod time;
 
 pub use compromise::{
-    AuthoritativeTreeRecord, ResignDrillReport, execute_compromise_resign_drill,
-    execute_compromise_resign_from_authority,
+    AuthoritativeTreeRecord, RecoverySnapshot, ResignDrillReport, execute_compromise_resign_drill,
+    execute_compromise_resign_from_authority, revoke_and_recover_node,
 };
 pub use state::{
     MAX_AUTHORITATIVE_TXN_BINDINGS, MAX_KEY_EPOCH, MAX_NODE_STATE_TTL, MAX_REVOCATION_LIST_BYTES,

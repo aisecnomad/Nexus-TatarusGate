@@ -114,6 +114,7 @@ impl Refund {
                 self.statement.operation_id.clone(),
                 self.statement.request_digest,
             )),
+            canonical_request: None,
             approval: None,
         };
         change(&mut request);
