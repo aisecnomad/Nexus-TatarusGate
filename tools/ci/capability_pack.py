@@ -1,4 +1,4 @@
-"""Require the five external Rust cases on the exact workspace build under review."""
+"""Check thirteen engineering rows and five external cases on the same build."""
 
 from __future__ import annotations
 
@@ -6,11 +6,20 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from . import capability_matrix
+else:
+    import capability_matrix
+
 PARENTS = {
+    "promotion": "9f43b82704318d6cf0ee631c9e19c1b3d335a900",
+    "controller": "2d806c084ba0343c4e74e7236d206f6d90d77b96",
+    "fips": "4b2199430fbfa64409eadfd9e6560bb9963f5883",
     "capability_matrix": "611875bb809da43554ad9bd7bbb6299c8c57ee69",
     "admission": "20ccba80c97810530bbf0e9c33c76cffae07393f",
     "frameworks": "32ebbbf384dbb9d60f18d148d2693ccd974dd7d5",
@@ -81,26 +90,28 @@ def prerequisites(environment: dict[str, str]) -> None:
             raise ValueError(f"missing {path.name}")
 
 
-def select(messages: list[dict], source: Path) -> dict[tuple[str, str, str], Path]:
+def select(messages: list[dict], source: Path, required=REQUIRED) -> dict:
     selected = {}
     for message in messages:
-        if message.get("reason") != "compiler-artifact" or message["target"][
-            "kind"
-        ] != ["test"]:
+        if message.get("reason") != "compiler-artifact":
             continue
-        for case in REQUIRED:
+        artifact = message["target"]
+        for case in required:
             package, target, _ = case
             manifest = source / "crates" / package / "Cargo.toml"
+            kind = "test" if target is not None else "lib"
             if (
-                message["target"]["name"] == target
+                artifact["kind"] == [kind]
+                and artifact["name"] == (target or package.replace("-", "_"))
                 and Path(message["manifest_path"]) == manifest
+                and (target is not None or message["profile"]["test"])
             ):
                 if case in selected or not message["executable"]:
                     raise ValueError(f"ambiguous test artifact for {package}/{target}")
                 selected[case] = Path(message["executable"])
-    missing = set(REQUIRED) - selected.keys()
+    missing = set(required) - selected.keys()
     if missing:
-        raise ValueError(f"missing test artifacts {sorted(missing)}")
+        raise ValueError(f"missing test artifacts {sorted(missing, key=str)}")
     return selected
 
 
@@ -123,23 +134,27 @@ def inspect_pack(
         env=environment,
         text=True,
     )
-    cases = select([json.loads(line) for line in raw.splitlines()], source)
+    rows = capability_matrix.manifest()
+    cases = select([json.loads(line) for line in raw.splitlines()], source, (*rows, *REQUIRED))
     results = []
     for (package, target, name), binary in cases.items():
         argv = [
             str(binary),
             "--exact",
             name,
-            "--ignored",
             "--format",
             "pretty",
             "--color",
             "never",
         ]
-        if not execute:
-            argv.append("--list")
+        row = rows.get((package, target, name), "external")
+        if row == "external":
+            argv.append("--ignored")
+            if not execute:
+                argv.append("--list")
+        run = row != "external" or execute
         checksum = digest(binary)
-        print(f"{package}/{target} {name}", flush=True)
+        print(f"[{row}] {package}/{target or 'lib'} {name}", flush=True)
         completed = subprocess.run(
             argv,
             text=True,
@@ -153,16 +168,17 @@ def inspect_pack(
             raise RuntimeError(
                 f"{package}/{target} {name} exited {completed.returncode}"
             )
-        require_one(completed.stdout, name, execute=execute)
+        require_one(completed.stdout, name, execute=run)
         if digest(binary) != checksum:
             raise ValueError(f"test binary changed during {name}")
         results.append(
             {
+                "row": row,
                 "package": package,
                 "target": target,
                 "test": name,
                 "sha256": checksum,
-                "result": "passed" if execute else "listed",
+                "result": "passed" if run else "listed",
             }
         )
     return results
@@ -171,19 +187,32 @@ def inspect_pack(
 def record(
     path: Path, root: Path, commit: str, target: str, binary: Path, results: list[dict]
 ) -> None:
-    passed = {
-        (row["package"], row["target"], row["test"])
-        for row in results
-        if row["result"] == "passed"
-    }
-    if len(results) != len(REQUIRED) or passed != set(REQUIRED):
+    expected = {**capability_matrix.manifest(), **dict.fromkeys(REQUIRED, "external")}
+    seen = set()
+    binaries = {}
+    for result in results:
+        case = (result["package"], result["target"], result["test"])
+        checksum = result["sha256"]
+        if (
+            case in seen
+            or case not in expected
+            or result.get("row") != expected[case]
+            or result["result"] != "passed"
+            or not re.fullmatch("[0-9a-f]{64}", checksum)
+            or binaries.setdefault(case[:2], checksum) != checksum
+        ):
+            raise ValueError("cannot record an incomplete or inconsistent capability run")
+        seen.add(case)
+    if seen != expected.keys():
         raise ValueError("cannot record an incomplete capability run")
     for parent in PARENTS.values():
         subprocess.run(
             ["git", "merge-base", "--is-ancestor", parent, commit], cwd=root, check=True
         )
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "scope": "engineering regressions and disposable integration fixtures",
+        "capabilities": {str(k): v[0] for k, v in capability_matrix.MATRIX.items()},
         "commit": commit,
         "parents": PARENTS,
         "target": target,

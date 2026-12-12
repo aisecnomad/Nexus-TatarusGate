@@ -25,6 +25,7 @@ use tatarus_net::{
     ExpectedServer, IdentitySource, PeerIdentity, ServerTlsPolicy, WorkloadIdentity, client_config,
     server_config,
 };
+use tatarus_watch_store::retirement::{Grant, RETIRE_TYPE, Receipt, RetirementCustody, Worker};
 use tatarus_watch_store::{
     Approver, Custody, IndexedAlert, POSTGRES_SCHEMA, Period, PeriodKeys, Reader, Recorder,
     SEARCH_TYPE, Schedule, SearchGrant, WatchError,
@@ -54,6 +55,16 @@ impl Custody for TestKeys {
 
     async fn audit(&self) -> Result<(KeyId, Arc<SealingKey>), WatchError> {
         Ok((KeyId::parse("audit-fixture").unwrap(), self.audit.clone()))
+    }
+}
+
+impl RetirementCustody for TestKeys {
+    async fn retire(&self, grant: &Grant, signed: &[u8]) -> Result<Receipt, WatchError> {
+        self.periods.lock().unwrap().remove(&grant.period.key);
+        Ok(Receipt {
+            request: sha256(signed),
+            attestation: sha256(b"fixture retirement"),
+        })
     }
 }
 
@@ -370,7 +381,48 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
             .map(|period| &period.key),
         Some(&first)
     );
-    assert!(keys.periods.lock().unwrap().remove(&first).is_some());
+    let operator = id("retirement");
+    let peer = authenticate(&ca, &operator, now).await;
+    let retire = Worker::new(schedule(), operator.clone(), roster(), keys.clone()).unwrap();
+    let grant = Grant {
+        operation: OperationId::from_random([41; 16]),
+        operator,
+        tenant: tenant(),
+        jurisdiction: jurisdiction(),
+        period: periods.first().unwrap().clone(),
+        issued_at: clock.now(),
+        expires_at: clock.now().plus(Duration::from_secs(60)),
+    };
+    let authorize = |scope: &Grant, people: &[&dyn Signer]| {
+        let bytes = canonical_bytes_of(scope).unwrap();
+        canonical_bytes_of(&dsse::sign(RETIRE_TYPE, &bytes, people).unwrap()).unwrap()
+    };
+    let both = authorize(&grant, &[&a, &b]);
+    let single = authorize(&grant, &[&a, &a_second]);
+    let mut other = grant.clone();
+    other.jurisdiction = Namespace::parse("de").unwrap();
+    let mut wrong = grant.clone();
+    wrong.period.key = KeyId::parse("period-two").unwrap();
+    for refused in [
+        single,
+        authorize(&other, &[&a, &b]),
+        authorize(&wrong, &[&a, &b]),
+        used.clone(),
+    ] {
+        assert!(matches!(
+            retire.retire(&peer, &clock, &refused).await,
+            Err(WatchError::Denied)
+        ));
+    }
+    assert!(matches!(
+        retire.retire(&analyst, &clock, &both).await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(keys.periods.lock().unwrap().len(), 2);
+    let receipt = retire.retire(&peer, &clock, &both).await.unwrap();
+    assert!(receipt == retire.retire(&peer, &clock, &both).await.unwrap());
+    assert!(!keys.periods.lock().unwrap().contains_key(&first));
+    assert_eq!(keys.periods.lock().unwrap().len(), 1);
     let proof = approve(&analyst_id, subject, 3, now, &[&a, &b]);
     let results = reader.search(&analyst, &clock, &proof).await.unwrap();
     assert_eq!(results.len(), 1);

@@ -68,17 +68,55 @@ class CapabilityPackTests(unittest.TestCase):
                 pack.record(output, root, "1" * 40, "linux", root / "cli", [])
             self.assertFalse(output.exists())
 
-    def test_reports_require_real_ancestry_and_cannot_replace_a_previous_run(self):
-        rows = [
+    def all_results(self):
+        return [
             {
+                "row": row,
                 "package": package,
                 "target": target,
                 "test": name,
                 "result": "passed",
                 "sha256": "0" * 64,
             }
-            for package, target, name in pack.REQUIRED
+            for (package, target, name), row in {
+                **pack.capability_matrix.manifest(), **dict.fromkeys(pack.REQUIRED, "external")
+            }.items()
         ]
+
+    def test_all_thirteen_rows_and_external_cases_are_mandatory(self):
+        rows = self.all_results()
+        self.assertEqual(set(pack.capability_matrix.MATRIX), set(range(1, 14)))
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            output = root / "report.json"
+            for i, item in enumerate(rows):
+                for change in ({"result": "listed"}, {"row": "wrong"}, {"sha256": "missing"}):
+                    bad = rows.copy()
+                    bad[i] = {**item, **change}
+                    with self.assertRaisesRegex(ValueError, "incomplete"):
+                        pack.record(output, root, "1" * 40, "linux", root / "cli", bad)
+            for bad in (rows[-5:], rows[:-1], [*rows, rows[0]], [*rows[1:], rows[1]]):
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    pack.record(output, root, "1" * 40, "linux", root / "cli", bad)
+            self.assertFalse(output.exists())
+
+    def test_only_the_test_profile_library_is_eligible(self):
+        case = ("tatarus-middleware", None, "tests::example")
+        root = Path("/fixture")
+        item = {
+            "reason": "compiler-artifact",
+            "target": {"kind": ["lib"], "name": "tatarus_middleware"},
+            "manifest_path": str(root / "crates" / case[0] / "Cargo.toml"),
+            "profile": {"test": False},
+            "executable": None,
+        }
+        with self.assertRaisesRegex(ValueError, "missing"):
+            pack.select([item], root, [case])
+        test = {**item, "profile": {"test": True}, "executable": "/test"}
+        self.assertEqual(pack.select([item, test], root, [case]), {case: Path("/test")})
+
+    def test_reports_require_real_ancestry_and_cannot_replace_a_previous_run(self):
+        rows = self.all_results()
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)

@@ -18,7 +18,7 @@ concurrency:
 jobs:
   regression:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 65
     defaults:
       run:
         shell: bash
@@ -29,6 +29,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare disposable Kubernetes, database and recorded media fixtures
+        run: bash tools/ci/phase5-fixtures.sh
       - name: Check the Linux build tools
         run: |
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
@@ -38,7 +41,7 @@ jobs:
           nm --version
           cargo install --locked --version 0.73.2 bindgen-cli
       - name: Verify the FIPS candidate and run Rust regressions
-        run: python3 -B tools/ci/build_fips.py --target-dir "$RUNNER_TEMP/tatarus-fips" --regression
+        run: python3 -B tools/ci/build_fips.py --target-dir "$RUNNER_TEMP/tatarus-fips" --regression --capability-report "$RUNNER_TEMP/capability-report.json"
       - name: Record the tested source and binary
         run: |
           set -euo pipefail
@@ -50,4 +53,11 @@ jobs:
           digest="$(sha256sum < "$binary")"
           printf '### Linux FIPS candidate regression\n\nCommit `%s`\n\nTree `%s`\n\nTarget `%s`\n\ntatarusctl SHA-256 `%s`\n' \
             "$commit" "$tree" "$target" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
-          echo 'External capability cases were inventoried only. Release 2 qualification is still open.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Engineering checks cover all 13 rows and five external fixtures. Deployment qualification remains open.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the unsigned candidate report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase5-engineering-${{ github.sha }}
+          path: ${{ runner.temp }}/capability-report.json
+          if-no-files-found: error
+          retention-days: 14
