@@ -175,9 +175,12 @@ components:
     crates:
     - tatarus-pap
     - tatarus-policy
+    - tatarus-advisor-opa
     note: Restrict-only External OPA Policy Advisor contract (5 ms same-host, <= 50 ms remote),
       distinguishing 503 deadline misses from 403 policy_error on malformed or rule-less
-      answers, hold unioning, and second-pass re-evaluation. No network daemon is built here.
+      answers, hold unioning, and second-pass re-evaluation. `tatarus-advisor-opa` is the adapter
+      from the Engine port to the Data API of an Open Policy Agent on a local Unix socket. No
+      shipped binary consults it (OA1), and the remote mTLS advisor is not built (OA3).
   pap:
     level: library
     crates:

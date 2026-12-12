@@ -42,6 +42,19 @@ fn a_permit_covers_the_input_it_was_issued_for() {
 }
 
 #[test]
+fn the_document_of_an_input_hashes_to_the_digest_its_permit_carries() {
+    let store = store("", &[("finance", PERMIT_REFUNDS)]);
+    let call = refund("100.0000");
+    let permit = expect_allow(evaluate(&store, &call));
+    let document = call.canonical_document().unwrap();
+    assert_eq!(tatarus_crypto::sha256(&document), permit.input_digest());
+    // The document names its layout, and another amount is another document.
+    let read: Value = serde_json::from_slice(&document).unwrap();
+    assert_eq!(read["format"], json!("tatarus-policy/decision-input/1"));
+    assert_ne!(document, refund("100.0001").canonical_document().unwrap());
+}
+
+#[test]
 fn a_permit_for_one_amount_does_not_cover_a_different_amount() {
     let store = store("", &[("finance", PERMIT_REFUNDS)]);
     let permit = expect_allow(evaluate(&store, &refund("100.0000")));

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 375 partial, over 800 named tests.
+Branch `main`. 380 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 376 partial, over 818 named tests.
 
 ## By section
 
@@ -22,7 +22,7 @@ Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-cr
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 23 |
 | Delegation | DEL | 124 | 3 | 46 |
-| Authorization and policy | POL | 142 | 0 | 48 |
+| Authorization and policy | POL | 142 | 0 | 49 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
@@ -2120,68 +2120,100 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `AdvisorRequest::from_input` serializes every field of `DecisionInput` in RFC 8785 canonical JSON under `tatarusgate/policy-advisor-request/v1`.
+**Shows.** `AdvisorRequest::from_input` serializes every field of `DecisionInput` in RFC 8785 canonical JSON under `tatarusgate/policy-advisor-request/v1`. On a Unix socket, `tatarus-advisor-opa` sends `POST <decision path>` with the body `{"input":<document>}` where the document is `DecisionInput::canonical_document()` byte for byte; through the real `DecisionEngine`, the SHA-256 of the document a scripted advisor received equals the `input_digest` of the decision record, and the document of an input hashes to the digest its permit carries.
 
-**Does not show.** mTLS wire framing to a remote OPA service.
+**Does not show.** mTLS wire framing to a remote OPA service. No shipped binary consults an advisor (`OA1`), and CI does not run a real OPA (`OA8`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::advisor::the_advisor_is_sent_the_document_the_permit_digest_covers`
+- `tatarus-advisor-opa::engine::the_advisor_is_asked_about_exactly_what_the_engine_evaluated`
+- `tatarus-policy::permit_binding::the_document_of_an_input_hashes_to_the_digest_its_permit_carries`
+
+### POL-030: The advisor answers allow, deny or require_approval
+
+Partial; not security-critical; components at level library.
+
+**Shows.** A scripted advisor on a Unix socket answers each of `allow`, `deny` and `require_approval` in the contract of `tatarus-advisor-opa`, and the real `DecisionEngine` acts on them as no objection, a deny (`PolicyDenied`) and a hold (`ApprovalPendingGroup`) for a call Cedar permits.
+
+**Does not show.** A real OPA in CI: the three decisions were read from OPA 1.4.2 by hand with the ignored `live_opa` tests (`OA8`). No shipped binary consults an advisor (`OA1`).
+
+Tests:
+- `tatarus-advisor-opa::advisor::a_deny_and_a_hold_keep_what_the_advisor_named`
+- `tatarus-advisor-opa::engine::an_advisor_deny_denies_a_call_cedar_permits`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
 
 ### POL-031: An advisor allow means only no objection and never turns a Cedar deny into a permit
 
 Partial; security-critical; components at level library.
 
-**Shows.** Advisor `"allow"` (`AdvisorVerdict::NoObjection`) never turns a Cedar `Deny` into `Allow` and never lifts a Cedar `RequireApproval` hold.
+**Shows.** Advisor `"allow"` (`AdvisorVerdict::NoObjection`) never turns a Cedar `Deny` into `Allow` and never lifts a Cedar `RequireApproval` hold. With the OPA adapter on the port of the real `DecisionEngine`, an advisor that answers `allow` is not asked about a call the floor forbids, which stays denied, and does not lift a Cedar hold; only the exact answer `{"decision":"allow"}` is read as no objection.
 
-**Does not show.** Full gateway end-to-end request lifecycle.
+**Does not show.** Full gateway end-to-end request lifecycle: no shipped binary consults an advisor (`OA1`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 - `tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
+- `tatarus-advisor-opa::advisor::an_answer_that_is_not_one_of_the_three_denies_and_is_never_no_objection`
 
 ### POL-033: Advisor deadline is 5 ms on the same host and at most 50 ms for a remote advisor
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50 ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline miss.
+**Shows.** `AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50 ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline miss. `OpaConfig::local` sets 5 ms; `OpaAdvisor::start` refuses a deadline under 1 ms or over 50 ms; a scripted advisor on a Unix socket that never answers is a `Timeout` at the configured deadline and the next consultation is answered.
 
-**Does not show.** Asynchronous socket/HTTP cancellation timer.
+**Does not show.** A remote advisor: the adapter speaks only to a local Unix socket (`OA3`). The 5 ms deadline against a real OPA was measured by hand on one container and not on the reference rig (`OA4`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::advisor::an_advisor_that_does_not_answer_is_a_timeout_at_the_deadline`
+- `tatarus-advisor-opa::advisor::a_deadline_outside_the_allowed_range_is_refused_at_start`
 
 ### POL-034: An advisor that misses its deadline gives 503
 
 Partial; security-critical; components at level library.
 
-**Shows.** Exceeding the advisor deadline returns `ComposedOutcome::DependencyUnavailable` (`http_status: 503` with `retry_after_secs`), never `policy_error` and never `Allow`.
+**Shows.** Exceeding the advisor deadline returns `ComposedOutcome::DependencyUnavailable` (`http_status: 503` with `retry_after_secs`), never `policy_error` and never `Allow`. Through the OPA adapter and the real `DecisionEngine`, an advisor that is silent or absent ends the call as an outage with `DependencyUnavailable` and no permit; a missing socket, an abandoned socket, a connection closed without an answer, a listener under another account, and the statuses 429, 502, 503 and 504 are `Unavailable` or `Timeout` and never `Malformed` or no objection.
 
-**Does not show.** HTTP wire response writer.
+**Does not show.** HTTP wire response writer on a deployed path (`OA1`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::engine::an_advisor_that_does_not_answer_is_an_outage_and_the_call_does_not_run`
+- `tatarus-advisor-opa::advisor::a_status_other_than_200_is_never_an_answer`
+- `tatarus-advisor-opa::advisor::an_advisor_that_is_not_there_is_an_outage`
+- `tatarus-advisor-opa::advisor::a_connection_that_ends_without_an_answer_is_an_outage`
+- `tatarus-advisor-opa::advisor::a_listener_that_runs_as_another_account_is_asked_nothing`
 
 ### POL-035: An unusable advisor answer is a deny with policy_error, not a miss
 
 Partial; security-critical; components at level library.
 
-**Shows.** Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny` with `Reason::PolicyError` (`403`) and never `503`.
+**Shows.** Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny` with `Reason::PolicyError` (`403`) and never `503`. Through the OPA adapter, some forty bodies that are not the contract (not JSON, a repeated member, an unknown member, an empty object for an undefined rule, another spelling of a decision, a member that does not belong to the decision, an answer over 4,096 bytes or nested too deep, a status such as 400 or 500) are `Malformed`, and the real `DecisionEngine` denies them with `PolicyError`.
 
-**Does not show.** HTTP wire response writer.
+**Does not show.** HTTP wire response writer on a deployed path (`OA1`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::engine::an_answer_that_cannot_be_used_denies_with_policy_error`
+- `tatarus-advisor-opa::advisor::an_answer_that_is_not_one_of_the_three_denies_and_is_never_no_objection`
+- `tatarus-advisor-opa::advisor::an_answer_too_large_or_too_deep_to_be_a_decision_denies`
+- `tatarus-advisor-opa::advisor::an_input_with_no_canonical_form_is_denied_and_nothing_is_sent`
 
 ### POL-036: An advisor require_approval that names no rule is a deny with policy_error
 
 Partial; security-critical; components at level library.
 
-**Shows.** `require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule.
+**Shows.** `require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule. Through the OPA adapter, `require_approval` without a rule, without approvers, without a count of 1 or 2, or with a rule whose owner is not the configured one is `Malformed`; a hold with a rule opens `ApprovalPendingGroup` in the real `DecisionEngine` for the group, rota and count the advisor named.
 
-**Does not show.** Ticket creation in the Token Service from the resulting `HeldCall`.
+**Does not show.** Ticket creation in the Token Service from the resulting `HeldCall`. Nothing checks that the configured rule owner is distinct from a team namespace (`OA7`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-advisor-opa::advisor::a_deny_and_a_hold_keep_what_the_advisor_named`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
 
 ### POL-039: The platform floor contains only forbid policies
 
@@ -4825,14 +4857,21 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors. Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits.
+**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors. Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits. The advisor port has an adapter to an Open Policy Agent: `tatarus-advisor-opa` asks the Data API of an OPA on a local Unix socket, only when the listener runs as the configured account, sends the document whose SHA-256 is the input digest of the permit, and through the real `DecisionEngine` a deny denies, a hold holds for the approvers named, an allow permits nothing Cedar forbids, an unusable answer denies with `policy_error`, and a silent or absent advisor is an outage.
 
-**Does not show.** Live external OPA sidecar transport and full deployed Engine service.
+**Does not show.** No shipped binary consults the advisor (`OA1`), so the full deployed Engine service with a Rego advisor is not shown. CI runs the adapter against a scripted server, and a real OPA 1.4.2 only by hand (`OA8`). The remote mTLS advisor is not built (`OA3`).
 
 Tests:
 - `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 - `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
+- `tatarus-advisor-opa::engine::the_advisor_is_asked_about_exactly_what_the_engine_evaluated`
+- `tatarus-advisor-opa::engine::an_advisor_deny_denies_a_call_cedar_permits`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
+- `tatarus-advisor-opa::engine::an_answer_that_cannot_be_used_denies_with_policy_error`
+- `tatarus-advisor-opa::engine::an_advisor_that_does_not_answer_is_an_outage_and_the_call_does_not_run`
+- `tatarus-advisor-opa::advisor::a_listener_that_runs_as_another_account_is_asked_nothing`
 
 ### RMP-049: Phase 2 delivers publish-time proofs built on the Engine's own evaluation code
 

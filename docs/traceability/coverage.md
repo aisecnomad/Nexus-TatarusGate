@@ -76,7 +76,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
 | `agentbom-compiler` | library | `tatarus-agentbom`, `tatarus-governance` | none | 57 |
 | `discovery-scanner` | library | `tatarus-discovery`, `tatarus-governance` | none | 38 |
-| `policy-advisor` | library | `tatarus-pap`, `tatarus-policy` | none | 38 |
+| `policy-advisor` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-advisor-opa` | none | 38 |
 | `shim` | library | `tatarus-shim` | none | 26 |
 | `relationship-store` | library | `tatarus-relationship` | none | 25 |
 | `sdk` | library | `tatarus-sdk` | none | 20 |

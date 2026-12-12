@@ -1,0 +1,206 @@
+//! The contract against a real Open Policy Agent.
+//!
+//! These tests start the `opa` binary named by `TATARUS_OPA_BIN` on a Unix
+//! socket, with the example policy in `rego/advisor.rego`, and ask it through
+//! the adapter. They are ignored without that variable: the workspace does
+//! not ship OPA. They were written against OPA 1.4.2.
+//!
+//! ```text
+//! TATARUS_OPA_BIN=/path/to/opa cargo test -p tatarus-advisor-opa --test live_opa -- --ignored
+//! ```
+
+#![cfg(test)]
+
+mod common;
+
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::{me, owner, refund};
+use tatarus_advisor_opa::{DecisionPath, MAX_DEADLINE, OpaAdvisor, OpaConfig};
+use tatarus_core::{GroupName, RuleId};
+use tatarus_engine::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
+use tatarus_policy::{ApproverCount, Approvers};
+use tempfile::TempDir;
+
+struct Opa {
+    child: Child,
+    _dir: TempDir,
+    socket: PathBuf,
+}
+
+impl Opa {
+    /// Starts OPA with `policy` and waits until it accepts connections.
+    fn start(policy: &Path) -> Self {
+        let binary = std::env::var_os("TATARUS_OPA_BIN")
+            .expect("set TATARUS_OPA_BIN to the path of an opa binary");
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("opa.sock");
+        let child = Command::new(binary)
+            .args(["run", "--server", "--log-level", "error", "--addr"])
+            .arg(format!("unix://{}", socket.display()))
+            .arg(policy)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let give_up = Instant::now().checked_add(Duration::from_secs(20)).unwrap();
+        while UnixStream::connect(&socket).is_err() {
+            assert!(Instant::now() < give_up, "opa did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self {
+            child,
+            _dir: dir,
+            socket,
+        }
+    }
+
+    fn advisor(&self, path: &str) -> OpaAdvisor {
+        OpaAdvisor::start(OpaConfig {
+            deadline: MAX_DEADLINE,
+            ..OpaConfig::local(
+                &self.socket,
+                me(),
+                DecisionPath::parse(path).unwrap(),
+                owner(),
+            )
+        })
+        .unwrap()
+    }
+
+    fn stop(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Opa {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _killed = self.child.kill();
+            let _reaped = self.child.wait();
+        }
+    }
+}
+
+fn example_policy() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("rego/advisor.rego")
+}
+
+/// Asks until the first answer that is not a timeout: the first evaluation
+/// in a new OPA process compiles the query.
+fn warm(advisor: &mut OpaAdvisor) {
+    for _ in 0..20 {
+        if advisor.consult(&refund(1)) != Err(AdvisorFailure::Timeout) {
+            return;
+        }
+    }
+    panic!("opa never answered inside the deadline");
+}
+
+#[test]
+#[ignore = "needs an OPA binary: set TATARUS_OPA_BIN"]
+fn a_real_opa_answers_each_of_the_three_decisions_and_a_stopped_one_is_an_outage() {
+    let mut opa = Opa::start(&example_policy());
+    let mut advisor = opa.advisor("/v1/data/tatarus/advisor/decision");
+    warm(&mut advisor);
+
+    // A small refund: no objection.
+    assert_eq!(
+        advisor.consult(&refund(12_500)),
+        Ok(AdvisorVerdict::NoObjection)
+    );
+    // A large one: the policy's hold, with the group it names.
+    assert_eq!(
+        advisor.consult(&refund(50_000)),
+        Ok(AdvisorVerdict::RestrictHold {
+            rule_id: RuleId::parse("opa::large-refund").unwrap(),
+            approvers: Approvers::Group {
+                group: GroupName::parse("finance-approvers").unwrap(),
+                rota: GroupName::parse("finance-oncall").unwrap(),
+            },
+            approver_count: ApproverCount::Two,
+        })
+    );
+    // A blocked note: the policy's deny, which comes before the hold.
+    let mut blocked = refund(90_000);
+    blocked.context.input = serde_json::json!({
+        "amount_cents": 90000,
+        "note": "chargeback-dispute"
+    });
+    assert_eq!(
+        advisor.consult(&blocked),
+        Ok(AdvisorVerdict::RestrictDeny {
+            rule_id: RuleId::parse("opa::blocked-note").unwrap()
+        })
+    );
+
+    // How long a consultation takes on this machine, for the record. The
+    // assertion is only that every one of them was answered.
+    let mut took: Vec<Duration> = (100..300)
+        .map(|n| {
+            let started = Instant::now();
+            assert_eq!(advisor.consult(&refund(n)), Ok(AdvisorVerdict::NoObjection));
+            started.elapsed()
+        })
+        .collect();
+    took.sort();
+    println!(
+        "200 consultations of a real OPA: median {:?}, 99th percentile {:?}, slowest {:?}",
+        took[100], took[197], took[199]
+    );
+
+    opa.stop();
+    assert_eq!(
+        advisor.consult(&refund(1)),
+        Err(AdvisorFailure::Unavailable)
+    );
+}
+
+#[test]
+#[ignore = "needs an OPA binary: set TATARUS_OPA_BIN"]
+fn a_real_opa_asked_for_a_rule_it_does_not_define_denies_every_call() {
+    let opa = Opa::start(&example_policy());
+    // The package exists and the rule does not, and then neither does.
+    for path in [
+        "/v1/data/tatarus/advisor/decison",
+        "/v1/data/tatarus/adviser/decision",
+        "/v1/data/elsewhere",
+    ] {
+        let mut advisor = opa.advisor(path);
+        warm(&mut advisor);
+        assert_eq!(
+            advisor.consult(&refund(1)),
+            Err(AdvisorFailure::Malformed),
+            "{path}"
+        );
+    }
+    // The package itself is an object of rules, not a decision.
+    let mut advisor = opa.advisor("/v1/data/tatarus/advisor");
+    warm(&mut advisor);
+    assert_eq!(advisor.consult(&refund(1)), Err(AdvisorFailure::Malformed));
+}
+
+#[test]
+#[ignore = "needs an OPA binary: set TATARUS_OPA_BIN"]
+fn a_real_opa_whose_policy_fails_to_evaluate_denies() {
+    // Two bodies of a complete rule match with different values. OPA answers
+    // 500, and an error denies.
+    let dir = TempDir::new().unwrap();
+    let policy = dir.path().join("conflict.rego");
+    std::fs::write(
+        &policy,
+        "package tatarus.advisor\n\n\
+         decision := {\"decision\": \"allow\"} if input.format\n\n\
+         decision := {\"decision\": \"deny\"} if input.format\n",
+    )
+    .unwrap();
+    let opa = Opa::start(&policy);
+    let mut advisor = opa.advisor("/v1/data/tatarus/advisor/decision");
+    warm(&mut advisor);
+    assert_eq!(advisor.consult(&refund(1)), Err(AdvisorFailure::Malformed));
+}
