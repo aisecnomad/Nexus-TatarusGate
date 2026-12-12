@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 392 of 3,889 requirements have an entry (340 of 2,757 security-critical): 4 full and 388 partial, over 900 named tests.
+Branch `main`. 403 of 3,889 requirements have an entry (349 of 2,757 security-critical): 4 full and 399 partial, over 916 named tests.
 
 ## By section
 
@@ -26,19 +26,19 @@ Branch `main`. 392 of 3,889 requirements have an entry (340 of 2,757 security-cr
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
-| Data protection | DAT | 172 | 0 | 0 |
+| Data protection | DAT | 172 | 0 | 1 |
 | Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 1 |
-| Observability and audit | OBS | 171 | 0 | 32 |
-| Deployment, availability and performance | DEP | 310 | 0 | 33 |
+| Observability and audit | OBS | 171 | 0 | 38 |
+| Deployment, availability and performance | DEP | 310 | 0 | 36 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 42 |
+| Roadmap | RMP | 171 | 0 | 43 |
 
 ## The entries
 
@@ -3279,6 +3279,19 @@ Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
 
+### DAT-170: Local spools on a node or workstation are encrypted under a key sealed to the node
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Every frame of the spool is sealed with AES-256-GCM under the key the node gives, with the stream, the segment and the frame's place as associated data. A segment file holding five receipts contains none of the receipt's schema, SPIFFE ID, backend, tool, subject or field names in the clear. The directory does not open under another key, nor as another stream's spool under the right key (`WrongKey`), and does open under its own. One bit flipped in the third frame is reported as damage at that frame, and a frame changed in the middle of a segment refuses both `read_spool` and `open`. The directory is created `0700`, a wider mode refuses both, and a second opener is refused while the first holds the lock.
+
+**Does not show.** A key sealed to the node: the key is an argument of `Spool::open`, and whoever has the directory and the key reads it (RS2). The copy to another machine is a read with another key and another stream on the same container. The offline policy cache the requirement also names is another component. A last frame whose bytes were changed is cut as a torn tail, not reported (RS6).
+
+Tests:
+- `tatarus-receipt-spool::spool::a_copy_of_the_spool_opens_only_under_its_key_for_its_stream`
+- `tatarus-receipt-spool::spool::a_torn_tail_is_cut_on_the_next_open_and_the_chain_continues`
+- `tatarus-receipt-spool::spool::the_directory_is_locked_and_must_be_private`
+
 ### MEM-036: A personal entry is read only on an exact match on sub
 
 Partial; security-critical; components at level library.
@@ -3944,6 +3957,78 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
 
+### OBS-058: All other receipts are written first to a local spool on the node
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the ledger unreachable, 1,000 receipts handed to the recorder are written to the spool, where `read_spooled` finds all 1,000 while the ledger holds none, and the spool reports the ledger unreachable once. The shipper reads only bytes the writer has synchronised, so a receipt is in the spool before any copy of it is sent; once the ledger is reachable all 1,000 arrive and verify. Two receipts written and never shipped are read back from the directory with nothing running.
+
+**Does not show.** An enforcement point producing receipts outside the first class: the receipts are made by the test. The order of events while the ledger is reachable is shown by the writer publishing only synchronised bytes to the shipper, not by a tap on the link that compares the file and the wire; the tests show it in the outage case. The link is in process, and no network stream to a ledger exists (RS1).
+
+Tests:
+- `tatarus-receipt-spool::spool::a_thousand_receipts_made_while_the_ledger_is_down_all_arrive_later`
+- `tatarus-receipt-spool::spool::a_receipt_survives_a_restart_in_the_spool_and_is_delivered_by_the_next_run`
+
+### OBS-059: The local receipt spool is shipped continuously
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the ledger reachable, 200 receipts recorded in a burst arrive at the ledger while the spool runs, with no operator action and no shutdown; the spool's fill returns to zero, its status reports 200 written and 200 delivered, the level normal and the link connected, and the ledger records no gap. With 64 KiB segments, 600 receipts fill several segment files; once the ledger holds them the shipper deletes every segment but the live one, and the chain continues across the deleted ones to 610 receipts and a flushed shutdown.
+
+**Does not show.** Steady load over time: the tests record bursts and wait. No figure for how soon a receipt leaves the node is measured, and the specification gives none (`OBS-Q9`); `near zero` is shown as a fill of zero after the test's wait. The ledger is in process (RS1).
+
+Tests:
+- `tatarus-receipt-spool::spool::receipts_are_shipped_continuously_and_the_spool_stays_near_empty`
+- `tatarus-receipt-spool::spool::delivered_segments_are_deleted_and_the_chain_continues_across_them`
+
+### OBS-060: Writing a standard receipt adds no wait on the request path
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** With the node's audit key behind a gate the test holds shut, which stops the writer at its first signature as a disk that does not answer would, and the ledger unreachable, twenty calls to `Recorder::record` return within one second in all: eight are taken, which is the queue's limit (`max_queued` 8), and twelve are refused at once as `Full` rather than waited for. Nothing is written while the gate is shut. Once it opens, the eight are written, and once the ledger is reachable the ledger holds them.
+
+**Does not show.** A slow disk: the writer is held at the signature, before the write, which stops it in the same place. The latency a gateway adds to a call is not measured: no request path calls the recorder (RS1), and the bound shown is a second for twenty calls on one container, not a per-call figure.
+
+Tests:
+- `tatarus-receipt-spool::spool::recording_returns_at_once_while_the_writer_and_the_ledger_are_stuck`
+
+### OBS-061: Alerts fire when the local spool is 70% and 90% full
+
+Partial; not security-critical; components at level library, none, primitives.
+
+**Shows.** With the ledger unreachable and a capacity of 10, the observer is told once that the spool is at warning when the seventh receipt is accepted (70%), once that it is critical at the ninth (90%), and once that it is full at the tenth; each report names the level before it. When the ledger is reachable again and the spool drains, the level returns to normal and is reported, and each report follows from the one before.
+
+**Does not show.** An alerting pipeline: the alerts are values given to a `SpoolObserver`. The capacity is the configuration's count of entries, because the specification gives no figure (`OBS-Q9`, RS9). A fill that crosses two levels within 20 ms is reported as one change.
+
+Tests:
+- `tatarus-receipt-spool::spool::the_fill_is_reported_at_each_level_and_a_full_spool_refuses`
+
+### OBS-062: When the local spool is full, high-impact calls get 503
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** While the spool is full, `Recorder::admit_high_impact` answers `Refuse` with the configured `Retry-After` of 7 seconds and `record` answers `Full`; at every level under full it answers `Admit`. Once the ledger takes the backlog and the spool drains, high-impact calls are admitted again and a receipt is taken.
+
+**Does not show.** A high-impact call, a `503` to a caller, and a backend that receives nothing: no enforcement point asks the recorder (RS1). The spool does not know which calls are high-impact. A full spool records no gap marker for the receipts it refuses (`OBS-063`, RS4).
+
+Tests:
+- `tatarus-receipt-spool::spool::the_fill_is_reported_at_each_level_and_a_full_spool_refuses`
+
+### OBS-064: A node that shuts down gracefully flushes its spool before closing its ledger stream
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `Spool::shutdown` on a spool with fifty receipts writes them and a final checkpoint whose tree size is 50, delivers everything, and only then calls the link's `close_flushed` once: the ledger holds the chain to receipt 50, one countersigned checkpoint that is not marked late, and no gap; the report says flushed, 50 receipts, nothing undelivered and nothing lost. A recorder used after is refused as closed. The directory is left holding only the chain's end, and reads back empty. After an outage of 1,000 receipts the same shutdown ends with a countersigned checkpoint at 1,000. With the ledger unreachable, a shutdown with a 300 ms deadline returns in time without a flush, never calls `close_flushed`, and reports six undelivered entries that the next run delivers. A spool full at three entries still writes its final checkpoint, in the one place beyond the capacity kept for it, and the stream is closed with a checkpoint at tree size 3. A shutdown returns, without a flush, after the shipper's thread died in a panicking observer.
+
+**Does not show.** A termination signal: the process is the test, which calls `shutdown` itself. The stream to the ledger is in process (RS1), so the ledger is told of the close by a method call, not by a stream that ends.
+
+Tests:
+- `tatarus-receipt-spool::spool::a_graceful_shutdown_flushes_everything_and_closes_the_stream`
+- `tatarus-receipt-spool::spool::a_thousand_receipts_made_while_the_ledger_is_down_all_arrive_later`
+- `tatarus-receipt-spool::spool::a_shutdown_the_ledger_misses_keeps_the_undelivered_entries_for_the_next_run`
+- `tatarus-receipt-spool::spool::a_full_spool_still_writes_its_final_checkpoint_at_shutdown`
+- `tatarus-receipt-spool::spool::a_panic_on_a_spool_thread_does_not_hang_the_shutdown`
+
 ### OBS-065: An unflushed stream end makes the ledger mark the node's chain as a gap
 
 Partial; security-critical; components at level library.
@@ -4516,6 +4601,40 @@ Tests:
 - `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 - `tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap`
 
+### DEP-162: With the Audit Ledger down, receipts and checkpoints spool to local disk
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the link to the ledger returning unavailable, 1,000 receipts are recorded and written to the spool on disk, each signed with the node's audit key and chained to the one before; the ledger holds none and the spool holds all 1,000. When the link answers again, all 1,000 arrive in order, every one verifies against the chain (`append_receipt`), and the ledger records no gap; a flushed shutdown then delivers a checkpoint over all 1,000 that the ledger countersigns. A checkpoint signed on time while the ledger was unreachable waits in the spool and arrives when the ledger is back, verified and countersigned.
+
+**Does not show.** A ledger process stopped and started: the link is in process and is told to fail (RS1). The clock is manual, so the 1,000 receipts are covered by the final checkpoint alone; a checkpoint written during an outage is shown in the second test with one receipt. Receipts and checkpoints of one stream; 1,000 decisions on a node are 1,000 receipt bodies the test makes.
+
+Tests:
+- `tatarus-receipt-spool::spool::a_thousand_receipts_made_while_the_ledger_is_down_all_arrive_later`
+- `tatarus-receipt-spool::spool::a_checkpoint_spooled_through_an_outage_is_marked_late_and_a_prompt_one_is_not`
+
+### DEP-163: A checkpoint that arrives late is marked
+
+Partial; security-critical; components at level library.
+
+**Shows.** A checkpoint signed 10 s after the spool opened, with the ledger reachable, arrives at once and the ledger stores it without a late mark. The next, signed at 20 s while the ledger is unreachable, waits in the spool and arrives at 35 s, and the ledger stores it marked late, with the time it was signed and the time it arrived as the test set them. Both are countersigned.
+
+**Does not show.** Several intervals' worth of checkpoints: one is spooled. When a burst of spooled checkpoints arrives together the ledger marks late only the first, since it measures the arrival against the previous arrival (`OBS-085`, RS5); that is the ledger's rule and is not tested here. The outage is a link that answers unavailable, not a stopped ledger (RS1).
+
+Tests:
+- `tatarus-receipt-spool::spool::a_checkpoint_spooled_through_an_outage_is_marked_late_and_a_prompt_one_is_not`
+
+### DEP-164: High-impact calls get 503 once the local spool is full
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the ledger unreachable and the spool at its capacity, `Recorder::admit_high_impact` answers `Refuse` with a `Retry-After` of the configured 7 seconds, and `record` answers `Full`; under the capacity it admits. Once the ledger is reachable and the spool drains, it admits again.
+
+**Does not show.** A `503` on the wire, a `Retry-After` header and a backend that receives nothing: the answer is a value for an enforcement point that does not yet ask (RS1). The ledger is a link told to fail, not a stopped process.
+
+Tests:
+- `tatarus-receipt-spool::spool::the_fill_is_reported_at_each_level_and_a_full_spool_refuses`
+
 ### DEP-165: The primary database's deadline is 50 ms
 
 Partial; not security-critical; components at level library.
@@ -4758,6 +4877,21 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-016: Phase 0 delivers the local receipt spool
+
+Partial; security-critical; components at level library.
+
+**Shows.** `tatarus-receipt-spool` is a local receipt spool on the node's disk. Two receipts recorded while the ledger is unreachable are written, and the spool is then dropped without closing the stream; the drop writes what is queued and a final checkpoint, which a killed process would not (the torn tail below is what a kill leaves). With nothing running, `read_spool` reads the directory and finds both, in order, numbered 1 and 2; the next run of the spool on the same directory delivers them to the ledger and continues the chain with receipt 3. Five receipts and a final checkpoint that a shutdown could not deliver in 300 ms are still in the spool after it, the ledger holds only the twenty before them, and the next run delivers them, closes the gap the ledger had opened, and goes on. A frame that a crash left partly written at the end of the last segment, whether its length runs past the end or zero bytes follow it, is ignored by `read_spool` and cut by the next `open`, and the chain continues. A crash between the segment a compaction writes and the removal of the segments it replaces leaves both on disk; the next `open` reads them all, accepts the new header as the old chain with its checkpoints resumed, compacts again and continues, and `read_spool` reads them. A node whose clock is stepped back ten seconds behind the last checkpoint the ledger holds, coming back with a new key, signs its next checkpoint no earlier than that one, and the ledger countersigns it.
+
+**Does not show.** A Phase 0 node process. The decision is a `ReceiptBody` the test hands to `Recorder::record`; nothing decides a request. The process is not restarted: the spool is dropped and opened again in one process, which exercises the same recovery path. Whether the directory survives a replacement of the pod depends on the volume (`DEP-Q1`); the tests use a temporary directory on one container.
+
+Tests:
+- `tatarus-receipt-spool::spool::a_receipt_survives_a_restart_in_the_spool_and_is_delivered_by_the_next_run`
+- `tatarus-receipt-spool::spool::a_shutdown_the_ledger_misses_keeps_the_undelivered_entries_for_the_next_run`
+- `tatarus-receipt-spool::spool::a_torn_tail_is_cut_on_the_next_open_and_the_chain_continues`
+- `tatarus-receipt-spool::spool::a_crash_between_compaction_and_the_removal_of_the_old_segments_is_recovered`
+- `tatarus-receipt-spool::spool::a_node_whose_clock_is_behind_the_ledgers_last_checkpoint_resumes_after_it`
 
 ### RMP-020: Phase 0 writes the token profile as a conformance suite
 

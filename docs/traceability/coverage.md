@@ -59,7 +59,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
 | `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
 | `fast-path` | library | `tatarus-inspection` | none | 207 |
-| `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
+| `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-receipt-spool`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
 | `memory-guard` | library | `tatarus-memory`, `tatarus-memory-guard` | none | 161 |
 | `pap` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-trust`, `tatarus-registry` | none | 161 |
@@ -81,7 +81,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `relationship-store` | library | `tatarus-relationship`, `tatarus-relationship-openfga` | none | 25 |
 | `sdk` | library | `tatarus-sdk` | none | 20 |
 | `behaviour-detector` | library | `tatarus-behaviour-detector` | none | 14 |
-| `pep` | primitives | `tatarus-pep`, `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth`, `tatarus-trace` | none | 948 |
+| `pep` | primitives | `tatarus-pep`, `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth`, `tatarus-trace`, `tatarus-receipt-spool` | none | 948 |
 | `deep-path` | primitives | `tatarus-inspection` | none | 143 |
 | `docs` | none | none | none | 364 |
 | `operations` | none | none | none | 347 |

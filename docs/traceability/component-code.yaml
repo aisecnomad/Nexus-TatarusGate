@@ -25,13 +25,15 @@ components:
     - tatarus-schema
     - tatarus-edge-auth
     - tatarus-trace
+    - tatarus-receipt-spool
     note: 'tatarus-pep provides the typed 8-gate enforcement hook shared by both data planes
       and exercised end-to-end against tatarus-engine in crates/tatarus-engine/tests/eight_gate_slice.rs
       (PR #151), alongside strict MCP mediation, transport, and edge OAuth 2.1 validation
       (tatarus-edge-auth, ADR 0025). The level stays primitives until a running network enforcement
       point binary closes live proxy execution. tatarus-trace is the Gate 1 check of W3C trace
       context and baggage and an OTLP/HTTP exporter to a collector over mutual TLS; no binary calls
-      it yet (TR1).'
+      it yet (TR1). tatarus-receipt-spool is the local receipt spool an enforcement point records
+      standard receipts through; nothing calls it yet either (RS1).'
   token-service:
     level: library
     crates:
@@ -106,6 +108,7 @@ components:
     level: library
     crates:
     - tatarus-audit-ledger
+    - tatarus-receipt-spool
     - tatarus-wal
     - tatarus-trust
     - tatarus-crypto
@@ -113,7 +116,10 @@ components:
       RFC 6962 Merkle trees (0x00/0x01 domain separation, inclusion and consistency proofs), Key-Manager
       countersigned checkpoints with lag alerts, unflushed stream gap markers, verified spool gap closure,
       evidence pack export, and three-way WAL/mint completeness reconciliation. No network server or external
-      database is built here.
+      database is built here. tatarus-receipt-spool is the node's side of the stream, the local spool that
+      signs, chains, seals and ships receipts and checkpoints to the ledger (RMP-016, OBS-058..064,
+      DEP-162..164, DAT-170), tested against the ledger in process; no binary calls it and no network
+      link exists (RS1).
   egress:
     level: library
     crates:

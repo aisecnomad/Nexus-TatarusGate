@@ -2938,6 +2938,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-receipt-spool"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tatarus-audit-ledger",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-registry"
 version = "0.1.0"
 dependencies = [
