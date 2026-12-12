@@ -59,7 +59,9 @@ pub use certificate::{
 pub use payload::PayloadError;
 pub use role::Role;
 #[cfg(unix)]
-pub use rollback::{Accepted, MAX_ENTRIES, MAX_NAME_LEN, MAX_VERSION, RollbackError, VersionGuard};
+pub use rollback::{
+    Accepted, MAX_ENTRIES, MAX_NAME_LEN, MAX_VERSION, ObservedVersions, RollbackError, VersionGuard,
+};
 pub use roots::{
     MAX_ROOTS, MAX_SIGNERS, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument,
     TrustRootsError, TrustSigner,

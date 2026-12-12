@@ -64,6 +64,7 @@
 pub mod code;
 pub mod digest;
 pub mod display;
+pub mod payment;
 pub mod semantic;
 pub mod throughput;
 pub mod ticket;

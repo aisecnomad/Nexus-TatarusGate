@@ -196,7 +196,7 @@ impl Replication {
         }
     }
 
-    fn replicas(&self) -> &[ReplicaSpec] {
+    pub(crate) fn replicas(&self) -> &[ReplicaSpec] {
         match self {
             Self::Single(replica) => std::slice::from_ref(replica),
             Self::Quorum(set) => &set.replicas,

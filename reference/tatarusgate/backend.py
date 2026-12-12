@@ -48,17 +48,20 @@ class Egress:
         return low_s(jwt.encode(claims, self.signer, algorithm="ES256",
                                 headers={"typ": "at+jwt", "kid": "reference-exchange"}))
 
-    def send(self, request, mint):
+    def send(self, request, mint, conn=None):
         with self.tracing.http_span(SpanKind.CLIENT) as span:
             span.set_attribute("mcp.method.name", request["method"])
-            return self._send(request, mint, span)
+            return self._send(request, mint, span, conn)
 
-    def _send(self, request, mint, span):
-        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=1)
+    def _send(self, request, mint, span, conn=None):
+        own = conn is None
+        if own:
+            conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=1)
         try:
-            conn.connect()
-            if thumbprint(conn.sock.getpeercert(binary_form=True)) != self.expected:
-                raise Refusal(403, "backend_pin_mismatch")
+            if own:
+                conn.connect()
+                if thumbprint(conn.sock.getpeercert(binary_form=True)) != self.expected:
+                    raise Refusal(403, "backend_pin_mismatch")
             headers = {"Content-Type": "application/json", "MCP-Protocol-Version": VERSION,
                        "Mcp-Method": request["method"], "Authorization": "Bearer " + mint(request["method"])}
             if request["method"] == "tools/call":
@@ -84,25 +87,41 @@ class Egress:
         except (OSError, http.client.HTTPException) as err:
             raise Refusal(503, "backend_unavailable") from err
         finally:
-            conn.close()
+            if own:
+                conn.close()
 
     def forward(self, request, pin, mint):
-        listing = self.send({"jsonrpc": "2.0", "id": request["id"], "method": "tools/list"}, mint)
-        tools = listing.get("tools")
-        if not isinstance(tools, list) or len(tools) != 1 or admission_pin(tools[0]) != pin:
-            raise Refusal(403, "tool_pin_mismatch")
-        if request["method"] == "tools/list":
-            return {"tools": [TOOL]}
-        result = self.send(request, mint)
-        # This reference catalog has two public values. Validate the response
-        # against that closed vocabulary before releasing any backend bytes.
-        expected = {"content": [{"type": "text", "text": CATALOG[request["params"]["arguments"]["protocol"]]}]}
-        if result != expected:
-            raise Refusal(403, "output_refused")
-        return result
+        # tools/list and tools/call share one TLS connection, so a backend
+        # cannot present a different certificate or catalog between them
+        # (`TG-AUD-085`). The pin is checked on that connection before either
+        # request.
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=1)
+        try:
+            conn.connect()
+            if thumbprint(conn.sock.getpeercert(binary_form=True)) != self.expected:
+                raise Refusal(403, "backend_pin_mismatch")
+            listing = self.send(
+                {"jsonrpc": "2.0", "id": request["id"], "method": "tools/list"}, mint, conn)
+            tools = listing.get("tools")
+            if not isinstance(tools, list) or len(tools) != 1 or admission_pin(tools[0]) != pin:
+                raise Refusal(403, "tool_pin_mismatch")
+            if request["method"] == "tools/list":
+                return {"tools": [TOOL]}
+            result = self.send(request, mint, conn)
+            # This reference catalog has two public values. Validate the response
+            # against that closed vocabulary before releasing any backend bytes.
+            expected = {"content": [{"type": "text", "text": CATALOG[request["params"]["arguments"]["protocol"]]}]}
+            if result != expected:
+                raise Refusal(403, "output_refused")
+            return result
+        except (OSError, http.client.HTTPException) as err:
+            raise Refusal(503, "backend_unavailable") from err
+        finally:
+            conn.close()
 
 
 class CatalogHandler(ProtectedResourceHandler):
+    protocol_version = "HTTP/1.1"
     resource = LEAF_AUDIENCE
     authorization_server = LEAF_ISSUER
 

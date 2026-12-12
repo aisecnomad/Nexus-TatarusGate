@@ -94,6 +94,17 @@ def start_session_with_rules[T](
     if len(rules) > skills.MAX_ENTRIES:
         raise ActivationError("too many startup rules")
     verified_skills, remaining = skills._load_skills(packages)
+    return _start_verified(verified_skills, remaining, rules, start)
+
+
+def _start_verified[T](
+    verified_skills: Mapping[str, Mapping[str, bytes]],
+    remaining: int,
+    rules: Mapping[str, tuple[int, RulePins]],
+    start: Callable[[Mapping[str, Mapping[str, bytes]], Mapping[str, bytes]], T],
+) -> T:
+    if len(rules) > skills.MAX_ENTRIES:
+        raise ActivationError("too many startup rules")
     normalized = {}
     for path, (root, approved) in rules.items():
         source = _read_rule(root, path, remaining)

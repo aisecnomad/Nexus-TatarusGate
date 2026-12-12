@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
 	"testing"
@@ -512,6 +513,39 @@ func TestControlPlaneReconciler_ConcurrentRaceSafety(t *testing.T) {
 	wg.Wait()
 }
 
+func TestUntrustedHeaderContractParity(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "untrusted-headers", "policy.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read untrusted-header contract: %v", err)
+	}
+	var policy struct {
+		Exact              []string `json:"exact"`
+		Prefixes           []string `json:"prefixes"`
+		UntrustedSpellings []string `json:"untrusted_spellings"`
+		TrustedSpellings   []string `json:"trusted_spellings"`
+	}
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		t.Fatalf("parse untrusted-header contract: %v", err)
+	}
+	if !reflect.DeepEqual(policy.Exact, UntrustedHeadersStrippedAtEdge) {
+		t.Fatalf("exact denylist drifted from the contract\ncontract: %#v\ngo: %#v", policy.Exact, UntrustedHeadersStrippedAtEdge)
+	}
+	if !reflect.DeepEqual(policy.Prefixes, UntrustedHeaderPrefixesStrippedAtEdge) {
+		t.Fatalf("prefix denylist drifted from the contract\ncontract: %#v\ngo: %#v", policy.Prefixes, UntrustedHeaderPrefixesStrippedAtEdge)
+	}
+	for _, spelling := range policy.UntrustedSpellings {
+		if !IsUntrustedEdgeHeader(spelling) {
+			t.Fatalf("IsUntrustedEdgeHeader(%q) = false, want true", spelling)
+		}
+	}
+	for _, spelling := range policy.TrustedSpellings {
+		if IsUntrustedEdgeHeader(spelling) {
+			t.Fatalf("IsUntrustedEdgeHeader(%q) = true, want false", spelling)
+		}
+	}
+}
+
 func TestEdgeHeaderStrippingSliceIsolationAndRollbackConvergence(t *testing.T) {
 	// 1. Expanded headers, prefixes, and underscore-folded auth aliases from tatarus-envoy (#173).
 	for _, hdr := range []string{
@@ -999,6 +1033,11 @@ func buildSignedRegistrySnapshot(
 ) RegistrySnapshot {
 	t.Helper()
 	payloadBytes := buildRegistryFilePayloadBytes(t, version, backends, backendNS)
+	return signRegistryPayload(t, version, parentDigest, backends, backendNS, signers, payloadBytes)
+}
+
+func signRegistryPayload(t *testing.T, version uint64, parentDigest string, backends []string, backendNS map[string]string, signers map[string][]byte, payloadBytes []byte) RegistrySnapshot {
+	t.Helper()
 	sum := sha256.Sum256(payloadBytes)
 	digestHex := hex.EncodeToString(sum[:])
 
@@ -1308,7 +1347,7 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 		t.Fatalf("read registry-v1.dsse.json: %v", err)
 	}
 	v1Digest := digestOfEnvelope(v1Env)
-	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+	v1 := RegistrySnapshot{
 		Version:          1,
 		PayloadDigestHex: v1Digest,
 		Backends:         []string{"payments", "billing"},
@@ -1317,7 +1356,8 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 			"billing":  "billing-team",
 		},
 		DSSEEnvelopeJSON: v1Env,
-	}); err != nil {
+	}
+	if err := rec.ApplyRegistrySnapshot(v1); err != nil {
 		t.Fatalf("ApplyRegistrySnapshot Rust v1 fixture: %v", err)
 	}
 
@@ -1332,7 +1372,7 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 		t.Fatalf("read registry-v2.dsse.json: %v", err)
 	}
 	v2Digest := digestOfEnvelope(v2Env)
-	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+	v2 := RegistrySnapshot{
 		Version:          2,
 		PayloadDigestHex: v2Digest,
 		ParentDigestHex:  v1Digest,
@@ -1342,7 +1382,8 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 			"saas-crm": "sales",
 		},
 		DSSEEnvelopeJSON: v2Env,
-	}); err != nil {
+	}
+	if err := rec.ApplyRegistrySnapshot(v2); err != nil {
 		t.Fatalf("ApplyRegistrySnapshot Rust v2 fixture: %v", err)
 	}
 
@@ -1353,6 +1394,10 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 	if emitted, v := rec.ReconcileRoute(crmRoute); emitted == nil || len(v) != 0 {
 		t.Fatalf("expected remote_saas_mcp route admission from Rust v2 fixture, got %v", v)
 	}
+
+	t.Run("discovery isolates unchanged payments from sales promotion", func(t *testing.T) {
+		testDiscoveryRustRegistry(t, reviewers, v1, v2, payRoute, crmRoute)
+	})
 }
 
 func TestSignedReconcilerTrustImmutabilityAndDSSEAttackCases(t *testing.T) {

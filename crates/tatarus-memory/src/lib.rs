@@ -216,6 +216,17 @@ pub trait Store: Sync {
 
 /// Policy and taint effects provided by the enforcement point.
 pub trait Enforcement: Sync {
+    /// Re-read the authenticated tree at the write decision, after the exact
+    /// candidate is frozen. Return Unknown for any unresolved read, rollback
+    /// or uncertain authority. The session snapshot is only a floor.
+    /// Adapters without a live authority cannot create curated data.
+    fn current_taint(
+        &self,
+        _session: &Session<'_>,
+    ) -> impl Future<Output = Result<TaintView, Unavailable>> + Send {
+        async { Err(Unavailable) }
+    }
+
     /// Verifies the requested verb on the exact memory entry. Absence of a permit is a deny.
     fn permits(
         &self,

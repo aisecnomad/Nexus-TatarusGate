@@ -27,6 +27,13 @@ pub const MAX_ENTRIES: usize = 10_000;
 pub const DEFAULT_OPERATOR_RESERVE: usize = 2_000;
 /// Default per-tenant cap on automated revocation entries (V22).
 pub const DEFAULT_PER_TENANT_AUTOMATED_CAP: usize = 1_000;
+/// Automated quota at or above this share of the pool, or of one tenant's cap, is alerted.
+pub const AUTOMATED_QUOTA_ALERT_PERCENT: u64 = 80;
+/// Longest delegation tree, in milliseconds. A session cutoff older than this no longer
+/// covers a live tree, so it leaves the automated quota. This is
+/// `tatarus_core::delegation::TREE_MAX_TTL` (eight hours), copied so this crate does not
+/// take a dependency on the vocabulary crate.
+pub const MAX_TREE_LIFE_MS: u64 = 8 * 60 * 60 * 1_000;
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 
 /// Maximum number of signed records returned by one pull.
@@ -215,7 +222,9 @@ pub struct Kill {
     /// Stable operator- or issuer-supplied reason.
     pub reason_code: String,
     /// Write origin class governing journal admission quotas (V22).
-    /// Omitted on the wire when [`KillOrigin::Operator`] to preserve canonical compatibility.
+    ///
+    /// The v1 record hash omits the operator default. Only the request
+    /// encoding may emit an explicit operator field.
     #[serde(default, skip_serializing_if = "KillOrigin::is_operator")]
     pub origin: KillOrigin,
     /// Optional session-ending cutoff timestamp in Unix milliseconds (V23).
@@ -320,6 +329,11 @@ fn record_covers_request(committed: &Kill, requested: &Kill) -> bool {
 }
 
 /// A request to commit a revocation to one pinned authority.
+///
+/// A request without `kill.origin` defaults to [`KillOrigin::Automated`]. A stored
+/// journal record that omits the field stays [`KillOrigin::Operator`], which
+/// is the canonical form written before the field existed. An explicit
+/// `operator` or `automated` value is kept.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KillRequest {
@@ -328,9 +342,28 @@ pub struct KillRequest {
     /// Raw Ed25519 verification key pinned by the client.
     pub authority_key: [u8; 32],
     /// Statement the client is submitting.
+    #[serde(with = "SubmittedKill")]
     pub kill: Kill,
     /// Generate a new unpredictable challenge for each request.
     pub challenge: [u8; 32],
+}
+
+// Keep the request and signed journal encodings distinct. A remote derive
+// uses the same Rust fields in both directions without cloning the statement.
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "Kill", deny_unknown_fields)]
+struct SubmittedKill {
+    selector: Selector,
+    owner: String,
+    reason_code: String,
+    #[serde(default = "automated_origin")]
+    origin: KillOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_cutoff_unix_ms: Option<u64>,
+}
+
+const fn automated_origin() -> KillOrigin {
+    KillOrigin::Automated
 }
 
 /// Signed receipt binding a client request to its durable revocation record.
@@ -441,8 +474,6 @@ pub struct Authority {
     capacity: AuthorityCapacity,
     entries: Vec<Record<Kill>>,
     revoked: HashMap<Selector, SelectorState>,
-    automated_total: usize,
-    automated_by_tenant: HashMap<String, usize>,
 }
 
 /// Result of a verified repair of the local revocation journal.
@@ -604,8 +635,6 @@ impl Authority {
         }
         let mut entries = Vec::new();
         let mut revoked: HashMap<Selector, SelectorState> = HashMap::new();
-        let mut automated_total: usize = 0;
-        let mut automated_by_tenant: HashMap<String, usize> = HashMap::new();
         let journal = Journal::open(
             path,
             RECORD_DOMAIN,
@@ -619,13 +648,6 @@ impl Authority {
                     .map(|state| state.effective);
                 let next = next_effective_kill(existing, &record.body.payload)?;
                 let record_index = entries.len();
-                if record.body.payload.origin == KillOrigin::Automated {
-                    automated_total = automated_total.saturating_add(1);
-                    let count = automated_by_tenant
-                        .entry(record.body.payload.selector.tenant.clone())
-                        .or_insert(0);
-                    *count = count.saturating_add(1);
-                }
                 revoked.insert(
                     record.body.payload.selector.clone(),
                     SelectorState {
@@ -650,8 +672,6 @@ impl Authority {
             capacity,
             entries,
             revoked,
-            automated_total,
-            automated_by_tenant,
         })
     }
 
@@ -670,19 +690,18 @@ impl Authority {
     /// Return the automated slots that are free: what is left of the automated pool, or of
     /// the journal where operator kills have taken more than their reserve.
     ///
-    /// An operator's gauge for known limit I8. The pool is shared by every tenant and no
-    /// entry is ever released, so once this is zero no automated revocation lands for any
-    /// tenant, including one that has written nothing. While it is at least
-    /// [`AuthorityCapacity::per_tenant_automated_cap`], every tenant can still reach its cap
-    /// if no other tenant writes.
+    /// An operator's gauge for known limit I8. The pool is still one pool for every tenant.
+    /// Replaced and expired cutoffs release per-tenant quota but still occupy
+    /// real journal rows. The reserve must survive a restart and logout churn.
     #[must_use]
     pub fn remaining_automated_pool_slots(&self) -> usize {
-        let journal = self.capacity.max_entries.saturating_sub(self.entries.len());
-        let pool = self
-            .capacity
-            .automated_pool_limit()
-            .saturating_sub(self.automated_total);
-        journal.min(pool)
+        let written = self
+            .entries
+            .iter()
+            .filter(|entry| entry.body.payload.origin == KillOrigin::Automated)
+            .count();
+        let pool = self.capacity.automated_pool_limit().saturating_sub(written);
+        self.remaining_operator_slots().min(pool)
     }
 
     /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant
@@ -690,12 +709,64 @@ impl Authority {
     #[must_use]
     pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
         let free = self.remaining_automated_pool_slots();
-        let tenant_used = self.automated_by_tenant.get(tenant).copied().unwrap_or(0);
+        let by_tenant = self.automated_occupancy(unix_ms().unwrap_or(0));
+        let tenant_used = by_tenant.get(tenant).copied().unwrap_or(0);
         let tenant_remaining = self
             .capacity
             .per_tenant_automated_cap
             .saturating_sub(tenant_used);
         free.min(tenant_remaining)
+    }
+
+    /// Whether automated occupancy is at or above [`AUTOMATED_QUOTA_ALERT_PERCENT`] of the
+    /// shared pool or of any tenant's cap.
+    #[must_use]
+    pub fn automated_quota_alert(&self) -> bool {
+        let pool = self.capacity.automated_pool_limit();
+        let used = pool.saturating_sub(self.remaining_automated_pool_slots()) as u64;
+        let pool = pool as u64;
+        let percent = AUTOMATED_QUOTA_ALERT_PERCENT;
+        if pool > 0 && used.saturating_mul(100) >= pool.saturating_mul(percent) {
+            return true;
+        }
+        let cap = self.capacity.per_tenant_automated_cap as u64;
+        cap > 0
+            && self
+                .automated_occupancy(unix_ms().unwrap_or(0))
+                .values()
+                .any(|used| (*used as u64).saturating_mul(100) >= cap.saturating_mul(percent))
+    }
+
+    /// Automated records that still occupy quota: the effective record for its selector,
+    /// and, for a session cutoff, one a live tree could still be under.
+    fn automated_occupancy(&self, now_ms: u64) -> HashMap<String, usize> {
+        let mut by_tenant: HashMap<String, usize> = HashMap::new();
+        for (index, record) in self.entries.iter().enumerate() {
+            if !self.occupies_automated_slot(index, &record.body.payload, now_ms) {
+                continue;
+            }
+            let count = by_tenant
+                .entry(record.body.payload.selector.tenant.clone())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        by_tenant
+    }
+
+    fn occupies_automated_slot(&self, index: usize, kill: &Kill, now_ms: u64) -> bool {
+        if kill.origin != KillOrigin::Automated {
+            return false;
+        }
+        let Some(state) = self.revoked.get(&kill.selector) else {
+            return false;
+        };
+        if state.record_index != index {
+            return false;
+        }
+        match kill.session_cutoff_unix_ms {
+            None => true,
+            Some(cutoff) => now_ms < cutoff.saturating_add(MAX_TREE_LIFE_MS),
+        }
     }
 
     fn check_admission(&self, kill: &Kill) -> Result<()> {
@@ -707,14 +778,28 @@ impl Authority {
             KillOrigin::Operator => Ok(()),
             KillOrigin::Automated => {
                 ensure!(
-                    self.automated_total < self.capacity.automated_pool_limit(),
+                    self.remaining_automated_pool_slots() > 0,
                     "automated revocation pool exhausted; remaining capacity reserved for operator kills"
                 );
-                let tenant_used = self
-                    .automated_by_tenant
+                let now_ms = unix_ms().unwrap_or(0);
+                let by_tenant = self.automated_occupancy(now_ms);
+                // A newer cutoff for a selector that already holds a slot replaces it.
+                let replaces = self
+                    .revoked
+                    .get(&kill.selector)
+                    .and_then(|state| {
+                        self.entries
+                            .get(state.record_index)
+                            .map(|record| (state.record_index, record))
+                    })
+                    .is_some_and(|(index, record)| {
+                        self.occupies_automated_slot(index, &record.body.payload, now_ms)
+                    });
+                let tenant_used = by_tenant
                     .get(&kill.selector.tenant)
                     .copied()
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .saturating_sub(usize::from(replaces));
                 ensure!(
                     tenant_used < self.capacity.per_tenant_automated_cap,
                     "per-tenant automated revocation capacity exhausted"
@@ -735,11 +820,11 @@ impl Authority {
     ///
     /// What the two caps give: automated writes never take the operator reserve, and no one
     /// tenant takes more than its cap. What they do not give is a slot for every tenant
-    /// (known limit I8). The automated pool is one pool, the journal releases no entry, and
-    /// the authority takes the tenant and the origin of a write from its caller. Tenants
-    /// that each stay under their cap can therefore hold the whole pool between them, and a
-    /// tenant that arrives after that is refused its first revocation.
-    /// [`Self::remaining_automated_pool_slots`] is the gauge to alert on.
+    /// (known limit I8). The automated pool is one pool. A later session cutoff for the
+    /// same selector replaces the earlier per-tenant slot, and a cutoff older than the
+    /// longest delegation tree leaves the quota, but the journal file still keeps every
+    /// signed record. The authority takes the tenant of a write from its caller.
+    /// [`Self::automated_quota_alert`] is true at 80% of the pool or of a tenant cap.
     pub fn kill(&mut self, kill: Kill) -> Result<Record<Kill>> {
         self.commit_entry(kill, false).map(|(record, _)| record)
     }
@@ -771,14 +856,6 @@ impl Authority {
         };
         let (record, committed_at) = self.journal.append_with_timing(kill, measure)?;
         let record_index = self.entries.len();
-        if record.body.payload.origin == KillOrigin::Automated {
-            self.automated_total = self.automated_total.saturating_add(1);
-            let count = self
-                .automated_by_tenant
-                .entry(record.body.payload.selector.tenant.clone())
-                .or_insert(0);
-            *count = count.saturating_add(1);
-        }
         self.revoked.insert(
             record.body.payload.selector.clone(),
             SelectorState {

@@ -340,6 +340,24 @@ struct ModelLeaseEntry {
     lease_expires_at: UnixMillis,
 }
 
+/// A model-route outage lease is for one backend. A lease taken for `echo-tool`
+/// must not be served to `stripe-api`, even when both name the same secret
+/// (`TG-AUD-017`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModelLeaseKey {
+    backend: BackendName,
+    secret: VaultSecretRef,
+}
+
+impl ModelLeaseKey {
+    fn new(backend: &BackendName, secret: &VaultSecretRef) -> Self {
+        Self {
+            backend: backend.clone(),
+            secret: secret.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SecretBindingKey {
     vault_kind: crate::auth::ExternalVaultKind,
@@ -361,7 +379,7 @@ impl SecretBindingKey {
 /// `ARCH-071`, `ARCH-072`, `ARCH-176..179`, `DEP-120..122`, `RMP-058`).
 pub struct VaultBroker {
     max_credential_ttl: Duration,
-    model_leases: BTreeMap<VaultSecretRef, ModelLeaseEntry>,
+    model_leases: BTreeMap<ModelLeaseKey, ModelLeaseEntry>,
     secret_backend_bindings: BTreeMap<SecretBindingKey, BackendName>,
     strict_backend_binding: bool,
     approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
@@ -391,7 +409,7 @@ impl VaultBroker {
             max_credential_ttl: max_credential_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL),
             model_leases: BTreeMap::new(),
             secret_backend_bindings: BTreeMap::new(),
-            strict_backend_binding: false,
+            strict_backend_binding: true,
             approval_required_routes: BTreeSet::new(),
             route_approval_digests: BTreeMap::new(),
             consumed_single_use: BTreeMap::new(),
@@ -413,6 +431,9 @@ impl VaultBroker {
     /// Requires every released [`VaultSecretRef`] to have an explicit backend
     /// binding registered via [`Self::bind_secret_to_backend`] or
     /// [`VaultSecretRef::with_bound_backend`] (`TG-AUD-017`).
+    ///
+    /// This is the default. `false` is the explicit opt-out for a caller that
+    /// has not registered bindings yet and accepts the confused-deputy risk.
     #[must_use]
     pub const fn with_strict_backend_binding(mut self, strict: bool) -> Self {
         self.strict_backend_binding = strict;
@@ -788,7 +809,7 @@ impl VaultBroker {
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
                     let lease_cred = cred.clone_for_model_lease(cred.expires_at());
                     self.store_model_lease(
-                        secret_ref.clone(),
+                        ModelLeaseKey::new(request.target_backend, secret_ref),
                         ModelLeaseEntry {
                             issued_at: now,
                             credential: lease_cred,
@@ -810,13 +831,15 @@ impl VaultBroker {
                     err,
                     VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)
                 ) {
-                    self.model_leases.remove(secret_ref);
+                    self.model_leases
+                        .remove(&ModelLeaseKey::new(request.target_backend, secret_ref));
                 }
                 if allow_model_lease
                     && request.route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                 {
-                    let lease_hit = self.model_leases.get(secret_ref).and_then(|entry| {
+                    let lease_key = ModelLeaseKey::new(request.target_backend, secret_ref);
+                    let lease_hit = self.model_leases.get(&lease_key).and_then(|entry| {
                         if entry.issued_at <= now
                             && now <= entry.lease_expires_at
                             && now < entry.credential.expires_at()
@@ -838,7 +861,8 @@ impl VaultBroker {
                         };
                     }
                     // Discard the lease after a rollback or expiration.
-                    self.model_leases.remove(secret_ref);
+                    self.model_leases
+                        .remove(&ModelLeaseKey::new(request.target_backend, secret_ref));
                 }
 
                 ReleaseOutcome::Outage(VaultOutage {
@@ -900,7 +924,7 @@ impl VaultBroker {
         }
     }
 
-    fn store_model_lease(&mut self, key: VaultSecretRef, entry: ModelLeaseEntry) {
+    fn store_model_lease(&mut self, key: ModelLeaseKey, entry: ModelLeaseEntry) {
         if self.model_leases.len() >= MAX_MODEL_LEASES
             && !self.model_leases.contains_key(&key)
             && let Some(oldest) = self

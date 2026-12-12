@@ -53,6 +53,13 @@ struct Keys {
 struct TestPolicy(AtomicUsize);
 
 impl Enforcement for TestPolicy {
+    async fn current_taint(&self, _: &Session<'_>) -> Result<TaintView, Unavailable> {
+        Ok(TaintView::Known(TaintFlags {
+            untrusted_content: self.0.load(Ordering::Relaxed) != 0,
+            sensitive_data: false,
+        }))
+    }
+
     fn permits(&self, _: &Session<'_>, _: &EntryKey, _: Action) -> Result<bool, Unavailable> {
         Ok(true)
     }
@@ -423,7 +430,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             "SELECT count(*) FROM tatarus_memory.entry WHERE ciphertext IS NOT NULL"
         )
         .trim(),
-        "2"
+        "2",
+        "the late legal hold must preserve both intact ciphertexts"
     );
     db.sql(
         DATABASE,

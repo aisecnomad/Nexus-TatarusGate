@@ -149,7 +149,7 @@ fn the_per_tenant_share_is_half_of_the_tracker() {
 fn full_tracker_fails_closed_and_never_evicts_a_live_consumed_handle() {
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expires_at = T0.plus(Duration::from_secs(60));
 
     // H1 is redeemed first, so it is the earliest-expiring entry in the tracker.
@@ -212,7 +212,7 @@ fn one_tenant_cannot_fill_the_tracker_for_another() {
     // handle is still released.
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expires_at = T0.plus(Duration::from_secs(60));
     fill_tracker(
         &mut broker,
@@ -254,7 +254,7 @@ fn one_tenant_cannot_fill_the_tracker_for_another() {
 fn expired_entries_free_tracker_capacity_at_their_expiry() {
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expiry = T0.plus(Duration::from_secs(30));
     fill_tracker(
         &mut broker,
@@ -328,7 +328,7 @@ fn fill_tracker_at(
 fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let bound = T0.plus(MAX_SINGLE_USE_PROOF_LIFETIME);
 
     // A day-long handle would hold its tracker entry for a day.
@@ -397,13 +397,13 @@ fn a_clock_that_runs_backwards_does_not_bring_back_an_evicted_proof() {
     // evicts it; P presented again at its expiry - 1 ms must not be released.
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expiry = T0.plus(Duration::from_secs(60));
     for proof in [
         handle("p-handle", expiry),
         approval_token("p-token", expiry),
     ] {
-        let mut broker_for_proof = VaultBroker::default();
+        let mut broker_for_proof = VaultBroker::default().with_strict_backend_binding(false);
         let first = release(
             &mut broker_for_proof,
             &mut vault,
@@ -457,7 +457,7 @@ fn a_clock_that_runs_backwards_does_not_bring_back_an_evicted_proof() {
 fn a_handle_flagged_as_already_consumed_is_refused_before_the_vault() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let ReleaseProof::CallHandle(mut flagged) = handle("flagged", T0.plus(Duration::from_secs(30)))
     else {
         panic!("handle() builds a call handle");
@@ -482,7 +482,7 @@ fn a_handle_flagged_as_already_consumed_is_refused_before_the_vault() {
 fn the_same_handle_identifier_in_two_tenants_is_two_handles() {
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expires_at = T0.plus(Duration::from_secs(30));
     for (tenant, sref) in [(TENANT_A, &sref_a), (TENANT_B, &sref_b)] {
         let proof = handle_for(tenant, "shared-id", expires_at);
@@ -517,7 +517,7 @@ fn the_same_handle_identifier_in_two_tenants_is_two_handles() {
 fn a_handle_served_from_a_model_lease_is_still_consumed() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expires_at = T0.plus(Duration::from_secs(30));
     let first = handle("lease-maker", expires_at);
     let out = release(
@@ -568,7 +568,7 @@ fn a_handle_served_from_a_model_lease_is_still_consumed() {
 fn malformed_handle_identifiers_are_denied_before_the_vault_is_contacted() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let expires_at = T0.plus(Duration::from_secs(60));
 
     for bad in ["".to_owned(), "h".repeat(MAX_REF_LEN + 1)] {

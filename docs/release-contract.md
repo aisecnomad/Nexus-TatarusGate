@@ -116,9 +116,35 @@ made on.
   `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward, acknowledged by a
   quorum before the credential is asked for. The port refuses facts whose `target` is not the
   audience the Registry gives the route, so the destination in the signed record is the one the
-  credential and the request go to. That is one port in a library test. The
-  token-exchange port has no implementation against the Token Service, no server puts the path
-  behind Envoy, and nothing compares the digest with the decision
+  credential and the request go to. `crates/tatarus-extproc-server` now puts that path behind
+  Envoy's two gRPC services over mutual TLS: in `crates/tatarus-extproc-server/tests/server_path.rs`
+  a client playing Envoy's filters runs `Check` and the `ext_proc` stream against the server, and
+  Envoy is told to forward the Engine's payload with the exchanged credential while the signed
+  intent and outcome land on WAL replicas. `tests/ext_authz_contract.rs` and
+  `tests/ext_proc_contract.rs` hold the server to what each of Envoy's clients does with its
+  replies: the call tag in the header field Envoy's authorizer reads, `Check` as one message,
+  every `ext_proc` message answered in its own kind and a buffered body as soon as it arrives,
+  every trailer removed in both directions (a trailer Envoy keeps from a processor, which it
+  would fail the call on, refuses the call or withholds the response instead), a stream whose
+  bodies are not buffered refused before the Engine, and a sent call's outcome recorded however
+  its stream ends.
+  In `crates/tatarus-extproc-server/tests/deployment_path.rs`
+  the same client runs against the server's `deployment` module, which binds the ports to a signed
+  Registry, the Token Service's resource-server verifier over its published working certificates,
+  a revocation replica, a per-route rate limit, the decision Engine over the platform floor and a
+  team bundle, and the signed WAL recorder: a governed read is authorised, forwarded in canonical
+  form, recorded and released, and a foreign credential, a killed workload, an unlisted tool, a
+  call no policy permits, a route at its rate and an unreadable answer are each refused or
+  withheld. The `tatarus-extproc-server serve` binary builds that deployment from files and serves
+  nothing until each has verified: in `crates/tatarus-extproc-server/tests/service_binary.rs` it
+  starts from a signed Registry, trust roots, working certificates, platform bundle and audit key on
+  disk, follows a revocation authority over mutual TLS, answers a client playing Envoy, reloads on
+  `SIGHUP` and stops on `SIGTERM`, and it refuses to start on roots other than the pinned document
+  or an audit key certified for another workload. `tests/inputs.rs` covers the other refusals,
+  among them a bundle proved against another Cedar schema than the one the Registry generates. The
+  token-exchange port has no implementation against the Token Service (`NoExchange` refuses every
+  call), no running Envoy has consulted the server, and nothing compares the digest with the
+  decision
   ([known limit P1](kernel/known-limits.md), issues
   [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).

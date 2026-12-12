@@ -9,8 +9,9 @@ mod fixture;
 mod promotion;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fixture::{DATABASE, Database, WRITER};
 use tatarus_canon::canonical_bytes_of;
@@ -49,6 +50,28 @@ async fn ledger(
 
 fn identity(name: &str) -> SpiffeId {
     SpiffeId::parse(&format!("spiffe://discovery.test/ns/finance/sa/{name}")).unwrap()
+}
+
+fn reload_writer(database: &Database, settings: &str, expected: &str) {
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(database.root.path().join("data/postgresql.conf"))
+        .unwrap();
+    writeln!(config, "{settings}").unwrap();
+    drop(config);
+    assert_eq!(
+        database.sql(DATABASE, "SELECT pg_reload_conf()").trim(),
+        "t"
+    );
+    let started = Instant::now();
+    let probe = "SELECT current_setting('synchronous_commit') || '/' || current_setting('transaction_read_only')";
+    while database.sql(DATABASE, probe).trim() != expected {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "writer settings did not reload"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn finding(name: &str) -> Finding {
@@ -153,12 +176,30 @@ async fn scope_budget_and_replay_state_survive_new_sessions() {
         findings: vec![finding("alpha")],
     };
 
+    assert!(
+        first
+            .active_holds(&tenant, &pin.scope, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let unknown_scope = ScopeName::parse("cluster:unknown").unwrap();
+    assert!(matches!(
+        first.active_holds(&tenant, &unknown_scope, now).await,
+        Err(LedgerError::Evidence(EvidenceError::Scope))
+    ));
+    reload_writer(
+        &database,
+        "synchronous_commit = remote_apply",
+        "remote_apply/off",
+    );
     let decision = first
         .record(verified(&pin, &signer, &report, now), &view, now)
         .await
         .unwrap();
     assert_eq!(decision.mode, Mode::Audit);
     assert!(decision.response.holds.is_empty());
+    reload_writer(&database, "synchronous_commit = on", "on/off");
     database.sql(
         DATABASE,
         "UPDATE tatarus_discovery.scope SET mode = 'enforce'",
@@ -179,6 +220,41 @@ async fn scope_budget_and_replay_state_survive_new_sessions() {
 
     let acknowledged = first.active_holds(&tenant, &pin.scope, now).await.unwrap();
     assert_eq!(acknowledged.len(), 3);
+    let mut incomplete = report.clone();
+    incomplete.sequence = 3;
+    incomplete.exit_code = 3;
+    for (settings, expected) in [
+        ("synchronous_commit = off", "off/off"),
+        (
+            "synchronous_commit = on\ndefault_transaction_read_only = on",
+            "on/on",
+        ),
+    ] {
+        reload_writer(&database, settings, expected);
+        let read_refused = matches!(
+            first.active_holds(&tenant, &pin.scope, now).await,
+            Err(LedgerError::Unavailable)
+        );
+        let write_refused = matches!(
+            second
+                .record(verified(&pin, &signer, &incomplete, now), &view, now)
+                .await,
+            Err(LedgerError::Unavailable)
+        );
+        assert!(
+            read_refused && write_refused,
+            "settings {expected}, read refused {read_refused}, write refused {write_refused}"
+        );
+        assert_eq!(
+            database.sql(DATABASE, "SELECT last_sequence, frozen, (SELECT count(*) FROM tatarus_discovery.hold) FROM tatarus_discovery.scope").trim(),
+            "2|f|3"
+        );
+    }
+    reload_writer(&database, "default_transaction_read_only = off", "on/off");
+    assert_eq!(
+        first.active_holds(&tenant, &pin.scope, now).await.unwrap(),
+        acknowledged
+    );
     drop(first);
     promotion::wait_for_replay(&database, &standby);
     assert!(matches!(

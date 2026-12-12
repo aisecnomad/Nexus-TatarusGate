@@ -110,6 +110,32 @@ pub enum IdentityError {
         /// The permission bits that were found.
         mode: u32,
     },
+    /// A file that is not the private key can be written by its group or by everyone.
+    ///
+    /// The certificate chain and the trust bundle are what peers are verified against and what
+    /// this workload is taken to be: whoever can replace one of them can add a certificate
+    /// authority this process will believe, or make it present another identity.
+    #[error(
+        "the {part} file {path:?} has mode {mode:03o}; group and others must not be able to write it"
+    )]
+    FileWritableByOthers {
+        /// Which part the file holds.
+        part: IdentityPart,
+        /// The path from configuration.
+        path: PathBuf,
+        /// The permission bits that were found.
+        mode: u32,
+    },
+    /// A file is owned by an account that is neither this process's nor root's.
+    #[error(
+        "the {part} file {path:?} is owned by an account that is neither this process's nor root"
+    )]
+    FileOwner {
+        /// Which part the file holds.
+        part: IdentityPart,
+        /// The path from configuration.
+        path: PathBuf,
+    },
     /// A file or a PEM document is larger than [`MAX_IDENTITY_FILE_BYTES`].
     #[error("the {part} is larger than {MAX_IDENTITY_FILE_BYTES} bytes")]
     TooLarge {
@@ -181,6 +207,11 @@ pub enum IdentityError {
 }
 
 /// Where the three parts of an identity are on disk, as PEM files.
+///
+/// Each file must be owned by the account that runs the process, or by root, and not be writable
+/// by group or others; the private key must also be closed to group and others for reading. The
+/// checks are made on the file that is opened, so a path that is a link is followed and the file
+/// it leads to is what is checked: a mounted secret volume is made of such links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityPaths {
     /// The certificate chain: the leaf first, then any intermediates.
@@ -394,7 +425,10 @@ impl WorkloadIdentity {
     ///
     /// # Errors
     /// Returns [`IdentityError::KeyFilePermissions`] when the private key
-    /// file is accessible to its group or to others, and otherwise as
+    /// file is accessible to its group or to others,
+    /// [`IdentityError::FileWritableByOthers`] when another file can be written
+    /// by them, [`IdentityError::FileOwner`] when a file belongs to an account
+    /// that is neither this process's nor root's, and otherwise as
     /// [`WorkloadIdentity::from_pem`] or for a file that cannot be read.
     pub fn from_files(paths: &IdentityPaths) -> Result<Self, IdentityError> {
         let chain = read_bounded(&paths.certificate_chain, IdentityPart::CertificateChain)?;
@@ -1022,8 +1056,10 @@ fn signing_key(pem: &[u8]) -> Result<Arc<dyn rustls::sign::SigningKey>, Identity
         .map_err(|_| IdentityError::UnsupportedKey)
 }
 
-/// Reads a whole file, refusing one that is not a regular file, is too large
-/// or, for the private key, is accessible to anyone but its owner.
+/// Reads a whole file, refusing one that is not a regular file, is too large,
+/// is writable by group or others, belongs to an account that is neither this
+/// process's nor root's or, for the private key, is accessible to anyone but
+/// its owner.
 fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, IdentityError> {
     let read_error = |source| IdentityError::Read {
         part,
@@ -1040,14 +1076,25 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
             path: path.to_owned(),
         });
     }
-    if part == IdentityPart::PrivateKey {
-        let mode = metadata.mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(IdentityError::KeyFilePermissions {
-                path: path.to_owned(),
-                mode,
-            });
-        }
+    let mode = metadata.mode() & 0o777;
+    if part == IdentityPart::PrivateKey && mode & 0o077 != 0 {
+        return Err(IdentityError::KeyFilePermissions {
+            path: path.to_owned(),
+            mode,
+        });
+    }
+    if mode & 0o022 != 0 {
+        return Err(IdentityError::FileWritableByOthers {
+            part,
+            path: path.to_owned(),
+            mode,
+        });
+    }
+    if !owner_may_control(metadata.uid(), rustix::process::geteuid().as_raw()) {
+        return Err(IdentityError::FileOwner {
+            part,
+            path: path.to_owned(),
+        });
     }
     // One byte more than the limit is read so that "exactly at the limit"
     // and "over it" can be told apart without trusting the reported size.
@@ -1064,11 +1111,27 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
     Ok(contents)
 }
 
+/// Whether a file owned by `owner` is one this process, running as `effective`, may take to be
+/// under its operator's control: its own, or root's, who can change the process anyway.
+const fn owner_may_control(owner: u32, effective: u32) -> bool {
+    owner == effective || owner == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tatarus_core::{ManualClock, TrustDomain};
+
     use tatarus_devpki::{DevCa, LeafTemplate};
+
+    #[test]
+    fn a_file_is_under_control_when_it_is_the_processs_own_or_roots() {
+        assert!(owner_may_control(1000, 1000));
+        assert!(owner_may_control(0, 1000));
+        assert!(owner_may_control(0, 0));
+        assert!(!owner_may_control(1001, 1000));
+        assert!(!owner_may_control(1000, 0));
+    }
 
     #[test]
     fn workload_api_replacement_honors_not_before_skew_and_keeps_valid_identity_on_refusal() {

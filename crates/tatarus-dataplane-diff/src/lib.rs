@@ -1,7 +1,10 @@
 //! Phase 2 Cross-Data-Plane Conformance, Pin-Drift Gate & Cedar Scenarios
 //! (`RMP-056`, `RMP-063`, `RMP-064`, `RMP-066`).
 //!
-//! The workspace CI suite exercises the following in-process models. Acceptance for
+//! The workspace CI suite exercises the following in-process models. It compares
+//! `tatarus-pep` with itself in Envoy filter order. It does not run the stock
+//! Envoy binary. `examples/envoy-baseline` rehearses that binary's request path
+//! only and is not this matrix (`TG-AUD-077`). Acceptance for
 //! `RMP-054`, `RMP-056`, `RMP-063` and `RMP-064` still requires runs through the tested fork
 //! and plain Envoy image listeners with independent backend observations of credentials and bytes.
 //!
@@ -30,7 +33,8 @@ pub use cedar_scenarios::{
     CedarScenarioOutcome, CedarScenarioResult, Phase2CedarSuiteReport, run_phase2_cedar_scenarios,
 };
 pub use pin_gate::{
-    DriftFinding, DriftKind, MediatedToolsList, PinGateError, mediate_tool_call, mediate_tools_list,
+    DriftFinding, DriftKind, MediatedToolsList, PinGateError, PinGateTarget, mediate_tool_call,
+    mediate_tools_list,
 };
 pub use replay::{
     ConformanceMatrixReport, DataPlaneObservation, DataPlaneRow, DecisionDivergence,

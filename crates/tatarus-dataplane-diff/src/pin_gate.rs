@@ -15,9 +15,52 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::Value;
-use tatarus_core::{BackendName, Reason, Refusal, Stage, ToolName, TraceId, UnixMillis};
+use tatarus_core::{BackendName, Reason, Refusal, RouteId, Stage, ToolName, TraceId, UnixMillis};
 use tatarus_mcp::{Era, FilteredToolsList, HeaderBindings, ToolsListError, filter_tools_list};
 use tatarus_registry::{Registry, ToolEntry, ToolVerdict};
+
+/// The authenticated route and the backend whose live pins are being checked.
+/// Backend-only callers can check ordinary reads, but cannot establish
+/// authority for a write, financial transaction or external sink.
+#[derive(Debug, Clone, Copy)]
+pub struct PinGateTarget<'a> {
+    backend: &'a BackendName,
+    route: Option<&'a RouteId>,
+}
+
+impl<'a> PinGateTarget<'a> {
+    /// Bind both the list and direct calls to the route the request arrived on.
+    #[must_use]
+    pub const fn on_route(route: &'a RouteId, backend: &'a BackendName) -> Self {
+        Self {
+            backend,
+            route: Some(route),
+        }
+    }
+
+    fn admits(self, registry: &Registry, tool: &ToolName, now: UnixMillis) -> bool {
+        match self.route {
+            Some(id) => {
+                registry
+                    .route(id)
+                    .is_some_and(|route| &route.backend == self.backend)
+                    && registry.assure_tool_call(id, tool, now).is_ok()
+            }
+            None => registry
+                .tool_at(self.backend, tool, now)
+                .is_some_and(|entry| !entry.is_irreversible()),
+        }
+    }
+}
+
+impl<'a> From<&'a BackendName> for PinGateTarget<'a> {
+    fn from(backend: &'a BackendName) -> Self {
+        Self {
+            backend,
+            route: None,
+        }
+    }
+}
 
 /// Classification of a non-visible or missing tool detected at the gateway (`RMP-063`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +123,9 @@ pub enum PinGateError {
     },
 }
 
-/// Mediates a raw MCP `tools/list` result (`served_result`) from `backend` against `registry`
-/// (`RMP-063`).
+/// Mediates a raw MCP `tools/list` result against `registry` (`RMP-063`).
+/// Only tools admitted for the [target](PinGateTarget) may be listed, even
+/// if their pins match and the caller's allowlist names them.
 ///
 /// Any tool whose `description` (or `title`, `inputSchema`, `outputSchema`, `annotations`, `_meta`)
 /// differs from its `rfc8785-jcs-v2` pin in `registry` receives [`ToolVerdict::HiddenDrifted`], is
@@ -97,9 +141,9 @@ pub enum PinGateError {
 ///
 /// # Errors
 /// Returns [`PinGateError::InvalidToolsList`] if `served_result` is not an object with a `tools` array.
-pub fn mediate_tools_list(
+pub fn mediate_tools_list<'a>(
     registry: &Registry,
-    backend: &BackendName,
+    target: impl Into<PinGateTarget<'a>>,
     served_result: &Value,
     caller_allowed: Option<&BTreeSet<ToolName>>,
     era: Era,
@@ -112,6 +156,8 @@ pub fn mediate_tools_list(
         return Err(PinGateError::InvalidToolsList(ToolsListError::NotAToolList));
     };
 
+    let target = target.into();
+    let backend = target.backend;
     let list_verdict = registry.check_tools_list_at(backend, raw_tools, now);
     let mut approved_visible = BTreeSet::new();
     let mut findings = Vec::new();
@@ -152,7 +198,7 @@ pub fn mediate_tools_list(
                     } else {
                         let allowed_for_caller =
                             caller_allowed.is_none_or(|set| set.contains(name));
-                        if allowed_for_caller {
+                        if allowed_for_caller && target.admits(registry, name, now) {
                             approved_visible.insert(name.clone());
                         }
                     }
@@ -207,19 +253,22 @@ pub fn mediate_tools_list(
 /// 3. `live_served_tools` is empty/missing `tool`, OR
 /// 4. `tool`'s live descriptor on the server differs from its pinned `rfc8785-jcs-v2` form, OR
 /// 5. `tool`'s pinned `inputSchema` carries malformed, duplicate, or unreachable `x-mcp-header`
-///    bindings (`NTG-SWARM-017`).
+///    bindings (`NTG-SWARM-017`), OR
+/// 6. the signed route or tool fails the same [assurance check](PinGateTarget) as discovery.
 ///
 /// # Errors
 /// Returns [`PinGateError::ToolNotApprovedOrDrifted`] when the tool is unregistered, missing,
-/// drifted, quarantined with its backend, or carries invalid `x-mcp-header` schema bindings.
-pub fn mediate_tool_call<'a>(
+/// drifted, quarantined, denied for this route or has invalid `x-mcp-header` bindings.
+pub fn mediate_tool_call<'a, 'b>(
     registry: &'a Registry,
-    backend: &BackendName,
+    target: impl Into<PinGateTarget<'b>>,
     tool: &ToolName,
     live_served_tools: &[Value],
     trace_id: &TraceId,
     now: UnixMillis,
 ) -> Result<&'a ToolEntry, PinGateError> {
+    let target = target.into();
+    let backend = target.backend;
     let deny = || PinGateError::ToolNotApprovedOrDrifted {
         backend: backend.clone(),
         tool: tool.clone(),
@@ -229,7 +278,7 @@ pub fn mediate_tool_call<'a>(
 
     // The review decides first: a quarantined backend runs nothing, whatever the live
     // definitions say (`MED-026`, `MED-027`).
-    if registry.backend_quarantined_at(backend, now) {
+    if !target.admits(registry, tool, now) {
         return Err(deny());
     }
 
