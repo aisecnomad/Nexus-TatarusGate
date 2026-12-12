@@ -21,8 +21,8 @@ use tatarus_core::{Namespace, SpiffeId, TrustDomain};
 use tatarus_inference::ModelPin;
 use tatarus_inspection::admission::Unavailable;
 use tatarus_inspection::{
-    DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_MAX_WINDOWS, DEFAULT_WINDOW_BYTES, DetectorPin,
-    FastPathError, RouterError, verify_distinct_model_family,
+    DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_MAX_WINDOWS, DEFAULT_PENDING_TICKET_TTL,
+    DEFAULT_WINDOW_BYTES, DetectorPin, FastPathError, RouterError, verify_distinct_model_family,
 };
 use tatarus_net::{
     Address, AddressError, Destination, ExpectedServer, IdentityError, IdentityPaths, ServerLimits,
@@ -31,8 +31,8 @@ use tatarus_net::{
 use thiserror::Error;
 
 use crate::deep_path::{
-    AdmissionShares, DEFAULT_HOLD_CONTINUATION, DEFAULT_UPSTREAM_MARGIN, DeepPathConfig,
-    TenantShare,
+    AdmissionShares, DEFAULT_HOLD_CONTINUATION, DEFAULT_MAX_DEADLINE, DEFAULT_MAX_UPSTREAM_CALL,
+    DEFAULT_UPSTREAM_MARGIN, DeepPathConfig, TenantShare,
 };
 use crate::fast_path::FastPathLimits;
 use crate::server::BodyLimits;
@@ -217,6 +217,17 @@ pub struct LimitsConfig {
     pub upstream_margin_ms: u64,
     /// How long a hold-mode audit may run past the caller's hold deadline.
     pub hold_continuation_ms: u64,
+    /// The longest `deadline_ms` an audit request may carry. A longer one is
+    /// refused as `bad_deadline`. From 1 to the lifetime of a pending ticket
+    /// (900000), 10000 by default.
+    pub max_deadline_ms: u64,
+    /// The longest one exchange with the upstream auditor may run, whatever
+    /// deadline the request carried. It bounds how long a worker is held. From
+    /// 1 to the lifetime of a pending ticket (900000), 10000 by default.
+    pub max_upstream_call_ms: u64,
+    /// How long a request body may take to arrive once its head has. From 1 to
+    /// `request_timeout_ms`, 10000 by default.
+    pub body_read_timeout_ms: u64,
     /// How many connections are served at once.
     pub max_connections: usize,
     /// How many connections one caller may hold.
@@ -239,6 +250,9 @@ impl Default for LimitsConfig {
                 .unwrap_or(u64::MAX),
             hold_continuation_ms: u64::try_from(DEFAULT_HOLD_CONTINUATION.as_millis())
                 .unwrap_or(u64::MAX),
+            max_deadline_ms: millis(DEFAULT_MAX_DEADLINE),
+            max_upstream_call_ms: millis(DEFAULT_MAX_UPSTREAM_CALL),
+            body_read_timeout_ms: millis(body.read_timeout),
             max_connections: server.max_connections,
             max_connections_per_peer: server.max_connections_per_peer,
             request_timeout_ms: u64::try_from(server.request_timeout.as_millis())
@@ -420,6 +434,25 @@ impl Config {
         if limits.request_timeout_ms == 0 {
             return Err(invalid("limits.request_timeout_ms must be positive"));
         }
+        let ticket_lifetime = millis(DEFAULT_PENDING_TICKET_TTL);
+        let max_deadline = within(
+            "max_deadline_ms",
+            limits.max_deadline_ms,
+            ticket_lifetime,
+            "the lifetime of a pending ticket",
+        )?;
+        let max_upstream_call = within(
+            "max_upstream_call_ms",
+            limits.max_upstream_call_ms,
+            ticket_lifetime,
+            "the lifetime of a pending ticket",
+        )?;
+        let body_read_timeout = within(
+            "body_read_timeout_ms",
+            limits.body_read_timeout_ms,
+            limits.request_timeout_ms,
+            "limits.request_timeout_ms",
+        )?;
 
         let identity = IdentityPaths {
             certificate_chain: self.identity.certificate_chain,
@@ -451,11 +484,14 @@ impl Config {
                 admission,
                 upstream_margin: Duration::from_millis(limits.upstream_margin_ms),
                 hold_continuation: Duration::from_millis(limits.hold_continuation_ms),
+                max_deadline,
+                max_upstream_call,
             },
             upstream,
             body_limits: BodyLimits {
                 max_classify_body_bytes: limits.max_classify_body_bytes,
                 max_audit_body_bytes: limits.max_audit_body_bytes,
+                read_timeout: body_read_timeout,
             },
             server_limits: ServerLimits {
                 max_connections: limits.max_connections,
@@ -469,6 +505,22 @@ impl Config {
 
 fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(message.into())
+}
+
+/// A duration in whole milliseconds, saturating.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The limit `name`, in milliseconds, as a duration: at least 1 and at most
+/// `max`, which `bound` names.
+fn within(name: &str, value: u64, max: u64, bound: &str) -> Result<Duration, ConfigError> {
+    if value == 0 || value > max {
+        return Err(invalid(format!(
+            "limits.{name} must be between 1 and {max} ({bound}), not {value}"
+        )));
+    }
+    Ok(Duration::from_millis(value))
 }
 
 /// A file that holds private material must be readable by its owner alone.
@@ -496,6 +548,34 @@ mod tests {
         assert_eq!(limits.max_window_bytes, DEFAULT_WINDOW_BYTES);
         assert_eq!(limits.upstream_margin_ms, 100);
         assert_eq!(limits.hold_continuation_ms, 30_000);
+    }
+
+    #[test]
+    fn the_new_limits_default_to_ten_seconds() {
+        let limits = LimitsConfig::default();
+        assert_eq!(limits.max_deadline_ms, 10_000);
+        assert_eq!(limits.max_upstream_call_ms, 10_000);
+        assert_eq!(limits.body_read_timeout_ms, 10_000);
+        assert!(limits.body_read_timeout_ms <= limits.request_timeout_ms);
+    }
+
+    #[test]
+    fn a_limit_is_inside_its_bounds_or_refused_by_name() {
+        let bound = "the lifetime of a pending ticket";
+        for ok in [1, 10_000, 900_000] {
+            assert_eq!(
+                within("max_deadline_ms", ok, 900_000, bound).unwrap(),
+                Duration::from_millis(ok)
+            );
+        }
+        for bad in [0, 900_001, u64::MAX] {
+            let message = within("max_deadline_ms", bad, 900_000, bound)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("limits.max_deadline_ms"), "{message}");
+            assert!(message.contains("900000"), "{message}");
+            assert!(message.contains(bound), "{message}");
+        }
     }
 
     #[test]

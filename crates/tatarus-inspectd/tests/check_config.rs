@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tatarus_core::{SpiffeId, TrustDomain, UnixMillis};
 use tatarus_crypto::sha256;
 use tatarus_inference::ModelPin;
+use tatarus_inspectd::config::Config;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tatarus-inspectd");
 const DOMAIN: &str = "prod.tatarus.internal";
@@ -214,5 +215,105 @@ fn check_config_refuses_a_caller_outside_the_trust_domains() {
         stderr(&output).contains("outside allowed_trust_domains"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn check_config_refuses_a_limit_outside_its_bounds_and_names_it() {
+    let fixture = Fixture::new();
+    // The ticket lifetime is 15 minutes, and a body is read within the
+    // listener's own request timeout, 60 seconds by default.
+    for (member, value) in [
+        ("max_deadline_ms", 0),
+        ("max_deadline_ms", 900_001),
+        ("max_upstream_call_ms", 0),
+        ("max_upstream_call_ms", 900_001),
+        ("body_read_timeout_ms", 0),
+        ("body_read_timeout_ms", 60_001),
+    ] {
+        let mut config = fixture.config();
+        config["limits"] = serde_json::json!({ member: value });
+        let output = check_config(&fixture.write(&config));
+        assert!(!output.status.success(), "{member} {value} was accepted");
+        assert!(
+            stderr(&output).contains(&format!("limits.{member}")),
+            "{member} {value}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn check_config_accepts_each_limit_at_its_bounds() {
+    let fixture = Fixture::new();
+    for limits in [
+        serde_json::json!({"max_deadline_ms": 1, "max_upstream_call_ms": 1, "body_read_timeout_ms": 1}),
+        serde_json::json!({
+            "max_deadline_ms": 900_000,
+            "max_upstream_call_ms": 900_000,
+            "body_read_timeout_ms": 60_000,
+        }),
+        // A body may take as long as the request timeout, which is the
+        // longest a request is given.
+        serde_json::json!({"request_timeout_ms": 5_000, "body_read_timeout_ms": 5_000}),
+    ] {
+        let mut config = fixture.config();
+        config["limits"] = limits.clone();
+        let output = check_config(&fixture.write(&config));
+        assert!(output.status.success(), "{limits}: {}", stderr(&output));
+    }
+}
+
+#[test]
+fn check_config_reads_a_limit_that_is_not_a_whole_number_as_not_the_schema() {
+    let fixture = Fixture::new();
+    for value in [
+        serde_json::json!("10"),
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+        serde_json::json!(null),
+    ] {
+        for member in ["max_deadline_ms", "max_upstream_call_ms", "body_read_timeout_ms"] {
+            let mut config = fixture.config();
+            config["limits"] = serde_json::json!({ member: value.clone() });
+            let output = check_config(&fixture.write(&config));
+            assert!(!output.status.success(), "{member} {value} was accepted");
+            assert!(
+                stderr(&output).contains("not the schema"),
+                "{member} {value}: {}",
+                stderr(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn the_limits_reach_the_deep_path_and_the_listener() {
+    let fixture = Fixture::new();
+
+    // Left out, each is ten seconds.
+    let checked = Config::load(&fixture.write(&fixture.config()))
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(checked.deep_path.max_deadline, Duration::from_secs(10));
+    assert_eq!(checked.deep_path.max_upstream_call, Duration::from_secs(10));
+    assert_eq!(checked.body_limits.read_timeout, Duration::from_secs(10));
+
+    let mut config = fixture.config();
+    config["limits"] = serde_json::json!({
+        "max_deadline_ms": 2_500,
+        "max_upstream_call_ms": 4_000,
+        "body_read_timeout_ms": 1_500,
+    });
+    let checked = Config::load(&fixture.write(&config)).unwrap().check().unwrap();
+    assert_eq!(checked.deep_path.max_deadline, Duration::from_millis(2_500));
+    assert_eq!(
+        checked.deep_path.max_upstream_call,
+        Duration::from_millis(4_000)
+    );
+    assert_eq!(
+        checked.body_limits.read_timeout,
+        Duration::from_millis(1_500)
     );
 }
