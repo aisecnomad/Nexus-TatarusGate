@@ -3221,6 +3221,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-wald"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-revocation-state",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tatarus-watch-store"
 version = "0.1.0"
 dependencies = [

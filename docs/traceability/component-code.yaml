@@ -92,8 +92,13 @@ components:
     crates:
     - tatarus-wal
     - tatarus-dispatch-record
+    - tatarus-wald
     note: Framed log, signed statements, replica server, quorum client, reconciliation, and the dispatch-boundary
-      recorder (intent durable before forward payload release, outcome after).
+      recorder (intent durable before forward payload release, outcome after). `tatarus-wald` is one
+      replica as a process, whose grants come from a signed, versioned access document
+      (`tatarus_wal::SignedAccess`); its configuration names no grantee and still chooses the
+      trust-root pin (WD9). Its tests run three replica processes on loopback. Nothing deploys it yet, and the readers of the log still take their
+      grants from their own configuration.
   audit-ledger:
     level: library
     crates:
