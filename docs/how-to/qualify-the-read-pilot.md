@@ -35,6 +35,7 @@ Require a pass from each stock Envoy case. Check each observation separately.
 | Operator retraction | The journal retains a retraction. The record has no active note. |
 | Devcontainer relay reads an unassigned record | HTTP 403 before another WAL append, mint or backend read. |
 | Relay read with intent quorum available and mint quorum unavailable | HTTP 503, no further backend read, one new intent closed as `NotSent`. Verify the five signed relay events for the three calls. |
+| Signed annotation with missing, expired or wrong-release reversal evidence in the gRPC suite | HTTP 403, no mint and a `NotSent` outcome even with current backend commitments. Restoring the reviewed evidence permits the same call. |
 | Same read without intent quorum | HTTP 503. No further mint or backend invocation. |
 | Quorum restored, exchange unavailable | HTTP 503. A new intent closes as `NotSent`. The backend read count stays at one. |
 | Team-permitted write with current signed commitments in the gRPC suite | No mint. Exactly one matching intent and `NotSent` outcome. |
@@ -45,8 +46,9 @@ The processor checks the authenticated route and exact tool against the
 signed Registry before policy and again before intent. A missing profile
 means `highest`. A `standard` route cannot carry irreversible effects.
 Investigate `tool_unavailable` at gate 4 against the signed route, review
-deadline and per-tool version enforcement. The only write exception is the signed task described below. A signed
-commitment alone never enables a write.
+deadline and per-tool version enforcement. The only write exception is
+the signed task described below. A signed commitment alone never enables
+a write.
 
 The processor derives policy arguments from the prepared message and
 compares them to the authenticated call. Only a quorum acknowledgement
@@ -62,6 +64,15 @@ behind its authenticated forwarding gateway. Use a dedicated
 `records:write` scope containing only the idempotent `annotate_record`
 operation, classified as additive and internal record. Require an
 `idempotency_key` argument. Never map an irreversible action to this tool.
+
+Record a distinct same-backend retraction as `undo_tool` in the signed
+Registry. Reserve its scope for the operator. Keep it out of the agent's
+grants and the connector's public MCP tools. Exercise both operations and
+confirm the original record is restored. Bind the report digest, both
+tool pins, the backend image digest and the review deadline in
+`undo_evidence`. Pin the image repository too. Renew the evidence at every
+release and review. The gateway requires a current match before exchange
+even on a `highest` route with current backend commitments.
 
 Provide `--annotation-task DIR` separately to the processor and connector
 at startup. The CLI defaults to a read-only pilot. Applications embedding
@@ -108,8 +119,9 @@ to an endpoint without the task check.
    guards and journals. Recheck the canary before reopening.
 
 The stock Envoy test signs mint, intent and outcome records and requires
-disk append before acknowledgement. It closes then reopens the local WAL
-stores and checks every acknowledged digest against a quorum. Replica
+disk append before acknowledgement. It waits for outstanding replicas to
+finish before closing and reopening the local WAL stores, then checks every
+acknowledged digest against a quorum. Replica
 transport and failure injection are in process. The backend journal is in
 memory. Keep traffic stopped if its state is lost. The rehearsal does not
 establish cross-restart business idempotency, live task issuance, budget
