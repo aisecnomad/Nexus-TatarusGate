@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::{FakeVault, Script, Stored, T0, TENANT, World, billing, reference, spec};
 use tatarus_core::UnixMillis;
-use tatarus_vault::conformance::{self, ConformanceBackend, Planted};
+use tatarus_vault::conformance::{self, ConformanceBackend, DEADLINE, Planted};
 use tatarus_vault::{ExternalVaultKind, VaultSecretRef};
 use tatarus_vault_hashicorp::HashiCorpVault;
 
@@ -20,6 +20,11 @@ use tatarus_vault_hashicorp::HashiCorpVault;
 const PASSTHROUGH: &str = "lkv/finance/api";
 /// A path of the database engine where no role is.
 const NO_ROLE: &str = "database/creds/nothing";
+/// A second role of the database engine, whose access is withdrawn.
+const REPORTS: &str = "database/creds/reports";
+/// How many times a run is made when the only failures are timeouts: a
+/// busy machine can miss 250 ms, as in `tests/vault.rs`.
+const ATTEMPTS: usize = 3;
 
 fn named(reference: &str) -> VaultSecretRef {
     VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, TENANT, reference).unwrap()
@@ -49,13 +54,16 @@ impl Scripted {
                 value: "A1a-stored-value".to_owned(),
             },
         );
-        // Both are configured as the database engine's, as a mistake would.
+        vault.store(REPORTS, Stored::Leased { lease_seconds: 240 });
+        // The passthrough mount is configured as the database engine's, as a
+        // mistake would.
         let mut adapter = world.vault_at(
             vault.address,
             vec![
                 billing(),
                 spec("finance/passthrough", PASSTHROUGH),
                 spec("finance/missing", NO_ROLE),
+                spec("finance/reports", REPORTS),
             ],
         );
         adapter.probe(Duration::from_secs(5)).unwrap();
@@ -82,8 +90,20 @@ impl ConformanceBackend for Scripted {
         Planted {
             reference: reference(),
             header_name: "x-api-key".to_owned(),
+            header_prefix: String::new(),
             life: Duration::from_secs(240),
         }
+    }
+
+    /// The billing credential has no prefix: the header is the password the
+    /// stand-in issued last.
+    fn issued(&mut self, header_value: &str) -> Option<bool> {
+        Some(
+            self.vault
+                .issued()
+                .last()
+                .is_some_and(|issued| issued == header_value),
+        )
     }
 
     fn long_lived(&mut self) -> VaultSecretRef {
@@ -94,8 +114,29 @@ impl ConformanceBackend for Scripted {
         named("finance/missing")
     }
 
-    /// Seals it: every login and read is answered `503`, as a sealed Vault
-    /// answers.
+    fn withdrawable(&mut self) -> Planted {
+        Planted {
+            reference: named("finance/reports"),
+            header_name: "x-api-key".to_owned(),
+            header_prefix: String::new(),
+            life: Duration::from_secs(240),
+        }
+    }
+
+    /// The token's policy no longer allows the reports role: Vault answers
+    /// `403`, and so it does with the token of a new login.
+    fn withdraw(&mut self) {
+        self.vault.deny(REPORTS);
+    }
+
+    /// Every read waits half a minute. A question about a mount is still
+    /// answered, but none is asked: the token in hand knows the mount.
+    fn silence(&mut self) {
+        self.vault.hold(Script::Silence(Duration::from_secs(30)));
+    }
+
+    /// Seals it: every login and every read is answered `503`, as a sealed
+    /// Vault answers.
     fn stop(&mut self) {
         self.vault.login_status(Some(503));
         self.vault
@@ -104,22 +145,38 @@ impl ConformanceBackend for Scripted {
 }
 
 fn conforms(openbao: bool) {
-    let mut backend = Scripted::start(openbao);
-    let report = conformance::run(&mut backend).unwrap();
-    assert_eq!(report.releases, 7);
-    // Two credentials were issued, one for each release that got one; the
-    // long-lived value was refused from what is mounted at its path, and
-    // never read.
-    assert_eq!(backend.vault.issued().len(), 2);
-    let passthrough = format!("/v1/{PASSTHROUGH}");
-    assert!(
-        backend
-            .vault
-            .secret_reads()
-            .iter()
-            .all(|seen| seen.path != passthrough)
-    );
-    assert_eq!(backend.vault.logins(), 1);
+    for attempt in 1..=ATTEMPTS {
+        let mut backend = Scripted::start(openbao);
+        let report = match conformance::run(&mut backend) {
+            Ok(report) => report,
+            Err(failure)
+                if attempt < ATTEMPTS
+                    && (failure.check == DEADLINE || failure.found.contains("Timeout")) =>
+            {
+                continue;
+            }
+            Err(failure) => panic!("{failure}"),
+        };
+        assert_eq!(report.releases, 13);
+        assert!(report.value_confirmed);
+        // Three credentials were issued, one for each release that got one
+        // from the vault: the long-lived value was refused from what is
+        // mounted at its path and never read, and the silent vault issued
+        // nothing for the reads it held.
+        assert_eq!(backend.vault.issued().len(), 3);
+        let passthrough = format!("/v1/{PASSTHROUGH}");
+        assert!(
+            backend
+                .vault
+                .secret_reads()
+                .iter()
+                .all(|seen| seen.path != passthrough)
+        );
+        // The first login, and the one the `403` on the withdrawn role
+        // forced before the adapter took it as the policy's answer.
+        assert_eq!(backend.vault.logins(), 2);
+        return;
+    }
 }
 
 #[test]

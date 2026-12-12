@@ -159,6 +159,14 @@ pub enum ConfigError {
         /// The position of the second one.
         index: usize,
     },
+    /// A secret's Vault path is another tenant's: what Vault issues there
+    /// would be released to both. Two references of one tenant may name
+    /// the same path.
+    #[error("secret {index}: its Vault path is configured for another tenant")]
+    SharedPath {
+        /// The position of the second one.
+        index: usize,
+    },
 }
 
 /// A secret the configuration allows, as the worker reads it.
@@ -221,6 +229,7 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
         body: format!("{{\"name\":\"{}\"}}", login.role),
     };
     let mut table = Table::default();
+    let mut tenant_of_path: BTreeMap<&str, &str> = BTreeMap::new();
     for (index, spec) in config.secrets.iter().enumerate() {
         VaultSecretRef::new(
             ExternalVaultKind::HashiCorpVault,
@@ -250,6 +259,15 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
             Duration::from_secs(1),
         )
         .map_err(|source| ConfigError::Credential { index, source })?;
+        match tenant_of_path.entry(spec.vault_path.as_str()) {
+            Entry::Occupied(tenant) if *tenant.get() != spec.tenant_id.as_str() => {
+                return Err(ConfigError::SharedPath { index });
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(slot) => {
+                slot.insert(spec.tenant_id.as_str());
+            }
+        }
         let references = table.0.entry(spec.tenant_id.clone()).or_default();
         match references.entry(spec.reference.clone()) {
             Entry::Occupied(_) => return Err(ConfigError::Duplicate { index }),

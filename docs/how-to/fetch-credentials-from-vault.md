@@ -13,7 +13,7 @@ adapter, and what each failure does to a call.
 It is evaluation grade, and **no shipped binary fetches a credential yet**:
 nothing outside `tatarus-vault` calls the broker
 ([VH1](../kernel/known-limits.md#tatarus-vault-hashicorp)). What follows is
-for a service you build yourself from the crates. Read `VH1` to `VH13`
+for a service you build yourself from the crates. Read `VH1` to `VH14`
 first.
 
 ## What the adapter sends
@@ -86,9 +86,11 @@ and Vault, unlike OpenBao, also names the engine of each reply in
 `mount_type`. A reply that carries a Vault token (`auth`) or a wrapping
 token (`wrap_info`) is refused too.
 
-The broker then checks the credential again, clamps its expiry to the proof
-that authorised the release, and refuses one that lives longer than its
-ceiling: five minutes unless it was configured lower, fifteen at most.
+The broker then checks the credential again and refuses one that lives
+longer than its ceiling: five minutes unless it was configured lower,
+fifteen at most. On a tool route it also clamps the expiry to that of the
+proof that authorised the release. On a model route the credential keeps the
+expiry the adapter gave it.
 
 ## What Vault must have
 
@@ -129,12 +131,16 @@ vault write auth/cert/certs/tatarus-gateway \
 logging in as the gateway. The adapter cannot see the role: check it
 ([VH3](../kernel/known-limits.md#tatarus-vault-hashicorp)). The role holds a
 copy of the trust bundle; update it when the bundle rotates, or every login
-fails. A token limited to a number of uses is refused at login.
+is refused and no brokered call gets a credential. A token limited to a
+number of uses is refused at login.
 
 To take the gateway's access away, change the role and also revoke the
 tokens it holds: Vault does not end them, and the adapter reads with the
-token in hand until its replacement is refused, up to two thirds of the way
-through its life ([VH13](../kernel/known-limits.md#tatarus-vault-hashicorp)):
+token in hand until its replacement is refused, two thirds of the way
+through its life, or until the last tenth of its life if replacements fail
+as outages in between
+([VH13](../kernel/known-limits.md#tatarus-vault-hashicorp)). A change to the
+policy itself takes effect at once: Vault reads it at each request.
 
 ```shell
 vault lease revoke -sync -prefix auth/cert
@@ -216,6 +222,8 @@ vault.probe(Duration::from_secs(5))?;
   (`host`, `x-tatarus-*`, a prefix with a space, a refresh token, a static
   secret);
 - two secrets with the same tenant and reference;
+- one Vault path for two tenants: what Vault issues there would be released
+  to both (two references of one tenant may name the same path);
 - a mount or role that is not such a name;
 - an empty set of SPIFFE IDs for Vault's listener.
 
@@ -234,12 +242,12 @@ for `Unavailable` and `Timeout` only (`DEP-122`); the other errors drop it.
 | --- | --- |
 | A reference that is not configured, or not a HashiCorp Vault one | `SecretNotFound`, and Vault is not asked |
 | `404`; another `4xx` except `403`, `412` and `429` | `SecretNotFound` |
-| `403` again after one new login, or within ten seconds of a `403` on the same path that caused one | `SecretNotFound` |
-| A login Vault refused: a `4xx` except `412` and `429`, or a reply that is not a usable token | `SecretNotFound` |
+| A `403` that no new token is answered otherwise for: `403` again after one new login, a `403` within ten seconds of one on the same path that caused a login, a new login that has not ended by the time the read is answered, or a read with the new token that ends in an outage or a timeout | `SecretNotFound` |
+| A login Vault refused (a `4xx` except `412` and `429`, or a reply that is not a usable token), and after one, a login that has not ended by the time the read is answered | `SecretNotFound` |
 | A reply without a lease, from another type of engine, or with a Vault or wrapping token in it; a mount of another type | `NonCompliantCredential(ForbiddenCredentialKind)` |
 | Any other `200` that is not a leased string in `data`, another `2xx`, more than 64 KiB, bytes that are not HTTP | `NonCompliantCredential(InvalidSecretValue)` |
 | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made | `Unavailable` |
-| No answer inside the caller's deadline or 250 ms, whichever is shorter | `Timeout` |
+| No answer inside the caller's deadline or 250 ms, whichever is shorter, except as above | `Timeout` |
 
 A login Vault refused is not an outage: Vault no longer admits the gateway,
 so a model route's lease ends, and the token in hand is no longer used. A
@@ -251,10 +259,16 @@ Vault answers `403` both for a token it revoked or forgot and for a path the
 policy does not allow. One new login tells them apart, and the token in hand
 is kept until a new one comes; after that a `403` on that path is read as
 the policy's answer for ten seconds. A login that failed, or took more than
-its two seconds, is not tried again by a read for one second. A read whose
-own deadline passes while it waits for a login fails with `Timeout` and
-leaves the login running, so it starts no such wait: the next read uses the
-token the login brings.
+its two seconds, is not tried again by a read for one second.
+
+A read whose deadline passes while it waits for a login fails with `Timeout`
+and leaves the login running: the next read uses the token the login
+brings. Not when Vault's last word was a refusal. A read that Vault refused
+with `403`, and a read after a refused login, are answered `SecretNotFound`
+50 ms before their deadline if the login has not ended by then, and so is a
+read with the new token that ends in an outage or a timeout. Access that Vault
+withdrew is therefore not served from a model route's lease while a slow
+login goes on ([VH14](../kernel/known-limits.md#tatarus-vault-hashicorp)).
 
 ## Run the tests against your Vault or OpenBao
 
@@ -277,12 +291,16 @@ others need only Vault. The URL is handed to Vault on standard input, and to
 
 `live_the_broker_conformance_suite_passes` runs the suite every adapter of
 the broker runs (`tatarus_vault::conformance`, `IDN-113`) against the real
-server: a database credential as the short-lived secret, the value of a key
-value mount with `leased_passthrough` as the long-lived one, a database path
-with no role as the missing one, and `operator seal` to stop it. The same
-suite runs in CI against the in-memory vault and against this adapter with a
-scripted Vault, in the shapes of Vault and of OpenBao
-(`tests/conformance.rs`).
+server: a database credential as the short-lived secret, whose released
+password must log in to PostgreSQL; the value of a key value mount with
+`leased_passthrough` as the long-lived one; a database path with no role as
+the missing one; a second database role that the gateway's policy then stops
+allowing, for a withdrawal; the server's process paused with `SIGSTOP`, for
+a vault that does not answer; and `operator seal` to stop it. The suite also
+asks for the short-lived secret's path under another tenant and another kind
+of vault, which must not be found. The same suite runs in CI against the
+in-memory vault and against this adapter with a scripted Vault, in the
+shapes of Vault and of OpenBao (`tests/conformance.rs`).
 
 For OpenBao, set `TATARUS_VAULT_BIN` to the `bao` binary. Its command line
 reads `VAULT_ADDR` and `VAULT_TOKEN` when `BAO_ADDR` and `BAO_TOKEN` are not

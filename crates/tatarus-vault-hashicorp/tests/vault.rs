@@ -877,14 +877,10 @@ fn the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent() {
     }
 }
 
-#[test]
-fn a_model_routes_lease_covers_an_outage_and_not_a_withdrawal() {
-    let world = World::new();
-    let fake = FakeVault::start(&world);
-    let mut vault = world.vault_at(fake.address, vec![billing()]);
-    vault.probe(PROBE).unwrap();
-    let mut broker = VaultBroker::default();
-    let served = |outcome: ReleaseOutcome| match outcome {
+/// Whether a release was served from the model route's lease, or the
+/// outage it was.
+fn served(outcome: ReleaseOutcome) -> Result<bool, VaultError> {
+    match outcome {
         ReleaseOutcome::Released {
             served_from_model_lease,
             ..
@@ -893,7 +889,26 @@ fn a_model_routes_lease_covers_an_outage_and_not_a_withdrawal() {
         other @ (ReleaseOutcome::NotRequired | ReleaseOutcome::Denied { .. }) => {
             panic!("{other:?}")
         }
-    };
+    }
+}
+
+/// [`release`] on a model route.
+fn on_model_route(broker: &mut VaultBroker, vault: &mut HashiCorpVault) -> ReleaseOutcome {
+    release(
+        broker,
+        vault,
+        CallerRole::EgressGateway,
+        RouteKind::ModelProvider,
+    )
+}
+
+#[test]
+fn a_model_routes_lease_covers_an_outage_and_not_a_withdrawal() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    let mut broker = VaultBroker::default();
 
     // A release on a model route keeps a lease of a minute.
     assert_eq!(
@@ -938,6 +953,72 @@ fn a_model_routes_lease_covers_an_outage_and_not_a_withdrawal() {
         )),
         Err(VaultError::Unavailable)
     );
+}
+
+#[test]
+fn a_withdrawal_stands_while_the_login_it_started_goes_on() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    let mut broker = VaultBroker::default();
+    assert_eq!(
+        served(released(&mut broker, &mut vault, RouteKind::ModelProvider)),
+        Ok(false)
+    );
+
+    // The policy no longer allows the path, and a login takes longer than
+    // a read may wait. The `403` stands while the login it started goes
+    // on: it is not an outage, and the lease is not served.
+    fake.deny(VAULT_PATH);
+    fake.login_delay(Duration::from_millis(700));
+    assert_eq!(
+        served(on_model_route(&mut broker, &mut vault)),
+        Err(VaultError::SecretNotFound)
+    );
+    assert_eq!(fake.logins(), 2);
+    // The adapter says the same to a read while the login goes on, and to
+    // one with the token the login brings.
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 2);
+    assert_eq!(fake.reads(), 4);
+}
+
+#[test]
+fn after_a_refused_login_one_that_has_not_ended_is_not_an_outage() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    settled(&mut vault).unwrap();
+
+    // Vault no longer admits the gateway, and has revoked its tokens.
+    fake.admit(&gateway(), false);
+    fake.revoke_tokens();
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 2);
+
+    // A second later a read logs in again, and the login is slower than
+    // the read may wait. Vault's last word was a refusal: the read is not
+    // found, and not an outage.
+    fake.login_delay(Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 3);
+
+    // The slow login is refused too. Once the gateway is admitted again, a
+    // read logs in once more: until that login has ended the refusal
+    // stands, and its token serves the read after it.
+    std::thread::sleep(Duration::from_millis(800));
+    fake.admit(&gateway(), true);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 4);
+    std::thread::sleep(Duration::from_millis(800));
+    settled(&mut vault).unwrap();
+    assert_eq!(fake.logins(), 4);
 }
 
 #[test]
@@ -1075,11 +1156,22 @@ fn a_configuration_is_checked_before_anything_starts() {
         ]),
         ConfigError::Duplicate { index: 2 }
     );
-    // The same reference for two tenants is two secrets.
+    // The same reference for two tenants is two secrets, each read from
+    // its own path. One tenant's path is never another's: what Vault issues
+    // there would be released to both.
     let mut globex = billing();
     globex.tenant_id = "globex".to_owned();
-    let vault = start(vec![billing(), globex]).unwrap();
-    assert_eq!(vault.secrets(), 2);
+    assert_eq!(
+        refused(vec![
+            billing(),
+            spec("billing/other", VAULT_PATH),
+            globex.clone()
+        ]),
+        ConfigError::SharedPath { index: 2 }
+    );
+    globex.vault_path = "database/creds/globex".to_owned();
+    let vault = start(vec![billing(), spec("billing/other", VAULT_PATH), globex]).unwrap();
+    assert_eq!(vault.secrets(), 3);
 
     let start_with = |config| {
         HashiCorpVault::start(

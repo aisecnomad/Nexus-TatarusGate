@@ -8,7 +8,7 @@ use std::time::Duration;
 use tatarus_core::UnixMillis;
 use tatarus_vault::conformance::{
     self, AGENT_REFUSED, CHECKS, ConformanceBackend, DEADLINE, LEASE, LIFE, LONG_LIVED, MISSING,
-    Planted, RELEASED, STOPPED,
+    Planted, RELEASED, SILENT, STOPPED, TENANT, WITHDRAWN,
 };
 use tatarus_vault::{
     CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, ExternalVaultKind, ExternalVaultPort,
@@ -17,27 +17,41 @@ use tatarus_vault::{
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const LIFE_GIVEN: Duration = Duration::from_secs(120);
+const TENANT_A: &str = "tenant-a";
+/// The value the vault holds for the short-lived secret.
+const VALUE: &str = "conformance-secret-0001";
 
 type Answer = Result<RawVaultReply, VaultError>;
 
 fn reference(path: &str) -> VaultSecretRef {
-    VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "tenant-a", path).unwrap()
+    VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, TENANT_A, path).unwrap()
 }
 
-fn stored(life: Duration) -> StoredVaultSecret {
+fn stored(value: &str, life: Duration) -> StoredVaultSecret {
     StoredVaultSecret {
         header_name: "authorization".to_owned(),
         header_prefix: "Bearer".to_owned(),
-        secret: "conformance-secret-0001".to_owned(),
+        secret: value.to_owned(),
         kind: CredentialKind::ShortLivedAccessToken,
         expires_at: T0.plus(life),
     }
 }
 
-/// The in-memory vault, with its answers passed through `alter`.
+/// The in-memory vault behind an adapter that asks for `ask(reference)`
+/// and passes the answer through `alter`. The faithful adapter changes
+/// neither.
 struct Altered {
     vault: InMemoryExternalVault,
+    ask: fn(&VaultSecretRef) -> VaultSecretRef,
     alter: fn(Answer) -> Answer,
+    /// The secret whose access the vault took away, and what the adapter
+    /// answers for it.
+    withdrawn: Option<(VaultSecretRef, VaultError)>,
+    /// How long the adapter waits for a silent vault before it answers
+    /// `Timeout`, once the vault is silent.
+    silent_for: Option<Duration>,
+    /// Calls the broker made.
+    calls: usize,
 }
 
 impl ExternalVaultPort for Altered {
@@ -46,29 +60,55 @@ impl ExternalVaultPort for Altered {
         secret_ref: &VaultSecretRef,
         deadline: Duration,
     ) -> Answer {
-        (self.alter)(
-            self.vault
-                .fetch_short_lived_credential(secret_ref, deadline),
-        )
+        self.calls = self.calls.saturating_add(1);
+        if let Some(wait) = self.silent_for {
+            std::thread::sleep(wait);
+            return Err(VaultError::Timeout);
+        }
+        let asked = (self.ask)(secret_ref);
+        if let Some((withdrawn, answer)) = &self.withdrawn
+            && withdrawn == &asked
+        {
+            return (self.alter)(Err(answer.clone()));
+        }
+        (self.alter)(self.vault.fetch_short_lived_credential(&asked, deadline))
     }
 }
 
 struct Backend {
     port: Altered,
+    /// What the adapter answers for a secret whose access was withdrawn.
+    withdrawn_answer: VaultError,
+    /// How long it waits for a silent vault.
+    silent_wait: Duration,
 }
 
 impl Backend {
-    fn altered(alter: fn(Answer) -> Answer) -> Self {
+    fn faithful() -> Self {
         Self {
             port: Altered {
                 vault: InMemoryExternalVault::new(),
-                alter,
+                ask: Clone::clone,
+                alter: |answer| answer,
+                withdrawn: None,
+                silent_for: None,
+                calls: 0,
             },
+            withdrawn_answer: VaultError::SecretNotFound,
+            silent_wait: tatarus_vault::VAULT_DEADLINE,
         }
     }
 
-    fn faithful() -> Self {
-        Self::altered(|answer| answer)
+    fn altered(alter: fn(Answer) -> Answer) -> Self {
+        let mut backend = Self::faithful();
+        backend.port.alter = alter;
+        backend
+    }
+
+    fn asking(ask: fn(&VaultSecretRef) -> VaultSecretRef) -> Self {
+        let mut backend = Self::faithful();
+        backend.port.ask = ask;
+        backend
     }
 }
 
@@ -87,19 +127,25 @@ impl ConformanceBackend for Backend {
         let reference = reference("billing/api-key");
         self.port
             .vault
-            .insert(reference.clone(), stored(LIFE_GIVEN));
+            .insert(reference.clone(), stored(VALUE, LIFE_GIVEN));
         Planted {
             reference,
             header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
             life: LIFE_GIVEN,
         }
     }
 
+    fn issued(&mut self, header_value: &str) -> Option<bool> {
+        Some(header_value == format!("Bearer {VALUE}"))
+    }
+
     fn long_lived(&mut self) -> VaultSecretRef {
         let reference = reference("billing/static-key");
-        self.port
-            .vault
-            .insert(reference.clone(), stored(Duration::from_secs(3_600)));
+        self.port.vault.insert(
+            reference.clone(),
+            stored("conformance-static-0001", Duration::from_secs(3_600)),
+        );
         reference
     }
 
@@ -107,7 +153,30 @@ impl ConformanceBackend for Backend {
         reference("billing/no-such-key")
     }
 
+    fn withdrawable(&mut self) -> Planted {
+        let reference = reference("reports/api-key");
+        self.port.vault.insert(
+            reference.clone(),
+            stored("conformance-secret-0002", LIFE_GIVEN),
+        );
+        Planted {
+            reference,
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            life: LIFE_GIVEN,
+        }
+    }
+
+    fn withdraw(&mut self) {
+        self.port.withdrawn = Some((reference("reports/api-key"), self.withdrawn_answer.clone()));
+    }
+
+    fn silence(&mut self) {
+        self.port.silent_for = Some(self.silent_wait);
+    }
+
     fn stop(&mut self) {
+        self.port.silent_for = None;
         self.port.vault.forced_error = Some(VaultError::Unavailable);
     }
 }
@@ -120,20 +189,84 @@ fn failed_check(mut backend: Backend) -> &'static str {
 fn the_in_memory_vault_conforms() {
     let mut backend = Backend::faithful();
     let report = conformance::run(&mut backend).unwrap();
-    // Seven releases: the agent's is refused before the vault is asked.
-    assert_eq!(report.releases, 7);
-    assert_eq!(backend.port.vault.fetch_count, 6);
-    assert_eq!(CHECKS.len(), 8);
+    // Thirteen releases: the agent's is refused before the vault is asked.
+    assert_eq!(report.releases, 13);
+    assert_eq!(backend.port.calls, 12);
+    assert!(report.value_confirmed);
+    // The silent vault was waited for until the deadline.
+    assert!(report.slowest >= tatarus_vault::VAULT_DEADLINE);
+    assert_eq!(CHECKS.len(), 11);
 }
 
 #[test]
-fn a_vault_that_answers_just_inside_the_deadline_conforms() {
+fn a_vault_that_answers_in_150_ms_conforms() {
     let mut backend = Backend::altered(|answer| {
         std::thread::sleep(Duration::from_millis(150));
         answer
     });
     let report = conformance::run(&mut backend).unwrap();
     assert!(report.slowest >= Duration::from_millis(150));
+}
+
+#[test]
+fn an_adapter_that_ignores_the_tenant_fails() {
+    // It finds a secret by its path alone, so another tenant's call gets
+    // tenant A's credential.
+    let backend = Backend::asking(|asked| {
+        VaultSecretRef::new(asked.vault_kind(), TENANT_A, asked.secret_path()).unwrap()
+    });
+    assert_eq!(failed_check(backend), TENANT);
+}
+
+#[test]
+fn an_adapter_that_ignores_the_kind_of_vault_fails() {
+    let backend = Backend::asking(|asked| {
+        VaultSecretRef::new(
+            ExternalVaultKind::HashiCorpVault,
+            asked.tenant_id(),
+            asked.secret_path(),
+        )
+        .unwrap()
+    });
+    assert_eq!(failed_check(backend), TENANT);
+}
+
+#[test]
+fn an_adapter_that_releases_another_value_fails() {
+    let backend = Backend::altered(|answer| {
+        answer.map(|mut reply| {
+            reply.secret = "conformance-secret-9999".to_owned();
+            reply
+        })
+    });
+    assert_eq!(failed_check(backend), RELEASED);
+}
+
+#[test]
+fn an_adapter_that_drops_the_prefix_fails() {
+    let backend = Backend::altered(|answer| {
+        answer.map(|mut reply| {
+            reply.header_prefix = String::new();
+            reply
+        })
+    });
+    assert_eq!(failed_check(backend), RELEASED);
+}
+
+#[test]
+fn an_adapter_that_reports_a_withdrawal_as_an_outage_fails() {
+    // A refusal read as an outage lets the model route's lease go on after
+    // the vault took the access away (`DEP-122`).
+    let mut backend = Backend::faithful();
+    backend.withdrawn_answer = VaultError::Unavailable;
+    assert_eq!(failed_check(backend), WITHDRAWN);
+}
+
+#[test]
+fn an_adapter_that_waits_for_a_silent_vault_past_the_deadline_fails() {
+    let mut backend = Backend::faithful();
+    backend.silent_wait = Duration::from_millis(400);
+    assert_eq!(failed_check(backend), DEADLINE);
 }
 
 #[test]
@@ -207,7 +340,7 @@ fn an_adapter_that_keeps_serving_a_stopped_vaults_secret_fails() {
         Err(VaultError::Unavailable) => Ok(RawVaultReply {
             header_name: "authorization".to_owned(),
             header_prefix: "Bearer".to_owned(),
-            secret: "conformance-secret-0001".to_owned(),
+            secret: VALUE.to_owned(),
             kind: CredentialKind::ShortLivedAccessToken,
             expires_at: T0.plus(LIFE_GIVEN),
             elapsed: Duration::ZERO,
@@ -228,7 +361,10 @@ fn every_check_is_named_once() {
         RELEASED,
         LIFE,
         MISSING,
+        TENANT,
         LONG_LIVED,
+        WITHDRAWN,
+        SILENT,
         STOPPED,
         LEASE,
         DEADLINE,

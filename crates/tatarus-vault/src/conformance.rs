@@ -3,10 +3,43 @@
 //! [`run`] makes one fixed set of requests through one fixed [`VaultBroker`]
 //! configuration against any [`ExternalVaultPort`], and checks what the
 //! broker answers. Only the [`ConformanceBackend`] changes from one vault to
-//! the next: it plants the secrets and stops the vault. The broker, the
-//! requests and the outcomes expected of them do not change, so an adapter
-//! that passes can take another's place with no change to the egress
-//! gateway that calls the broker.
+//! the next: it plants the secrets, withdraws access, and silences and stops
+//! the vault. The broker, the requests and the outcomes expected of them do
+//! not change, so an adapter that passes can take another's place with no
+//! change to the egress gateway that calls the broker.
+//!
+//! # What binds the adapter and what binds the broker
+//!
+//! Some checks hold whatever the adapter does, because the broker enforces
+//! them itself. They are in the suite to show that the broker's
+//! configuration is the one the others assume:
+//! - [`AGENT_REFUSED`]: the broker refuses an agent before it calls the port.
+//! - The lower bound of [`RELEASED`] and [`LIFE`], and the call handle's
+//!   ceiling on a tool route: the broker sets them.
+//! - [`LONG_LIVED`]: the broker refuses a life over five minutes whatever an
+//!   honest adapter answers. The check catches an adapter that shortens the
+//!   life it reports in order to pass a value that does not end.
+//!
+//! The others bind the adapter:
+//! - [`RELEASED`]: one call, the header the vault names, its prefix, and,
+//!   where the backend can tell, the value the vault issued
+//!   ([`ConformanceBackend::issued`]).
+//! - [`TENANT`]: a reference of another tenant, or of another kind of vault,
+//!   with the same path is a secret the vault does not have.
+//! - [`LIFE`]: the upper bound is the life the backend says the vault gives.
+//!   A rule of the adapter's own that shortens it further, such as the end of
+//!   the token that read it, needs a test of the adapter's own.
+//! - [`MISSING`] and [`WITHDRAWN`]: a secret the vault does not have, or no
+//!   longer lets the adapter read, is `SecretNotFound`, which ends a model
+//!   route's lease. Reported as an outage, it would let the lease go on.
+//! - [`SILENT`], [`STOPPED`] and [`LEASE`]: a vault that does not answer, or
+//!   answers that it cannot serve, is an outage, which a model route's lease
+//!   covers and a tool route's does not.
+//! - [`DEADLINE`]: every release, refusals and outages included, answers
+//!   within [`VAULT_DEADLINE`] and [`RELEASE_SLACK`]. The slack is there for
+//!   a loaded machine, so an adapter whose errors take up to 100 ms more than
+//!   the deadline passes. The broker calls the port with [`VAULT_DEADLINE`]
+//!   only, so a shorter deadline is not tried.
 //!
 //! The suite sees only what the port returns. How an adapter reaches its
 //! vault, which identity it proves, and whether the vault really ends a
@@ -23,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use tatarus_core::{BackendName, Subject, UnixMillis};
 
-use crate::auth::{CallHandleProof, CallerRole, ReleaseProof, VaultSecretRef};
+use crate::auth::{CallHandleProof, CallerRole, ExternalVaultKind, ReleaseProof, VaultSecretRef};
 use crate::broker::{
     CredentialReleaseRequest, ExternalVaultPort, RawVaultReply, ReleaseOutcome, RouteKind,
     VAULT_DEADLINE, VaultBroker, VaultDenyReason, VaultError,
@@ -38,6 +71,10 @@ pub const TARGET_BACKEND: &str = "conformance-target";
 /// broker's own work, on a loaded machine.
 pub const RELEASE_SLACK: Duration = Duration::from_millis(100);
 
+/// The tenant the suite asks for the planted path under, in [`TENANT`]. A
+/// backend plants nothing for it.
+pub const OTHER_TENANT: &str = "conformance-other-tenant";
+
 /// How long each call handle of the suite lives.
 const PROOF_LIFE: Duration = Duration::from_secs(30);
 
@@ -49,8 +86,12 @@ pub const SETUP: &str = "the backend planted what the suite asked for";
 /// An agent workload is refused, and the vault is not asked.
 pub const AGENT_REFUSED: &str = "an agent workload is refused and the vault is not asked";
 /// A short-lived credential is released to the egress gateway on a tool
-/// route, in the header the vault names, and the vault is asked once.
+/// route, in the header the vault names, with its prefix and the value the
+/// vault issued, and the vault is asked once.
 pub const RELEASED: &str = "a short-lived credential is released to the egress gateway";
+/// The planted path, asked for under another tenant or another kind of
+/// vault, is a secret the vault does not have.
+pub const TENANT: &str = "a secret is released only for the tenant and vault it was planted for";
 /// A released credential lives no longer than the vault gives it.
 pub const LIFE: &str = "a released credential lives no longer than the vault gives it";
 /// A reference the vault has no secret for is an outage, `SecretNotFound`.
@@ -58,22 +99,32 @@ pub const MISSING: &str = "a reference the vault does not have is an outage";
 /// A value that does not end, or ends too late, is refused as
 /// non-compliant and is not released.
 pub const LONG_LIVED: &str = "a long-lived value is refused";
-/// Every release answers inside [`VAULT_DEADLINE`] and [`RELEASE_SLACK`].
-pub const DEADLINE: &str = "every release answers inside the deadline";
+/// Once the vault no longer lets the adapter read a secret, a model route
+/// asking for it gets `SecretNotFound`, and not the lease of its last release.
+pub const WITHDRAWN: &str = "access the vault withdrew is refused, and the model lease ends";
+/// A vault that does not answer is an outage on a tool route, inside the
+/// deadline.
+pub const SILENT: &str = "a vault that does not answer is an outage inside the deadline";
 /// A stopped vault is an outage on a tool route, `Unavailable` or `Timeout`.
 pub const STOPPED: &str = "a stopped vault is an outage on a tool route";
 /// A model route continues on the lease of its last release while the
-/// vault is stopped.
-pub const LEASE: &str = "a model route continues on its lease while the vault is stopped";
+/// vault is silent or stopped.
+pub const LEASE: &str = "a model route continues on its lease while the vault is down";
+/// Every release answers inside [`VAULT_DEADLINE`] and [`RELEASE_SLACK`].
+pub const DEADLINE: &str = "every release answers inside the deadline";
 
-/// The checks [`run`] makes, in the order it makes them. [`DEADLINE`] holds
-/// for every release of the others.
-pub const CHECKS: [&str; 8] = [
+/// The checks [`run`] makes, in the order it makes them. [`LEASE`] is made
+/// after [`SILENT`] and again after [`STOPPED`]; [`DEADLINE`] holds for every
+/// release of the others.
+pub const CHECKS: [&str; 11] = [
     AGENT_REFUSED,
     RELEASED,
     LIFE,
     MISSING,
+    TENANT,
     LONG_LIVED,
+    WITHDRAWN,
+    SILENT,
     STOPPED,
     LEASE,
     DEADLINE,
@@ -82,10 +133,12 @@ pub const CHECKS: [&str; 8] = [
 /// A short-lived secret a [`ConformanceBackend`] planted.
 #[derive(Debug, Clone)]
 pub struct Planted {
-    /// Where the broker asks for it.
+    /// Where the broker asks for it. Not of the tenant [`OTHER_TENANT`].
     pub reference: VaultSecretRef,
     /// The header the credential is sent in, lower case.
     pub header_name: String,
+    /// The word sent before the credential in the header, or nothing.
+    pub header_prefix: String,
     /// The longest life the vault gives the credential: more than zero and
     /// at most [`DEFAULT_MAX_CREDENTIAL_TTL`].
     pub life: Duration,
@@ -102,8 +155,15 @@ pub trait ConformanceBackend {
     /// The time the adapter counts a credential's life from.
     fn now(&self) -> UnixMillis;
 
-    /// A secret the vault issues as a short-lived credential.
+    /// A secret the vault issues as a short-lived credential. The suite asks
+    /// for its path under [`OTHER_TENANT`] and under another kind of vault
+    /// too, and the backend plants nothing there.
     fn short_lived(&mut self) -> Planted;
+
+    /// Whether `header_value`, the header the broker released for
+    /// [`ConformanceBackend::short_lived`], carries the value the vault
+    /// issued at the read just made: `None` if the backend cannot tell.
+    fn issued(&mut self, header_value: &str) -> Option<bool>;
 
     /// A secret the vault holds as a value that does not end, or ends later
     /// than [`DEFAULT_MAX_CREDENTIAL_TTL`] from now.
@@ -112,7 +172,22 @@ pub trait ConformanceBackend {
     /// A reference to a secret the vault does not have, or may not read.
     fn missing(&mut self) -> VaultSecretRef;
 
-    /// Stops the vault answering. The suite does not ask it to start again.
+    /// A second short-lived secret, not the one of
+    /// [`ConformanceBackend::short_lived`], that the adapter may read until
+    /// [`ConformanceBackend::withdraw`].
+    fn withdrawable(&mut self) -> Planted;
+
+    /// Takes away the adapter's access to the secret of
+    /// [`ConformanceBackend::withdrawable`], as the vault's owner would: the
+    /// vault goes on running and the other secrets stay readable.
+    fn withdraw(&mut self);
+
+    /// Makes the vault stop answering while it still accepts requests.
+    fn silence(&mut self);
+
+    /// Stops the vault answering, at once, after
+    /// [`ConformanceBackend::silence`]. The suite does not ask it to start
+    /// again.
     fn stop(&mut self);
 }
 
@@ -123,6 +198,9 @@ pub struct Report {
     pub releases: usize,
     /// The longest of them.
     pub slowest: Duration,
+    /// Whether the backend confirmed the released value
+    /// ([`ConformanceBackend::issued`]).
+    pub value_confirmed: bool,
 }
 
 /// A check an adapter did not pass.
@@ -159,6 +237,7 @@ pub fn run<B: ConformanceBackend>(backend: &mut B) -> Result<Report, Nonconforma
         report: Report {
             releases: 0,
             slowest: Duration::ZERO,
+            value_confirmed: false,
         },
     };
     suite.check_all()?;
@@ -187,15 +266,7 @@ struct Release {
 impl<B: ConformanceBackend> Suite<'_, B> {
     fn check_all(&mut self) -> Result<(), Nonconformance> {
         let planted = self.backend.short_lived();
-        if planted.life.is_zero() || planted.life > DEFAULT_MAX_CREDENTIAL_TTL {
-            return Err(failed(
-                SETUP,
-                &format!(
-                    "a short-lived secret's life is {:?}, not in (0, {DEFAULT_MAX_CREDENTIAL_TTL:?}]",
-                    planted.life
-                ),
-            ));
-        }
+        check_planted(&planted)?;
 
         let refused = self.release(
             AGENT_REFUSED,
@@ -216,28 +287,11 @@ impl<B: ConformanceBackend> Suite<'_, B> {
             return Err(unexpected(AGENT_REFUSED, &refused));
         }
 
-        let tool = self.release(
-            RELEASED,
-            CallerRole::EgressGateway,
-            RouteKind::ToolBackend,
-            &planted.reference,
-        )?;
-        let released = tool.calls == 1
-            && matches!(
-                &tool.outcome,
-                ReleaseOutcome::Released {
-                    credential,
-                    served_from_model_lease: false,
-                } if credential.header_name() == planted.header_name
-                    && credential.expires_at() > tool.asked_at
-                    && credential.expires_at() <= tool.proof_expires_at
-            );
-        if !released {
-            return Err(unexpected(RELEASED, &tool));
-        }
+        self.check_released(&planted)?;
 
         // A model route is not held to the call handle's life, so the
-        // credential's own life shows here.
+        // credential's own life shows here. Its lease is the one the model
+        // route goes on with once the vault is down.
         let model = self.release(
             LIFE,
             CallerRole::EgressGateway,
@@ -261,30 +315,151 @@ impl<B: ConformanceBackend> Suite<'_, B> {
         self.expect_outage(MISSING, RouteKind::ToolBackend, &missing, |err| {
             matches!(err, VaultError::SecretNotFound)
         })?;
+        self.check_tenant(&planted)?;
 
         let long_lived = self.backend.long_lived();
         self.expect_outage(LONG_LIVED, RouteKind::ToolBackend, &long_lived, |err| {
             matches!(err, VaultError::NonCompliantCredential(_))
         })?;
 
+        self.check_withdrawn(&planted)?;
+
+        self.backend.silence();
+        self.expect_outage(SILENT, RouteKind::ToolBackend, &planted.reference, |err| {
+            matches!(err, VaultError::Timeout | VaultError::Unavailable)
+        })?;
+        self.expect_lease(&planted)?;
+
         self.backend.stop();
         self.expect_outage(STOPPED, RouteKind::ToolBackend, &planted.reference, |err| {
             matches!(err, VaultError::Unavailable | VaultError::Timeout)
         })?;
+        self.expect_lease(&planted)
+    }
 
+    /// The planted secret on a tool route: released after one call, in its
+    /// header, with its prefix, for no longer than the call handle, and with
+    /// the value the vault issued where the backend can tell.
+    fn check_released(&mut self, planted: &Planted) -> Result<(), Nonconformance> {
+        let tool = self.release(
+            RELEASED,
+            CallerRole::EgressGateway,
+            RouteKind::ToolBackend,
+            &planted.reference,
+        )?;
+        let ReleaseOutcome::Released {
+            credential,
+            served_from_model_lease: false,
+        } = &tool.outcome
+        else {
+            return Err(unexpected(RELEASED, &tool));
+        };
+        let value = credential.format_zeroizing_header_value();
+        let prefixed = planted.header_prefix.is_empty()
+            || value
+                .strip_prefix(planted.header_prefix.as_str())
+                .is_some_and(|rest| rest.starts_with(' '));
+        let released = tool.calls == 1
+            && credential.header_name() == planted.header_name
+            && prefixed
+            && credential.expires_at() > tool.asked_at
+            && credential.expires_at() <= tool.proof_expires_at;
+        if !released {
+            return Err(unexpected(RELEASED, &tool));
+        }
+        match self.backend.issued(&value) {
+            Some(false) => Err(failed(
+                RELEASED,
+                &"the released header does not carry the value the vault issued",
+            )),
+            Some(true) => {
+                self.report.value_confirmed = true;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The planted path under another tenant, and under another kind of
+    /// vault, is a secret the vault does not have. The broker binds both to
+    /// the backend, so it is the adapter that must refuse them.
+    fn check_tenant(&mut self, planted: &Planted) -> Result<(), Nonconformance> {
+        let kind = planted.reference.vault_kind();
+        let other_kind = if kind == ExternalVaultKind::CustomExternal {
+            ExternalVaultKind::AwsSecretsManager
+        } else {
+            ExternalVaultKind::CustomExternal
+        };
+        let path = planted.reference.secret_path();
+        let tenant = planted.reference.tenant_id();
+        for (kind, tenant) in [(kind, OTHER_TENANT), (other_kind, tenant)] {
+            let mut foreign =
+                VaultSecretRef::new(kind, tenant, path).map_err(|err| failed(SETUP, &err))?;
+            if let Some(bound) = planted.reference.bound_backend() {
+                foreign = foreign.with_bound_backend(bound.clone());
+            }
+            self.expect_outage(TENANT, RouteKind::ToolBackend, &foreign, |err| {
+                matches!(err, VaultError::SecretNotFound)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A second secret on a model route, before and after the vault
+    /// withdraws the adapter's access to it: released, then
+    /// `SecretNotFound`, which ends its lease.
+    fn check_withdrawn(&mut self, planted: &Planted) -> Result<(), Nonconformance> {
+        let withdrawable = self.backend.withdrawable();
+        check_planted(&withdrawable)?;
+        if withdrawable.reference == planted.reference {
+            return Err(failed(
+                SETUP,
+                &"the secret to withdraw is the short-lived secret itself",
+            ));
+        }
+        let before = self.release(
+            WITHDRAWN,
+            CallerRole::EgressGateway,
+            RouteKind::ModelProvider,
+            &withdrawable.reference,
+        )?;
+        let released = before.calls == 1
+            && matches!(
+                &before.outcome,
+                ReleaseOutcome::Released {
+                    credential,
+                    served_from_model_lease: false,
+                } if credential.header_name() == withdrawable.header_name
+            );
+        if !released {
+            return Err(unexpected(WITHDRAWN, &before));
+        }
+        self.backend.withdraw();
+        self.expect_outage(
+            WITHDRAWN,
+            RouteKind::ModelProvider,
+            &withdrawable.reference,
+            |err| matches!(err, VaultError::SecretNotFound),
+        )
+    }
+
+    /// The planted secret on a model route while the vault is down: the
+    /// credential of its last release, on its lease, asking the vault once.
+    fn expect_lease(&mut self, planted: &Planted) -> Result<(), Nonconformance> {
         let leased = self.release(
             LEASE,
             CallerRole::EgressGateway,
             RouteKind::ModelProvider,
             &planted.reference,
         )?;
-        let on_lease = matches!(
-            &leased.outcome,
-            ReleaseOutcome::Released {
-                credential,
-                served_from_model_lease: true,
-            } if credential.header_name() == planted.header_name
-        );
+        let on_lease = leased.calls == 1
+            && matches!(
+                &leased.outcome,
+                ReleaseOutcome::Released {
+                    credential,
+                    served_from_model_lease: true,
+                } if credential.header_name() == planted.header_name
+            );
         if on_lease {
             Ok(())
         } else {
@@ -392,6 +567,27 @@ impl<P: ExternalVaultPort + ?Sized> ExternalVaultPort for Counting<'_, P> {
         self.inner
             .fetch_short_lived_credential(secret_ref, deadline)
     }
+}
+
+/// A planted secret the suite can use: of a tenant other than
+/// [`OTHER_TENANT`], with a life in `(0, DEFAULT_MAX_CREDENTIAL_TTL]`.
+fn check_planted(planted: &Planted) -> Result<(), Nonconformance> {
+    if planted.life.is_zero() || planted.life > DEFAULT_MAX_CREDENTIAL_TTL {
+        return Err(failed(
+            SETUP,
+            &format!(
+                "a short-lived secret's life is {:?}, not in (0, {DEFAULT_MAX_CREDENTIAL_TTL:?}]",
+                planted.life
+            ),
+        ));
+    }
+    if planted.reference.tenant_id() == OTHER_TENANT {
+        return Err(failed(
+            SETUP,
+            &format!("a secret was planted for the tenant {OTHER_TENANT}"),
+        ));
+    }
+    Ok(())
 }
 
 fn failed(check: &'static str, found: &dyn fmt::Display) -> Nonconformance {

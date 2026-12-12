@@ -4,9 +4,12 @@
 //! type: a reply is never mapped onto a structure by a derived
 //! deserializer, which would also accept an array in place of an object.
 //!
-//! Every string of a parsed reply, member names included, is cleared from
-//! memory when the reply is dropped, whatever the outcome of reading it, and
-//! what the adapter keeps is moved out of it, not copied (see `Scrubbed`).
+//! Every string of a reply that parses, member names included, is cleared
+//! from memory when the reply is dropped, whatever the outcome of reading
+//! it, and what the adapter keeps is moved out of it, not copied (see
+//! `Scrubbed`). A body that does not parse is not: the strings the parser
+//! had built from it before it stopped are freed without being cleared
+//! (`VH8` in the known limits).
 
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;

@@ -42,6 +42,15 @@
 //! and the token in hand is kept until a new one comes, so a `403` on one
 //! path does not stop the reads of another.
 //!
+//! A refusal stands until Vault answers otherwise. A `403` is not found
+//! unless a new token is answered with something else than a `403` or an
+//! outage: a login that has not ended by the read's deadline, and a read
+//! with the new token that Vault did not answer, leave it standing. After a
+//! refused login, a login that has not ended by the read's deadline is not
+//! found too. Neither is an outage, which a model route's lease would cover
+//! (`tatarus-vault`): access that Vault withdrew is not served from a lease
+//! while a slow login goes on.
+//!
 //! # What is released
 //!
 //! Before the first read of a path with each new token, the adapter asks
@@ -66,11 +75,11 @@
 //! | What happened | Error |
 //! | --- | --- |
 //! | A reference that is not configured, or not a HashiCorp Vault one | `SecretNotFound`, without a request |
-//! | `404`; another `4xx` except `403`, `412` and `429`; `403` again after a new login, or with no new login allowed or made; a login Vault refused | `SecretNotFound` |
+//! | `404`; another `4xx` except `403`, `412` and `429`; a `403` that a new token is not answered otherwise for (see above); a login Vault refused, and one after it that has not ended by the deadline | `SecretNotFound` |
 //! | A reply without a lease, from another type of engine, or with a Vault or wrapping token in it; a mount of another type | `NonCompliantCredential(ForbiddenCredentialKind)` |
 //! | Any other `200` that is not a leased string in `data`, a `2xx` that is not `200`, more than 64 KiB, bytes that are not HTTP | `NonCompliantCredential(InvalidSecretValue)` |
 //! | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made | `Unavailable` |
-//! | The deadline | `Timeout` |
+//! | The deadline, except as above | `Timeout` |
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -112,6 +121,10 @@ const FORCED_LOGIN_INTERVAL: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long after a replacement that could not be made the next is tried.
 const REFRESH_RETRY: Duration = Duration::from_secs(5);
+/// How long before a read's deadline the worker gives an answer that is not
+/// a timeout: the caller stops waiting at the deadline, and an answer that
+/// comes then is a timeout.
+const ANSWER_MARGIN: Duration = Duration::from_millis(50);
 /// The longest a token is kept before it is replaced, whatever its life.
 const MAX_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// The shortest, whatever its life, counted from when the login ended.
@@ -672,6 +685,12 @@ async fn login_done(pending: &mut Option<Pending>) -> (Instant, LoginOutcome) {
     }
 }
 
+/// When a read whose deadline is `deadline` is to be answered with something
+/// else than a timeout.
+fn answer_by(deadline: Instant) -> Instant {
+    deadline.checked_sub(ANSWER_MARGIN).unwrap_or(deadline)
+}
+
 /// Ends at `at`, or never.
 async fn until(at: Option<Instant>) {
     match at {
@@ -826,7 +845,16 @@ impl Worker {
             }
             self.start_login(now.checked_add(LOGIN_TIMEOUT).unwrap_or(now));
         }
-        self.await_login(deadline).await?;
+        if matches!(self.failed, Some((_, LoginFailure::Refused))) {
+            // Vault's last answer to a login was a refusal. A login that has
+            // not ended when the read is to be answered does not change it,
+            // and is not an outage.
+            self.await_login(answer_by(deadline))
+                .await
+                .map_err(|_timeout| VaultError::SecretNotFound)?;
+        } else {
+            self.await_login(deadline).await?;
+        }
         if self.usable(Instant::now()) {
             return Ok(());
         }
@@ -846,13 +874,25 @@ impl Worker {
             // A token this read has just taken into use is not one Vault
             // forgot: the `403` is the policy's.
             Err(Refusal::Forbidden) if used == before => {
-                self.relogin_after_forbidden(secret, deadline).await?;
+                // The `403` stands unless a new token is answered otherwise,
+                // and the caller is told while it still waits.
+                let answer_by = answer_by(deadline);
+                self.relogin_after_forbidden(secret, answer_by).await?;
                 if self.generation == used || !self.usable(Instant::now()) {
                     return Err(VaultError::SecretNotFound);
                 }
-                self.get(secret, deadline)
+                // An outage now is not one that a model route's lease would
+                // cover.
+                self.get(secret, answer_by)
                     .await
                     .map_err(Refusal::into_error)
+                    .map_err(|error| {
+                        if matches!(error, VaultError::Timeout | VaultError::Unavailable) {
+                            VaultError::SecretNotFound
+                        } else {
+                            error
+                        }
+                    })
             }
             other => other.map_err(Refusal::into_error),
         }
@@ -863,8 +903,9 @@ impl Worker {
     /// path's budget allows it.
     ///
     /// # Errors
-    /// [`VaultError::SecretNotFound`] if no login may be started: the `403`
-    /// stands. [`VaultError::Timeout`] at the deadline.
+    /// [`VaultError::SecretNotFound`] if no login may be started, or if the
+    /// login has not ended by `deadline`: the `403` stands. The login goes
+    /// on, and its token serves the next read.
     async fn relogin_after_forbidden(
         &mut self,
         secret: &Secret,
@@ -882,7 +923,9 @@ impl Worker {
             self.forced.insert(secret.request_path.clone(), now);
             self.start_login(now.checked_add(LOGIN_TIMEOUT).unwrap_or(now));
         }
-        self.await_login(deadline).await
+        self.await_login(deadline)
+            .await
+            .map_err(|_timeout| VaultError::SecretNotFound)
     }
 
     /// One read of `secret` with the token in hand, after Vault has said,

@@ -190,6 +190,41 @@ impl LiveVault {
         stdout
     }
 
+    /// Writes the gateway's policy: the paths of these tests, with the
+    /// database engine's reports role or without it.
+    fn write_policy(&self, reports: bool) {
+        let mut policy = String::from(
+            "path \"kv1/finance/*\" { capabilities = [\"read\"] }\n\
+             path \"lkv/finance/*\" { capabilities = [\"read\"] }\n\
+             path \"secret/data/finance/*\" { capabilities = [\"read\"] }\n\
+             path \"transit/keys/finance\" { capabilities = [\"read\"] }\n\
+             path \"database/creds/billing\" { capabilities = [\"read\"] }\n\
+             path \"database/creds/nothing\" { capabilities = [\"read\"] }\n",
+        );
+        if reports {
+            policy.push_str("path \"database/creds/reports\" { capabilities = [\"read\"] }\n");
+        }
+        self.cli_with(&["policy", "write", "egress", "-"], Some(&policy));
+    }
+
+    /// Stops the server's process without ending it: it keeps its
+    /// connections, and answers nothing until [`Self::resume`].
+    fn pause(&self) {
+        self.signal("-STOP");
+    }
+
+    fn resume(&self) {
+        self.signal("-CONT");
+    }
+
+    fn signal(&self, signal: &str) {
+        let sent = Command::new("kill")
+            .args([signal, &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "kill {signal} failed");
+    }
+
     /// The certificate auth method with two roles for the gateway, one
     /// whose tokens live five minutes and one whose tokens live twenty
     /// seconds; a policy that reads the paths of these tests; the secrets
@@ -211,17 +246,7 @@ impl LiveVault {
                 ttl,
             ]);
         }
-        self.cli_with(
-            &["policy", "write", "egress", "-"],
-            Some(
-                "path \"kv1/finance/*\" { capabilities = [\"read\"] }\n\
-                 path \"lkv/finance/*\" { capabilities = [\"read\"] }\n\
-                 path \"secret/data/finance/*\" { capabilities = [\"read\"] }\n\
-                 path \"transit/keys/finance\" { capabilities = [\"read\"] }\n\
-                 path \"database/creds/billing\" { capabilities = [\"read\"] }\n\
-                 path \"database/creds/nothing\" { capabilities = [\"read\"] }\n",
-            ),
-        );
+        self.write_policy(true);
         self.cli(&["secrets", "enable", "-path=kv1", "-version=1", "kv"]);
         self.cli(&[
             "write",
@@ -259,8 +284,8 @@ impl LiveVault {
         self.cli(&["secrets", "enable", "database"]);
     }
 
-    /// Vault's database engine on the PostgreSQL at `url`, with a role whose
-    /// credentials live four minutes.
+    /// Vault's database engine on the PostgreSQL at `url`, with two roles
+    /// whose credentials live four minutes: billing and reports.
     fn configure_database(&self, url: &str) {
         // The URL holds the administrator's password: on standard input,
         // and not on the command line.
@@ -270,19 +295,21 @@ impl LiveVault {
                 "database/config/billing",
                 "plugin_name=postgresql-database-plugin",
                 "connection_url=-",
-                "allowed_roles=billing",
+                "allowed_roles=billing,reports",
                 "verify_connection=true",
             ],
             Some(url),
         );
-        self.cli(&[
-            "write",
-            "database/roles/billing",
-            "db_name=billing",
-            "creation_statements=CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}';",
-            "default_ttl=4m",
-            "max_ttl=4m",
-        ]);
+        for role in ["billing", "reports"] {
+            self.cli(&[
+                "write",
+                &format!("database/roles/{role}"),
+                "db_name=billing",
+                "creation_statements=CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}';",
+                "default_ttl=4m",
+                "max_ttl=4m",
+            ]);
+        }
     }
 
     /// The accessors of the tokens the certificate method issued.
@@ -330,7 +357,13 @@ impl LiveVault {
 impl Drop for LiveVault {
     /// Revokes what the database engine issued, whether or not the test
     /// passed, so that no role is left in PostgreSQL, and stops the server.
+    /// A server a test paused is resumed first.
     fn drop(&mut self) {
+        drop(
+            Command::new("kill")
+                .args(["-CONT", &self.child.id().to_string()])
+                .status(),
+        );
         drop(self.try_cli(&["lease", "revoke", "-sync", "-prefix", "database/"], None));
         drop(self.child.kill());
         drop(self.child.wait());
@@ -788,13 +821,20 @@ fn live_a_database_credential_ends_with_the_token_that_read_it() {
     assert!(!logs_in(&host, &port, &made[0], &reply.secret));
 }
 
-/// A real server for the broker conformance suite (`IDN-114`): the database
-/// role for the short-lived secret, the value of the passthrough mount for
-/// the long-lived one, a path of the database engine with no role for the
-/// missing one, and a seal to stop it.
+/// A real server for the broker conformance suite (`IDN-114`): the billing
+/// role of the database engine for the short-lived secret, the value of the
+/// passthrough mount for the long-lived one, a path of the database engine
+/// with no role for the missing one, the reports role for the one whose
+/// access is withdrawn from the gateway's policy, a paused process for a
+/// vault that does not answer, and a seal to stop it.
 struct Live {
     adapter: HashiCorpVault,
     vault: LiveVault,
+    url: String,
+    host: String,
+    port: String,
+    /// The roles in PostgreSQL before the suite.
+    before: Vec<String>,
 }
 
 impl ConformanceBackend for Live {
@@ -812,8 +852,20 @@ impl ConformanceBackend for Live {
         Planted {
             reference: reference(),
             header_name: "x-api-key".to_owned(),
+            header_prefix: String::new(),
             life: Duration::from_secs(240),
         }
+    }
+
+    /// Whether the header logs in to PostgreSQL as a role that Vault made
+    /// during the suite.
+    fn issued(&mut self, header_value: &str) -> Option<bool> {
+        Some(
+            vault_roles(&self.url)
+                .iter()
+                .filter(|role| !self.before.contains(role))
+                .any(|role| logs_in(&self.host, &self.port, role, header_value)),
+        )
     }
 
     fn long_lived(&mut self) -> tatarus_vault::VaultSecretRef {
@@ -824,16 +876,39 @@ impl ConformanceBackend for Live {
         named("finance/missing")
     }
 
+    fn withdrawable(&mut self) -> Planted {
+        Planted {
+            reference: named("finance/reports"),
+            header_name: "x-api-key".to_owned(),
+            header_prefix: String::new(),
+            life: Duration::from_secs(240),
+        }
+    }
+
+    /// The gateway's policy no longer allows the reports role. Vault looks
+    /// the policy up on each request: the token in hand is refused, and so
+    /// is the token of a new login.
+    fn withdraw(&mut self) {
+        self.vault.write_policy(false);
+    }
+
+    fn silence(&mut self) {
+        self.vault.pause();
+    }
+
     fn stop(&mut self) {
-        // The credentials the suite was given end first, so that no role
-        // outlives the test. The broker's lease is its own copy.
-        self.vault.cli(&[
-            "lease",
-            "revoke",
-            "-sync",
-            "-prefix",
-            "database/creds/billing",
-        ]);
+        // The process goes on, and answers what was asked while it was
+        // paused. The credentials it issued end first, so that no role
+        // outlives the test: the broker's lease is its own copy.
+        self.vault.resume();
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while !self.vault.try_cli(&["status"], None).0 {
+            assert!(Instant::now() < give_up, "Vault did not resume");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        self.vault
+            .cli(&["lease", "revoke", "-sync", "-prefix", "database/creds"]);
         self.vault.cli(&["operator", "seal"]);
     }
 }
@@ -849,15 +924,26 @@ fn live_the_broker_conformance_suite_passes() {
     let before = vault_roles(&url);
     let mut secrets = stored();
     secrets.push(billing());
+    secrets.push(spec("finance/reports", "database/creds/reports"));
     let mut adapter = vault.adapter(&world, &gateway(), secrets, manual());
     adapter.probe(Duration::from_secs(5)).unwrap();
-    let mut backend = Live { adapter, vault };
+    let (_, host, port) = postgres();
+    let mut backend = Live {
+        adapter,
+        vault,
+        url: url.clone(),
+        host,
+        port,
+        before: before.clone(),
+    };
     let report = conformance::run(&mut backend).unwrap();
     eprintln!(
         "conformance: {} releases, slowest {:?}",
         report.releases, report.slowest
     );
-    assert_eq!(report.releases, 7);
-    // The two credentials it was given are gone from PostgreSQL.
+    assert_eq!(report.releases, 13);
+    // The released value logged in to PostgreSQL.
+    assert!(report.value_confirmed);
+    // The credentials it was given are gone from PostgreSQL.
     assert!(vault_roles(&url).iter().all(|role| before.contains(role)));
 }
