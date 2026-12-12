@@ -657,8 +657,9 @@ impl Link {
     }
 }
 
-/// A Vault token, and when it stops being used and is replaced.
-struct Session {
+/// A read keeps its token and both deadlines together across a refresh.
+#[derive(Clone)]
+struct Token {
     /// The token as the header it is sent in: made once, and marked
     /// sensitive so that HTTP/2 header compression does not index it.
     header: HeaderValue,
@@ -666,6 +667,10 @@ struct Session {
     /// for: no later than the real end. `None` for a token with no expiry.
     expires_at: Option<Instant>,
     usable_until: Option<Instant>,
+}
+
+struct Session {
+    token: Token,
     refresh_at: Option<Instant>,
     /// What Vault said is mounted at each path read with this token.
     mounts: BTreeMap<String, Mount>,
@@ -698,9 +703,11 @@ impl Session {
             .map(|at| at.max(now.checked_add(MIN_REFRESH_INTERVAL).unwrap_or(at)));
         if duration.is_zero() {
             return Some(Self {
-                header,
-                expires_at: None,
-                usable_until: None,
+                token: Token {
+                    header,
+                    expires_at: None,
+                    usable_until: None,
+                },
                 refresh_at,
                 mounts: BTreeMap::new(),
             });
@@ -712,14 +719,18 @@ impl Session {
             .and_then(|tenth| duration.checked_sub(tenth))
             .unwrap_or(duration);
         Some(Self {
-            header,
-            expires_at: asked.checked_add(duration),
-            usable_until: asked.checked_add(usable),
+            token: Token {
+                header,
+                expires_at: asked.checked_add(duration),
+                usable_until: asked.checked_add(usable),
+            },
             refresh_at,
             mounts: BTreeMap::new(),
         })
     }
+}
 
+impl Token {
     fn usable(&self, now: Instant) -> bool {
         self.usable_until.is_none_or(|until| now < until)
     }
@@ -912,7 +923,7 @@ impl Worker {
     fn usable(&self, now: Instant) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.usable(now))
+            .is_some_and(|session| session.token.usable(now))
     }
 
     /// Whether a login failed less than [`LOGIN_RETRY`] ago, and how.
@@ -1103,7 +1114,8 @@ impl Worker {
         let Some(session) = self.session.as_ref() else {
             return Err(Refusal::Error(VaultError::Unavailable));
         };
-        let token = session.header.clone();
+        let generation = self.generation;
+        let token = session.token.clone();
         let known = session
             .mounts
             .get(&secret.vault_path)
@@ -1112,9 +1124,15 @@ impl Worker {
         let serves = match known {
             Some(serves) => serves,
             None => {
-                let mount = self.ask(link.mount(&token, secret, deadline)).await??;
+                let mount = self
+                    .ask(link.mount(&token.header, secret, deadline))
+                    .await??;
                 let serves = mount.serves(&secret.vault_path, &secret.engine);
-                if let Some(session) = self.session.as_mut() {
+                // A replacement login can settle during discovery. Its
+                // token must check this mount for itself.
+                if self.generation == generation
+                    && let Some(session) = self.session.as_mut()
+                {
                     session.mounts.insert(secret.vault_path.clone(), mount);
                 }
                 serves
@@ -1127,15 +1145,15 @@ impl Worker {
         // Recheck just before the credential request and cap the lease with
         // the remaining life of the same token.
         let now = Instant::now();
-        let life_left = self
-            .session
-            .as_ref()
-            .filter(|session| session.usable(now))
-            .ok_or(Refusal::Error(VaultError::Unavailable))?
-            .life_left(now);
+        if !token.usable(now) {
+            return Err(Refusal::Error(VaultError::Unavailable));
+        }
+        let life_left = token.life_left(now);
         let body = self
             .ask(async {
-                let response = link.get(&token, &secret.request_path, deadline).await?;
+                let response = link
+                    .get(&token.header, &secret.request_path, deadline)
+                    .await?;
                 body_of(response, deadline).await.map_err(Refusal::Error)
             })
             .await??;
@@ -1168,6 +1186,55 @@ async fn body_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn refresh_during_discovery_keeps_the_read_and_mount_bound_to_the_original_token() {
+        use crate::common::{FakeVault, World, billing, config, gateway, reference};
+
+        let world = World::new();
+        let fake = FakeVault::start(&world);
+        let config = config(fake.address, vec![billing()]);
+        let (login, table) = validate(&config).unwrap();
+        let secret = table.get(&reference()).unwrap();
+        let link = Link {
+            client: world.client(&gateway()),
+            server: config.server,
+            login,
+        };
+        let mut worker = Worker::new(link, Arc::new(AtomicBool::new(false)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let deadline = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+            fake.token_life(30);
+            worker.probe(deadline).await.unwrap();
+
+            // The biased select in ask settles this ready login during the
+            // first mount lookup, after get has chosen the original token.
+            fake.token_life(300);
+            let asked = Instant::now();
+            let replacement = worker.link.login(deadline).await.unwrap();
+            let (tx, outcome) = oneshot::channel();
+            assert!(tx.send(Ok(replacement)).is_ok());
+            worker.pending = Some(Pending { asked, outcome });
+            let first = worker.read(secret, deadline).await.unwrap();
+            assert!(first.duration <= Duration::from_secs(30));
+            assert_eq!(worker.generation, 2);
+            assert_eq!(fake.mount_checks(), 1);
+
+            // The replacement must discover the mount for itself. Its life
+            // exceeds the stand-in's four-minute database lease.
+            let second = worker.read(secret, deadline).await.unwrap();
+            assert_eq!(second.duration, Duration::from_secs(240));
+            assert_eq!(fake.mount_checks(), 2);
+            let reads = fake.secret_reads();
+            assert_eq!(reads.len(), 2);
+            assert!(reads[0].token != reads[1].token);
+        });
+    }
 
     #[test]
     fn monotonic_elapsed_time_bounds_handoff_even_when_the_credential_clock_stops() {

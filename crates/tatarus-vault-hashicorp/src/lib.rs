@@ -64,6 +64,13 @@
 
 #![forbid(unsafe_code)]
 
+// Reuse the loopback Vault fixture for worker interleavings.
+#[cfg(test)]
+extern crate self as tatarus_vault_hashicorp;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 mod config;
 mod reply;
 mod vault;
