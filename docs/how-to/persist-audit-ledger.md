@@ -43,8 +43,9 @@ commit a backend transaction.
 
 ## Pre-merge test journals
 
-The earlier experimental build at `a057b6c2` used a fixed HKDF salt.
-Keep its binary, journal, key and witness together for readback. Verify and
+Experimental builds from `93e56ab` through `a057b6c2`, including `7044dc7`,
+used a fixed HKDF salt. The partition-bound derivation starts at `97e0da6e`.
+Preserve the original binary, journal, key and witness for readback. Verify and
 archive its signed evidence before starting a new journal in fresh directories.
 Opening the experimental log with this build fails authentication. Never
 overwrite that log or its witness.
