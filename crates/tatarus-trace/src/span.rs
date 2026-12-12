@@ -118,7 +118,7 @@ impl Span {
         end: UnixMillis,
     ) -> Self {
         Self {
-            context,
+            context: context.without_state(),
             name,
             kind,
             start,

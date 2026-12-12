@@ -249,15 +249,18 @@ impl TraceState {
     /// empty or malformed member, or with a key that appears twice.
     #[must_use]
     pub fn parse(lines: &[&[u8]]) -> Option<Self> {
+        // Every pair of adjacent field lines contributes a comma, even
+        // when a line is empty. Check the combined size before copying.
         let mut joined = String::new();
-        for line in lines {
-            if !joined.is_empty() {
+        for (index, line) in lines.iter().enumerate() {
+            let extra = line.len().checked_add(usize::from(index != 0))?;
+            if joined.len().checked_add(extra)? > MAX_TRACESTATE_BYTES {
+                return None;
+            }
+            if index != 0 {
                 joined.push(',');
             }
             joined.push_str(std::str::from_utf8(line).ok()?);
-            if joined.len() > MAX_TRACESTATE_BYTES {
-                return None;
-            }
         }
         if joined.is_empty() {
             return None;
@@ -314,6 +317,11 @@ pub struct SpanContext {
 }
 
 impl SpanContext {
+    pub(crate) fn without_state(mut self) -> Self {
+        self.state = None;
+        self
+    }
+
     /// Gate 1: decides the trace of an inbound request from the values of
     /// its `traceparent` and `tracestate` header lines.
     ///

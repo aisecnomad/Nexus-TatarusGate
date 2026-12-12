@@ -281,3 +281,11 @@ fn span_ids_are_sixteen_digits_never_zero_and_differ() {
         assert_eq!(SpanId::parse(text), None, "{text:?}");
     }
 }
+
+#[test]
+fn split_and_coalesced_empty_members_have_the_same_result() {
+    assert!(TraceState::parse(&[b",a=x"]).is_none());
+    assert!(TraceState::parse(&[b"", b"a=x"]).is_none());
+    assert!(TraceState::parse(&[b"a=x", b""]).is_none());
+    assert!(TraceState::parse(&[b"a=x", b"b=y"]).is_some());
+}

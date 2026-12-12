@@ -59,7 +59,10 @@ prove that SPIFFE ID is sent nothing.
 `record` never waits. It puts the span in a bounded queue (2048 spans by default) or, when the
 queue is full, drops it and counts it. `sink.stats()` gives the counts of spans queued, dropped,
 exported, rejected by the collector and failed. Watch `dropped` and `failed`: spans are best
-effort and are not sent again.
+effort and are not sent again. On shutdown, queued batches share one
+export deadline. An HTTP 200 with an unreadable body contributes zero
+reported rejections, so `exported` alone cannot establish durable receipt.
+Check the collector too.
 
 A span has a fixed name and a closed set of typed attributes (stage, reason, outcome, status
 code, workload, user handle, tenant, route, backend, tool, trace origin). None takes free text,
@@ -89,9 +92,10 @@ Who may read the collector's storage is the trace backend's concern, not the gat
 
 The tests in `crates/tatarus-trace/tests/live_collector.rs` start a real collector with the
 receiver above and a file exporter, export spans, and compare what the collector wrote with what
-was sent, field by field. They are ignored unless `TATARUS_OTELCOL_BIN` names a collector that has
-the OTLP receiver and the file exporter; they were run by hand against the core distribution
-`otelcol` 0.120.1 (release archive checked against its published SHA-256).
+was sent, field by field. Select these ignored tests explicitly and point
+`TATARUS_OTELCOL_BIN` at a collector with the OTLP receiver and file exporter. Both tests passed
+locally with the Linux amd64 core distribution from the checksum-verified `v0.120.0` archive.
+The binary in that archive reports `otelcol version 0.120.1`.
 
 ```bash
 TATARUS_OTELCOL_BIN=/path/to/otelcol cargo test -p tatarus-trace --test live_collector -- --ignored

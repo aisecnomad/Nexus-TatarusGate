@@ -89,7 +89,7 @@ Partial; not security-critical; components at level library, primitives.
 
 **Shows.** tatarus-trace reads a W3C traceparent and sends the next hop a traceparent of the same trace with the gateway span as parent. Spans are exported as OTLP/HTTP JSON over mutual TLS, carry the trace ID of the inbound traceparent, and name their parent span; spans inside the gateway span are in the same trace under it.
 
-**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, are ignored without TATARUS_OTELCOL_BIN and were run by hand against the core distribution 0.120.1 (TR9).
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, require explicit selection and TATARUS_OTELCOL_BIN. Local verification used the core binary from archive v0.120.0, which reports 0.120.1 (TR9).
 
 Tests:
 - `tatarus-trace::context::a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_hop`
@@ -854,7 +854,7 @@ Partial; not security-critical; components at level library.
 
 **Shows.** Spans recorded into the exporter reach the collector under the trace ID of the inbound context. Recording never waits: ten thousand spans into a full queue return at once and are counted as dropped, and recording while an export hangs does not wait for it. A collector that refuses or is late costs only those batches.
 
-**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The Engine does not emit spans at Gate 8. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, are ignored without TATARUS_OTELCOL_BIN and were run by hand against the core distribution 0.120.1 (TR9).
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The Engine does not emit spans at Gate 8. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, require explicit selection and TATARUS_OTELCOL_BIN. Local verification used the core binary from archive v0.120.0, which reports 0.120.1 (TR9).
 
 Tests:
 - `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
@@ -4675,7 +4675,7 @@ Partial; not security-critical; components at level library, primitives.
 
 **Shows.** Phase 0 has a tracing library: W3C trace context in and out, and spans exported to an OpenTelemetry collector over mutual TLS. A gateway request span and the spans inside it reach the collector in one trace.
 
-**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The verification, one trace for a request through the Phase 0 deployment retrieved from the trace backend, is not met. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, are ignored without TATARUS_OTELCOL_BIN and were run by hand against the core distribution 0.120.1 (TR9).
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The verification, one trace for a request through the Phase 0 deployment retrieved from the trace backend, is not met. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, require explicit selection and TATARUS_OTELCOL_BIN. Local verification used the core binary from archive v0.120.0, which reports 0.120.1 (TR9).
 
 Tests:
 - `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`

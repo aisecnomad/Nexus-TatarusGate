@@ -727,3 +727,124 @@ fn a_configuration_outside_its_limits_is_refused() {
         assert!(exporter(config, world.client()).is_ok());
     }
 }
+
+#[test]
+fn vendor_state_stays_on_the_request_and_out_of_finished_spans() {
+    let (context, _) = SpanContext::accept(
+        &[b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+        &[b"vendor=propagation-only"],
+    )
+    .unwrap();
+    let finished = span(context.clone());
+    assert_eq!(
+        context.outbound(Hop::Internal).tracestate.as_deref(),
+        Some("vendor=propagation-only")
+    );
+    assert!(!format!("{finished:?}").contains("propagation-only"));
+}
+
+#[test]
+fn shutdown_shares_one_deadline_across_queued_batches() {
+    let world = World::new();
+    let collector = FakeCollector::start(&world);
+    // Each response fits a fresh deadline. Only the first fits the shared one.
+    for _ in 0..2 {
+        collector.next(Script::Silence(Duration::from_millis(650)));
+    }
+    let (sink, task) = exporter(
+        ExporterConfig {
+            batch_spans: 1,
+            export_deadline: Duration::from_secs(1),
+            ..config(collector.address)
+        },
+        world.client(),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        sink.record(span(context()));
+    }
+    world.block_on(task.run(std::future::ready(())));
+    assert_eq!(
+        sink.stats(),
+        ExportStats {
+            queued: 3,
+            exported: 1,
+            failed: 1,
+            dropped: 1,
+            rejected: 0,
+        }
+    );
+    assert_eq!(collector.exports().len(), 2);
+}
+
+#[test]
+fn shutdown_closes_the_queue_before_finishing_a_partial_or_in_flight_batch() {
+    for batch_spans in [4, 1] {
+        let world = World::new();
+        let collector = FakeCollector::start(&world);
+        collector.next(Script::Silence(Duration::from_millis(100)));
+        let (sink, task) = exporter(
+            ExporterConfig {
+                batch_spans,
+                batch_interval: Duration::from_secs(60),
+                ..config(collector.address)
+            },
+            world.client(),
+        )
+        .unwrap();
+        let (stop, stopped) = oneshot::channel();
+        sink.record(span(context()));
+        world.block_on(async {
+            let mut run = std::pin::pin!(task.run(async { stopped.await.unwrap() }));
+            // Poll until waiting for a second span or the first response.
+            tokio::select! {
+                biased;
+                () = &mut run => panic!("exporter stopped before shutdown"),
+                () = std::future::ready(()) => {}
+            }
+            sink.record(span(context()));
+            stop.send(()).unwrap();
+            // Deliver shutdown while the first batch is still pending.
+            let finished = tokio::select! {
+                biased;
+                () = &mut run => true,
+                () = std::future::ready(()) => false,
+            };
+            sink.record(span(context()));
+            if !finished {
+                run.await;
+            }
+        });
+        assert_eq!(
+            sink.stats(),
+            ExportStats {
+                queued: 2,
+                exported: 2,
+                dropped: 1,
+                ..ExportStats::default()
+            }
+        );
+        assert_eq!(collector.spans().len(), 2);
+    }
+}
+
+#[test]
+fn dropping_the_last_sink_also_limits_the_backlog_to_one_deadline() {
+    let world = World::new();
+    let collector = FakeCollector::start(&world);
+    collector.next(Script::Silence(Duration::from_secs(3)));
+    let (sink, task) = exporter(
+        ExporterConfig {
+            batch_spans: 1,
+            ..config(collector.address)
+        },
+        world.client(),
+    )
+    .unwrap();
+    for _ in 0..4 {
+        sink.record(span(context()));
+    }
+    drop(sink);
+    world.block_on(task.run(std::future::pending()));
+    assert_eq!(collector.exports().len(), 1);
+}
