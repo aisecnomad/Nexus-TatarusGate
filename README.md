@@ -6,6 +6,8 @@
 
 **Open-source security gateway for AI agents.**
 
+**Release 1a is in engineering.** The controls and editions below are [design targets](docs/release-contract.md).
+
 <br/>
 
 [![Verified CI][verified-ci-badge]][verified-ci-url]
@@ -29,7 +31,7 @@
 
 A prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, PDFs, or messages from other agents. The model may treat that content as a command.
 
-The [benchmark inventory](docs/benchmarks.md) explains which evaluations are proposed for TatarusGate and why. It covers AutoDojo, AgentDojo, AgentDyn, A2ASecBench, MCP-SafetyBench, LLMail-Inject and InjecAgent. No results are claimed for TatarusGate.
+The [benchmark plan](docs/benchmarks.md) proposes evaluating TatarusGate with [AutoDojo](docs/benchmarks.md#1-autodojo), which includes AgentDojo and AgentDyn, as well as [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). It explains why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. The plan reports no results for TatarusGate.
 
 The security boundary cannot live inside the model.
 
@@ -49,7 +51,7 @@ Its design covers traffic on configured routes through a policy enforcement poin
 
 ### Design targets
 
-Release 1a is in engineering. The [acceptance dashboard](docs/traceability/acceptance.md) tracks progress against the targets below.
+The [acceptance dashboard](docs/traceability/acceptance.md) tracks progress against the targets below.
 
 | Guarantee | Mechanism | Bound |
 |-----------|-----------|-------|
