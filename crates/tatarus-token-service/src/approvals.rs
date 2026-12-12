@@ -1,7 +1,7 @@
 //! The approvals a mint redeems (`ADR 0012`, `DEL-069`, `THR-125`, issue 245).
 //!
-//! Policy holds a call for approval; the Approval Verifier collects the approvers' WebAuthn
-//! signatures on a [`Ticket`] and gives the ticket to the Token Service, which holds it here.
+//! Policy holds a call for approval. With a pinned approval origin the service owns the
+//! ceremony from ticket registration through independent notice and WebAuthn verification.
 //! The exchange for the approved call then names the ticket and carries the approval subject as
 //! the enforcement point recomputed it. The service computes `H` from that subject itself,
 //! [`Ticket::redeem_at_mint`] compares it with the ticket's `H` and re-checks every approver's
@@ -9,9 +9,11 @@
 //! step as the mint of the token that carries `H`. Nothing here takes a digest from a request,
 //! and no ticket is redeemed twice: the ticket's own state machine refuses the second time.
 //!
-//! What is not here: collecting the signatures. A ticket arrives in whatever state the Verifier
-//! left it; the service issues no challenge and records no assertion, and a ticket that is not
-//! approved is refused at redemption.
+//! The compatibility path accepts pre-collected tickets only on a service without a
+//! configured signing origin. A configured service cannot import any ticket.
+
+mod ceremony;
+pub use ceremony::SigningRequest;
 
 use std::collections::BTreeMap;
 
@@ -25,14 +27,14 @@ use tatarus_core::{
 use tatarus_registry::Registry;
 
 /// How many approval tickets the service holds at once. A ticket in a terminal state
-/// (redeemed, denied, expired, void) is dropped to make room when the limit is reached; one
-/// that is pending or approved is kept until it is redeemed or voided, so a Verifier that
-/// registers tickets nobody redeems fills the desk, and the service then refuses to hold more.
+/// (redeemed, denied, expired, void) is dropped to make room when the limit is reached.
+/// Service-owned ceremonies also drop tickets whose lifetime has elapsed. The desk
+/// refuses new tickets if pending and approved tickets still occupy every slot.
 /// A refusal to hold is a refusal of that ticket only; nothing else stops.
 pub const MAX_TICKETS_HELD: usize = 65_536;
 
 /// What an exchange carries for a call that policy held for approval.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApprovalEvidence {
     /// The ticket the approvers signed, held by this service.
     pub ticket_id: TicketId,
@@ -42,9 +44,20 @@ pub struct ApprovalEvidence {
     pub subject: ApprovalSubject,
 }
 
+impl std::fmt::Debug for ApprovalEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalEvidence")
+            .field("ticket_id", &self.ticket_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why an approval was not redeemed. Each is a decision about the request, never an outage.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApprovalRefusal {
+    /// Service-owned ceremonies and imported tickets cannot be mixed.
+    #[error("incompatible approval ceremony configuration")]
+    CeremonyMode,
     /// This backend requires its pinned Secure Payment Confirmation ceremony.
     #[error("matching payment confirmation required")]
     PaymentRequired,
@@ -74,8 +87,9 @@ pub enum ApprovalRefusal {
 }
 
 /// The tickets the service holds, and what it checks their approvers against.
-#[derive(Debug)]
 pub(crate) struct ApprovalDesk {
+    origin: Option<tatarus_approval::RelyingParty>,
+    pending: BTreeMap<TicketId, tatarus_approval::verifier::Handler>,
     registry: Option<Registry>,
     exclusions: ExclusionContext,
     tickets: BTreeMap<TicketId, Ticket>,
@@ -84,6 +98,8 @@ pub(crate) struct ApprovalDesk {
 impl ApprovalDesk {
     pub(crate) fn new() -> Self {
         Self {
+            origin: None,
+            pending: BTreeMap::new(),
             registry: None,
             exclusions: ExclusionContext::default(),
             tickets: BTreeMap::new(),
@@ -103,7 +119,7 @@ impl ApprovalDesk {
     }
 
     pub(crate) fn held(&self) -> usize {
-        self.tickets.len()
+        self.tickets.len().saturating_add(self.pending.len())
     }
 
     /// Check the service's own route, the current signed Registry and the
@@ -152,18 +168,33 @@ impl ApprovalDesk {
     /// [`ApprovalRefusal::TooManyTickets`] when [`MAX_TICKETS_HELD`] tickets that may still be
     /// redeemed are held. Tickets in a terminal state are dropped only to make room.
     pub(crate) fn hold(&mut self, ticket: Ticket) -> Result<(), ApprovalRefusal> {
-        if self.tickets.contains_key(ticket.ticket_id()) {
+        if self.origin.is_some() {
+            return Err(ApprovalRefusal::CeremonyMode);
+        }
+        self.reserve(ticket.ticket_id(), None)?;
+        self.tickets.insert(ticket.ticket_id().clone(), ticket);
+        Ok(())
+    }
+
+    fn reserve(&mut self, id: &TicketId, now: Option<UnixMillis>) -> Result<(), ApprovalRefusal> {
+        if self.tickets.contains_key(id) || self.pending.contains_key(id) {
             return Err(ApprovalRefusal::DuplicateTicket);
         }
-        if self.tickets.len() >= MAX_TICKETS_HELD {
+        if self.held() >= MAX_TICKETS_HELD {
             self.tickets.retain(|_, held| {
                 matches!(held.state(), TicketState::Pending | TicketState::Approved)
             });
-            if self.tickets.len() >= MAX_TICKETS_HELD {
+            if let Some(now) = now {
+                self.tickets.retain(|_, t| t.subject().expires_at > now);
+                self.pending.retain(|_, h| {
+                    h.ticket().state() == &TicketState::Pending
+                        && h.ticket().subject().expires_at > now
+                });
+            }
+            if self.held() >= MAX_TICKETS_HELD {
                 return Err(ApprovalRefusal::TooManyTickets);
             }
         }
-        self.tickets.insert(ticket.ticket_id().clone(), ticket);
         Ok(())
     }
 
@@ -194,6 +225,9 @@ impl ApprovalDesk {
             .tickets
             .get_mut(ticket_id)
             .ok_or(ApprovalRefusal::UnknownTicket)?;
+        if self.origin.is_some() {
+            ceremony::check_route(registry, ticket.tenant(), ticket.subject(), now)?;
+        }
         ticket
             .redeem_at_mint(subject, operation, registry, &self.exclusions, now)
             .map_err(ApprovalRefusal::Ticket)

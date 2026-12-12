@@ -146,7 +146,10 @@ impl Writer {
         }
     }
 
-    fn of_certified(key: &CertifiedKey) -> Self {
+    /// The instance named by an independently verified certificate. This lets
+    /// the Audit Ledger apply the same pod and key-rotation rules to receipts.
+    #[must_use]
+    pub fn of_certified(key: &CertifiedKey) -> Self {
         Self::new(key.subject().clone(), key.pod_uid().cloned(), key.key_id())
     }
 

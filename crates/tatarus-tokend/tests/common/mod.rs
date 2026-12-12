@@ -38,8 +38,9 @@ use tatarus_registry::StateIsolation;
 use tatarus_token_api::TokenServiceClient;
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
-    MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc, RevocationSelector,
-    RevocationSet, SignedEntryCatalog, TokenService, sign_minimal_entry_catalog,
+    Introspector, IssuerName, MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc,
+    RevocationSelector, RevocationSet, SessionPolicy, Signals, SignedEntryCatalog, TokenService,
+    TreeRevocationSink, sign_minimal_entry_catalog,
 };
 use tatarus_tokend::mintlog::BoxFuture;
 use tatarus_tokend::wire::{
@@ -148,6 +149,8 @@ pub(crate) struct RecordingLog {
     /// How long a record takes to be acknowledged. A record is kept only when it has been
     /// acknowledged, so a request that gave up on a slow log leaves nothing here.
     pub(crate) delay: Mutex<Duration>,
+    /// Hold the next acknowledgement until a concurrent session check finishes.
+    pub(crate) resume: Mutex<Option<Arc<tokio::sync::Notify>>>,
     gate: Mutex<Option<AckGate>>,
 }
 
@@ -172,6 +175,10 @@ impl MintLog for RecordingLog {
         record: &'a MintRecord,
     ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
         Box::pin(async move {
+            let resume = self.resume.lock().unwrap().take();
+            if let Some(resume) = resume {
+                resume.notified().await;
+            }
             let gate = self.gate.lock().unwrap().take();
             if let Some(gate) = gate {
                 gate.entered.send(()).unwrap();
@@ -479,6 +486,27 @@ impl Harness {
         now: UnixMillis,
         attach: impl FnOnce(TokenEndpoint) -> TokenEndpoint,
     ) -> Self {
+        Self::start_with_parts(
+            request_timeout,
+            admission,
+            catalog,
+            proofs,
+            shared,
+            now,
+            |parts| attach(TokenEndpoint::new(parts)),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_parts(
+        request_timeout: Duration,
+        admission: AdmissionLimits,
+        catalog: MinimalEntryCatalogDoc,
+        proofs: bool,
+        shared: Option<Arc<tatarus_tokend::MemoryReplayStore>>,
+        now: UnixMillis,
+        make_endpoint: impl FnOnce(EndpointParts) -> TokenEndpoint,
+    ) -> Self {
         install_log();
         let dir = TempDir::new().unwrap();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
@@ -568,7 +596,7 @@ impl Harness {
             gate: Mutex::new(None),
         });
         let log = Arc::new(RecordingLog::default());
-        let endpoint = Arc::new(attach(TokenEndpoint::new(EndpointParts {
+        let parts = EndpointParts {
             service,
             roots: roots.clone(),
             revocation: revocation.clone(),
@@ -581,7 +609,8 @@ impl Harness {
             }),
             request_timeout,
             admission,
-        })));
+        };
+        let endpoint = Arc::new(make_endpoint(parts));
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(tatarus_tokend::serve(
             listener,
@@ -899,6 +928,37 @@ pub(crate) struct World {
 }
 
 impl World {
+    pub(crate) async fn with_checks(
+        provider: Arc<dyn Introspector>,
+        sink: Arc<dyn TreeRevocationSink>,
+    ) -> Self {
+        Self::over(
+            Harness::start_with_parts(
+                Duration::from_secs(5),
+                AdmissionLimits::default(),
+                catalog_doc(),
+                false,
+                None,
+                T0,
+                |parts| {
+                    TokenEndpoint::new_with_session_checks(
+                        parts,
+                        tatarus_tokend::SessionChecks {
+                            policies: [(
+                                IssuerName::parse("keycloak-prod").unwrap(),
+                                SessionPolicy::with_defaults(Signals::IntrospectionOnly),
+                            )]
+                            .into(),
+                            provider,
+                            sink,
+                        },
+                    )
+                },
+            )
+            .await,
+        )
+    }
+
     pub(crate) async fn with_replay() -> Self {
         Self::over(
             Harness::start_configured(

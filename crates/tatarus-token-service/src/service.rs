@@ -14,6 +14,9 @@
 //! - Renewal verifies the compact token via [`tatarus_token::verify`], preserves the bound tool
 //!   selector (`target_tool`) and forwarder binding, and enforces the 15-minute [`RENEWAL_WINDOW`].
 
+pub mod session_worker;
+pub use tatarus_idp_events::Unavailable as SessionSinkUnavailable;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1706,6 +1709,8 @@ impl RequiredPayment {
     }
 }
 
+mod ceremony;
+
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
 pub struct TokenService {
     service_spiffe: SpiffeId,
@@ -1726,7 +1731,8 @@ pub struct TokenService {
     /// The session rules of each identity provider, by configured name.
     session_policies: BTreeMap<IssuerName, SessionPolicy>,
     /// The identity-provider sessions with a live tree, and the ended ones still remembered.
-    sessions: BTreeMap<SessionKey, Session>,
+    /// The stored key's allocation identifies one continuous session to in-flight probes.
+    sessions: BTreeMap<Arc<SessionKey>, Session>,
     /// The session each user tree opened under one belongs to.
     tree_sessions: BTreeMap<Txn, SessionKey>,
     /// Whether a user's root mint without a session is refused.
@@ -1995,12 +2001,12 @@ impl TokenService {
     }
 
     /// Holds an approval ticket for redemption at the mint of the approved call's token
-    /// (`ADR 0012`). The ticket is the Verifier's: this service issues no challenge and
-    /// records no assertion, and redeems the ticket only when its state says every holding
-    /// rule is approved.
+    /// (`ADR 0012`). This compatibility path for pre-collected tickets is disabled
+    /// by [`Self::with_approval_origin`].
     ///
     /// # Errors
-    /// [`MintError::Approval`] with [`ApprovalRefusal::DuplicateTicket`] or
+    /// [`MintError::Approval`] with [`ApprovalRefusal::CeremonyMode`],
+    /// [`ApprovalRefusal::DuplicateTicket`] or
     /// [`ApprovalRefusal::TooManyTickets`].
     pub fn hold_approval_ticket(&mut self, ticket: Ticket) -> Result<(), MintError> {
         self.approvals.hold(ticket).map_err(MintError::Approval)
@@ -2236,7 +2242,7 @@ impl TokenService {
             if !was_ended && session.is_ended() {
                 sweep.sessions_ended = sweep.sessions_ended.saturating_add(1);
                 if let Err(SessionRefusal::SessionEnded { at }) = session.ceiling(now, policy) {
-                    ended_now.push((key.clone(), at));
+                    ended_now.push((key.as_ref().clone(), at));
                 }
             }
         }
@@ -3034,8 +3040,10 @@ impl TokenService {
             session.start_tree(txn.clone(), now, policy)?;
             self.tree_sessions
                 .insert(txn.clone(), session.identity().key.clone());
+            // BTreeMap::insert retains the original key when updating an existing
+            // session. Only a new session after removal gets a new allocation.
             self.sessions
-                .insert(session.identity().key.clone(), session);
+                .insert(Arc::new(session.identity().key.clone()), session);
         }
         // A pod bound to this tree and no other can be set free again if the token is
         // withdrawn: no other mint can have found the binding already there, because it would
