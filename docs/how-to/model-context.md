@@ -20,9 +20,10 @@ non-text responses before adapting them to this profile.
    origin to Zone 3 before any duplicate is rendered. Once the bounded
    digest set is full, new captures cannot confer trust on later history.
 3. Call `Context::send` with the complete blocks and current scanner.
-   It screens the original blocks and their concatenation. Spotlighting
+   It screens the original blocks separately and joined, both with and
+   without a space between blocks. Spotlighting
    removes marker shapes separately in each block. The adapter also
-   checks each resulting data block and their concatenation in order,
+   checks each resulting data block and both joins in order,
    using the least trusted zone for combined text. A finding from any
    check persists in the tree's taint and classes even on a refusal.
    It checks the current class matrix under the tree lock. The Engine

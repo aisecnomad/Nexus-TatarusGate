@@ -251,6 +251,8 @@ impl Context {
         let mut rendered = Zeroizing::new(Vec::new());
         let mut joined = Zeroizing::new(String::new());
         let mut data = Zeroizing::new(String::new());
+        let mut spaced = Zeroizing::new(String::new());
+        let mut spaced_data = Zeroizing::new(String::new());
         let mut combined = DataZone::Zone2;
         for block in turn.blocks {
             let text = block.text();
@@ -287,12 +289,25 @@ impl Context {
                 screen.add(&self.scope, scanner, meta.zone, body)?;
             }
             data.push_str(body);
+            if turn.blocks.len() > 1 {
+                if !rendered.is_empty() {
+                    spaced.push(' ');
+                    spaced_data.push(' ');
+                }
+                spaced.push_str(text);
+                spaced_data.push_str(body);
+            }
             rendered.push(output.content);
         }
         // Include adjacent blocks and the text left after removing markers.
         // Both can contain a finding absent from individual raw blocks.
         if turn.blocks.len() > 1 {
+            // A seam may divide a token or separate two whole words.
             screen.add(&self.scope, scanner, combined, &joined)?;
+            screen.add(&self.scope, scanner, combined, &spaced)?;
+            if *spaced_data != *spaced {
+                screen.add(&self.scope, scanner, combined, &spaced_data)?;
+            }
             if *data != *joined {
                 screen.add(&self.scope, scanner, combined, &data)?;
             }
