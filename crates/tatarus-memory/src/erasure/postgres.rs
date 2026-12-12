@@ -12,7 +12,7 @@ use crate::{EntryKey, Unavailable};
 const DEADLINE: Duration = Duration::from_millis(250);
 
 /// Durable erasure journal and provider for one configured native memory store.
-/// A separate legal-hold role uses `tatarus_memory.set_legal_hold`, which takes
+/// Individually enrolled compliance reviewers use `tatarus_memory.set_legal_hold`, which takes
 /// the same subject lock as provider deletion and journal completion.
 pub struct PostgresErasure {
     db: Mutex<Client>,
@@ -42,7 +42,12 @@ impl PostgresErasure {
             AND NOT has_schema_privilege(current_user, 'tatarus_memory', 'CREATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE')
-            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,boolean)', 'EXECUTE')
+            AND to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NULL
+            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,uuid,boolean)', 'EXECUTE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'UPDATE,DELETE,TRUNCATE')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";

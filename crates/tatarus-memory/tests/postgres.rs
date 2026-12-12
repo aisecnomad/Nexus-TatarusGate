@@ -7,6 +7,8 @@
 mod approval_fixture;
 #[path = "../../../tests/support/postgres.rs"]
 mod fixture;
+#[path = "postgres/holds.rs"]
+mod holds;
 
 use approval_fixture::{TestWorld, build_es256_assertion, self_hold};
 use fixture::{DATABASE, Database, WRITER};
@@ -149,6 +151,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     let db = Database::start(&server_cert, &server_ca, &client_ca);
     db.sql(DATABASE, include_str!("../sql/memory.sql"));
     db.sql(DATABASE, include_str!("../sql/erasure.sql"));
+    holds::migrate_and_check(&db);
     db.sql(
         DATABASE,
         "GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_writer;
@@ -185,6 +188,26 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         )
         .await
         .is_err()
+    );
+    db.sql(
+        DATABASE,
+        "GRANT UPDATE(person) ON tatarus_memory.hold_reviewer TO tatarus_writer",
+    );
+    assert!(
+        PostgresStore::connect(
+            source.clone(),
+            server.clone(),
+            db.address,
+            DATABASE,
+            WRITER,
+            Keys::new(),
+        )
+        .await
+        .is_err()
+    );
+    db.sql(
+        DATABASE,
+        "REVOKE UPDATE(person) ON tatarus_memory.hold_reviewer FROM tatarus_writer",
     );
     let writer = PostgresStore::connect(
         source.clone(),
@@ -380,13 +403,11 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         }],
     )
     .unwrap();
-    db.sql(
-        DATABASE,
-        &format!(
-            "SELECT tatarus_memory.set_legal_hold('finance', '{}', true)",
-            owner.as_str()
-        ),
-    );
+    holds::place(&db, &owner, 1);
+    holds::place(&db, &owner, 2);
+    holds::request_lift(&db, &owner, 1);
+    holds::complete_lift(&db, &owner, 1);
+    holds::request_lift(&db, &owner, 2);
     assert_eq!(
         erase(&plan, &Approved, &eraser, &eraser).await,
         Ok(Outcome::LegalHold)
@@ -394,13 +415,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     assert!(writer.get(&record.provenance.key).await.unwrap().is_some());
     assert!(writer.get(&intact_key).await.unwrap().is_some());
 
-    db.sql(
-        DATABASE,
-        &format!(
-            "SELECT tatarus_memory.set_legal_hold('finance', '{}', false)",
-            owner.as_str()
-        ),
-    );
+    holds::complete_lift(&db, &owner, 2);
     assert_eq!(
         eraser.prepare(&plan, plan.digest().unwrap()).await,
         Ok(Preparation::Ready)
@@ -413,13 +428,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     );
     assert!(writer.get(&record.provenance.key).await.unwrap().is_none());
     assert!(writer.get(&intact_key).await.unwrap().is_none());
-    db.sql(
-        DATABASE,
-        &format!(
-            "SELECT tatarus_memory.set_legal_hold('finance', '{}', true)",
-            owner.as_str()
-        ),
-    );
+    holds::place(&db, &owner, 3);
+    holds::request_lift(&db, &owner, 3);
     assert_eq!(
         erase(&plan, &Approved, &eraser, &eraser).await,
         Ok(Outcome::LegalHold)
@@ -433,13 +443,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         "2",
         "the late legal hold must preserve both intact ciphertexts"
     );
-    db.sql(
-        DATABASE,
-        &format!(
-            "SELECT tatarus_memory.set_legal_hold('finance', '{}', false)",
-            owner.as_str()
-        ),
-    );
+    holds::complete_lift(&db, &owner, 3);
     assert_eq!(
         erase(&plan, &Approved, &eraser, &eraser).await,
         Ok(Outcome::Complete)
