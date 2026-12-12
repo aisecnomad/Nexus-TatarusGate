@@ -194,6 +194,10 @@ pub struct FederatedIdentity {
     pub verified_key_id: KeyId,
     /// SHA-256 digest of the raw presented credential (never store raw tokens in logs/receipts).
     pub credential_digest: Sha256Digest,
+    /// The adapter's replay identity, derived only from verified claims. For OIDC
+    /// with a required jti this binds the namespace, exact issuer and token ID.
+    /// Signing the same ID again must not create another replay slot.
+    pub replay_key: Sha256Digest,
 }
 
 /// Token Service RFC 8693 exchange bootstrap produced after verifying a federated credential.

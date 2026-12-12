@@ -50,9 +50,9 @@ pub use service::{
     ADVISORY_LABEL_MAX, ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller, ExchangeRequest,
     FederatedMint, FederatedRootMintRequest, ForwardedProof, HighAssuranceCostSample,
     IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken,
-    OutcomeRegistration, RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest,
-    SUPERSEDED_KEY_GRACE, SessionSweep, StoreSize, TokenService, TxnRecord, Withdrawn,
-    measure_assurance_cost, valid_advisory_label,
+    OutcomeRegistration, PendingFederatedRoot, RenewalRequest, RevocationSelector, RevocationSet,
+    RootMintRequest, SUPERSEDED_KEY_GRACE, SessionSweep, StoreSize, TokenService, TxnRecord,
+    Withdrawn, measure_assurance_cost, valid_advisory_label,
 };
 pub use tatarus_federation::{
     AuthFlow, FederatedIdentity, FederationError, FederationRouter, ProviderKind,

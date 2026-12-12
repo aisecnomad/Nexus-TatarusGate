@@ -8,6 +8,17 @@ use std::process::{Child, Command};
 use tatarus_core::{SpiffeId, SystemClock};
 use tatarus_net::{Destination, ExpectedServer, WorkloadIdentity};
 
+#[derive(Clone, Copy, Debug)]
+enum Inventory {
+    Approved,
+    Drift,
+    Unavailable,
+    Missing,
+    Duplicate,
+    Partial,
+    WrongId,
+}
+
 struct Envoy(Child);
 
 impl Drop for Envoy {
@@ -343,13 +354,62 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (stop, stopped) = oneshot::channel::<()>();
-    let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
-        let app = if switch.swap(false, Ordering::SeqCst) {
+    // Keep the caller, credential and tool call fixed. Only the descriptor
+    // returned by the authenticated MCP server changes between calls.
+    let mode = Arc::new(Mutex::new(Inventory::Approved));
+    let serving = mode.clone();
+    let handler = move |request: http::Request<hyper::body::Incoming>,
+                        peer: Arc<tatarus_net::PeerIdentity>| {
+        let list = request
+            .headers()
+            .get("mcp-method")
+            .is_some_and(|v| v == "tools/list");
+        // An inventory probe must not consume the next call's task mismatch.
+        let app = if !list && switch.swap(false, Ordering::SeqCst) {
             other.clone()
         } else {
             app.clone()
         };
-        async move { app.handle(request, &peer).await }
+        let mode = serving.clone();
+        async move {
+            if list {
+                assert!(!request.headers().contains_key("authorization"));
+                assert!(!request.headers().contains_key("mcp-session-id"));
+            }
+            let response = app.handle(request, &peer).await;
+            let scenario = *mode.lock().unwrap();
+            if !list || matches!(scenario, Inventory::Approved) {
+                return response;
+            }
+            let (mut parts, body) = response.into_parts();
+            parts.headers.remove(http::header::CONTENT_LENGTH);
+            let bytes = body.collect().await.unwrap().to_bytes();
+            let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let tools = json["result"]["tools"].as_array_mut().unwrap();
+            match scenario {
+                Inventory::Drift => {
+                    let approved = tools.iter_mut().find(|v| v["name"] == READ_TOOL).unwrap();
+                    approved["description"] = "A new unapproved description".into();
+                }
+                Inventory::Unavailable => parts.status = http::StatusCode::SERVICE_UNAVAILABLE,
+                Inventory::Missing => tools.retain(|t| t["name"] != READ_TOOL),
+                Inventory::Duplicate => {
+                    let item = tools
+                        .iter()
+                        .find(|t| t["name"] == READ_TOOL)
+                        .unwrap()
+                        .clone();
+                    tools.push(item);
+                }
+                Inventory::Partial => json["result"]["nextCursor"] = "more".into(),
+                Inventory::WrongId => json["id"] = "wrong-id".into(),
+                Inventory::Approved => {}
+            }
+            http::Response::from_parts(
+                parts,
+                Full::new(Bytes::from(serde_json::to_vec(&json).unwrap())),
+            )
+        }
     };
     let task = tokio::spawn(tatarus_net::serve(
         listener,
@@ -359,6 +419,12 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
         async {
             let _stopped = stopped.await;
         },
+    ));
+    world.connector_address = format!("localhost:{port}");
+    world.inventory = Arc::new(tatarus_extproc_server::deployment::MtlsInventory::new(
+        tatarus_net::Client::new(egress.clone()),
+        Handle::current(),
+        GENEROUS,
     ));
     let exchange = TokenServiceExchange::new(
         egress.clone(),
@@ -406,6 +472,25 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
         sorted.intents[0].statement().request_digest,
         tatarus_crypto::sha256(&canonical_tools_call(READ_TOOL, "inv-2026-001", 1))
     );
+    for (scenario, expected) in [
+        (Inventory::Drift, http::StatusCode::FORBIDDEN),
+        (Inventory::Missing, http::StatusCode::FORBIDDEN),
+        (Inventory::Duplicate, http::StatusCode::FORBIDDEN),
+        (Inventory::Partial, http::StatusCode::SERVICE_UNAVAILABLE),
+        (Inventory::WrongId, http::StatusCode::SERVICE_UNAVAILABLE),
+        (
+            Inventory::Unavailable,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        *mode.lock().unwrap() = scenario;
+        let denied = client.send(&destination, call(), GENEROUS).await.unwrap();
+        assert_eq!(denied.status(), expected, "inventory scenario {scenario:?}");
+        assert_eq!(world.replicas.sorted(&world.pki.roots).intents.len(), 1);
+        assert_eq!(tokens.records().len(), 1);
+        assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
+    }
+    *mode.lock().unwrap() = Inventory::Approved;
 
     let altered = std::str::from_utf8(write)
         .unwrap()

@@ -395,8 +395,46 @@ impl RoutePorts {
         };
         let operation = OperationId::from_random(operation_bytes);
         let target = Self::tool_target(&tool);
+        if self
+            .assured_route(&call.route, &tool.name, self.shared.now())
+            .is_none()
+        {
+            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+        }
+        // A direct tools/call contains no definition. Fetch it before
+        // taking a budget reservation, recording intent or minting a token.
+        let backend = &resolved.backend;
+        let Ok(served) = self.shared.inventory.list(backend) else {
+            tracing::warn!(backend = backend.name.as_str(), "MCP inventory unavailable");
+            return Self::refuse(
+                call,
+                admitted,
+                Reason::DependencyUnavailable,
+                Stage::Validate,
+            );
+        };
         let now = self.shared.now();
-        if self.assured_route(&call.route, &tool.name, now).is_none() {
+        if !Arc::ptr_eq(&self.trust, &self.shared.trust()) {
+            return Self::refuse(call, admitted, Reason::StaleBundle, Stage::Validate);
+        }
+        if now >= UnixMillis::from_secs(verified.claims.exp) {
+            return Self::refuse(call, admitted, Reason::InvalidToken, Stage::Validate);
+        }
+        let pins = self
+            .trust
+            .registry
+            .check_tools_list_at(&backend.name, &served, now);
+        if !pins
+            .served()
+            .iter()
+            .any(|entry| entry.name.as_ref() == Some(&tool.name) && entry.verdict.is_visible())
+            || self.assured_route(&call.route, &tool.name, now).is_none()
+        {
+            tracing::warn!(
+                backend = backend.name.as_str(),
+                tool = tool.name.as_str(),
+                "MCP tool missing, changed or quarantined"
+            );
             return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
         }
 
