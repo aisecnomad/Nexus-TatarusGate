@@ -47,8 +47,16 @@ quota. Both reports use the same rig, workload and sampling interval.
 
 ```sh
 python3 tools/ci/reference_rig.py upstream.json fork.json \
-  --upstream-revision "$upstream_commit" --fork-revision "$fork_commit"
+  --upstream-revision "$upstream_commit" --fork-revision "$fork_commit" \
+  --upstream-sha256 "$upstream_report_digest" --fork-sha256 "$fork_report_digest"
 ```
+
+The source revisions must match the upstream and fork commits in `tools/ci/agentgateway.lock`
+in order. For release review, take both lowercase SHA-256 report digests from the independently
+authenticated build evidence. The comparator hashes the bytes it parses. Omitting both digests
+keeps the local diagnostic mode and sets `report_digests_checked` to `false`. A numerical
+`passes` result alone does not qualify the run. A digest mismatch requires recovering the
+original report or repeating the run with fresh provenance.
 
 The command returns `1` when the comparison exceeds either budget and `2` when evidence is
 incomplete or the test conditions differ. Release review authenticates the source and raw
