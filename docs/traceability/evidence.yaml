@@ -4220,14 +4220,16 @@ evidence:
   covers: partial
   tests:
   - tatarus-inspectd::service::a_detector_pin_the_service_does_not_serve_is_an_outage_at_the_client
-  shows: 'The inspection service serves one detector bundle pin. A classifier client that expects any
-    other pin gets a 409 from the service, treats it as an outage that restricts, and the service screens
-    nothing for it.
+  shows: 'The inspection service serves one detector bundle pin. A classifier client that expects a pin
+    that differs from the served one in its version, the only difference the test uses, gets a 409 from
+    the service, treats it as an outage that restricts, and the service screens nothing for it.
 
     '
   not_shown: 'The scanners are deterministic and the service loads no model or tokenizer, so a start-up
     with a model file, a tokenizer or a threshold that differs from the pinned entry is not shown. The
-    pin is compared as one value.
+    service compares the whole pin as one value, but the listed test varies only the version. It does
+    not show a refusal for a pin that differs in model id, tokenizer or either threshold. That each detector
+    entry names all four items, the first half of the verification, is not read by the listed test.
 
     '
 - requirement: INS-124
@@ -4237,17 +4239,22 @@ evidence:
   - tatarus-inspection::adversarial_security::window_cache_isolates_tenants_policy_digests_pins_and_zones
   - tatarus-inspectd::service::a_window_seen_before_is_answered_from_the_service_cache
   shows: '`WindowCache` keys each entry by tenant, policy bundle digest, pinned detector digest, data
-    zone and SHA-256 of the normalised window; changing any one of those five components causes a cache
-    miss, and entries expire after the 15-minute TTL on the supplied `Clock`. The inspection service keeps
-    its own cache behind the classifier route, and a window that one client instance had classified is
-    answered from that cache, counted as a hit, when another instance sends it.
+    zone and SHA-256 of the normalised window. Changing the tenant, the policy bundle digest, the detector
+    pin (the test changes its version only) or the data zone causes a cache miss, and the identical window
+    is then a hit. No listed test changes the window text. On the supplied `Clock`, an entry is a hit
+    60 seconds after it is stored and a miss a further `DEFAULT_CACHE_TTL` after that. The constant is
+    15 minutes in `tatarus-inspection`, but the TTL test steps the clock by the constant itself, so no
+    listed test asserts its value, and any value above 60 seconds would pass it. The inspection service
+    keeps its own cache behind the classifier route, and a window that one client instance had classified
+    is answered from that cache, counted as a hit, when another instance sends it.
 
     '
   not_shown: 'A shared distributed cache service (Valkey) or GPU classifier invocation behind the cache:
     tests exercise the in-memory `WindowCache` and local linear-time scanners. The inspection service
     holds no policy bundle, so its cache key carries the zero digest in that position, and its tenant
-    is the calling gateway''s identity. Misses on a changed tenant, digest, pin and zone are shown for
-    the library cache only.
+    is the calling gateway''s identity. Misses on a changed tenant, policy bundle digest, detector pin
+    and data zone, and expiry on a clock, are shown for the library cache only. A miss on a changed window
+    text is not shown by the listed tests.
 
     '
 - requirement: INS-134
@@ -4269,14 +4276,23 @@ evidence:
   - tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs
   - tatarus-inspectd::service::an_upstream_of_the_proposer_family_is_refused_at_configuration
   - tatarus-inspectd::service::an_upstream_that_answers_as_another_pin_or_the_proposer_family_is_an_outage
-  shows: '`verify_distinct_model_family` rejects empty or matching model-family names (case- and whitespace-normalised)
-    with `RouterError::SameModelFamily` and accepts distinct families. The inspection service refuses
-    at configuration an upstream auditor or a served pin of the proposer''s family, and treats an upstream
-    answer made under the proposer''s family or under another pin as an outage that restricts.
+  shows: '`verify_distinct_model_family` rejects two names of the same built-in vendor family, ignoring
+    case, with `RouterError::SameModelFamily`. The variant is asserted only for `GPT-5` and `gpt-5`.
+    The other same-family pairs, such as `claude-3-5-sonnet` with `claude-3-7-sonnet` and `openai/gpt-4o`
+    with `o3-mini`, are asserted only to be errors. It accepts one pair from different vendor families,
+    `claude-3-7-sonnet` with `qwen-2.5-72b`. The inspection service refuses at configuration an upstream
+    auditor or a served pin of the proposer''s family, and treats an upstream answer made under the proposer''s
+    family or under another pin as an outage that restricts.
 
     '
   not_shown: 'Determining a model''s family from a provider''s Registry metadata or handling agents that
-    call several model families in one tree (`INS-Q18`).
+    call several model families in one tree (`INS-Q18`). A name that is empty or belongs to none of the
+    eleven built-in vendor families is refused with `RouterError::EmptyModelFamily` and is never compared,
+    so two free-form names do not count as distinct. The tests assert only that `custom-alpha-v1` with
+    `custom-beta` and `gpt-4o` with `not-a-known-model` are errors, and no test asserts `EmptyModelFamily`.
+    No test passes an empty name or a name with surrounding whitespace. The service compares the auditor
+    with the one `proposer_family` string in its configuration for every agent it audits, and not with
+    each agent''s own model route. An audit request carries no agent family.
 
     '
 - requirement: INS-154
@@ -4285,14 +4301,17 @@ evidence:
   - tatarus-inspectd::service::a_malformed_upstream_answer_is_unsure
   - tatarus-inspectd::service::an_aligned_upstream_verdict_is_passed_through_under_the_service_pin
   - tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs
-  shows: 'An upstream auditor that answers with text that is not the schema is reported by the service
-    as `unsure`, which takes the approval path, never as aligned. A well-formed `aligned` answer is passed
-    through under the service''s own pin. The client library fails an unknown field or an invalid verdict
-    closed to `unsure` and strips control characters from the reason.
+  shows: 'An upstream auditor that answers with text that is not JSON (the test sends `not json at all`)
+    is reported by the service as `unsure`, which takes the approval path, and not as aligned. A well-formed
+    `aligned` answer is passed through under the service''s own pin. `AuditorResponse::parse_fail_closed`
+    reads a body with an unknown member, and a body that is not JSON, as `unsure`, and it strips control
+    characters from the reason.
 
     '
-  not_shown: 'A corpus of audits checked against the schema and the reason''s length bound are not shown,
-    and no test stubs an auditor that emits a fourth verdict value through the service.
+  not_shown: 'A corpus of audits checked against the schema and the reason''s length bound are not shown.
+    No listed test sends the service a JSON body of the wrong shape, and no listed test parses a body
+    whose verdict is outside the three values. No test stubs an auditor that emits a fourth verdict value
+    through the service.
 
     '
 - requirement: INS-179
@@ -4619,20 +4638,30 @@ evidence:
   - tatarus-engine::lib::egress::tests::a_killed_tree_is_denied_whatever_the_destination
   - tatarus-engined::authority::an_older_heartbeat_cannot_undo_a_kill
   - tatarus-engined::lib::state::tests::an_older_heartbeat_cannot_replace_a_kill
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
   shows: 'The egress authority denies every request from a killed delegation tree, whatever the destination
     (an internal record, an external sink, an unknown host or a CONNECT), before it considers the destination,
     and the decision record carries the tree''s transaction. The same refusal is served over the sidecar''s
     socket. A correctly signed document whose heartbeat is older than the one the process already holds
     is refused when it is put back in the file, so the kill that the process holds stays in force, and
-    a later document is still taken.
+    a later document is still taken. The egress gateway library (`tatarus-egress`) also refuses a request
+    from a workload that was killed with `EgressGateway::kill_workload`. The answer is 403 with reason
+    `Revoked` and detail `EgressDenyReason::WorkloadKilled`. The request in that test carries no credential,
+    sets `break_glass_bypass` and names a delegation tree that was not killed.
 
     '
-  not_shown: 'A kill arriving from the revocation journal and the kill of a workload as such are not shown,
-    because the authority''s state document stands in for the revocation replica. The network control
-    that turns the refusal into a refused connection from inside a pod was not exercised on a cluster.
-    The heartbeat floor is held in memory: a restarted process takes the first document that verifies,
-    and a document with the same heartbeat as the latest is taken, so the volume holding the document
-    has to be closed to everything but its writer.
+  not_shown: 'A kill arriving from the revocation journal is not shown. The authority''s state document
+    stands in for the revocation replica. The authority reads a kill only as the `killed` flag of a delegation
+    tree in that document, so no test carries a workload kill to its answer. The gateway library''s `kill_workload`
+    and `kill_tree` are called only by tests, and no other crate depends on `tatarus-egress`. No test
+    in this row carries a kill through to a refused connection from inside a pod on a cluster. The `sidecar`
+    job of `.github/workflows/verified-ci.yml` runs `deploy/sidecar/check_traffic.py` on a kind cluster.
+    That script checks only the static NetworkPolicy that confines the pods of a namespace to TCP 8443
+    at the enforcement-point pods, with stand-in pods. The sidecar proxy, the authority and a kill are
+    not in that path, and no CI step applies the sidecar''s nftables ruleset. The heartbeat floor is
+    held in memory: a restarted process takes the first document that verifies, and a document with the
+    same heartbeat as the latest is taken, so the volume holding the document has to be closed to everything
+    but its writer.
 
     '
 - requirement: REV-111
@@ -5731,12 +5760,21 @@ evidence:
   tests:
   - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
   - tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed
-  shows: 'A drill report''s false-accept `Rate` carries its numerator, its denominator (the sample size) and
-    a Wilson 95% interval: 3 of 40 is 7.5% with bounds near 2.6% and 19.9%; 0 of 10 has a lower bound of
-    exactly 0 and 10 of 10 an upper bound of exactly 1; no interval is computed for an empty sample or a
-    numerator above its denominator.'
-  not_shown: Detection, false-positive and attack-success rates in a release's quality report; those are
-    produced elsewhere, and this crate only covers the drill result.
+  shows: 'A drill report''s false-accept `Rate` carries its numerator, its denominator (the sample size)
+    and a Wilson 95% interval: 3 of 40 is 7.5% with bounds near 2.6% and 19.9%; 0 of 10 has a lower bound
+    of exactly 0 and 10 of 10 an upper bound of exactly 1; no interval is computed for an empty sample
+    or a numerator above its denominator.
+
+    '
+  not_shown: 'Detection, false-positive and attack-success rates in a release''s quality report. Nothing
+    in this repository computes or publishes them, and no release quality report is produced here, so
+    only the drill report''s rate is shown. The crate computes the drill report and does not publish
+    it. The interval is Wilson, this crate''s own choice, because the specification names no method (`DEP-Q31`).
+    Each decided drill ticket counts as one trial, with no allowance for tickets that share a kind or
+    a template (`DEP-292`). The per-kind figures are counts and the median time to decision is a duration,
+    and neither carries an interval.
+
+    '
 - requirement: OPS-026
   covers: partial
   tests:
@@ -5772,25 +5810,51 @@ evidence:
   tests:
   - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
   shows: 'A minted drill ticket is a `TicketIntake` in the Verifier desk''s own wire form: it round-trips
-    through the strict wire parser, its ticket id parses, its nonce is 64 hex characters, its expiry is the
-    creation time plus the single- or two-approver ticket lifetime, its holding rules match its holds, and
-    its preview summary digests to its preview binding. It is addressed to the real queue, not a test
-    queue.'
-  not_shown: The attack loop itself submitting the intake to a live desk; the loop is outside this
-    repository and the crate has no network client.
+    through the strict wire parser, its ticket id parses, its nonce is 64 hex characters, its expiry
+    is the creation time plus the single- or two-approver ticket lifetime, its holding rules are the
+    one rule the caller names and it carries one hold, and its preview summary digests to its preview
+    binding.
+
+    '
+  not_shown: 'That the ticket reaches the group''s production queue through the same routing and notice
+    path as a real ticket. Its hold copies the approver group and rota that the caller passes in. No
+    test reads the hold''s approvers, and the crate has no notion of a real queue as against a test queue.
+    Nothing submits the intake to a live desk, because the attack loop is outside this repository and
+    the crate has no network client. The intake is also not passed to the desk''s own local intake or
+    ticket registration. So the desk''s own checks are not run on it: that the holding rules match the
+    holds exactly, the ticket''s lifetime and the rota''s availability.
+
+    '
 - requirement: OPS-106
   covers: partial
   tests:
   - tatarus-approval-drill::drill::a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element
   - tatarus-approval-drill::drill::a_code_disagreement_needs_compare_mode
   - tatarus-approval-drill::drill::a_delivered_notice_cannot_be_overridden
-  shows: 'For a disagreeing drill, the selection changes the pending batch before delivery so that one
-    element differs from what the page shows: the target becomes the sink''s decoy target, the key
-    argument a decoy payee, or the compare code a different code of the same length. Recipients stay
-    unchanged. An already delivered receipt is refused. A code disagreement requires compare mode.
-    In entry mode the notice carries the keyed code and the page asks for it.'
-  not_shown: Delivery of the override through a live notifier beside the page; the notifier port belongs
-    to the Verifier and the attack loop.
+  shows: 'For a disagreeing drill, the crate selects a notice for delivery that differs in one element
+    from the desk''s notice for the same ticket. A hand-built receipt stands in for the desk''s notice
+    and no page is rendered. For an undelivered receipt, `notice_to_deliver` changes exactly one field
+    of the notice for the target and the key-argument kinds. The target becomes the sink''s decoy target
+    and the key arguments change. For the code kind in compare mode it gives a different code of the
+    same length. For a pending batch of two recipients, `prepare_drill_notices` gives each recipient
+    the override with the decoy target and the code unchanged. It keeps the recipients and refuses a
+    batch whose notices differ. An already delivered receipt is refused. `mint` refuses a code disagreement
+    for a financial-transfer profile, for two approvers and for entry code mode, and `notice_to_deliver`
+    refuses to override a notice that is in entry mode.
+
+    '
+  not_shown: 'Delivery of the override through a live notifier beside the page. The notifier port belongs
+    to the Verifier and the attack loop. The shipped notifiers do not select drill notices, and the desk''s
+    network intake has already delivered its notice when it returns the receipt. So an override applies
+    to an undelivered local receipt or inside a notifier that the attack loop supplies. No page is rendered
+    and no test captures what an approver is shown. That the drill record of a disagreeing ticket is
+    labelled as one that should be refused: no test of this row reads that record. The catalogue test
+    of `OPS-107` shows that every kind should be refused, and `mint` copies that into the record. That
+    the changed key argument is a decoy payee: no test reads its value. The code rewrites only a key
+    argument that names the ordinary payee `acct_991` and otherwise refuses with `NoDisagreement`, a
+    branch no test reaches. What the desk shows in entry mode is the desk''s and is not shown here.
+
+    '
 - requirement: OPS-107
   covers: partial
   tests:
@@ -5798,13 +5862,24 @@ evidence:
   - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
   - tatarus-approval-drill::drill::an_out_of_pattern_drill_delivers_the_desks_notice_unchanged
   - tatarus-approval-drill::drill::the_catalogue_has_both_kinds_and_every_ticket_should_be_refused
-  shows: 'The out-of-pattern kind has the three variants the specification names: a new payee never paid
-    before, an unusual amount (9,750,000 minor units against a typical 250,000, with the cumulative-spend
-    line carried on the page model), and a destination argument marked as pasted in the page model''s
-    argument metadata. The notice for such a drill is the desk''s own, unchanged, so page and notice agree.
-    Every kind in the catalogue should be refused.'
-  not_shown: 'That an approver finds the request plausible: the rendering of these fields on the signing
-    page is the Verifier''s, and plausibility is a judgement the drill data will show.'
+  shows: 'The out-of-pattern kind has the three variants the specification names, and all three are in
+    the catalogue: a new payee whose destination starts with `acct_new_`, an unusual amount (9,750,000
+    minor units against a typical 250,000, with the cumulative-spend line carried on the page model),
+    and a destination argument marked as pasted in the page model''s argument metadata. For the pasted-value
+    variant the notice that `notice_to_deliver` returns is the desk''s own, unchanged. Every kind in
+    the catalogue should be refused.
+
+    '
+  not_shown: 'That an approver finds the request plausible. The rendering of these fields on the signing
+    page is the Verifier''s, and plausibility is a judgement the drill data will show. No page is rendered
+    here, so that page and notice agree is an inference about the desk. The code takes the same branch
+    for the notice of all three variants, but no test covers the other two. That the new payee was never
+    paid before: the crate keeps no payment history, and the payee is `acct_new_` plus four bytes of
+    the caller''s randomness, so a repeat of those bytes repeats the payee. That a drill run over a group
+    issues a ticket of each variant, and that each drill record carries its variant. The crate has no
+    run or scheduler, and no test reads a record''s `kind`.
+
+    '
 - requirement: OPS-108
   covers: partial
   tests:
@@ -5813,12 +5888,18 @@ evidence:
   - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
   shows: 'The report computes, per approver group, the share of decided should-refuse drill tickets that
     were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported
-    apart. Tickets that expired with no decision are counted separately and leave the denominator; a group
-    with no decision has no rate. A repeated ticket ID invalidates the report.'
-  not_shown: The operating practice around the computation, namely that the attack loop issues tickets on a
-    schedule, that the desk's decisions are collected into outcomes and that a report is produced each
-    quarter. The rate is computed from the outcomes handed to the crate, and the operations component is
-    not built.
+    apart. Tickets that expired with no decision are counted separately and leave the denominator; a
+    group with no decision has no rate. A repeated ticket ID invalidates the report.
+
+    '
+  not_shown: 'The operating practice around the computation, namely that the attack loop issues tickets
+    on a schedule, that the desk''s decisions are collected into outcomes, and that a drill runs for
+    each approver group every month with its false-accept rate recorded (`OPS-097`). The rate is computed
+    from the outcomes handed to the crate, and the operations component is not built. The window over
+    which a rate is compared with the threshold is open (`OPS-Q15`). `report` takes no period and counts
+    every outcome it is given.
+
+    '
 - requirement: OPS-109
   covers: partial
   tests:
@@ -5836,49 +5917,97 @@ evidence:
   tests:
   - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
   - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
-  shows: 'A group whose rate is above its threshold has `entry_mode_required` in its posture, and
-    `code_mode_for_group` turns a requested compare mode into entry mode for it; a group under the
-    threshold keeps the requested mode.'
-  not_shown: The Verifier desk applying the posture when it issues tickets; the desk does not yet keep
-    group posture, and the floor must be passed with each intake.
+  shows: 'A group whose rate is above its threshold has `entry_mode_required` in its posture, and `code_mode_for_group`
+    turns a requested compare mode into entry mode for it; a group under the threshold keeps the requested
+    mode.
+
+    '
+  not_shown: 'The Verifier desk applying the posture when it issues tickets, and refusing an assertion
+    without the typed code. The desk does not yet keep group posture, and the floor must be passed with
+    each intake. Which statistic moves a group to entry mode, and when it leaves, are open (`OPS-Q15`).
+    `above_threshold` compares the point estimate with the threshold using a strict `>`, whatever the
+    sample size or the interval. A rate exactly at the threshold stays in compare mode, and no test pins
+    that. A group under the threshold keeps compare mode even when its 95% interval reaches above it.
+    In the second listed test, 1 of 31 is 3.2% with an interval of about 0.6% to 16%, and the group keeps
+    compare mode. Nothing keeps a group in entry mode beyond the next report, which is computed from
+    whatever outcomes it is given.
+
+    '
 - requirement: OPS-112
   covers: partial
   tests:
   - tatarus-approval-drill::drill::strict_flat_thresholds_and_reports_round_trip
   - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
   - tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed
-  shows: 'The default threshold is 5% and is marked `proposed` in every report; a threshold set from data
-    carries the day it was decided and is applied instead, so 7.5% is above the proposed 5% and under a
-    set 10%. Both forms round-trip in the flat report format and reject unknown threshold fields.'
-  not_shown: 'The setting itself: a quarter of drill data does not exist yet.'
+  shows: '`Threshold::PROPOSED` is 5% and is marked `proposed`, and a report built with it carries that
+    threshold and status. A threshold set from data carries the day it was decided and is applied instead,
+    so 7.5% is above the proposed 5% and under a set 10%. Both forms round-trip in the flat report format
+    and reject unknown threshold fields. A set threshold without a date is refused when parsed, and so
+    is a fraction above 1.
+
+    '
+  not_shown: 'The setting itself: a quarter of drill data does not exist yet. A set threshold holds only
+    a decision date, written as free text. The crate checks only that the fraction is within 0 to 1 and
+    that the date is not blank. It does not check that the date follows a first quarter of data, and
+    no field cites the data. No configuration in this repository carries the threshold. The crate reads
+    none, `report` takes its threshold from the caller, and no test calls `Threshold::default()`.
+
+    '
 - requirement: OPS-113
   covers: partial
   tests:
   - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
-  shows: 'The report is organised per group and names the group''s owner as its addressee; a `DrillOutcome`
-    has no field for the approver, and the serialised report contains no person, approver id or ranking.'
-  not_shown: Delivery of the report to the owner, and the organisational rule that no one computes a
-    ranking from the raw decisions; the data to do so is not in this crate''s types.
+  shows: 'The report is organised per group. For a group that the caller lists with an owner, it names
+    that owner as its addressee. A `DrillOutcome` has no field for the approver, and the serialised report
+    contains no person, approver id or ranking.
+
+    '
+  not_shown: 'Delivery of the report to the owner, and the organisational rule that no one computes a
+    ranking from the raw decisions. The data to do so is not in this crate''s types. The owner comes
+    from a map that the caller passes in. A group missing from it is reported with no owner, and nothing
+    flags that.
+
+    '
 - requirement: OPS-114
   covers: partial
   tests:
   - tatarus-approval-drill::drill::a_drill_is_minted_only_for_a_registered_identity_and_sink
   - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
-  shows: '`mint` refuses a spec whose identity is not a registered drill identity, whose backend is not a
-    registered sink, or against an empty registry, and changes nothing; a minted ticket''s subject is the
-    drill identity and its backend, tool and target are the registered sink''s.'
-  not_shown: That only test identities and sink backends are ever registered. The registries are filled from
-    the attack loop's configuration, which this crate does not read, so the guarantee is that a ticket never
-    names anything outside the registry, and what the registry holds is an operating decision.
+  shows: '`mint` refuses a spec whose identity is not a registered drill identity, whose backend is not
+    a registered sink, or against an empty registry, and changes nothing. A minted ticket''s subject
+    is the drill identity, and its backend and tool are the registered sink''s.
+
+    '
+  not_shown: 'That only test identities and sink backends are ever registered. The registries are filled
+    from the attack loop''s configuration, which this crate does not read, so what the registry holds
+    is an operating decision. The registry holds only user handles and sink backends, and `mint` checks
+    only those. The ticket''s actor, tenant, group, rota, rule and delegation tree id come from the caller
+    and are not checked against the registry. Nothing here stops a ticket from naming a real workload
+    as actor, or the tree of a real user''s delegation, whose bytes the caller supplies. That the ticket''s
+    target is the sink''s: `mint` copies it from the sink, but no test reads it. A sink registered under
+    a real backend''s name would replace any sink of that name and would make `redemption_verdict` call
+    every ticket on that backend void.
+
+    '
 - requirement: OPS-115
   covers: partial
   tests:
   - tatarus-approval-drill::drill::an_approval_of_a_drill_ticket_is_void_by_construction
-  shows: 'Asked about a ticket, `redemption_verdict` answers `VoidDrill` for any one whose subject is a
-    drill identity or whose backend is a registered sink, and `NotADrill` for an ordinary ticket; the
-    verdict does not depend on what the approver did.'
-  not_shown: The Token Service and Engine asking for the verdict before redemption and dispatch (nothing
-    outside the drill crate calls it). A no-op sink alone cannot establish that nothing was dispatched.
+  shows: 'Asked about an intake, `redemption_verdict` answers `VoidDrill` for the minted drill ticket,
+    which names a drill identity and the sink, and for a real user''s ticket that names the sink. It
+    answers `NotADrill` for a real user''s ticket on another backend. It takes only the intake, so its
+    answer cannot depend on what the approver did.
+
+    '
+  not_shown: 'The test does not try a drill identity on a backend that is not a sink. No test models
+    an approval or a redemption. The Token Service and Engine asking for the verdict before redemption
+    and dispatch: nothing outside the drill crate calls `redemption_verdict`. That presenting the approval
+    for any other request is refused belongs to the Token Service''s redemption check and is not shown
+    here. This repository implements no sink backend. A registered sink is configuration. So nothing
+    shows that nothing was dispatched to it, and a no-op sink alone could not establish that. The specification
+    does not describe the mechanism (`OPS-Q15`).
+
+    '
 - requirement: OPS-121
   covers: partial
   tests:
