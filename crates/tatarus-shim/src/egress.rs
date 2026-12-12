@@ -154,6 +154,26 @@ impl Dispatch<'_> {
     }
 }
 
+/// Correlate a refused operation with its signed Registry entry and receipt.
+/// The indices refer to the original order in that snapshot.
+#[derive(PartialEq, Eq)]
+pub struct ReservedOperationFinding {
+    /// Server entry against which to record the finding.
+    pub server: BackendName,
+    /// Digest of the signed Registry snapshot.
+    pub registry: Sha256Digest,
+    /// Zero-based index in the entry's reservations.
+    pub reservation_index: usize,
+    /// Zero-based index within the matched reservation's templates.
+    pub template_index: usize,
+    /// Public ID of the verified handle, without the handle itself.
+    pub handle_id: Jti,
+    /// Operation on the presented handle.
+    pub operation: OperationId,
+    /// Proposed use number within that operation.
+    pub usage: NonZeroU8,
+}
+
 /// Trusted ports installed once by the operator, never selected by the pod.
 pub trait Authority {
     /// Verify the Token Service signature and pin the issuer. Return nothing on
@@ -164,9 +184,8 @@ pub trait Authority {
     /// recompute H and the rendered request. Reject withdrawn Registry views.
     fn approval(&mut self, operation: &OperationId) -> Option<Approval>;
 
-    /// Record an attempted use of another tool's reservation. The request
-    /// body and bearer handle must stay out of the finding.
-    fn reserved_operation(&mut self, handle: &VerifiedHandle, owner: &ToolName);
+    /// Record one finding for this attempt using only the supplied metadata.
+    fn reserved_operation(&mut self, finding: ReservedOperationFinding);
 
     /// Inject this subject's credential at the pinned origin and send the
     /// supplied approved bytes once, without redirects or retries. Enforce
@@ -334,28 +353,47 @@ impl<A: Authority> ApprovedEgress<A> {
         {
             return Err(Refusal::Operation);
         }
-        let mut owner = None;
+        let mut other = None;
+        let mut own_template = false;
         let mut limit = None;
-        for rule in &self.policy.reservations {
-            if rule.templates.check(&request.method, host, path) == TemplateVerdict::NoMatch {
+        for (index, rule) in self.policy.reservations.iter().enumerate() {
+            let TemplateVerdict::Match(template) =
+                rule.templates.check(&request.method, host, path)
+            else {
+                continue;
+            };
+            if rule.tool != handle.binding.tool {
+                other.get_or_insert((index, template));
                 continue;
             }
-            owner.get_or_insert(&rule.tool);
-            if rule.tool == handle.binding.tool && rule.scope == handle.binding.scope {
+            own_template = true;
+            if rule.scope == handle.binding.scope {
                 // Overlapping rules may only reduce the permitted count.
                 let count = rule.max_uses.unwrap_or(NonZeroU8::MIN);
                 limit = Some(count.min(limit.unwrap_or(count)));
             }
         }
-        match (limit, owner) {
-            (Some(count), _) if usage <= count => Ok(()),
-            (Some(_), _) => Err(Refusal::Spent),
-            (None, Some(tool)) => {
-                self.authority.reserved_operation(handle, tool);
-                Err(Refusal::Operation)
-            }
-            (None, None) => Err(Refusal::Operation),
+        if let Some(count) = limit {
+            return if usage <= count {
+                Ok(())
+            } else {
+                Err(Refusal::Spent)
+            };
         }
+        // A scope mismatch on this tool remains a refusal, even if another
+        // tool shares the path. Report only a genuine cross-tool attempt.
+        if !own_template && let Some((reservation_index, template_index)) = other {
+            self.authority.reserved_operation(ReservedOperationFinding {
+                server: self.policy.server.clone(),
+                registry: self.policy.registry,
+                reservation_index,
+                template_index,
+                handle_id: handle.id.clone(),
+                operation: handle.binding.operation.clone(),
+                usage,
+            });
+        }
+        Err(Refusal::Operation)
     }
 
     /// Dispatch one numbered use. Use one for the default single-use profile.

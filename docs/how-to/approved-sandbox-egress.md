@@ -50,6 +50,10 @@ for `Peer`. Never derive these from a forwarded header. This profile accepts
 HTTPS on 443 and canonical path segments without query strings, escapes or
 fragments. Review older prefix rules for compatibility. For example,
 `/v1/accounts` covers `/v1/accounts/x` and excludes `/v1/accounts2`.
+The complete URI, including its actual host, must fit in 2,048 bytes.
+A trailing slash is valid only on a directory template. Its shortest
+child must fit too. A `/` prefix covers paths such as `/v1`. Dispatch
+requires a nonempty path and rejects a bare origin or a trailing slash.
 Profiles disabling image signature or provenance checks now fail validation.
 
 Install a trusted `egress::Authority` at the enforcement point. Its verifier
@@ -62,11 +66,13 @@ The integration tests supply fixture ports. A production adapter must
 connect these functions to the actual authorities.
 
 Call `ApprovedEgress::dispatch` with the authenticated peer, opaque handle,
-proposed operation, trusted clock and usage number. The gate:
+proposed operation, trusted clock and usage number. The gate applies
+these checks in order.
 
 1. Checks the approved origin, tool, scope and path against the signed
-   reservation. A request for another tool's operation invokes the finding
-   port. Keep the handle and body out of findings.
+   reservation. A wrong scope on a matching template for the same tool
+   is refused. If only other tools match, the finding port receives one
+   `ReservedOperationFinding` for the first match in Registry order.
 2. Compares the entire request, including the body, with the independently
    rendered operation. Only the approved copy can reach the release adapter.
 3. Persists the operation and token use before checking both authorities and
@@ -74,6 +80,12 @@ proposed operation, trusted clock and usage number. The gate:
    Bind each release to its subject, scope, approval and expiry. Pin the
    upstream origin, disable redirects and transport retries, and use only
    gateway-created headers. Record the outcome in the Receipt WAL.
+
+Preserve the signed order of reservations and templates in the loader.
+Use the finding's server entry, Registry digest and two zero-based indices
+to identify the exact template. Correlate the public handle ID, operation
+ID and use number with the receipt. Record each attempt separately.
+Keep subjects, paths, request bodies and credential bytes out of findings.
 
 ## Recover or roll back
 

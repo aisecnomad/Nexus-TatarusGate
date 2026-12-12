@@ -86,15 +86,18 @@ pub struct TemplateSet {
     pub templates: Vec<OperationTemplate>,
 }
 
-// The same path grammar as ResourceUri, allowing a trailing slash for
-// directory templates. Never decode or normalise untrusted request paths.
-fn canonical_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.len() > 2048 {
+// ResourceUri bounds the complete URI. Test a directory prefix with its
+// shortest possible child. A request must itself be a canonical target.
+fn canonical_path(host: &str, path: &str, template: bool) -> bool {
+    if host.len() > 253 || !path.starts_with('/') || path.len() > 2048 {
         return false;
     }
-    let base = path.strip_suffix('/').unwrap_or(path);
-    (base.is_empty() || !base.ends_with('/'))
-        && ResourceUri::parse(&format!("https://sandbox.test{base}")).is_ok()
+    let child = if template && path.ends_with('/') {
+        "x"
+    } else {
+        ""
+    };
+    ResourceUri::parse(&format!("https://{host}{path}{child}")).is_ok_and(|uri| uri.host() == host)
 }
 
 impl TemplateSet {
@@ -104,7 +107,7 @@ impl TemplateSet {
     /// matching template, or [`TemplateVerdict::NoMatch`] if none match.
     #[must_use]
     pub fn check(&self, method: &HttpMethod, host: &str, path: &str) -> TemplateVerdict {
-        if !canonical_path(path) || self.validate().is_err() {
+        if !canonical_path(host, path, false) || self.validate().is_err() {
             return TemplateVerdict::NoMatch;
         }
         for (i, t) in self.templates.iter().enumerate() {
@@ -130,12 +133,12 @@ impl TemplateSet {
                 return Err(TemplateError::EmptyHost { index: i });
             }
             if t.host.len() > 253
-                || !ResourceUri::parse(&format!("https://{}/probe", t.host))
+                || !ResourceUri::parse(&format!("https://{}", t.host))
                     .is_ok_and(|uri| uri.host() == t.host)
             {
                 return Err(TemplateError::InvalidHost { index: i });
             }
-            if !canonical_path(&t.path_prefix) {
+            if !canonical_path(&t.host, &t.path_prefix, true) {
                 return Err(TemplateError::InvalidPathPrefix {
                     index: i,
                     path: t.path_prefix.clone(),

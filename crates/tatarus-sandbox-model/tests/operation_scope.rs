@@ -1,4 +1,5 @@
 //! Regression checks for the registry-to-egress template matcher.
+use tatarus_core::ResourceUri;
 use tatarus_sandbox_model::{
     DEFAULT_PROFILE, HttpMethod, OperationTemplate, TemplateSet, TemplateVerdict,
 };
@@ -11,6 +12,55 @@ fn route(prefix: &str) -> TemplateSet {
             path_prefix: prefix.into(),
         }],
     }
+}
+
+#[test]
+fn the_uri_limit_includes_the_actual_host() {
+    let host = "api.test";
+    let path = format!("/{}", "x".repeat(2031));
+    let url = format!("https://{host}{path}");
+    assert_eq!(url.len(), 2048);
+    assert!(ResourceUri::parse(&url).is_ok());
+    let mut templates = route("/");
+    templates.templates[0].host = host.into();
+    assert_eq!(
+        templates.check(&HttpMethod::Post, host, &path),
+        TemplateVerdict::Match(0)
+    );
+    templates.templates[0].path_prefix = path;
+    assert!(templates.validate().is_ok());
+    templates.templates[0].path_prefix.push('x');
+    assert!(templates.validate().is_err());
+}
+
+#[test]
+fn a_prefix_must_fit_at_least_one_canonical_target_on_its_host() {
+    let host = "longer.api.example";
+    let path = format!("/{}", "x".repeat(2021));
+    assert_eq!(format!("https://{host}{path}").len(), 2048);
+    let mut templates = route(&path);
+    templates.templates[0].host = host.into();
+    assert!(templates.validate().is_ok());
+    templates.templates[0].path_prefix.push('x');
+    assert!(templates.validate().is_err());
+    // A directory prefix must leave room for at least one child byte.
+    templates.templates[0].path_prefix = format!("/{}/", "x".repeat(2020));
+    assert!(templates.validate().is_err());
+}
+
+#[test]
+fn directory_prefixes_describe_children_only() {
+    let templates = route("/");
+    for path in ["", "/", "/v1/"] {
+        assert_eq!(
+            templates.check(&HttpMethod::Post, "api.example", path),
+            TemplateVerdict::NoMatch
+        );
+    }
+    assert_eq!(
+        templates.check(&HttpMethod::Post, "api.example", "/v1"),
+        TemplateVerdict::Match(0)
+    );
 }
 
 #[test]

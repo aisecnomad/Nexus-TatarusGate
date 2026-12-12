@@ -22,7 +22,7 @@ mod tests {
     use tatarus_shim::ShimConfig;
     use tatarus_shim::egress::{
         Approval, ApprovedEgress, Authority, Binding, Delivery, Peer, Policy, Refusal, Request,
-        Reservation, VerifiedHandle,
+        Reservation, ReservedOperationFinding, VerifiedHandle,
     };
 
     const HOST: &str = "api.example";
@@ -101,7 +101,7 @@ mod tests {
         revoke: bool,
         expire: bool,
         unknown: bool,
-        findings: RefCell<Vec<ToolName>>,
+        findings: RefCell<Vec<ReservedOperationFinding>>,
         sent: RefCell<Vec<Request>>,
     }
 
@@ -169,9 +169,8 @@ mod tests {
             (op == &self.approval.binding.operation).then(|| self.approval.clone())
         }
 
-        fn reserved_operation(&mut self, handle: &VerifiedHandle, owner: &ToolName) {
-            assert_eq!(handle.id, self.handle.id);
-            self.findings.borrow_mut().push(owner.clone());
+        fn reserved_operation(&mut self, finding: ReservedOperationFinding) {
+            self.findings.borrow_mut().push(finding);
         }
 
         fn send_once(&mut self, dispatch: tatarus_shim::egress::Dispatch<'_>) -> Delivery {
@@ -277,16 +276,84 @@ mod tests {
     }
 
     #[test]
+    fn wrong_scope_is_refused_without_reporting_another_tools_use() {
+        let home = Home::new();
+        let mut f = Fixture::new();
+        f.handle.binding.scope = ScopeName::parse("payments:status").unwrap();
+        f.approval.binding = f.handle.binding.clone();
+        let mut p = policy();
+        p.reservations.insert(0, rule("status", "payments:status"));
+        let mut gate = f.open(&home, p).unwrap();
+        assert_eq!(send(&mut gate, &f, 1), Err(Refusal::Operation));
+        assert!(f.findings.borrow().is_empty());
+        assert!(f.sent.borrow().is_empty());
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_root_prefix_does_not_authorize_a_pathless_origin() {
+        let home = Home::new();
+        let mut f = Fixture::new();
+        let mut p = policy();
+        p.reservations[0].templates.templates[0].path_prefix = "/".into();
+        f.approval.request.destination = f.handle.origin.clone();
+        let mut gate = f.open(&home, p).unwrap();
+        assert_eq!(
+            gate.dispatch(
+                &f.clock,
+                &peer(),
+                SIGNED,
+                &f.approval.request,
+                NonZeroU8::MIN
+            ),
+            Err(Refusal::Operation)
+        );
+        assert!(f.sent.borrow().is_empty());
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 1);
+    }
+
+    #[test]
     fn a_reserved_operation_requires_a_template_for_the_requesting_tool_and_scope() {
         let home = Home::new();
         let mut f = Fixture::new();
         f.handle.binding.tool = ToolName::parse("status").unwrap();
         f.handle.binding.scope = ScopeName::parse("payments:status").unwrap();
         f.approval.binding = f.handle.binding.clone();
-        let mut gate = f.open(&home, policy()).unwrap();
+        let mut p = policy();
+        let mut unrelated = rule("history", "payments:history");
+        unrelated.templates.templates[0].method = HttpMethod::Get;
+        p.reservations.insert(0, unrelated);
+        p.reservations[1]
+            .templates
+            .templates
+            .push(OperationTemplate {
+                method: HttpMethod::Post,
+                host: HOST.into(),
+                path_prefix: "/v1/transfers".into(),
+            });
+        let mut gate = f.open(&home, p).unwrap();
         assert_eq!(send(&mut gate, &f, 1), Err(Refusal::Operation));
+        let transfer = Request {
+            destination: ResourceUri::parse("https://api.example/v1/transfers/23").unwrap(),
+            ..request()
+        };
+        let second = NonZeroU8::new(2).unwrap();
+        assert_eq!(
+            gate.dispatch(&f.clock, &peer(), SIGNED, &transfer, second),
+            Err(Refusal::Operation)
+        );
         assert!(f.sent.borrow().is_empty());
-        assert_eq!(*f.findings.borrow(), [ToolName::parse("pay").unwrap()]);
+        let finding = |template_index, usage| ReservedOperationFinding {
+            server: f.handle.binding.server.clone(),
+            registry: f.handle.binding.registry,
+            reservation_index: 1,
+            template_index,
+            handle_id: f.handle.id.clone(),
+            operation: f.handle.binding.operation.clone(),
+            usage,
+        };
+        assert!(f.findings.borrow().as_slice() == [finding(0, NonZeroU8::MIN), finding(1, second)]);
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 1);
         drop(gate);
         let mut p = policy();
         p.reservations.push(rule("status", "payments:status"));
