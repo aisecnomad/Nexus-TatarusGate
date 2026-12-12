@@ -43,6 +43,20 @@ cursor. A missing, unreadable or mismatched cursor disconnects the feed.
 Removal-only Registry updates remain possible. Restore verified state and
 obtain a higher signed sequence before resuming delivery.
 
+### Withdraw routes on removal or quarantine
+
+After each successful Registry change or operator call to
+`publisher.QuarantineBackend(backend)`, compare the keys delivered to Envoy
+with `publisher.RouteKeys()`. This returns a sorted copy of retained
+`namespace/name` keys. Immediately withdraw every delivered key absent from
+that set, even while discovery is frozen. Persist the updated checkpoints.
+Serialize this process with delivery so a key cannot be reused before its
+old route is withdrawn. Retry withdrawals until acknowledged. If withdrawal
+or checkpoint storage fails, block the affected traffic and pause delivery
+until reconciled. After restart the publisher starts with no routes.
+Reconcile the previously delivered inventory before resuming publication.
+A retained key alone never authorizes a new delivery.
+
 Detecting a filesystem rollback across restarts requires a trusted external
 floor. Stop publication if either durable position is uncertain. The embedding
 controller owns the transport, Registry checkpoint recovery and delivery to Envoy.
@@ -51,8 +65,11 @@ Workload review and fleet-wide publication require separate controls.
 ## Embed a different store
 
 For deployments with their own fenced store, pass `NewDiscoveryFeed(pin,
-cursors)` a `DiscoveryCursors` implementation and wire `feed.Read` into
-`NewDiscoveryReconciler`. Persist the sequence, UTC observation instant with
+cursors)` a `DiscoveryCursors` implementation. Bind it with
+`feed.NewReconciler(window, reviewers, coverage, checkpoint)` to reject
+ledger keys reused by Registry reviewers. The lower-level
+`NewDiscoveryReconciler` accepts an arbitrary reader and cannot check its
+signing key. Persist the sequence, UTC observation instant with
 nanosecond precision and SHA-256 of the exact signed payload atomically.
 Reject missing state, rollback, lost ownership, stale comparisons and uncertain
 commits. Bound store calls and never re-enter the feed. Call `feed.Disconnect()`
@@ -68,7 +85,8 @@ The ledger signs a DSSE envelope with payload type
 `application/vnd.tatarusgate.discovery.projection.v1+json`. Supply one
 signature under the pinned key and canonical padded standard base64. The
 envelope limit is 512 KiB and the decoded JSON limit is 256 KiB. Use exactly
-these fields, with RFC 3339 UTC timestamps and unsigned integer counters.
+these fields, with RFC 3339 timestamps and unsigned integer counters.
+The reader normalizes timestamps with explicit offsets to UTC.
 
 | Field | Meaning |
 | --- | --- |
@@ -87,8 +105,16 @@ window through projection expiry. An older scan freezes that scope.
 
 ## Recovery and checks
 
-Monitor refusals using `ErrPromotionFrozen` and `SUP-089`. Keep prior
-configuration intact on refusal. This reader creates no holds or revocations.
+Monitor `ErrPromotionFrozen` and `SUP-089` for discovery freezes. They pause
+promotion and delivery. An inactive backend or missing namespace grant
+returns `RMP-051` on `backend_name`. Reconcile withdrawals from the retained
+keys, even when a retry fails. A rejected proposal alone does not revoke an
+existing route. This reader creates no holds or revocations.
+
+A forward clock jump followed by correction blocks the feed until wall time
+catches up. Stop delivery, verify trusted time and restart with the anchored
+positions if waiting is impractical. Obtain a fresh signed sequence.
+
 A failed update withdraws the cached view. An identical update on a connected
 feed may be retried without extending expiry. After a disconnect, restart or
 lost acknowledgement, read the stored cursor and obtain a higher signed

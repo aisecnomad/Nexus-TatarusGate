@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -60,8 +61,8 @@ type DiscoveryFeed struct {
 	view    DiscoveryView
 }
 
-// NewDiscoveryFeed starts disconnected. Pass feed.Read as the reconciler's
-// DiscoveryReader. Replace the feed when the operator changes a pin.
+// NewDiscoveryFeed starts disconnected. Use feed.NewReconciler to bind
+// Registry reviewers. Replace the feed when the operator changes a pin.
 func NewDiscoveryFeed(pin DiscoveryPin, cursors DiscoveryCursors) (*DiscoveryFeed, error) {
 	if cursors == nil || !discoveryScopeName.MatchString(pin.Stream) || pin.KeyID == "" || len(pin.KeyID) > 256 ||
 		len(pin.PublicKey) != ed25519.PublicKeySize || !isCanonicalEd25519(pin.PublicKey) || isSmallOrderEd25519(pin.PublicKey) ||
@@ -76,6 +77,17 @@ func NewDiscoveryFeed(pin DiscoveryPin, cursors DiscoveryCursors) (*DiscoveryFee
 	pin.PublicKey = append(ed25519.PublicKey(nil), pin.PublicKey...)
 	pin.Generations = maps.Clone(pin.Generations)
 	return &DiscoveryFeed{pin: pin, cursors: cursors, now: time.Now}, nil
+}
+
+// NewReconciler binds this feed to a Registry with independent reviewer keys.
+func (f *DiscoveryFeed) NewReconciler(window time.Duration, reviewers []RegistryReviewerKey,
+	coverage map[string]NamespaceCoverage, checkpoint *RegistryCheckpoint) (*ControlPlaneReconciler, error) {
+	for _, reviewer := range reviewers {
+		if bytes.Equal(f.pin.PublicKey, reviewer.PublicKey) {
+			return nil, ErrPromotionFrozen
+		}
+	}
+	return NewDiscoveryReconciler(window, reviewers, coverage, f.Read, checkpoint)
 }
 
 // Disconnect withdraws cached authority. Call on transport or ownership loss
