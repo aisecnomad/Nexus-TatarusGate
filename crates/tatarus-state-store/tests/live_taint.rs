@@ -322,7 +322,7 @@ async fn hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text() 
             .is_err()
         );
     }
-    let enabled = &[tool.clone()];
+    let enabled = std::slice::from_ref(&tool);
     assert!(
         db.begin_hosted(
             &scope,
