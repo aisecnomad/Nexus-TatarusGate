@@ -27,6 +27,19 @@ PARENTS = {
     "platform": "1fce23d15254ff1bbbfc92580a906230cb88ec33",
 }
 
+ENVOY_DIGEST = "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc"
+MODEL_DIGEST = "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"
+CONTROLLER = tuple(
+    ("controller", "pkg/reconcile", name)
+    for name in (
+        "TestWorkloadReviewBeforeSnapshotAndRoute",
+        "TestDiscoveryPromotionCoverage",
+        "TestDiscoveryRejectsInvalidEvidenceAndPreservesRecovery",
+        "TestDiscoverySignedMaterialAndConcurrentRetry",
+        "TestDiscoveryRejectsAmbiguousCoverage",
+        "TestValidateAndEmitEnvoyRoute_FailClosedAdmission",
+    )
+)
 SPIRE_DIGEST = "7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5"
 SPIRE = (
     ("tatarus-net", "workload_api", "live_spire_socket_rotates_and_withdraws_the_selected_credential"),
@@ -122,6 +135,17 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def check_model(environment: dict[str, str]) -> None:
+    model = Path(environment.get("TATARUS_MEDIA_MODEL", ""))
+    if (
+        not model.is_absolute()
+        or not model.is_file()
+        or environment.get("TATARUS_MEDIA_MODEL_SHA256") != MODEL_DIGEST
+        or digest(model) != MODEL_DIGEST
+    ):
+        raise ValueError("missing or unpinned TATARUS_MEDIA_MODEL")
+
+
 def prerequisites(environment: dict[str, str]) -> None:
     # The regular PostgreSQL test can run without Kubernetes. That would
     # silently skip the API-server assertions in a qualification run.
@@ -133,8 +157,9 @@ def prerequisites(environment: dict[str, str]) -> None:
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"missing executable {name}")
     envoy = Path(environment.get("TATARUS_ENVOY_BIN", ""))
-    if not envoy.is_absolute() or not envoy.is_file() or not os.access(envoy, os.X_OK):
-        raise ValueError("require executable TATARUS_ENVOY_BIN")
+    if (not envoy.is_absolute() or not envoy.is_file()
+            or not os.access(envoy, os.X_OK) or digest(envoy) != ENVOY_DIGEST):
+        raise ValueError("missing or unpinned TATARUS_ENVOY_BIN")
     archive = Path(environment.get("TATARUS_SPIRE_ARCHIVE", ""))
     if not archive.is_absolute() or not archive.is_file() or digest(archive) != SPIRE_DIGEST:
         raise ValueError("missing or unpinned TATARUS_SPIRE_ARCHIVE")
@@ -144,13 +169,7 @@ def prerequisites(environment: dict[str, str]) -> None:
         path = Path(environment.get(f"TATARUS_MEDIA_{key}", ""))
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"require executable TATARUS_MEDIA_{key}")
-    model = Path(environment.get("TATARUS_MEDIA_MODEL", ""))
-    if (
-        not model.is_absolute()
-        or not model.is_file()
-        or digest(model) != environment.get("TATARUS_MEDIA_MODEL_SHA256")
-    ):
-        raise ValueError("missing or unpinned TATARUS_MEDIA_MODEL")
+    check_model(environment)
     data = Path(environment.get("TATARUS_MEDIA_TESSDATA", ""))
     if not data.is_absolute() or not (data / "eng.traineddata").is_file():
         raise ValueError("require English data in TATARUS_MEDIA_TESSDATA")
@@ -238,6 +257,44 @@ def check_spire(report: dict) -> None:
         raise ValueError("incomplete SPIRE lifecycle rehearsal")
 
 
+def require_controller(output: str, name: str) -> None:
+    lines = output.splitlines()
+    # Go exits zero for a non-matching pattern and for skipped subtests.
+    if (lines.count(f"=== RUN   {name}") != 1
+            or sum(line.startswith(f"--- PASS: {name} (") for line in lines) != 1
+            or any(line.lstrip().startswith(("--- SKIP:", "--- FAIL:")) for line in lines)
+            or lines[-1:] != ["PASS"]):
+        raise ValueError(f"missing, skipped or ambiguous controller result for {name}")
+
+
+def check_controller(source: Path, environment: dict[str, str]) -> list[dict]:
+    # Use the controller in the staged candidate, never a cached test result.
+    # The Go binary is separate from the Rust FIPS build.
+    with tempfile.TemporaryDirectory() as directory:
+        binary = Path(directory) / "reconcile.test"
+        root = source / "controller"
+        env = {**environment, "GOWORK": "off", "GOTOOLCHAIN": "local"}
+        subprocess.run(
+            ["go", "test", "-c", "-race", "-mod=readonly", "-buildvcs=false",
+             "-o", binary, "./pkg/reconcile"],
+            cwd=root, env=env, check=True, timeout=300,
+        )
+        checksum = digest(binary)
+        results = []
+        for package, target, name in CONTROLLER:
+            print(f"[governance] {package}/{target} {name}", flush=True)
+            output = subprocess.check_output(
+                [binary, "-test.v", "-test.run", f"^{re.escape(name)}$", "-test.timeout=60s"],
+                cwd=root / target, env=env, text=True, timeout=90,
+            )
+            require_controller(output, name)
+            if digest(binary) != checksum:
+                raise ValueError(f"controller test binary changed during {name}")
+            results.append(dict(package=package, target=target, test=name, row="governance",
+                                sha256=checksum, result="passed"))
+        return results
+
+
 def inspect_pack(
     source: Path, cargo: list[str], environment: dict[str, str], *, execute: bool,
     measurements: bool = False,
@@ -256,7 +313,7 @@ def inspect_pack(
     audit_ignored(messages, source, environment)
     if measurements and (not execute or "--release" not in cargo):
         raise ValueError("timings require a release build and the full external pack")
-    results = []
+    results = check_controller(source, environment)
     spire_hash = None
     for (package, target, name), binary in cases.items():
         argv = [
@@ -332,6 +389,7 @@ def record(
     *, measurements: bool = False,
 ) -> None:
     expected = {**capability_matrix.manifest(), **dict.fromkeys(REQUIRED, "external")}
+    expected.update(dict.fromkeys(CONTROLLER, "governance"))
     if measurements:
         expected.update(dict.fromkeys(MEASUREMENTS, "measurement"))
     seen = set()
@@ -360,6 +418,8 @@ def record(
         "scope": "engineering regressions and disposable integration fixtures",
         "release_measurements_pending": [] if measurements else list(MEASUREMENTS),
         "spire_archive_sha256": SPIRE_DIGEST,
+        "envoy_sha256": ENVOY_DIGEST,
+        "media_model_sha256": MODEL_DIGEST,
         "capabilities": {str(k): v[0] for k, v in capability_matrix.MATRIX.items()},
         "commit": commit,
         "parents": PARENTS,

@@ -20,6 +20,10 @@ MATRIX = {
         (*INSPECTION, "pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact"),
     ]),
     4: ("High-impact Cedar rules", [
+        ("tatarus-token-service", "approval_redemption", "a_protected_payment_refuses_an_ordinary_approved_ticket_without_charging"),
+        ("tatarus-token-service", "approval_redemption", "payment_approval_is_verified_against_the_service_route_and_redeemed_once"),
+        ("tatarus-token-service", "approval_redemption", "protected_payment_backend_cannot_be_detached_or_reached_by_root"),
+        ("tatarus-token-service", "approval_redemption", "a_token_minted_before_payment_activation_cannot_be_renewed_afterward"),
         ("tatarus-policy", "shipped_floor", "a_financial_transaction_is_held_for_the_user_until_approved"),
         ("tatarus-policy", "shipped_floor", "an_approval_of_another_rule_does_not_release_the_hold"),
     ]),
@@ -89,6 +93,8 @@ def manifest() -> dict:
     if set(MATRIX) != set(range(1, 14)):
         raise ValueError("require each of the thirteen capabilities")
     groups = {str(key): cases for key, (_, cases) in MATRIX.items()}
+    if set(GATES) != {"governance"}:
+        raise ValueError("require a separate governance group")
     groups.update(GATES)
     result = {}
     for row, cases in groups.items():

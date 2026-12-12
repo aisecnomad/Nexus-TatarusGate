@@ -3,15 +3,24 @@
 Use a dedicated, clean Linux checkout with full parent history. The parent
 commits in [the manifest](../../tools/ci/capability_pack.py) bind the
 combined matrix, signed findings, admission, controller, framework adapters and FIPS transform.
+The reviewed model and Envoy hashes are checked independently of the runner environment.
 A change to those parents needs review and a fresh run. Keep all receipts
 with the exact commit under test. A merge or rebuild creates a new candidate.
+
+The governance group must include all six controller passes on one binary.
+Row 4 must cover the wrong approval type, single redemption, alternate root
+access and renewal of a token issued before payment protection was enabled.
 
 ## What each run proves
 
 - `python3 -B tools/ci/build_fips.py --regression` checks the FIPS build,
   runs ordinary workspace tests and separately executes every exact case
   under the [thirteen architecture rows](../../tools/ci/capability_matrix.py)
-  and governance. It inventories the 34 external tests and three
+  and governance. It also compiles the staged Go controller with the
+  race detector and checks six exact admission, discovery and route
+  publication tests. The Go test binary has its own digest and makes
+  no FIPS claim. Install the workflow's Go toolchain and a C compiler.
+  It inventories the 34 external tests and three
   release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,

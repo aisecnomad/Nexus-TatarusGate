@@ -36,6 +36,30 @@ class CapabilityPackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pack.select(items, root)
 
+    def test_governance_cannot_disappear_or_overwrite_a_capability(self):
+        matrix = pack.capability_matrix
+        for gates in ({}, {**matrix.GATES, "1": matrix.GATES["governance"]}):
+            with patch.object(matrix, "GATES", gates), self.assertRaisesRegex(ValueError, "governance"):
+                matrix.manifest()
+
+    def test_controller_fails_on_missing_repeated_or_skipped_checks(self):
+        name = "TestAdmission"
+        good = f"=== RUN   {name}\n--- PASS: {name} (0.01s)\nPASS\n"
+        pack.require_controller(good, name)
+        for output in ("PASS\n", good + good, good.replace(name, "TestOther"),
+                       good.replace("PASS:", "SKIP:"),
+                       f"    --- SKIP: {name}/wrong-tenant (0.00s)\n" + good):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                pack.require_controller(output, name)
+
+    def test_substituting_the_model_and_its_environment_digest_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model"
+            path.write_bytes(b"unreviewed")
+            with self.assertRaisesRegex(ValueError, "MODEL"):
+                pack.check_model({"TATARUS_MEDIA_MODEL": str(path),
+                                  "TATARUS_MEDIA_MODEL_SHA256": pack.digest(path)})
+
     def test_every_ignored_case_is_classified_and_bound_to_its_binary(self):
         groups = {}
         for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
@@ -143,7 +167,8 @@ class CapabilityPackTests(unittest.TestCase):
                 "sha256": "0" * 64,
             }
             for (package, target, name), row in {
-                **pack.capability_matrix.manifest(), **dict.fromkeys(pack.REQUIRED, "external")
+                **pack.capability_matrix.manifest(), **dict.fromkeys(pack.REQUIRED, "external"),
+                **dict.fromkeys(pack.CONTROLLER, "governance")
             }.items()
         ]
 
