@@ -2963,6 +2963,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-relationship-openfga"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-relationship",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "tatarus-revocation"
 version = "0.1.0"
 

@@ -1,0 +1,33 @@
+[package]
+name = "tatarus-relationship-openfga"
+description = "The relationship store port over a real OpenFGA: one batch check of the user's relationship and the task's record set, against a pinned authorization model, over mutual TLS and inside the 50 ms deadline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-net.workspace = true
+tatarus-relationship = { path = "../tatarus-relationship", version = "0.1.0" }
+
+[dev-dependencies]
+hyper.workspace = true
+serde_json.workspace = true
+tatarus-devpki.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

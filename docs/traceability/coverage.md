@@ -78,7 +78,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `discovery-scanner` | library | `tatarus-discovery`, `tatarus-governance` | none | 38 |
 | `policy-advisor` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-advisor-opa` | none | 38 |
 | `shim` | library | `tatarus-shim` | none | 26 |
-| `relationship-store` | library | `tatarus-relationship` | none | 25 |
+| `relationship-store` | library | `tatarus-relationship`, `tatarus-relationship-openfga` | none | 25 |
 | `sdk` | library | `tatarus-sdk` | none | 20 |
 | `behaviour-detector` | library | `tatarus-behaviour-detector` | none | 14 |
 | `pep` | primitives | `tatarus-pep`, `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth` | none | 948 |

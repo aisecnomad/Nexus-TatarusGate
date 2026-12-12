@@ -188,12 +188,37 @@ evidence:
   tests:
   - tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope
   - tatarus-relationship::rebac_conformance::cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected
+  - tatarus-relationship-openfga::store::both_questions_go_out_as_one_batch_check_under_the_pinned_model
+  - tatarus-relationship-openfga::store::each_question_has_its_own_answer
   shows: '`RelationshipAdapter::evaluate` queries `RelationshipStorePort` for both user-to-record relationship
     and task-scope membership, allowing a record when both hold and returning 403 `PolicyDenied` when
     either is absent.
 
+
+    `OpenFgaStore`, the port over the HTTP API of OpenFGA, sends both questions as one batch check
+    and returns each answer for its own question, against a scripted server behind mutual TLS.
+
     '
-  not_shown: 'Calling a live external OpenFGA service over HTTP/gRPC from a running Engine process.
+  not_shown: 'Calling OpenFGA from a running Engine process: no Engine or binary runs Gate 5 (RS1).
+    A real OpenFGA in CI: the four tests in `tests/live_openfga.rs` are ignored without `TATARUS_OPENFGA_BIN`
+    and were run by hand against OpenFGA 1.23.0.
+
+    '
+- requirement: ARCH-182
+  covers: partial
+  tests:
+  - tatarus-relationship-openfga::store::both_questions_go_out_as_one_batch_check_under_the_pinned_model
+  - tatarus-relationship-openfga::store::an_answer_under_another_model_is_refused
+  - tatarus-relationship-openfga::store::a_probe_finds_a_store_or_a_model_that_is_not_there
+  shows: 'The relationship store is reached as an external OpenFGA server through its HTTP API: `POST
+    /stores/<store>/batch-check` under a pinned authorization model, and an answer counts only when
+    OpenFGA names that model in `Openfga-Authorization-Model-Id`. The workspace holds no relationship
+    evaluator behind this port. The server in these tests is a scripted one that answers in the shape
+    OpenFGA 1.23.0 answers in.
+
+    '
+  not_shown: 'A real OpenFGA in CI: the four tests in `tests/live_openfga.rs` are ignored without `TATARUS_OPENFGA_BIN`
+    and were run by hand against OpenFGA 1.23.0. A deployment that runs OpenFGA beside an Engine (RS1).
 
     '
 - requirement: ARCH-183
@@ -3441,12 +3466,21 @@ evidence:
   tests:
   - tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope
   - tatarus-relationship::property_invariants::record_ref_rejects_tuple_injection_characters
+  - tatarus-relationship-openfga::store::each_question_has_its_own_answer
+  - tatarus-relationship-openfga::store::an_answer_that_is_not_two_booleans_is_never_a_relationship
+  - tatarus-relationship-openfga::adapter::a_relationship_that_is_removed_denies_the_next_call
   shows: 'All four truth-table combinations of `(user_has_relationship, record_in_task_scope)` are exercised:
     only `(true, true)` passes; `(true, false)`, `(false, true)` and `(false, false)` are all refused
     with HTTP 403 `PolicyDenied` naming the missing condition.
 
+
+    Over the OpenFGA client, each of the two questions gets its own answer from the tuples of a scripted
+    server, another user, relation, record or task does not satisfy either, and an answer without exactly
+    one boolean for each question is refused and never read as a relationship.
+
     '
-  not_shown: 'Running against a live external OpenFGA server inside the Engine binary.
+  not_shown: 'Gate 5 inside the Engine binary (RS1), and a real OpenFGA in CI: the tests against one
+    are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0.
 
     '
 - requirement: POL-131
@@ -5241,12 +5275,19 @@ evidence:
   tests:
   - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
   - tatarus-relationship::property_invariants::deadline_is_strictly_50_ms
+  - tatarus-relationship-openfga::store::a_store_that_does_not_answer_is_a_timeout_at_the_deadline
   shows: '`RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed
     <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms)
     as `StoreError::Timeout` (HTTP 503).
 
+
+    On the wall clock, a check through the OpenFGA client of a server that stays silent for 400 ms
+    returns `Timeout` after at least 50 ms and well before the answer, a caller that asks for 30 s still
+    gets 50 ms, and the late answer is not returned for the next question.
+
     '
-  not_shown: 'Measuring wall-clock network latency against a live delayed OpenFGA server.
+  not_shown: 'A server delayed by 45 ms and by 55 ms on the wall clock: the boundary is shown with reported
+    times only. A delayed real OpenFGA, and the deadline on the reference rig (RS4).
 
     '
 - requirement: DEP-127
@@ -5254,14 +5295,22 @@ evidence:
   tests:
   - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
   - tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds
+  - tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most
+  - tatarus-relationship-openfga::adapter::an_answer_that_cannot_be_used_is_not_covered_by_an_earlier_one
+  - tatarus-relationship-openfga::store::a_store_that_is_not_there_is_an_outage
   shows: 'When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive`
     or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns
     `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After`
     delay, never allowing the call.
 
+
+    With the OpenFGA client as the port and its server stopped, a call to a tool that is not read-only
+    gets that 503, and so does every call when the store answers with something that is not an answer.
+
     '
-  not_shown: 'Stopping a live OpenFGA container and verifying the HTTP `Retry-After` header at the gateway
-    edge.
+  not_shown: 'Verifying the HTTP `Retry-After` header at the gateway edge, and that the backend receives
+    nothing: no Engine or binary runs Gate 5 (RS1). Stopping a real OpenFGA in CI: that test is ignored
+    without `TATARUS_OPENFGA_BIN` and was run by hand.
 
     '
 - requirement: DEP-128
@@ -5269,6 +5318,7 @@ evidence:
   tests:
   - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
   - tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds
+  - tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most
   shows: 'After warming the cache for a `(subject, relation, record, task_id)` key and stopping the store,
     `Effect::ReadOnly` succeeds from the cache (`served_from_cache: true`) while `Effect::Additive` and
     `Effect::Destructive` for the exact same pair fail closed with 503.
@@ -5282,6 +5332,7 @@ evidence:
   tests:
   - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
   - tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds
+  - tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most
   shows: '`RelationshipAdapter::new` clamps cache TTL to `MAX_CACHE_TTL` (5 seconds). Under outage, a
     read-only call at age 5,000 ms succeeds from cache while one at age 5,001 ms fails closed with HTTP
     503.
@@ -5957,6 +6008,34 @@ evidence:
     '
   not_shown: 'Replay through the tested fork and plain Envoy image listeners, including independent observations
     of the backend credential and bytes for each input.
+
+    '
+- requirement: RMP-057
+  covers: partial
+  tests:
+  - tatarus-relationship-openfga::adapter::a_relationship_that_is_removed_denies_the_next_call
+  - tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most
+  - tatarus-relationship-openfga::adapter::an_answer_that_cannot_be_used_is_not_covered_by_an_earlier_one
+  - tatarus-relationship-openfga::store::both_questions_go_out_as_one_batch_check_under_the_pinned_model
+  - tatarus-relationship-openfga::store::an_answer_that_is_not_two_booleans_is_never_a_relationship
+  - tatarus-relationship-openfga::store::a_server_that_cannot_prove_the_stores_identity_is_asked_nothing
+  - tatarus-relationship-openfga::store::a_store_that_does_not_answer_is_a_timeout_at_the_deadline
+  shows: '`tatarus-relationship-openfga` is the relationship store port over the HTTP API of OpenFGA:
+    one batch check of both questions under a pinned authorization model, over mutual TLS to a server
+    that proved a configured SPIFFE ID, inside 50 ms. Through the Gate 5 adapter, a relationship that
+    is removed denies the next call although an earlier answer is cached, a store that is stopped refuses
+    a call to a tool that is not read-only with 503, and a store that does not answer is a timeout at
+    the deadline. An answer under another model, an answer that is not two booleans, a question the
+    store calls invalid and a status other than 200 are refused and are not covered by a cached answer.
+    A server with another SPIFFE ID, or with a certificate from another authority, is sent nothing.
+    The server in these tests is a scripted one that answers in the shape OpenFGA 1.23.0 answers in.
+
+    '
+  not_shown: 'Gate 5 in an Engine or a binary: nothing outside `tatarus-relationship` calls the adapter,
+    so no shipped path asks a relationship store (RS1). A real OpenFGA in CI: the four tests in `tests/live_openfga.rs`
+    are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0. Authentication
+    of the adapter to OpenFGA (RS2). The deadline on the reference rig or against a production datastore
+    (RS4).
 
     '
 - requirement: RMP-058

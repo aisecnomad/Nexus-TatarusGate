@@ -166,10 +166,12 @@ components:
     level: library
     crates:
     - tatarus-relationship
+    - tatarus-relationship-openfga
     note: OpenFGA/ReBAC relationship and task-scope adapter enforcing both user-to-record relationship
       and record-in-task-scope membership, monotonically narrowing TaskScope, 50 ms deadline, fail-closed
       HTTP 503 with Retry-After on outage, read-only-only <= 5 s cache fallback, and cycle-safe bounded
-      traversal. Live OpenFGA HTTP/gRPC client wiring is separate.
+      traversal. tatarus-relationship-openfga is the port over a real OpenFGA HTTP API (one batch check
+      under a pinned model, over mutual TLS). No Engine or binary runs Gate 5 against a store (RS1).
   policy-advisor:
     level: library
     crates:
