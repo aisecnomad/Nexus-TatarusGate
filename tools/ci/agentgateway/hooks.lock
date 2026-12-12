@@ -1,0 +1,10 @@
+# Topic commits reachable from AGENTGATEWAY_FORK_COMMIT in ../agentgateway.lock.
+HOOK_MUTATION=9a01f7018b396b8047999e42d33b57b3c9347727
+HOOK_TRANSLATION=9cd0490f9076eaecb91ea08e5320a23554283535
+HOOK_ERRORS=fc804ed00cb858c74ea5fd65f77c1d9ae815e619
+HOOK_STREAM=4d54c5cff3704b4d3eb29cc64f7ba707d009164e
+# Expected trees from applying each draft independently to AGENTGATEWAY_UPSTREAM_COMMIT
+# and then both together. Review the complete diffs before updating these pins.
+HOOK_OUTBOUND_TREE=bca8cb04b6850088d380d96f98682f222acff45a
+HOOK_MESSAGES_TREE=8d97053462cb30de32bc67c40e3261305e7182f8
+HOOK_COMBINED_TREE=92c951bb48b239ace785327f6d3666df1aeb9824
