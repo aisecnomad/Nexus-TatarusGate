@@ -56,9 +56,12 @@ upstream compliance copy route disabled during cutover.
    collection only after the upstream compliance copy route has its own
    authorization. Deliver each signed copy through `CopyRoute::forward`
    and `Intake::consume`. The receiver checks the live review before
-   matching inside the transaction. The lower-level `Recorder::record`
-   rejects pre-matched events after cutover. A separate two-person grant
-   is still required for every search.
+   matching. The scan holds neither the database client nor the review row.
+   It runs outside the database timeout. The write transaction checks the
+   review again before key use and before commit. It rejects a result if
+   the review changed or expired during matching. After cutover,
+   `Recorder::record` rejects pre-matched events. A separate two-person
+   grant is still required for every search.
 
 Each transaction checks the active review under a shared row lock. Row
 security also checks the login, tenant, jurisdiction, database clock and
@@ -79,6 +82,11 @@ After a publication timeout retry the identical signed bytes. Compare
 generation supersedes earlier clients. Reattach them with the current plan.
 If a search fails after committing its access record, obtain a fresh
 two-person grant before retrying.
+
+For urgent suspension, stop the copy route, disable the affected database
+logins and terminate their existing sessions. Check for unconfirmed writes
+and preserve the isolated queue. Publish a corrected higher generation and
+verify that old clients are denied before resuming authorized access.
 
 For rollback, pause ingestion and publish a corrected higher generation.
 Keep row security in place. After restore, re-establish the login mappings

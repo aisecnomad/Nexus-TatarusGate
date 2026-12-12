@@ -442,7 +442,7 @@ async fn exercise_copy_route(
             .is_err()
     );
     assert_eq!(count(), "1");
-    // The fourth clock sample is after the insert, immediately before commit.
+    // The fifth clock sample is after the insert, immediately before commit.
     #[derive(Debug)]
     struct Expires {
         samples: std::sync::atomic::AtomicUsize,
@@ -454,7 +454,7 @@ async fn exercise_copy_route(
             if self
                 .samples
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                < 3
+                < 4
             {
                 self.valid
             } else {

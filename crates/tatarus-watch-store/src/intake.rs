@@ -222,25 +222,26 @@ impl<K: Custody> Intake<K> {
         if verified < now || verified >= grant.expires_at || source.is_expired_at(verified) {
             return Err(WatchError::Denied);
         }
+        // The short review query must finish before matching. Do not keep
+        // the recorder mutex, a review row lock or a DB timeout across the
+        // scan. A replacement review can take effect while the scan runs.
+        self.recorder.check_before_match().await?;
+        let matching = clock.now();
+        if matching < verified || matching >= grant.expires_at || source.is_expired_at(matching) {
+            return Err(WatchError::Denied);
+        }
+        let events: Vec<_> = self
+            .list
+            .match_copy_at(matching, grant.copy_id, text)
+            .map_err(|_| WatchError::Unavailable)?
+            .into_iter()
+            .map(|alert| IndexedAlert {
+                subject: grant.subject,
+                alert,
+            })
+            .collect();
         self.recorder
-            .record_before(
-                source,
-                clock,
-                |matching| {
-                    Ok(self
-                        .list
-                        .match_copy_at(matching, grant.copy_id, text)
-                        .map_err(|_| WatchError::Unavailable)?
-                        .into_iter()
-                        .map(|alert| IndexedAlert {
-                            subject: grant.subject,
-                            alert,
-                        })
-                        .collect::<Vec<_>>())
-                },
-                verified,
-                grant.expires_at,
-            )
+            .record_before(source, clock, &events, matching, grant.expires_at)
             .await
     }
 }
