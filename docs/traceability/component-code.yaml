@@ -138,14 +138,16 @@ components:
     - tatarus-inspection
     - tatarus-inference
     - tatarus-net
-    note: 'Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking in tatarus-inspection. tatarus-inference adds the pinned classifier client over mTLS: the detector pin is checked on each bounded answer. Timeouts, transport faults, pin mismatches and malformed replies preserve local and cached restrictions and signal unavailability with taint. No GPU/ONNX in-process inference; the classifier is a pinned remote endpoint.'
+    - tatarus-inspectd
+    note: 'Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking in tatarus-inspection. tatarus-inference adds the pinned classifier client over mTLS: the detector pin is checked on each bounded answer. Timeouts, transport faults, pin mismatches and malformed replies preserve local and cached restrictions and signal unavailability with taint. No GPU/ONNX in-process inference; the classifier is a pinned remote endpoint. tatarus-inspectd serves /v1/classify for that client over mTLS: the deterministic scanners per window under the served detector pin, caller allowlist, pin echo or 409, bounded windows, 15-minute window cache, no in-process model.'
   deep-path:
     level: library
     crates:
     - tatarus-inspection
     - tatarus-inference
     - tatarus-net
-    note: 'Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules and multimodal policy in tatarus-inspection. tatarus-inference adds the auditor client: inline and hold deadlines, the hold continuation with a pending audit handle, the view sent as zones and sources never values, pin and family checks on the answer, malformed answers read as unsure (INS-Q18), and the approver-availability rule for an outage on a high-impact call. No tatarus-inspectd service binary yet.'
+    - tatarus-inspectd
+    note: 'Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules and multimodal policy in tatarus-inspection. tatarus-inference adds the auditor client: inline and hold deadlines, the hold continuation with a pending audit handle, the view sent as zones and sources never values, pin and family checks on the answer, malformed answers read as unsure (INS-Q18), and the approver-availability rule for an outage on a high-impact call. tatarus-inspectd is the service binary behind that client: /v1/audit over mTLS through the AuditQueue with per-tenant shares, forwarded to a pinned distinct-family upstream auditor model when configured and answered unsure when not, with shedding, timeouts and upstream outages as refusals the client reads as outages.'
   approval-broker:
     level: library
     crates:

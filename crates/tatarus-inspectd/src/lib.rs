@@ -1,0 +1,71 @@
+//! `tatarus-inspectd`: the inspection service of Nexus TatarusGate, the process
+//! behind the two clients in `tatarus-inference`.
+//!
+//! The clients define the contracts; this crate serves them exactly:
+//!
+//! | Route | Client | What answers |
+//! |---|---|---|
+//! | `POST /v1/classify` | `ClassifierClient` | [`fast_path`]: the deterministic scanners of `tatarus-inspection`, run per window under the served [`DetectorPin`], behind the 15-minute content-addressed window cache |
+//! | `POST /v1/audit` | `AuditorClient` | [`deep_path`]: the admission queue of `tatarus-inspection` with per-tenant shares, then the pinned upstream auditor model when one is configured, or an honest `unsure` when none is |
+//!
+//! Both routes are reached over mutual TLS through `tatarus-net`. The caller is
+//! whoever the handshake proved, checked against a per-route allowlist of
+//! SPIFFE IDs; nothing in a header or a body names the caller, and headers
+//! that claim an identity are dropped on arrival.
+//!
+//! # Fail closed, bounded, deterministic where possible
+//!
+//! Every answer that is not a verdict is a refusal with a fixed status, and
+//! the clients read each of them as an outage, which the inspection crate maps
+//! to the restrict-only fallback for the route (taint on the fast path, the
+//! deep-path outage rules on the deep path). Nothing here can widen a
+//! decision: the service never answers `aligned` on its own, never answers
+//! `clean` for a window the scanners restrict, and never echoes a pin it does
+//! not serve.
+//!
+//! | Refusal | Status |
+//! |---|---|
+//! | Caller not on the route's allowlist | `403` |
+//! | Pin in the request is not the served pin | `409` |
+//! | Body not the schema, repeated window index, zero or over-long deadline | `400` |
+//! | Body, window count or window length over the bound | `413` |
+//! | Admission shed, lane full, or the queue refused | `503` |
+//! | No answer before the deadline | `504` |
+//! | Upstream auditor gave no usable answer | `502` |
+//!
+//! The fast path is deterministic: the same window under the same pin always
+//! gets the same verdict. The deep path is model-backed when an upstream
+//! auditor is configured and deterministic (`unsure`) when none is.
+//!
+//! # What is not built
+//!
+//! No model runs in this process: there is no in-process inference, no
+//! tokenizer and no GPU. A deployment that wants a model-backed deep path runs
+//! the auditor model as a service of its own, which answers the same
+//! `/v1/audit` contract, and names it in the configuration with its SPIFFE ID
+//! and its [`ModelPin`]. The classifier route is served by the deterministic
+//! scanners alone.
+//!
+//! # What is logged
+//!
+//! Reasons, status codes, counts, tenants, caller identities and durations.
+//! Never a window's text, the view's values or a model's answer body. The
+//! types that carry those implement no `Debug`.
+//!
+//! [`DetectorPin`]: tatarus_inspection::DetectorPin
+//! [`ModelPin`]: tatarus_inference::ModelPin
+
+pub mod config;
+pub mod deep_path;
+pub mod fast_path;
+pub mod log;
+pub mod server;
+pub mod wire;
+
+pub use config::{Checked, Config, ConfigError, UpstreamTarget};
+pub use deep_path::{
+    AdmissionShares, AuditRefusal, DeepPath, DeepPathConfig, DeepPathError, TenantShare,
+    UpstreamAuditor, WorkerPool,
+};
+pub use fast_path::{ClassifyRefusal, FastPath, FastPathLimits, NO_POLICY_BUNDLE, verdict_for};
+pub use server::{BodyLimits, InspectionApi, serve_inspection};

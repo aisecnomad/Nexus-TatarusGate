@@ -58,12 +58,12 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `registry` | library | `tatarus-registry` | none | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
 | `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
-| `fast-path` | library | `tatarus-inspection`, `tatarus-inference`, `tatarus-net` | none | 207 |
+| `fast-path` | library | `tatarus-inspection`, `tatarus-inference`, `tatarus-net`, `tatarus-inspectd` | none | 207 |
 | `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto`, `tatarus-legal-hold` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
 | `memory-guard` | library | `tatarus-memory`, `tatarus-memory-guard` | none | 161 |
 | `pap` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-trust`, `tatarus-registry` | none | 161 |
-| `deep-path` | library | `tatarus-inspection`, `tatarus-inference`, `tatarus-net` | none | 143 |
+| `deep-path` | library | `tatarus-inspection`, `tatarus-inference`, `tatarus-net`, `tatarus-inspectd` | none | 143 |
 | `hook-daemon` | library | `tatarus-hook-daemon` | none | 142 |
 | `egress` | library | `tatarus-core`, `tatarus-net`, `tatarus-egress` | none | 137 |
 | `approval-verifier` | library | `tatarus-approval`, `tatarus-registry`, `tatarus-trust`, `tatarus-crypto`, `tatarus-approval-verifier`, `tatarus-net`, `tatarus-approval-drill` | none | 128 |
