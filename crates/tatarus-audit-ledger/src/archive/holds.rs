@@ -99,7 +99,9 @@ pub struct Current<'a> {
 
 impl<'a> Journal<'a> {
     /// Reconstruct state from a complete immutable stream. Supply the
-    /// independently retained head. Do not derive it from these receipts.
+    /// independently retained head and clock high-water mark. Reads can
+    /// advance the clock without appending a hold receipt. Never derive
+    /// either value from the backup.
     ///
     /// # Errors
     /// Refuses missing authority, duplicate keys, truncation, incorrect
@@ -109,6 +111,7 @@ impl<'a> Journal<'a> {
         reviewers: Vec<Reviewer>,
         key: &'a SealingKey,
         expected: Option<Sha256Digest>,
+        high_water: UnixMillis,
         receipts: impl IntoIterator<Item = &'r [u8]>,
     ) -> Result<Self, Refused> {
         let mut keys = BTreeMap::new();
@@ -120,7 +123,7 @@ impl<'a> Journal<'a> {
                 return Err(Refused);
             }
         }
-        if keys.is_empty() {
+        if keys.is_empty() || high_water <= UnixMillis::EPOCH {
             return Err(Refused);
         }
         let mut journal = Self {
@@ -144,6 +147,9 @@ impl<'a> Journal<'a> {
         if journal.head != expected {
             return Err(Refused);
         }
+        // Historical orders predate the latest read. Enforce the durable
+        // floor only after validating the complete stream in its own order.
+        journal.last = journal.last.max(high_water);
         Ok(journal)
     }
 

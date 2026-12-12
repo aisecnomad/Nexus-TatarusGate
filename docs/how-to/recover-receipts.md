@@ -20,7 +20,11 @@ An absent or inconsistent roster stops processing.
    leaves. Retain decryption capability for the full lifetime of every hold.
    Restrict plaintext access to the recovery service and authorized readers.
 3. Use a trusted monotonically advancing time source across restarts.
-   Serialize hold changes, retention and release against the same authority.
+   Persist the latest observed time before releasing data or committing a
+   retention decision, even when no hold has changed. At first use initialize
+   the clock high-water mark from trusted time. If it is unavailable on
+   restart, stop recovery. Serialize hold changes, retention and release
+   against the same authority.
    Keep each read transaction short. Refresh its view before publishing
    recovered data if the transaction was interrupted.
 
@@ -35,8 +39,9 @@ Use `Journal::apply` with a storage transaction that compares the previous
 head, appends the sealed receipt and stores its digest as the new head
 atomically. Acknowledge only after durable commit. If the acknowledgement
 is lost, stop both reads and writes. Fetch the authoritative head and call
-`Journal::replay` with the complete ordered stream. Reconcile the case
-before retrying. Never reset an unavailable head to genesis.
+`Journal::replay` with that head, the independently stored clock high-water
+mark and the complete ordered stream. Reconcile the case before retrying.
+Never reset an unavailable head to genesis.
 
 ## Recover or expire a batch
 

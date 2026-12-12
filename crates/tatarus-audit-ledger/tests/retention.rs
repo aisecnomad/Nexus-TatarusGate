@@ -67,13 +67,14 @@ fn placement() -> Order {
 fn replay_checks_roster_order_exact_targets_and_ambiguous_commit() {
     let (a, b, c) = (key(), key(), key());
     let sealing = custody();
-    assert!(Journal::replay(tenant(), vec![], &sealing, None, []).is_err());
+    assert!(Journal::replay(tenant(), vec![], &sealing, None, T0, []).is_err());
     assert!(
         Journal::replay(
             Namespace::parse("ops").unwrap(),
             roster(&a, &b),
             &sealing,
             None,
+            T0,
             []
         )
         .is_err()
@@ -86,7 +87,7 @@ fn replay_checks_roster_order_exact_targets_and_ambiguous_commit() {
         from: T0,
         until: after(100),
     });
-    let mut journal = Journal::replay(tenant(), reviewers, &sealing, None, []).unwrap();
+    let mut journal = Journal::replay(tenant(), reviewers, &sealing, None, T0, []).unwrap();
     let order = placement();
     let placement_proof = sign(&order, &[&a]);
     let mut foreign = order.clone();
@@ -174,19 +175,36 @@ fn replay_checks_roster_order_exact_targets_and_ambiguous_commit() {
     assert!(journal.current(Some(first), after(3)).is_err());
     assert!(journal.current(actual_head, after(3)).is_err());
     assert_eq!(frames.len(), 2);
-    let reload = || {
+    let reload = |high_water| {
         Journal::replay(
             tenant(),
             roster(&a, &b),
             &sealing,
             actual_head,
+            high_water,
             frames.iter().map(Vec::as_slice),
         )
     };
-    let mut loaded = reload().unwrap();
+    let mut loaded = reload(T0).unwrap();
     assert!(loaded.current(actual_head, after(1)).is_err());
     assert!(loaded.current(actual_head, after(3)).is_ok());
     assert!(loaded.current(actual_head, after(2)).is_err());
+    let mut restarted = reload(after(3)).unwrap();
+    let next = Order {
+        case: OperationId::from_random([3; 16]),
+        previous: actual_head,
+        issued_at: after(2),
+        ..placement()
+    };
+    assert!(
+        restarted
+            .apply(&sign(&next, &[&a]), after(2), |_, _, _| {
+                wrote = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!wrote);
     for bad in [
         frames.iter().take(1).collect::<Vec<_>>(),
         frames.iter().rev().collect(),
@@ -197,6 +215,7 @@ fn replay_checks_roster_order_exact_targets_and_ambiguous_commit() {
                 roster(&a, &b),
                 &sealing,
                 actual_head,
+                T0,
                 bad.into_iter().map(Vec::as_slice)
             )
             .is_err()
@@ -210,6 +229,7 @@ fn replay_checks_roster_order_exact_targets_and_ambiguous_commit() {
             roster(&a, &b),
             &sealing,
             actual_head,
+            T0,
             altered.iter().map(Vec::as_slice)
         )
         .is_err()
@@ -300,7 +320,7 @@ fn recovery_requires_a_complete_authenticated_inventory_and_current_holds() {
     let archive = bind(&cp).unwrap();
     let (a, b) = (key(), key());
     let sealing = custody();
-    let mut journal = Journal::replay(tenant(), roster(&a, &b), &sealing, None, []).unwrap();
+    let mut journal = Journal::replay(tenant(), roster(&a, &b), &sealing, None, T0, []).unwrap();
     let expected = BTreeSet::from([1, 2, 3]);
     let files = tempfile::tempdir().unwrap();
     let current = journal.current(None, signed_at).unwrap();
@@ -337,6 +357,29 @@ fn recovery_requires_a_complete_authenticated_inventory_and_current_holds() {
             .recover(&expected, &objects, &current)
             .is_err()
     );
+    // Reads can advance expiry even when no hold has ever been placed.
+    let expires = recorded.plus(Duration::from_secs(400 * 86400));
+    let mut no_holds = Journal::replay(tenant(), roster(&a, &b), &sealing, None, T0, []).unwrap();
+    let expired = no_holds.current(None, expires).unwrap();
+    assert_eq!(
+        archive
+            .recover(&expected, &objects, &expired)
+            .unwrap()
+            .expired,
+        expected
+    );
+    let mut restarted =
+        Journal::replay(tenant(), roster(&a, &b), &sealing, None, expires, []).unwrap();
+    let earlier = expires.minus(Duration::from_millis(1));
+    let recovery = restarted
+        .current(None, earlier)
+        .and_then(|view| archive.recover(&expected, &objects, &view));
+    assert!(
+        recovery.is_err(),
+        "clock rollback restored expired receipts"
+    );
+    assert!(restarted.current(None, expires).is_ok());
+
     let order = placement();
     let mut frames = Vec::new();
     let mut persist = |_: Option<Sha256Digest>, frame: &[u8], _: Sha256Digest| {
@@ -383,7 +426,6 @@ fn recovery_requires_a_complete_authenticated_inventory_and_current_holds() {
             .unwrap(),
         Retention::Current
     );
-    let expires = recorded.plus(Duration::from_secs(400 * 86400));
     let prior = journal
         .current(Some(head), expires.minus(Duration::from_millis(1)))
         .unwrap();
@@ -482,9 +524,11 @@ fn recovery_requires_a_complete_authenticated_inventory_and_current_holds() {
         roster(&a, &b),
         &sealing,
         Some(head),
+        after(403),
         frames.iter().map(Vec::as_slice),
     )
     .unwrap();
+    assert!(restored.current(Some(head), after(402)).is_err());
     let found = archive
         .recover(
             &expected,
