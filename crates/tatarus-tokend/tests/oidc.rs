@@ -458,3 +458,27 @@ async fn a_valid_credential_cannot_follow_the_same_edge_to_another_enrolled_tena
         Subject::Service(spiffe("other", "other-agent"))
     );
 }
+
+#[tokio::test]
+async fn keycloak_requires_consistent_grant_claims_before_mint_or_replay_admission() {
+    let provider = ProviderBody::Keycloak;
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let (service, edge) = start(workload_route(provider, REALM, &key)).await;
+    let mut token = workload_claims(Provider::Keycloak, REALM);
+    token["grant_type"] = json!("authorization_code");
+    let mixed = workload_request(provider, &key, &token);
+    denied(&service, &edge, &mixed, Reason::Unauthenticated).await;
+    // The corrected credential with the same jti must still be usable.
+    token["grant_type"] = json!("client_credentials");
+    let valid = workload_request(provider, &key, &token);
+    let (status, _) = service.post(&edge, FEDERATED_ROOT_PATH, &valid).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(service.records().len(), 1);
+
+    let (user, edge) = start(binding(provider, REALM, &key)).await;
+    let mut token = claims(REALM);
+    token["gty"] = json!("authorization_code");
+    token["grant_type"] = json!("client_credentials");
+    let mixed = request(provider, &key, &token, "at+jwt");
+    denied(&user, &edge, &mixed, Reason::Unauthenticated).await;
+}

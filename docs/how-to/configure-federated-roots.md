@@ -90,6 +90,9 @@ Confirm actual claim issuance and mapping before considering any deployment.
 | Entra | Also sign `workload.entra_object_id` with the service principal’s object GUID. Require matching `tid`, `oid` and `azp`, `idtyp=app`, permissions in `roles` and no delegated `scp` |
 | Okta | Matching `sub`, `cid` and signed client ID, no `uid`, and scopes in the `scp` array |
 
+For both Keycloak flows, if the issuer supplies both `gty` and `grant_type`,
+their values must agree.
+
 Use `two_legged` on the federated endpoint. Omit both session fields. The
 edge must verify the agent SVID and supply the attested pod UID and certificate
 thumbprint. This endpoint trusts the registered edge for those two values.
