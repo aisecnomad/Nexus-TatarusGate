@@ -1,0 +1,131 @@
+{
+  "schema": "tatarus.local-deterministic-cost.v1",
+  "release_qualified": false,
+  "baseline": "9aa28f4d490b11d56ef9c9845501e7b6e74bd3ac",
+  "sha256": {
+    "crates/tatarus-pep/tests/cost.rs": "514b4c734935777163b9eab40ecfd6c3f595b7f851fe9ed894d80e8a2ec68334",
+    "crates/tatarus-policy/tests/latency.rs": "9fd75d3913fe603f4b9feb5acfbbb7049d025140826b68b3c7f9d787bf0a118b",
+    "tests/fixtures/contracts/reference-receipts/reference-receipts.jsonl": "fa8b10ef5ca0ad57a841adbd48a001c545d9561059f4ec1396988b339410820b",
+    "Cargo.lock": "cdc73247b86fe02792b8f23cd543b93455fab850df08c997c8fbdd68da1317fe"
+  },
+  "hook_columns": [
+    "case",
+    "p50_us",
+    "p99_us",
+    "p99_9_us",
+    "mean_wall_us",
+    "mean_cpu_us"
+  ],
+  "policy_columns": [
+    "bundle",
+    "floor_rules",
+    "team_rules",
+    "case",
+    "p50_us",
+    "p99_us",
+    "p99_9_us",
+    "max_us",
+    "gated"
+  ],
+  "hook_iterations_per_row": 100000,
+  "hook_cpu_batch_ms": 2000,
+  "policy_iterations_per_row": 20000,
+  "policy_budget_us": 600,
+  "reference_receipt_bytes_including_lf": [
+    1153,
+    1148,
+    1153,
+    1167,
+    1162,
+    912,
+    1159
+  ],
+  "runs": [
+    {
+      "hook": [
+        ["read, allowed", 0.42, 0.64, 0.89, 0.28, 0.28],
+        ["high-impact call, allowed", 0.28, 0.33, 0.69, 0.27, 0.27],
+        ["model route, allowed", 0.29, 0.32, 0.5, 0.28, 0.28],
+        ["no caller, refused at gate 1", 0.05, 0.05, 0.07, 0.03, 0.03],
+        ["workload on the revocation list, refused at gate 2", 0.15, 0.18, 0.33, 0.14, 0.14],
+        ["admission unavailable, refused at gate 3", 0.17, 0.19, 0.33, 0.16, 0.16],
+        ["a route rule fails, refused at gate 3 with a reservation", 0.22, 0.26, 0.41, 0.21, 0.21],
+        ["Engine denies, refused at gate 5", 0.24, 0.28, 0.48, 0.24, 0.23],
+        ["Engine holds the call for approval", 0.25, 0.33, 0.55, 0.25, 0.25],
+        ["revoked while the Engine worked, refused at dispatch", 0.29, 0.35, 0.56, 0.28, 0.28],
+        ["backend answers, Engine withholds the response", 0.31, 0.35, 0.57, 0.31, 0.31],
+        ["(the stand-in dependencies alone, for the first call)", 0.07, 0.08, 0.18, 0.05, 0.05],
+        ["(two clock reads around nothing)", 0.02, 0.03, 0.13, 0.0, 0.0]
+      ],
+      "policy": [
+        ["small", 4, 8, "read, allowed", 50.2, 129.3, 233.0, 1266.8, true],
+        ["small", 4, 8, "refund with a typed amount, allowed", 71.7, 188.6, 629.9, 9250.4, true],
+        ["small", 4, 8, "refund held for approval", 121.9, 265.6, 474.1, 5467.0, true],
+        ["small", 4, 8, "refund allowed after approval", 71.9, 169.9, 379.4, 7378.9, true],
+        ["small", 4, 8, "refund over the team's limit, denied", 59.5, 137.8, 272.8, 995.3, true],
+        ["small", 4, 8, "no permit matches, denied", 41.1, 78.6, 173.5, 3617.6, true],
+        ["small", 4, 8, "taint unknown, denied by the floor", 42.4, 105.3, 315.2, 4033.5, true],
+        ["small", 4, 8, "read of another team's tool, allowed by both teams", 60.2, 144.3, 384.4, 2192.9, true],
+        ["typical", 24, 48, "read, allowed", 108.5, 220.3, 447.0, 8051.3, true],
+        ["typical", 24, 48, "refund with a typed amount, allowed", 132.7, 262.1, 647.4, 7794.6, true],
+        ["typical", 24, 48, "refund held for approval", 246.5, 458.6, 1186.7, 11456.8, true],
+        ["typical", 24, 48, "refund allowed after approval", 132.1, 243.5, 1071.6, 15348.6, true],
+        ["typical", 24, 48, "refund over the team's limit, denied", 117.8, 220.5, 448.9, 4252.3, true],
+        ["typical", 24, 48, "no permit matches, denied", 98.0, 232.5, 734.5, 6332.1, true],
+        ["typical", 24, 48, "taint unknown, denied by the floor", 103.0, 205.9, 504.8, 3751.5, true],
+        ["typical", 24, 48, "read of another team's tool, allowed by both teams", 154.7, 273.0, 839.9, 7241.3, true],
+        ["large", 96, 384, "read, allowed", 523.7, 858.9, 5499.7, 26329.5, false],
+        ["large", 96, 384, "refund with a typed amount, allowed", 553.8, 858.1, 3011.4, 15698.4, false],
+        ["large", 96, 384, "refund held for approval", 1085.4, 1832.5, 7395.9, 28082.1, false],
+        ["large", 96, 384, "refund allowed after approval", 558.7, 922.7, 7583.0, 29705.5, false],
+        ["large", 96, 384, "refund over the team's limit, denied", 539.8, 991.1, 14191.2, 53970.5, false],
+        ["large", 96, 384, "no permit matches, denied", 506.6, 811.8, 8443.9, 25041.7, false],
+        ["large", 96, 384, "taint unknown, denied by the floor", 520.0, 812.9, 9082.4, 22597.4, false],
+        ["large", 96, 384, "read of another team's tool, allowed by both teams", 900.0, 3757.9, 34685.1, 88323.4, false]
+      ]
+    },
+    {
+      "hook": [
+        ["read, allowed", 0.29, 0.4, 0.75, 0.28, 0.28],
+        ["high-impact call, allowed", 0.28, 0.33, 0.43, 0.27, 0.27],
+        ["model route, allowed", 0.29, 0.33, 0.47, 0.28, 0.28],
+        ["no caller, refused at gate 1", 0.05, 0.06, 0.15, 0.03, 0.03],
+        ["workload on the revocation list, refused at gate 2", 0.16, 0.2, 0.36, 0.14, 0.14],
+        ["admission unavailable, refused at gate 3", 0.17, 0.2, 0.35, 0.16, 0.16],
+        ["a route rule fails, refused at gate 3 with a reservation", 0.22, 0.27, 0.48, 0.22, 0.22],
+        ["Engine denies, refused at gate 5", 0.25, 0.28, 0.43, 0.24, 0.24],
+        ["Engine holds the call for approval", 0.25, 0.3, 0.7, 0.24, 0.24],
+        ["revoked while the Engine worked, refused at dispatch", 0.29, 0.37, 0.76, 0.28, 0.28],
+        ["backend answers, Engine withholds the response", 0.31, 0.34, 0.45, 0.31, 0.31],
+        ["(the stand-in dependencies alone, for the first call)", 0.07, 0.08, 0.09, 0.05, 0.05],
+        ["(two clock reads around nothing)", 0.02, 0.03, 0.03, 0.0, 0.0]
+      ],
+      "policy": [
+        ["small", 4, 8, "read, allowed", 50.6, 143.3, 302.1, 7121.5, true],
+        ["small", 4, 8, "refund with a typed amount, allowed", 69.9, 113.5, 226.5, 972.0, true],
+        ["small", 4, 8, "refund held for approval", 120.1, 264.3, 996.1, 27321.0, true],
+        ["small", 4, 8, "refund allowed after approval", 70.9, 160.7, 283.3, 6850.3, true],
+        ["small", 4, 8, "refund over the team's limit, denied", 58.7, 110.5, 272.8, 2105.8, true],
+        ["small", 4, 8, "no permit matches, denied", 40.5, 63.7, 105.9, 2186.6, true],
+        ["small", 4, 8, "taint unknown, denied by the floor", 41.8, 63.7, 144.3, 842.8, true],
+        ["small", 4, 8, "read of another team's tool, allowed by both teams", 59.2, 140.0, 305.3, 6844.7, true],
+        ["typical", 24, 48, "read, allowed", 107.9, 209.0, 435.3, 7012.6, true],
+        ["typical", 24, 48, "refund with a typed amount, allowed", 131.2, 231.3, 433.1, 7317.1, true],
+        ["typical", 24, 48, "refund held for approval", 244.8, 455.4, 834.9, 7441.2, true],
+        ["typical", 24, 48, "refund allowed after approval", 131.9, 232.1, 386.5, 7346.6, true],
+        ["typical", 24, 48, "refund over the team's limit, denied", 119.6, 222.6, 534.0, 6830.5, true],
+        ["typical", 24, 48, "no permit matches, denied", 98.6, 172.0, 336.8, 9140.1, true],
+        ["typical", 24, 48, "taint unknown, denied by the floor", 102.9, 188.7, 591.4, 6432.5, true],
+        ["typical", 24, 48, "read of another team's tool, allowed by both teams", 153.8, 278.4, 620.4, 6476.9, true],
+        ["large", 96, 384, "read, allowed", 517.9, 1525.4, 5928.5, 51418.2, false],
+        ["large", 96, 384, "refund with a typed amount, allowed", 553.3, 847.2, 2590.0, 15291.7, false],
+        ["large", 96, 384, "refund held for approval", 1083.8, 1821.0, 4131.7, 14413.3, false],
+        ["large", 96, 384, "refund allowed after approval", 544.5, 864.9, 2632.9, 6952.9, false],
+        ["large", 96, 384, "refund over the team's limit, denied", 537.7, 918.2, 3110.9, 14356.8, false],
+        ["large", 96, 384, "no permit matches, denied", 513.8, 708.0, 1134.9, 3330.2, false],
+        ["large", 96, 384, "taint unknown, denied by the floor", 523.0, 1034.1, 2001.6, 7182.0, false],
+        ["large", 96, 384, "read of another team's tool, allowed by both teams", 894.1, 1173.9, 2708.4, 7473.3, false]
+      ]
+    }
+  ]
+}
