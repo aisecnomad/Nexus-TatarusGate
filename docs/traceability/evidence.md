@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-critical): 4 full and 360 partial, over 687 named tests.
+Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-critical): 4 full and 362 partial, over 699 named tests.
 
 ## By section
 
@@ -18,7 +18,7 @@ Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-cr
 | --- | --- | ---: | ---: | ---: |
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
-| Enforcement modes | MODE | 182 | 0 | 27 |
+| Enforcement modes | MODE | 182 | 0 | 28 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 23 |
 | Delegation | DEL | 124 | 3 | 46 |
@@ -38,7 +38,7 @@ Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-cr
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 39 |
+| Roadmap | RMP | 171 | 0 | 40 |
 
 ## The entries
 
@@ -411,6 +411,21 @@ Partial; security-critical; components at level library, none, primitives.
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
 - `tatarus-envoy::differential_replay::envoy_forward_replaces_client_body_with_engine_authorised_payload`
+
+### MODE-146: Hook events are reconciled against gateway LLM receipts to find ungoverned sessions
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** AuditLedger::reconcile_coverage reads authenticated ledger receipts and matches hook activity by delegation tree, originating principal and actor. A gateway-observed session with no matching event is listed by its receipt sequence. Deployment assignments pin producer node, pod and mode. Another pod or a producer claiming another mode cannot supply coverage. Current and historical audit keys shared across roles are refused. Explicit model-route selection preserves matching local hook events while excluding unrelated gateway traffic.
+
+**Does not show.** Native hook and model traffic collection, signed deployment assignment distribution, scheduled reconciliation and operator alert delivery. A cooperative producer can fabricate observations under its own key. Session matching proves only the presence of a corresponding event. All covered replicas require countersigned checkpoints through the report window.
+
+Tests:
+- `tatarus-audit-ledger::coverage::hook_events_cover_only_the_same_session_principal_and_actor`
+- `tatarus-audit-ledger::coverage::an_unassigned_pod_cannot_supply_the_missing_observation`
+- `tatarus-audit-ledger::coverage::signed_receipt_cannot_promote_its_producer_to_gateway`
+- `tatarus-audit-ledger::coverage::shared_historical_audit_keys_cannot_establish_independent_coverage`
+- `tatarus-audit-ledger::coverage::model_route_selection_preserves_local_hook_events_and_ignores_other_routes`
 
 ### MODE-153: Every Engine verifies a bundle's signatures
 
@@ -4777,6 +4792,23 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-109: Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** Authenticated receipt ingestion, node and pod assignments, exact call correlation and countersigned checkpoints compose through the production AuditLedger API. Matching binds the session, principal, actor, trace, backend, tool, pin and keyed argument digest. Repeated calls consume distinct observations. Missing and excess receipts are reported individually. Empty traffic, unfinished windows, open gaps and absent checkpoints cannot establish coverage. Gateway, sidecar, middleware and hook roles cannot overlap in the deployment assignment.
+
+**Does not show.** A running hook or sidecar deployment, collection and alert delivery, production performance, and common argument-hash key distribution. Use an authenticated deployment assignment and split report windows at deployment changes. The scan is bounded to 100000 stored receipts, 1024 assigned replicas and 16 observer groups. Qualification requires measured traffic.
+
+Tests:
+- `tatarus-audit-ledger::coverage::exact_calls_reconcile_for_each_observer_mode_and_repeated_calls_keep_multiplicity`
+- `tatarus-audit-ledger::coverage::one_observation_cannot_cover_two_gateway_calls`
+- `tatarus-audit-ledger::coverage::every_call_binding_is_checked_even_under_valid_signatures`
+- `tatarus-audit-ledger::coverage::extra_observer_calls_are_reported_and_administrative_receipts_do_not_count`
+- `tatarus-audit-ledger::coverage::checkpoint_and_gap_evidence_are_required_even_when_every_call_matches`
+- `tatarus-audit-ledger::coverage::empty_traffic_and_invalid_windows_cannot_establish_coverage`
+- `tatarus-audit-ledger::coverage::deployment_roles_must_be_disjoint_and_nonempty`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
