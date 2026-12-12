@@ -1,0 +1,206 @@
+diff --git a/crates/agentgateway/src/mcp/guardrails/mod.rs b/crates/agentgateway/src/mcp/guardrails/mod.rs
+index bb9443d4..05b733bb 100644
+--- a/crates/agentgateway/src/mcp/guardrails/mod.rs
++++ b/crates/agentgateway/src/mcp/guardrails/mod.rs
+@@ -405,7 +405,9 @@ impl Processor {
+ /// Verify that re-serializing the final parsed body produces bytes identical to what
+ /// the last remote (Engine) processor authorized. If the digest was cleared by a
+ /// subsequent CEL transform, or if no remote mutation occurred, this is a no-op.
+-fn verify_mutation_digest<T: serde::Serialize>(body: &MCPBody<'_, T>) -> Result<(), rmcp::model::ErrorData> {
++fn verify_mutation_digest<T: serde::Serialize>(
++	body: &MCPBody<'_, T>,
++) -> Result<(), rmcp::model::ErrorData> {
+ 	let Some(authorized) = body.authorized_digest else {
+ 		return Ok(());
+ 	};
+@@ -414,16 +416,17 @@ fn verify_mutation_digest<T: serde::Serialize>(body: &MCPBody<'_, T>) -> Result<
+ 	};
+ 	let reserialized = match serde_json::to_vec(parsed) {
+ 		Ok(v) => v,
+-		Err(e) => {
+-			tracing::warn!(error = %e, "mcpGuardrails: mutation digest: serialization failed");
+-			return Err(rmcp::model::ErrorData::internal_error("mutation digest check failed", None));
++		Err(_) => {
++			tracing::warn!("mcpGuardrails: mutation digest: serialization failed");
++			return Err(rmcp::model::ErrorData::internal_error(
++				"mutation digest check failed",
++				None,
++			));
+ 		},
+ 	};
+ 	let actual: [u8; 32] = sha2::Sha256::digest(&reserialized).into();
+ 	if actual != authorized {
+ 		tracing::warn!(
+-			authorized = hex::encode(authorized),
+-			actual = hex::encode(actual),
+ 			"mcpGuardrails: mutation digest mismatch — re-serialized bytes differ from Engine-authorized bytes"
+ 		);
+ 		return Err(rmcp::model::ErrorData::new(
+@@ -461,8 +464,7 @@ pub async fn run_call_request<
+ 				match &processor.kind {
+ 					ProcessorKind::Remote(_) => {
+ 						if let Some(wire) = &ctx.body.wire {
+-							ctx.body.authorized_digest =
+-								Some(sha2::Sha256::digest(wire).into());
++							ctx.body.authorized_digest = Some(sha2::Sha256::digest(wire).into());
+ 						}
+ 					},
+ 					ProcessorKind::Expression(_) => {
+@@ -507,8 +509,7 @@ pub async fn run_response(
+ 				match &processor.kind {
+ 					ProcessorKind::Remote(_) => {
+ 						if let Some(wire) = &body.wire {
+-							body.authorized_digest =
+-								Some(sha2::Sha256::digest(wire).into());
++							body.authorized_digest = Some(sha2::Sha256::digest(wire).into());
+ 						}
+ 					},
+ 					ProcessorKind::Expression(_) => {
+diff --git a/crates/agentgateway/src/mcp/handler.rs b/crates/agentgateway/src/mcp/handler.rs
+index 48c88b72..7c4b0b78 100644
+--- a/crates/agentgateway/src/mcp/handler.rs
++++ b/crates/agentgateway/src/mcp/handler.rs
+@@ -2396,44 +2396,35 @@ async fn apply_guardrails_response_intercept(
+ 				Outcome::Mutated(new_result) => {
+ 					Some(ServerJsonRpcMessage::response(new_result, resp.id.clone()))
+ 				},
+-				Outcome::Reject(rej) => {
+-					Some(ServerJsonRpcMessage::error(rej, Some(resp.id.clone())))
+-				},
++				Outcome::Reject(rej) => Some(ServerJsonRpcMessage::error(rej, Some(resp.id.clone()))),
+ 			}
+ 		},
+ 
+ 		// Server-to-client requests: sampling and elicitation let the upstream
+ 		// steer the client's model and must be treated as new authorization events.
+ 		// Block them when guardrails are active; pings are harmless.
+-		ServerJsonRpcMessage::Request(req) => {
+-			let method = server_request_method(&req.request);
+-			match &req.request {
+-				ServerRequest::PingRequest(_) | ServerRequest::ListRootsRequest(_) => {
+-					debug!(method, "mcpGuardrails: allowing server-to-client request");
+-					None
+-				},
+-				_ => {
+-					warn!(
+-						method,
+-						"mcpGuardrails: blocked server-to-client request"
+-					);
+-					Some(ServerJsonRpcMessage::error(
+-						ErrorData::new(
+-							crate::mcp::guardrails::PERMISSION_DENIED,
+-							format!("server-to-client {method} blocked by guardrails"),
+-							None,
+-						),
+-						Some(req.id.clone()),
+-					))
+-				},
+-			}
++		ServerJsonRpcMessage::Request(req) => match &req.request {
++			ServerRequest::PingRequest(_) | ServerRequest::ListRootsRequest(_) => {
++				debug!("mcpGuardrails: allowing server-to-client request");
++				None
++			},
++			_ => {
++				warn!("mcpGuardrails: blocked server-to-client request");
++				Some(ServerJsonRpcMessage::error(
++					ErrorData::new(
++						crate::mcp::guardrails::PERMISSION_DENIED,
++						"server-to-client request blocked by guardrails",
++						None,
++					),
++					Some(req.id.clone()),
++				))
++			},
+ 		},
+ 
+ 		// Error payloads and notifications: log for audit, pass through.
+ 		ServerJsonRpcMessage::Error(err) => {
+ 			debug!(
+ 				code = err.error.code.0,
+-				message = %err.error.message,
+ 				"mcpGuardrails: upstream error payload flowing to client"
+ 			);
+ 			None
+@@ -2596,6 +2587,51 @@ mod tests {
+ 
+ 	use super::*;
+ 
++	#[tokio::test]
++	async fn guarded_stream_passes_ping_and_blocks_elicitation() {
++		use rmcp::model::{ElicitRequest, ElicitRequestParams, ElicitationSchema, PingRequest};
++
++		let ctx = GuardrailsCtx {
++			ext: Default::default(),
++			method: "tools/call".to_string(),
++			backends: vec!["test".to_string()],
++			client: PolicyClient::new(
++				crate::test_helpers::proxymock::setup_proxy_test("{}")
++					.unwrap()
++					.pi,
++			),
++			req_ctx: Arc::new(IncomingRequestContext::empty()),
++		};
++		let ping = ServerJsonRpcMessage::request(
++			ServerRequest::PingRequest(PingRequest::default()),
++			RequestId::Number(1),
++		);
++		let elicit = ServerJsonRpcMessage::request(
++			ServerRequest::ElicitRequest(ElicitRequest::new(
++				ElicitRequestParams::FormElicitationParams {
++					meta: None,
++					message: "confirm?".to_string(),
++					requested_schema: ElicitationSchema::new(Default::default()),
++				},
++			)),
++			RequestId::Number(2),
++		);
++		let messages = wrap_with_guardrails(stream::iter([Ok(ping), Ok(elicit)]), ctx)
++			.collect::<Vec<_>>()
++			.await;
++		assert_eq!(messages.len(), 2);
++		assert!(matches!(
++			&messages[0],
++			Ok(ServerJsonRpcMessage::Request(req)) if req.id == RequestId::Number(1)
++		));
++		assert!(matches!(
++			&messages[1],
++			Ok(ServerJsonRpcMessage::Error(err))
++				if err.id == Some(RequestId::Number(2))
++					&& err.error.code == crate::mcp::guardrails::PERMISSION_DENIED
++		));
++	}
++
+ 	#[test]
+ 	fn uri_scheme_prefix_accepts_hierarchical_and_opaque() {
+ 		assert_eq!(uri_scheme_prefix_len("http://example.com/x"), Some(4));
+diff --git a/crates/agentgateway/src/proxy/mod.rs b/crates/agentgateway/src/proxy/mod.rs
+index 957ca38e..c4584df6 100644
+--- a/crates/agentgateway/src/proxy/mod.rs
++++ b/crates/agentgateway/src/proxy/mod.rs
+@@ -1370,8 +1370,10 @@ mod tests {
+ 
+ 	#[test]
+ 	fn mcp_unavailable_is_503_with_retry_after() {
+-		let err =
+-			ProxyError::MCP(mcp::Error::Unavailable(None, "upstream closed on send".into()));
++		let err = ProxyError::MCP(mcp::Error::Unavailable(
++			None,
++			"upstream closed on send".into(),
++		));
+ 		assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+ 
+ 		let resp = err.into_response_with_grpc(false);
+@@ -1407,11 +1409,7 @@ mod tests {
+ 	#[test]
+ 	fn mcp_guardrails_rejection_is_200_with_jsonrpc_error() {
+ 		let id = rmcp::model::RequestId::Number(2);
+-		let rej = rmcp::ErrorData::new(
+-			rmcp::model::ErrorCode(-32001),
+-			"policy denied",
+-			None,
+-		);
++		let rej = rmcp::ErrorData::new(rmcp::model::ErrorCode(-32001), "policy denied", None);
+ 		let err = ProxyError::MCP(mcp::Error::McpGuardrails {
+ 			request_id: id,
+ 			rej,
