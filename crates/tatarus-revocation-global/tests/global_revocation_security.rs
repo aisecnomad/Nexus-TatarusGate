@@ -23,8 +23,8 @@ const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
 #[test]
 fn a_queued_kill_survives_reopening_the_durable_outbox() {
-    let path = std::env::temp_dir().join(format!("tatarus-outbox-{}-024", std::process::id()));
-    let _removed = std::fs::remove_file(&path).is_ok();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue");
     let tier_signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let mut tier = GlobalRevocationTier::new(
         [
@@ -50,7 +50,6 @@ fn a_queued_kill_survives_reopening_the_durable_outbox() {
         .unwrap();
     assert_eq!(node.pending_outbox_len(), 1);
     assert!(node.outbox_needs_alert());
-    let _removed = std::fs::remove_file(&path).is_ok();
 }
 
 #[test]
@@ -101,6 +100,7 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
             sequence
         }
         KillPropagationStatus::LocalOnlyNotYetGlobal
+        | KillPropagationStatus::StorageFailure
         | KillPropagationStatus::LocalOnlyOutboxFull => panic!("expected GlobalCommitted"),
     };
 

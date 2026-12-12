@@ -1,0 +1,43 @@
+[package]
+name = "tatarus-engined"
+description = "The Engine's egress authority as a process: answers the boundary sidecar's /v1/egress/authorize question over a peer-checked Unix socket from a destination table, a signed state document of the delegation trees it serves, and the shared revocation freshness ladder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tatarus-engined"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-engine = { path = "../tatarus-engine", version = "0.1.0" }
+tatarus-net.workspace = true
+tatarus-revocation.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tatarus-sidecar = { path = "../tatarus-sidecar", version = "0.1.0" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

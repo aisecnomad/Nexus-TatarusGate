@@ -6,12 +6,31 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "tatarus-sidecar"
+path = "src/main.rs"
+
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tatarus-core.workspace = true
+# SHA-256 of the rendered ruleset; all cryptography goes through tatarus-crypto.
+tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
 serde = { workspace = true }
+serde_json.workspace = true
 thiserror = { workspace = true }
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 proptest = { workspace = true }
+tatarus-devpki.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

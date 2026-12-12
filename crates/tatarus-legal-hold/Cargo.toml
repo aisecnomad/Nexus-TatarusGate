@@ -1,0 +1,21 @@
+[package]
+name = "tatarus-legal-hold"
+description = "Legal-hold register and retention sweep for Nexus TatarusGate: a hold that names subjects or delegation trees suspends their deletion and erasure until it is lifted, and placing or lifting one is receipted."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

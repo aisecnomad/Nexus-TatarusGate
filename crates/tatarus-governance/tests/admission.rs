@@ -6,6 +6,8 @@
 mod fixture;
 #[path = "../../../tests/support/kube_apiserver.rs"]
 mod kubernetes;
+#[path = "admission/mesh.rs"]
+mod mesh;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -93,10 +95,20 @@ fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
 }
 
 fn release_for_image(name: &str, now: UnixMillis, wrong_source: bool, image: Sha256Digest) -> Rule {
+    release_for_repository(name, now, wrong_source, IMAGE, image)
+}
+
+fn release_for_repository(
+    name: &str,
+    now: UnixMillis,
+    wrong_source: bool,
+    repository: &str,
+    image: Sha256Digest,
+) -> Rule {
     let reviewer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let builder = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let actor = identity(name);
-    let review = review_image(name, image);
+    let review = review_repository(name, repository, image);
     let pod = review.pointer("/request/object").unwrap();
     let document = canonical_bytes_of(&json!({
         "metadata":{"spec_version":"1.1.0"},
@@ -130,7 +142,7 @@ fn release_for_image(name: &str, now: UnixMillis, wrong_source: bool, image: Sha
     let provenance = json!({
         "_type":"https://in-toto.io/Statement/v0.1",
         "predicateType":"https://slsa.dev/provenance/v0.2",
-        "subject":[{"name":IMAGE,"digest":{"sha256":image.to_hex()}}],
+        "subject":[{"name":repository,"digest":{"sha256":image.to_hex()}}],
         "predicate":{"builder":{"id":"fixture-builder"},"buildType":"fixture-build",
             "invocation":{"configSource":{"uri":if wrong_source {"https://fixture.test/unreviewed"} else {source},"digest":{"sha1":REVISION}}},
             "materials":[{"uri":materials,"digest":{"sha1":REVISION}}]}
@@ -141,7 +153,7 @@ fn release_for_image(name: &str, now: UnixMillis, wrong_source: bool, image: Sha
         service_account: name.into(),
         publisher: PUBLISHER.into(),
         identity: actor,
-        image_name: IMAGE.into(),
+        image_name: repository.into(),
         image_digest: image,
         template_digest: tatarus_governance::admission::pod_template_digest(
             &canonical_bytes_of(pod).unwrap(),
@@ -196,6 +208,10 @@ fn review(name: &str) -> Value {
 }
 
 fn review_image(name: &str, image: Sha256Digest) -> Value {
+    review_repository(name, IMAGE, image)
+}
+
+fn review_repository(name: &str, repository: &str, image: Sha256Digest) -> Value {
     json!({
         "apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{
             "uid":"evidence-1","operation":"CREATE","namespace":"finance",
@@ -205,7 +221,7 @@ fn review_image(name: &str, image: Sha256Digest) -> Value {
             "object":{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"finance",
                       "labels":{"profile":"approved"},"annotations":{"revision":"reviewed"}},
                       "spec":{"serviceAccountName":name,"terminationGracePeriodSeconds":30,"containers":[
-                         {"name":"worker","image":format!("{IMAGE}@sha256:{}",image.to_hex())}
+                         {"name":"worker","image":format!("{repository}@sha256:{}",image.to_hex())}
                       ]}}
         }
     })
@@ -294,6 +310,9 @@ fn assert_decision((status, body): (StatusCode, Bytes), allowed: bool) {
     let reply: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(reply.pointer("/response/allowed"), Some(&json!(allowed)));
 }
+
+#[path = "admission/sandbox.rs"]
+mod sandbox;
 
 #[tokio::test]
 async fn promotion_refuses_invalid_enrollment_and_times_out_a_stalled_reader() {
@@ -520,10 +539,12 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     let mut previous = release_rule("delta", now, false);
     previous.discovery_generation = 1;
     let alpha = release_rule("alpha", now, false);
+    let (pilot, pilot_request) = sandbox::fixture("pilot", now);
     let webhook = Arc::new(
-        Webhook::new(
+        Webhook::with_sandboxes(
             identity("api-server"),
             vec![alpha.clone(), previous.clone()],
+            vec![pilot],
             reader.clone(),
             SystemClock,
         )
@@ -559,6 +580,21 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
             canonical_bytes_of(&request).unwrap(),
         )
     };
+
+    assert_decision(submit(pilot_request.clone()).await, true);
+    database.sql(
+        DATABASE,
+        "REVOKE SELECT ON tatarus_discovery.hold FROM tatarus_eraser",
+    );
+    assert_eq!(
+        submit(pilot_request.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    database.sql(
+        DATABASE,
+        "GRANT SELECT ON tatarus_discovery.hold TO tatarus_eraser",
+    );
+    assert_decision(submit(pilot_request).await, true);
 
     let mut next = release_for_image("delta", now, false, sha256(b"delta-v2"));
     next.registry_version = 2;
@@ -738,7 +774,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         .0,
         StatusCode::FORBIDDEN,
     );
-    qualify_kube_apiserver(&database, &ca, reader).await;
+    qualify_kube_apiserver(&database, &ca, reader.clone()).await;
     database.sql(
         DATABASE,
         "UPDATE tatarus_discovery.scope SET generation = 3",
@@ -749,6 +785,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     );
     stop.send(()).unwrap();
     handle.await.unwrap();
+    mesh::exercise(&database, &ca, reader).await;
 }
 
 async fn qualify_kube_apiserver(database: &Database, ca: &DevCa, reader: Arc<PostgresAdmission>) {
