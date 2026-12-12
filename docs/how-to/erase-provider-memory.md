@@ -50,6 +50,14 @@ key manager to fence their commits against the authoritative hold and
 operation state and to deduplicate retries. Leave erasure disabled for an
 adapter that cannot provide those guarantees.
 
+Keep the signed retirement proof retrievable by operation digest and target
+after removing the live key records. If destruction commits but the journal
+loses the receipt, a retry can recover the exact signed proof even when the
+manager can no longer confirm live ownership. The coordinator rechecks
+provider absence before saving the recovered receipt. It never issues a
+new destruction request without affirmative exclusive ownership. A missing
+key alone leaves the target pending.
+
 Before releasing a managed read or search chunk, call `blocks` with the
 verified record key and complete source lineage. Withhold the record on
 errors, missing provenance or any match. Keep the journal, approvals,

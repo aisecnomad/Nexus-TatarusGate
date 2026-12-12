@@ -29,6 +29,7 @@ impl AuthorizeCustody for Approval {
 struct Managed {
     record: Mutex<Option<Vec<u8>>>,
     lagging: AtomicBool,
+    readable: AtomicBool,
     calls: AtomicUsize,
 }
 
@@ -44,6 +45,9 @@ impl Provider for &Managed {
     }
 
     async fn read_back(&self, _: &Attempt<'_>) -> Result<Presence, Unavailable> {
+        if !self.readable.load(Ordering::SeqCst) {
+            return Err(Unavailable);
+        }
         Ok(if self.record.lock().unwrap().is_some() {
             Presence::Present
         } else {
@@ -54,20 +58,28 @@ impl Provider for &Managed {
 
 struct Manager {
     active: Mutex<BTreeMap<KeyId, Secret<32>>>,
+    retired: Mutex<BTreeSet<Vec<u8>>>,
+    destructions: AtomicUsize,
     signer: SigningKey,
     wrong_receipt: AtomicBool,
 }
 
 impl KeyCustody for &Manager {
-    async fn exclusive(&self, _: &Retirement<'_>) -> Result<bool, Unavailable> {
-        Ok(true)
+    async fn exclusive(&self, item: &Retirement<'_>) -> Result<bool, Unavailable> {
+        let active = self.active.lock().unwrap();
+        Ok(item.versions().iter().all(|id| active.contains_key(id)))
     }
 
     async fn destroy(&self, item: &Retirement<'_>) -> Result<(), Unavailable> {
+        self.destructions.fetch_add(1, Ordering::SeqCst);
         let mut active = self.active.lock().unwrap();
+        if !item.versions().iter().all(|id| active.contains_key(id)) {
+            return Err(Unavailable);
+        }
         for version in item.versions() {
             drop(active.remove(version));
         }
+        self.retired.lock().unwrap().insert(item.statement()?);
         Err(Unavailable) // The independent signed evidence must resolve this.
     }
 
@@ -77,6 +89,9 @@ impl KeyCustody for &Manager {
                 .is_disjoint(&self.active.lock().unwrap().keys().cloned().collect())
         );
         let mut statement = item.statement()?;
+        if !self.retired.lock().unwrap().contains(&statement) {
+            return Err(Unavailable);
+        }
         if self.wrong_receipt.load(Ordering::SeqCst) {
             statement.push(0);
         }
@@ -166,6 +181,7 @@ pub(super) async fn exercise(
     let provider = Managed {
         record: Mutex::new(Some(ciphertext)),
         lagging: AtomicBool::new(true),
+        readable: AtomicBool::new(true),
         calls: AtomicUsize::new(0),
     };
     let manager = Manager {
@@ -177,6 +193,8 @@ pub(super) async fn exercise(
                 Secret::random().unwrap(),
             ),
         ])),
+        retired: Mutex::new(BTreeSet::new()),
+        destructions: AtomicUsize::new(0),
         signer: SigningKey::generate(SignatureAlgorithm::Es256).unwrap(),
         wrong_receipt: AtomicBool::new(false),
     };
@@ -273,7 +291,20 @@ pub(super) async fn exercise(
     assert!(provider.record.lock().unwrap().is_none());
     let receipts = || db.sql(DATABASE, "SELECT count(*) FROM tatarus_memory.retirement");
     assert_eq!(receipts().trim(), "1");
+    // Destruction committed but the signed proof did not verify. No live
+    // key remains for an ownership lookup. A bad proof still cannot suffice.
+    assert!(manager.active.lock().unwrap().is_empty());
+    let calls = provider.calls.load(Ordering::SeqCst);
+    assert_eq!(service.erase(&plan, &approval).await, pending());
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(receipts().trim(), "1");
+
+    // Recovery needs both the exact signed statement and direct read-back.
     manager.wrong_receipt.store(false, Ordering::SeqCst);
+    provider.readable.store(false, Ordering::SeqCst);
+    assert_eq!(service.erase(&plan, &approval).await, pending());
+    assert_eq!(receipts().trim(), "1");
+    provider.readable.store(true, Ordering::SeqCst);
     let second = configured(
         connect_eraser(source, server, db).await,
         remote.domain.clone(),
@@ -285,6 +316,7 @@ pub(super) async fn exercise(
     assert_eq!(left, Ok(Outcome::Complete));
     assert_eq!(right, Ok(Outcome::Complete));
     assert_eq!(receipts().trim(), "2");
+    assert_eq!(manager.destructions.load(Ordering::SeqCst), 2);
     assert!(manager.active.lock().unwrap().is_empty());
     let calls = provider.calls.load(Ordering::SeqCst);
     assert_eq!(service.erase(&plan, &approval).await, Ok(Outcome::Complete));

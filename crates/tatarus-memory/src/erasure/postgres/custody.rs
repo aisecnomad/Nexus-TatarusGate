@@ -117,6 +117,7 @@ pub trait KeyCustody: Sync {
 
     /// Independently verify irreversible destruction and return the signature
     /// on [Retirement::statement]. Disabled or scheduled keys are insufficient.
+    /// Retain this proof for retries after the live ownership record is gone.
     fn proof(
         &self,
         target: &Retirement<'_>,
@@ -361,6 +362,12 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
         Ok(true)
     }
 
+    async fn verified_proof(&self, item: &Retirement<'_>, statement: &[u8]) -> Option<Vec<u8>> {
+        let signature = self.custody.proof(item).await.ok()?;
+        (signature.len() == 64 && self.attestor.verify_low_s(statement, &signature).is_ok())
+            .then_some(signature)
+    }
+
     async fn retire(
         &self,
         tx: &Transaction<'_>,
@@ -374,9 +381,16 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
         let statement = item.statement()?;
         let partition = partition_address(&target.partition)?;
         let saved = self.evidence(tx, item).await?;
-        if !saved && self.custody.exclusive(item).await != Ok(true) {
-            return Ok(false);
-        }
+        // A lost response or local rollback can leave no live key to inspect.
+        // Require the exact signed retirement before reconciling such a target.
+        let recovered = if !saved && self.custody.exclusive(item).await != Ok(true) {
+            let Some(signature) = self.verified_proof(item, &statement).await else {
+                return Ok(false);
+            };
+            Some(signature)
+        } else {
+            None
+        };
 
         require_approval(authorization, plan, attempt.digest())?;
         if target.partition.store == self.native.native_store {
@@ -401,14 +415,16 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
             return Ok(true);
         }
 
-        require_approval(authorization, plan, attempt.digest())?;
-        let _reply = self.custody.destroy(item).await;
-        let Ok(signature) = self.custody.proof(item).await else {
-            return Ok(false);
+        let signature = if let Some(signature) = recovered {
+            signature
+        } else {
+            require_approval(authorization, plan, attempt.digest())?;
+            let _reply = self.custody.destroy(item).await;
+            let Some(signature) = self.verified_proof(item, &statement).await else {
+                return Ok(false);
+            };
+            signature
         };
-        if signature.len() != 64 || self.attestor.verify_low_s(&statement, &signature).is_err() {
-            return Ok(false);
-        }
         tx.execute(
             "INSERT INTO tatarus_memory.retirement
             (tenant, operation, partition_address, statement, signature) VALUES ($1,$2,$3,$4,$5)",
