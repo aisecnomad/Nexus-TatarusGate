@@ -22,7 +22,9 @@ adapters operate on one reviewed plan. Native-only deletion using
    reconcile the inventory and obtain approval for the corrected plan.
 2. Start with the [native memory migrations](../../crates/tatarus-memory/README.md).
    Apply [erasure-custody.sql](../../crates/tatarus-memory/sql/erasure-custody.sql)
-   once as the migration owner. Give the existing dedicated eraser role
+   once as the migration owner during a write maintenance window. The
+   migration indexes all native key IDs, including those on wiped rows.
+   Give the existing dedicated eraser role
    `SELECT` on `tatarus_memory.tombstone` and `SELECT, INSERT` on
    `tatarus_memory.retirement`. Keep hold administration separate. Deny the
    eraser permission to edit or remove retirement evidence.
@@ -47,6 +49,30 @@ adapters operate on one reviewed plan. Native-only deletion using
    committed rows at query time. The coordinator verifies a fixed-width signature over
    `Retirement::statement()` with the configured public key. A scheduled
    deletion, disabled key, timeout or unsigned reply cannot prove destruction.
+
+## Upgrade an existing custody installation
+
+If the retirement table already exists and the key ID index is missing,
+keep coordinated erasure paused. Run only the following statement as the
+migration owner outside a transaction. Follow the PostgreSQL guidance on
+[concurrent index builds](https://www.postgresql.org/docs/17/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY).
+
+```sql
+CREATE INDEX CONCURRENTLY memory_by_key_id ON tatarus_memory.entry (key_id);
+```
+
+Verify the index before resuming. The query should return one valid, ready
+index on `key_id` with no predicate. Investigate a missing or invalid index
+with the database owner. A failed concurrent build can leave an invalid
+index behind. Preserve all tombstones and retirement records during repair
+or rollback.
+
+```sql
+SELECT indisvalid, indisready, pg_get_indexdef(indexrelid)
+FROM pg_catalog.pg_index
+WHERE indrelid = 'tatarus_memory.entry'::regclass
+  AND indexrelid = to_regclass('tatarus_memory.memory_by_key_id');
+```
 
 ## Enforce holds and recover interrupted operations
 

@@ -1,4 +1,7 @@
 -- Additive migration after promotion.sql. Retain with the erasure journal.
+-- Retirement checks include other partitions and wiped rows retained for backups.
+CREATE INDEX memory_by_key_id ON tatarus_memory.entry (key_id);
+
 CREATE TABLE tatarus_memory.retirement (
     tenant text NOT NULL,
     operation text NOT NULL,
