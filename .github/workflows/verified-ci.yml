@@ -354,6 +354,23 @@ jobs:
           grep -Fx 'test postgres::collector_clock_cannot_move_the_watermark_past_the_database_clock ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
           grep -Fx 'test postgres::a_collected_nonce_cannot_be_replayed ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
           grep -Fx 'test postgres::the_documented_repair_lowers_a_raised_watermark ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+      - name: Verify live taint across independent PostgreSQL sessions
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="docker.io/library/postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9"
+          executable="$(cargo test --locked -p tatarus-state-store --test live_taint --no-run --message-format=json |
+            jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.kind == ["test"] and .target.name == "live_taint") | .executable]
+                     | select(length == 1) | .[0]')"
+          docker run --rm --network none --read-only --user postgres --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777 \
+            --mount "type=bind,source=$executable,target=/usr/local/bin/acceptance,readonly" \
+            --entrypoint /usr/local/bin/acceptance "$image" --ignored --test-threads=1 | tee "$RUNNER_TEMP/live-taint.log"
+          for case_name in concurrent_read_and_commit_use_one_database_authority \
+                           unresolved_or_abandoned_reads_never_clear_the_tree \
+                           hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text; do
+            grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/live-taint.log"
+          done
       - name: Authenticate the native replay client and wait for PostgreSQL replication
         shell: bash
         run: |

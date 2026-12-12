@@ -113,6 +113,7 @@ fn watermark_error(error: RollbackError) -> TimeError {
         | RollbackError::TooManyEntries
         | RollbackError::StateCorrupt { .. }
         | RollbackError::Io { .. }
+        | RollbackError::NotPrivate { .. }
         | RollbackError::Locked
         | RollbackError::InvalidPath
         | RollbackError::Unusable => TimeError::Watermark,

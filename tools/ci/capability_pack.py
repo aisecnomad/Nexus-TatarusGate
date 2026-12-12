@@ -39,7 +39,25 @@ MEASUREMENTS = (
     ("tatarus-policy", "latency", "policy_evaluation_meets_the_release_gate"),
 )
 
-# (crate directory, integration-test target, exact libtest name)
+ENVOY_LIVE = (
+    "a_call_with_two_credentials_is_refused_whichever_way_the_check_is_written",
+    "a_call_without_a_body_is_released_by_its_headers_alone",
+    "a_caller_header_in_envoys_own_namespace_is_stripped_and_the_call_still_goes_through",
+    "a_check_the_gates_refuse_is_the_status_and_reason_the_client_sees",
+    "a_credential_that_cannot_be_minted_is_a_503_with_a_retry_delay_and_no_call",
+    "a_governed_call_goes_through_with_raw_headers_as_it_does_without",
+    "a_governed_call_reaches_the_backend_as_decided_and_returns_as_gate_8_released_it",
+    "a_header_value_that_is_not_text_never_reaches_the_backend_in_either_form",
+    "a_repeated_header_reaches_the_check_joined_by_default_and_apart_when_raw",
+    "a_response_gate_8_withholds_never_reaches_the_client",
+    "a_server_at_capacity_turns_a_call_away_with_a_429_and_a_retry_delay",
+    "an_engine_refusal_is_the_status_and_reason_the_client_sees",
+    "bodies_of_hundreds_of_kilobytes_cross_every_hop_byte_for_byte",
+    "concurrent_calls_each_get_their_own_claim_credential_and_answer",
+    "when_the_server_is_gone_the_call_fails_closed_with_a_503",
+)
+
+# (crate directory, integration-test target or None for lib, exact libtest name)
 REQUIRED = (
     (
         "tatarus-memory",
@@ -73,6 +91,29 @@ REQUIRED = (
     ("tatarus-exchange-proof", "exchange", "postgres::a_collected_nonce_cannot_be_replayed"),
     ("tatarus-exchange-proof", "exchange", "postgres::the_documented_repair_lowers_a_raised_watermark"),
     *SPIRE,
+    *(("tatarus-envoy-grpc", None, f"path::tests::wire::envoy_live::{name}") for name in ENVOY_LIVE),
+    (
+        "tatarus-envoy-grpc",
+        None,
+        "path::tests::wire::interop::grpc_go_runs_the_whole_surface_against_the_server_over_mutual_tls",
+    ),
+    (
+        "tatarus-extproc-server",
+        "token_exchange",
+        "live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange",
+    ),
+    ("tatarus-state-store", "live_taint", "concurrent_read_and_commit_use_one_database_authority"),
+    (
+        "tatarus-state-store",
+        "live_taint",
+        "hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text",
+    ),
+    ("tatarus-state-store", "live_taint", "unresolved_or_abandoned_reads_never_clear_the_tree"),
+    (
+        "tatarus-tokend",
+        None,
+        "replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session",
+    ),
 )
 
 
@@ -91,6 +132,9 @@ def prerequisites(environment: dict[str, str]) -> None:
         path = Path(environment["TATARUS_KUBE_FIXTURES"]) / name
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"missing executable {name}")
+    envoy = Path(environment.get("TATARUS_ENVOY_BIN", ""))
+    if not envoy.is_absolute() or not envoy.is_file() or not os.access(envoy, os.X_OK):
+        raise ValueError("require executable TATARUS_ENVOY_BIN")
     archive = Path(environment.get("TATARUS_SPIRE_ARCHIVE", ""))
     if not archive.is_absolute() or not archive.is_file() or digest(archive) != SPIRE_DIGEST:
         raise ValueError("missing or unpinned TATARUS_SPIRE_ARCHIVE")
@@ -169,7 +213,14 @@ def audit_ignored(messages: list[dict], source: Path, environment: dict[str, str
         manifest = Path(item["manifest_path"])
         package = manifest.parent.name
         target = item["target"]
-        name = target["name"] if target["kind"] == ["test"] else None
+        # A binary and a library can both have test harnesses in the same crate.
+        # Unknown target kinds must have no ignored tests of their own.
+        if target["kind"] == ["test"]:
+            name = target["name"]
+        elif target["kind"] == ["lib"]:
+            name = None
+        else:
+            name = (tuple(target["kind"]), target["name"])
         output = subprocess.check_output(
             [item["executable"], "--list", "--ignored", "--color", "never"],
             cwd=manifest.parent, env=environment, text=True, timeout=30,

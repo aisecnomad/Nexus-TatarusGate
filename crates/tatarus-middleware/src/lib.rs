@@ -1,6 +1,9 @@
 //! One-frame, peer-checked Linux transport for cooperative middleware.
 #![cfg(target_os = "linux")]
 
+pub mod hooks;
+pub mod offline;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -152,6 +155,14 @@ impl Decision {
 /// Live authority supplied by the separate administrator-controlled Engine.
 /// No policy, approval or identity assertions are accepted from the framework.
 pub trait Authority: Send + Sync + 'static {
+    /// Resolve the untrusted agent session against this authenticated peer's
+    /// live gateway delegation. Check policy, freshness, session revocation,
+    /// offline restrictions and receipts. Bind Before and After to the same
+    /// input and invocation. Missing registration or unsupported agents deny.
+    fn hook(&self, _peer: Peer, _event: &hooks::Event) -> impl Future<Output = Decision> + Send {
+        async { Decision::Deny }
+    }
+
     /// Refuses an unconfigured peer before the transport reads any bytes.
     fn accepts_peer(&self, peer: Peer) -> bool;
 
@@ -190,6 +201,11 @@ pub enum ServerError {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Hook {
+        v: u8,
+        request_id: String,
+        event: hooks::Event,
+    },
     Register {
         v: u8,
         request_id: String,
@@ -321,6 +337,20 @@ impl<A: Authority> Server<A> {
         let request: Request = parse_as(&body, &PARSE_LIMITS).map_err(|_| ServerError::Request)?;
         drop(body);
         let response = match request {
+            Request::Hook {
+                v: 1,
+                request_id,
+                event,
+            } if transport_id(&request_id) && event.valid() => {
+                let decision = self.authority.hook(peer, &event).await;
+                serde_json::to_vec(&Reply::Checked {
+                    v: 1,
+                    request_id: &request_id,
+                    assurance: "cooperative",
+                    decision,
+                    reason: decision.reason(),
+                })
+            }
             Request::Register {
                 v: 1,
                 request_id,
@@ -381,7 +411,9 @@ impl<A: Authority> Server<A> {
                     reason: decision.reason(),
                 })
             }
-            Request::Register { .. } | Request::Check { .. } => return Err(ServerError::Request),
+            Request::Register { .. } | Request::Check { .. } | Request::Hook { .. } => {
+                return Err(ServerError::Request);
+            }
         }
         .map_err(|_| ServerError::Unavailable)?;
         let len = u32::try_from(response.len()).map_err(|_| ServerError::Unavailable)?;

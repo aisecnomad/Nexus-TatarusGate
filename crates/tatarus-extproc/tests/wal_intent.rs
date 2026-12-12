@@ -177,6 +177,8 @@ enum Deposit {
     Facts(IntentFacts),
     /// Facts filed under another operation than the one it allowed.
     UnderAnotherOperation(IntentFacts),
+    OtherBody,
+    OtherTarget,
     /// Nothing.
     Nothing,
 }
@@ -212,7 +214,18 @@ impl Ports<Vec<u8>> for Gates {
 
     fn engine(&mut self, _call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<Vec<u8>>> {
         match self.deposit.clone() {
-            Deposit::Facts(facts) => self.slot.put(operation(), facts).unwrap(),
+            Deposit::Facts(facts) => self
+                .slot
+                .put_bound(operation(), facts, &self.target, CANONICAL_BODY)
+                .unwrap(),
+            Deposit::OtherBody => self
+                .slot
+                .put_bound(operation(), facts(), &self.target, b"another request")
+                .unwrap(),
+            Deposit::OtherTarget => self
+                .slot
+                .put_bound(operation(), facts(), &Target::unknown(), CANONICAL_BODY)
+                .unwrap(),
             Deposit::UnderAnotherOperation(facts) => self
                 .slot
                 .put(OperationId::from_random([0x44; 16]), facts)
@@ -741,6 +754,16 @@ fn facts_that_are_missing_or_describe_another_call_write_nothing() {
     let mismatch: Check = |failure| matches!(failure, Some(IntentFailure::FactsMismatch));
     let no_facts: Check = |failure| matches!(failure, Some(IntentFailure::NoFacts));
     for (name, deposit, expected) in [
+        (
+            "different pre-authorised bytes",
+            Deposit::OtherBody,
+            mismatch,
+        ),
+        (
+            "different pre-authorised target",
+            Deposit::OtherTarget,
+            mismatch,
+        ),
         ("another tree", Deposit::Facts(another_tree), mismatch),
         ("another subject", Deposit::Facts(another_subject), mismatch),
         ("another actor", Deposit::Facts(another_actor), mismatch),

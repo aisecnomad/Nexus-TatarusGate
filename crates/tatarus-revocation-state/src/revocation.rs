@@ -691,15 +691,17 @@ impl Authority {
     /// the journal where operator kills have taken more than their reserve.
     ///
     /// An operator's gauge for known limit I8. The pool is still one pool for every tenant.
-    /// Superseded session cutoffs and cutoffs older than the longest delegation tree do not
-    /// occupy a slot. The journal file itself is not compacted, so a full file still refuses
-    /// every writer.
+    /// Replaced and expired cutoffs release per-tenant quota but still occupy
+    /// real journal rows. The reserve must survive a restart and logout churn.
     #[must_use]
     pub fn remaining_automated_pool_slots(&self) -> usize {
-        let journal = self.capacity.max_entries.saturating_sub(self.entries.len());
-        let (total, _) = self.automated_occupancy();
-        let pool = self.capacity.automated_pool_limit().saturating_sub(total);
-        journal.min(pool)
+        let written = self
+            .entries
+            .iter()
+            .filter(|entry| entry.body.payload.origin == KillOrigin::Automated)
+            .count();
+        let pool = self.capacity.automated_pool_limit().saturating_sub(written);
+        self.remaining_operator_slots().min(pool)
     }
 
     /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant
@@ -707,7 +709,7 @@ impl Authority {
     #[must_use]
     pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
         let free = self.remaining_automated_pool_slots();
-        let (_, by_tenant) = self.automated_occupancy();
+        let by_tenant = self.automated_occupancy(unix_ms().unwrap_or(0));
         let tenant_used = by_tenant.get(tenant).copied().unwrap_or(0);
         let tenant_remaining = self
             .capacity
@@ -720,36 +722,35 @@ impl Authority {
     /// shared pool or of any tenant's cap.
     #[must_use]
     pub fn automated_quota_alert(&self) -> bool {
-        let (total, by_tenant) = self.automated_occupancy();
-        let pool = self.capacity.automated_pool_limit() as u64;
+        let pool = self.capacity.automated_pool_limit();
+        let used = pool.saturating_sub(self.remaining_automated_pool_slots()) as u64;
+        let pool = pool as u64;
         let percent = AUTOMATED_QUOTA_ALERT_PERCENT;
-        if pool > 0 && (total as u64).saturating_mul(100) >= pool.saturating_mul(percent) {
+        if pool > 0 && used.saturating_mul(100) >= pool.saturating_mul(percent) {
             return true;
         }
         let cap = self.capacity.per_tenant_automated_cap as u64;
         cap > 0
-            && by_tenant
+            && self
+                .automated_occupancy(unix_ms().unwrap_or(0))
                 .values()
                 .any(|used| (*used as u64).saturating_mul(100) >= cap.saturating_mul(percent))
     }
 
     /// Automated records that still occupy quota: the effective record for its selector,
     /// and, for a session cutoff, one a live tree could still be under.
-    fn automated_occupancy(&self) -> (usize, HashMap<String, usize>) {
-        let now_ms = unix_ms().unwrap_or(0);
-        let mut total = 0usize;
+    fn automated_occupancy(&self, now_ms: u64) -> HashMap<String, usize> {
         let mut by_tenant: HashMap<String, usize> = HashMap::new();
         for (index, record) in self.entries.iter().enumerate() {
             if !self.occupies_automated_slot(index, &record.body.payload, now_ms) {
                 continue;
             }
-            total = total.saturating_add(1);
             let count = by_tenant
                 .entry(record.body.payload.selector.tenant.clone())
                 .or_insert(0);
             *count = count.saturating_add(1);
         }
-        (total, by_tenant)
+        by_tenant
     }
 
     fn occupies_automated_slot(&self, index: usize, kill: &Kill, now_ms: u64) -> bool {
@@ -776,8 +777,12 @@ impl Authority {
         match kill.origin {
             KillOrigin::Operator => Ok(()),
             KillOrigin::Automated => {
-                let (total, by_tenant) = self.automated_occupancy();
+                ensure!(
+                    self.remaining_automated_pool_slots() > 0,
+                    "automated revocation pool exhausted; remaining capacity reserved for operator kills"
+                );
                 let now_ms = unix_ms().unwrap_or(0);
+                let by_tenant = self.automated_occupancy(now_ms);
                 // A newer cutoff for a selector that already holds a slot replaces it.
                 let replaces = self
                     .revoked
@@ -790,15 +795,6 @@ impl Authority {
                     .is_some_and(|(index, record)| {
                         self.occupies_automated_slot(index, &record.body.payload, now_ms)
                     });
-                let pool_used = if replaces {
-                    total.saturating_sub(1)
-                } else {
-                    total
-                };
-                ensure!(
-                    pool_used < self.capacity.automated_pool_limit(),
-                    "automated revocation pool exhausted; remaining capacity reserved for operator kills"
-                );
                 let tenant_used = by_tenant
                     .get(&kill.selector.tenant)
                     .copied()
@@ -825,7 +821,7 @@ impl Authority {
     /// What the two caps give: automated writes never take the operator reserve, and no one
     /// tenant takes more than its cap. What they do not give is a slot for every tenant
     /// (known limit I8). The automated pool is one pool. A later session cutoff for the
-    /// same selector replaces the earlier record's slot, and a cutoff older than the
+    /// same selector replaces the earlier per-tenant slot, and a cutoff older than the
     /// longest delegation tree leaves the quota, but the journal file still keeps every
     /// signed record. The authority takes the tenant of a write from its caller.
     /// [`Self::automated_quota_alert`] is true at 80% of the pool or of a tenant cap.

@@ -213,7 +213,8 @@ def main() -> None:
                 capability_pack.record(args.capability_report, ROOT, commit, target, binary, cases,
                                        measurements=args.release_measurements)
             else:
-                print("Five external cases listed only. Release 2 capability testing remains open.")
+                print(f"{len(capability_pack.REQUIRED)} external cases listed only. "
+                      "Release 2 capability testing remains open.")
     print(binary)
 
 

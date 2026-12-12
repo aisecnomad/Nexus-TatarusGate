@@ -176,6 +176,12 @@ pub struct FederatedIdentity {
     pub tenant: Namespace,
     /// Principal identifier (user OID/sub on 3-legged; app/workload/ARN/principal on 2-legged).
     pub principal: String,
+    /// The subject as the provider wrote it (`sub`, or the ARN of an AWS STS credential):
+    /// what the provider's introspection endpoint reports for the credential's session, and
+    /// what the Token Service derives the person's handle from.
+    pub subject: String,
+    /// When the provider issued the credential (`iat`). A session started no later than this.
+    pub issued_at: UnixMillis,
     /// Optional client/agent application identifier (`azp`, `cid`, `client_id`, role name).
     pub client_id: Option<String>,
     /// Optional IdP session identifier (`sid`, mandatory for 3-legged flows).

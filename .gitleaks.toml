@@ -44,6 +44,20 @@ regexes = [
 '''^abcdef0123456789abcdef01$''',
 ]
 
+[[rules.allowlists]]
+description = "Synthetic bearer credential in the processing server's test that its stderr log omits the credential"
+condition = "AND"
+paths = ['''(^|/)crates/tatarus-extproc-server/tests/service_binary\.rs$''']
+regexTarget = "secret"
+regexes = ['''^tatarus-test-bearer-5f0c1d2e3a4b$''']
+
+[[rules.allowlists]]
+description = "Synthetic unsigned token (header alg ES256, empty payload, signature text 'sig') that the Token Service process refuses in its federated-root loopback test"
+condition = "AND"
+paths = ['''(^|/)crates/tatarus-tokend/tests/loopback\.rs$''']
+regexTarget = "secret"
+regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.e30\.c2ln$''']
+
 [[rules]]
 id = "jwt"
 

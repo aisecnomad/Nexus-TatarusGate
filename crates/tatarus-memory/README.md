@@ -6,6 +6,15 @@ domain and live taint. It resolves the exact store partition from the Registry.
 Every read checks scope and policy before accessing storage. Every scratchpad read
 commits taint before returning the spotlighted text.
 
+Implement `Enforcement::current_taint` against the live tenant and tree at
+the write decision. Bind the lookup to the verified session and treat an
+unresolved read lease, rollback or unavailable authority as unknown. An
+adapter without this method refuses curated writes and promotions. A clean
+snapshot taken before a scratchpad read cannot authorize a subsequent write.
+The guard fixes the candidate bytes before this check. The authority and
+the memory database are separate services, so a storage retry must repeat
+the guard checks. Retain the same operation ID to preserve idempotency.
+
 The initial write path inserts immutable entries and checks retries against the
 same store, partition, owner, writer, delegation and payload digest. The curated
 partition rejects tainted writes and direct team writes. Scratchpad entries expire

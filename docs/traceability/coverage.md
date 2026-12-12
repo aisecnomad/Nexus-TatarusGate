@@ -57,11 +57,11 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation` | none | 716 |
 | `registry` | library | `tatarus-registry` | none | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
-| `state-store` | library | `tatarus-state-store`, `tatarus-watch-store`, `tatarus-node-state` | none | 234 |
+| `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
 | `fast-path` | library | `tatarus-inspection` | none | 207 |
 | `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
-| `memory-guard` | library | `tatarus-memory-guard`, `tatarus-memory` | none | 161 |
+| `memory-guard` | library | `tatarus-memory`, `tatarus-memory-guard` | none | 161 |
 | `pap` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-trust`, `tatarus-registry` | none | 161 |
 | `hook-daemon` | library | `tatarus-hook-daemon` | none | 142 |
 | `egress` | library | `tatarus-core`, `tatarus-net`, `tatarus-egress` | none | 137 |
@@ -71,8 +71,8 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `sidecar` | library | `tatarus-sidecar` | none | 95 |
 | `sandbox` | library | `tatarus-sandbox-model` | none | 87 |
 | `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
-| `middleware-adapter` | library | `tatarus-middleware-adapter`, `tatarus-middleware` | none | 85 |
-| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff`, `tatarus-extproc` | none | 64 |
+| `middleware-adapter` | library | `tatarus-middleware-adapter` | none | 85 |
+| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff`, `tatarus-extproc`, `tatarus-extproc-server` | none | 64 |
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
 | `agentbom-compiler` | library | `tatarus-agentbom`, `tatarus-governance` | none | 57 |
 | `discovery-scanner` | library | `tatarus-discovery`, `tatarus-governance` | none | 38 |

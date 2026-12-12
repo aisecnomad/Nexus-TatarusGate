@@ -1,0 +1,716 @@
+//! What the processing server reads before it serves, and what it refuses.
+//!
+//! The signed state is written to files as an operator would hold it: the
+//! trust roots, the Registry envelope, the Token Service's working
+//! certificates and a platform policy bundle signed by two people. The node
+//! audit key is a seed file and its chain comes from the deployment's
+//! enrolment root. The revocation feed follows a real distribution service
+//! on loopback over mutual TLS.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::deployment::{World, domain};
+use common::{NOW, Pki, engine};
+use tatarus_canon::canonical_bytes_of;
+use tatarus_core::{KeyCustody, PodUid, SpiffeId, TrustDomain};
+use tatarus_crypto::dsse::Envelope;
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
+use tatarus_devpki::DevCa;
+use tatarus_extproc_server::feed::{FeedEvent, follow};
+use tatarus_extproc_server::files::{
+    FileError, InputPaths, Inputs, LoadError, POLICY_VERSION_FILE, REGISTRY_VERSION_FILE,
+    check_node_identity, load_node_signer, read_file, read_public_key, read_seed,
+};
+use tatarus_net::{
+    Address, Client, IdentitySource, ServerTlsPolicy, WorkloadIdentity, server_config,
+};
+use tatarus_pap::BundleLoadError;
+use tatarus_pap::bundle::engine_floor_record_path;
+use tatarus_policy::BundleVersion;
+use tatarus_registry::RegistryError;
+use tatarus_revocation::Freshness;
+use tatarus_revocation_api::{DistributionClient, serve_distribution};
+use tatarus_revocation_state::revocation::{
+    Authority, Block, Kill, Kind, Operation, Replica, Selector, unix_ms,
+};
+use tatarus_revocation_state::signing_key_from_seed;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch};
+
+const PATIENCE: Duration = Duration::from_secs(15);
+
+// ---- The signed state on disk -----------------------------------------------------
+
+/// The files of one deployment, and the directory that holds them.
+struct Disk {
+    _dir: TempDir,
+    paths: InputPaths,
+}
+
+impl Disk {
+    /// Writes the World's roots and working certificates, `registry` and
+    /// `bundle`.
+    fn new(world: &World, registry: &[u8], bundle: &Envelope) -> Self {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let disk = Self {
+            paths: InputPaths {
+                trust_roots: dir.path().join("trust-roots.json"),
+                trust_roots_sha256: sha256(&world.roots_bytes),
+                registry: dir.path().join("registry.json"),
+                working_certificates: dir.path().join("working-certificates.json"),
+                policy_bundle: dir.path().join("policy-bundle.json"),
+                state_directory: state,
+            },
+            _dir: dir,
+        };
+        fs::write(&disk.paths.trust_roots, &world.roots_bytes).unwrap();
+        fs::write(
+            &disk.paths.working_certificates,
+            serde_json::to_vec(world.token_service.published_working_certificates()).unwrap(),
+        )
+        .unwrap();
+        disk.write_registry(registry);
+        disk.write_bundle(bundle);
+        disk
+    }
+
+    fn write_registry(&self, bytes: &[u8]) {
+        fs::write(&self.paths.registry, bytes).unwrap();
+    }
+
+    fn write_bundle(&self, bundle: &Envelope) {
+        fs::write(
+            &self.paths.policy_bundle,
+            canonical_bytes_of(bundle).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn open(&self) -> Result<(Inputs, tatarus_extproc_server::files::Loaded), LoadError> {
+        Inputs::open(self.paths.clone(), domain(), NOW)
+    }
+
+    fn state_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.paths.state_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+#[test]
+fn two_valid_signatures_cannot_substitute_a_different_release_floor() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let other = tatarus_policy::RELEASE_1A_FLOOR.replace("gateway-mode-only", "different-rule");
+    let bundle = world.bundle_with_floor(&world.schema_of(&file), 1, &other);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+    assert!(matches!(disk.open(), Err(LoadError::ReleaseFloorMismatch)));
+    assert!(!disk.state_files().contains(&POLICY_VERSION_FILE.to_owned()));
+}
+
+#[test]
+fn the_signed_state_loads_from_files_and_the_guards_record_it() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&file), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+
+    let (inputs, loaded) = disk.open().unwrap();
+
+    assert_eq!(loaded.trust.registry.version(), 1);
+    assert_eq!(inputs.policy_version(), Some(BundleVersion(1)));
+    assert!(!loaded.trust.working_certificates.is_empty());
+    let floor_record = engine_floor_record_path(Path::new(POLICY_VERSION_FILE))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for name in [
+        REGISTRY_VERSION_FILE,
+        POLICY_VERSION_FILE,
+        floor_record.as_str(),
+    ] {
+        assert!(
+            disk.state_files().iter().any(|held| held == name),
+            "{name} is not in {:?}",
+            disk.state_files()
+        );
+    }
+}
+
+#[test]
+fn trust_roots_other_than_the_pinned_document_are_refused_before_any_guard_is_opened() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&file), 1);
+    let mut disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+    disk.paths.trust_roots_sha256 = sha256(b"another document");
+
+    let error = disk.open().unwrap_err();
+
+    assert!(matches!(error, LoadError::TrustRoots(_)), "{error}");
+    assert!(disk.state_files().is_empty(), "{:?}", disk.state_files());
+}
+
+#[test]
+fn roots_for_another_trust_domain_are_refused() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&file), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+
+    let error = Inputs::open(
+        disk.paths.clone(),
+        TrustDomain::parse("other.example").unwrap(),
+        NOW,
+    )
+    .unwrap_err();
+
+    assert!(matches!(error, LoadError::TrustDomain { .. }), "{error}");
+}
+
+#[test]
+fn a_bundle_proved_against_another_schema_is_refused_before_the_policy_guard_accepts_it() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let wider = world.registry_file_with_more_tools(1);
+    let (schema, wider_schema) = (world.schema_of(&file), world.schema_of(&wider));
+    assert_ne!(
+        schema.text(),
+        wider_schema.text(),
+        "the variant must change the schema"
+    );
+    let disk = Disk::new(
+        &world,
+        &world.signed_registry(&file),
+        &world.policy_bundle(&wider_schema, 1),
+    );
+
+    let error = disk.open().unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            LoadError::SchemaMismatch {
+                registry_version: 1,
+                bundle_version: 1
+            }
+        ),
+        "{error}"
+    );
+    // Had the policy guard accepted version 1 of the refused bundle, the
+    // right bundle of the same version would now be refused as a second
+    // document under one version.
+    disk.write_bundle(&world.policy_bundle(&schema, 1));
+    let (inputs, _) = disk.open().unwrap();
+    assert_eq!(inputs.policy_version(), Some(BundleVersion(1)));
+}
+
+#[test]
+fn an_older_registry_is_refused_after_a_newer_one() {
+    let world = World::new();
+    let newer = world.registry_file_at(2);
+    let bundle = world.policy_bundle(&world.schema_of(&newer), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&newer), &bundle);
+    drop(disk.open().unwrap());
+
+    disk.write_registry(&world.signed_registry(&world.registry_file_at(1)));
+    let error = disk.open().unwrap_err();
+
+    assert!(
+        matches!(error, LoadError::Registry(RegistryError::Version(_))),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_older_policy_bundle_is_refused_after_a_newer_one() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let schema = world.schema_of(&file);
+    let disk = Disk::new(
+        &world,
+        &world.signed_registry(&file),
+        &world.policy_bundle(&schema, 2),
+    );
+    drop(disk.open().unwrap());
+
+    disk.write_bundle(&world.policy_bundle(&schema, 1));
+    let error = disk.open().unwrap_err();
+
+    assert!(
+        matches!(error, LoadError::Bundle(BundleLoadError::Rollback(_))),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_empty_working_certificate_set_is_refused() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&file), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+    fs::write(&disk.paths.working_certificates, b"[]").unwrap();
+
+    let error = disk.open().unwrap_err();
+
+    assert!(matches!(error, LoadError::NoWorkingCertificates), "{error}");
+}
+
+#[test]
+fn reload_refuses_a_registry_whose_tools_need_another_schema_and_takes_one_that_does_not() {
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&file), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+    let (inputs, _) = disk.open().unwrap();
+
+    disk.write_registry(&world.signed_registry(&world.registry_file_with_more_tools(2)));
+    let error = inputs.reload_trust(NOW).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            LoadError::SchemaMismatch {
+                registry_version: 2,
+                bundle_version: 1
+            }
+        ),
+        "{error}"
+    );
+
+    disk.write_registry(&world.signed_registry(&world.registry_file_at(3)));
+    let trust = inputs.reload_trust(NOW).unwrap();
+    assert_eq!(trust.registry.version(), 3);
+}
+
+// ---- Key files ------------------------------------------------------------------------
+
+fn write_mode(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+#[test]
+fn a_seed_that_others_can_read_is_refused_and_one_only_its_owner_can_read_is_taken() {
+    let dir = TempDir::new().unwrap();
+    for mode in [0o640, 0o604, 0o660, 0o644] {
+        let path = write_mode(dir.path(), &format!("seed-{mode:o}"), &[7; 32], mode);
+        let error = read_seed(&path).unwrap_err();
+        assert!(
+            matches!(error, FileError::Exposed { .. }),
+            "{mode:o}: {error}"
+        );
+    }
+    let path = write_mode(dir.path(), "seed", &[7; 32], 0o600);
+    assert_eq!(*read_seed(&path).unwrap(), [7; 32]);
+}
+
+#[test]
+fn a_seed_with_a_second_name_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = write_mode(dir.path(), "seed", &[7; 32], 0o600);
+    fs::hard_link(&path, dir.path().join("copy")).unwrap();
+
+    let error = read_seed(&path).unwrap_err();
+
+    assert!(
+        matches!(error, FileError::Links { links: 2, .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn key_files_of_any_other_length_or_kind_are_refused() {
+    let dir = TempDir::new().unwrap();
+    for length in [0_usize, 31, 33, 64] {
+        let path = write_mode(
+            dir.path(),
+            &format!("key-{length}"),
+            &vec![7; length],
+            0o600,
+        );
+        let error = read_seed(&path).unwrap_err();
+        assert!(
+            matches!(error, FileError::KeyLength { .. }),
+            "{length}: {error}"
+        );
+        let error = read_public_key(&path).unwrap_err();
+        assert!(
+            matches!(error, LoadError::File(FileError::KeyLength { .. })),
+            "{length}: {error}"
+        );
+    }
+    let error = read_public_key(dir.path()).unwrap_err();
+    assert!(
+        matches!(error, LoadError::File(FileError::NotRegular { .. })),
+        "{error}"
+    );
+    let key = signing_key_from_seed(&[9; 32]).unwrap().public_key();
+    let path = write_mode(dir.path(), "public", key.as_bytes(), 0o644);
+    assert_eq!(read_public_key(&path).unwrap(), key);
+}
+
+#[test]
+fn a_named_pipe_at_an_input_path_is_refused_without_waiting_for_a_writer() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pipe");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &path,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    // Opening a pipe for reading waits for a writer, so a reader that opened
+    // it as a file would hang the server's start instead of refusing it.
+    let (sender, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let refused = matches!(read_file(&path, 1024), Err(FileError::NotRegular { .. }))
+            && matches!(read_seed(&path), Err(FileError::NotRegular { .. }))
+            && matches!(
+                read_public_key(&path),
+                Err(LoadError::File(FileError::NotRegular { .. }))
+            );
+        let _sent = sender.send(refused);
+    });
+
+    let refused = outcome
+        .recv_timeout(PATIENCE)
+        .expect("a read of the pipe waited for a writer");
+    assert!(refused);
+}
+
+#[test]
+fn a_file_key_is_taken_under_evaluation_custody_and_refused_under_hardware_custody() {
+    let dir = TempDir::new().unwrap();
+    let seed = [5_u8; 32];
+    let seed_path = write_mode(dir.path(), "node.key", &seed, 0o600);
+    let public = signing_key_from_seed(&seed).unwrap().public_key();
+    let write_chain = |pki: &Pki, key| {
+        let path = dir.path().join("node-chain.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&pki.chain_for(&engine(), key)).unwrap(),
+        )
+        .unwrap();
+        path
+    };
+
+    let evaluation = Pki::new(KeyCustody::Evaluation);
+    let chain = write_chain(&evaluation, public.clone());
+    let signer = load_node_signer(&seed_path, &chain, &evaluation.roots, NOW).unwrap();
+    assert_eq!(signer.subject(), &engine());
+    assert_eq!(signer.custody(), KeyCustody::Evaluation);
+
+    let hardware = Pki::new(KeyCustody::Hardware);
+    let chain = write_chain(&hardware, public);
+    let error = load_node_signer(&seed_path, &chain, &hardware.roots, NOW).unwrap_err();
+    assert!(
+        matches!(error, LoadError::FileKeyUnderHardwareCustody),
+        "{error}"
+    );
+
+    let other = SigningKey::generate(SignatureAlgorithm::Ed25519)
+        .unwrap()
+        .public_key();
+    let chain = write_chain(&evaluation, other);
+    let error = load_node_signer(&seed_path, &chain, &evaluation.roots, NOW).unwrap_err();
+    assert!(matches!(error, LoadError::Signer(_)), "{error}");
+}
+
+#[test]
+fn a_node_key_certified_for_another_workload_or_pod_than_this_one_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let seed = [6_u8; 32];
+    let seed_path = write_mode(dir.path(), "node.key", &seed, 0o600);
+    let public = signing_key_from_seed(&seed).unwrap().public_key();
+    let pki = Pki::new(KeyCustody::Evaluation);
+    let ca = DevCa::generate(&domain()).unwrap();
+    let pod = PodUid::parse("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33").unwrap();
+    let other_pod = PodUid::parse("0b6e3c52-7a41-4d8e-a1f0-2c9d5e7b8a16").unwrap();
+    let signer_for = |chain_pod: Option<&PodUid>| {
+        let path = dir.path().join("node-chain.json");
+        let chain = pki.chain_for_pod(&engine(), chain_pod, public.clone());
+        fs::write(&path, serde_json::to_vec(&chain).unwrap()).unwrap();
+        load_node_signer(&seed_path, &path, &pki.roots, NOW).unwrap()
+    };
+
+    // A chain that names no pod: the workload it names, in any pod.
+    let unpinned = signer_for(None);
+    check_node_identity(&unpinned, &workload(&ca, &engine(), None)).unwrap();
+    check_node_identity(&unpinned, &workload(&ca, &engine(), Some(&pod))).unwrap();
+    let error =
+        check_node_identity(&unpinned, &workload(&ca, &test_id("engine"), None)).unwrap_err();
+    assert!(
+        matches!(error, LoadError::NodeOfAnotherWorkload { .. }),
+        "{error}"
+    );
+
+    // A chain that names a pod: that pod, and no other or none.
+    let pinned = signer_for(Some(&pod));
+    check_node_identity(&pinned, &workload(&ca, &engine(), Some(&pod))).unwrap();
+    for presented in [None, Some(&other_pod)] {
+        let error = check_node_identity(&pinned, &workload(&ca, &engine(), presented)).unwrap_err();
+        assert!(
+            matches!(error, LoadError::NodeOfAnotherPod { .. }),
+            "{presented:?}: {error}"
+        );
+    }
+}
+
+// ---- The revocation feed ----------------------------------------------------------
+
+const CLUSTER: &str = "local";
+const ENTRY_SEED: [u8; 32] = [31; 32];
+const FRESHNESS_SEED: [u8; 32] = [32; 32];
+
+fn test_id(account: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://dev.example/ns/test/sa/{account}")).unwrap()
+}
+
+fn workload(ca: &DevCa, id: &SpiffeId, pod: Option<&PodUid>) -> WorkloadIdentity {
+    let leaf = ca
+        .issue_workload(id, pod, Duration::from_secs(3600), NOW)
+        .unwrap();
+    WorkloadIdentity::from_pem(
+        leaf.cert_chain_pem().as_bytes(),
+        leaf.private_key_pem().as_bytes(),
+        ca.bundle_pem().as_bytes(),
+    )
+    .unwrap()
+}
+
+fn identity(ca: &DevCa, id: &SpiffeId) -> Arc<IdentitySource> {
+    let clock = Arc::new(tatarus_core::ManualClock::new(NOW));
+    IdentitySource::fixed(workload(ca, id, None), clock)
+}
+
+fn replica() -> Arc<Mutex<Replica>> {
+    Arc::new(Mutex::new(
+        Replica::new(
+            CLUSTER,
+            signing_key_from_seed(&ENTRY_SEED).unwrap().public_key(),
+            signing_key_from_seed(&FRESHNESS_SEED).unwrap().public_key(),
+        )
+        .unwrap(),
+    ))
+}
+
+/// A revocation authority serving its feed on loopback to `readers`.
+struct Served {
+    _dir: TempDir,
+    authority: Arc<Mutex<Authority>>,
+    updates: watch::Sender<()>,
+    address: Address,
+    ca: DevCa,
+    _stop: oneshot::Sender<()>,
+}
+
+async fn authority(readers: &[SpiffeId]) -> Served {
+    let dir = TempDir::new().unwrap();
+    let journal = dir.path().join("kills");
+    Authority::initialize(&journal).unwrap();
+    let authority = Arc::new(Mutex::new(
+        Authority::open(
+            &journal,
+            CLUSTER,
+            signing_key_from_seed(&ENTRY_SEED).unwrap(),
+            signing_key_from_seed(&FRESHNESS_SEED).unwrap(),
+        )
+        .unwrap(),
+    ));
+    let ca = DevCa::generate(&TrustDomain::parse("dev.example").unwrap()).unwrap();
+    let tls = server_config(
+        identity(&ca, &test_id("revocation")),
+        ServerTlsPolicy {
+            allowed_trust_domains: [TrustDomain::parse("dev.example").unwrap()].into(),
+            require_pod_uid: false,
+        },
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = Address::from(listener.local_addr().unwrap());
+    let (updates, published) = watch::channel(());
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(serve_distribution(
+        listener,
+        tls,
+        authority.clone(),
+        readers.iter().cloned().collect(),
+        published,
+        async move {
+            let _stopped = stopped.await;
+        },
+    ));
+    Served {
+        _dir: dir,
+        authority,
+        updates,
+        address,
+        ca,
+        _stop: stop,
+    }
+}
+
+/// Follows `address` as the gateway into `replica`, and hands back the
+/// events.
+fn start_feed(
+    ca: &DevCa,
+    address: Address,
+    replica: &Arc<Mutex<Replica>>,
+) -> mpsc::UnboundedReceiver<FeedEvent> {
+    let client = DistributionClient::new(
+        Client::new(identity(ca, &test_id("gateway"))),
+        address,
+        test_id("revocation"),
+    );
+    let (events, received) = mpsc::unbounded_channel();
+    let replica = replica.clone();
+    tokio::spawn(async move {
+        follow(&client, &replica, |event| {
+            let _closed = events.send(event);
+        })
+        .await;
+    });
+    received
+}
+
+async fn next(events: &mut mpsc::UnboundedReceiver<FeedEvent>) -> FeedEvent {
+    tokio::time::timeout(PATIENCE, events.recv())
+        .await
+        .expect("no feed event in time")
+        .expect("the feed ended")
+}
+
+fn selector() -> Selector {
+    Selector {
+        tenant: "drill".into(),
+        kind: Kind::Transaction,
+        value: "txn-1".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_feed_makes_the_replica_fresh_and_applies_a_kill_as_it_is_committed() {
+    let served = authority(&[test_id("gateway")]).await;
+    let replica = replica();
+    let mut events = start_feed(&served.ca, served.address.clone(), &replica);
+
+    assert_eq!(
+        next(&mut events).await,
+        FeedEvent::Subscribed { sequence: 0 }
+    );
+    assert_eq!(next(&mut events).await, FeedEvent::Fresh { sequence: 0 });
+    assert_eq!(
+        replica.lock().unwrap().freshness(Instant::now()),
+        Freshness::Fresh
+    );
+    assert!(
+        replica
+            .lock()
+            .unwrap()
+            .check(&[selector()], Operation::HighImpact, Instant::now())
+            .is_ok()
+    );
+
+    served
+        .authority
+        .lock()
+        .unwrap()
+        .kill(Kill::operator(selector(), "test-operator", "drill"))
+        .unwrap();
+    served.updates.send_replace(());
+
+    assert_eq!(next(&mut events).await, FeedEvent::Fresh { sequence: 1 });
+    assert_eq!(
+        replica
+            .lock()
+            .unwrap()
+            .check(&[selector()], Operation::HighImpact, Instant::now()),
+        Err(Block::Revoked)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_that_refuses_the_gateway_voids_the_proof_it_held() {
+    let served = authority(&[test_id("someone-else")]).await;
+    let replica = replica();
+    {
+        // The replica holds a proof from before the authority turned the
+        // gateway away.
+        let heartbeat = served
+            .authority
+            .lock()
+            .unwrap()
+            .heartbeat(unix_ms().unwrap())
+            .unwrap();
+        replica
+            .lock()
+            .unwrap()
+            .apply_heartbeat(&heartbeat, unix_ms().unwrap(), Instant::now())
+            .unwrap();
+    }
+    assert_eq!(
+        replica.lock().unwrap().freshness(Instant::now()),
+        Freshness::Fresh
+    );
+    let mut events = start_feed(&served.ca, served.address.clone(), &replica);
+
+    let event = next(&mut events).await;
+    let FeedEvent::Lost { proof_held, reason } = &event else {
+        panic!("expected the feed to be lost, got {event:?}");
+    };
+    assert!(!proof_held, "{reason}");
+    assert_eq!(
+        replica.lock().unwrap().freshness(Instant::now()),
+        Freshness::Unverified
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_authority_lets_the_held_proof_age() {
+    let served = authority(&[test_id("gateway")]).await;
+    let replica = replica();
+    {
+        let heartbeat = served
+            .authority
+            .lock()
+            .unwrap()
+            .heartbeat(unix_ms().unwrap())
+            .unwrap();
+        replica
+            .lock()
+            .unwrap()
+            .apply_heartbeat(&heartbeat, unix_ms().unwrap(), Instant::now())
+            .unwrap();
+    }
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Address::from(listener.local_addr().unwrap())
+    };
+    let mut events = start_feed(&served.ca, closed, &replica);
+
+    let event = next(&mut events).await;
+    let FeedEvent::Lost { proof_held, reason } = &event else {
+        panic!("expected the feed to be lost, got {event:?}");
+    };
+    assert!(proof_held, "{reason}");
+    assert_ne!(
+        replica.lock().unwrap().freshness(Instant::now()),
+        Freshness::Unverified
+    );
+}

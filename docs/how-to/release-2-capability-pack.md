@@ -11,7 +11,7 @@ with the exact commit under test. A merge or rebuild creates a new candidate.
 - `python3 -B tools/ci/build_fips.py --regression` checks the FIPS build,
   runs ordinary workspace tests and separately executes every exact case
   under the [thirteen architecture rows](../../tools/ci/capability_matrix.py)
-  and governance. It inventories the thirteen external tests and three
+  and governance. It inventories the 34 external tests and three
   release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
@@ -28,7 +28,10 @@ Use the toolchain and pinned bindgen in the
 unprivileged user on a worker with loopback and Unix sockets, PostgreSQL
 17+ server and matching client tools including `pg_dump` and `pg_restore`,
 OpenSSL, curl and a disposable Docker daemon for the digest-pinned PostgreSQL
-replay tests. Set `TATARUS_SPIRE_ARCHIVE` to the absolute path of the Linux
+replay tests. Use Go 1.26.11 with `GOTOOLCHAIN=local` and set
+`TATARUS_ENVOY_BIN` to the absolute path of the executable pinned by
+[the stock Envoy 1.40.2 workflow](../../.github/workflows/envoy-wire-server.yml).
+Set `TATARUS_SPIRE_ARCHIVE` to the absolute path of the Linux
 amd64 musl archive pinned by the [SPIRE rehearsal](../../examples/spire-workload-api/rehearse.py).
 Configure the checksum-verified binaries in
 [`TATARUS_KUBE_FIXTURES`](reviewed-workload-admission.md) and all paths
@@ -44,16 +47,18 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
 The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
 and saves a version 2 report after all checks pass. Inspect the result against
 the manifest. Require every row from 1 through 13, the separate governance
-group and exactly thirteen external passes. Each named case must run once in
+group and exactly 34 external passes. Each named case must run once in
 the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
 an ordinary library in place of a test binary and changed executable hashes.
 
 Check memory persistence and erasure,
 discovery replay and budget, admission through the API server, watch-store
-authorisation and restore, and real recorded media conversion. The other eight
-external checks cover the five durable exchange-proof cases, native PostgreSQL
-replay, SPIRE rotation and withdrawal, and SPIRE outage and recovery. Compare
-the commit, parents, OS, kernel, target and executable hashes against the
+authorisation and restore, and real recorded media conversion. Check
+the five durable exchange-proof cases, native PostgreSQL replay, SPIRE
+rotation and withdrawal, and SPIRE outage and recovery. Require all 15 stock
+Envoy wire cases, the external processor read and outage case, grpc-go
+interoperability, three live taint checks and the token service nonce restart
+and session-loss check. Compare the commit, parents, OS, kernel, target and executable hashes against the
 approved candidate. Retain the workflow run and fixture provenance with
 the report. The report is unsigned and cannot certify an environment,
 supply an independent audit or establish a deployment result.

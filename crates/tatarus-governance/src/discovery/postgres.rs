@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tatarus_core::{Namespace, ScopeName, SpiffeId, UnixMillis};
 use tokio::time::timeout;
-use tokio_postgres::{Client, Row, Transaction};
+use tokio_postgres::{Client, GenericClient, Row, Transaction};
 
 use super::{Discovery, HOLD_LIFETIME, Hold, Mode, Response, Snapshot, VerifiedReport, fresh};
 use crate::EvidenceError;
@@ -22,9 +22,6 @@ pub const POSTGRES_PROMOTION_MIGRATION: &str =
 const DEADLINE: Duration = Duration::from_millis(250);
 // Six disjoint ten-minute windows at most three automatic holds per window.
 const MAX_ACTIVE_HOLDS: usize = 18;
-const HOLD_QUERY: &str = "SELECT identity, issued_at, expires_at
-    FROM tatarus_discovery.hold WHERE tenant = $1 AND scope = $2 AND expires_at > $3
-    ORDER BY issued_at, identity LIMIT 19";
 
 /// A configured scope refused the operation, or its durable state was unavailable.
 #[derive(Debug, thiserror::Error)]
@@ -235,7 +232,8 @@ impl PostgresLedger {
 
     /// Commits the decision and quota state together. The locked scope row
     /// serializes independent workers and prevents a simultaneous inventory
-    /// update from changing the generation used for the decision.
+    /// update from changing the generation used for the decision. The current
+    /// writer durability setting is checked and pinned through commit.
     ///
     /// # Errors
     /// Refuses an unconfigured or changed scope, stale evidence, malformed
@@ -264,43 +262,24 @@ impl PostgresLedger {
     /// Reads unexpired holds for enforcement or after an ambiguous commit.
     ///
     /// # Errors
-    /// Refuses an unavailable ledger, invalid recorded identity or clock rollback.
+    /// Refuses a read-only or asynchronous writer, an unknown scope, invalid
+    /// persisted state or clock rollback.
     pub async fn active_holds(
         &self,
         tenant: &Namespace,
         scope: &ScopeName,
         now: UnixMillis,
     ) -> Result<Vec<Hold>, LedgerError> {
-        let read = async {
-            let row = self.client.query_opt(
-                "SELECT last_seen, scanner FROM tatarus_discovery.scope WHERE tenant = $1 AND scope = $2",
-                &[&tenant.as_str(), &scope.as_str()],
-            ).await.map_err(|_| LedgerError::Unavailable)?.ok_or(EvidenceError::Scope)?;
-            let last_seen: Option<i64> = get(&row, 0)?;
-            let scanner =
-                SpiffeId::parse(&get::<String>(&row, 1)?).map_err(|_| LedgerError::Unavailable)?;
-            if last_seen.is_some_and(|time| now < UnixMillis(time)) {
-                return Err(EvidenceError::Scope.into());
-            }
-            let rows = self
-                .client
-                .query(
-                    HOLD_QUERY,
-                    &[&tenant.as_str(), &scope.as_str(), &now.as_millis()],
-                )
-                .await
-                .map_err(|_| LedgerError::Unavailable)?;
-            Ok(decode_holds(&rows, tenant, &scanner, now)?
-                .into_iter()
-                .map(|(issued, identity)| Hold {
-                    identity,
-                    expires_at: issued.plus(HOLD_LIFETIME),
-                })
-                .collect())
-        };
-        timeout(DEADLINE, read)
+        let holds = timeout(DEADLINE, read_holds(&self.client, tenant, scope, now))
             .await
-            .map_err(|_| LedgerError::Unavailable)?
+            .map_err(|_| LedgerError::Unavailable)??;
+        Ok(holds
+            .into_iter()
+            .map(|(issued, identity)| Hold {
+                identity,
+                expires_at: issued.plus(HOLD_LIFETIME),
+            })
+            .collect())
     }
 }
 
@@ -335,16 +314,12 @@ async fn write_report(
     {
         return Err(EvidenceError::Scope.into());
     }
-    let holds = tx
-        .query(HOLD_QUERY, &[&tenant, &scope, &now.as_millis()])
-        .await
-        .map_err(|_| LedgerError::Unavailable)?;
     let mut state = Discovery {
         scanner: report.scanner.clone(),
         scope: view.scope.clone(),
         last_sequence: u64::try_from(get::<i64>(&row, 4)?).map_err(|_| LedgerError::Unavailable)?,
         last_time: get::<Option<i64>>(&row, 5)?.map(UnixMillis),
-        issued: decode_holds(&holds, view.tenant, &report.scanner, now)?,
+        issued: read_holds(tx, view.tenant, view.scope, now).await?,
     };
     // Only the latest accepted scan can authorize promotion. A setup error,
     // stale mesh or wrong inventory must not inherit a prior clean result.
@@ -388,14 +363,44 @@ async fn write_report(
     })
 }
 
-fn decode_holds(
-    rows: &[Row],
+async fn read_holds(
+    db: &impl GenericClient,
     tenant: &Namespace,
-    scanner: &SpiffeId,
+    scope: &ScopeName,
     now: UnixMillis,
 ) -> Result<VecDeque<(UnixMillis, SpiffeId)>, LedgerError> {
-    if rows.len() > MAX_ACTIVE_HOLDS {
+    // A reload can change a connected writer. Pin its current commit level for
+    // this transaction, including the eventual COMMIT of a signed report. Keep
+    // scope, watermark and holds in one snapshot even when no holds exist.
+    const READ: &str = "WITH writer AS MATERIALIZED (
+        SELECT NOT pg_catalog.pg_is_in_recovery()
+           AND pg_catalog.current_setting('transaction_read_only') = 'off'
+           AND pg_catalog.set_config('synchronous_commit',
+                pg_catalog.current_setting('synchronous_commit'), true) IN ('on', 'remote_apply')
+           AS durable)
+        SELECT h.identity, h.issued_at, h.expires_at, s.scanner, s.last_seen, writer.durable
+        FROM tatarus_discovery.scope AS s CROSS JOIN writer
+        LEFT JOIN tatarus_discovery.hold AS h
+          ON h.tenant = s.tenant AND h.scope = s.scope AND h.expires_at > $3
+        WHERE s.tenant = $1 AND s.scope = $2
+        ORDER BY h.issued_at, h.identity LIMIT 19";
+    let rows = db
+        .query(READ, &[&tenant.as_str(), &scope.as_str(), &now.as_millis()])
+        .await
+        .map_err(|_| LedgerError::Unavailable)?;
+    let state = rows.first().ok_or(EvidenceError::Scope)?;
+    if !get::<bool>(state, 5)? || rows.len() > MAX_ACTIVE_HOLDS {
         return Err(LedgerError::Unavailable);
+    }
+    let scanner = SpiffeId::parse(get::<&str>(state, 3)?).map_err(|_| LedgerError::Unavailable)?;
+    if scanner.namespace().as_ref() != Some(tenant) {
+        return Err(LedgerError::Unavailable);
+    }
+    if get::<Option<i64>>(state, 4)?.is_some_and(|time| now < UnixMillis(time)) {
+        return Err(EvidenceError::Scope.into());
+    }
+    if get::<Option<&str>>(state, 0)?.is_none() {
+        return Ok(VecDeque::new());
     }
     rows.iter()
         .map(|row| {

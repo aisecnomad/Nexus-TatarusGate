@@ -18,13 +18,17 @@ class CapabilityPackTests(unittest.TestCase):
         items = [
             {
                 "reason": "compiler-artifact",
-                "target": {"kind": ["test"], "name": target},
+                "target": {
+                    "kind": ["test" if target else "lib"],
+                    "name": target or package.replace("-", "_"),
+                },
+                "profile": {"test": True},
                 "manifest_path": str(root / "crates" / package / "Cargo.toml"),
-                "executable": str(root / package / target),
+                "executable": str(root / package / (target or "lib")),
             }
             for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 13)
+        self.assertEqual(len(pack.select(items, root)), 34)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
@@ -47,6 +51,30 @@ class CapabilityPackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack.check_ignored(("wrong-crate", target[1]), "\n".join(lines))
         pack.check_ignored(("other", None), "0 tests, 0 benchmarks")
+
+    def test_ignored_library_cases_cannot_be_counted_against_a_binary(self):
+        root = Path("/test-workspace")
+        package = "tatarus-tokend"
+        library = {
+            "reason": "compiler-artifact", "profile": {"test": True},
+            "target": {"kind": ["lib"], "name": "tatarus_tokend"},
+            "manifest_path": str(root / "crates" / package / "Cargo.toml"),
+            "executable": "lib-tests",
+        }
+        binary = {
+            **library, "target": {"kind": ["bin"], "name": package},
+            "executable": "bin-tests",
+        }
+        case = "replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session: test"
+        with patch.object(pack.subprocess, "check_output", side_effect=[case, ""]):
+            pack.audit_ignored([library, binary], root, {})
+        for outputs in (["", case], [case, case], [case, "new: test"]):
+            with (
+                self.subTest(outputs=outputs),
+                patch.object(pack.subprocess, "check_output", side_effect=outputs),
+                self.assertRaises(ValueError),
+            ):
+                pack.audit_ignored([library, binary], root, {})
 
     def test_spire_requires_both_lifecycle_checks_and_the_reviewed_archive(self):
         report = dict(spire="1.16.0", archive_sha256=pack.SPIRE_DIGEST,
