@@ -1,0 +1,135 @@
+//! Per-tree call counters for the behaviour detector.
+
+use std::collections::BTreeMap;
+
+use tatarus_core::{Sha256Digest, SpiffeId, ToolName, UnixMillis};
+
+/// One call presented to the detector.
+pub struct CallRecord {
+    /// The tree (agent session) making the call.
+    pub tree_id: SpiffeId,
+    /// The tool being called.
+    pub tool_name: ToolName,
+    /// A digest of (tool_name, canonical_arguments), used for loop detection.
+    /// Two calls with the same signature are the same operation repeated.
+    pub call_signature: Sha256Digest,
+}
+
+/// The running state the detector keeps for one tree.
+///
+/// Stored outside this crate — in the state store or in a volatile cache —
+/// and handed in on each call. The detector never reads the store itself.
+#[derive(Debug, Clone)]
+pub struct TreeCounters {
+    /// Total calls made by this tree, including denied ones.
+    pub total_calls: u64,
+    /// Timestamps of recent calls, used for the sliding frequency window.
+    /// Kept sorted; entries older than the window are drained on each check.
+    pub recent_timestamps: Vec<UnixMillis>,
+    /// The name of the last tool called, and how many consecutive times.
+    pub last_tool: Option<(ToolName, u64)>,
+    /// How many times each (tool, arguments) signature has been seen.
+    /// Bounded by `max_calls_per_tree`.
+    pub call_signatures: BTreeMap<Sha256Digest, u64>,
+    /// How many calls are currently in flight (started but not completed).
+    pub in_flight: u32,
+}
+
+impl TreeCounters {
+    /// A fresh counter set for a new tree.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            total_calls: 0,
+            recent_timestamps: Vec::new(),
+            last_tool: None,
+            call_signatures: BTreeMap::new(),
+            in_flight: 0,
+        }
+    }
+
+    /// Records a call timestamp and drains entries outside the window.
+    pub(crate) fn record_call(&mut self, now: UnixMillis) {
+        self.recent_timestamps.push(now);
+    }
+
+    /// How many calls fall within the last `window_ms` milliseconds.
+    pub(crate) fn calls_in_window(&mut self, now: UnixMillis, window_ms: u64) -> u64 {
+        let cutoff = now
+            .as_millis()
+            .saturating_sub(i64::try_from(window_ms).unwrap_or(i64::MAX));
+        self.recent_timestamps.retain(|ts| ts.as_millis() >= cutoff);
+        u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Records a tool call and returns the consecutive-repetition count.
+    pub(crate) fn record_tool(&mut self, tool: &ToolName) -> u64 {
+        match &mut self.last_tool {
+            Some((last, count)) if last == tool => {
+                *count = count.saturating_add(1);
+                *count
+            }
+            other => {
+                *other = Some((tool.clone(), 1));
+                1
+            }
+        }
+    }
+
+    /// Records a call signature and returns how many times it has been seen.
+    pub(crate) fn record_call_signature(&mut self, signature: &Sha256Digest) -> u64 {
+        let count = self.call_signatures.entry(*signature).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+}
+
+impl Default for TreeCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tool(name: &str) -> ToolName {
+        ToolName::parse(name).unwrap()
+    }
+
+    fn digest(n: u8) -> Sha256Digest {
+        Sha256Digest::from_bytes([n; 32])
+    }
+
+    #[test]
+    fn sliding_window_drains_old_entries() {
+        let mut c = TreeCounters::new();
+        c.record_call(UnixMillis(1_000));
+        c.record_call(UnixMillis(5_000));
+        c.record_call(UnixMillis(9_500));
+
+        // 5-second window from t=10000: only t=5000 and t=9500 are in range.
+        assert_eq!(c.calls_in_window(UnixMillis(10_000), 5_000), 2);
+        assert_eq!(c.recent_timestamps.len(), 2);
+    }
+
+    #[test]
+    fn tool_repetition_resets_on_different_tool() {
+        let mut c = TreeCounters::new();
+        assert_eq!(c.record_tool(&tool("read")), 1);
+        assert_eq!(c.record_tool(&tool("read")), 2);
+        assert_eq!(c.record_tool(&tool("read")), 3);
+        assert_eq!(c.record_tool(&tool("write")), 1);
+        assert_eq!(c.record_tool(&tool("read")), 1);
+    }
+
+    #[test]
+    fn call_signature_counts_accumulate() {
+        let mut c = TreeCounters::new();
+        let d = digest(1);
+        assert_eq!(c.record_call_signature(&d), 1);
+        assert_eq!(c.record_call_signature(&d), 2);
+        assert_eq!(c.record_call_signature(&digest(2)), 1);
+        assert_eq!(c.record_call_signature(&d), 3);
+    }
+}
