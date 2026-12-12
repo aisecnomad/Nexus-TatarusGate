@@ -1,4 +1,9 @@
-//! Read-only Kubernetes admission for reviewed single-container workloads.
+//! Read-only Kubernetes admission for reviewed workloads and tool/shim pairs.
+
+mod sandbox;
+
+use sandbox::Release;
+pub use sandbox::SandboxRule;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -144,7 +149,7 @@ impl<H: HoldReader> HoldReader for Arc<H> {
 /// Handler for the repository's authenticated HTTP server.
 pub struct Webhook<H, C> {
     api_server: SpiffeId,
-    catalog: BTreeMap<(Namespace, String), RwLock<Rule>>,
+    catalog: BTreeMap<(Namespace, String), RwLock<Release>>,
     holds: H,
     clock: C,
 }
@@ -162,13 +167,36 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         holds: H,
         clock: C,
     ) -> Result<Self, EvidenceError> {
-        if rules.is_empty() || rules.len() > MAX_RULES {
+        Self::with_sandboxes(api_server, rules, Vec::new(), holds, clock)
+    }
+
+    /// Restore single-image releases and paired sandbox releases. A workload
+    /// has exactly one profile. Every role needs its own verified evidence.
+    ///
+    /// # Errors
+    /// Refuses an empty, duplicate, oversized or inconsistent catalog.
+    pub fn with_sandboxes(
+        api_server: SpiffeId,
+        rules: Vec<Rule>,
+        sandboxes: Vec<SandboxRule>,
+        holds: H,
+        clock: C,
+    ) -> Result<Self, EvidenceError> {
+        let count = rules.len().saturating_add(sandboxes.len());
+        if count == 0 || count > MAX_RULES {
             return Err(EvidenceError::Scope);
         }
         let mut catalog = BTreeMap::new();
-        for rule in rules {
+        for rule in rules
+            .into_iter()
+            .map(Release::from)
+            .chain(sandboxes.into_iter().map(Release::from))
+        {
             rule.verify(clock.now())?;
-            let key = (rule.namespace.clone(), rule.service_account.clone());
+            let key = (
+                rule.primary.namespace.clone(),
+                rule.primary.service_account.clone(),
+            );
             if catalog.insert(key, RwLock::new(rule)).is_some() {
                 return Err(EvidenceError::Scope);
             }
@@ -195,17 +223,45 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         expected_template: Sha256Digest,
         next: Rule,
     ) -> Result<(), LedgerError> {
+        self.promote_release(expected_version, expected_template, next.into())
+            .await
+    }
+
+    /// Promote both image attestations and their shared template in one step.
+    /// An identical retry rechecks both images and the live discovery state.
+    ///
+    /// # Errors
+    /// Refuses a change of profile or any failure of the checks in [`Self::promote`].
+    pub async fn promote_sandbox(
+        &self,
+        expected_version: u64,
+        expected_template: Sha256Digest,
+        next: SandboxRule,
+    ) -> Result<(), LedgerError> {
+        self.promote_release(expected_version, expected_template, next.into())
+            .await
+    }
+
+    async fn promote_release(
+        &self,
+        expected_version: u64,
+        expected_template: Sha256Digest,
+        release: Release,
+    ) -> Result<(), LedgerError> {
+        let next = &release.primary;
         let entry = self
             .catalog
             .get(&(next.namespace.clone(), next.service_account.clone()))
             .ok_or(EvidenceError::Scope)?;
-        next.verify(self.clock.now())?;
-        let mut current = timeout(IO_DEADLINE, entry.write())
+        release.verify(self.clock.now())?;
+        let mut installed = timeout(IO_DEADLINE, entry.write())
             .await
             .map_err(|_| LedgerError::Unavailable)?;
-        let retry = *current == next;
+        let retry = *installed == release;
+        let current = &installed.primary;
         if !retry
-            && (current.registry_version != expected_version
+            && (!installed.preserves_profile(&release)
+                || current.registry_version != expected_version
                 || current.template_digest != expected_template
                 || next.registry_version <= current.registry_version
                 || next.identity != current.identity
@@ -216,13 +272,13 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         {
             return Err(EvidenceError::Scope.into());
         }
-        let state = self.discovery_state(&next).await?;
+        let state = self.discovery_state(next).await?;
         if state.held || !state.promotions_open {
             return Err(EvidenceError::Scope.into());
         }
-        next.verify(self.clock.now())?;
+        release.verify(self.clock.now())?;
         if !retry {
-            *current = next;
+            *installed = release;
         }
         Ok(())
     }
@@ -328,10 +384,8 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         let Ok(spec) = PodSpec::deserialize(&request.object.spec) else {
             return Ok(Some("InvalidWorkload"));
         };
-        let [container] = spec.containers.as_slice() else {
-            return Ok(Some("UnsupportedPodProfile"));
-        };
-        if !spec.init_containers.is_empty()
+        if !matches!(spec.containers.len(), 1 | 2)
+            || !spec.init_containers.is_empty()
             || !spec.ephemeral_containers.is_empty()
             || spec
                 .service_account
@@ -350,15 +404,14 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         let rule = timeout(IO_DEADLINE, rule.read())
             .await
             .map_err(|_| LedgerError::Unavailable)?;
-        if request.user_info.username != rule.publisher
-            || container.image
-                != format!("{}@sha256:{}", rule.image_name, rule.image_digest.to_hex())
-            || request.object.template_digest().ok() != Some(rule.template_digest)
+        if request.user_info.username != rule.primary.publisher
+            || !rule.matches(&spec, &request.object.spec)
+            || request.object.template_digest().ok() != Some(rule.primary.template_digest)
             || rule.verify(self.clock.now()).is_err()
         {
             return Ok(Some("UnreviewedWorkload"));
         }
-        let state = self.discovery_state(&rule).await?;
+        let state = self.discovery_state(&rule.primary).await?;
         // An incomplete scan blocks promotion, never an already approved Pod.
         if state.held {
             return Ok(Some("DiscoveryHold"));
@@ -480,6 +533,8 @@ struct PodSpec {
 
 #[derive(Deserialize)]
 struct Container {
+    #[serde(default)]
+    name: String,
     image: String,
 }
 

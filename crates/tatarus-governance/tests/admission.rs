@@ -295,6 +295,9 @@ fn assert_decision((status, body): (StatusCode, Bytes), allowed: bool) {
     assert_eq!(reply.pointer("/response/allowed"), Some(&json!(allowed)));
 }
 
+#[path = "admission/sandbox.rs"]
+mod sandbox;
+
 #[tokio::test]
 async fn promotion_refuses_invalid_enrollment_and_times_out_a_stalled_reader() {
     struct Stalled;
@@ -520,10 +523,12 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     let mut previous = release_rule("delta", now, false);
     previous.discovery_generation = 1;
     let alpha = release_rule("alpha", now, false);
+    let (pilot, pilot_request) = sandbox::fixture("pilot", now);
     let webhook = Arc::new(
-        Webhook::new(
+        Webhook::with_sandboxes(
             identity("api-server"),
             vec![alpha.clone(), previous.clone()],
+            vec![pilot],
             reader.clone(),
             SystemClock,
         )
@@ -559,6 +564,21 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
             canonical_bytes_of(&request).unwrap(),
         )
     };
+
+    assert_decision(submit(pilot_request.clone()).await, true);
+    database.sql(
+        DATABASE,
+        "REVOKE SELECT ON tatarus_discovery.hold FROM tatarus_eraser",
+    );
+    assert_eq!(
+        submit(pilot_request.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    database.sql(
+        DATABASE,
+        "GRANT SELECT ON tatarus_discovery.hold TO tatarus_eraser",
+    );
+    assert_decision(submit(pilot_request).await, true);
 
     let mut next = release_for_image("delta", now, false, sha256(b"delta-v2"));
     next.registry_version = 2;
