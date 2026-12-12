@@ -126,7 +126,7 @@ func parseStrictObjectArray(v any, field string) ([]map[string]any, error) {
 	return out, nil
 }
 
-func extractNamedBackends(entries []map[string]any, field string, seen map[string]bool, backends *[]string, namespaces map[string]string) error {
+func extractNamedBackends(entries []map[string]any, field string, records map[string]backendRecord, backends *[]string, namespaces map[string]string) error {
 	for _, entry := range entries {
 		nameRaw, ok := entry["name"]
 		if !ok {
@@ -144,10 +144,10 @@ func extractNamedBackends(entries []map[string]any, field string, seen map[strin
 		if !ok || !isSafeLabel(ns) {
 			return fmt.Errorf("%w: %s entry %q has invalid namespace", ErrInvalidSnapshotSignature, field, name)
 		}
-		if seen[name] {
+		if _, present := records[name]; present {
 			return fmt.Errorf("%w: duplicate backend name %q in %s", ErrInvalidSnapshotSignature, name, field)
 		}
-		seen[name] = true
+		records[name] = backendRecord{kind: field, fields: entry}
 		*backends = append(*backends, name)
 		namespaces[name] = ns
 	}
@@ -188,6 +188,7 @@ func parseStrictRegistryPayload(raw []byte) (signedRegistryPayload, error) {
 	var out signedRegistryPayload
 	var backendEntries []map[string]any
 	var remoteEntries []map[string]any
+	var routeEntries []map[string]any
 
 	for k, v := range obj {
 		switch k {
@@ -215,7 +216,12 @@ func parseStrictRegistryPayload(raw []byte) (signedRegistryPayload, error) {
 				return signedRegistryPayload{}, fmt.Errorf("%w: generated_at must be an unsigned integer", ErrInvalidSnapshotSignature)
 			}
 			out.GeneratedAt = parsedTS
-		case "agents", "edges", "routes", "approvers", "groups", "rotas":
+		case "routes":
+			routeEntries, err = parseStrictObjectArray(v, k)
+			if err != nil {
+				return signedRegistryPayload{}, err
+			}
+		case "agents", "edges", "approvers", "groups", "rotas":
 			if _, err := parseStrictObjectArray(v, k); err != nil {
 				return signedRegistryPayload{}, err
 			}
@@ -237,15 +243,33 @@ func parseStrictRegistryPayload(raw []byte) (signedRegistryPayload, error) {
 	}
 
 	totalBackends := len(backendEntries) + len(remoteEntries)
-	seen := make(map[string]bool, totalBackends)
+	records := make(map[string]backendRecord, totalBackends)
 	backends := make([]string, 0, totalBackends)
 	namespaces := make(map[string]string, totalBackends)
-	if err := extractNamedBackends(backendEntries, "backends", seen, &backends, namespaces); err != nil {
+	if err := extractNamedBackends(backendEntries, "backends", records, &backends, namespaces); err != nil {
 		return signedRegistryPayload{}, err
 	}
-	if err := extractNamedBackends(remoteEntries, "remote_saas_mcp", seen, &backends, namespaces); err != nil {
+	if err := extractNamedBackends(remoteEntries, "remote_saas_mcp", records, &backends, namespaces); err != nil {
 		return signedRegistryPayload{}, err
 	}
+	// Match RegistryFile route ownership before attributing a signed change.
+	routes := make(map[string]map[string]any, len(routeEntries))
+	for _, route := range routeEntries {
+		id, _ := route["id"].(string)
+		backend, _ := route["backend"].(string)
+		ns, _ := route["namespace"].(string)
+		if !isSafeLabel(id) || routes[id] != nil || ns == "" || namespaces[backend] != ns {
+			return signedRegistryPayload{}, fmt.Errorf("%w: invalid signed route binding", ErrInvalidSnapshotSignature)
+		}
+		routes[id] = route
+	}
+	// Preserve every authenticated field for change detection. A backend
+	// changing kind or pins is a promotion even with the same name and owner.
+	// Ignore only bundle bookkeeping when comparing the shared configuration.
+	for _, key := range []string{"version", "generated_at", "backends", "remote_saas_mcp", "routes"} {
+		delete(obj, key)
+	}
+	out.material = registryMaterial{records: records, routes: routes, shared: obj}
 	out.Backends = backends
 	out.BackendNamespaces = namespaces
 	return out, nil

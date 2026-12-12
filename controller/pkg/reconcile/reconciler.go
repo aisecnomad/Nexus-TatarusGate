@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,6 +107,7 @@ type RegistryCheckpoint struct {
 }
 
 type signedRegistryPayload struct {
+	material          registryMaterial
 	Schema            string
 	Version           uint64
 	TrustDomain       string
@@ -238,6 +240,7 @@ type ControlPlaneReconciler struct {
 	prevRegistryDigest     string
 	requireSignedSnapshots bool
 	trustedReviewers       map[string]trustedReviewer
+	discovery              *discoveryGuard
 
 	backends    map[string]BackendStatus
 	quarantined map[string]bool
@@ -403,6 +406,9 @@ func (r *ControlPlaneReconciler) RestoreRegistryCheckpoint(cp RegistryCheckpoint
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.discovery != nil {
+		return fmt.Errorf("%w: discovery checkpoint must be pinned at construction", ErrInvalidTransition)
+	}
 	if r.registryVersion > 0 {
 		return fmt.Errorf("%w: cannot restore checkpoint after snapshots have been applied", ErrInvalidTransition)
 	}
@@ -532,8 +538,9 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	var material registryMaterial
 	if r.requireSignedSnapshots || len(snap.DSSEEnvelopeJSON) > 0 {
-		verifiedCount, err := verifyRegistrySnapshotDSSE(&snap, r.trustedReviewers)
+		verifiedCount, err := verifyRegistrySnapshotDSSE(&snap, r.trustedReviewers, &material)
 		if err != nil {
 			return err
 		}
@@ -594,6 +601,12 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 		nextBackendOwner[b] = ns
 	}
 
+	if r.discovery != nil {
+		if err := r.checkPromotionsLocked(snap.PayloadDigestHex, nextBackendOwner, material); err != nil {
+			return err
+		}
+		r.discovery.active = material
+	}
 	r.prevRegistryDigest = r.registryDigest
 	r.registryVersion = snap.Version
 	r.registryDigest = snap.PayloadDigestHex
@@ -642,6 +655,11 @@ func (r *ControlPlaneReconciler) UnquarantineBackend(backendName string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.discovery != nil && r.backends[backendName] == BackendQuarantined {
+		if err := r.checkCoverageLocked(r.registryDigest, []promotionTarget{{r.registryBackendOwner[backendName], backendName}}); err != nil {
+			return err
+		}
+	}
 	delete(r.quarantined, backendName)
 	if _, exists := r.backends[backendName]; exists {
 		r.backends[backendName] = BackendActive
@@ -731,6 +749,14 @@ func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute,
 		}
 	}
 
+	if r.discovery != nil {
+		if old, ok := r.routes[key]; ok && reflect.DeepEqual(old, *emitted) {
+			return emitted, nil
+		}
+		if err := r.checkRouteLocked(spec.BackendName, emitted.Namespace); err != nil {
+			return nil, []AdmissionViolation{{Requirement: "SUP-089", Field: "backend_name", Message: err.Error()}}
+		}
+	}
 	stored := cloneEnvoyXdsRoute(*emitted)
 	r.routes[key] = stored
 	r.revision++
@@ -1176,7 +1202,7 @@ func dssePAE(payloadType string, payload []byte) []byte {
 	return buf.Bytes()
 }
 
-func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]trustedReviewer) (int, error) {
+func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]trustedReviewer, material *registryMaterial) (int, error) {
 	if len(reviewers) < MinRegistryReviewers {
 		return 0, ErrInsufficientReviewers
 	}
@@ -1254,5 +1280,6 @@ func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]tru
 			return 0, fmt.Errorf("%w: backend namespace mapping for %q disagrees with signed DSSE payload", ErrInvalidSnapshotSignature, k)
 		}
 	}
+	*material = signed.material
 	return len(verifiedPersons), nil
 }

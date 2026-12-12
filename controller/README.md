@@ -24,6 +24,39 @@ shared contracts. The controller and Registry arrive in Phase 2.
 
 For differential replay, `InventoryFingerprint` preserves the upstream digest of an explicit null description. Existing registration and drift checks call `HashToolDefinition`, which requires a string when a description is present. Both functions refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 
+## Discovery and signed backend promotion
+
+For Phase 5 use `NewDiscoveryReconciler` with pinned reviewers, operator-owned
+coverage and a trusted `DiscoveryReader`. The older constructors remain available
+for deployments without discovery. Configure every connector scope in
+`AllBackends` for regulated namespaces. Elsewhere use `PerBackend` to list
+every scope covering each workload. Unmapped targets fail closed. This uses
+the broader SUP-089 response table while SUP-Q6 remains open.
+
+The embedding controller supplies one immutable, authenticated ledger view
+per candidate digest under the reconciliation lock. Read it from a local,
+rollback-protected feed. Invalidate the view on disconnection or a newer
+report and bound its validity by the source's freshness policy. The feed
+must project the active inventory generation, latest complete generation,
+enforcement mode, last observation and latched freeze per tenant and scope.
+Keep this feed independent of both submitters and Registry reviewers. This
+module supplies no database transport or authority to clear a freeze.
+
+After DSSE quorum and parent checks, a new or changed backend, signed route,
+xDS route or quarantine lift needs current coverage. Changes to shared
+Registry authority recheck all retained backends. Cross-namespace grants
+require both sides to pass. Removing a backend or route alone can proceed.
+A refusal preserves the previous Registry and xDS state, with no new hold or
+revocation. Retry after evidence recovers. Watch for `ErrPromotionFrozen`
+and route admission violation `SUP-089`.
+
+On restart supply the last approved checkpoint from authenticated durable
+storage at construction. The checkpoint omits signed records, so the next
+Registry version rechecks all retained backends. Keep promotions paused
+during rollback to a controller without this guard. This gate covers
+backend publication and routing. Workload admission, scanner authentication
+and operational qualification require separate integration evidence.
+
 ## Differential receipt replay
 
 `internal/receipts` verifies signed Nexus-Symbiote runtime-receipt/v1 JSONL against a trusted Ed25519 key ring. Its tests compare hashes, signatures and the odd-leaf Merkle root with a chain generated and independently verified by Nexus-Symbiote at the pinned commit. A Merkle leaf is SHA-256 of the byte `0x00` followed by the 71 ASCII bytes of the record's `receipt_hash` string (`sha256:` and 64 hex digits), as Nexus-Symbiote computes it, not of the 32 raw digest bytes. Run `go test ./internal/receipts` from this module. The Verified CI Go lane checks that executable packages in the repository do not import these differential packages. [Fixture and provenance](../tests/fixtures/contracts/symbiote-receipts/README.md)
