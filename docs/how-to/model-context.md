@@ -14,10 +14,17 @@ non-text responses before adapting them to this profile.
    turn. Construct `Block::User` only from a trusted edge capture. Use
    `External` for untrusted material and `History` for resubmitted blocks.
    A provider role cannot attest to input method. Keep policy, identity
-   and block provenance outside the agent.
+   and block provenance outside the agent. A history block retains Zone 2
+   only if its exact bytes match a prior trusted capture and its origin
+   still permits that zone. Case or indentation changes lower the shared
+   origin to Zone 3 before any duplicate is rendered. Once the bounded
+   digest set is full, new captures cannot confer trust on later history.
 3. Call `Context::send` with the complete blocks and current scanner.
-   It screens each block and their concatenation, adds the spotlight
-   instruction, then commits input taint and classes even on a refusal.
+   It screens the original blocks and their concatenation. Spotlighting
+   removes marker shapes separately in each block. The adapter also
+   checks each resulting data block and their concatenation in order,
+   using the least trusted zone for combined text. A finding from any
+   check persists in the tree's taint and classes even on a refusal.
    It checks the current class matrix under the tree lock. The Engine
    callback must independently check the actor, destination, policy
    version, resource, compartment and any required audit. Return
