@@ -40,6 +40,7 @@ pub mod record;
 pub mod server;
 pub mod statement;
 pub mod store;
+mod union;
 pub mod wire;
 
 pub use access::WalAccess;
@@ -53,3 +54,4 @@ pub use record::{NodeSigner, RecordError, SignerError, VerifiedRecord, WalRecord
 pub use server::{ReplicaConfig, serve};
 pub use statement::{Statement, StatementKind};
 pub use store::{StoreError, StoredRecord, WalStore};
+pub use union::{ReplicaUnion, UnionError, UnionReader};
