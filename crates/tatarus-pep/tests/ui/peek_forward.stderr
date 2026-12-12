@@ -1,0 +1,10 @@
+error[E0599]: no method named `payload` found for reference `&tatarus_pep::Forward<String>` in the current scope
+ --> tests/ui/peek_forward.rs:4:10
+  |
+4 |     seen.payload()
+  |          ^^^^^^^ private field, not a method
+  |
+help: there is a method `payload_digest` with a similar name
+  |
+4 |     seen.payload_digest()
+  |                 +++++++

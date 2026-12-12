@@ -260,7 +260,7 @@ impl WorkloadApi {
                 };
             }
             let count = length.saturating_sub(output.len()).min(self.pending.len());
-            output.extend_from_slice(&self.pending.split_to(count));
+            let _wiped = copy_and_wipe(self.pending.split_to(count), output);
         }
         Ok(())
     }
@@ -272,6 +272,18 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Copies `chunk` into `output` and, when this task uniquely owns the frame,
+/// wipes the source buffer. Returns the wiped bytes so a test can see them.
+/// A shared `Bytes` cannot be wiped and returns `None`; the key then lives in
+/// `output` until that buffer is dropped (`TG-AUD-099`).
+fn copy_and_wipe(chunk: Bytes, output: &mut Vec<u8>) -> Option<Vec<u8>> {
+    output.extend_from_slice(&chunk);
+    chunk.try_into_mut().ok().map(|mut unique| {
+        unique.as_mut().zeroize();
+        unique.to_vec()
+    })
 }
 
 fn grpc_content_type(headers: &HeaderMap) -> bool {
@@ -292,7 +304,7 @@ fn grpc_end(headers: &HeaderMap) -> WorkloadApiError {
 // Fields and tags are from the SPIFFE Workload API X.509 profile. The local
 // identity uses its own entry's bundle. Federation requires a domain-scoped
 // trust policy, so these fields cannot introduce more trust anchors.
-#[derive(Clone, PartialEq, Message)]
+#[derive(PartialEq, Message)]
 #[prost(skip_debug)]
 struct Snapshot {
     #[prost(message, repeated, tag = "1")]
@@ -322,7 +334,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(PartialEq, Message)]
 #[prost(skip_debug)]
 struct Svid {
     #[prost(string, tag = "1")]
@@ -338,5 +350,29 @@ struct Svid {
 impl Drop for Svid {
     fn drop(&mut self) {
         self.key.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_unique_workload_frame_is_zeroised_after_the_copy() {
+        let mut output = Vec::new();
+        let wiped = copy_and_wipe(Bytes::from(vec![0x11, 0x22, 0x33]), &mut output)
+            .expect("a frame this task owns can be wiped");
+        assert_eq!(output, vec![0x11, 0x22, 0x33]);
+        assert_eq!(wiped, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn a_shared_workload_frame_cannot_be_wiped() {
+        let chunk = Bytes::from(vec![0x11, 0x22]);
+        let retained = chunk.clone();
+        let mut output = Vec::new();
+        assert!(copy_and_wipe(chunk, &mut output).is_none());
+        assert_eq!(output, vec![0x11, 0x22]);
+        assert_eq!(&retained[..], &[0x11, 0x22]);
     }
 }

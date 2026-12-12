@@ -1,0 +1,47 @@
+{
+  "served": [
+    {
+      "name": "lookup"
+    },
+    {
+      "name": "status",
+      "title": "Service status"
+    },
+    {
+      "name": "version",
+      "inputSchema": {
+        "type": "object"
+      },
+      "_meta": {
+        "sample": true
+      }
+    }
+  ],
+  "tool_pin_candidate": {
+    "workload_spiffe_id": "spiffe://eval.example/ns/tenant-a/sa/summary-service",
+    "image_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "tools": [
+      {
+        "name": "lookup",
+        "pin": {
+          "scheme": "rfc8785-jcs-v2",
+          "digest": "73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+        }
+      },
+      {
+        "name": "status",
+        "pin": {
+          "scheme": "rfc8785-jcs-v2",
+          "digest": "445a06ba6df566e862274e8a271552d6733696090f8db8e0a5f42aaaed60de00"
+        }
+      },
+      {
+        "name": "version",
+        "pin": {
+          "scheme": "rfc8785-jcs-v2",
+          "digest": "461f72ef5cd511be14abb09a74b5498f253ceb304234ffc5792913fefbc5d6f5"
+        }
+      }
+    ]
+  }
+}

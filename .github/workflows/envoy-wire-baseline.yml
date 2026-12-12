@@ -56,6 +56,9 @@ jobs:
           go mod tidy -diff
           go mod verify
           go vet -buildvcs=false -mod=readonly ./...
+          # Load the rendered template in the pinned binary before the rehearsal.
+          # A field Envoy rejects fails here even when a substring check passes.
+          ENVOY_BINARY="$RUNNER_TEMP/envoy-linux-amd64" go test -count=1 -timeout 180s -mod=readonly .
           go run -buildvcs=false -race -mod=readonly . "$RUNNER_TEMP/envoy-linux-amd64" \
             | tee "$RUNNER_TEMP/envoy-wire-baseline.json"
       - name: Retain the wire evidence

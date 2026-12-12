@@ -287,6 +287,7 @@ impl Ports<EngineAllowed> for Slice<'_> {
     ) -> Port<EngineReply<EngineAllowed>> {
         let tag = EchoedTag::from_wire(admitted.tag().wire());
         let malformed = self.malformed_advisor;
+        self.engine.set_advisor(self.consult_advisor);
         let (outcome, reply) = {
             let request = request(
                 self.schema,
