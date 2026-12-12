@@ -231,6 +231,7 @@ Target Core vs. Enterprise packaging across the roadmap (see [Current Implementa
 | [Policy Guide](docs/policy-guide.md) | Writing Cedar policies, action classes, the platform floor |
 | [Deployment Guide](docs/deployment.md) | Topologies, operations, availability, disaster recovery |
 | [Roadmap](docs/roadmap.md) | Phased delivery plan, release gates, timelines |
+| [Benchmarks](docs/benchmarks.md) | Proposed agent-security benchmarks for the release gate: pinned sources, harness, metrics and pass rules |
 | [Phase 0](docs/phase-0.md) · [Phase 1](docs/phase-1.md) · [Phase 2](docs/phase-2.md) | Ground-truth per-phase implementation status, local drills, and open exit gates |
 | [Traceability & Coverage](docs/traceability/README.md) | 3,889-requirement register, component coverage map, and test-backed evidence |
 | [ADRs](docs/adr/README.md) · [Kernel Status & Known Limits](docs/kernel/status.md) | Architecture decision records, workspace status, measurements, and open limits |

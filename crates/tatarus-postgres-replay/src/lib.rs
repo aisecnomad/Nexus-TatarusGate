@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tatarus_core::limits::deadline::POSTGRES;
-use tatarus_core::{Jti, SpiffeId, UnixMillis};
+use tatarus_core::{Jti, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_exchange_proof::{AsyncReplayStore, ReplayError};
 use tatarus_net::{ExpectedServer, IdentitySource, PeerIdentity, WorkloadIdentity, client_config};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -17,11 +17,16 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Statement, config::SslMode};
 
 const CONSUME: &str = "SELECT CASE WHEN current_setting('synchronous_standby_names') <> ''
     AND current_setting('synchronous_commit') = 'remote_apply'
     THEN tatarus_proof.consume($1::text, $2::text::uuid, $3::bigint) END";
+
+const FEDERATED: &str = "SELECT tatarus_proof.consume_federated($1::bytea, $2::bigint)";
+const FEDERATED_WRITER: &str = "SELECT has_function_privilege(
+    current_user, 'tatarus_proof.consume_federated(bytea,bigint)', 'EXECUTE')";
 
 /// The session's server-side `statement_timeout`. It is only a backstop for a
 /// stuck statement (a lock wait, say) and must stay well above the client
@@ -72,6 +77,7 @@ const WRITER: &str = "SELECT ssl AND version = 'TLSv1.3' AND client_dn IS NOT NU
 pub struct PostgresReplay {
     session: Mutex<Option<Session>>,
     statement: Statement,
+    federated: Option<Statement>,
     source: Arc<IdentitySource>,
     identity: Arc<WorkloadIdentity>,
     peer: PeerIdentity,
@@ -117,9 +123,7 @@ impl Session {
     async fn admit(
         &mut self,
         statement: &Statement,
-        actor: &SpiffeId,
-        nonce: &Jti,
-        expires_at: UnixMillis,
+        values: &[&(dyn ToSql + Sync)],
     ) -> Result<bool, ReplayError> {
         // The session is idle, so no earlier notice can still be in flight.
         self.notice.store(false, Ordering::SeqCst);
@@ -129,10 +133,7 @@ impl Session {
             .await
             .map_err(|_| ReplayError::Unavailable)?;
         let accepted: bool = txn
-            .query_one(
-                statement,
-                &[&actor.as_str(), &nonce.as_str(), &expires_at.as_millis()],
-            )
+            .query_one(statement, values)
             .await
             .and_then(|row| row.try_get(0))
             .map_err(|_| ReplayError::Unavailable)?;
@@ -213,6 +214,7 @@ impl PostgresReplay {
             let store = Self {
                 session: Mutex::new(Some(session)),
                 statement,
+                federated: None,
                 source,
                 identity,
                 peer,
@@ -283,6 +285,77 @@ impl AsyncReplayStore for PostgresReplay {
         nonce: &Jti,
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
+        self.reserve(
+            &self.statement,
+            &[&actor.as_str(), &nonce.as_str(), &expires_at.as_millis()],
+            expires_at,
+        )
+        .await
+    }
+}
+
+impl PostgresReplay {
+    /// Require the additional migration and writer grant before serving
+    /// signed federation routes. Proof-only installations remain compatible.
+    ///
+    /// # Errors
+    /// Fails closed on missing privileges, unavailable storage or timeout.
+    pub async fn with_federation(mut self) -> Result<Self, ReplayError> {
+        let prepare = async {
+            let session = self
+                .session
+                .get_mut()
+                .as_ref()
+                .ok_or(ReplayError::Unavailable)?;
+            let allowed: bool = session
+                .client
+                .query_one(FEDERATED_WRITER, &[])
+                .await
+                .and_then(|row| row.try_get(0))
+                .map_err(|_| ReplayError::Unavailable)?;
+            if !allowed {
+                return Err(ReplayError::Unavailable);
+            }
+            session
+                .client
+                .prepare(FEDERATED)
+                .await
+                .map_err(|_| ReplayError::Unavailable)
+        };
+        self.federated = Some(
+            timeout(POSTGRES, prepare)
+                .await
+                .map_err(|_| ReplayError::Unavailable)??,
+        );
+        self.valid_session()?;
+        Ok(self)
+    }
+
+    /// Spend a verified provider token's replay key through its full expiry.
+    ///
+    /// # Errors
+    /// A duplicate is [`ReplayError::AlreadyUsed`]. Missing configuration,
+    /// expiry or uncertain commit is [`ReplayError::Unavailable`].
+    pub async fn consume_federated(
+        &self,
+        key: &Sha256Digest,
+        expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        let statement = self.federated.as_ref().ok_or(ReplayError::Unavailable)?;
+        self.reserve(
+            statement,
+            &[&key.as_bytes().as_slice(), &expires_at.as_millis()],
+            expires_at,
+        )
+        .await
+    }
+
+    async fn reserve(
+        &self,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+        expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
         let started = Instant::now();
         let admission = async {
             let mut slot = self.session.lock().await;
@@ -294,9 +367,7 @@ impl AsyncReplayStore for PostgresReplay {
             // timeout or ambiguous commit drops the driver and retires the
             // connection. A cancelled waiter has never taken the session.
             let mut session = slot.take().ok_or(ReplayError::Unavailable)?;
-            let accepted = session
-                .admit(&self.statement, actor, nonce, expires_at)
-                .await?;
+            let accepted = session.admit(statement, values).await?;
             let after = self.valid_session()?;
             // The timeout below polls this future before its timer, so a
             // COMMIT result that was queued while the task stalled would win.
@@ -411,7 +482,7 @@ mod tests {
         let actor = SpiffeId::parse("spiffe://replay.test/ns/finance/sa/agent").unwrap();
         let nonce = Jti::parse("04269bf0-f985-4ee3-9c77-1c031bcde669").unwrap();
         session
-            .admit(&statement, &actor, &nonce, UnixMillis::from_secs(60))
+            .admit(&statement, &[&actor.as_str(), &nonce.as_str(), &60_000_i64])
             .await
     }
 

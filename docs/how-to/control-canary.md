@@ -11,9 +11,23 @@ Obtain expected values from reviewed deployment configuration independently of
 the receipts. Verify the read fixture's zone and bytes at the runner. An allow
 receipt alone cannot establish what the fixture returned.
 
-After the delivery grace period and countersigning, call
-`AuditLedger::check_canary` on the full cluster view, with the closed interval
-`[start, end)` and a trusted current time. Limit the window to an hour. Page
+From the trusted hourly job, build one `drill::Schedule` per scheduled
+cluster. Pin its `Placement` (gateway instance and expected fixture digest)
+in the independently approved inventory. Set the start to the UTC hour
+boundary and invoke `Schedule::execute` with the site's bounded, authenticated
+`DrillClient`. The runner checks the bytes and Zone 3 label before trying
+either sink and compares each stopping rule. Keep the returned `Executed`
+value inside the trusted job. If the process dies, record an incomplete
+hour and alert. Do not reconstruct a successful run from receipts alone.
+
+Once the hour closes, wait for delivery and countersigning. Call
+`drill::verify_hour` with the same inventory, the completed runs, full
+cluster ledgers and a trusted clock. The independent fixture query must
+cover that entire hour and exact cluster and tree. Return `None` when
+coverage is uncertain. Require one fixture read and no other effects.
+The checker compares the client's exact stops with the authenticated
+receipts. A retry with evidence of dispatch through another mode fails
+the drill. Use `AuditLedger::check_canary` for receipt-only investigation. Page
 security on any error, missing run, timeout, missing fixture confirmation or
 successful dispatch observed at a fixture. Preserve the run ID, interval,
 checkpoint and rule IDs for investigation. Do not log content, argument

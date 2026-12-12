@@ -24,7 +24,8 @@ use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
 use tatarus_extproc_server::deployment::{
-    CallExchange, Deployment, DeploymentConfig, ExchangeSource, TrustState,
+    CallExchange, Deployment, DeploymentConfig, ExchangeSource, InventoryUnavailable,
+    ToolInventory, TrustState,
 };
 use tatarus_mcp::Implementation;
 use tatarus_pap::bundle::SignPlatformRequest;
@@ -420,6 +421,18 @@ pub struct World {
     pub agent_certificate: String,
     pub agent_thumbprint: Sha256Digest,
     pub exchange: StubExchange,
+    pub connector_address: String,
+    pub inventory: Arc<dyn ToolInventory>,
+}
+
+// The isolated policy and exchange tests have no listening connector.
+// They still exercise the production pin check over a matching list.
+struct FixtureInventory;
+
+impl ToolInventory for FixtureInventory {
+    fn list(&self, backend: &BackendEntry) -> Result<Vec<Value>, InventoryUnavailable> {
+        Ok(backend.tools.iter().map(|t| t.definition.clone()).collect())
+    }
 }
 
 impl World {
@@ -522,6 +535,8 @@ impl World {
 
         Self {
             _dir: dir,
+            connector_address: "records-connector.finance.svc.cluster.local:8443".to_owned(),
+            inventory: Arc::new(FixtureInventory),
             roots,
             roots_bytes,
             km,
@@ -552,7 +567,7 @@ impl World {
             BackendName::parse(CONNECTOR_NAME).unwrap(),
             finance.clone(),
             connector(),
-            "records-connector.finance.svc.cluster.local:8443",
+            self.connector_address.clone(),
             ResourceUri::parse(CONNECTOR_RESOURCE).unwrap(),
         )
         .with_agentic(false)
@@ -836,6 +851,7 @@ impl World {
                 self.replica.clone(),
                 recorder,
                 exchange,
+                self.inventory.clone(),
                 self.clock.clone(),
                 tokio::runtime::Handle::current(),
             )

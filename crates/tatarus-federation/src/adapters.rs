@@ -677,6 +677,7 @@ impl EntraAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -838,6 +839,7 @@ impl OktaAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -1051,6 +1053,7 @@ impl KeycloakAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -1209,6 +1212,7 @@ impl AwsStsAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -1354,6 +1358,7 @@ impl GcpStsAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
