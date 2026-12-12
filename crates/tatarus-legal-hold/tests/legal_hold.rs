@@ -222,6 +222,8 @@ fn obs_111_placing_and_lifting_each_leave_a_receipt() {
     let encoded = std::str::from_utf8(lifted.canonical_bytes()).unwrap();
     assert!(encoded.contains(officer().as_str()));
     assert!(encoded.contains(tenant().as_str()));
+    assert!(encoded.contains(r#""endorsed_at":"2026-01-01T00:00:01.000Z""#));
+    assert!(encoded.contains(r#""at":"2026-01-01T00:00:02.000Z""#));
     assert_eq!(placed.targets(), lifted.targets());
     assert_ne!(placed.digest(), lifted.digest());
     assert_ne!(placed.canonical_bytes(), lifted.canonical_bytes());
@@ -650,4 +652,52 @@ fn both_people_must_still_be_eligible_when_the_second_vote_arrives() {
     );
     assert!(reg.is_tree_held(&tree(5)));
     assert!(reg.get(id).unwrap().lifted().is_none());
+}
+
+#[test]
+fn two_spellings_of_one_person_cannot_lift_a_hold() {
+    let alias = Actor::Person(PersonId::parse("person:LEGAL-7F3A9C").unwrap());
+    let roster = ActorAllowList::new(tenant(), [officer(), alias.clone(), reviewer()]);
+    let mut reg = LegalHoldRegister::new(tenant(), Box::new(roster));
+    let spec = HoldSpec::new(
+        [HoldTarget::Subject(user(1)), HoldTarget::Tree(tree(5))],
+        "case",
+    )
+    .unwrap();
+    let (id, _) = reg.place(spec, &officer(), T0).unwrap();
+    reg.endorse_lift(id, &officer(), T0).unwrap();
+    assert_eq!(
+        reg.lift(id, &alias, T0),
+        Err(LegalHoldError::NotAuthorised {
+            action: HoldAction::Lift
+        })
+    );
+    assert!(reg.is_held(&user(1)));
+    assert!(reg.is_tree_held(&tree(5)));
+    reg.lift(id, &reviewer(), T0).unwrap();
+    assert!(!reg.is_held(&user(1)));
+    assert!(!reg.is_tree_held(&tree(5)));
+}
+
+#[test]
+fn replacing_the_roster_preserves_holds_but_discards_outstanding_votes() {
+    let mut reg = register();
+    let spec = HoldSpec::new(
+        [HoldTarget::Subject(user(1)), HoldTarget::Tree(tree(5))],
+        "case",
+    )
+    .unwrap();
+    let (id, _) = reg.place(spec, &officer(), T0).unwrap();
+    reg.endorse_lift(id, &officer(), T0).unwrap();
+    reg.replace_authority(Box::new(ActorAllowList::new(
+        tenant(),
+        [reviewer(), officer()],
+    )));
+    assert!(reg.lift(id, &reviewer(), T0).is_err());
+    assert!(reg.is_held(&user(1)));
+    assert!(reg.is_tree_held(&tree(5)));
+    reg.endorse_lift(id, &officer(), T0).unwrap();
+    reg.lift(id, &reviewer(), T0).unwrap();
+    assert!(!reg.is_held(&user(1)));
+    assert!(!reg.is_tree_held(&tree(5)));
 }

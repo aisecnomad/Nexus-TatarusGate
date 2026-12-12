@@ -4,7 +4,7 @@
 |---|---|
 | Trigger | A hold is requested for a data subject or a delegation tree, or an existing hold is to be lifted (`OBS-110`) |
 | Owner | Tenant compliance reviewers. One may place a hold and two distinct people must approve a lift (`OBS-Q16`) |
-| Target | The hold is in force before the next retention run, and its receipt is durable before the hold exists |
+| Target | Pause deletion on intake and make the receipt durable before publishing the register change |
 | What stops while it runs | Deletion for the subjects and trees the hold names: retention keeps their receipts, approvals and assertions past 400 days and their request logs past 30, and an erasure request for a held subject is suspended. Nothing else changes; the held subjects' calls keep running |
 
 `tatarus-legal-hold` is an in-memory model for one tenant. It returns a
@@ -17,8 +17,12 @@ identity, tenant or timestamp from the request body.
 
 Use `HoldAuthority` with a current compliance directory. When no directory
 is available, use `DenyAll`. A static `ActorAllowList` represents one tenant
-roster. Preserve active cases and discard pending votes on restart or
-replacement of the roster. A workload cannot vote.
+roster. Serialize updates with the review path and call
+`LegalHoldRegister::replace_authority` on every roster change. This
+discards pending votes and preserves all active cases. Discard pending
+votes on restart too. A workload cannot vote. Person IDs differing only
+in ASCII case count as one person for the quorum. Directory membership
+still requires the exact enrolled ID.
 
 ## Steps
 
@@ -49,8 +53,10 @@ replacement of the roster. A workload cannot vote.
 1. Match the original tenant, case and targets. Require two distinct
    enrolled reviewers in each applicable store. In the register, one calls
    `endorse_lift` and the other confirms with `lift` within five minutes.
-   The original placement never counts as endorsement. A repeated vote
-   cannot extend the window. The register rechecks both people on release.
+   The original placement never counts as endorsement. Repeating a live
+   vote cannot extend the window. After expiry, require a fresh human
+   decision. Do not replay a delayed request automatically. The register
+   has no request ID and rechecks both people on release.
    A pending vote leaves the case active.
 2. Verify the durable lift receipts against the current case inventories.
    Keep deletion paused for unresolved cases. Confirm all overlapping

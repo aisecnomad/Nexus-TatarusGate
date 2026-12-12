@@ -150,8 +150,17 @@ impl LegalHoldRegister {
         Ok(())
     }
 
+    /// Install the current tenant directory and discard votes from the
+    /// previous roster. Keep active holds and both lookup indexes intact.
+    /// Serialize roster changes with this call, including for a live directory.
+    pub fn replace_authority(&mut self, authority: Box<dyn HoldAuthority>) {
+        self.pending.clear();
+        self.authority = authority;
+    }
+
     /// Record a first vote from an authenticated reviewer. This does not
-    /// change retention. Retrying the same vote cannot extend its lifetime.
+    /// change retention. Repeating a live vote cannot extend its lifetime.
+    /// Once it expires, require a fresh decision before calling again.
     /// Discard pending votes on restart or replacement of the roster.
     ///
     /// # Errors
@@ -212,7 +221,15 @@ impl LegalHoldRegister {
             .get(&hold_id)
             .ok_or(LegalHoldError::Unknown(hold_id))?;
         let first = self.pending.get(&hold_id).ok_or(DENY_LIFT)?;
-        if &first.by == actor || now < first.at || now.since(first.at) >= REVIEW_WINDOW {
+        // Count people as in the trust and approval quorums. Directory
+        // membership remains an exact lookup on each authenticated identity.
+        let (Actor::Person(a), Actor::Person(b)) = (&first.by, actor) else {
+            return Err(DENY_LIFT);
+        };
+        if a.as_str().eq_ignore_ascii_case(b.as_str())
+            || now < first.at
+            || now.since(first.at) >= REVIEW_WINDOW
+        {
             return Err(DENY_LIFT);
         }
         self.check_review(hold_id, &first.by, now)?;
