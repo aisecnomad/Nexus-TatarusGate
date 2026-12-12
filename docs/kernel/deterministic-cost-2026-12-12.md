@@ -77,7 +77,7 @@ python3 tests/check_contracts.py
 wc -lc tests/fixtures/contracts/reference-receipts/reference-receipts.jsonl
 ```
 
-The [Phase 2 cost model](../phase-2.md#3-deterministic-path-unit-costs--measurement-methodology)
+The [Phase 2 cost model](../phase-2.md#3-deterministic-path-unit-costs--measurement-methodology-rmp-067)
 still requires the reference workload. For each call class, record total CPU
 per million completed calls, network bytes and RPCs per dependency, persisted
 evidence and database bytes before and after replication, and all failures.
