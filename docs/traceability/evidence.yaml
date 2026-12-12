@@ -5625,13 +5625,15 @@ evidence:
   tests:
   - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
   - tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering
+  - tatarus-wal::suite::e2e::replica_union_rejects_lost_or_rewritten_prefixes_even_when_the_quorum_is_unchanged
+  - tatarus-audit-ledger::reconciliation::signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool
+  - tatarus-audit-ledger::reconciliation::a_mint_without_a_pod_requires_a_receipt_from_the_same_certified_key
   shows: 'Receipts written to `AuditLedger` are verifiable in-chain and covered by node-signed and Key-Manager-countersigned
     RFC 6962 Merkle checkpoints with verified inclusion and consistency proofs.
 
-    '
-  not_shown: 'Standalone network Audit Ledger daemon and PostgreSQL/object-store persistence.
-
-    '
+    A pinned, signed checkpoint detects replica loss or rewritten history. Receipt reconciliation checks writer instance, backend, tool and pin.'
+  not_shown: |
+    Independent monotonic checkpoint retention, network Audit Ledger operation and production scheduling.
 - requirement: RMP-037
   covers: partial
   tests:

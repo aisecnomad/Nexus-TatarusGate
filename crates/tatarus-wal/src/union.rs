@@ -6,6 +6,10 @@
 //! Appends beyond it are left for the next scan. This is not a distributed
 //! snapshot or a proof that a compromised replica reported its whole log.
 
+mod checkpoint;
+use checkpoint::Prefix;
+pub use checkpoint::ReplicaCheckpoint;
+
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -35,6 +39,12 @@ pub enum UnionError {
     /// Positions, the cursor, writer attribution or an envelope were inconsistent.
     #[error("inconsistent Receipt WAL page from {0}")]
     Inconsistent(SpiffeId),
+    /// The checkpoint document, signing authority or replica membership is invalid.
+    #[error("invalid Receipt WAL audit checkpoint")]
+    Checkpoint,
+    /// A previously witnessed log prefix was truncated or rewritten.
+    #[error("Receipt WAL history changed at {0}")]
+    History(SpiffeId),
     /// The budget covers all copies, before deduplication.
     #[error("Receipt WAL scan exceeds its record budget")]
     Limit,
@@ -47,6 +57,7 @@ pub enum UnionError {
 /// Inspect recovery and conflict counters as well as the findings.
 #[derive(Debug)]
 pub struct ReplicaUnion {
+    prefixes: BTreeMap<SpiffeId, Prefix>,
     /// Authenticated per-replica head positions and health counters.
     heads: BTreeMap<SpiffeId, HealthReport>,
     /// Distinct statements whose signatures, chains and writer grants passed.
@@ -127,6 +138,34 @@ impl<'a> UnionReader<'a> {
         as_of: UnixMillis,
         deadline: Instant,
     ) -> Result<ReplicaUnion, UnionError> {
+        self.scan(transport, as_of, deadline, None).await
+    }
+
+    /// Read every replica and require each prefix witnessed by the signed
+    /// checkpoint to be unchanged. New appends are permitted. On failure,
+    /// retain the previous checkpoint and retry only after investigation.
+    ///
+    /// # Errors
+    /// In addition to [`Self::read`] errors, refuses membership changes and
+    /// a truncation or rewrite on any one replica.
+    pub async fn read_after(
+        &self,
+        transport: &MtlsTransport,
+        as_of: UnixMillis,
+        deadline: Instant,
+        checkpoint: &ReplicaCheckpoint,
+    ) -> Result<ReplicaUnion, UnionError> {
+        self.scan(transport, as_of, deadline, Some(checkpoint))
+            .await
+    }
+
+    async fn scan(
+        &self,
+        transport: &MtlsTransport,
+        as_of: UnixMillis,
+        deadline: Instant,
+        checkpoint: Option<&ReplicaCheckpoint>,
+    ) -> Result<ReplicaUnion, UnionError> {
         let mut heads = BTreeMap::new();
         let mut remaining = self.max_copies;
         for replica in self.replication.replicas() {
@@ -144,6 +183,10 @@ impl<'a> UnionReader<'a> {
             heads.insert(replica.identity.clone(), head);
         }
 
+        if checkpoint.is_some_and(|c| !c.0.keys().eq(heads.keys())) {
+            return Err(UnionError::Checkpoint);
+        }
+        let mut prefixes = BTreeMap::new();
         let mut verified: BTreeMap<Sha256Digest, VerifiedRecord> = BTreeMap::new();
         let mut invalid = BTreeMap::new();
         for replica in self.replication.replicas() {
@@ -152,6 +195,12 @@ impl<'a> UnionReader<'a> {
                 .get(&replica.identity)
                 .ok_or_else(inconsistent)?
                 .last_position;
+            let prior = checkpoint.and_then(|c| c.0.get(&replica.identity));
+            if prior.is_some_and(|p| p.position > head) {
+                return Err(UnionError::History(replica.identity.clone()));
+            }
+            let mut prefix = Prefix::new(&replica.identity);
+            prefix.check(prior, &replica.identity)?;
             let mut after = 0;
             while after < head {
                 check_time(deadline)?;
@@ -170,6 +219,8 @@ impl<'a> UnionReader<'a> {
                 }
                 for wire in page.records {
                     check_time(deadline)?;
+                    prefix.extend(&wire)?;
+                    prefix.check(prior, &replica.identity)?;
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;
                     let chain = record.chain().ok_or_else(inconsistent)?;
                     match record.verify_with_chain(chain, self.roots, as_of) {
@@ -191,12 +242,14 @@ impl<'a> UnionReader<'a> {
                 }
                 after = page.next_after;
             }
+            prefixes.insert(replica.identity.clone(), prefix);
         }
         let (records, mut unverified) =
             VerifiedRecords::from_verified(verified.into_values(), self.grants);
         unverified.extend(invalid.into_values());
         check_time(deadline)?;
         Ok(ReplicaUnion {
+            prefixes,
             heads,
             records,
             unverified,

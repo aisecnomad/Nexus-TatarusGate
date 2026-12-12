@@ -71,4 +71,5 @@ pub use merkle::{
 };
 pub use reconcile_bridge::{
     AuditAlert, AuditAlertKind, LedgerReconciliationReport, reconcile_ledger_and_wal,
+    reconcile_replica_union,
 };
