@@ -407,15 +407,26 @@ impl<K: Custody> Recorder<K> {
         if alerts.len() > MAX_BATCH {
             return Err(WatchError::Evidence);
         }
-        self.record_before(peer, clock, |_| Ok(alerts), clock.now(), peer.not_after())
+        self.record_before(peer, clock, alerts, clock.now(), peer.not_after())
             .await
     }
 
-    async fn record_before<B: AsRef<[IndexedAlert]>>(
+    async fn check_before_match(&self) -> Result<(), WatchError> {
+        // This implicit transaction releases its shared lock immediately.
+        // Bound both queueing for the client and the review check.
+        timeout(DB_DEADLINE, async {
+            let client = self.client.lock().await;
+            self.schedule.check_review(&*client, true).await
+        })
+        .await
+        .map_err(|_| WatchError::Unavailable)?
+    }
+
+    async fn record_before(
         &self,
         peer: &PeerIdentity,
         clock: &dyn Clock,
-        collect: impl FnOnce(UnixMillis) -> Result<B, WatchError>,
+        alerts: &[IndexedAlert],
         started: UnixMillis,
         expires: UnixMillis,
     ) -> Result<(), WatchError> {
@@ -431,15 +442,14 @@ impl<K: Custody> Recorder<K> {
                 .transaction()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
+            // Revalidate after matching, before any custody call or write.
+            // Keep the review row locked through the final check and commit.
             self.schedule.check_review(&transaction, true).await?;
             let mut deadline = peer.not_after().min(expires);
             let now = clock.now();
             if now < started || now >= deadline {
                 return Err(WatchError::Denied);
             }
-            // Hold the reviewed scope through matching, key use and commit.
-            let batch = collect(now)?;
-            let alerts = batch.as_ref();
             // Share at most MAX_PERIODS lookups across chunks in this transaction.
             // Every retry must consult current custody again.
             let mut resolved = BTreeMap::new();

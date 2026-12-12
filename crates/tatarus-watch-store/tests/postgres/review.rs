@@ -6,6 +6,30 @@ use tatarus_inspection::{
 use tatarus_watch_store::intake::{COPY_TYPE, CopyGrant, CopyRoute, Intake};
 use tatarus_watch_store::review::{AccessReview, MIGRATION, REVIEW_TYPE, ReviewPins};
 
+// Drive an independent session at the matching timestamp, after the short
+// precheck but before the recording transaction. NOWAIT catches a review lock
+// held across the scan without relying on CPU speed or scheduler timing.
+struct AtMatch<'a> {
+    database: &'a Database,
+    sql: &'static str,
+    calls: AtomicUsize,
+}
+
+impl std::fmt::Debug for AtMatch<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AtMatch")
+    }
+}
+
+impl Clock for AtMatch<'_> {
+    fn now(&self) -> UnixMillis {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 2 {
+            self.database.sql(DATABASE, self.sql);
+        }
+        SystemClock.now()
+    }
+}
+
 // Hold the same row lock that an active collector holds. Wait for PostgreSQL
 // to confirm the registrar is blocked before waiting out the signed deadline.
 async fn release_after_expiry(
@@ -155,12 +179,15 @@ pub(super) async fn exercise() {
     };
     let original = sign(&review, &[&a, &b]);
     let bind = |pins: &ReviewPins, bytes: &[u8]| schedule().with_review(pins, bytes, &SystemClock);
-    assert!(bind(&pins, &sign(&review, &[&a])).is_err());
+    assert!(matches!(
+        bind(&pins, &sign(&review, &[&a])),
+        Err(WatchError::Denied)
+    ));
     pins.audit.person = pins.compliance.person.clone();
-    assert!(bind(&pins, &original).is_err());
+    assert!(matches!(bind(&pins, &original), Err(WatchError::Denied)));
     pins.audit.person = PersonId::parse("person:bob").unwrap();
     pins.minimum_generation = 2;
-    assert!(bind(&pins, &original).is_err());
+    assert!(matches!(bind(&pins, &original), Err(WatchError::Denied)));
     pins.minimum_generation = 1;
     for invalid in [
         AccessReview {
@@ -180,7 +207,10 @@ pub(super) async fn exercise() {
             ..review.clone()
         },
     ] {
-        assert!(bind(&pins, &sign(&invalid, &[&a, &b])).is_err());
+        assert!(matches!(
+            bind(&pins, &sign(&invalid, &[&a, &b])),
+            Err(WatchError::Denied)
+        ));
     }
     let verified = || bind(&pins, &original).unwrap();
     assert!(
@@ -309,11 +339,15 @@ pub(super) async fn exercise() {
         Intake::new(&id("room"), wrong, alternate, WatchList::new(now, TTL)),
         Err(WatchError::Denied)
     ));
+    // A large list and copy with exactly one match.
+    for i in 0_u32..128 {
+        assert!(watcher.add(sha256(&i.to_be_bytes()), &format!("other-account-{i}")));
+    }
     let intake = Intake::new(&id("room"), route(), writer, watcher).unwrap();
     let mut matrix = DomainMatrix::new();
     matrix.register_domain(domain.clone());
     assert!(matrix.allow(DataClass::Mnpi, &domain.id));
-    let text = "Subject cedar-account";
+    let text = &format!("{}Subject cedar-account", "market ".repeat(16_384));
     let copy = |name: &[u8]| {
         let copy_grant = CopyGrant {
             tenant: tenant(),
@@ -361,10 +395,19 @@ pub(super) async fn exercise() {
             .trim(),
         "0"
     );
+    // Simulate a scan exceeding the two-second database budget. Another
+    // session can take the review row exclusively and the hit still commits.
+    let slow = AtMatch {
+        database: &database,
+        sql: "SELECT generation FROM tatarus_watch.current_review FOR UPDATE NOWAIT;
+              SELECT pg_sleep(2.1)",
+        calls: 0.into(),
+    };
     intake
-        .consume(&collector, &SystemClock, &matrix, &proof, &body)
+        .consume(&collector, &slow, &matrix, &proof, &body)
         .await
         .unwrap();
+    assert_eq!(slow.calls.load(Ordering::Relaxed), 5);
     let mut changed = roster();
     changed.first_mut().unwrap().person = PersonId::parse("person:other").unwrap();
     assert!(matches!(
@@ -449,16 +492,40 @@ pub(super) async fn exercise() {
     )
     .await
     .unwrap();
+    let mut live = WatchList::new(now, TTL);
+    assert!(live.add(sha256(b"rule"), "cedar-account"));
+    let racing = Intake::new(&id("room"), route(), current, live).unwrap();
+    let current = Recorder::attach(
+        connection(db_peer.clone(), &database).await,
+        DATABASE,
+        bind(&pins, &next).unwrap(),
+        id("collector"),
+        keys.clone(),
+    )
+    .await
+    .unwrap();
+    // Expiry during the scan must be noticed before custody or insertion.
+    let expire = AtMatch {
+        database: &database,
+        sql: "SELECT generation FROM tatarus_watch.current_review FOR UPDATE NOWAIT;
+              UPDATE tatarus_watch.current_review
+                 SET reviewed_at = clock_timestamp() - interval '3 days',
+                     expires_at = clock_timestamp() - interval '1 day'",
+        calls: 0.into(),
+    };
+    let calls = keys.period_calls.load(Ordering::Relaxed);
+    assert!(matches!(
+        racing
+            .consume(&collector, &expire, &matrix, &proof, &body)
+            .await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(expire.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(keys.period_calls.load(Ordering::Relaxed), calls);
     // A stale list would report Unavailable if consulted. Once the
     // review expires, intake must refuse before matching even a valid copy.
     let stale = WatchList::new(now.minus(TTL), Duration::from_secs(1));
     let current = Intake::new(&id("room"), route(), current, stale).unwrap();
-    database.sql(
-        DATABASE,
-        "UPDATE tatarus_watch.current_review
-            SET reviewed_at = clock_timestamp() - interval '3 days',
-                expires_at = clock_timestamp() - interval '1 day'",
-    );
     assert!(matches!(
         current
             .consume(&collector, &SystemClock, &matrix, &proof, &body)
