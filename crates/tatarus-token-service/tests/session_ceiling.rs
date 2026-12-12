@@ -670,3 +670,80 @@ fn a_new_root_removes_expired_trees_from_their_sessions_without_a_separate_sweep
     assert_eq!(edge.svc.store_size().trees, 1);
     assert_eq!(edge.svc.store_size().sessions, 1);
 }
+
+#[test]
+fn a_provider_answer_at_its_timeout_cannot_extend_an_older_tree() {
+    use tatarus_core::ManualClock;
+
+    struct Late(ManualClock);
+    impl Introspector for Late {
+        fn introspect(&self, _: &SessionKey) -> Result<IntrospectionReply, NoAnswer> {
+            self.0.advance(Duration::from_secs(10));
+            Ok(active("alice"))
+        }
+    }
+
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    // Both checks must finish while the original 60-second token is
+    // cryptographically valid. Only session expiry should stop its renewal.
+    edge.svc.set_session_policy(
+        issuer(),
+        SessionPolicy::new(
+            Signals::IntrospectionOnly,
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+        )
+        .unwrap(),
+    );
+    let session = edge_session("sid-1", "alice");
+    let first = edge
+        .mint(
+            edge.user_root("alice", 1, T0.plus(HOUR), Some(session.clone())),
+            T0,
+        )
+        .unwrap();
+    let expires = T0.plus(Duration::from_secs(35));
+    edge.mint(
+        edge.user_root("alice", 3, expires, Some(session.clone())),
+        T0,
+    )
+    .unwrap();
+    let late = Late(ManualClock::new(T0));
+    let check = edge.svc.session_probe(&session.key, T0).unwrap();
+    edge.svc
+        .record_session_observation(check.check(&late, &late.0));
+    assert!(matches!(
+        edge.exchange(&first, expires),
+        Err(MintError::SessionRefused(
+            SessionRefusal::EdgeTokenExpired {
+                failed_check: Some(_),
+                ..
+            }
+        ))
+    ));
+    assert!(
+        edge.svc
+            .due_session_keys(T0.plus(Duration::from_secs(39)))
+            .is_empty()
+    );
+    assert_eq!(
+        edge.svc.due_session_keys(T0.plus(Duration::from_secs(40))),
+        vec![session.key.clone()]
+    );
+    let check = edge
+        .svc
+        .session_probe(&session.key, T0.plus(Duration::from_secs(40)))
+        .unwrap();
+    let clock = ManualClock::new(T0.plus(Duration::from_secs(40)));
+    edge.svc
+        .record_session_observation(check.check(&Provider::default(), &clock));
+    assert!(matches!(
+        edge.renew(&first, T0.plus(Duration::from_secs(41))),
+        Err(MintError::SessionRefused(
+            SessionRefusal::EdgeTokenExpired {
+                failed_check: Some(_),
+                ..
+            }
+        ))
+    ));
+}

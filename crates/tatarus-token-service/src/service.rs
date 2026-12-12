@@ -14,6 +14,9 @@
 //! - Renewal verifies the compact token via [`tatarus_token::verify`], preserves the bound tool
 //!   selector (`target_tool`) and forwarder binding, and enforces the 15-minute [`RENEWAL_WINDOW`].
 
+pub mod session_worker;
+pub use tatarus_idp_events::Unavailable as SessionSinkUnavailable;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1708,6 +1711,8 @@ impl RequiredPayment {
     }
 }
 
+mod ceremony;
+
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
 pub struct TokenService {
     service_spiffe: SpiffeId,
@@ -1997,12 +2002,12 @@ impl TokenService {
     }
 
     /// Holds an approval ticket for redemption at the mint of the approved call's token
-    /// (`ADR 0012`). The ticket is the Verifier's: this service issues no challenge and
-    /// records no assertion, and redeems the ticket only when its state says every holding
-    /// rule is approved.
+    /// (`ADR 0012`). This compatibility path for pre-collected tickets is disabled
+    /// by [`Self::with_approval_origin`].
     ///
     /// # Errors
-    /// [`MintError::Approval`] with [`ApprovalRefusal::DuplicateTicket`] or
+    /// [`MintError::Approval`] with [`ApprovalRefusal::CeremonyMode`],
+    /// [`ApprovalRefusal::DuplicateTicket`] or
     /// [`ApprovalRefusal::TooManyTickets`].
     pub fn hold_approval_ticket(&mut self, ticket: Ticket) -> Result<(), MintError> {
         self.approvals.hold(ticket).map_err(MintError::Approval)
