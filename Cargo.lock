@@ -2667,6 +2667,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-middleware"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-middleware-adapter"
 version = "0.1.0"
 dependencies = [
