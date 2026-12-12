@@ -32,7 +32,7 @@ use tatarus_net::{
 use tatarus_vault::{CredentialKind, ExternalVaultKind, VaultSecretRef};
 use tatarus_vault_hashicorp::{CertLogin, HashiCorpConfig, HashiCorpVault, SecretSpec};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 pub(crate) const DOMAIN: &str = "dev.example";
 pub(crate) const ROLE: &str = "tatarus";
@@ -243,6 +243,7 @@ struct State {
     admitted: Mutex<BTreeSet<SpiffeId>>,
     /// How long a login takes.
     login_delay: Mutex<Duration>,
+    login_waits_for_mount: Mutex<Option<Arc<Notify>>>,
     /// A status every login is answered with, in place of logging in.
     login_status: Mutex<Option<u16>>,
     secrets: Mutex<BTreeMap<String, Stored>>,
@@ -286,6 +287,7 @@ impl FakeVault {
             token_seconds: Mutex::new(300),
             admitted: Mutex::new(BTreeSet::from([gateway()])),
             login_delay: Mutex::new(Duration::ZERO),
+            login_waits_for_mount: Mutex::new(None),
             login_status: Mutex::new(None),
             secrets: Mutex::new(BTreeMap::from([(
                 VAULT_PATH.to_owned(),
@@ -365,6 +367,11 @@ impl FakeVault {
     /// Takes `delay` over each login.
     pub(crate) fn login_delay(&self, delay: Duration) {
         *self.state.login_delay.lock().unwrap() = delay;
+    }
+
+    /// Keep the replacement token unavailable until discovery starts.
+    pub(crate) fn hold_login_until_mount(&self) {
+        *self.state.login_waits_for_mount.lock().unwrap() = Some(Arc::new(Notify::new()));
     }
 
     /// Answers each login with `status`, or, with `None`, logs in again.
@@ -529,6 +536,12 @@ async fn answer(
         caller: caller.clone(),
     });
     if method == Method::POST && path == "/v1/auth/cert/login" {
+        let mount = state.login_waits_for_mount.lock().unwrap().clone();
+        if let Some(mount) = mount {
+            tokio::time::timeout(Duration::from_secs(1), mount.notified())
+                .await
+                .expect("no mount request while the login was pending");
+        }
         let delay = *state.login_delay.lock().unwrap();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -563,6 +576,9 @@ async fn answer(
             .first()
             .is_some_and(|token| state.tokens.lock().unwrap().contains(token));
     if let Some(asked) = path.strip_prefix(MOUNTS) {
+        if let Some(mount) = state.login_waits_for_mount.lock().unwrap().take() {
+            mount.notify_one();
+        }
         return mount_answer(&state, asked, known).await;
     }
     let script = {
