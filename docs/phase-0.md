@@ -38,7 +38,7 @@ python3 -B examples/revocation_latency.py --gateways 4 --evidence ./candidate.js
   --binary-sha256 "$REVIEWED_CTL_SHA256" --check-window
 ```
 
-With mTLS, include `--tls-fixture PATH` and `--fixture-sha256 DIGEST` alongside the CLI pin. Collection hashes and executes private snapshots. Replay reads recorded digests without opening either program. A mismatch or inconsistency stops the check. After a binary change, retain old history and start fresh. Digests describe a local run — they cannot authenticate the collector, clock, or exported history.
+With mTLS, include `--tls-fixture PATH` and `--fixture-sha256 DIGEST` alongside the CLI pin. Collection hashes and executes private snapshots. Replay reads recorded digests without opening either program. Legacy files remain readable without pins for diagnostics. Supply both applicable pins to verify the expected artifacts. A mismatch or inconsistency stops the check. After a binary change, retain old history and start fresh. Digests describe a local run — they cannot authenticate the collector, clock, or exported history.
 
 The drill runs once a minute until stopped. Each round launches a disposable authority and watchers, waits for initial gate observations, then revokes a test transaction. Use `--rounds 3 --interval 0` with a separate file for a short run. A bounded run fails if any watcher lacks a verified denial.
 
@@ -205,7 +205,7 @@ Use separate receipt and revocation keys. Receipt callers supply opaque identifi
 ### Local failure handling
 
 - **Capture a checkpoint**. Run `tatarusctl revocation-checkpoint --dir RUN_DIR --cluster CLUSTER --key REVOCATION_PUBLIC_KEY --freshness-key FRESHNESS_PUBLIC_KEY` on a trusted verifier. Supply the previous trusted head with `--checkpoint FILE` when refreshing. Store the verified output independently and pass it to both `serve` and `watch` on restart. A checkpoint protects only through its own sequence.
-- **Missing or suspect journal**. Stop the authority, preserve the file and receipts, check the last acknowledged head against retained evidence. Never recreate a journal for an existing cluster.
+- **Missing or suspect journal**. Stop the authority, preserve the file and receipts, check the last acknowledged head against independently retained evidence. Never recreate a journal for an existing cluster.
 - **Incomplete final line**. Stop the authority, preserve a copy and use the latest independently retained checkpoint. Run `tatarusctl repair-journal --journal JOURNAL --cluster CLUSTER --key REVOCATION_PUBLIC_KEY --checkpoint FILE`. It locks the journal, verifies every complete record and the checkpoint, and removes only a bounded unterminated tail. For a torn first append, use the independently recorded empty head `{"sequence":0,"hash":null}`. Restart with the trusted checkpoint for a nonempty head, or the repaired initialized journal for an empty one.
 - **Stale sockets**. Confirm the authority is stopped, then remove `subscribe.sock`, `pull.sock`, and `operator.sock` before restarting.
 - **Receipt verification failure**. Retain the original spool and expected head. The verifier checks signatures and continuity. Checking completeness requires an independently retained head.

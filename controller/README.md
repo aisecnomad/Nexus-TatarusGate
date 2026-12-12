@@ -37,6 +37,8 @@ After DSSE quorum and parent checks, a new or changed backend, signed route, xDS
 
 On restart, supply the last approved checkpoint from authenticated durable storage. The checkpoint omits signed records, so the next Registry version rechecks all retained backends. Keep promotions paused during rollback to a controller without this guard.
 
+Workload admission, scanner authentication and operational qualification require separate integration evidence.
+
 ## Differential receipt replay
 
 `internal/receipts` verifies signed Nexus-Symbiote runtime-receipt/v1 JSONL against a trusted Ed25519 key ring. Its tests compare hashes, signatures and the odd-leaf Merkle root with a chain generated and independently verified by Nexus-Symbiote at the pinned commit. A Merkle leaf is SHA-256 of the byte `0x00` followed by the 71 ASCII bytes of the record's `receipt_hash` string (`sha256:` and 64 hex digits), as Nexus-Symbiote computes it, not of the 32 raw digest bytes. Run `go test ./internal/receipts` from this module. The Verified CI Go lane checks that executable packages in the repository do not import these differential packages. [Fixture and provenance](../tests/fixtures/contracts/symbiote-receipts/README.md)

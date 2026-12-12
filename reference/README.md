@@ -195,6 +195,6 @@ python3.12 -m venv .verifier-venv
 
 The suite opens real TLS connections to both processes' server implementations. It covers token narrowing and binding, wrong audiences, floor and team denials, evaluation errors, live descriptor and certificate drift, malformed data, scoped revocation, concurrent appends, modified receipts and dependency failures. The pin vectors were generated with Nexus-Symbiote's `tool_definition_digest`. Its independent `verify_receipt_chain` verifier authenticated the seven-record drill using the rig's public key. Both checks used [Nexus-Symbiote at 76c28be](https://github.com/aisecnomad/Nexus-Symbiote/tree/76c28bebd417f8ea55000740bf7dd1e762b40a1a).
 
-Development keys and evidence share the local operator's trust domain. Separate human custody requires independently provisioned reviewer keys. SQLite provides single-host durability. Distributed STS, SPIRE, pushed revocation, quotas, replicated WAL, full protocol negotiation and production proxy integration remain release work.
+The exchange signer runs inside the reference gateway. Development keys and evidence share the local operator's trust domain. Replacing local state, keys and the verifier's trust anchor can replace history. Separate human custody requires independently provisioned reviewer keys. SQLite provides single-host durability. Distributed STS, SPIRE, pushed revocation, quotas, replicated WAL, full protocol negotiation and production proxy integration remain release work.
 
 [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1)

@@ -233,7 +233,7 @@ permit (
 when { resource.effect == "read_only" };
 ```
 
-An effect missing from the Registry counts as destructive. If the principal, action and resource together cover every request, the loader requires a condition it can prove restrictive.
+An effect missing from the Registry counts as destructive. If the principal, action and resource together cover every request, the loader checks for a missing condition and catches some unconditional permits. It can miss a tautology such as `context.hops_left >= 0`. Review the condition and test a request that must be denied.
 
 ### Require Approval for Every Financial Tool Call
 

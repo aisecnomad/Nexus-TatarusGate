@@ -2,7 +2,7 @@
 
 Three releases span seven phases. Provide deployment, monitoring and a way to stop traffic before enabling tunable controls.
 
-Start new tunable controls disabled, run them in audit mode for two weeks and then enforce them. Roll back automatically if availability budgets burn. Authentication, token checks, default deny, pins, revocation, receipts and the Receipt WAL apply from the first request.
+Start new tunable controls disabled, run them in audit mode for two weeks and then enforce them. Roll back automatically if availability budgets burn. The foundations have no audit mode. Authentication, token checks, default deny, pins, revocation, receipts and the Receipt WAL apply from the first request.
 
 > Capability numbers follow the specification’s [product capabilities](spec/architecture.md#product-capabilities). The README groups capabilities separately.
 
@@ -12,7 +12,7 @@ Start new tunable controls disabled, run them in audit mode for two weeks and th
 
 > Release 1a requires evidence on the [deployed path](release-contract.md). The contract records **0 of 10** claims shown on that path ([ADR 0027](adr/0027-release-1a-is-one-qualified-path.md)). The [component map](traceability/coverage.md) sets an upper bound on coverage. The [test evidence](traceability/evidence.md) lists each claim and its limits.
 
-The library figures below are a historical snapshot at `202b2b2`. Operational exit gates require separate verification.
+The library figures below are a historical snapshot at `202b2b2`. **These figures are not progress toward a release.** They count merged libraries. Each control still needs evidence on the deployed path.
 
 | Phase | Libraries | Exit gate | Details |
 |-------|-----------|-----------|---------|

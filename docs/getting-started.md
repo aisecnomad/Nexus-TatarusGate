@@ -19,6 +19,8 @@ For evaluation only, a software key store can replace the HSM. It is labelled no
 
 ## Step 1: Deploy the foundation **[future]**
 
+Wait for this repository to publish the chart URL in a release. Do not add a chart repository from any other source.
+
 ```bash
 # [future] — chart URL will be announced in this repository's releases
 helm repo add tatarusgate <chart-repository-url>

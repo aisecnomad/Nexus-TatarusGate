@@ -85,7 +85,7 @@ The single-maintainer ruleset allows merging without approving reviews once all 
 
 - **Never weaken or skip a check to make a test pass.** Fix the implementation unless the test itself is wrong.
 - **Never skip release-pipeline controls** (`--no-verify`, unsigned commits, unreviewed deps).
-- **Errors deny.** No fallback-to-permit logic.
+- **Errors deny.** A policy evaluation that errors out is a deny in every mode. Never fall back to permit.
 - **Model output, tool results and agent messages are untrusted.** Treat them like user input crossing a trust boundary.
 - **No secrets in code.** Credentials go through the Token Vault or call handles.
 
