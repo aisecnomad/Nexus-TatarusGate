@@ -1019,3 +1019,243 @@ fn a_token_minted_before_payment_activation_cannot_be_renewed_afterward() {
     );
     assert_eq!(svc.store_size().lineages, before);
 }
+
+mod token_service_ceremony {
+    use super::*;
+    use tatarus_approval::{
+        DisplayInput, EntryCode, IndependentNoticeView, NoticeCode,
+        verifier::{Counters, Delivery, Login, Notifier},
+    };
+    use tatarus_core::ManualClock;
+
+    #[derive(Default)]
+    struct Channel {
+        code: Option<EntryCode>,
+        delivered: bool,
+    }
+
+    impl Notifier for Channel {
+        fn deliver(
+            &mut self,
+            expected: &Delivery,
+            notice: &IndependentNoticeView,
+        ) -> Option<(Delivery, tatarus_core::UnixMillis)> {
+            assert_eq!(expected.tenant, finance());
+            assert_eq!(expected.recipient.as_str(), "person:the-user");
+            let NoticeCode::Entry(code) = &notice.code else {
+                panic!("expected the independent entry code")
+            };
+            self.code = Some(code.clone());
+            self.delivered.then(|| (expected.clone(), T0))
+        }
+    }
+
+    #[derive(Default)]
+    struct Counter(u32);
+
+    impl Counters for Counter {
+        fn current(&self, _: &CredentialId) -> Option<u32> {
+            Some(self.0)
+        }
+        fn advance(&mut self, _: &CredentialId, previous: u32, next: u32) -> bool {
+            if previous != self.0 {
+                return false;
+            }
+            self.0 = next;
+            true
+        }
+    }
+
+    #[test]
+    fn registration_checks_the_live_tree_tenant_and_tool_before_taking_a_slot() {
+        let mut w = Approved::new();
+        let spec = Approved::ticket_spec(transfer(&w), 90);
+        assert_eq!(
+            w.svc
+                .register_approval(spec.clone(), DisplayInput::default(), T0),
+            Err(ApprovalRefusal::CeremonyMode)
+        );
+        w.svc = w.svc.with_approval_origin(w.rp.clone()).unwrap();
+        let mut tenant = spec.clone();
+        tenant.tenant = Namespace::parse("unrelated").unwrap();
+        let mut user = spec.clone();
+        user.subject.sub = Subject::User(UserHandle::parse("usr_0123456789abcdee").unwrap());
+        let mut pin = spec.clone();
+        pin.subject.tool_pin = sha256(b"obsolete tool");
+        for mismatched in [tenant, user, pin] {
+            assert_eq!(
+                w.svc
+                    .register_approval(mismatched, DisplayInput::default(), T0),
+                Err(ApprovalRefusal::OtherCall)
+            );
+            assert_eq!(w.svc.store_size().approval_tickets, 0);
+        }
+        let first = w
+            .svc
+            .register_approval(spec.clone(), DisplayInput::default(), T0)
+            .unwrap();
+        assert!(!format!("{first:?}").contains("acct_991"));
+        let mut second = spec;
+        second.ticket_id = TicketId::from_random([91; 16]);
+        let second = w
+            .svc
+            .register_approval(second, DisplayInput::default(), T0)
+            .unwrap();
+        assert_ne!(
+            first.subject.digest().unwrap(),
+            second.subject.digest().unwrap()
+        );
+        assert_eq!(w.svc.store_size().approval_tickets, 2);
+    }
+
+    #[test]
+    fn only_the_service_challenge_and_confirmed_notice_allow_one_mint() {
+        let mut w = Approved::new();
+        let route = payment_route(&w);
+        w.svc = w
+            .svc
+            .with_required_payment(route, ScopeName::parse("payments:refund").unwrap())
+            .unwrap()
+            .with_approval_origin(w.rp.clone())
+            .unwrap();
+        let subject = transfer(&w);
+        let sibling = w.approved_ticket(subject.clone(), 92);
+        assert_eq!(
+            w.svc.hold_approval_ticket(sibling),
+            Err(refused(ApprovalRefusal::CeremonyMode))
+        );
+        let spec = Approved::ticket_spec(subject.clone(), 91);
+        let evidence = w
+            .svc
+            .register_approval(spec.clone(), DisplayInput::default(), T0)
+            .unwrap();
+        assert_ne!(evidence.subject.ticket_nonce, subject.ticket_nonce);
+        assert_eq!(
+            w.svc.register_approval(spec, DisplayInput::default(), T0),
+            Err(ApprovalRefusal::DuplicateTicket)
+        );
+        let h = evidence.subject.digest().unwrap();
+        let ticket = &evidence.ticket_id;
+        let before = w.charged();
+        w.write_intent(1, Some(h));
+        assert_eq!(
+            w.exchange(1, Some(evidence.clone())).err(),
+            Some(refused(ApprovalRefusal::UnknownTicket))
+        );
+        assert_eq!(w.charged(), before);
+        let clock = ManualClock::new(T0);
+        let key =
+            EntryCodeKey::derive_for_timestamp(&Secret::new(&[0x44; 32]), &finance(), T0).unwrap();
+        let tenant = finance();
+        let person = PersonId::parse("person:the-user").unwrap();
+        let login = |tenant| Login {
+            origin: ORIGIN,
+            tenant,
+            person: &person,
+            session: sha256(b"first-party approval"),
+            expires: T0.plus(Duration::from_secs(60)),
+        };
+        let mut channel = Channel::default();
+        let wrong = Namespace::parse("unrelated").unwrap();
+        assert!(
+            w.svc
+                .signing_request(ticket, login(&wrong), &clock, Some(&key))
+                .and_then(|r| r.open(&rule(), &mut channel))
+                .is_err()
+        );
+        assert!(channel.code.is_none());
+        assert!(
+            w.svc
+                .signing_request(ticket, login(&tenant), &clock, Some(&key))
+                .and_then(|r| r.open(&rule(), &mut channel))
+                .is_err()
+        );
+        assert!(channel.code.is_some());
+        channel.delivered = true;
+        let page = w
+            .svc
+            .signing_request(ticket, login(&tenant), &clock, Some(&key))
+            .unwrap()
+            .open(&rule(), &mut channel)
+            .unwrap();
+        assert!(page.payment.is_some());
+        assert_eq!(
+            page.challenge,
+            encoded_webauthn_challenge(&page.challenge_id, &h)
+        );
+        let signed = es256_assertion(
+            &w.rp,
+            &w.user_key,
+            &page.challenge_id,
+            &h,
+            page.payment.as_ref(),
+        );
+        let response = AssertionResponse {
+            credential_id: page.credentials[0].as_str(),
+            authenticator_data: &signed.0,
+            client_data_json: &signed.1,
+            signature: &signed.2,
+        };
+        let code = Some(channel.code.as_ref().unwrap().expose());
+        let mut counters = Counter::default();
+        let mut changed = login(&tenant);
+        changed.session = sha256(b"different login");
+        assert!(
+            w.svc
+                .signing_request(ticket, changed, &clock, Some(&key))
+                .unwrap()
+                .submit(page.challenge_id, &response, code, &mut counters)
+                .is_err()
+        );
+        let mut altered = signed.2.clone();
+        altered[0] ^= 1;
+        let invalid = AssertionResponse {
+            signature: &altered,
+            ..response
+        };
+        assert!(
+            w.svc
+                .signing_request(ticket, login(&tenant), &clock, Some(&key))
+                .unwrap()
+                .submit(page.challenge_id, &invalid, code, &mut counters)
+                .is_err()
+        );
+        assert_eq!(counters.0, 0);
+        assert_eq!(w.charged(), before);
+        assert_eq!(
+            w.svc
+                .signing_request(ticket, login(&tenant), &clock, Some(&key))
+                .unwrap()
+                .submit(page.challenge_id, &response, code, &mut counters)
+                .unwrap(),
+            TicketProgress::AllRulesApproved
+        );
+        assert_eq!(counters.0, 1);
+        assert!(
+            w.svc
+                .signing_request(ticket, login(&tenant), &clock, Some(&key))
+                .and_then(|r| r.submit(page.challenge_id, &response, code, &mut counters))
+                .is_err()
+        );
+        let mut changed = evidence.clone();
+        changed.subject.arguments = parse(br#"{"amount_minor":602,"currency":"USD","destination":"acct_991","idempotencyKey":"refund-7"}"#, &Limits::DEFAULT).unwrap();
+        assert_eq!(
+            w.exchange(1, Some(changed)).err(),
+            Some(MintError::CoreMint(CoreMintError::IntentMismatch(
+                IntentField::Approval
+            )))
+        );
+        assert_eq!(w.charged(), before);
+        let mint = w.exchange(1, Some(evidence.clone())).unwrap();
+        assert_eq!(mint.claims.approval, Some(h));
+        assert_eq!(mint.approval_use.unwrap().ticket_id, *ticket);
+        assert_eq!(
+            w.exchange(1, Some(evidence)).err(),
+            Some(refused(ApprovalRefusal::Ticket(
+                ApprovalError::AlreadyRedeemed
+            )))
+        );
+        assert_eq!(w.charged(), before + 1);
+        assert_eq!(w.svc.store_size().approval_tickets, 1);
+    }
+}

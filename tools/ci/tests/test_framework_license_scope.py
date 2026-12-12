@@ -254,10 +254,20 @@ class FrameworkLicenseScope(unittest.TestCase):
             '"$RUNNER_TEMP/crewai-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/crewai_tests -v',
             job,
         )
+        # setup-node enables automatic npm caching for some manifests.
+        # Require the explicit opt-out and reject every other cache reference.
+        uncached_node = (
+            "      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n"
+            "        with:\n"
+            "          node-version: '24'\n"
+            "          package-manager-cache: false\n"
+        )
+        self.assertEqual(job.count("uses: actions/setup-node@"), 1)
+        self.assertIn(uncached_node, job)
+        self.assertNotIn("cache", job.replace(uncached_node, "", 1).lower())
         for bypass in (
             "upload",
             "publish",
-            "cache",
             "permissions:",
             "outputs:",
             "continue-on-error:",

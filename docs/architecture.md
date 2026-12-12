@@ -1,10 +1,18 @@
 # Architecture
 
-> **Status: target architecture overview.** This document describes the specified target architecture across all releases, not solely what ships on `main` today. Verified per-phase implementation status, local drills, and open operational exit gates are tracked in [Phase 0](phase-0.md), [Phase 1](phase-1.md), [Phase 2](phase-2.md), [Traceability Evidence](traceability/evidence.md), and the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+> Target architecture across all releases. Per-phase implementation status: [Phase 0](phase-0.md), [Phase 1](phase-1.md), [Phase 2](phase-2.md), [evidence](traceability/evidence.md).
 
 TatarusGate is a security gateway for AI agents. It sits on the request path between agents and everything they reach — models, tools, other agents, memory, and external systems — and enforces deterministic controls that no prompt can override.
 
-## Design Principles
+## Why a control plane, not more guardrails
+
+A tool result, a retrieved document or a message from another agent can steer a model. In the [inspection design](spec/architecture.md#inspection), a classifier can restrict an action. Only an explicit policy permit can authorize it.
+
+An agent can act before a person reviews its output. A written policy only constrains that action if a component outside the model checks the request before dispatch.
+
+The **Agent Control Plane (ACP)** design separates policy administration from request handling. Administrators publish signed policy. On the data path, the Engine evaluates each proposed call and the enforcement point applies the result. A policy permit alone cannot replace required approval, identity or revocation checks.
+
+## Design principles
 
 1. **The model is not a security boundary.** Anything in the context window can steer the model: a web page, a tool result, an email, another agent's message. Controls that hold sit outside the model.
 

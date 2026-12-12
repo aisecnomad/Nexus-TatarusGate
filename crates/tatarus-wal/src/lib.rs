@@ -43,7 +43,9 @@ pub mod store;
 mod union;
 pub mod wire;
 
-pub use access::WalAccess;
+pub use access::{
+    ACCESS_PAYLOAD_TYPE, AccessDocumentError, SignedAccess, WalAccess, sign_access_document,
+};
 pub use client::{
     Durable, MtlsTransport, QuorumSet, ReplicaAck, ReplicaSpec, Replication, ReplicationError,
     ReplicationMode, Transport, TransportError, WalClient, WalError,
@@ -54,4 +56,4 @@ pub use record::{NodeSigner, RecordError, SignerError, VerifiedRecord, WalRecord
 pub use server::{ReplicaConfig, serve};
 pub use statement::{Statement, StatementKind};
 pub use store::{StoreError, StoredRecord, WalStore};
-pub use union::{ReplicaUnion, UnionError, UnionReader};
+pub use union::{ReplicaCheckpoint, ReplicaUnion, UnionError, UnionReader};

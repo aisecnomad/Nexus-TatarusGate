@@ -1,42 +1,19 @@
 # Status of the Rust kernel workspace
 
-This page says what exists on `main`, what is verified in CI, and how to
-check it yourself. Measured latency numbers (on shared cloud runners, not the
-8-vCPU reference rig) live in [measurements](measurements.md); no run has used
-a hardware key store. If this page and the code disagree, the code is right:
-fix the page.
+The historical counts below come from the report at `c4137d6` for `main@202b2b2`
+(7 December 2026, Rust `1.100.0`, MSRV `1.97.0`). Later additions are listed
+separately. See [measurements](measurements.md) for shared-runner timings.
 
-**Current workspace snapshot (`main@202b2b2`, pinned Rust `1.100.0` via
-`rust-toolchain.toml`, MSRV `1.97.0`):**
+| Lane | Count |
+|------|-------|
+| Rust crates (`crates/`) | 38 crates, 2,549 tests passed, 7 ignored |
+| Go controller + JCS oracle | 114 `-race` test runs |
+| TypeScript conformance | 25 tests |
+| Python reference gateway | 123 tests |
+| CI verification suite | 158 tests |
+| Traceability register | 342 of 3,889 requirements had test evidence. Code existed for 20 of 36 components |
 
-- **40 Rust crates** under `crates/` (expanded from the original 11 foundation
-  crates across Phases 0–2 and early Phases 3a/3b), passing **`2,549`** tests
-  (`0` failed, `7` ignored) across `170` test and doctest suites via
-  `cargo test --workspace --locked`.
-- **Go off-path controller & JCS oracle** (`controller/` `110` test runs,
-  `contracts/jcs/go` `4` tests — `114` Go `-race` test runs total, Go
-  stdlib-only), **TypeScript decision conformance suite** (`conformance/`, `25`
-  tests), **Python reference gateway** (`reference/`, `123` unit tests), and
-  **CI verification suite** (`tools/ci/tests`, `158` unit tests).
-- **Traceability register:** `python3 tools/traceability/validate.py` accepts
-  all **3,889** normative requirements across 23 files; `coverage.py --check`
-  reports **20 of 36** components with code (`18` `library`, `2` `primitives`,
-  `16` `none` — `2,285` requirements upper-bound, `1,604` naming unbuilt
-  components); `evidence.py --check` verifies **342** requirements with
-  test-backed evidence (`5` `full`, `337` `partial`, `0` `qualified` over
-  `488` named tests); all **29** traceability unit tests pass.
-- **CI gates on `main`:** [`Verified CI`](../../.github/workflows/verified-ci.yml)
-  enforces `cargo fmt --all --check`,
-  `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked`,
-  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`,
-  `cargo-deny` (`deny.toml`), traceability checks, Go `-race` tests, and
-  contract fixture verification (`tests/fixtures/contracts/tatarus-canon/SHA256SUMS`).
-- The large-number rule, the HTTP/2 flood tests of `tatarus-net` and the
-  pinned JWS verifier of `tatarus-crypto` are described in the
-  [security review](security-review.md). For per-phase implementation ledgers
-  and open operational exit gates, see [Phase 0](../phase-0.md),
-  [Phase 1](../phase-1.md), and [Phase 2](../phase-2.md).
+[Verified CI](../../.github/workflows/verified-ci.yml) checks formatting, Clippy, tests, documentation, dependencies, traceability, Go race tests and contract fixture digests. See [security review](security-review.md) for the large-number rule, HTTP/2 flood tests, and pinned JWS verifier. The phase ledgers cover [Phase 0](../phase-0.md), [Phase 1](../phase-1.md) and [Phase 2](../phase-2.md).
 
 ## Reproduce
 
@@ -47,6 +24,7 @@ cargo test --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 python3 tools/traceability/validate.py
 python3 tools/traceability/coverage.py --check
+python3 tools/traceability/evidence.py --check
 python3 -m unittest discover -s tools/traceability
 ```
 
@@ -195,27 +173,20 @@ post-V9 rerun of the 645,388-input `tools/differential` corpus.
 
 ## Traceability
 
-No requirement is marked qualified yet. [Evidence](../traceability/evidence.md)
-exists for **342 of 3,889** requirements (**303 of 2,757** security-critical:
-`5` `full`, `337` `partial`, `0` `qualified` over `488` named tests), by name of
-test and with what each test does not show. Beyond that is an upper bound
-([coverage](../traceability/coverage.md), generated from the hand-kept
-[component map](../traceability/component-code.yaml)): of the **3,889**
-requirements, **1,604** (**949** of the 2,757 security-critical ones) name at
-least one component with no Rust crate yet (`level: none`), while **2,285**
-(**58.8%**: `1,483` at `library`, `802` at `primitives`) have code for every
-named component on `main`.
+At `202b2b2`, 2,285 of 3,889 requirements (58.8%) named only components
+with some code. This is an upper bound. The evidence register recorded
+5 full and 337 partial entries over 484 named tests. None was qualified.
+
+At `b06a5eb5` (12 December 2026), 379 requirements had entries (4 full,
+375 partial, none qualified). Check the generated [coverage](../traceability/coverage.md)
+and [evidence](../traceability/evidence.md) reports for the current checkout.
 
 ## What is built
 
-Each crate is implemented against its specification/ADR contract and reviewed
-with adversarial negative tests; unfixed findings remain recorded in
-[known limits](known-limits.md). The workspace contains **40
-Rust crates** under `crates/` (grouped below; 38 at `main@202b2b2`), plus the Go stdlib off-path
-reconciler under `controller/` and the Python reference gateway under
-`reference/`:
+The table lists the 38 crates at `202b2b2`. The Go reconciler under
+`controller/` and Python gateway under `reference/` are separate.
 
-| Group | Crates on `main` (`40` total) | Reference Ledger |
+| Group | Crates at `202b2b2` | Reference Ledger |
 | --- | --- | --- |
 | **Foundation kernel (`11`)** | `tatarus-core`, `tatarus-canon`, `tatarus-crypto`, `tatarus-trust`, `tatarus-net`, `tatarus-devpki`, `tatarus-policy`, `tatarus-schema`, `tatarus-mcp`, `tatarus-wal`, `tatarus-registry` | Original foundation kernel (historically 1,688 tests at `6a14391`) |
 | **Phase 0 revocation & CLI (`4`)** | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarusctl` | [Phase 0](../phase-0.md) |
@@ -223,16 +194,16 @@ reconciler under `controller/` and the Python reference gateway under
 | **Phase 2 policy, Envoy, egress, adapters & global revocation (`9`)** | `tatarus-engine`, `tatarus-pap`, `tatarus-pep`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global` | [Phase 2](../phase-2.md) |
 | **Phase 3a / 3b kernels (`2`)** | `tatarus-approval` (WebAuthn/lanes/rotas kernel), `tatarus-inspection` (deterministic zones, spotlighting, PII/secrets/injection/MNPI scanners, risk router, streaming hold-back) | [Roadmap](../roadmap.md) |
 
-| **Release 1a path assembly (`3`)** | `tatarus-extproc` (the Envoy `ext_proc` request path with its dispatch intent on the signed Receipt WAL), `tatarus-extproc-server` (Envoy's `ext_authz` and `ext_proc` services as gRPC over mutual TLS, one call thread from `Check` to the end of its stream, behind a `Gateway`; its `deployment` module binds the ports to the signed Registry, Token Service verifier, revocation replica, route rate limiter, decision Engine and WAL recorder, with the Token Service client failing closed until R1a-4; a library, the binary is the next increment), `tatarus-connector` (the first-party connector: an OAuth resource server behind mutual TLS with one read and one reversible write, the backend credential held by it alone, and a `serve`/`backend` binary) | [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md), [release contract](../release-contract.md) |
-
-*(Count check: `11 + 4 + 12 + 9 + 2 + 3 = 41` crates matching `crates/*` in `Cargo.toml`.)*
+By `b06a5eb5`, the [workspace](../../crates/) had 58 crates. Additions
+included `tatarus-extproc`, the `tatarus-extproc-server` binary, the
+`tatarus-token-api` client, `tatarus-tokend` and `tatarus-connector`.
+The processing server exchanges only low-impact reads on plain backends.
+The [Release 1a contract](../release-contract.md) tracks qualification.
 
 ## What is not built yet
 
-See [deviations](deviations.md) ("What the specification asks for that is not
-built") and [coverage](../traceability/coverage.md) for the exact list of
-unbuilt components (`16` components at `level: none`, plus networked production
-service binaries, Helm packaging, and GPU/auditor inference services).
+See [deviations](deviations.md) and [known limits](known-limits.md).
+A component marked `none` in the Rust map may have non-Rust code.
 
 ## What is not verified
 

@@ -64,13 +64,14 @@
 //!
 //! # What this crate does not do yet
 //!
-//! The processing server, Engine and first-party connector exercise a
-//! read over loopback. Deployment verification remains open.
+//! The processing server, Engine and first-party connector exercise a read
+//! and a reversible annotation over loopback. Deployment verification remains open.
 //!
 //! Nine limits are worth knowing:
 //!
-//! - The token exchange serves only a low-impact read on a plain backend.
-//!   Writes remain disabled. A call to an agent is a
+//! - The token exchange serves low-impact reads on plain backends. The only
+//!   optional write is an exact signed annotation with current Registry
+//!   evidence of reversal. A call to an agent is a
 //!   delegation and needs the agent's own proof. A high-impact call is
 //!   exchanged under its operation and, under a cumulative limit, with the
 //!   canonical request, and the service requires the agent's request-bound

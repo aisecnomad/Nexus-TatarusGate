@@ -1,10 +1,8 @@
 # Deployment, Operations & Availability
 
-> **Status — Pre-Release Target Architecture:** TatarusGate is in active pre-Release 1a development. No packaged release, Helm chart, or production deployment runbook bundle has been published yet (see [Kernel Status](kernel/status.md) and [SECURITY.md](../SECURITY.md)). The topologies, availability budgets, and drills below specify the target operational contract.
->
-> This document is for the engineer who deploys, operates, and gets paged for TatarusGate. It covers topologies, state stores, availability targets, failure behaviour, performance, cost, operations procedures, runbooks, drills, disaster recovery, and overload protection.
->
-> For system design details, see [Architecture](architecture.md). For release phasing, see [Roadmap](roadmap.md).
+> **Pre-Release 1a.** No Helm chart or production runbook bundle published yet. See [Kernel Status](kernel/status.md). These are target topologies. The [Release 1a contract](release-contract.md) covers only the stock Envoy path on one cluster. The fork and sidecar remain experimental.
+
+For the engineer who deploys, operates, and gets paged for TatarusGate. See also [Architecture](architecture.md) and [Roadmap](roadmap.md).
 
 ---
 
@@ -18,6 +16,17 @@
 | **Sidecar** | VMs, batch, other clusters | One enforcement point and Engine beside the agent, with policy pulled from the administration point | Agents outside Kubernetes |
 | **Developer machines / CI** | Workstations, CI runners | Hook program + local Engine daemon, installed and locked through device management | Coding agents (Claude Code and Codex CLI first; others follow) |
 | **Standalone** | Air-gapped, edge, evaluation | One static binary + a YAML file, a local signed policy bundle, and only the services the site needs. Each release is specified to ship a parity table for Kubernetes and file-configured modes. | Air-gapped sites, edge deployments, evaluation |
+
+### Topology by agent archetype
+
+Different agent architectures present different control surfaces. The topology maps to four common archetypes:
+
+| Archetype | Primary enforcement | Key controls | Why |
+|-----------|-------------------|--------------|-----|
+| **RAG assistant** | Gateway | Data zones, spotlighting, taint, fast-path inspection | Use the verified source and signed grant to assign a zone. Treat content without a valid source grant as Zone 3. Spotlighting and taint tracking limit how the agent can use it. |
+| **Browser / computer-use agent** | Gateway + boundary sidecar | Sandbox, egress enforcement, action classes, human approval | The agent can reach arbitrary URLs and interact with live systems. Egress default-deny and sandbox isolation bound the blast radius. |
+| **Coding agent (IDE / CI)** | Advisory hook + gateway or boundary sidecar | Tool pins, code-execution action class, hop budget, kill switch | A hook can advise and record. Require remote high-impact actions to cross a gateway or a sidecar that meets the boundary conditions in the [specification](spec/architecture.md). |
+| **Multi-agent orchestrator** | Gateway | Delegation tokens, hop budget, per-tree taint, kill by tree | Each delegation narrows authority. The [hop budget](spec/architecture.md#what-spends-a-hop) has a default of 2 hops and a ceiling of 3. Calls to agents and agentic tool servers spend a hop. |
 
 ---
 
@@ -97,12 +106,12 @@ Availability is **derived from dependencies**, not asserted. A call succeeds onl
 | High-impact calls | `0.9999^7 * 0.9998 * 0.9995` | 99.86% (`99.8600%`) | **99.85%** | ~65 minutes (exact: 64.8 min; Derived = 60.5 min) |
 
 **Notes:**
-- **Model / read-only excludes Vault lease outages** because model routes ride through one 60 s cached lease (`Vault / vault adapter`), yielding `0.9999^3 * 0.9998 = 99.9500%` (including Vault synchronously would give `99.9400%`).
-- **Allowed Downtime is computed from the rounded Target SLA**, not the raw Derived product, leaving operational headroom above the independent-failure product.
-- **External exclusions:** Upstream model providers, third-party SaaS backends, enterprise IdPs, key manager, and SPIRE are absent from the product — key manager and SPIRE tolerate outages longer than their recovery times, while external providers have their own SLAs.
-- **Deep path is counted at its worst.** Hold mode and the approval fallback absorb slowness and short outages, so the real high-impact figure is better than the product.
-- **99.99% is not promised per call.** A chain of fail-closed services cannot reach four nines; the document does not pretend otherwise.
-- Each budget is an operating objective with an **owner**, a **burn-rate alert**, and a **fault-injection test**.
+- Model / read-only excludes Vault lease outages — model routes ride a 60 s cached lease.
+- Allowed downtime is from the rounded Target SLA, not the raw product — this leaves operational headroom.
+- External providers (model, SaaS, IdP, key manager, SPIRE) are excluded — they have their own SLAs or tolerate outages beyond recovery time.
+- Deep path is counted at its worst. Hold mode and the approval fallback absorb slowness.
+- 99.99% is not promised per call. A chain of fail-closed services cannot reach four nines.
+- Each budget has an **owner**, a **burn-rate alert**, and a **fault-injection test**.
 
 ---
 
@@ -185,7 +194,7 @@ The gateway uses the Registry's recorded action classes and effects for tools an
 
 ## Cost Model
 
-No unit cost is quoted before measurement. The drivers and sizing formulas are fixed so a deployment can be sized from its own traffic.
+No unit cost is quoted before measurement. Drivers and sizing formulas let a deployment be sized from its own traffic.
 
 ### Cost Drivers
 
@@ -258,13 +267,13 @@ Each runbook is a versioned document in `docs/how-to` (the index is [`runbooks.m
 | **Deep-path outage** | Deep-path availability alert | Platform on-call | Capacity restored or auditor swapped in 30 min | High-impact calls beyond the approval fallback |
 | **Clock fault** | Node reports skew > 500 ms | Platform on-call | Node drained in 5 min | That node (already stale) |
 
-**Every runbook's last column answers the question the on-call engineer actually faces at 3 AM: what breaks if I do this now.**
+The last column answers the 3 AM question: what breaks if I do this now.
 
 ---
 
 ## Drills
 
-Procedures decay unless they are run.
+Untested procedures decay.
 
 | Drill | Frequency | What It Proves |
 |-------|-----------|---------------|
@@ -284,18 +293,18 @@ Procedures decay unless they are run.
 
 ### Testing the Humans
 
-Approval is a control performed by people, and its quality is measured like any other control.
+Approval is a human control. Its quality is measured like any other.
 
 - **Drill tickets** are synthetic, issued on real queues. Some show a signing page that disagrees with the notice. Others have plausible but out-of-pattern requests.
-- **False-accept rate** per group: the share of drill tickets that should have been refused and were approved. Median time-to-decision is recorded.
-- **Threshold:** proposed 5%, set from first quarter of data. A group above threshold moves to entry mode and repeats training.
-- **A drill can never execute.** Drill tickets target a test identity against a sink backend; their approvals are void by construction.
+- **False-accept rate** per group: share of drill tickets that should have been refused and were approved. Median time-to-decision recorded.
+- **Threshold:** proposed 5%, set from first quarter of data. Groups above threshold move to entry mode and repeat training.
+- **A drill can never execute.** Drill tickets target a test identity against a sink backend; approvals are void by construction.
 
 ---
 
 ## Disaster Recovery
 
-Each cluster has its own controller, Token Service keys, and policy bundles. No request crosses regions. Active-active state across regions is deferred. The recovery story is deliberately simple: a lost cluster's trees die, and its users start elsewhere.
+Each cluster has its own controller, Token Service keys, and policy bundles. No request crosses regions. Active-active is deferred. A lost cluster's trees die, and its users start elsewhere.
 
 ### Cross-Region Replication
 
@@ -318,7 +327,7 @@ Each cluster has its own controller, Token Service keys, and policy bundles. No 
 - **Cumulative limits restart conservatively.** Each surviving cluster rebuilds running totals from receipts in object-lock storage before serving high-impact calls under a cumulative limit.
 - **Residency can forbid failover.** A tenant whose data may be processed only in the lost region waits for that region. The processing-domain matrix decides, never the load balancer.
 
-The regional failover procedure is a runbook exercised twice a year.
+The planned regional failover drill runs twice a year.
 
 ---
 

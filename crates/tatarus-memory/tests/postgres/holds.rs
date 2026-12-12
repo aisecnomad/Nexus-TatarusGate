@@ -239,6 +239,7 @@ fn decide(db: &Database, owner: &UserHandle, id: u8, login: &str, active: bool) 
     let subject = owner.as_str();
     let query = format!(
         "SET SESSION AUTHORIZATION {login};
+         SET lock_timeout = '1s';
          SELECT tatarus_memory.set_legal_hold('finance','{subject}','00000000-0000-0000-0000-{id:012}',{active})"
     );
     db.sql(DATABASE, &query).trim().to_owned()

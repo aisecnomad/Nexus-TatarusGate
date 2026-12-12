@@ -1,10 +1,8 @@
-# Minimal Agentgateway Patch Set — Five Hook Gaps
+# Minimal agentgateway patch set
 
-**Status:** Draft for independent review  
-**Target:** Thin fork (≤20 upstream files)  
-**Related:** Phase 0 hooks inventory  
+**Status:** Draft | **Target:** Thin fork (≤ 20 upstream files) | **Related:** [Phase 0 hooks](phase-0-hooks.md)
 
-This document proposes the smallest set of patches required to close the five known hook gaps in agentgateway while preserving the weekly-rebase model.
+The smallest set of patches to close five hook gaps in agentgateway while preserving the weekly-rebase model.
 
 ## Rehearse the integration fork
 

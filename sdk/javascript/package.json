@@ -1,0 +1,8 @@
+{
+  "name": "tatarusgate-vercel-adapter-tests",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": { "test": "node --test vercel.test.mjs" },
+  "devDependencies": { "ai": "6.0.346", "zod": "4.6.6" }
+}

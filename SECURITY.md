@@ -1,6 +1,6 @@
 # Security Policy
 
-TatarusGate is in active pre-Release 1a development. No release has been published: there is no container image, package, Helm chart, or prebuilt binary. The repository holds library crates, the `tatarusctl` command-line tool, which is built from source (`cargo run --locked -p tatarusctl`), a Go controller and a Python reference gateway. None of them is a supported release. A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
+> **Pre-Release 1a.** No release has been published. There is no container image, package, Helm chart, or prebuilt binary. Build the CLI from source with `cargo run --locked -p tatarusctl`. A documented control is not a shipped control until its acceptance evidence is linked.
 
 ## Reporting a vulnerability
 
@@ -17,7 +17,7 @@ Include:
 - Which part of the repository is affected
 - Your view of the severity, if you have one
 
-We aim to acknowledge a report within **48 hours** and to give an initial triage within **5 business days**. Those are targets for a project that does not yet have a release to patch.
+Target: acknowledge within **48 hours**, initial triage within **5 business days**.
 
 ## Scope
 

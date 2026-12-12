@@ -7,6 +7,7 @@
 
 pub mod erasure;
 mod guard;
+mod live;
 mod postgres;
 mod promotion;
 
@@ -16,15 +17,19 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    BackendName, DataZone, GroupName, Namespace, OperationId, Sha256Digest, SpiffeId, Subject,
-    TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
+    BackendName, DataZone, EnforcementMode, GroupName, Namespace, OperationId, Sha256Digest,
+    SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_inspection::SpotlightingSeed;
 use zeroize::Zeroizing;
 
 pub use guard::{Guard, GuardConfig, ReadEntry, ReadResult};
+pub use live::{EntryPolicy, LiveEnforcement};
 pub use postgres::{MemoryKeys, POSTGRES_SCHEMA, PostgresStore};
-pub use promotion::{PersonalPromotion, PromotionBinding, PromotionCommit, PromotionProvenance};
+pub use promotion::{
+    PromotionBinding, PromotionCommit, PromotionProvenance, PromotionRequest as PersonalPromotion,
+    PromotionRequest,
+};
 
 /// Largest text accepted per entry, on either path.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024;
@@ -79,8 +84,45 @@ pub struct EntryKey {
     pub id: OperationId,
 }
 
+/// Registry classification of the access path, independent of the entry key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPath {
+    /// MCP/REST memory server or managed memory API.
+    Remote,
+    /// In-process saves, checkpointing and file memory.
+    InProcess,
+    /// Framework-mediated native driver.
+    NativeDriver,
+}
+
+/// Resolved by the trusted route adapter, never deserialized from a request.
+/// Refuse the session when the current mode or store binding is unavailable.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryRoute<'a> {
+    /// Current enforcement point, after any sidecar demotion.
+    pub mode: EnforcementMode,
+    /// Path used to reach this specific store.
+    pub path: MemoryPath,
+    /// Approved store from the authenticated route.
+    pub store: &'a BackendName,
+}
+
+impl MemoryRoute<'_> {
+    fn covers(self, store: &BackendName) -> bool {
+        self.store == store
+            && match self.path {
+                MemoryPath::Remote => self.mode.is_boundary(),
+                MemoryPath::InProcess | MemoryPath::NativeDriver => {
+                    self.mode == EnforcementMode::Middleware
+                }
+            }
+    }
+}
+
 /// Authenticated facts supplied by the enforcement point for this call.
 pub struct Session<'a> {
+    /// Trusted deployment and store binding for all operations in the session.
+    pub route: MemoryRoute<'a>,
     /// Namespace from verified workload identity and the route.
     pub tenant: &'a Namespace,
     /// Verified processing domain of the route.
@@ -219,7 +261,7 @@ pub trait Enforcement: Sync {
     /// Re-read the authenticated tree at the write decision, after the exact
     /// candidate is frozen. Return Unknown for any unresolved read, rollback
     /// or uncertain authority. The session snapshot is only a floor.
-    /// Adapters without a live authority cannot create curated data.
+    /// Adapters without a live authority cannot persist data in any partition.
     fn current_taint(
         &self,
         _session: &Session<'_>,
@@ -234,6 +276,23 @@ pub trait Enforcement: Sync {
         key: &EntryKey,
         action: Action,
     ) -> Result<bool, Unavailable>;
+
+    /// Mediate the complete storage read. The future is unpolled until
+    /// authorization succeeds. Live adapters reserve a lease before polling.
+    fn mediate_read<T: Send>(
+        &self,
+        session: &Session<'_>,
+        _key: &EntryKey,
+        read: impl Future<Output = Result<(T, TaintFlags), Error>> + Send,
+    ) -> impl Future<Output = Result<T, Error>> + Send {
+        async {
+            let (entry, flags) = read.await?;
+            if flags.is_tainted() {
+                self.raise_taint(session.tree, flags).await?;
+            }
+            Ok(entry)
+        }
+    }
 
     /// Commits a monotonic taint update to the live tree before releasing read content.
     fn raise_taint(

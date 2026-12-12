@@ -26,11 +26,16 @@ components:
     - tatarus-net
     - tatarus-schema
     - tatarus-edge-auth
+    - tatarus-trace
+    - tatarus-receipt-spool
     note: 'tatarus-pep provides the typed 8-gate enforcement hook shared by both data planes
       and exercised end-to-end against tatarus-engine in crates/tatarus-engine/tests/eight_gate_slice.rs
       (PR #151), alongside strict MCP mediation, transport, and edge OAuth 2.1 validation
       (tatarus-edge-auth, ADR 0025). The level stays primitives until a running network enforcement
-      point binary closes live proxy execution.'
+      point binary closes live proxy execution. tatarus-trace is the Gate 1 check of W3C trace
+      context and baggage and an OTLP/HTTP exporter to a collector over mutual TLS; no binary calls
+      it yet (TR1). tatarus-receipt-spool is the local receipt spool an enforcement point records
+      standard receipts through; nothing calls it yet either (RS1).'
   token-service:
     level: library
     crates:
@@ -95,12 +100,18 @@ components:
     crates:
     - tatarus-wal
     - tatarus-dispatch-record
+    - tatarus-wald
     note: Framed log, signed statements, replica server, quorum client, reconciliation, and the dispatch-boundary
-      recorder (intent durable before forward payload release, outcome after).
+      recorder (intent durable before forward payload release, outcome after). `tatarus-wald` is one
+      replica as a process, whose grants come from a signed, versioned access document
+      (`tatarus_wal::SignedAccess`); its configuration names no grantee and still chooses the
+      trust-root pin (WD9). Its tests run three replica processes on loopback. Nothing deploys it yet, and the readers of the log still take their
+      grants from their own configuration.
   audit-ledger:
     level: library
     crates:
     - tatarus-audit-ledger
+    - tatarus-receipt-spool
     - tatarus-wal
     - tatarus-trust
     - tatarus-crypto
@@ -113,8 +124,12 @@ components:
       trees, a retention sweep under the 400-day/30-day default policy that keeps held records past their
       period and deletes them at the next sweep after the hold is lifted, RFC 8785 canonical SHA-256
       digested receipts for placing and lifting, is_held queries for callers to apply during erasure, and
-      authorisation as a port because OBS-Q16 leaves the role open. No network server or
-      external database is built here.
+      tenant compliance review (OBS-Q16). One enrolled person may place a hold. Two distinct
+      people must approve its release. The embedding service supplies authenticated identities
+      and durable storage.
+      The node's local spool (tatarus-receipt-spool) signs, chains, seals and ships receipts
+      and checkpoints to the ledger (RMP-016, OBS-058..064, DEP-162..164, DAT-170).
+      Tests exercise the ledger in process. Network integration is pending (RS1).
   egress:
     level: library
     crates:
@@ -162,27 +177,36 @@ components:
     level: library
     crates:
     - tatarus-vault
+    - tatarus-vault-hashicorp
     note: External vault adapter port (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager, Azure
       Key Vault) and egress credential broker enforcing delegation-token/call-handle proof, zero agent
       credential exposure (Zeroize, Debug redaction, direct-agent-read refusal, response scrubbing), short-lived
       credential ceilings, 250 ms deadline, 503 tool outage, and single 60 s model-route outage lease.
-      Live external vault HTTP/SDK adapters and Phase 4 native Token Vault storage are separate.
+      tatarus-vault-hashicorp is the port over a real HashiCorp Vault or OpenBao HTTP API (a certificate
+      login with the workload SVID, and only leased secrets, over mutual TLS). AWS, GCP and Azure adapters
+      and Phase 4 native Token Vault storage are separate. Nothing outside tatarus-vault calls the broker
+      (VH1).
   relationship-store:
     level: library
     crates:
     - tatarus-relationship
+    - tatarus-relationship-openfga
     note: OpenFGA/ReBAC relationship and task-scope adapter enforcing both user-to-record relationship
       and record-in-task-scope membership, monotonically narrowing TaskScope, 50 ms deadline, fail-closed
       HTTP 503 with Retry-After on outage, read-only-only <= 5 s cache fallback, and cycle-safe bounded
-      traversal. Live OpenFGA HTTP/gRPC client wiring is separate.
+      traversal. tatarus-relationship-openfga is the port over a real OpenFGA HTTP API (one batch check
+      under a pinned model, over mutual TLS). No Engine or binary runs Gate 5 against a store (RS1).
   policy-advisor:
     level: library
     crates:
     - tatarus-pap
     - tatarus-policy
+    - tatarus-advisor-opa
     note: Restrict-only External OPA Policy Advisor contract (5 ms same-host, <= 50 ms remote),
       distinguishing 503 deadline misses from 403 policy_error on malformed or rule-less
-      answers, hold unioning, and second-pass re-evaluation. No network daemon is built here.
+      answers, hold unioning, and second-pass re-evaluation. `tatarus-advisor-opa` is the adapter
+      from the Engine port to the Data API of an Open Policy Agent on a local Unix socket. No
+      shipped binary consults it (OA1), and the remote mTLS advisor is not built (OA3).
   pap:
     level: library
     crates:

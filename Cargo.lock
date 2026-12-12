@@ -2301,6 +2301,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ac9aa371f599d22256307c24a9d748c041e548cbf599f35d890f9d365361790"
 
 [[package]]
+name = "tatarus-advisor-opa"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-engine",
+ "tatarus-net",
+ "tatarus-pep",
+ "tatarus-policy",
+ "tatarus-schema",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tatarus-agentbom"
 version = "0.1.0"
 dependencies = [
@@ -2388,10 +2411,13 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2673,6 +2699,7 @@ dependencies = [
  "tatarus-registry",
  "tatarus-revocation",
  "tatarus-token-api",
+ "tatarus-token-service",
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",
@@ -2912,6 +2939,7 @@ dependencies = [
  "tatarus-inspection",
  "tatarus-net",
  "tatarus-registry",
+ "tatarus-state-store",
  "tatarus-trust",
  "tempfile",
  "thiserror",
@@ -3056,6 +3084,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-receipt-spool"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tatarus-audit-ledger",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-registry"
 version = "0.1.0"
 dependencies = [
@@ -3078,6 +3121,28 @@ dependencies = [
  "serde",
  "tatarus-core",
  "thiserror",
+]
+
+[[package]]
+name = "tatarus-relationship-openfga"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-relationship",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -3327,6 +3392,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-trace"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tatarus-trust"
 version = "0.1.0"
 dependencies = [
@@ -3358,6 +3443,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-vault-hashicorp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-vault",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-wal"
 version = "0.1.0"
 dependencies = [
@@ -3375,6 +3482,28 @@ dependencies = [
  "tatarus-trust",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tatarus-wald"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-revocation-state",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
  "tokio",
  "tracing",
 ]

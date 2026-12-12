@@ -1180,6 +1180,8 @@ The window bounds exposure. It does not remove it. A finding that spans more tha
 
 ## Data protection
 
+> **Design rationale.** Content inspection may miss instructions in untrusted data. A benign verdict cannot grant authority.
+
 Sensitive data is controlled by where it may go, not only by what it looks like. Detection supplies labels. Processing domains and taint rules decide the flow.
 
 
@@ -1439,6 +1441,8 @@ Sandboxes start as plain Kubernetes runtime classes with a reference profile. An
 
 ## Supply chain and closed-loop governance
 
+> **Design rationale.** An agent depends on three supply chains — its data, its model and its tools. The [gateway incidents](#why-the-assumption-is-realistic) illustrate why a signature alone cannot establish where a component was built.
+
 Nothing can be called until its signed evidence has been verified, and anything running outside the approved inventory is found and contained. Admission is the first half of the loop. Discovery and response are the second.
 
 *Figure. The governance loop, from a signed bill of materials to discovery and response. The source drawing is not embedded.*
@@ -1488,6 +1492,8 @@ Two tracks. A component the organisation can build is admitted on evidence about
 
 
 ### What an AgentBOM configures
+
+> **Design rationale.** TatarusGate uses a signed AgentBOM to identify an agent's dependencies and their sources. The [compliance mappings](../compliance.md#framework-mappings) explain how this inventory can support an assessment.
 
 CycloneDX 1.7 JSON is the format, referenced by digest. SPDX 3.0 import is deferred. The reference projection lists the repository's agent as the main component, remote MCP servers and A2A endpoints as application components, models as machine-learning models, prompts, memory and retrieval sources as data, and tools, skills and guardrails as libraries. Each tool carries its definition hash and the hash scheme, rfc8785-jcs-v2.
 

@@ -226,6 +226,10 @@ class EngineClient:
             "strands",
             "google_adk",
             "crewai",
+            "vercel_ai",
+            "claude_code",
+            "codex_cli",
+            "gemini_cli",
         ) or not _text(txn):
             raise ValueError("invalid_registration")
         started = time.monotonic()

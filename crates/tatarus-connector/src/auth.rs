@@ -82,6 +82,8 @@ impl TokenTrust {
 /// What a verified credential says about the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authorized {
+    /// The most recent actor from the authenticated delegation.
+    pub actor: Option<SpiffeId>,
     /// The delegation tree the call is part of.
     pub txn: Txn,
     /// The token spent on this call.
@@ -322,6 +324,7 @@ impl Authorizer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spend(&claims.jti, body, until, now, self.replay_capacity)?;
         Ok(Authorized {
+            actor: claims.act.as_ref().map(|chain| chain.current().clone()),
             txn: claims.txn.clone(),
             jti: claims.jti.clone(),
             sub: claims.sub.clone(),

@@ -16,7 +16,7 @@ use tatarus_memory::erasure::{
 use tatarus_memory::{EntryKey, Insert, Owner, PostgresStore, Record, Store, Unavailable};
 use tatarus_net::IdentitySource;
 
-use super::{DATABASE, Database, Keys, WRITER, connect_eraser};
+use super::{DATABASE, Database, Keys, WRITER, connect_eraser, holds};
 
 struct Approval(Sha256Digest);
 
@@ -305,55 +305,23 @@ pub(super) async fn exercise(
     // Verify that the prior operation survived the failed retry. Await its
     // rollback on this session before the synchronous fixture takes the lock.
     assert!(service.blocks(&key, &[]).await.unwrap());
-    // The custody migration and the reviewer migration can land in either
-    // order. Require exactly one coherent fixture schema, with no fallback
-    // after a rejected decision. Each db.sql call opens a separate session.
-    let schema = db.sql(
-        DATABASE,
-        "SELECT to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NOT NULL,
-                to_regprocedure('tatarus_memory.set_legal_hold(text,text,uuid,boolean)') IS NOT NULL,
-                to_regclass('tatarus_memory.hold_reviewer') IS NOT NULL",
-    );
-    assert!(matches!(schema.trim(), "t|f|f" | "f|t|t"));
-    let quorum = schema.trim() == "f|t|t";
-    let subject = owner.as_str();
-    let hold = |active: bool| {
-        if quorum {
-            let decide = |reviewer: &str, place: bool| {
-                db.sql(
-                    DATABASE,
-                    &format!(
-                        "SET lock_timeout = '1s'; SET SESSION AUTHORIZATION {reviewer};
-                     SELECT tatarus_memory.set_legal_hold('finance','{subject}',
-                         '00000000-0000-0000-0000-000000000044',{place})"
-                    ),
-                )
-            };
-            if active {
-                assert_eq!(decide("reviewer_a", true).trim(), "placed");
-                assert_eq!(decide("reviewer_a", false).trim(), "pending");
-            } else {
-                assert_eq!(decide("reviewer_b", false).trim(), "lifted");
-            }
-        } else {
-            db.sql(
-                DATABASE,
-                &format!(
-                    "SET lock_timeout = '1s';
-                 SELECT tatarus_memory.set_legal_hold('finance','{subject}',{active})"
-                ),
-            );
-        }
-    };
-    hold(true);
+    holds::place(db, &owner, 4);
     provider.lagging.store(false, Ordering::SeqCst);
-    assert_eq!(
-        service.erase(&plan, &approval).await,
-        Ok(Outcome::LegalHold)
-    );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    assert!(provider.record.lock().unwrap().is_some());
-    hold(false);
+    for first_vote in [false, true] {
+        if first_vote {
+            // Repeated votes and an alias of the same person are still one vote.
+            holds::request_lift(db, &owner, 4);
+        }
+        assert_eq!(
+            service.erase(&plan, &approval).await,
+            Ok(Outcome::LegalHold)
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(provider.record.lock().unwrap().is_some());
+        assert_eq!(manager.active.lock().unwrap().len(), 2);
+        assert!(service.blocks(&key, &[]).await.unwrap());
+    }
+    holds::complete_lift(db, &owner, 4);
 
     manager.wrong_receipt.store(true, Ordering::SeqCst);
     assert_eq!(service.erase(&plan, &approval).await, pending());

@@ -1,7 +1,6 @@
-# Security Invariants — TatarusGate (World-Class Baseline)
+# Security invariants
 
-**Purpose:** Non-negotiable properties that every component and every release must satisfy.  
-**Level:** Top 0.1% — designed so that a single violated invariant is a release blocker.
+Non-negotiable properties. A single violated invariant is a release blocker.
 
 ## Core Invariants
 
@@ -18,17 +17,17 @@
 | INV-09 | Supply-chain pin | Tool and model versions pinned by signed AgentBOM; unsigned = deny | Admission controller + signature verification |
 | INV-10 | Data zones respected | Every input carries a provenance zone set from its source. Only Zones 1 and 2 may instruct. Zone 3 content never authorises or instructs, and a tree that has read Zone 3 content while holding sensitive data needs approval to reach an external sink | Spotlighting + zone attribution + taint propagation tests |
 
-## Operational Requirements
+## Operational requirements
 
 - Record a passing test and its checked revision in Verified CI for each invariant before claiming coverage.
 - Latency budgets are measured on the reference rig and published.
 - Independent review required before any control is claimed as supported.
 - Record the revision, conditions, and result for each release evaluation.
 
-## Residual Risks (Must Be Documented)
+## Residual risks
 
-- Adaptive prompt injection that stays within allowed tool calls (mitigated by behavior profiling — future).
-- Provider-hosted tools that cannot be spotlighted (require higher approval bar).
+- Adaptive prompt injection within allowed tool calls (behaviour profiling — future).
+- Provider-hosted tools that cannot be spotlighted (higher approval bar).
 - Quantum-resistant algorithms not yet mandatory (hybrid mode planned).
 
 These invariants are the floor. Team policies may only strengthen them.

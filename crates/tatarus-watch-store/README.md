@@ -56,3 +56,22 @@ test key is gone, and a new dual-approved search returning only retained
 events. The fixture simulates removal from custody. Production recovery
 also needs proof of key destruction and reconciliation of the access
 ledger since the backup before allowing searches.
+
+## Key retirement
+
+Keep retirement credentials separate from collection and search. Enrol the
+operator SPIFFE identity and retirement quorum in `retirement::Worker`.
+Have two distinct people sign the `RETIRE_TYPE` grant over the operation,
+operator, tenant, jurisdiction, complete period and lifetime after the cutoff.
+The worker checks the authenticated peer, both signers and the immutable
+schedule before calling `RetirementCustody`. It checks the receipt against
+the exact request and re-reads the period before returning success.
+
+The custody implementation must independently check holds and grant expiry
+at commit, retire the encryption and index secrets everywhere, retain the
+attestation in the private ledger and deduplicate by operation and request.
+An ambiguous acknowledgement, partial deletion or a still-resolvable key
+needs reconciliation against custody. Retry the identical request only while
+it remains valid. Never restore a retired secret to resolve a failed read.
+The PostgreSQL fixture uses disposable in-process custody. A deployment must
+supply and independently qualify its actual custody provider.

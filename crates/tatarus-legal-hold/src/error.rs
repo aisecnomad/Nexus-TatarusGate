@@ -64,8 +64,7 @@ pub enum LegalHoldError {
         /// The length given, in bytes.
         given: usize,
     },
-    /// The authorisation port refused the actor. See the crate documentation
-    /// on open question OBS-Q16 for why the role is not fixed here.
+    /// Missing reviewer authority or a missing, stale or duplicate endorsement.
     #[error("the actor is not authorised to {action} a legal hold")]
     NotAuthorised {
         /// What the actor asked to do.

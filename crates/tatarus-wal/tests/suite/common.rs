@@ -129,7 +129,7 @@ impl KeyManager for HardwareManager<'_> {
     }
 }
 
-fn access_policy() -> AccessPolicy {
+pub(crate) fn access_policy() -> AccessPolicy {
     let named = |name: &str| spiffe("tatarus-system", name);
     AccessPolicy {
         issuer: named("issuer"),
@@ -150,7 +150,7 @@ fn access_policy() -> AccessPolicy {
 /// A certificate authority for node audit keys: pinned roots, an enrolment
 /// signing key and its certificate.
 pub(crate) struct Pki {
-    _dir: TempDir,
+    dir: TempDir,
     pub(crate) roots: Arc<TrustRoots>,
     enrolment_key: SigningKey,
     enrolment_cert: tatarus_crypto::dsse::Envelope,
@@ -163,6 +163,10 @@ pub(crate) struct Node {
 }
 
 impl Pki {
+    pub(crate) fn checkpoint_store(&self) -> SoftwareKeyStore {
+        SoftwareKeyStore::open(&self.dir.path().join("keys")).unwrap()
+    }
+
     /// An authority whose key manager reports `custody` (hardware or
     /// evaluation).
     pub(crate) fn new(custody: KeyCustody) -> Self {
@@ -180,6 +184,7 @@ impl Pki {
             RootKeyClass::Revocation,
             RootKeyClass::Freshness,
             RootKeyClass::Enrolment,
+            RootKeyClass::LedgerCheckpoint,
         ]
         .into_iter()
         .map(|class| TrustRoot {
@@ -211,7 +216,7 @@ impl Pki {
         )
         .unwrap();
         Self {
-            _dir: dir,
+            dir,
             roots,
             enrolment_key,
             enrolment_cert,

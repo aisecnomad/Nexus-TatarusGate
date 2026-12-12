@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use tatarus_core::{Clock, ManualClock, PersonId, SpiffeId, Subject, Txn, UnixMillis, UserHandle};
+use tatarus_core::{
+    Clock, ManualClock, Namespace, PersonId, SpiffeId, Subject, Txn, UnixMillis, UserHandle,
+};
 use tatarus_crypto::sha256;
 use tatarus_legal_hold::{
     Actor, ActorAllowList, DAY, DenyAll, Disposition, HOLD_RECEIPT_SCHEMA, HoldAction, HoldId,
@@ -25,6 +27,14 @@ fn tree(n: u8) -> Txn {
     Txn::from_random([n; 16])
 }
 
+fn tenant() -> Namespace {
+    Namespace::parse("finance").unwrap()
+}
+
+fn reviewer() -> Actor {
+    Actor::Person(PersonId::parse("person:compliance-1").unwrap())
+}
+
 fn officer() -> Actor {
     Actor::Person(PersonId::parse("person:legal-7f3a9c").unwrap())
 }
@@ -40,10 +50,13 @@ fn intruder() -> Actor {
 }
 
 fn register() -> LegalHoldRegister {
-    LegalHoldRegister::new(Box::new(ActorAllowList::new([
-        officer(),
-        compliance_service(),
-    ])))
+    LegalHoldRegister::new(
+        tenant(),
+        Box::new(ActorAllowList::new(
+            tenant(),
+            [reviewer(), officer(), compliance_service()],
+        )),
+    )
 }
 
 fn record(
@@ -156,6 +169,10 @@ fn obs_110_hold_suspends_deletion_for_named_subject_and_tree_until_lifted() {
 
     // Lifting deletes nothing by itself: the store is untouched and the hold
     // remains on record.
+    register
+        .endorse_lift(hold_id, &reviewer(), clock.now())
+        .unwrap();
+    assert!(register.get(hold_id).unwrap().is_active());
     let lifted = register.lift(hold_id, &officer(), clock.now()).unwrap();
     assert_eq!(lifted.kind(), HoldReceiptKind::Lifted);
     assert_eq!(store.len(), 3);
@@ -186,12 +203,11 @@ fn obs_111_placing_and_lifting_each_leave_a_receipt() {
     let (hold_id, placed) = register
         .place(spec, &officer(), T0.plus(Duration::from_secs(1)))
         .unwrap();
+    register
+        .endorse_lift(hold_id, &officer(), T0.plus(Duration::from_secs(1)))
+        .unwrap();
     let lifted = register
-        .lift(
-            hold_id,
-            &compliance_service(),
-            T0.plus(Duration::from_secs(2)),
-        )
+        .lift(hold_id, &reviewer(), T0.plus(Duration::from_secs(2)))
         .unwrap();
 
     assert_eq!(placed.kind(), HoldReceiptKind::Placed);
@@ -199,7 +215,15 @@ fn obs_111_placing_and_lifting_each_leave_a_receipt() {
     assert_eq!(placed.hold_id(), hold_id);
     assert_eq!(lifted.hold_id(), hold_id);
     assert_eq!(placed.actor(), &officer());
-    assert_eq!(lifted.actor(), &compliance_service());
+    assert_eq!(lifted.actor(), &reviewer());
+    assert_eq!(lifted.tenant(), &tenant());
+    assert!(placed.endorsement().is_none());
+    assert_eq!(lifted.endorsement().unwrap().by, officer());
+    let encoded = std::str::from_utf8(lifted.canonical_bytes()).unwrap();
+    assert!(encoded.contains(officer().as_str()));
+    assert!(encoded.contains(tenant().as_str()));
+    assert!(encoded.contains(r#""endorsed_at":"2026-01-01T00:00:01.000Z""#));
+    assert!(encoded.contains(r#""at":"2026-01-01T00:00:02.000Z""#));
     assert_eq!(placed.targets(), lifted.targets());
     assert_ne!(placed.digest(), lifted.digest());
     assert_ne!(placed.canonical_bytes(), lifted.canonical_bytes());
@@ -292,8 +316,11 @@ fn a_record_within_retention_is_kept_for_that_reason_even_when_held() {
 
 #[test]
 fn capacity_is_bounded_and_pruning_lifted_holds_frees_it() {
-    let mut register =
-        LegalHoldRegister::with_capacity(Box::new(ActorAllowList::new([officer()])), 2);
+    let mut register = LegalHoldRegister::with_capacity(
+        tenant(),
+        Box::new(ActorAllowList::new(tenant(), [officer(), reviewer()])),
+        2,
+    );
     assert_eq!(register.capacity(), 2);
     let spec = |n: u8| HoldSpec::new([HoldTarget::Subject(user(n))], "x").unwrap();
     let (first, _) = register.place(spec(1), &officer(), T0).unwrap();
@@ -307,6 +334,9 @@ fn capacity_is_bounded_and_pruning_lifted_holds_frees_it() {
     assert!(!register.is_held(&user(3)));
 
     // A lifted hold still occupies its slot until pruned.
+    register
+        .endorse_lift(first, &reviewer(), T0.plus(DAY))
+        .unwrap();
     register.lift(first, &officer(), T0.plus(DAY)).unwrap();
     assert_eq!(
         register.place(spec(3), &officer(), T0),
@@ -329,7 +359,11 @@ fn a_hold_cannot_be_lifted_twice_and_an_unknown_hold_cannot_be_lifted() {
     let spec = HoldSpec::new([HoldTarget::Tree(tree(7))], "x").unwrap();
     let (hold_id, _) = register.place(spec, &officer(), T0).unwrap();
     assert!(register.is_tree_held(&tree(7)));
-    assert!(register.lift(hold_id, &officer(), T0.minus(DAY)).is_err());
+    register.endorse_lift(hold_id, &reviewer(), T0).unwrap();
+    assert_eq!(
+        register.lift(hold_id, &officer(), T0.minus(DAY)),
+        Err(LegalHoldError::InvalidTime)
+    );
     assert!(register.is_tree_held(&tree(7)));
     assert!(register.get(hold_id).unwrap().is_active());
     register.lift(hold_id, &officer(), T0).unwrap();
@@ -370,7 +404,7 @@ fn an_unauthorised_actor_is_refused_by_the_port_and_nothing_changes() {
     assert!(register.get(hold_id).unwrap().is_active());
 
     // The default port refuses everyone.
-    let mut closed = LegalHoldRegister::new(Box::new(DenyAll));
+    let mut closed = LegalHoldRegister::new(tenant(), Box::new(DenyAll));
     let spec = HoldSpec::new([HoldTarget::Subject(user(8))], "x").unwrap();
     assert!(matches!(
         closed.place(spec, &officer(), T0),
@@ -400,8 +434,10 @@ fn receipt_bytes_are_deterministic_across_registers_and_target_order() {
     assert_eq!(placed_a.canonical_bytes(), placed_b.canonical_bytes());
     assert_eq!(placed_a.digest(), placed_b.digest());
 
-    let lifted_a = a.lift(id_a, &compliance_service(), T0.plus(DAY)).unwrap();
-    let lifted_b = b.lift(id_b, &compliance_service(), T0.plus(DAY)).unwrap();
+    a.endorse_lift(id_a, &officer(), T0.plus(DAY)).unwrap();
+    b.endorse_lift(id_b, &officer(), T0.plus(DAY)).unwrap();
+    let lifted_a = a.lift(id_a, &reviewer(), T0.plus(DAY)).unwrap();
+    let lifted_b = b.lift(id_b, &reviewer(), T0.plus(DAY)).unwrap();
     assert_eq!(lifted_a.canonical_bytes(), lifted_b.canonical_bytes());
     assert_eq!(lifted_a.digest(), lifted_b.digest());
 
@@ -483,7 +519,7 @@ fn the_memory_guard_erasure_path_sees_holds_come_and_go() {
                 "second",
             )
             .unwrap(),
-            &compliance_service(),
+            &reviewer(),
             T0,
         )
         .unwrap();
@@ -496,6 +532,7 @@ fn the_memory_guard_erasure_path_sees_holds_come_and_go() {
     );
     assert_eq!(register.active_holds().count(), 2);
 
+    register.endorse_lift(first, &reviewer(), T0).unwrap();
     register.lift(first, &officer(), T0).unwrap();
     assert!(register.is_held(&subject));
     assert_eq!(register.holding_subject(&subject), Some(second));
@@ -506,9 +543,182 @@ fn the_memory_guard_erasure_path_sees_holds_come_and_go() {
             .holds(&HoldTarget::Subject(subject.clone()))
     );
 
+    register.endorse_lift(second, &reviewer(), T0).unwrap();
     register.lift(second, &officer(), T0).unwrap();
     assert!(!register.is_held(&subject));
     assert!(!register.is_tree_held(&txn));
     assert_eq!(register.active_holds().count(), 0);
     assert_eq!(register.holds().count(), 2);
+}
+
+#[test]
+fn a_placement_never_authorizes_a_lone_release() {
+    let mut register = register();
+    let spec = HoldSpec::new([HoldTarget::Subject(user(1))], "case 1").unwrap();
+    let (id, _) = register.place(spec, &officer(), T0).unwrap();
+    assert_eq!(
+        register.lift(id, &officer(), T0),
+        Err(LegalHoldError::NotAuthorised {
+            action: HoldAction::Lift
+        })
+    );
+    assert!(register.is_held(&user(1)));
+}
+
+#[test]
+fn the_register_enforces_tenant_person_case_and_freshness() {
+    let spec = HoldSpec::new([HoldTarget::Subject(user(1))], "case").unwrap();
+    let mut wrong = LegalHoldRegister::new(
+        Namespace::parse("ops").unwrap(),
+        Box::new(ActorAllowList::new(tenant(), [officer(), reviewer()])),
+    );
+    assert!(wrong.place(spec.clone(), &officer(), T0).is_err());
+    assert!(wrong.is_empty());
+    let mut reg = register();
+    assert!(reg.place(spec.clone(), &compliance_service(), T0).is_err());
+    let (one, _) = reg.place(spec.clone(), &officer(), T0).unwrap();
+    let (two, _) = reg.place(spec, &officer(), T0).unwrap();
+    assert_eq!(
+        reg.endorse_lift(one, &officer(), UnixMillis(i64::MAX)),
+        Err(LegalHoldError::InvalidTime)
+    );
+    assert!(reg.endorse_lift(one, &compliance_service(), T0).is_err());
+    assert!(reg.endorse_lift(one, &intruder(), T0).is_err());
+    reg.endorse_lift(one, &officer(), T0).unwrap();
+    assert!(reg.lift(two, &reviewer(), T0).is_err());
+    assert!(reg.lift(one, &officer(), T0).is_err());
+    assert!(reg.lift(one, &compliance_service(), T0).is_err());
+    assert!(reg.endorse_lift(one, &reviewer(), T0).is_err());
+    reg.endorse_lift(one, &officer(), T0.plus(Duration::from_secs(299)))
+        .unwrap();
+    let cutoff = T0.plus(Duration::from_secs(300));
+    assert!(reg.lift(one, &reviewer(), cutoff).is_err());
+    assert_eq!(reg.active_holds().count(), 2);
+    assert!(reg.is_held(&user(1)));
+    reg.endorse_lift(one, &reviewer(), cutoff).unwrap();
+    assert!(reg.lift(one, &officer(), T0).is_err());
+    reg.lift(one, &officer(), cutoff).unwrap();
+    assert!(reg.is_held(&user(1)));
+    assert_eq!(reg.holding_subject(&user(1)), Some(two));
+}
+
+#[test]
+fn both_people_must_still_be_eligible_when_the_second_vote_arrives() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tatarus_legal_hold::{Hold, HoldAuthority};
+
+    #[derive(Debug)]
+    struct Directory {
+        roster: ActorAllowList,
+        officer_active: Arc<AtomicBool>,
+    }
+
+    impl HoldAuthority for Directory {
+        fn may_place(
+            &self,
+            tenant: &Namespace,
+            person: &PersonId,
+            _: &HoldSpec,
+            _: UnixMillis,
+        ) -> bool {
+            self.roster.contains(tenant, person)
+        }
+
+        fn may_lift(&self, tenant: &Namespace, person: &PersonId, _: &Hold, _: UnixMillis) -> bool {
+            self.roster.contains(tenant, person)
+                && (person.as_str() != officer().as_str()
+                    || self.officer_active.load(Ordering::SeqCst))
+        }
+    }
+
+    // Revoke the endorser and the confirmer in separate cases. The first
+    // vote must be valid before either refusal is tested.
+    for (first, second) in [(officer(), reviewer()), (reviewer(), officer())] {
+        let active = Arc::new(AtomicBool::new(true));
+        let directory = Directory {
+            roster: ActorAllowList::new(tenant(), [officer(), reviewer()]),
+            officer_active: active.clone(),
+        };
+        let mut reg = LegalHoldRegister::new(tenant(), Box::new(directory));
+        let spec = HoldSpec::new(
+            [HoldTarget::Subject(user(1)), HoldTarget::Tree(tree(5))],
+            "case",
+        )
+        .unwrap();
+        let (id, _) = reg.place(spec, &officer(), T0).unwrap();
+        reg.endorse_lift(id, &first, T0).unwrap();
+        active.store(false, Ordering::SeqCst);
+        assert_eq!(
+            reg.lift(id, &second, T0),
+            Err(LegalHoldError::NotAuthorised {
+                action: HoldAction::Lift
+            })
+        );
+        assert!(reg.is_held(&user(1)));
+        assert!(reg.is_tree_held(&tree(5)));
+        assert!(reg.get(id).unwrap().lifted().is_none());
+    }
+}
+
+#[test]
+fn two_spellings_of_one_person_cannot_lift_a_hold() {
+    let alias = Actor::Person(PersonId::parse("person:LEGAL-7F3A9C").unwrap());
+    let roster = ActorAllowList::new(tenant(), [officer(), alias.clone(), reviewer()]);
+    let mut reg = LegalHoldRegister::new(tenant(), Box::new(roster));
+    let spec = HoldSpec::new(
+        [HoldTarget::Subject(user(1)), HoldTarget::Tree(tree(5))],
+        "case",
+    )
+    .unwrap();
+    let (id, _) = reg.place(spec, &officer(), T0).unwrap();
+    reg.endorse_lift(id, &officer(), T0).unwrap();
+    assert_eq!(
+        reg.lift(id, &intruder(), T0),
+        Err(LegalHoldError::NotAuthorised {
+            action: HoldAction::Lift
+        })
+    );
+    assert!(reg.is_held(&user(1)));
+    assert!(reg.is_tree_held(&tree(5)));
+    assert!(reg.get(id).unwrap().lifted().is_none());
+    assert_eq!(
+        reg.lift(id, &alias, T0),
+        Err(LegalHoldError::NotAuthorised {
+            action: HoldAction::Lift
+        })
+    );
+    assert!(reg.is_held(&user(1)));
+    assert!(reg.is_tree_held(&tree(5)));
+    reg.lift(id, &reviewer(), T0).unwrap();
+    assert!(!reg.is_held(&user(1)));
+    assert!(!reg.is_tree_held(&tree(5)));
+}
+
+#[test]
+fn replacing_the_roster_preserves_holds_but_discards_outstanding_votes() {
+    let mut reg = register();
+    let spec = HoldSpec::new(
+        [HoldTarget::Subject(user(1)), HoldTarget::Tree(tree(5))],
+        "case",
+    )
+    .unwrap();
+    let (id, _) = reg.place(spec, &officer(), T0).unwrap();
+    reg.endorse_lift(id, &officer(), T0).unwrap();
+    reg.replace_authority(Box::new(ActorAllowList::new(tenant(), [reviewer()])));
+    assert!(reg.lift(id, &reviewer(), T0).is_err());
+    // Re-enrolment must not revive the vote from the previous roster.
+    reg.replace_authority(Box::new(ActorAllowList::new(
+        tenant(),
+        [reviewer(), officer()],
+    )));
+    assert!(reg.lift(id, &reviewer(), T0).is_err());
+    assert!(reg.is_held(&user(1)));
+    assert!(reg.is_tree_held(&tree(5)));
+    reg.endorse_lift(id, &officer(), T0).unwrap();
+    reg.lift(id, &reviewer(), T0).unwrap();
+    assert!(!reg.is_held(&user(1)));
+    assert!(!reg.is_tree_held(&tree(5)));
 }
