@@ -170,6 +170,14 @@ const ANNOTATION: &[u8] = br#"{"id":2,"jsonrpc":"2.0","method":"tools/call","par
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn annotation_requires_current_reversal_evidence_before_mint() {
+    // Each denial and retry belongs to one task. A fourth identical call in
+    // the same task would test the behaviour limit instead of the evidence.
+    for version in 2..=4 {
+        check_reversal_evidence(version).await;
+    }
+}
+
+async fn check_reversal_evidence(version: u64) {
     let mut world = World::new();
     world.annotation = true;
     let ca = world.take_ca();
@@ -199,7 +207,7 @@ async fn annotation_requires_current_reversal_evidence_before_mint() {
 
     // A highest route with current commit assurances can pass ordinary
     // preflight even when the signed reversal report is absent or outdated.
-    for version in 2..=4 {
+    {
         let mut file = world.registry_file(Some(600));
         file.version = version;
         let backend = &mut file.backends[0];
@@ -225,8 +233,8 @@ async fn annotation_requires_current_reversal_evidence_before_mint() {
         assert!(tokens.records().is_empty());
     }
     let refused = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(refused.intents.len(), 3);
-    assert_eq!(refused.outcomes.len(), 3);
+    assert_eq!(refused.intents.len(), 1);
+    assert_eq!(refused.outcomes.len(), 1);
     assert!(
         refused
             .outcomes
@@ -237,7 +245,7 @@ async fn annotation_requires_current_reversal_evidence_before_mint() {
 
     // Re-sign with the correct evidence and keep the same task and request.
     let mut file = world.registry_file(Some(600));
-    file.version = 5;
+    file.version = version.checked_add(1).unwrap();
     world.reload_registry(&harness.gateway, &file);
     let trust = harness.gateway.trust();
     let backend = &trust.registry.backends()[0];
