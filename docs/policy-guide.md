@@ -535,9 +535,6 @@ Requested in the AgentBOM, granted or narrowed by reviewers. Determines what an 
 
 ---
 
-## Further Reading
+## Further reading
 
-- [Architecture](architecture.md) — the system design and eight-gate lifecycle
-- [Security Model](security-model.md) — threat model and trust boundaries
-- [Deployment Guide](deployment.md) — how policy bundles are distributed across topologies
-- [Compliance](compliance.md) — how policy decisions map to framework controls
+[Architecture](architecture.md) · [Security Model](security-model.md) · [Deployment](deployment.md) · [Compliance](compliance.md)
