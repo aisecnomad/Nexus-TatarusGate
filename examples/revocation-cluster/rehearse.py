@@ -15,7 +15,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from local_drill import child_process, json_events, run_cli
-from revocation_latency import OBSERVATION_NS, classify, collect
+from revocation_latency import OBSERVATION_NS, classify, collect, matches_head
 
 
 NAMESPACE = "tatarus-revocation-drill"
@@ -164,7 +164,7 @@ def drill(kubectl):
         finished = time.monotonic_ns()
         head = {"sequence": reply["body"]["sequence"], "hash": reply["hash"]}
         _, marker = commits.get(timeout=5)
-        if head["sequence"] != 1 or marker["head"] != head:
+        if not matches_head(head, marker):
             raise RuntimeError("the durable commit does not match the signed acknowledgement")
         committed = marker["monotonic_ns"]
         if type(committed) is not int or not started <= committed <= finished:
