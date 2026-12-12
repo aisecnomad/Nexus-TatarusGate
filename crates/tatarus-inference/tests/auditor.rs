@@ -160,6 +160,11 @@ async fn malformed_answers_fail_closed_to_approval() {
     let pki = Pki::new();
     let pin = model_pin();
     let answers: Vec<Reply> = vec![
+        Reply::json(&serde_json::json!({"pin": pin, "audit": ["aligned", "ok"]})),
+        Reply::json(&serde_json::json!([pin, {"verdict": "aligned", "short_reason": "ok"}])),
+        Reply::json(
+            &serde_json::json!({"pin": pin, "audit": {"verdict": {"aligned": null}, "short_reason": "ok"}}),
+        ),
         Reply::raw("not json at all"),
         Reply::raw(""),
         Reply::json(&serde_json::json!({"pin": pin, "audit": "aligned"})),
@@ -183,7 +188,7 @@ async fn malformed_answers_fail_closed_to_approval() {
     .await;
     let client = client(&pki, &fake);
 
-    for _ in 0..8 {
+    for _ in 0..11 {
         let outcome = client.audit(&view(), DeepPathMode::Inline).await;
         assert_eq!(outcome.reason, AuditReason::Malformed);
         assert_eq!(outcome.outcome, apply_audit_verdict(AuditVerdict::Unsure));

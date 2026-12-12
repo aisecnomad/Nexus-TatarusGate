@@ -50,6 +50,8 @@ pub enum Outcome {
     Overloaded,
     /// The connection hit its lifetime or idle limit while relaying.
     TimedOut,
+    /// The proxy closed this connection after the shutdown grace period.
+    Interrupted,
 }
 
 /// One recorded connection.

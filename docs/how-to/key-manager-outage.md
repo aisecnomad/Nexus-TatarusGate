@@ -5,12 +5,11 @@
 | Trigger | A failed renewal of any working key (`OPS-060`) |
 | Owner | Platform on-call and a key custodian |
 | Target | The second region's replica of the key manager is serving within 15 minutes |
-| What stops while it runs | Nothing for the first 15 minutes: every working key has at least that much lifetime left when its renewal is attempted. After that, vault releases and stored-content reads stop, in that order, as their keys expire |
+| What stops while it runs | Confirm the remaining lifetime of each working key. Issuance stops when its certificate expires. Vault and stored-content availability depend on their own keys and providers. |
 
-Token issuance does not stop: the Token Service's working key is cached in
-memory until its own expiry, and that expiry is longer than the 15-minute
-target. Kills do not stop; they are signed with the revocation authority's
-key, which the key manager does not hold.
+The 15-minute target is a recovery objective. Do not assume a full
+15-minute grace period on every node. Check key validity, health and
+revocation availability independently.
 
 ## Steps
 
@@ -18,28 +17,23 @@ key, which the key manager does not hold.
    callers must fail against the primary before failing over.
 
    ```bash
-   kubectl -n tatarus-trust logs deploy/tatarus-tokend --since=5m | grep -E 'rotate_working_key|RotationError'
-   kubectl -n tatarus-trust logs deploy/tatarus-vault --since=5m | grep -E 'kms|unwrap' | tail -20
+   kubectl -n tatarus-trust logs "$TOKEN_POD" --since=5m | grep -F 'could not replace the working key'
    ```
 
 2. Page the key custodian. Failing the key manager over to the second region
    is a custodian action, because it changes which replica may release root
    key material.
-3. Fail over. Point every key manager client at the second region's replica.
-   The clients read the endpoint from the pinned configuration, so this is a
-   configuration roll, not a code change.
+3. Use the deployment's approved key manager failover procedure. Confirm
+   each client's pinned identity and restored access. Preserve active
+   working keys during the transition. `tatarus-tokend` uses a configured
+   software key store. Setting an endpoint environment variable cannot
+   switch it to a remote replica.
+4. On each Token Service node, check for a successful rotation and compare
+   `valid_until` with current trusted time. A renewal log alone cannot
+   establish which replica served the request.
 
    ```bash
-   kubectl -n tatarus-trust set env deploy/tatarus-tokend TATARUS_KMS_ENDPOINT="$KMS_SECONDARY"
-   kubectl -n tatarus-trust set env deploy/tatarus-vault  TATARUS_KMS_ENDPOINT="$KMS_SECONDARY"
-   kubectl -n tatarus-trust rollout status deploy/tatarus-tokend --timeout=5m
-   kubectl -n tatarus-trust rollout status deploy/tatarus-vault  --timeout=5m
-   ```
-
-4. Confirm renewal succeeds against the replica.
-
-   ```bash
-   kubectl -n tatarus-trust logs deploy/tatarus-tokend --since=2m | grep -c 'rotate_working_key.*ok'
+   kubectl -n tatarus-trust logs "$TOKEN_POD" --since=5m | grep -F 'replaced the working key'
    ```
 
 5. When the primary returns, fail back during a quiet window, the same way.
@@ -61,7 +55,6 @@ once a year (`OPS-103`).
 
 ## Not yet automated
 
-The key manager is a chosen product (`RMP-017`), and this repository holds
-the clients, not the manager. The environment variable name above is the
-convention of the reference deployment; a deployment that names its endpoint
-differently substitutes its own, and the drill records which.
+Remote key manager integration, failover and provider telemetry require
+deployment-specific controls (`RMP-017`). The software store supports
+local evaluation. It cannot exercise a regional failover.

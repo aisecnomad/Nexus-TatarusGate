@@ -372,6 +372,8 @@ pub struct DecisionEngine {
     policy_store: PolicyStore,
     budgets: BudgetLedger,
     open_operations: BTreeMap<OperationId, OpenOperation>,
+    // Index only trees with open operations. Detector history is evictable.
+    open_by_tree: BTreeMap<Txn, u32>,
     /// Whether Gate 5b consults the advisor. This is deployment configuration.
     /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
     advisor_required: bool,
@@ -388,6 +390,7 @@ impl DecisionEngine {
             policy_store,
             budgets,
             open_operations: BTreeMap::new(),
+            open_by_tree: BTreeMap::new(),
             advisor_required: false,
             behaviour: BehaviourMonitor::with_default_profile(),
         }
@@ -852,7 +855,11 @@ impl DecisionEngine {
             ),
         };
         let clock = ManualClock::new(now);
-        if let Verdict::Deny(anomaly) = self.behaviour.check(req.txn, &call_record, &clock) {
+        let open = self.open_by_tree.get(req.txn).copied().unwrap_or_default();
+        if let Verdict::Deny(anomaly) =
+            self.behaviour
+                .check_with_open_calls(req.txn, &call_record, &clock, open)
+        {
             let _ = self.budgets.release(reservation);
             let mut refusal = Refusal::new(anomaly_reason(anomaly.kind), Stage::Authorize)
                 .with_trace(req.trace_id.clone());
@@ -876,6 +883,8 @@ impl DecisionEngine {
             };
         }
 
+        self.open_by_tree
+            .insert(req.txn.clone(), open.saturating_add(1));
         self.open_operations.insert(
             req.operation_id.clone(),
             OpenOperation {
@@ -928,6 +937,16 @@ impl DecisionEngine {
         }
     }
 
+    fn end_call(&mut self, tree: &Txn) {
+        if let Some(count) = self.open_by_tree.get_mut(tree) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.open_by_tree.remove(tree);
+            }
+        }
+        self.behaviour.complete(tree);
+    }
+
     /// Drops every operation mapped to `reservation` and tells the behaviour detector
     /// that each one's call has ended, so the tree's in-flight count comes back down.
     fn forget_operations_of(&mut self, reservation: Reservation) {
@@ -941,7 +960,7 @@ impl DecisionEngine {
             }
         });
         for tree in &ended {
-            self.behaviour.complete(tree);
+            self.end_call(tree);
         }
     }
 
@@ -997,7 +1016,7 @@ impl DecisionEngine {
         if self.budgets.reserved_units(reservation).is_none()
             && let Some(closed) = self.open_operations.remove(operation)
         {
-            self.behaviour.complete(&closed.tree);
+            self.end_call(&closed.tree);
         }
         ok
     }

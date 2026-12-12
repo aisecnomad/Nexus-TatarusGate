@@ -7,62 +7,43 @@
 | Target | 1 hour (`KEY-046`) |
 | What stops while it runs | Every token issued under the old key stops being accepted within 60 seconds of the new key set reaching verifiers. Calls receive `503` for a short time, until workloads exchange again under the new key (`OPS-057`) |
 
-Unlike a scheduled rotation, the new key set is trusted on arrival over the
-revocation stream; the 24 hours of advance publication do not apply
-(`KEY-141`).
+Emergency publication has no 24-hour advance period (`KEY-141`).
+Verify the deployment's trust distribution mechanism before proceeding.
+The local revocation stream carries selector kills and no issuer key sets.
 
 ## Steps
 
 1. The incident commander declares the emergency and names the two
    custodians. Record the suspected exposure time.
-2. Freeze issuance on every Token Service node. A frozen node answers
-   exchanges with `503 issuer_frozen` and keeps serving kills, state updates
-   and receipts.
+2. Fence issuance on every Token Service node using the deployment's
+   verified traffic controls. Confirm that exchanges fail on all routes
+   and keep revocation and evidence collection available independently.
+   `tatarus-tokend` does not read an issuance freeze annotation.
 
-   ```bash
-   kubectl -n tatarus-trust annotate deploy/tatarus-tokend tatarus.dev/issuance=frozen --overwrite
-   ```
-
-3. Generate the new working key under the two custodians and verify the
-   configuration that names it before any node loads it. `check-config` opens
-   no socket and takes no lock, so it runs beside the serving nodes.
+3. Confirm the replacement configuration and key manager under dual
+   control. `check-config` verifies local startup inputs and takes no lock.
+   It does not generate, publish or rotate a working key.
 
    ```bash
    tatarus-tokend check-config --config "$NEW_TOKEND_CONFIG"
    ```
 
-4. Publish the new key set and the revocation of the old key id on the
-   revocation stream as one entry. Verifiers that receive it drop every token
-   under the old key id within 60 seconds. Record the entry's head.
+4. Rotate with `TokenService::rotate_working_key` in the trusted service
+   integration. Call `retire_superseded_working_keys` to end the usual
+   grace period immediately. Publish the replacement through the
+   authenticated issuer trust channel and withdraw the old key from every
+   verifier. A workload kill matches
+   an authenticated identity. It cannot publish a key, revoke a key ID or
+   prove removal from a verifier's cache.
+5. Roll out the verified replacement configuration while issuance stays
+   fenced. Confirm the loaded key ID and pinned trust state on every node.
+6. Check rejection of an otherwise valid old-key test token on each
+   verification path. Require evidence of the expected key rejection.
+   Quarantine any unverified replica. Resume issuance only on verified
+   nodes and confirm a new exchange succeeds on the reference workload.
 
-   ```bash
-   tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
-     --tenant platform --kind workload --value "$OLD_ISSUER_KEY_ID" \
-     --owner "$CUSTODIAN_A,$CUSTODIAN_B" --reason-code issuer_emergency_rekey
-   tatarusctl revocation-checkpoint --dir "$REVOCATION_DIR" --cluster "$CLUSTER" \
-     --key "$REVOCATION_PUBKEY" --freshness-key "$FRESHNESS_PUBKEY" > "$INCIDENT_DIR/head.json"
-   ```
-
-5. Roll the Token Service nodes onto the new configuration and unfreeze
-   issuance. Workloads exchange again on their next call; the `503` window
-   ends when the last node is up.
-
-   ```bash
-   kubectl -n tatarus-trust rollout restart deploy/tatarus-tokend
-   kubectl -n tatarus-trust rollout status deploy/tatarus-tokend --timeout=5m
-   kubectl -n tatarus-trust annotate deploy/tatarus-tokend tatarus.dev/issuance-
-   ```
-
-6. Watch a synthetic transaction's revocation state at every cluster until
-   the old key id is refused everywhere.
-
-   ```bash
-   tatarusctl watch --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
-     --freshness-key "$FRESHNESS_PUBKEY" --tenant platform --kind workload --value "$OLD_ISSUER_KEY_ID" \
-     --checkpoint "$INCIDENT_DIR/head.json"
-   ```
-
-7. Destroy the old key material in the key manager and record the receipt.
+7. Confirm retirement of the old key material with each custodian and
+   record the receipt.
 
 ## Exit check
 
@@ -70,7 +51,7 @@ revocation stream; the 24 hours of advance publication do not apply
   Token Service itself.
 - A fresh exchange succeeds and the reference workload completes a governed
   call.
-- The `503` window, measured from step 4 to the first successful exchange on
+- The `503` window, measured from step 2 to the first successful exchange on
   each node, is recorded.
 - Elapsed time from step 1 to this check is recorded; the target is 1 hour.
 
@@ -82,10 +63,7 @@ adopting deployment before it moves past adoption step 3.
 
 ## Not yet automated
 
-The issuance freeze annotation and the combined key-set publication are
-operator conventions this runbook names. The Token Service does not yet read
-the annotation, and the revocation entry format carries a key id as a
-workload selector rather than a dedicated key-set record. Both gaps are
-tracked against `OPS-056`; until they close, steps 2 and 4 are performed by
-stopping issuance on each node and publishing the new JWKS to the verifiers'
-pinned source, and the drill records that it did so.
+The deployment must supply the freeze and trust distribution controls.
+`check-config` validates local inputs. It cannot confirm live publication
+or verifier state. Keep issuance fenced if any of these controls cannot be
+verified and record the gap against `OPS-056`.

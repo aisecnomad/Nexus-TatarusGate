@@ -7,42 +7,47 @@
 | Target | The cluster serves ordinary calls when the restore completes, and high-impact calls and new delegations only once every revocation recorded after the backup has been applied (`REV-148`) |
 | What stops while it runs | Governed traffic stops while the primary is gone (`DEP-172`). After the restore: high-impact calls and new delegations, until the revocation replay completes |
 
-A backup is a point in time. Everything that happened after it is in the
-receipts and the Receipt WAL, not in the restored database. The restore is
-not complete until that gap is closed.
+The Receipt WAL and revocation journal are separate records. A valid
+checkpoint establishes a minimum history. It cannot recover a missing
+journal or prove that later events were preserved.
 
 ## Steps
 
-1. Restore the database from the newest backup that verifies. Record the
-   backup's point in time as `$BACKUP_AT`.
-2. Take the independently retained revocation head from before the loss. The
-   checkpoint command printed and retained it at every scheduled interval;
-   the newest retained head is the floor the restored cluster must reach.
+1. Restore the newest verified database backup in isolation. Record its
+   point in time as `$BACKUP_AT`. Reconcile expired data and legal holds
+   against current independent inventories before releasing records. Follow
+   [the hold procedure](legal-holds.md). Never roll back a hold head or a
+   trusted clock high-water mark with the database.
+2. Obtain the last independently confirmed revocation head for this
+   cluster and its pinned keys from the protected retention service.
+   Select by verified sequence and history, never file modification time.
+   Recover the complete revocation journal from its own durable replica.
+   If history is missing or inconsistent, keep the affected service fenced.
+3. Only for a torn final line, stop the authority, preserve an untouched
+   copy and repair the existing journal against the retained head.
+   `$REVOCATION_JOURNAL` is the journal file configured at startup.
 
    ```bash
-   ls -t "$RETAINED_HEADS"/*.json | head -1
+   tatarusctl repair-journal --journal "$REVOCATION_JOURNAL" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" --checkpoint "$RETAINED_HEAD"
    ```
 
-3. Replay the revocation journal. If the journal's own storage was lost,
-   repair it from the Receipt WAL first; the repair refuses to produce a
-   journal shorter than the retained head.
+   The repair verifies existing records and truncates an unterminated
+   tail. It cannot reconstruct lost entries. Restart the authority with the
+   recovered journal and `--checkpoint "$RETAINED_HEAD"`. Check its live
+   socket, keeping traffic isolated on any failure.
 
    ```bash
-   tatarusctl repair-journal --journal "$REVOCATION_DIR/journal" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" --checkpoint "$RETAINED_HEAD"
    tatarusctl revocation-checkpoint --dir "$REVOCATION_DIR" --cluster "$CLUSTER" \
      --key "$REVOCATION_PUBKEY" --freshness-key "$FRESHNESS_PUBKEY" --checkpoint "$RETAINED_HEAD"
    ```
 
-   The checkpoint command fails if the stream does not include the retained
-   head. Do not proceed past a failure.
-
 4. Apply every revocation recorded after `$BACKUP_AT` to the restored
-   database (`REV-147`). A kill whose receipt was lost with the region is kept
-   only if it had reached the global tier.
-5. Verify the receipt spool against the retained receipt head and reconcile
-   mints against receipts, as `reconcile-replicas.md` describes. A mint in
-   the restored database with no receipt, or a receipt with no mint, is
-   listed in the incident.
+   database (`REV-147`). Reconcile the latest authoritative global and
+   local histories. Escalate any gap before lifting restrictions.
+5. Reconcile the receipt WAL and mints as [the replica
+   procedure](reconcile-replicas.md) describes. Separately, for a local
+   decision spool, stop writes and verify the file against its exact
+   retained final head. This check alone cannot establish WAL completeness.
 
    ```bash
    tatarusctl receipt-verify --spool "$RECEIPT_SPOOL" --node "$NODE" --key "$AUDIT_PUBKEY" --expected-head "$RETAINED_RECEIPT_HEAD"
@@ -50,9 +55,10 @@ not complete until that gap is closed.
 
 6. Rebuild the running totals for high-impact limits from receipts before the
    first high-impact call (`DEP-081`).
-7. Lift the high-impact and new-delegation hold. Watch a drill transaction
-   through the gate with the retained head as the checkpoint; the gate passes
-   only once replay has caught up.
+7. Before lifting restrictions, watch a known unrevoked drill transaction.
+   Require `"status":"clear"` at a verified head in the restored history.
+   This continuous command checks one synthetic selector. Confirm the
+   restored service applied every required change independently.
 
    ```bash
    tatarusctl watch --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
@@ -63,7 +69,7 @@ not complete until that gap is closed.
 
 - The revocation checkpoint includes the retained head.
 - The receipt spool verifies against the retained receipt head, and the
-  mint-to-receipt reconciliation is clean or its exceptions are listed.
+  mint-to-receipt reconciliation has no unresolved discrepancies.
 - The watch gate passes for the drill transaction.
 - A high-impact call on the reference workload is served only after the
   gate passed, never before.
@@ -77,7 +83,7 @@ with each adopting deployment before adoption step 3.
 
 Steps 4 and 6, applying the replayed revocations to the restored database
 and rebuilding the running totals from receipts, are Token Service
-operations tracked against `REV-147` and `DEP-081`; the journal repair,
-checkpoint, receipt verification and the watch gate run today. Until steps
-4 and 6 exist, a cluster that restores from backup keeps the high-impact
-hold and serves ordinary calls only, which `REV-148` permits.
+operations tracked against `REV-147` and `DEP-081`. The CLI checks do
+not perform those operations. Keep both high-impact calls and new
+delegations blocked until steps 4 and 6 are verified. Serve ordinary calls
+only where the deployment independently satisfies its recovery gates.

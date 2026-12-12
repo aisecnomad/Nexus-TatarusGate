@@ -517,7 +517,21 @@ fn interpret(
         max_depth: 8,
         max_nodes: 256,
     };
-    let Ok(envelope) = tatarus_canon::parse_as::<AuditEnvelope>(bytes, &limits) else {
+    let Ok(wire) = tatarus_canon::parse(bytes, &limits) else {
+        return malformed();
+    };
+    // Typed serde decoding also admits positional structs and object-valued
+    // unit variants. Require the JSON objects and string verdict on the wire.
+    if wire.get("pin").and_then(|v| v.as_object()).is_none()
+        || wire
+            .get("audit")
+            .and_then(|v| v.get("verdict"))
+            .and_then(|v| v.as_str())
+            .is_none()
+    {
+        return malformed();
+    }
+    let Ok(envelope) = tatarus_canon::from_value::<AuditEnvelope>(&wire) else {
         return malformed();
     };
     if verify_distinct_model_family(&endpoint.proposer_family, envelope.pin.model_family()).is_err()

@@ -147,10 +147,22 @@ struct WireResponse {
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(try_from = "String")]
 enum WireDecision {
     Allow,
     Deny,
+}
+
+impl TryFrom<String> for WireDecision {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "allow" => Ok(Self::Allow),
+            "deny" => Ok(Self::Deny),
+            _ => Err("unknown egress decision"),
+        }
+    }
 }
 
 impl WireResponse {
@@ -224,6 +236,11 @@ impl Authority for UdsAuthority {
         let body = read_limited_within(response.into_body(), MAX_RESPONSE_BYTES, deadline)
             .await
             .map_err(|_| AuthorityError::Protocol("body is over the limit or incomplete"))?;
+        // The protocol requires a JSON object with a string decision.
+        // Serde also supports positional structs and object-form enums.
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(AuthorityError::Protocol("body is not a decision"));
+        }
         let wire: WireResponse = serde_json::from_slice(&body)
             .map_err(|_| AuthorityError::Protocol("body is not a decision"))?;
         if wire.v != PROTOCOL_VERSION {

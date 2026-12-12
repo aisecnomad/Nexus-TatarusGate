@@ -37,6 +37,14 @@
 //! other connection this crate makes or accepts is mutual TLS pinned by SPIFFE
 //! ID through `tatarus-net`.
 //!
+//! The reference desk uses a single process. Authenticator counters are shared
+//! across its tickets and retained for enrolled credentials on Registry reload.
+//! They do not survive process restarts. The desk trusts its pinned notification
+//! service to confirm a complete batch, and it authenticates approvers through
+//! WebAuthn alone. Deployments requiring IdP session binding, durable shared
+//! counters or individually confirmed notices need those controls in the
+//! Token Service before exposing a signing page.
+//!
 //! Nothing here is an approval until `tatarus_approval` says so: every refusal
 //! from the library is passed through as a refusal, every transport failure is
 //! `503`, and no error path ever reports a ticket as approved.

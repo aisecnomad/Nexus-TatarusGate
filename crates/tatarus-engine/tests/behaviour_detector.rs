@@ -655,3 +655,38 @@ fn a_held_or_policy_denied_call_never_reaches_the_detector() {
     // The one call the step budget allows is still available.
     allow_and_close(&mut engine, &tree, br#"{"amount_usd": 1.00}"#, 3);
 }
+
+#[test]
+fn evicting_history_never_resets_open_call_limits() {
+    let profile = Profile {
+        max_concurrent_calls: 1,
+        ..OPEN
+    };
+    let monitor =
+        BehaviourMonitor::with_bounds(profile.clone(), 1, Duration::from_secs(60)).unwrap();
+    let mut engine = engine_with(profile).with_behaviour_monitor(monitor);
+    let tree = txn(55);
+    let args = br#"{"amount_usd": 1.00}"#;
+    let first = allowed(call(&mut engine, &tree, args, 1, None, T0));
+    allow_and_close(&mut engine, &txn(56), args, 2);
+    assert!(engine.behaviour().counters(&tree).is_none());
+    for (id, time) in [(3, T0), (4, T0.plus(Duration::from_secs(61)))] {
+        denied_for(
+            call(&mut engine, &tree, args, id, None, time),
+            AnomalyKind::ConcurrencyExceeded,
+            Reason::RateLimited,
+        );
+        assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
+        assert!(engine.budgets().reserved_units(first.reservation).is_some());
+    }
+    assert!(engine.close_operation(&first.operation, Outcome::Committed, Some(10)));
+    let next = allowed(call(
+        &mut engine,
+        &tree,
+        args,
+        5,
+        None,
+        T0.plus(Duration::from_secs(62)),
+    ));
+    assert!(engine.release_rejected_call(next.reservation));
+}

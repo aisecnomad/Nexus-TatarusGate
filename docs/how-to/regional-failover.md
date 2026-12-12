@@ -16,20 +16,14 @@ targets (`RMP-112`).
 ## Steps
 
 1. Declare the failover. Only the incident commander may; record the time.
-2. Move traffic. Point the global entry at the surviving region. Clients that
-   held trees in the lost cluster receive `503` with the tree closed; they
-   start new trees in the surviving region.
-3. Stop what the lost cluster held. Kill every tree whose home cluster is the
-   lost one, so that no node that comes back later serves a tree the rest of
-   the system considers gone. The global revocation tier carries the kill
-   with nothing to restore (`DEP-207`).
-
-   ```bash
-   tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$SURVIVING_CLUSTER" --key "$REVOCATION_PUBKEY" \
-     --tenant platform --kind instance --value "cluster:$LOST_CLUSTER" --owner "$INCIDENT_COMMANDER" --reason-code region_lost
-   ```
-
-   Pending approvals of the lost cluster are void with their trees.
+2. Fence the lost cluster, stop its traffic and identify all region-pinned
+   tenants before routing anyone. Keep those tenants pinned.
+3. From an authoritative inventory, revoke the lost cluster's trees by
+   their exact transaction IDs and tenants. Void the corresponding pending
+   approvals through the approval service. Confirm propagation independently.
+   An `instance` selector names one workload instance. A synthetic cluster
+   name cannot target all its trees. A tenant kill affects unrelated trees.
+   Keep affected traffic fenced if the inventory or revocation is incomplete.
 
 4. Restore the stores in the surviving region, within 30 minutes each: the
    two PostgreSQL databases (`DEP-216`), the Token Vault (`DEP-224`), and
@@ -37,11 +31,11 @@ targets (`RMP-112`).
    are served from the second region's key manager in minutes (`DEP-209`).
    Valkey is not replicated across regions; its data is rebuilt, not restored
    (`DEP-225`).
-5. Before the restored or newly named home cluster serves any high-impact
-   call, rebuild the running totals for high-impact limits from receipts
-   (`DEP-081`), and apply every revocation recorded after the restore point
-   (`REV-147`, `REV-148`), as `restore-from-backup.md` describes.
-6. Tenants pinned to the lost region wait. Record each, and tell its owner.
+5. Apply the [restore gates](restore-from-backup.md), including revocation
+   replay, retention checks and reconstruction of high-impact limits.
+6. Route only eligible tenants and operations to the surviving region once
+   their gates pass. Keep the old cluster fenced through reconciliation.
+   Notify owners of tenants that must wait.
 
 ## Exit check
 
@@ -59,9 +53,8 @@ Twice a year (`OPS-101`, `DEP-241`), and once before Phase 4 exits
 
 ## Not yet automated
 
-The cross-region replica, the global entry switch and the per-store restore
-procedures are the deployment's; this repository supplies the kill, the
-revocation replay and the receipt-based rebuild of totals. The kill selector
-`instance` with a cluster value is a convention this runbook names; the
-revocation entry format has no cluster selector, so a drill kills the lost
-cluster's trees by tenant instead and records that it did.
+The deployment must supply the replica, traffic controls, tree inventory,
+approval cancellation and recovery procedures. This repository's local
+revocation CLI has no cluster selector. It cannot replay post-backup events
+into the database or rebuild limits from receipts. Record missing controls
+and leave affected traffic blocked.

@@ -7,46 +7,45 @@
 | Target | Every affected backend listed and quarantined in 30 minutes |
 | What stops while it runs | The quarantined backends. Every other backend keeps working |
 
-A backend is admitted with a reviewed bill of materials. The sweep is a
-query over those bills, not a scan of running containers: a backend whose
-bill does not name the component is not affected, and a backend whose bill
-is missing is treated as affected.
+Start with the authoritative backend roster for every affected tenant.
+A directory listing of available bills omits missing evidence. Keep
+unresolved entries quarantined pending review.
 
 ## Steps
 
-1. Record the advisory: component, affected version range, fixed version.
-2. List the affected backends from the admitted bills of materials. The
-   admission verifier reads each bill and the review that signed it.
+1. Record the advisory, affected versions and fixed versions.
+2. For each roster entry, retrieve the reviewed native inventory, CycloneDX
+   projection and both signed envelopes by digest. Use the [AgentBOM
+   verifier environment](../../tools/agentbom/README.md). Obtain the
+   namespace key, fingerprint, commit and review age independently from
+   protected CI configuration. Run from a trusted checkout.
 
    ```bash
-   for backend in "$BOM_DIR"/*/; do
-     python3 -I tools/agentbom/verify_reviewed.py --inventory "$backend/inventory.json" --envelope "$backend/inventory.dsse" \
-       --cyclonedx "$backend/sbom.cdx.json" --cyclonedx-envelope "$backend/sbom.dsse" --public-key "$REVIEW_PUBKEY" >/dev/null \
-       || { basename "$backend"; continue; }
-     jq -e --arg c "$COMPONENT" --arg r "$RANGE" '.components[] | select(.name==$c and (.version | inside($r)))' "$backend/sbom.cdx.json" >/dev/null && basename "$backend"
-   done > "$INCIDENT_DIR/affected.txt"
+   python -I tools/agentbom/verify_reviewed.py \
+     --inventory "$BOM/inventory.json" --envelope "$BOM/inventory.dsse.json" \
+     --cyclonedx "$BOM/inventory.cdx.json" --cyclonedx-envelope "$BOM/inventory.cdx.dsse.json" \
+     --public-key "$REVIEWER_PEM" --key-id "$PINNED_KEY_ID" \
+     --source-revision "$EXPECTED_COMMIT" --max-age-seconds "$MAX_REVIEW_AGE"
    ```
 
-   A bill the verifier refuses, for any reason, puts its backend on the list.
+   A failed verification or missing bill requires investigation and
+   containment. A successful verification authenticates the documents
+   only. Record the advisory owner's assessment of the exact verified
+   versions. A substring comparison cannot determine version ranges.
 
-3. Quarantine each affected backend with one kill per backend. Calls to a
-   quarantined backend are denied at the gateway, and its tools leave the
-   listing.
+3. For each confirmed affected or unresolved backend, check its tenant and
+   exact registered ID before committing a persistent backend revocation.
+   Confirm the acknowledgement and verify enforcement at each gateway.
 
    ```bash
-   while read -r backend; do
-     tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
-       --tenant "$TENANT" --kind backend --value "$backend" --owner "$SUPPLY_CHAIN_ONCALL" --reason-code vulnerable_component
-   done < "$INCIDENT_DIR/affected.txt"
+   tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
+     --tenant "$TENANT" --kind backend --value "$BACKEND" --owner "$SUPPLY_CHAIN_ONCALL" --reason-code vulnerable_component
    ```
 
-4. Each backend returns when its owner submits a new bill naming the fixed
-   version and the admission review passes.
-
-   ```bash
-   python3 -I tools/agentbom/verify_reviewed.py --inventory "$BOM_DIR/$BACKEND/inventory.json" --envelope "$BOM_DIR/$BACKEND/inventory.dsse" \
-     --cyclonedx "$BOM_DIR/$BACKEND/sbom.cdx.json" --cyclonedx-envelope "$BOM_DIR/$BACKEND/sbom.dsse" --public-key "$REVIEW_PUBKEY"
-   ```
+4. Require a fresh reviewed bill and successful admission for a replacement.
+   A new bill cannot cancel the existing persistent revocation. Keep the
+   backend quarantined until the approved recovery procedure confirms the
+   replacement's identity and revocation state.
 
 ## Exit check
 
@@ -62,8 +61,6 @@ fixture advisory that names a component in one fixture backend's bill.
 
 ## Not yet automated
 
-`verify_reviewed.py` verifies one reviewed bill at a time, so step 2 loops
-over the admitted bills and queries each with `jq`; the version-range test
-shown is a string containment and must be replaced by a proper range
-comparison for the advisory at hand. A single query over every admitted bill
-is tracked against `OPS-073`. The kills in step 3 run today.
+The verifier handles one reviewed bill at a time. The deployment supplies
+the complete backend roster, advisory assessment and recovery workflow.
+Record missing coverage under `OPS-073`.

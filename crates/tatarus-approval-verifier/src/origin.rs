@@ -32,6 +32,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tatarus_approval::RelyingParty;
 use tatarus_core::{RuleId, TicketId};
 use tatarus_net::{read_limited, strip_untrusted_headers};
 use tokio::net::TcpListener;
@@ -167,7 +168,7 @@ pub struct OriginReport {
 /// The page and the ceremony on the origin.
 pub struct OriginApp {
     desk: Arc<dyn TicketDesk>,
-    origin: String,
+    rp: RelyingParty,
     max_body_bytes: usize,
     csp: HeaderValue,
 }
@@ -175,7 +176,7 @@ pub struct OriginApp {
 impl std::fmt::Debug for OriginApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OriginApp")
-            .field("origin", &self.origin)
+            .field("origin", &self.rp.origin())
             .finish_non_exhaustive()
     }
 }
@@ -196,16 +197,13 @@ impl OriginApp {
         let rest = origin
             .strip_prefix("https://")
             .ok_or_else(|| format!("{origin}: the origin must start with https://"))?;
-        if rest.is_empty() || rest.contains('/') || rest.contains('@') || rest.contains(' ') {
-            return Err(format!(
-                "{origin}: the origin is a scheme and a host, no path"
-            ));
-        }
+        let host = rest.split(':').next().unwrap_or(rest);
+        let rp = RelyingParty::new(origin, host).map_err(|failure| failure.to_string())?;
         let csp = HeaderValue::from_str(content_security_policy())
             .map_err(|_| "the content security policy is not a header value".to_owned())?;
         Ok(Self {
             desk,
-            origin: origin.to_ascii_lowercase(),
+            rp,
             max_body_bytes: limits.max_body_bytes,
             csp,
         })
@@ -223,7 +221,10 @@ impl OriginApp {
         let response = match (parts.method.clone(), segments.as_slice()) {
             (Method::GET, ["t", id]) => match TicketId::parse(id) {
                 Ok(ticket) => match self.desk.page(&ticket).await {
-                    Ok(model) => html(StatusCode::OK, render_page(&model)),
+                    Ok(model) if model.rp_id == self.rp.rp_id() => {
+                        html(StatusCode::OK, render_page(&model))
+                    }
+                    Ok(_) => error(StatusCode::SERVICE_UNAVAILABLE, "rp_mismatch"),
                     Err(refusal) => {
                         if matches!(refusal, crate::desk::DeskError::UnknownTicket) {
                             html(StatusCode::NOT_FOUND, render_not_found())
@@ -250,7 +251,10 @@ impl OriginApp {
                     return self.finish(error(StatusCode::BAD_REQUEST, "malformed"));
                 };
                 match self.desk.challenge(&ticket, &rule).await {
-                    Ok(challenge) => json(StatusCode::CREATED, &challenge),
+                    Ok(challenge) if challenge.rp_id == self.rp.rp_id() => {
+                        json(StatusCode::CREATED, &challenge)
+                    }
+                    Ok(_) => error(StatusCode::SERVICE_UNAVAILABLE, "rp_mismatch"),
                     Err(refusal) => {
                         tracing::info!(code = refusal.code(), %refusal, "challenge refused");
                         error(refusal.status(), refusal.code())
@@ -282,27 +286,19 @@ impl OriginApp {
         self.finish(response)
     }
 
-    /// A state-changing request must come from this origin's own page: the
-    /// `Origin` header, when present, must name this origin, and otherwise
-    /// `Sec-Fetch-Site` must say `same-origin`. A request with neither is
-    /// refused, so a non-browser client cannot drive the ceremony and a page
-    /// on another origin cannot either (`APR-014`, `APR-063`).
+    /// Require one exact Origin for both POST routes. Fetch metadata can
+    /// contradict a request but cannot establish its origin by itself.
     fn same_origin(&self, headers: &http::HeaderMap) -> Result<(), Response<Full<Bytes>>> {
-        let refused = || Err(error(StatusCode::FORBIDDEN, "cross_origin"));
-        match headers.get(ORIGIN).map(HeaderValue::to_str) {
-            Some(Ok(origin)) => {
-                if origin.eq_ignore_ascii_case(&self.origin) {
-                    Ok(())
-                } else {
-                    refused()
-                }
-            }
-            Some(Err(_)) => refused(),
-            None => match headers.get(SEC_FETCH_SITE).map(HeaderValue::as_bytes) {
-                Some(b"same-origin") => Ok(()),
-                _ => refused(),
-            },
+        let mut origins = headers.get_all(ORIGIN).iter();
+        let mut sites = headers.get_all(SEC_FETCH_SITE).iter();
+        if origins.next().map(HeaderValue::as_bytes) != Some(self.rp.origin().as_bytes())
+            || origins.next().is_some()
+            || sites.next().is_some_and(|site| site != "same-origin")
+            || sites.next().is_some()
+        {
+            return Err(error(StatusCode::FORBIDDEN, "cross_origin"));
         }
+        Ok(())
     }
 
     async fn read_json<T: serde::de::DeserializeOwned>(

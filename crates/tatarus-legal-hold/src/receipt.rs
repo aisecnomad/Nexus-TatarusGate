@@ -64,6 +64,11 @@ impl HoldReceipt {
         at: UnixMillis,
         reason: &HoldReason,
     ) -> Result<Self, LegalHoldError> {
+        // UnixMillis::to_rfc3339 clamps times beyond the end of year 9999.
+        // The digest must bind the exact positive time returned by at().
+        if !(1..=253_402_300_799_999).contains(&at.as_millis()) {
+            return Err(LegalHoldError::InvalidTime);
+        }
         let body = Body {
             schema: HOLD_RECEIPT_SCHEMA,
             kind,
