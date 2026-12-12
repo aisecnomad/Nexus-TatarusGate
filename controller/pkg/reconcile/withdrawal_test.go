@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/pkg/rollout"
 )
 
 type withdrawalFixture struct {
@@ -49,6 +51,33 @@ func (f *withdrawalFixture) discoveryRead(digest string) (DiscoveryView, error) 
 
 func newWithdrawalFixture(t *testing.T) *withdrawalFixture {
 	t.Helper()
+	return startWithdrawalFixture(t, nil)
+}
+
+// Only geo is staged. Its journal can change while the controller is
+// confirming a withdrawal for a different namespace.
+type withdrawalJournal struct {
+	WorkloadReviews
+	mode   InventoryMode
+	onRead func()
+}
+
+func (j *withdrawalJournal) InventoryMode(ns string) (InventoryMode, error) {
+	if ns != "geo" {
+		return InventoryMode{}, ErrWorkloadReview
+	}
+	if j.onRead != nil {
+		j.onRead()
+	}
+	return j.mode, nil
+}
+
+func (*withdrawalJournal) ChangeInventoryMode(string, InventoryMode, InventoryMode) error {
+	return ErrWorkloadReview
+}
+
+func startWithdrawalFixture(t *testing.T, journal *withdrawalJournal) *withdrawalFixture {
+	t.Helper()
 	reviewers, signers := discoveryKeys(t)
 	pub, secret := deterministicEd25519Key(t, 0x49)
 	owners := map[string]string{"books": "billing", "maps": "geo", "help": "support"}
@@ -62,7 +91,16 @@ func newWithdrawalFixture(t *testing.T) *withdrawalFixture {
 		target := WorkloadTarget{f.digest, ns, backend}
 		f.reviews[target] = signReview(t, secret, target, "verified", f.now)
 	}
-	r, err := NewGovernedReconciler(time.Minute, reviewers, coverage, f.discoveryRead, nil, pins, f)
+	var r *ControlPlaneReconciler
+	var err error
+	if journal == nil {
+		r, err = NewGovernedReconciler(time.Minute, reviewers, coverage, f.discoveryRead, nil, pins, f)
+	} else {
+		journal.WorkloadReviews = f
+		journal.mode = InventoryMode{Version: 1, Stage: rollout.StageAudit, ChangedAtUnixMillis: f.now.UnixMilli()}
+		pins["geo"] = ReviewPin{KeyID: "verifier", PublicKey: pub, AuditInventory: true}
+		r, err = newStagedReconciler(time.Minute, reviewers, coverage, f.discoveryRead, nil, pins, journal, func() time.Time { return f.now })
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +144,51 @@ func checkWithdrawal(t *testing.T, f *withdrawalFixture, want ...string) XdsClus
 		t.Fatal("digest did not cover the issued routes")
 	}
 	return snap
+}
+
+func TestStagedWithdrawal(t *testing.T) {
+	for _, tc := range []string{"audit", "stale at start", "changed during check", "expired during check"} {
+		t.Run(tc, func(t *testing.T) {
+			j := &withdrawalJournal{}
+			f := startWithdrawalFixture(t, j)
+			target := WorkloadTarget{f.digest, "geo", "maps"}
+			f.reviews[target] = signReview(t, f.secret, target, "inventory_refused", f.now.Add(-59*time.Second))
+			before := j.mode
+			want := []string{"tatarus_help"}
+			switch tc {
+			case "audit":
+				want = append(want, "tatarus_maps")
+			case "stale at start":
+				j.mode.Version++
+				if snap, err := f.SnapshotForPublication(); !errors.Is(err, ErrWorkloadReview) || snap.DigestSHA256 != "" {
+					t.Fatalf("stale journal authorized normal publication: %v", err)
+				}
+			default:
+				reads := 0
+				j.onRead = func() {
+					reads++
+					if reads == 2 {
+						if tc == "changed during check" {
+							j.mode.Version++
+						} else {
+							f.now = f.now.Add(time.Second)
+						}
+					}
+				}
+			}
+			f.QuarantineBackend("books")
+			first := checkWithdrawal(t, f, want...)
+			if retry := checkWithdrawal(t, f, want...); !reflect.DeepEqual(retry, first) {
+				t.Fatal("withdrawal changed on retry")
+			}
+			j.mode = before
+			f.reviews[target] = signReview(t, f.secret, target, "verified", f.now)
+			recovered := checkWithdrawal(t, f, "tatarus_help", "tatarus_maps")
+			if len(want) == 1 && recovered.Revision <= first.Revision {
+				t.Fatal("recovery reused the filtered revision")
+			}
+		})
+	}
 }
 
 func TestGovernedWithdrawal(t *testing.T) {

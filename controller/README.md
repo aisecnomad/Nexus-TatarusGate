@@ -60,7 +60,9 @@ and operational qualification require separate integration evidence.
 ## Governed publication
 
 Use [the Phase 5 admission profile](../docs/how-to/reviewed-workload-admission.md)
-and `NewGovernedReconciler` for signed workload reviews. A signed removal
+and `NewGovernedReconciler` for static signed workload reviews. For
+[staged AgentBOM enforcement](../docs/how-to/agentbom-rollout.md), use
+`NewStagedReconciler` on every publisher. A signed removal
 alone requires no reviews of unchanged backends. A new or changed backend
 needs a review at the new digest. Shared authority changes and the first
 version after checkpoint recovery require reviews of all retained backends.

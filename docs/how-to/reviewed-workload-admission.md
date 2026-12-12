@@ -111,7 +111,9 @@ It cannot review `remote_saas_mcp` entries that lack those fields. Keep
 those entries outside this profile. Never synthesize either field or sign
 a verified result to work around a missing workload identity.
 
-Construct the controller with `NewGovernedReconciler`. Supply the signed
+Use `NewGovernedReconciler` for static policy. For [staged AgentBOM
+enforcement](agentbom-rollout.md), use `NewStagedReconciler` on every
+publisher and follow the journal recovery procedure. Supply the signed
 Registry reviewers, discovery coverage, a review key pin per namespace and
 a trusted `WorkloadReviews` implementation. The store must supply a bounded
 local read, invalidate stale evidence on feed loss, and durably append
@@ -120,7 +122,7 @@ the refusal journal. Test a lost acknowledgement and check the journal
 before retrying. Use an authenticated checkpoint only for recovery.
 Existing discovery-only constructors do not enforce the inventory check.
 
-Start with `AuditInventory` only in namespaces approved for migration.
+For static policy, set `AuditInventory` only in namespaces approved for migration.
 Only a correctly authenticated inventory refusal can continue under the
 independently signed Registry and discovery checks. Missing or malformed
 reviews, wrong builders, stale evidence and an unavailable refusal journal
