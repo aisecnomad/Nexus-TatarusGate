@@ -1,40 +1,40 @@
 # TatarusGate phase completion assessment
 
-Date: 2026-12-12. Revision assessed: `main` at `9aa28f4` (branch `claude/ecstatic-planck-angtu9`, tree equal to main).
-This is a point-in-time assessment. The status tables in `roadmap.md`, `README.md` and `kernel/status.md` are the records of reference and should be refreshed from it rather than the other way round.
+This assessment covers [`main` at `9aa28f4`](https://github.com/aisecnomad/Nexus-TatarusGate/commit/9aa28f4d490b11d56ef9c9845501e7b6e74bd3ac) on 2026-12-12. All counts and findings refer to that revision.
+Later merges may change the results. The status tables in `roadmap.md`, `README.md` and `kernel/status.md` track earlier revisions.
 
 ## Method
 
-Two axes, following the project's own Coordination Merge Ledger Rule 5 and the maintainer's ruling of
-2026-12-10 (issue 1, comment 7592365448) that operational qualification is deferred while build-out continues:
+The two measures follow Coordination Merge Ledger Rule 5 and the [maintainer’s decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592365448)
+on 2026-12-10 to defer operational qualification while implementation continues.
 
-- **Built (library)**: weighted share of the roadmap's "Delivers" bullets (`docs/roadmap.md`) with tested code
-  merged on `main`. A deliverable counts 1 when its stated content exists as a library with tests, 0.5 when
-  only part of it exists or it exists only as a type model, 0 when nothing exists.
-- **Deployable / on a path**: share that runs as a service binary on a request path with CI evidence, or is
-  measured where the roadmap asks for a measurement. Exit gates observed per `tools/traceability/acceptance.py`.
+- **Built (library)** scores each deliverable row below. A status beginning with Built earns 1 point,
+  Partial earns 0.5, and Absent or Mostly absent earns 0. Divide by the row count and round to the
+  nearest percent. Some roadmap bullets, such as human approval, span several rows.
+- **Deployable / on a path** is a reviewer estimate of how much runs on a service request path with CI
+  evidence, or has measurements where required. Only `tools/traceability/acceptance.py` supplies the
+  observed gate counts. Neither percentage establishes operational qualification.
 
-Sources: roadmap deliverable lists; five independent read-only code audits (one per phase group), each citing
-crate, file and test names; the traceability register and evidence map at HEAD; the full workspace test run;
-CI check runs on the `main` head; the release contract; open issues and PRs. Spot checks of the highest-impact
-audit claims were repeated by hand against the source.
+The review used the roadmap, five independent code audits, the traceability register and evidence map,
+workspace tests, CI results, the release contract and open issues and PRs. The audits cited crates, files
+and tests. Reviewers checked the highest-impact audit claims against the source.
 
-### Verification performed at HEAD
+### Verification at `9aa28f4`
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --locked --no-fail-fast` (Rust 1.100.0) | 303 suites, 4,471 passed, 0 failed, 37 ignored |
-| Ignored tests | 15 need the pinned Envoy executable, 13 need PostgreSQL 17, 2 need a SPIRE agent, 3 are release-build timings, 1 needs FFmpeg/Tesseract/Whisper |
-| Of those, run in CI | PostgreSQL (`verified-ci.yml`), Envoy (`envoy-wire-server.yml`), SPIRE (`spire-workload-api.yml`). The media test runs nowhere. |
-| Check runs on `main@9aa28f4` | 27 of 27 lane checks success |
+| `cargo test --workspace --locked` (Rust 1.100.0) | [303 suites, 4,471 passed, 0 failed, 37 ignored](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/48948891771/job/150551195598) |
+| Ignored tests | 16 need the pinned Envoy executable, 14 need PostgreSQL 17, 2 need SPIRE, 3 measure release builds, 1 needs grpc-go and 1 needs FFmpeg/Tesseract/Whisper. |
+| Of those, run in CI | Verified CI runs 13 PostgreSQL tests. The wire and SPIRE jobs run all 16 Envoy cases, grpc-go and both SPIRE cases. The Token Service writer restart, media conversion and three timing tests require separate runs. |
+| Check runs on `main@9aa28f4` | 27 checks succeeded, excluding scheduled PR labelling. |
 | `tools/traceability/validate.py` | ok: 3,889 requirements in 23 files |
 | `tools/traceability/coverage.py --check` | ok |
 | `tools/traceability/evidence.py --check` | ok: 379 requirements with evidence (4 full, 375 partial, 0 qualified; 784 named tests) |
 | `tools/traceability/acceptance.py` | Release 1a claims deployed: 0 of 10. Phase exit gates observed: 0 of 33 (0/5, 0/3, 0/6, 0/4, 0/5, 0/4, 0/6). Candidate: null. |
 | Workspace binaries | `tatarusctl`, `tatarus-tokend`, `tatarus-extproc-server`, `tatarus-connector`, `tatarus-middleware/src/bin/tatarus-hook.rs` |
-| Git tags | none (the SLSA provenance workflow has never had a tag to run on) |
+| Git tags | No tags were present. A [manual provenance drill](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/47616607989) passed on 2026-12-06. |
 
-### Requirements register cut by phase (computed at HEAD from `docs/traceability/`)
+### Requirements register cut by phase (computed at `9aa28f4` from `docs/traceability/`)
 
 | Phase | Requirements | Every component at library | At least one at primitives | Names a component with no code | With test evidence | Security-critical | Security-critical with evidence |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -45,6 +45,9 @@ audit claims were repeated by hand against the source.
 | 3b | 502 | 311 | 131 | 60 | 15 (3%) | 352 | 15 |
 | 4 | 383 | 254 | 51 | 78 | 10 (3%) | 291 | 10 |
 | 5 | 264 | 113 | 14 | 137 | 9 (3%) | 178 | 6 |
+| post-r2 | 26 | 3 | 15 | 8 | 0 (0%) | 8 | 0 |
+| n/a | 330 | 88 | 30 | 212 | 4 (1%) | 106 | 3 |
+| **All** | **3,889** | **1,844** | **887** | **1,158** | **379 (10%)** | **2,757** | **335** |
 
 "No code" is high for Phases 0 and 5 because their requirements name `deployment`, `operations`,
 `release-pipeline`, `controller` and `console` components, which the component map marks `none`.
@@ -53,13 +56,13 @@ audit claims were repeated by hand against the source.
 
 | Phase | Repo's own status table (pinned at `202b2b2`, 248 commits behind) | Built (library), this assessment | Deployable / on a path | Exit gates observed |
 |---|---|---:|---:|---|
-| 0 Foundations | ~85% | ~60% | ~15% | 0 of 5 (2 criteria have CI checks) |
-| 1 Identity, delegation, evidence | 100% of libraries (17/17) | ~80% | ~30% | 0 of 3 (6 attack tests exist as library tests) |
-| 2 Policy, Registry, second data plane | 100% of libraries (13/13) | ~75% | ~25% | 0 of 6 (Cedar scenarios run in CI; 600 µs met on a 4-vCPU container, not the rig) |
-| 3a Deterministic boundary (Release 1a) | ~25% | ~45% | ~5–10% | 0 of 4; release contract 0 of 10 on the path |
-| 3b Inspection and live taint (Release 1b) | ~55% | ~65% | ~15% | 0 of 5; none attemptable without inference |
-| 4 Modes, memory, vault | ~0–5% | ~65% | ~25% | 0 of 4 |
-| 5 Governance, MNPI, Release 2 | ~0–5% | ~55% | ~20% | 0 of 6 |
+| 0 Foundations | ~85% | 59% (6.5/11) | ~15% | 0 of 5 (2 criteria have CI checks) |
+| 1 Identity, delegation, evidence | 100% of libraries (17/17) | 79% (11/14) | ~30% | 0 of 3 (6 attack tests exist as library tests) |
+| 2 Policy, Registry, second data plane | 100% of libraries (13/13) | 82% (11.5/14) | ~25% | 0 of 6 (Cedar scenarios run in CI; 600 µs met on a 4-vCPU container, not the rig) |
+| 3a Deterministic boundary (Release 1a) | ~25% | 57% (8.5/15) | ~5–10% | 0 of 4; release contract 0 of 10 on the path |
+| 3b Inspection and live taint (Release 1b) | ~55% | 81% (6.5/8) | ~15% | 0 of 5; none attemptable without inference |
+| 4 Modes, memory, vault | ~0–5% | 67% (6/9) | ~25% | 0 of 4 |
+| 5 Governance, MNPI, Release 2 | ~0–5% | 75% (6/8) | ~20% | 0 of 6 |
 
 ---
 
@@ -68,7 +71,7 @@ audit claims were repeated by hand against the source.
 | Deliverable | Status | Evidence | Missing |
 |---|---|---|---|
 | Thin fork, weekly rebase, licence and perf CI gates, two hooks upstream | Partial | `tools/ci/agentgateway.lock`, `tools/ci/agentgateway/rehearse.sh` (20-file budget), `compatibility.patch` with the V21 MPL-2.0 replacement crates (`tatarus-option-ext`, `tatarus-vector-map`); `verified-ci.yml` jobs `fork` and `deny`; `hooks.lock`, `prepare-hooks.sh`, `hook-review.patch`; `tools/ci/tests/test_agentgateway_*.py` | Weekly job deliberately re-runs the pinned lock (`verified-ci.yml` lines 96–111: the moving tag's scripts are unreviewed), so no rebase onto moving upstream. Fork-binary licence check runs only on `workflow_dispatch`. `fork-roundtrip.yml` smoke profile only; `examples/fork-benchmark/run.py` never enforces 15%. Hooks not submitted (`docs/phase-0-hooks.md`). |
-| Hardened release pipeline | Partial | `slsa-provenance.yml` (generic SLSA3 generator v2.1.0, `slsa-verifier` 2.7.0 pinned), `tools/ci/release_gate.py` + `release.lock` (repo name, immutable repo and owner IDs, builder ID, entry point), wrong-source and off-main drills, 40 unit tests run on every PR, `release_rebuild.py` | No second builder (stated in workflow header, `SECURITY.md`, rebuild how-to). No publication job, hence no publishing credentials. Triggers only on `v*` tags; 0 tags exist, so it has never run. |
+| Hardened release pipeline | Partial | `slsa-provenance.yml` (generic SLSA3 generator v2.1.0, `slsa-verifier` 2.7.0 pinned), `tools/ci/release_gate.py` + `release.lock` (repo name, immutable repo and owner IDs, builder ID, entry point), wrong-source and off-main drills, release gate tests on PRs, `release_rebuild.py` | No second builder (stated in workflow header, `SECURITY.md`, rebuild how-to). No publication job, hence no publishing credentials. Manual runs exercised the refusal checks. The `v*` tag path remains unverified. |
 | Reference rig, canary, rollback on every release | Partial | `tools/ci/reference_rig.py` (p99 within 115% of upstream and under 1 ms), `reference_canary.py`, unit tests; `upstream-baseline.yml` rehearses `rollout undo` v1.8.1 to v1.8.0 in kind | No workflow invokes the rig or canary scripts. `docs/kernel/measurements.md`: the rig does not exist. No rig report committed. No release has been cut. Rollback rehearsed is upstream-vs-upstream. |
 | Unmodified upstream in a production-shaped environment | Partial | `upstream-baseline.yml`, `examples/upstream-cluster/` (kind, 1 control plane + 2 workers, restricted admission, OTel Collector span-chain check) | Disposable kind cluster on one runner, path-filtered; evidence in 14-day artifacts only. |
 | OpenTelemetry with pinned GenAI semconv | Mostly absent | `reference/tatarusgate/tracing.py` (Python reference, 8 tests) | No `opentelemetry` dependency in any Rust crate, `controller/go.mod` or fork patches. No semconv pin; zero `gen_ai.*` attributes in the repo. |
@@ -79,7 +82,7 @@ audit claims were repeated by hand against the source.
 | Symbiote and ShadowScan fixtures replayed in CI | Built | `tests/fixtures/contracts/` (SHA256SUMS, PROVENANCE.md), `tests/replay_shadowscan.py` (exits 0/1/2/3 asserted), `replay_symbiote.py`, `verified-ci.yml` `contracts` and `reference` lanes | Nothing material. |
 | Token profile as a conformance suite | Built | `conformance/vectors/token-profile.json`, `conformance/test/*.test.ts`, `tatarus-token/tests/token_profile.rs` reads the same vectors | Nothing material. |
 
-Exit gate: fixture replay (incl. rejected cases) runs on every PR; the release gate's wrong-source refusal is unit-tested on every PR but the workflow drill has never triggered; performance vs upstream has logic and tests but no rig and no measurement; kill drill under 1 s has a path-filtered CI drill and no rolling record; owner decisions and re-estimate are partially recorded in `docs/how-to/phase-0-exit-plan.md` (key manager, custodians, witness and dates open).
+Exit gate: fixture replay (incl. rejected cases) runs on every PR; the release gate rejected a wrong source, a tampered archive, a branch ref and an off-main commit in the manual drill; performance vs upstream has logic and tests but no rig and no measurement; kill drill under 1 s has a path-filtered CI drill and no rolling record; owner decisions and re-estimate are partially recorded in `docs/how-to/phase-0-exit-plan.md` (key manager, custodians, witness and dates open).
 
 **What remains**: the 8-vCPU reference rig and a committed fork-vs-upstream report; a second builder, a publication job and a first tag; OpenTelemetry in the Rust and Go code with the GenAI semconv pin; the two upstream hooks submitted; the spool wired into an enforcement point; a chosen key manager with a hardware-custody backend; a continuously scheduled kill drill with a 30-day record.
 
@@ -91,12 +94,12 @@ Exit gate: fixture replay (incl. rejected cases) runs on every PR; the release g
 | Tokens bound to the pod instance | Built | `tatarus-token/src/{binding,claims,exchange}.rs` (`cnf.x5t#S256` + `pod_uid`), `tests/phase1_attack_suite.rs` | — |
 | OAuth 2.1 resource server | Built (library) | `tatarus-edge-auth` (RFC 9068, 9449, 9728); embedded in the `tatarus-connector` binary | No edge or gateway binary hosts it. |
 | Token Service (certified keys, txn records, hop spending, 15-minute renewal, high-assurance) | Built (library); service partial | `tatarus-token`, `tatarus-token-service`; binary `tatarus-tokend` (mTLS routes for exchange, renew, root, federated root, health, keys; WAL mint log) | Trees, hop budgets and running totals are an in-process `BTreeMap` (`service.rs:1086`); software keys only; `FencedTokenDatabase` referenced by no other crate; no approval route (`tatarus-tokend/src/server.rs:572` hard-codes `approval: None`). |
-| Two- and three-legged flows against Keycloak, Entra, Okta | Partial | `tatarus-federation/tests/federation_matrix.rs` verifies locally signed JWTs; real Keycloak 26.8.2 only in the Python reference (`reference/tests/keycloak_flows.py`) | No Rust test against a real or mocked IdP; Entra and Okta never live. |
+| Two- and three-legged flows against Keycloak, Entra, Okta | Partial | `tatarus-federation/tests/federation_matrix.rs` verifies locally signed JWTs; real Keycloak 26.8.2 only in the Python reference (`reference/tests/keycloak_flows.py`) | The Rust loopback tests in `tatarus-tokend/tests/oidc.rs` verify signed user tokens. Live issuer integration and signed workload routes remain open. |
 | IdP revocation endpoint, session check, expiry rule | Partial | `tatarus-idp-events` (RFC 8417/8935 receiver), `tatarus-idp-session` (`Introspector` trait), `TokenService::check_due_sessions` | `tatarus-tokend` configures no introspector and runs no sweep; no HTTP introspection client in Rust. |
 | Entra, Okta, cloud STS adapters | Partial | `tatarus-federation/src/adapters.rs` (5 adapters), wired through `tatarus-token-service/src/oidc.rs` and the tokend federated-root route | Offline JWS verification only; the AWS adapter verifies a bridge's JWS, not AWS. |
 | Receipt WAL with dispatch intents and outcomes | Built (library with listener) | `tatarus-wal/src/{framed,server,client,reconcile}.rs`; loopback mTLS replica tests; `tatarus-dispatch-record` | No standalone replica binary; `serve()` spawned only by tests. |
 | Audit Ledger with RFC 6962 checkpoints | Built (library) | `tatarus-audit-ledger/src/merkle.rs`, `tests/merkle_rfc6962.rs`, `tests/reconciliation.rs` | No service, no persistence. |
-| Running totals with fenced failover | Partial | `tatarus-token/tests/running_totals.rs`, `tatarus-token-service/tests/cumulative_limits.rs`; fenced model `tatarus-state-store/src/fenced_db.rs` (in-memory) | No PostgreSQL store for trees or totals; fenced DB unwired. Real PostgreSQL exists only in `tatarus-postgres-replay` (nonce replay, promotion drill in CI) and `state-store/src/live_taint.rs`. |
+| Running totals with fenced failover | Partial | `tatarus-token/tests/running_totals.rs`, `tatarus-token-service/tests/cumulative_limits.rs`; fenced model `tatarus-state-store/src/fenced_db.rs` (in-memory) | No PostgreSQL store for trees or totals; fenced DB unwired. Phase 1 uses PostgreSQL for nonce replay and live taint. |
 | Node-signed state, per-node keys | Built | `tatarus-node-state/src/{state,compromise}.rs` | — |
 | Authenticated time (RFC 8915), freshness ladder | Partial | Ladder in `tatarus-revocation`; `node-state/src/time.rs` accepts a sample labelled `rfc8915-nts` | No NTS-KE or NTP client; "NTS" is a label check. |
 | PostgreSQL in three zones, encrypted | Partial | `state-store/src/topology.rs` validates a config (3 zones, encryption flags); CI runs single-host PostgreSQL 17 containers | No 3-AZ deployment. |
@@ -153,7 +156,7 @@ Path assembly (ADR 0027): `tatarus-extproc-server` and `tatarus-connector` are r
 
 Exit gate: approval display and flood tests exist at struct level (`display_and_throughput.rs`); phishing drill, shell-parser evasion, runbook execution and independent findings have nothing.
 
-**What remains**: the Approval Verifier serving stack (own-origin page, WebAuthn ceremony over the wire, notice delivery, ticket ingestion in tokend), which is the single blocker for Release 1a's reversible write; sandbox and shim beyond type models; behaviour detector and canary wired and scheduled; 10 missing runbooks and a rehearsal record; restore and legal holds; external pentest and cryptographic review; the four open architecture issues.
+**What remains**: the Approval Verifier serving stack (own-origin page, WebAuthn ceremony over the wire, notice delivery, ticket ingestion in tokend), which is one prerequisite for Release 1a's reversible write; sandbox and shim beyond type models; behaviour detector and canary wired and scheduled; 10 missing runbooks and a rehearsal record; restore and legal holds; external pentest and cryptographic review; the four open architecture issues.
 
 ## Phase 3b — Inspection and live taint (Release 1b)
 
@@ -211,8 +214,8 @@ Exit gate: unsigned or altered AgentBOM refusal and incomplete-scan-holds are li
 
 1. **Five binaries carry everything that can run**: `tatarusctl`, `tatarus-tokend`, `tatarus-extproc-server`, `tatarus-connector`, `tatarus-hook`. The Phase 3a to 5 crates `tatarus-sidecar`, `tatarus-hook-daemon`, `tatarus-middleware-adapter`, `tatarus-memory`, `tatarus-memory-guard`, `tatarus-vault`, `tatarus-agentbom`, `tatarus-discovery`, `tatarus-governance`, `tatarus-shim`, `tatarus-behaviour-detector` have no dependents in any other crate. The repository's own component map already says this in words (the PEP stays at `primitives` until a running enforcement point exists).
 2. **The request path reads none of the inspection or approval state.** Both the Token Service and the ext_proc server hard-code the taint view to Unknown, and the Token Service binary hard-codes no approval. With the static-taint floor installed, every held call is refused, so Release 1a's one reversible write is unreachable until the Approval Verifier serves.
-3. **No inference exists anywhere.** Capabilities 2 and 3 (fast-path classifiers, deep-path auditor) and the vision-language judge have contracts and queues but no model, client or GPU dependency.
+3. **Inspection lacks classifier and auditor inference.** Capabilities 2 and 3 and the vision-language judge still need models and runtime integration. The separate media worker can invoke Whisper for transcription.
 4. **Durable state is uneven.** Real PostgreSQL code exists for live taint, nonce replay, memory, governance ledger and watch store, and CI exercises it. The Token Service's own trees, hop budgets and running totals are still in process memory, and the fenced database model is wired to nothing.
 5. **Operational qualification is deferred by ruling**, not by omission: 0 of 33 exit gates observed, 0 of 10 contract claims on a path, no rig, no tag, no second builder, no hardware custody, no 30-day drill.
-6. **Documentation lags code by 248 commits.** The status tables in `docs/roadmap.md` and `README.md` are pinned at `202b2b2`; `docs/kernel/status.md` and `deviations.md` count 38 to 41 crates against 59 present; `docs/phase-1.md` lists the Token Service binary as open although `tatarus-tokend` exists; the release contract's RC-5 text says no running Envoy has consulted the server although `envoy-wire-server.yml` does exactly that.
-7. **In flight, not counted above**: six open PRs from Codex sessions (#325 Phase 5 matrix, #343 Phase 0 drill history, #344 Phase 1 revocation recovery, #345 Phase 5 evidence, #346 memory authority, #347 Phase 2 tool pins).
+6. **Documentation lags code by 248 commits.** The status tables in `docs/roadmap.md` and `README.md` are pinned at `202b2b2`; `docs/kernel/status.md` and `deviations.md` count 38 to 41 crates against 58 workspace members under `crates/`; `docs/phase-1.md` lists the Token Service binary as open although `tatarus-tokend` exists; the release contract's RC-5 text says no running Envoy has consulted the server although `envoy-wire-server.yml` does exactly that.
+7. **Examples of later work excluded from this snapshot** (#325 Phase 5 matrix, #343 Phase 0 drill history, #344 Phase 1 revocation recovery, #345 Phase 5 evidence, #346 memory authority, #347 Phase 2 tool pins).
