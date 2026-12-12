@@ -20,7 +20,9 @@ committed sequence. Check admission on the same target before the kill and
 after the destination sync. At the observation cutoff call `record` once
 per sequence with all available nodes and a trusted collection time. Submit
 rounds in issue order per origin. A collection error invalidates the run.
-Never resubmit a closed round to replace a failure.
+Never resubmit a closed round to replace a failure. Use the same trusted
+clock for collection and reporting. A clock rollback rejects collection
+and withholds reports until time catches up, even after samples expire.
 
 Read `report` for the trailing 30 days. For N configured clusters and K
 drills, expect K × (N − 1) pairs. Absent nodes, wrong histories and impossible

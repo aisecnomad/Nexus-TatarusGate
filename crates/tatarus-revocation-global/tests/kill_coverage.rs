@@ -205,3 +205,36 @@ fn the_slowest_pair_fails_even_without_any_missing_evidence() {
         Err(ClusterDrillError::History)
     );
 }
+
+#[test]
+fn rolling_reports_cannot_use_future_observations_or_rewind_after_eviction() {
+    let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut global = tier(&key);
+    let mut monitor = ClusterDrills::new(&global, ["east", "west"]).unwrap();
+    let applied = UnixMillis(50);
+    for (id, origin, peer) in [(1, "east", "west"), (2, "west", "east")] {
+        global
+            .commit_global_kill(&key, origin, target(id), UnixMillis(1))
+            .unwrap();
+        let mut node = ClusterRevocationNode::new(peer);
+        node.sync_from_global(&global, applied).unwrap();
+        monitor.record(&global, id, [&node], applied).unwrap();
+    }
+    // At t=49 both kills have been issued but neither has been applied yet.
+    assert!(monitor.report(UnixMillis(49)).is_none());
+    assert!(monitor.report(applied).unwrap().passes_five_second_target);
+
+    global
+        .commit_global_kill(&key, "east", target(3), UnixMillis(60))
+        .unwrap();
+    monitor.record(&global, 3, [], UnixMillis(70)).unwrap();
+    assert_eq!(monitor.report(UnixMillis(70)).unwrap().missing, 1);
+    assert!(monitor.report(UnixMillis(31 * 86_400_000)).is_none());
+    global
+        .commit_global_kill(&key, "east", target(4), UnixMillis(80))
+        .unwrap();
+    assert_eq!(
+        monitor.record(&global, 4, [], UnixMillis(90)),
+        Err(ClusterDrillError::Chronology)
+    );
+}

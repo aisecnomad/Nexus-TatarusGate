@@ -85,6 +85,8 @@ pub struct ClusterDrills {
     origins: BTreeMap<String, Origin>,
     authority: KeyId,
     witness: Option<(u64, Sha256Digest)>,
+    // Expiring evidence changes every future report, even when no samples remain.
+    clock_floor: Option<UnixMillis>,
 }
 
 impl ClusterDrills {
@@ -108,6 +110,7 @@ impl ClusterDrills {
         Ok(Self {
             origins,
             authority: tier.authority_id(),
+            clock_floor: None,
             witness: tier
                 .prefix(tier.head_sequence())
                 .map(|hash| (tier.head_sequence(), hash)),
@@ -139,7 +142,8 @@ impl ClusterDrills {
             .origins
             .get(&kill.origin_cluster)
             .ok_or(ClusterDrillError::Membership)?;
-        if kill.issued_at > now
+        if self.clock_floor.is_some_and(|floor| now < floor)
+            || kill.issued_at > now
             || origin
                 .last
                 .is_some_and(|(seq, issued)| sequence <= seq || kill.issued_at <= issued)
@@ -180,6 +184,7 @@ impl ClusterDrills {
             latencies,
         });
         origin.last = Some((sequence, kill.issued_at));
+        self.clock_floor = Some(now);
         if self.witness.is_none_or(|(seq, _)| sequence > seq) {
             self.witness = Some((sequence, digest));
         }
@@ -187,8 +192,13 @@ impl ClusterDrills {
     }
 
     /// Report the full rolling window. A healthy origin cannot hide the
-    /// absence of another. No data yields no report.
+    /// absence of another. No data or a clock that predates a previous
+    /// report or accepted collection yields no report.
     pub fn report(&mut self, now: UnixMillis) -> Option<ClusterDrillReport> {
+        if self.clock_floor.is_some_and(|floor| now < floor) {
+            return None;
+        }
+        self.clock_floor = Some(now);
         let mut continuous = true;
         let mut drills = 0usize;
         let mut values = Vec::new();
