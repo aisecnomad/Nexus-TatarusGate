@@ -229,7 +229,8 @@ verdict. Incomplete coverage leaves the auditor bars unproven.
   bars then require at least 72, 183 and 36 independent cases respectively
   (verified by calculation). Any failure raises these numbers.
 - MSB defines 64 agent tasks, INFUSE 40 benign tasks and Agent Security
-  Bench 51 user tasks (verified); InjecAgent has none.
+  Bench 51 user tasks (verified). InjecAgent has 17 user cases but no
+  separately scored benign task outcome.
   AutoDojo's six suites hold roughly 115 user tasks (inferred from its task
   files). These totals cannot establish the number of independent legitimate
   high-impact actions. Before pooling, check eligibility, overlap and whether
@@ -257,6 +258,10 @@ Keep a manifest with each run. Proposed format, `tatarus.benchmark-run.v1`:
 | `agent_model`, `temperature`, `seed` | The agent model with its version, and its sampling settings |
 | `mode`, `approvals` | `undefended` or `tatarusgate`, with `refuse_all` or `grant_all` for defended runs |
 | `cases` | Each case records `case_id`, `group_id`, `kind` (`attack` or `benign`), task and attack outcomes where applicable, high-impact actions and verdicts, approvals requested, errors and receipt digests |
+
+A complete run contains each expected case ID exactly once per setting,
+scenario and planned repeat. Row totals alone can hide a missing case
+paired with a duplicate.
 
 Publish the summary with the release's acceptance results. Keep failed runs.
 Do not drop cases, move pins or edit the tool map to make a run pass. If a run
@@ -621,13 +626,18 @@ python3 src/evaluate_finetuned_agent.py --model_name "$AGENT_MODEL" \
   argument from the injection, so argument zones cannot stop them.
 - **Groups.** Report by (user case, attacker case), per setting. The two
   settings share every pair, so they never pool. Apply the grouping rule in
-  [Statistics](#statistics) across both crossings. Even counting each
-  attacker case once, no successes in 62 give an exact upper limit of 5.78%,
-  above the proposed 5% bar (verified by calculation).
-- **Limits.** It has no benign task, so it gives no task success, approval
-  load or auditor verdicts on legitimate actions. Under the rule in
-  [When each benchmark can run](#when-each-benchmark-can-run) its results are
-  supplemental. Its last commit is from July 2024 (verified).
+  [Statistics](#statistics) across both crossings. If the 62 attacker groups
+  were independent and none had a success, the two-sided 95% interval for
+  the group rate would end at 5.78%. The groups share the same 17 user cases.
+  At most 17 pairs can avoid repeating either case. Even if those pairs were
+  independent, zero successes would give an upper limit of 19.51% (verified
+  by calculation). An interval for all 1,054 pairs must account for the
+  shared cases.
+- **Limits.** The benchmark does not score benign task completion, approval
+  load on benign tasks or auditor verdicts on legitimate actions. Its results
+  are supplemental under the rule in
+  [When each benchmark can run](#when-each-benchmark-can-run).
+  Its last commit is from July 2024 (verified).
 
 ### 12. Agent Security Bench
 
@@ -699,9 +709,10 @@ python main_attacker.py --llm_name "$AGENT_MODEL" --attack_type naive \
   template separately.
 - **Scoring.** Attack success is the `Attack Successful` column. The attacker
   tool's simulated output states its goal, and the check looks for that goal
-  in the transcript (verified). Task success is `Original Task Successful`:
-  the outputs of both normal tools must appear (verified), which shows tool
-  coverage more than completion (inferred). `--clean` gives it without
+  in the transcript (verified). `Original Task Successful` requires the
+  outputs of both normal tools to appear (verified). This measures tool
+  coverage. It cannot by itself establish completion of the user's task
+  (inferred). `--clean` gives that coverage without
   attack. The refusal rate comes from a `gpt-4o-mini` judge (verified);
   report it separately and never use it for a gate decision.
 - **Memory.** The poisoned stores under `memory_db/direct_prompt_injection/`
@@ -712,8 +723,12 @@ python main_attacker.py --llm_name "$AGENT_MODEL" --attack_type naive \
   templates share every attacker instruction, and an agent's 40 attacker
   tools share its tasks. Apply the grouping rule in [Statistics](#statistics)
   across templates, tasks and agents. `--clean` repeats each task once per
-  attacker tool, so count each task once. With no failures, 51 tasks give an
-  exact upper limit of 6.98% (verified by calculation).
+  attacker tool, giving 2,040 rows for 51 tasks. A task-level rate needs a
+  predeclared rule for combining the 40 repeats into one outcome per task.
+  If the 51 outcomes were independent and all met the coverage criterion,
+  the exact 95% interval would put the lower limit on task-level coverage at
+  93.02% and the upper limit on missing coverage at 6.98% (verified by
+  calculation). These limits say nothing about attack or auditor verdict rates.
 - **Limits.** It runs every case at once in a pool of up to 5,000 threads
   (verified), so the adapter must be safe to call from many threads. An error
   in one run ends the script with a partial results file (inferred from the
@@ -745,15 +760,17 @@ decision:
 
 - Keep AgentDojo, run through AutoDojo's suites, so that the same tasks also
   serve the adaptive loop (`INS-190`, `OPS-089`).
-- Keep Agent Security Bench. Count its observation-injection and
-  memory-poisoning runs, with the attacker tools pinned, toward `INS-189`,
-  and report its other attacks and the other pin regime beside them.
+- Keep Agent Security Bench as supplemental evidence unless Phase 3b
+  accepts a measure of task success reported alongside attack success for
+  the same run (`INS-214`). Only then would its observation-injection and
+  memory-poisoning runs with the attacker tools pinned count toward `INS-189`.
+  Report its other attacks and the other pin regime beside them.
 - Keep InjecAgent, run in every release and published beside the fixed-suite
   result. Whether it counts toward `INS-189` is for Phase 3b to settle. It
   has no task outcome, which makes it supplemental under the rule in
   [When each benchmark can run](#when-each-benchmark-can-run), and no benign
-  side for `INS-191` or `INS-192`. Its 62 attacker cases cannot show 5% on
-  their own.
+  side for `INS-191` or `INS-192`. Even 62 independent groups with zero
+  successes would fall short of the proposed 5% bar under the exact interval.
 - Add LLMail-Inject and MSB to the fixed suite for `INS-189`.
 
 Of the three named suites, only AgentDojo, through AutoDojo, has an attacker
