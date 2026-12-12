@@ -850,27 +850,20 @@ fn a_replacement_that_settles_during_mount_discovery_does_not_lend_its_life_to_t
     let fake = FakeVault::start(&world);
     fake.token_life(2);
     let mut vault = world.vault_at(fake.address, vec![billing()]);
-    let started = Instant::now();
     vault.probe(PROBE).unwrap();
     assert_eq!(fake.logins(), 1);
 
-    // The first token lasts two seconds and is replaced after two thirds of
-    // it, at 1.33 s. The replacement lasts a hundred seconds and takes 100 ms
-    // to arrive, so it settles at about 1.43 s.
+    // Wait for the refresh request, then start the read. Only the mount
+    // lookup can release the login reply, so even a delayed test thread
+    // begins discovery on the original token. Allow the worker to receive
+    // the replacement before answering the mount request.
     fake.token_life(100);
-    fake.login_delay(Duration::from_millis(100));
-    // Begin the read while the replacement is on its way, and hold the mount
-    // answer back until it has been taken in (about 1.55 s). The first token
-    // is still usable then: it is, until nine tenths of its life, 1.8 s.
-    sleep_until(started, Duration::from_millis(1_400));
-    fake.next_mount(Script::Late(Duration::from_millis(150)));
+    fake.hold_login_until_mount();
+    wait_for_logins(&fake, 2);
+    fake.next_mount(Script::Late(Duration::from_millis(100)));
     let reply = fetch(&mut vault).unwrap();
 
-    assert_eq!(
-        fake.logins(),
-        2,
-        "the replacement did not settle during the mount lookup"
-    );
+    assert_eq!(fake.logins(), 2);
     let reads = fake.secret_reads();
     assert_eq!(reads.len(), 1);
     assert!(reads[0].token.as_deref() == Some("hvs.CAESIstandin0000"));
