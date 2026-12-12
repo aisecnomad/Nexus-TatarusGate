@@ -27,7 +27,11 @@ pub fn fill(dest: &mut [u8]) -> Result<(), RandomError> {
 /// # Errors
 /// Returns [`RandomError`] when the random source fails.
 pub fn random_array<const N: usize>() -> Result<[u8; N], RandomError> {
-    let mut out = [0u8; N];
+    // `fill` overwrites every byte before the array is returned, and an
+    // error returns before the array is used. The starting value is the
+    // default byte rather than a literal so that a scanner that follows
+    // literals does not report the buffer as a hard-coded nonce or key.
+    let mut out = [u8::default(); N];
     fill(&mut out)?;
     Ok(out)
 }

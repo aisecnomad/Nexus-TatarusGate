@@ -1,0 +1,421 @@
+//! Behaviour monitor: fixed-threshold anomaly detection on the Engine's decision
+//! path (`THR-050`, `OBS-144`, `OBS-145`, roadmap Phase 3a "Behaviour detection
+//! with fixed thresholds").
+//!
+//! The [`BehaviourMonitor`] owns one [`TreeCounters`] per delegation tree
+//! ([`Txn`]) and runs [`tatarus_behaviour_detector::check`] against the active
+//! [`Profile`] for every call that has passed Gate 4, Gate 5a, Gate 5b and the
+//! Gate 5c budget reservation. It is restrict-only: it can turn an allow into a
+//! deny and nothing else. Every threshold is a number in the profile, so two
+//! engineers reading the profile agree on what it allows.
+//!
+//! Memory is bounded two ways:
+//!
+//! - at most [`MAX_TRACKED_TREES`] trees are kept; past the bound the least
+//!   recently seen tree is evicted;
+//! - a tree not seen for the idle duration (default [`DEFAULT_TREE_IDLE`], the
+//!   longest a delegation tree may live) is evicted on the next access.
+//!
+//! Eviction can also forget recent history under load. The Engine restores
+//! the count of open operations before enforcing concurrency. The 200-call tree cap
+//! is also enforced durably by the [`crate::BudgetLedger`], so an evicted tree
+//! cannot buy a fresh step budget by going quiet.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use tatarus_behaviour_detector::{
+    AnomalyKind, CallRecord, DEFAULT_PROFILE, Profile, ProfileError, TreeCounters, Verdict, check,
+    complete,
+};
+use tatarus_core::{
+    Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn, UnixMillis,
+};
+
+/// The most delegation trees a [`BehaviourMonitor`] tracks at once.
+pub const MAX_TRACKED_TREES: usize = 65_536;
+
+/// How long a tree may go unseen before its counters are dropped: the longest
+/// life of a delegation tree (8 hours, `txn` record maximum).
+pub const DEFAULT_TREE_IDLE: Duration = Duration::from_secs(8 * 60 * 60);
+
+/// The path segment under which a tree's identity is minted (`spiffe://<td>/txn/<txn>`).
+const TREE_PATH: &str = "/txn/";
+
+/// Why a [`BehaviourMonitor`] could not be built.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BehaviourMonitorError {
+    /// The profile failed [`Profile::validate`].
+    #[error("behaviour profile refused: {0}")]
+    Profile(#[from] ProfileError),
+    /// The tracked-tree bound was zero, which would deny every call.
+    #[error("tracked-tree bound must be >= 1")]
+    ZeroTreeBound,
+    /// The idle duration was zero, which would evict a tree before it is checked.
+    #[error("tree idle duration must be > 0")]
+    ZeroIdle,
+}
+
+/// One tracked tree: its counters and where it sits in the recency order.
+#[derive(Debug)]
+struct TrackedTree {
+    counters: TreeCounters,
+    last_seen: UnixMillis,
+    seq: u64,
+}
+
+/// Per-tree behaviour counters bounded by count and by idle time.
+#[derive(Debug)]
+pub struct BehaviourMonitor {
+    profile: Profile,
+    max_trees: usize,
+    idle: Duration,
+    next_seq: u64,
+    trees: BTreeMap<Txn, TrackedTree>,
+    /// Access order: the smallest key is the least recently seen tree.
+    recency: BTreeMap<u64, Txn>,
+}
+
+impl BehaviourMonitor {
+    /// A monitor on [`DEFAULT_PROFILE`] with the default bounds.
+    ///
+    /// `const` so [`crate::DecisionEngine::new`] can stay `const`; the default
+    /// profile is known to validate (the detector crate tests it).
+    #[must_use]
+    pub const fn with_default_profile() -> Self {
+        Self {
+            profile: DEFAULT_PROFILE,
+            max_trees: MAX_TRACKED_TREES,
+            idle: DEFAULT_TREE_IDLE,
+            next_seq: 0,
+            trees: BTreeMap::new(),
+            recency: BTreeMap::new(),
+        }
+    }
+
+    /// A monitor on `profile` with the default bounds.
+    ///
+    /// # Errors
+    /// Returns [`BehaviourMonitorError::Profile`] when `profile` fails [`Profile::validate`].
+    pub fn new(profile: Profile) -> Result<Self, BehaviourMonitorError> {
+        Self::with_bounds(profile, MAX_TRACKED_TREES, DEFAULT_TREE_IDLE)
+    }
+
+    /// A monitor on `profile` tracking at most `max_trees` trees and forgetting a
+    /// tree unseen for `idle`.
+    ///
+    /// # Errors
+    /// Returns [`BehaviourMonitorError`] when the profile does not validate, when
+    /// `max_trees` is zero or when `idle` is zero.
+    pub fn with_bounds(
+        profile: Profile,
+        max_trees: usize,
+        idle: Duration,
+    ) -> Result<Self, BehaviourMonitorError> {
+        profile.validate()?;
+        if max_trees == 0 {
+            return Err(BehaviourMonitorError::ZeroTreeBound);
+        }
+        if idle.is_zero() {
+            return Err(BehaviourMonitorError::ZeroIdle);
+        }
+        Ok(Self {
+            profile,
+            max_trees,
+            idle,
+            next_seq: 0,
+            trees: BTreeMap::new(),
+            recency: BTreeMap::new(),
+        })
+    }
+
+    /// The active profile.
+    #[must_use]
+    pub const fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// The tracked-tree bound.
+    #[must_use]
+    pub const fn max_trees(&self) -> usize {
+        self.max_trees
+    }
+
+    /// How many trees are tracked right now.
+    #[must_use]
+    pub fn tracked_trees(&self) -> usize {
+        self.trees.len()
+    }
+
+    /// The counters of `tree`, if it is tracked.
+    #[must_use]
+    pub fn counters(&self, tree: &Txn) -> Option<&TreeCounters> {
+        self.trees.get(tree).map(|t| &t.counters)
+    }
+
+    /// Checks one call of `tree` against the profile.
+    ///
+    /// The tree is touched (made most recent) and its idle peers are evicted
+    /// first, so the bound holds before the counters grow. The counters advance
+    /// even when the verdict is a deny: a retry storm cannot reset the detector.
+    #[must_use]
+    pub fn check(&mut self, tree: &Txn, record: &CallRecord, clock: &dyn Clock) -> Verdict {
+        self.check_with_open_calls(tree, record, clock, 0)
+    }
+
+    /// Keep the Engine's open operations independent of history eviction.
+    pub(crate) fn check_with_open_calls(
+        &mut self,
+        tree: &Txn,
+        record: &CallRecord,
+        clock: &dyn Clock,
+        open: u32,
+    ) -> Verdict {
+        let now = clock.now();
+        self.evict_idle(now);
+        if !self.trees.contains_key(tree) {
+            while self.trees.len() >= self.max_trees {
+                if !self.evict_least_recent() {
+                    break;
+                }
+            }
+        }
+        let seq = self.allocate_seq();
+        let entry = self
+            .trees
+            .entry(tree.clone())
+            .or_insert_with(|| TrackedTree {
+                counters: TreeCounters::new(),
+                last_seen: now,
+                seq,
+            });
+        if entry.seq != seq {
+            self.recency.remove(&entry.seq);
+            entry.seq = seq;
+        }
+        entry.last_seen = now;
+        self.recency.insert(seq, tree.clone());
+        entry.counters.in_flight = entry.counters.in_flight.max(open);
+        check(&self.profile, &mut entry.counters, record, clock)
+    }
+
+    /// Records that a call of `tree` has ended, so its in-flight count comes back
+    /// down. A tree that is no longer tracked has nothing to release.
+    pub fn complete(&mut self, tree: &Txn) {
+        if let Some(entry) = self.trees.get_mut(tree) {
+            complete(&mut entry.counters);
+        }
+    }
+
+    /// Drops every tree whose last call is at least `idle` ago.
+    fn evict_idle(&mut self, now: UnixMillis) {
+        while let Some((&seq, txn)) = self.recency.first_key_value() {
+            let stale = match self.trees.get(txn) {
+                Some(t) => now.since(t.last_seen) >= self.idle,
+                None => true,
+            };
+            if !stale {
+                break;
+            }
+            let txn = txn.clone();
+            self.recency.remove(&seq);
+            self.trees.remove(&txn);
+        }
+    }
+
+    /// Drops the least recently seen tree. Returns `false` when nothing is tracked.
+    fn evict_least_recent(&mut self) -> bool {
+        match self.recency.pop_first() {
+            Some((_, txn)) => {
+                self.trees.remove(&txn);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The next recency sequence number. The counter cannot realistically wrap,
+    /// but if it reaches the end the order is renumbered so no two trees share a
+    /// key.
+    fn allocate_seq(&mut self) -> u64 {
+        if self.next_seq == u64::MAX {
+            let old = std::mem::take(&mut self.recency);
+            let mut next = 0_u64;
+            for (_, txn) in old {
+                if let Some(t) = self.trees.get_mut(&txn) {
+                    t.seq = next;
+                    self.recency.insert(next, txn);
+                    next = next.saturating_add(1);
+                }
+            }
+            self.next_seq = next;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+}
+
+impl Default for BehaviourMonitor {
+    fn default() -> Self {
+        Self::with_default_profile()
+    }
+}
+
+/// The identity under which a delegation tree is named to the detector:
+/// `spiffe://<trust domain>/txn/<txn>`.
+///
+/// # Errors
+/// Returns [`SpiffeIdError`] when the composed identity is not a canonical SPIFFE
+/// ID. The caller must deny the call then: a tree the detector cannot name is a
+/// tree it cannot bound.
+pub fn tree_identity(trust_domain: &TrustDomain, txn: &Txn) -> Result<SpiffeId, SpiffeIdError> {
+    let mut s = String::with_capacity(
+        "spiffe://"
+            .len()
+            .saturating_add(trust_domain.as_str().len())
+            .saturating_add(TREE_PATH.len())
+            .saturating_add(txn.as_str().len()),
+    );
+    s.push_str("spiffe://");
+    s.push_str(trust_domain.as_str());
+    s.push_str(TREE_PATH);
+    s.push_str(txn.as_str());
+    SpiffeId::parse(&s)
+}
+
+/// The loop-detection signature of one call: SHA-256 over the length-framed tool
+/// name and RFC 8785 canonical argument bytes. Two calls with one signature are
+/// one operation repeated.
+#[must_use]
+pub fn call_signature(tool: &ToolName, canonical_arguments: &[u8]) -> Sha256Digest {
+    tatarus_crypto::sha256(&tatarus_crypto::frame_fields(&[
+        tool.as_str().as_bytes(),
+        canonical_arguments,
+    ]))
+}
+
+/// The canonical [`Reason`] for an anomaly of `kind`.
+///
+/// - [`AnomalyKind::StepBudgetExhausted`] is [`Reason::CallBudgetExhausted`]: the
+///   tree has made all the calls it may make.
+/// - [`AnomalyKind::CallFrequencyExceeded`] and [`AnomalyKind::ConcurrencyExceeded`]
+///   are [`Reason::RateLimited`]: a retry after the window, or after a call ends,
+///   may succeed.
+/// - [`AnomalyKind::ToolRepetitionExceeded`] and [`AnomalyKind::LoopDetected`] are
+///   [`Reason::PolicyDenied`]: retrying the same call gets the same answer, so a
+///   throttle reason that invites a retry would feed the loop it found. No
+///   `Reason` names a behavioural anomaly as such.
+#[must_use]
+pub const fn anomaly_reason(kind: AnomalyKind) -> Reason {
+    match kind {
+        AnomalyKind::StepBudgetExhausted => Reason::CallBudgetExhausted,
+        AnomalyKind::CallFrequencyExceeded | AnomalyKind::ConcurrencyExceeded => {
+            Reason::RateLimited
+        }
+        AnomalyKind::ToolRepetitionExceeded | AnomalyKind::LoopDetected => Reason::PolicyDenied,
+    }
+}
+
+/// The `Retry-After` to attach for an anomaly of `kind` under `profile`, present
+/// exactly for the throttle reasons of [`anomaly_reason`].
+#[must_use]
+pub fn anomaly_retry_after_secs(profile: &Profile, kind: AnomalyKind) -> Option<u32> {
+    match kind {
+        AnomalyKind::CallFrequencyExceeded => {
+            // Whole seconds, rounded up, never below one.
+            let secs = profile.frequency_window_ms.div_ceil(1_000).max(1);
+            Some(u32::try_from(secs).unwrap_or(u32::MAX))
+        }
+        AnomalyKind::ConcurrencyExceeded | AnomalyKind::StepBudgetExhausted => Some(1),
+        AnomalyKind::ToolRepetitionExceeded | AnomalyKind::LoopDetected => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_core::ManualClock;
+
+    fn txn(n: u32) -> Txn {
+        Txn::parse(&format!("del-00000000-0000-4000-8000-0000{n:08x}")).unwrap()
+    }
+
+    fn record(tree: &Txn) -> CallRecord {
+        let td = TrustDomain::parse("corp.example").unwrap();
+        CallRecord {
+            tree_id: tree_identity(&td, tree).unwrap(),
+            tool_name: ToolName::parse("read_file").unwrap(),
+            call_signature: Sha256Digest::from_bytes([7; 32]),
+        }
+    }
+
+    #[test]
+    fn tree_identity_is_a_canonical_spiffe_id() {
+        let td = TrustDomain::parse("corp.example").unwrap();
+        let id = tree_identity(&td, &txn(1)).unwrap();
+        assert_eq!(
+            id.as_str(),
+            "spiffe://corp.example/txn/del-00000000-0000-4000-8000-000000000001"
+        );
+    }
+
+    #[test]
+    fn call_signature_separates_tool_and_arguments() {
+        let a = call_signature(&ToolName::parse("ab").unwrap(), b"c");
+        let b = call_signature(&ToolName::parse("a").unwrap(), b"bc");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn bounds_are_refused_at_zero() {
+        assert_eq!(
+            BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 0, DEFAULT_TREE_IDLE).err(),
+            Some(BehaviourMonitorError::ZeroTreeBound)
+        );
+        assert_eq!(
+            BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 1, Duration::ZERO).err(),
+            Some(BehaviourMonitorError::ZeroIdle)
+        );
+    }
+
+    #[test]
+    fn idle_trees_are_evicted_on_access() {
+        let mut m =
+            BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 8, Duration::from_secs(60)).unwrap();
+        let clock = ManualClock::new(UnixMillis(1_000_000));
+        let a = txn(1);
+        assert!(m.check(&a, &record(&a), &clock).is_pass());
+        clock.advance(Duration::from_secs(59));
+        let b = txn(2);
+        assert!(m.check(&b, &record(&b), &clock).is_pass());
+        assert_eq!(m.tracked_trees(), 2);
+        clock.advance(Duration::from_secs(1));
+        let c = txn(3);
+        assert!(m.check(&c, &record(&c), &clock).is_pass());
+        assert!(m.counters(&a).is_none(), "tree a was idle for 60 s");
+        assert!(m.counters(&b).is_some(), "tree b was idle for 1 s");
+    }
+
+    #[test]
+    fn renumbering_keeps_every_tracked_tree_in_the_recency_order() {
+        let mut m = BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 4, DEFAULT_TREE_IDLE).unwrap();
+        let clock = ManualClock::new(UnixMillis(1_000_000));
+        for n in 1..=3 {
+            let t = txn(n);
+            assert!(m.check(&t, &record(&t), &clock).is_pass());
+        }
+        m.next_seq = u64::MAX;
+        let t = txn(4);
+        assert!(m.check(&t, &record(&t), &clock).is_pass());
+        assert_eq!(m.recency.len(), m.trees.len());
+        for (seq, txn) in &m.recency {
+            assert_eq!(m.trees.get(txn).unwrap().seq, *seq);
+        }
+        // The oldest tree is still the one evicted next.
+        let t5 = txn(5);
+        assert!(m.check(&t5, &record(&t5), &clock).is_pass());
+        assert!(m.counters(&txn(1)).is_none());
+        assert_eq!(m.tracked_trees(), 4);
+    }
+}
