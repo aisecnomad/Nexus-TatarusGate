@@ -22,7 +22,10 @@ tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 
 [dev-dependencies]
 proptest.workspace = true
+tatarus-devpki.workspace = true
+tatarus-net.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

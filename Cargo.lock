@@ -2341,10 +2341,13 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

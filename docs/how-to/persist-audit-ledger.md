@@ -1,0 +1,68 @@
+# Persist an audit ledger and reconcile its WAL after failover
+
+Use `tatarus_audit_ledger::chain::journal::DurableAuditLedger` on Unix for
+one fenced writer per enrolment partition. The default `AuditLedger` remains
+in memory. The journal does not deploy a service, fence another host or
+commit a backend transaction.
+
+## Provision and ingest
+
+1. Quiesce ingestion. Preserve any earlier signed evidence and verified
+   receipt stream. A new journal starts empty. Switching the constructor
+   alone would discard prior history.
+2. Configure `JournalConfig` from trusted deployment state. Give the ledger
+   two distinct, owner-only directories with working locks, atomic rename
+   and file and directory sync. Protect the commit directory independently
+   of the data volume. Pin the ledger SPIFFE ID, namespace, replica limits,
+   trust roots and exact enrolled workload and pod pairs. Retain historical
+   enrolments and roots for replay. Enforce current grants at admission.
+   Authorize operator quarantine against the specific replica and sequences.
+3. Obtain a dedicated 32-byte secret from trusted custody. The journal derives
+   a separate AES-256-GCM key for each committed position with HKDF-SHA-256,
+   binding the ledger, partition, offset and preceding digest. Preserve this
+   secret for recovery. Changing it in place makes history unreadable.
+4. Call `create` only at first boot. Register chains and ingest signed receipts
+   and checkpoints through the durable handle. Supply trusted clock readings.
+   Keep blocking storage calls off the async request loop. Events are limited
+   to 8 MiB each, including a complete spool batch or scan delta. Bound input
+   and WAL scan sizes upstream. Monitor capacity and replay time. This version
+   replays the entire log and keeps verified state in memory.
+5. After each change, retain `head()` in a separate durable, monotonic witness
+   **before acknowledging upstream**. The log syncs before the local
+   `audit-head` commit. File locks protect one filesystem only. Restoring both
+   volumes together can hide progress newer than the external witness.
+   Countersign retries can preserve progress on healthy replicas when another
+   replica rejects the retry. Check the head even after a refusal.
+
+## Recover and verify
+
+Fence the old writer, preserve the originals, then restore `audit.log` and
+`audit-head` together. Call `open(config, minimum)` with the independent
+witness. Recovery requires that exact prefix and verifies the committed
+history without re-signing it. A lost acknowledgement can leave a newer
+committed head. Compare the original receipt and chain link against the
+verified ledger before retrying. A repeated sequence is refused. Never
+repeat a backend effect to repair evidence.
+
+Stop serving on storage or authentication failure. Never fall back to
+`create`. For `Tail`, preserve both files for investigation and independently
+confirm the exact committed head. Only then authorize `repair_tail(config,
+exact)` to discard the uncommitted suffix. Restore a verified backup and
+reconcile upstream records if the committed prefix is damaged. To roll back
+the deployment, drain writes and retain the journal, key and witness for a
+compatible reader.
+
+Read all configured WAL replicas over authenticated transport with
+`UnionReader`, trusted roots and independent writer grants. Pass the union,
+configured replica IDs and trusted time to `reconcile_union`. Check the
+returned report's `is_clean()` and each health counter. Archive the report.
+`last_scan()` preserves the compared receipt head, scan time, per-replica
+heads and counts. Alert on missing observations, falling positions, changed
+membership, unverified records, gaps, conflicts and dropped bytes. Investigate
+before promoting a replacement. A full union detects disappearance of a
+previously seen verified statement. It cannot establish per-replica order
+or reveal a statement withheld by every replica before the first scan.
+
+Run `cargo test --locked -p tatarus-audit-ledger --test journal --test reconciliation`
+for local recovery and three loopback mTLS WAL servers. Exercise storage
+failure domains, external fencing and custody separately before production.

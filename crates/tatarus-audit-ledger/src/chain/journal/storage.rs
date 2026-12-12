@@ -1,0 +1,230 @@
+//! The independent VersionGuard is the commit point. Encrypted data is flushed first.
+//! Replay validates a second, externally retained minimum in case both files were restored.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+use tatarus_core::Sha256Digest;
+use tatarus_crypto::{
+    Secret, Zeroizing,
+    aead::{SEAL_OVERHEAD, SealingKey},
+    frame_fields, hkdf_sha256_secret, sha256,
+};
+use tatarus_trust::{MAX_VERSION, VersionGuard};
+
+use super::{AuditStorageError as Error, Event, JournalConfig, JournalHead};
+
+const KIND: &str = "audit-journal-v1";
+const MAX_SEALED: usize = 8 * 1024 * 1024;
+
+// Enforce the limit during serialization, including batches supplied by a node.
+#[derive(Default)]
+struct Frame(Zeroizing<Vec<u8>>);
+
+impl Write for Frame {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().saturating_add(chunk.len()) > MAX_SEALED - SEAL_OVERHEAD {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn encode(event: &Event) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut plain = Frame::default();
+    serde_json::to_writer(&mut plain, event).map_err(|err| {
+        if err.is_io() {
+            Error::Limit
+        } else {
+            Error::Encoding
+        }
+    })?;
+    Ok(plain.0)
+}
+
+pub(super) struct Storage<'a> {
+    _writer: VersionGuard,
+    commit: VersionGuard,
+    file: File,
+    key: &'a Secret<32>,
+    binding: Sha256Digest,
+    pub(super) head: JournalHead,
+}
+
+impl<'a> Storage<'a> {
+    pub(super) fn open(config: &JournalConfig<'a>, create: bool) -> Result<Self, Error> {
+        // Lock both directories. Another process cannot point a second checkpoint at
+        // this journal, or replace the writer's data while retaining its checkpoint.
+        let writer = VersionGuard::open(&config.data_dir.join("audit-writer"))?;
+        let commit = VersionGuard::open(&config.head_dir.join("audit-head"))?;
+        let data = fs::metadata(config.data_dir)?;
+        let head = fs::metadata(config.head_dir)?;
+        if data.dev() == head.dev() && data.ino() == head.ino() {
+            return Err(Error::Mismatch);
+        }
+        let path = config.data_dir.join("audit.log");
+        let binding = sha256(&frame_fields(&[
+            KIND.as_bytes(),
+            config.identity.as_str().as_bytes(),
+            config.partition.as_str().as_bytes(),
+        ]));
+        if create {
+            if commit.highest(KIND, "tip")?.is_some() {
+                return Err(Error::Mismatch);
+            }
+        } else if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(Error::Mismatch);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(create)
+            .mode(0o600)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+            || meta.uid() != data.uid()
+        {
+            return Err(Error::Mismatch);
+        }
+        if create {
+            File::open(config.data_dir)?.sync_all()?;
+        }
+        Ok(Self {
+            _writer: writer,
+            commit,
+            file,
+            key: config.key,
+            binding,
+            head: JournalHead {
+                bytes: 0,
+                digest: binding,
+            },
+        })
+    }
+
+    fn aad(&self) -> Vec<u8> {
+        frame_fields(&[
+            self.binding.as_bytes(),
+            &self.head.bytes.to_be_bytes(),
+            self.head.digest.as_bytes(),
+        ])
+    }
+
+    // Each committed frame gets a different key, including after process restarts.
+    // A retried uncommitted position still gets a fresh random AES-GCM nonce.
+    fn frame_key(&self, aad: &[u8]) -> Result<SealingKey, Error> {
+        let key = hkdf_sha256_secret::<32>(
+            self.key.expose_secret(),
+            b"tatarusgate/v1/derive/audit_journal",
+            &[aad],
+        )
+        .map_err(|_| Error::Authentication)?;
+        SealingKey::new(&key).map_err(|_| Error::Authentication)
+    }
+
+    fn next(&self, sealed: &[u8]) -> Result<JournalHead, Error> {
+        let size = u32::try_from(sealed.len()).map_err(|_| Error::Limit)?;
+        let bytes = self
+            .head
+            .bytes
+            .checked_add(4)
+            .and_then(|n| n.checked_add(u64::from(size)))
+            .filter(|n| *n <= MAX_VERSION)
+            .ok_or(Error::Limit)?;
+        // The ciphertext authenticates the predecessor's digest as associated data.
+        Ok(JournalHead {
+            bytes,
+            digest: sha256(sealed),
+        })
+    }
+
+    pub(super) fn append(&mut self, plain: &[u8]) -> Result<(), Error> {
+        if self.file.metadata()?.len() != self.head.bytes {
+            return Err(Error::Mismatch);
+        }
+        let aad = self.aad();
+        let sealed = self
+            .frame_key(&aad)?
+            .seal(&aad, plain)
+            .map_err(|_| Error::Authentication)?;
+        if sealed.len() > MAX_SEALED {
+            return Err(Error::Limit);
+        }
+        let next = self.next(&sealed)?;
+        let size = u32::try_from(sealed.len()).map_err(|_| Error::Limit)?;
+        self.file.write_all(&size.to_be_bytes())?;
+        self.file.write_all(&sealed)?;
+        self.file.sync_all()?;
+        self.commit.accept(KIND, "tip", next.bytes, &next.digest)?;
+        self.head = next;
+        Ok(())
+    }
+
+    pub(super) fn replay(
+        &mut self,
+        floor: JournalHead,
+        mut apply: impl FnMut(Event) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (bytes, digest) = self.commit.highest(KIND, "tip")?.ok_or(Error::Mismatch)?;
+        let size = self.file.metadata()?.len();
+        if floor.bytes == 0 || bytes < floor.bytes || size < bytes {
+            return Err(Error::Mismatch);
+        }
+        let mut saw_floor = false;
+        while self.head.bytes < bytes {
+            let mut prefix = [0u8; 4];
+            self.file.read_exact(&mut prefix)?;
+            let len = u32::from_be_bytes(prefix);
+            let remaining = bytes.saturating_sub(self.head.bytes).saturating_sub(4);
+            let count = usize::try_from(len).map_err(|_| Error::Limit)?;
+            if count > MAX_SEALED || u64::from(len) > remaining {
+                return Err(Error::Limit);
+            }
+            let mut sealed = vec![0u8; count];
+            self.file.read_exact(&mut sealed)?;
+            let aad = self.aad();
+            let plain = self
+                .frame_key(&aad)?
+                .open(&aad, &sealed)
+                .map_err(|_| Error::Authentication)?;
+            let event = serde_json::from_slice(&plain).map_err(|_| Error::Encoding)?;
+            if matches!(event, Event::Start) != (self.head.bytes == 0) {
+                return Err(Error::Mismatch);
+            }
+            self.head = self.next(&sealed)?;
+            saw_floor |= floor == self.head;
+            apply(event)?;
+        }
+        if !saw_floor || self.head.digest != digest {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
+    // Only after ALL signature checks pass. Never remove a suffix on ordinary startup.
+    pub(super) fn finish(&mut self, repair: bool, floor: JournalHead) -> Result<(), Error> {
+        if repair && self.head != floor {
+            return Err(Error::Mismatch);
+        }
+        let size = self.file.metadata()?.len();
+        if size < self.head.bytes {
+            return Err(Error::Mismatch);
+        }
+        if size > self.head.bytes {
+            if !repair {
+                return Err(Error::Tail);
+            }
+            self.file.set_len(self.head.bytes)?;
+            self.file.sync_all()?;
+        }
+        Ok(())
+    }
+}
