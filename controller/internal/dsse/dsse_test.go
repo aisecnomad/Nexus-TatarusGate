@@ -49,7 +49,7 @@ func TestVerifyAcceptsTwoDistinctSigners(t *testing.T) {
 			sign(t, "application/vnd.test+json", payload, "a", sa),
 		},
 	}
-	got, ids, err := Verify(env, keys, 2)
+	got, ids, err := Verify(env, env.PayloadType, keys, 2)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestVerifyRefusals(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			payloadOut, _, err := Verify(tc.env, keys, tc.min)
+			payloadOut, _, err := Verify(tc.env, pt, keys, tc.min)
 			if err == nil {
 				t.Fatalf("accepted; payload %q", payloadOut)
 			}
@@ -123,7 +123,7 @@ func TestThresholdCountsIndependentKeysAcrossAliases(t *testing.T) {
 		env.Signatures = append(env.Signatures, sign(t, env.PayloadType, data, alias, private))
 	}
 	ring := map[string]ed25519.PublicKey{"old": key, "current": key}
-	_, ids, err := Verify(&env, ring, 2)
+	_, ids, err := Verify(&env, env.PayloadType, ring, 2)
 	if err == nil || len(ids) != 1 || ids[0] != "current" {
 		t.Fatalf("unexpected threshold result: ids=%v err=%v", ids, err)
 	}
@@ -150,7 +150,7 @@ func TestVerifyRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
 				Signatures:  []Signature{{KeyID: "weak", Sig: encodedSig}},
 			}
 			ring := map[string]ed25519.PublicKey{"weak": pub}
-			if _, _, err := Verify(env, ring, 1); !errors.Is(err, ErrInvalid) {
+			if _, _, err := Verify(env, env.PayloadType, ring, 1); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("small-order point %d (sign=%#x) was accepted: %v", i, signBit, err)
 			}
 		}
@@ -186,7 +186,7 @@ func TestVerifyRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 				Signatures:  []Signature{{KeyID: "noncanon", Sig: encodedSig}},
 			}
 			ring := map[string]ed25519.PublicKey{"noncanon": pub}
-			if _, _, err := Verify(env, ring, 1); !errors.Is(err, ErrInvalid) {
+			if _, _, err := Verify(env, env.PayloadType, ring, 1); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("non-canonical key (low=%#x, sign=%#x) was accepted: %v", low, signBit, err)
 			}
 		}
@@ -208,7 +208,7 @@ func TestVerifyRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 		Payload:     enc,
 		Signatures:  []Signature{sign(t, pt, payload, "good", sa)},
 	}
-	if _, _, err := Verify(validEnv, map[string]ed25519.PublicKey{"good": pa}, 1); err != nil {
+	if _, _, err := Verify(validEnv, validEnv.PayloadType, map[string]ed25519.PublicKey{"good": pa}, 1); err != nil {
 		t.Fatalf("valid canonical key failed: %v", err)
 	}
 }

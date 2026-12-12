@@ -50,18 +50,19 @@ class ReceiptExport(unittest.TestCase):
         self.append()
         head = self.append()
         expected = self.wires()
-        default = self.export()
-        self.assertEqual((default.returncode, default.stdout), (0, expected), default.stderr)
+        self.assert_refused(self.export())
+        ok = self.export("--head", head)
+        self.assertEqual((ok.returncode, ok.stdout), (0, expected), ok.stderr)
         trusted = self.root / "retained.pub"
         (self.root / "audit.pub").rename(trusted)
         (self.root / "audit.pub").write_bytes(lab.pub(Ed25519PrivateKey.generate()))
-        self.assert_refused(self.export())
+        self.assert_refused(self.export("--head", head))
         anchored = self.export("--public-key", str(trusted), "--head", head)
         self.assertEqual((anchored.returncode, anchored.stdout), (0, expected), anchored.stderr)
 
     def test_corrupt_last_record_never_releases_a_valid_prefix(self):
         self.append()
-        self.append()
+        head = self.append()
         with evidence.transaction(self.db) as conn:
             body, sig, wire = conn.execute("SELECT body,signature,wire FROM receipt WHERE seq=2").fetchone()
         for label, values in (("signature", (body, b"invalid", wire)),
@@ -71,7 +72,7 @@ class ReceiptExport(unittest.TestCase):
             with self.subTest(label=label):
                 with evidence.transaction(self.db, write=True) as conn:
                     conn.execute("UPDATE receipt SET body=?, signature=?, wire=? WHERE seq=2", values)
-                self.assert_refused(self.export())
+                self.assert_refused(self.export("--head", head))
 
     def test_anchor_detects_a_valid_truncated_chain_and_an_empty_one(self):
         self.append()
@@ -122,3 +123,21 @@ class ReceiptExport(unittest.TestCase):
             conn.execute("DELETE FROM receipt WHERE seq = 2")
         with self.assertRaisesRegex(ValueError, "regressed below signed anchor"):
             evidence.sync_anchor(self.db, self.key)
+
+    def test_a_resigned_anchor_does_not_export_without_the_retained_head(self):
+        """TG-AUD-014: deleting the anchor and signing a truncated chain with the node key must not export."""
+        self.append()
+        retained = self.append()
+        anchor = self.db.parent / evidence.ANCHOR_FILENAME
+        anchor.unlink()
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("DELETE FROM receipt WHERE seq=2")
+        evidence.sync_anchor(self.db, self.key)
+        self.assert_refused(self.export())
+        self.assert_refused(self.export("--head", retained))
+        output = io.BytesIO()
+        with self.assertRaisesRegex(ValueError, "out-of-band expected head"):
+            evidence.export_verified(
+                self.db, self.key.public_key(), output, anchor_path=anchor)
+        kept = self.export("--allow-unanchored")
+        self.assertEqual(kept.returncode, 0, kept.stderr)

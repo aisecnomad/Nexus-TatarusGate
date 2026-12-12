@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 357 of 3,889 requirements have an entry (316 of 2,757 security-critical): 4 full and 353 partial, over 672 named tests.
+Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-critical): 4 full and 362 partial, over 699 named tests.
 
 ## By section
 
@@ -18,10 +18,10 @@ Branch `main`. 357 of 3,889 requirements have an entry (316 of 2,757 security-cr
 | --- | --- | ---: | ---: | ---: |
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
-| Enforcement modes | MODE | 182 | 0 | 27 |
+| Enforcement modes | MODE | 182 | 0 | 28 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
-| Identity and trust | IDN | 152 | 0 | 21 |
-| Delegation | DEL | 124 | 3 | 45 |
+| Identity and trust | IDN | 152 | 0 | 23 |
+| Delegation | DEL | 124 | 3 | 46 |
 | Authorization and policy | POL | 142 | 0 | 48 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
@@ -29,16 +29,16 @@ Branch `main`. 357 of 3,889 requirements have an entry (316 of 2,757 security-cr
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 5 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
-| Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 27 |
+| Threat model | THR | 218 | 0 | 1 |
+| Observability and audit | OBS | 171 | 0 | 28 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 39 |
+| Roadmap | RMP | 171 | 0 | 40 |
 
 ## The entries
 
@@ -411,6 +411,21 @@ Partial; security-critical; components at level library, none, primitives.
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
 - `tatarus-envoy::differential_replay::envoy_forward_replaces_client_body_with_engine_authorised_payload`
+
+### MODE-146: Hook events are reconciled against gateway LLM receipts to find ungoverned sessions
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** AuditLedger::reconcile_coverage reads authenticated ledger receipts and matches hook activity by delegation tree, originating principal and actor. A gateway-observed session with no matching event is listed by its receipt sequence. Deployment assignments pin producer node, pod and mode. Another pod or a producer claiming another mode cannot supply coverage. Current and historical audit keys shared across roles are refused. Explicit model-route selection preserves matching local hook events while excluding unrelated gateway traffic.
+
+**Does not show.** Native hook and model traffic collection, signed deployment assignment distribution, scheduled reconciliation and operator alert delivery. A cooperative producer can fabricate observations under its own key. Session matching proves only the presence of a corresponding event. All covered replicas require countersigned checkpoints through the report window.
+
+Tests:
+- `tatarus-audit-ledger::coverage::hook_events_cover_only_the_same_session_principal_and_actor`
+- `tatarus-audit-ledger::coverage::an_unassigned_pod_cannot_supply_the_missing_observation`
+- `tatarus-audit-ledger::coverage::signed_receipt_cannot_promote_its_producer_to_gateway`
+- `tatarus-audit-ledger::coverage::shared_historical_audit_keys_cannot_establish_independent_coverage`
+- `tatarus-audit-ledger::coverage::model_route_selection_preserves_local_hook_events_and_ignores_other_routes`
 
 ### MODE-153: Every Engine verifies a bundle's signatures
 
@@ -1017,6 +1032,32 @@ Tests:
 - `tatarus-edge-auth::suite::review::r1_a_proof_the_lost_store_could_have_seen_is_refused_after_a_rebuild`
 - `tatarus-edge-auth::suite::review::r2_one_client_cannot_exhaust_the_replay_store`
 
+### IDN-048: A backend accepts only a delegation token issued for its own audience
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The first-party connector (`tatarus-connector`) is an OAuth resource server pinned to its own resource URI from the entry catalog. A credential the Token Service minted for the connector, exchanged at the forwarding gateway and presented by that gateway, is accepted and the record is read. The agent's own root, whose audience is the agent, is refused by the connector with `invalid_token`, as is a request without any bearer (`unauthenticated`), and nothing reaches the backend. A credential the agent exchanged itself, with the connector as audience and its own certificate as `cnf`, is refused on the agent's connection: only a forwarding gateway named in the entry catalog may present a credential, and the gateway set is replaced together with the roots and working certificates on reload, while credentials spent before the reload stay spent.
+
+**Does not show.** A token minted for another backend in the same catalog: the fixture catalog holds one backend. The connector running as the deployed service on a path with Envoy in front: the tests call the handler in process and over a loopback listener.
+
+Tests:
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+- `tatarus-connector::connector_path::the_read_returns_the_record_to_the_gateway_with_a_read_credential`
+- `tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused`
+- `tatarus-connector::connector_path::a_trust_reload_changes_the_gateway_set_and_keeps_spent_credentials`
+
+### IDN-049: Enforcement-point mutual TLS plus an audience-bound token proves the call passed a gateway
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** Over a real mutual-TLS listener the connector accepts the gateway's workload certificate and the credential bound to it, and reads the record. The agent, with a valid certificate in the same trust domain, completes the handshake and is refused when it presents the gateway's credential, because `cnf` names the gateway's certificate thumbprint. A workload of another trust domain does not complete the handshake. The connector adds no gateway marker and reads none: the two conditions are the whole check.
+
+**Does not show.** The claim that these two conditions are sufficient is a design claim; the tests show the connector enforces exactly them and nothing else. A deployed network in which the backend is reachable only from the connector is not shown.
+
+Tests:
+- `tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential`
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+
 ### IDN-099: TatarusGate is an OAuth 2.1 resource server for every MCP endpoint it exposes
 
 Partial; security-critical; components at level primitives.
@@ -1382,7 +1423,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** `cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a DPoP key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and bytes. A payload with no `cnf`, with both methods, with neither, with a padded value or with 31 bytes is refused. The Phase 0 corpus's `x5t#S256` is the SHA-256 of its peer certificate's DER.
+**Shows.** `cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a DPoP key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and bytes. A payload with no `cnf`, with both methods, with neither, with a padded value or with 31 bytes is refused. The Phase 0 corpus's `x5t#S256` is the SHA-256 of its peer certificate's DER. The first-party connector proves the `cnf` thumbprint against the live mutual-TLS peer: the gateway's credential presented by the agent, or by the gateway in another pod, is refused.
 
 **Does not show.** That the presenter must prove the key: comparing `cnf` with the connection's certificate or with the DPoP proof is gate 2's, which is not wired to `verify` yet.
 
@@ -1391,6 +1432,8 @@ Tests:
 - `tatarus-token::token_profile::absent_claims_are_left_out_and_the_rest_round_trip`
 - `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
 - `tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration`
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+- `tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential`
 
 ### DEL-029: Tokens also carry the standard claims iss, iat, exp and jti
 
@@ -1417,13 +1460,26 @@ Tests:
 - `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
 - `tatarus-token::token_profile::claims_outside_the_platforms_bounds_are_refused_even_when_signed`
 
+### DEL-037: A token cannot be replayed on another tenant's route; exchange only for assigned namespaces
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** At the connector a credential is good for one audience and one key: presented by the agent, or by the gateway's identity in another pod with another certificate, it is refused, and so is a credential the agent exchanged for itself without the gateway. The connector also spends each credential once per body: the gateway's one retry with the same bytes is answered with the same note and no second write, and the same credential on other bytes is refused as `invalid_token` with nothing written.
+
+**Does not show.** Exchange by an enforcement point for a namespace not assigned to it: that rule is the Token Service's and is covered under its own tests.
+
+Tests:
+- `tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer`
+- `tatarus-connector::connector_path::the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_write`
+- `tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused`
+
 ### DEL-038: The Token Service refuses any exchange that breaks an exchange rule
 
 Partial; security-critical; components at level library.
 
 **Shows.** `exchange` either keeps a rule by construction or refuses with its own `ExchangeError`. Rule 1 is kept by construction: the actor is always the verified caller, nested in front of the parent's chain, and a chain that would pass eight actors is refused. Rules 2 to 9 and 12 each have a refusal and tests, listed under their own requirements. Rule 11 refuses a destructive scope, and a mint toward an external sink for a tree with untrusted content and sensitive data. Every refusal maps to one reason from the platform's list and one OAuth code, none of them an outage, and the refusal a caller sees carries only the reason and the stage.
 
-**Does not show.** Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the service verifies none yet, so through it a mint that needs one is always refused. Rule 12's typed grants are not built. Nor is the service that would call `exchange`.
+**Does not show.** Rule 10, linked roots, is not built. Rule 11 admits a destructive scope, or an external sink to a tainted tree, only with an approval the Token Service verified (`ExchangeContext::approval`); the service gives it the `H` of a ticket it redeems at the mint (`DEL-069`) and nothing else, toward a destructive scope and toward a backend the entry file marks an external sink alike (`DEL-068`). Rule 12's typed grants are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -1651,14 +1707,19 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under `Unknown` taint, and the token carries the approval's digest.
+**Shows.** Root minting toward a declared external sink is also refused without opening a tree or changing any store count. A root toward an agent remains available under the same catalog. Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint. With an approval the Token Service verified (`ExchangeContext::approval`), the mint toward the sink is issued, also under `Unknown` taint, and the token carries the approval's digest. Through the Token Service, a backend the signed entry file marks an external sink (`MinimalBackendEntry::external_sink`) is given to the exchange as one, and the service gives the exchange `TaintView::Unknown`, because it reads no taint record and a missing record counts as fully tainted: an exchange toward the sink is refused without an approval and the tree is not charged, a backend the file does not mark is minted toward under the same view, a live token toward a backend a later file marks a sink is not renewed while a token toward an unmarked one is, and with an approval the service redeemed the token toward the sink is minted and carries `H`. A file that marks no sink refuses nothing and its canonical bytes do not change.
 
-**Does not show.** Verifying the approval: the exchange takes the digest the Token Service verified, and the service verifies none yet, so through it the mint toward a tainted sink is always refused. Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+**Does not show.** The service has no authoritative taint record. It passes `TaintView::Unknown` on exchange, so only the core tests demonstrate a clean tree reaching a sink without approval. The service relies on the signed entry file to identify external backends. These tests do not establish that its declarations match every tool marked `external_sink` in the Registry.
 
 Tests:
+- `tatarus-token-service::external_sink::a_root_toward_an_external_sink_is_refused_without_opening_a_tree`
 - `tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data`
 - `tatarus-token::exchange_rules::an_approval_the_service_verified_admits_the_external_sink_to_a_tainted_tree`
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token-service::external_sink::an_exchange_toward_an_external_sink_is_refused_without_an_approval_and_the_tree_is_not_charged`
+- `tatarus-token-service::external_sink::a_file_that_marks_no_sink_refuses_nothing_and_its_bytes_do_not_change`
+- `tatarus-token-service::external_sink::a_live_token_toward_a_backend_the_file_now_marks_a_sink_is_not_renewed`
+- `tatarus-token-service::approval_redemption::an_approval_admits_the_external_sink_the_service_cannot_see_the_taint_toward`
 
 ### DEL-069: Rule 11: a destructive tool has its own scope that only an approved token receives
 
@@ -1681,7 +1742,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** When the requested audience is not the parent's, the parent's scope plays no part: the oracle property mints exactly when the request is within the ceiling and the policy maximum at the requested audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the partner hook, where the tree's ceiling lacks it. Scope is never copied from the parent: a request with no scope is refused (`MalformedScope`). A scope is compared only with scopes held at the same audience: the ceiling and the policy maximum there, and the scope an earlier token of the lineage held there, never a token's scope at another audience.
+**Shows.** When the requested audience is not the parent's, the parent's scope plays no part: the oracle property mints exactly when the request is within the ceiling and the policy maximum at the requested audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the partner hook, where the tree's ceiling lacks it. Scope is never copied from the parent: a request with no scope is refused (`MalformedScope`). A scope is compared only with scopes held at the same audience: the ceiling and the policy maximum there, and the scope an earlier token of the lineage held there, never a token's scope at another audience. The first-party connector requires the tool's scope (`records:read` for the read, `records:write` for the write) under its own audience, and refuses a credential that carries only the other scope with `insufficient_scope` before the backend is touched.
 
 **Does not show.** The typed grants that rule 12 checks narrowing on (DEL-071). The comparison here is between scope names at one audience.
 
@@ -1689,6 +1750,7 @@ Tests:
 - `tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound`
 - `tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience`
 - `tatarus-token::exchange_rules::scope_must_be_asked_for_and_well_formed`
+- `tatarus-connector::connector_path::a_credential_without_the_tools_scope_is_refused_with_insufficient_scope`
 
 ### DEL-073: A tree may make 200 calls by default
 
@@ -3023,6 +3085,29 @@ Tests:
 - `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
 - `tatarus-egress::egress_security::a_redirect_is_admitted_for_the_identity_its_approval_was_given_for`
 
+### SUP-062: Per-tool definition digests in an AgentBOM are facts that become the tool pins
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** The off-cluster verifier and the two-reviewer Registry load share a three-tool candidate fixture. All three stored pins match the reviewed inventory. Changing one live title hides that tool and the other two remain visible.
+
+**Does not show.** Applying a reviewed change through the deployed controller and serving the resulting configuration to a live gateway.
+
+Tests:
+- `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
+
+### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** The Registry agrees with the recorded peer descriptor vectors, including the approved live-read restriction for a null description. Three compiled pins pass through signed Registry loading with their original scheme and digest.
+
+**Does not show.** Deployment of an enforcing AgentBOM compiler and controller for a release.
+
+Tests:
+- `tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits`
+- `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
+
 ### SUP-108: The Registry stores the scheme's name beside every digest
 
 Partial; security-critical; components at level library.
@@ -3402,6 +3487,18 @@ Tests:
 - `tatarus-token::mint_transaction::certified::a_key_whose_certificate_ends_before_the_token_charges_nothing`
 - `tatarus-token::mint_transaction::a_key_that_cannot_sign_charges_nothing`
 
+### THR-068: Receipts from middleware, tool hooks and cooperative sidecars are labelled lower-assurance
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before they can be signed, appended to an authenticated ledger or recovered from a historical spool. Correctly labelled receipts retain their mode and label through ledger ingestion and evidence export. A contradictory signed historical record is rejected without changing the chain, Merkle root or open gap, while a corrected sequence recovers successfully.
+
+**Does not show.** That every deployed middleware, hook and cooperative-sidecar emitter selects the correct mode, or that an authenticated deployment inventory agrees with the producer's self-reported mode.
+
+Tests:
+- `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
+- `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
+
 ### OBS-008: One receipt is written for every vault injection
 
 Partial; security-critical; components at level library.
@@ -3445,6 +3542,18 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-044: Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence. Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
+
+**Does not show.** End-to-end receipt emission from the three deployed cooperative adapters, or independent proof that the mode declared by an enrolled producer matches its runtime enforcement boundary.
+
+Tests:
+- `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
+- `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
 
 ### OBS-051: A node killed mid-call leaves no mint that reconciliation cannot explain
 
@@ -4683,6 +4792,23 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-109: Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** Authenticated receipt ingestion, node and pod assignments, exact call correlation and countersigned checkpoints compose through the production AuditLedger API. Matching binds the session, principal, actor, trace, backend, tool, pin and keyed argument digest. Repeated calls consume distinct observations. Missing and excess receipts are reported individually. Empty traffic, unfinished windows, open gaps and absent checkpoints cannot establish coverage. Gateway, sidecar, middleware and hook roles cannot overlap in the deployment assignment.
+
+**Does not show.** A running hook or sidecar deployment, collection and alert delivery, production performance, and common argument-hash key distribution. Use an authenticated deployment assignment and split report windows at deployment changes. The scan is bounded to 100000 stored receipts, 1024 assigned replicas and 16 observer groups. Qualification requires measured traffic.
+
+Tests:
+- `tatarus-audit-ledger::coverage::exact_calls_reconcile_for_each_observer_mode_and_repeated_calls_keep_multiplicity`
+- `tatarus-audit-ledger::coverage::one_observation_cannot_cover_two_gateway_calls`
+- `tatarus-audit-ledger::coverage::every_call_binding_is_checked_even_under_valid_signatures`
+- `tatarus-audit-ledger::coverage::extra_observer_calls_are_reported_and_administrative_receipts_do_not_count`
+- `tatarus-audit-ledger::coverage::checkpoint_and_gap_evidence_are_required_even_when_every_call_matches`
+- `tatarus-audit-ledger::coverage::empty_traffic_and_invalid_windows_cannot_establish_coverage`
+- `tatarus-audit-ledger::coverage::deployment_roles_must_be_disjoint_and_nonempty`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

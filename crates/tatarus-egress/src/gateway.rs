@@ -271,6 +271,9 @@ pub enum EgressDenyReason {
     /// redirect. A credentialed request follows no redirect, not even one to
     /// its own pinned origin (`IDN-128`, `TG-AUD-090`).
     RedirectAfterCredentialInjection,
+    /// Redirects are disabled, including a redirect back to the pinned origin
+    /// (`TG-AUD-090`). A new request goes through egress policy again.
+    RedirectsDisabled,
     /// Method or request target is not a valid origin-form request.
     InvalidRequestTarget,
     /// An inbound header name or value was invalid.
@@ -838,11 +841,12 @@ impl EgressGateway {
 
     /// Evaluates an HTTP redirect target against the original pinned origin (`SUP-056`, `OPS-030`).
     ///
-    /// Redirects may only reuse the original allowlisted origin. A different
-    /// origin requires a new request through the complete egress policy. A
-    /// request that carried a brokered credential follows no redirect at all,
-    /// to its own origin included: the credential is injected with redirects
-    /// disabled (`IDN-128`, `TG-AUD-090`).
+    /// Redirects are disabled. A different origin, and a redirect back to the
+    /// pinned origin, both require a new request through the complete egress
+    /// policy. A request that carried a brokered credential is refused as
+    /// [`EgressDenyReason::RedirectAfterCredentialInjection`]; every other
+    /// redirect is [`EgressDenyReason::RedirectsDisabled`] (`IDN-128`,
+    /// `TG-AUD-090`).
     ///
     /// This checks the origin only: it vets no addresses and runs no kill,
     /// pool or agentic check. A transport that follows the redirect after it
@@ -854,9 +858,10 @@ impl EgressGateway {
     ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on any origin change
-    /// or malformed redirect origin, and
-    /// [`EgressDenyReason::RedirectAfterCredentialInjection`] for a same-origin
-    /// redirect when `credential_was_injected` is set.
+    /// or malformed redirect origin,
+    /// [`EgressDenyReason::RedirectAfterCredentialInjection`] for a redirect of
+    /// a credentialed request, and [`EgressDenyReason::RedirectsDisabled`] for
+    /// a same-origin redirect with no credential.
     pub fn validate_redirect_target(
         &self,
         original_origin: &PinnedOrigin,
@@ -875,7 +880,7 @@ impl EgressGateway {
         if credential_was_injected {
             return Err(EgressDenyReason::RedirectAfterCredentialInjection);
         }
-        Ok(())
+        Err(EgressDenyReason::RedirectsDisabled)
     }
 
     /// Evaluates an HTTP redirect of `approved`, the approval the first hop

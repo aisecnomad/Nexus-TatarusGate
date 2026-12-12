@@ -84,7 +84,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
         },
     );
 
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
 
     // 1. Valid delegation token succeeds (`ARCH-071`, `ARCH-176`, `RMP-058`).
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
@@ -319,7 +319,7 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
         },
     );
 
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let tok = valid_token(
         "tenant-a",
         "salesforce-api",
@@ -421,7 +421,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
         },
     );
 
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let tok = valid_token("tenant-a", "gdrive-api", T0.plus(Duration::from_secs(60)));
 
     // Refresh token refused (`ARCH-177`).
@@ -506,7 +506,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
         },
     );
 
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let tool_tok = valid_token("tenant-a", "jira-api", T0.plus(Duration::from_secs(600)));
     let model_tok = valid_token("tenant-a", "openai-api", T0.plus(Duration::from_secs(600)));
 
@@ -769,7 +769,7 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
             T0,
         ),
     ] {
-        let mut broker = VaultBroker::default();
+        let mut broker = VaultBroker::default().with_strict_backend_binding(false);
         vault.forced_error = None;
         assert!(matches!(
             broker.release_for_egress(&request, &mut vault, T0),
@@ -823,7 +823,7 @@ fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
     let mut vault = InMemoryExternalVault::new();
     vault.insert(sref.clone(), stored);
 
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
     match broker.release_for_egress(
         &CredentialReleaseRequest {
@@ -1151,7 +1151,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         }
     }
 
-    let mut plain_broker = VaultBroker::default();
+    let mut plain_broker = VaultBroker::default().with_strict_backend_binding(false);
     let mut slow_vault = LyingSlowVault;
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
@@ -1194,7 +1194,7 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
         },
     );
 
-    let mut broker = VaultBroker::default();
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
     broker.bind_secret_to_backend(&sref, target.clone());
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
@@ -1234,4 +1234,111 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
         scrubbed.matches("[REDACTED_BROKERED_CREDENTIAL]").count(),
         2
     );
+}
+
+#[test]
+fn the_default_broker_refuses_an_unbound_secret_and_a_lease_stays_on_its_backend() {
+    let sref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "prod/stripe/api-key",
+    );
+    let stripe = backend("stripe-api");
+    let echo = backend("echo-tool");
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "stripe_ephemeral_secret".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(300)),
+        },
+    );
+
+    let mut strict = VaultBroker::default();
+    let stripe_tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        strict.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &stripe,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&stripe_tok),
+                required_approval_digest: None,
+                action_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            detail: VaultDenyReason::SecretBackendMismatch,
+            ..
+        }
+    ));
+
+    // The lease key includes the backend even when binding is opted out.
+    let mut broker = VaultBroker::default().with_strict_backend_binding(false);
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &stripe,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&stripe_tok),
+                required_approval_digest: None,
+                action_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Released {
+            served_from_model_lease: false,
+            ..
+        }
+    ));
+    vault.forced_error = Some(VaultError::Unavailable);
+    let echo_tok = valid_token("tenant-a", "echo-tool", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &echo,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&echo_tok),
+                required_approval_digest: None,
+                action_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(1)),
+        ),
+        ReleaseOutcome::Outage(_)
+    ));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &stripe,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&stripe_tok),
+                required_approval_digest: None,
+                action_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(1)),
+        ),
+        ReleaseOutcome::Released {
+            served_from_model_lease: true,
+            ..
+        }
+    ));
 }

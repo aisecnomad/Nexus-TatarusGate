@@ -78,9 +78,10 @@ pub use proofs::{
 };
 pub use rollout::{
     CanaryOutcome, CanaryThresholds, DecisionDiff, EngineBundleFreshness, EngineNodeStatus,
-    FreshnessTimestampBundle, PublishedBundleRecord, ROLLOUT_ALERT_HALF_WINDOW_MS,
-    ROLLOUT_WINDOW_MS, RecordedRequest, RolloutError, RolloutPipeline, RolloutStage, ShadowReport,
-    TrafficWindow, check_engine_bundle_freshness, check_fleet_rollout_lag, shadow_evaluate,
+    FreshnessTimestampBundle, MAX_FRESHNESS_STATEMENT_AGE_MS, PublishedBundleRecord,
+    ROLLOUT_ALERT_HALF_WINDOW_MS, ROLLOUT_WINDOW_MS, RecordedRequest, RolloutError,
+    RolloutPipeline, RolloutStage, ShadowReport, TrafficWindow, check_engine_bundle_freshness,
+    check_fleet_rollout_lag, shadow_evaluate,
 };
 pub use schema_gen::{
     CedarAttrType, DeclaredToolArgument, SchemaGenError, generate_policy_schema,

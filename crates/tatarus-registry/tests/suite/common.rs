@@ -10,8 +10,8 @@ use std::time::Duration;
 use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
     ActionClass, AutonomyLevel, BackendName, DataZone, Effect, GroupName, KeyCustody, Namespace,
-    PersonId, ResourceUri, RevocationCheck, RouteId, ScopeName, SpiffeId, ToolName, TrustDomain,
-    TrustTier, UnixMillis, UserHandle,
+    PersonId, ResourceUri, RevocationCheck, RouteId, ScopeName, Sha256Digest, SpiffeId, ToolName,
+    TrustDomain, TrustTier, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -19,9 +19,10 @@ use tatarus_crypto::{
 };
 use tatarus_registry::pin::{Pin, pin_tool_definition};
 use tatarus_registry::{
-    AgentEntry, ApproverEntry, BackendEntry, Credential, CredentialId, CumulativeLimit, EdgeEntry,
-    Grant, GroupEntry, Registry, RegistryError, RegistryFile, RotaEntry, RotaSchedule, RouteEntry,
-    Shift, SourceLabels, StateIsolation, ToolEntry, sign_registry,
+    AgentEntry, ApproverEntry, BackendEntry, CommitAuthorization, Credential, CredentialId,
+    CumulativeLimit, EdgeEntry, Grant, GroupEntry, ImageRepository, Registry, RegistryError,
+    RegistryFile, ReviewPolicy, RotaEntry, RotaSchedule, RouteEntry, Shift, SourceLabels,
+    StateIsolation, ToolEntry, sign_registry,
 };
 use tatarus_trust::{Role, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard};
 use tempfile::TempDir;
@@ -171,7 +172,20 @@ pub(crate) fn valid_file() -> RegistryFile {
     )
     .with_agentic(false)
     .with_trust_tier(TrustTier::new(1).unwrap())
-    .with_revocation_check(RevocationCheck::OrderedWithCommit);
+    .with_revocation_check(RevocationCheck::OrderedWithCommit)
+    .with_image(
+        ImageRepository::parse("ghcr.io/aisecnomad/ledger").unwrap(),
+        Sha256Digest::from_bytes([0xB2; 32]),
+    )
+    .with_review(ReviewPolicy::new(person("person:owner-1"), T0.plus(HOUR)))
+    .with_commit_authorization(CommitAuthorization {
+        verifies_approval: true,
+        checks_version: true,
+        records_operation_and_approval: true,
+        conformance_report: Sha256Digest::from_bytes([0xA1; 32]),
+        image_digest: Sha256Digest::from_bytes([0xB2; 32]),
+        review_due_at: T0.plus(HOUR),
+    });
     let mut transfer = bare_tool("transfer_funds", "ledger:transfer")
         .with_effect(Effect::Destructive)
         .with_action_classes(vec![ActionClass::FinancialTransaction])
@@ -191,12 +205,16 @@ pub(crate) fn valid_file() -> RegistryFile {
         read_tool("get_balance", read.as_str()).with_source_labels(SourceLabels::new(false, true)),
         read_tool("preview_transfer", read.as_str()),
         read_tool("transfer_status", read.as_str()),
-        bare_tool("add_note", "ledger:write")
-            .with_effect(Effect::Additive)
-            .with_action_classes(vec![ActionClass::InternalRecord])
-            .with_source_labels(SourceLabels::new(false, false))
-            .with_output_zone(DataZone::Zone2)
-            .with_idempotent(true),
+        {
+            let mut note = bare_tool("add_note", "ledger:write")
+                .with_effect(Effect::Additive)
+                .with_action_classes(vec![ActionClass::InternalRecord])
+                .with_source_labels(SourceLabels::new(false, false))
+                .with_output_zone(DataZone::Zone2)
+                .with_idempotent(true);
+            note.backend_enforces_preview_digest = true;
+            note
+        },
         transfer,
     ];
 
@@ -273,12 +291,15 @@ pub(crate) fn valid_file() -> RegistryFile {
     edge.client_ids = vec!["web-app".to_owned()];
     edge.may_start = vec![backend_name("reconciler")];
 
-    let route = |id: &str, backend: &str| RouteEntry {
-        id: route_id(id),
-        namespace: namespace("tenant-a"),
-        backend: backend_name(backend),
-        asynchronous: false,
-        rate_per_minute: Some(600),
+    let route = |id: &str, backend: &str| {
+        let mut entry = RouteEntry::new(
+            route_id(id),
+            namespace("tenant-a"),
+            backend_name(backend),
+            false,
+        );
+        entry.rate_per_minute = Some(600);
+        entry
     };
 
     let mut dave = approver("person:dave", 4, 3);

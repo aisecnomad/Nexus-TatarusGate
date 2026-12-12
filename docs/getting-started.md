@@ -2,7 +2,7 @@
 
 > TatarusGate is in active pre-Release 1a development. This guide describes the target onboarding experience as of Release 1a. Steps marked **[future]** are not yet available as packaged Helm charts or `tatarusctl` cluster subcommands.
 >
-> **What runs today on `main`:** Build and test all 39 Rust crates (`cargo test --workspace --locked`), test the Go off-path controller (`(cd controller && go test -race ./...)`), run the local revocation authority/watcher drills (`python3 examples/local_drill.py` — see [Phase 0 Foundations](phase-0.md#run-the-local-drill)), and run existing `tatarusctl` subcommands (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
+> **What runs today on `main`:** Build and test all 40 Rust crates (`cargo test --workspace --locked`), test the Go off-path controller (`(cd controller && go test -race ./...)`), run the local revocation authority/watcher drills (`python3 examples/local_drill.py` — see [Phase 0 Foundations](phase-0.md#run-the-local-drill)), and run existing `tatarusctl` subcommands (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
 
 ## Prerequisites
 
@@ -141,7 +141,10 @@ unless { context.approved_rules.contains("demo::financial-needs-approval") };
 # verify signed bundles with `tatarusctl policy verify`)
 cedar validate --schema tatarusgate-schema.cedarschema --policies team-policy.cedar
 
-# Implemented today: verify a signed DSSE policy bundle against pinned trust roots
+# Verify a signed DSSE policy bundle against pinned trust roots.
+# Verification reads an existing guard by default. To initialize the guard or
+# advance it after verification, replace --read-only-version-state with
+# --advance-version-state.
 tatarusctl policy verify \
   --trust-roots trust-roots.json \
   --trust-roots-digest "sha256:<64-hex-digest>" \
