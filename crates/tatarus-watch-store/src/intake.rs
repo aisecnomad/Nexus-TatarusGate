@@ -167,6 +167,11 @@ impl<K: Custody> Intake<K> {
         {
             return Err(WatchError::Denied);
         }
+        if let Some(approved) = &recorder.schedule.review
+            && approved.review.copy_route != route.commitment()?
+        {
+            return Err(WatchError::Denied);
+        }
         Ok(Self {
             route,
             recorder,
@@ -196,22 +201,29 @@ impl<K: Custody> Intake<K> {
             return Err(WatchError::Denied);
         }
         let grant = self.route.verify(matrix, signed, text, now)?;
-        let matching = clock.now();
-        if matching < now || matching >= grant.expires_at || source.is_expired_at(matching) {
+        let verified = clock.now();
+        if verified < now || verified >= grant.expires_at || source.is_expired_at(verified) {
             return Err(WatchError::Denied);
         }
-        let events: Vec<_> = self
-            .list
-            .match_copy_at(matching, grant.copy_id, text)
-            .map_err(|_| WatchError::Unavailable)?
-            .into_iter()
-            .map(|alert| IndexedAlert {
-                subject: grant.subject,
-                alert,
-            })
-            .collect();
         self.recorder
-            .record_before(source, clock, &events, matching, grant.expires_at)
+            .record_before(
+                source,
+                clock,
+                |matching| {
+                    Ok(self
+                        .list
+                        .match_copy_at(matching, grant.copy_id, text)
+                        .map_err(|_| WatchError::Unavailable)?
+                        .into_iter()
+                        .map(|alert| IndexedAlert {
+                            subject: grant.subject,
+                            alert,
+                        })
+                        .collect::<Vec<_>>())
+                },
+                verified,
+                grant.expires_at,
+            )
             .await
     }
 }
