@@ -73,10 +73,11 @@
    compromised pipeline. The source rebuild covers `source.tar.gz` only, and
    this repository has no second builder yet.
 6. Confirm admission refuses the affected artifacts. The `tatarus-governance`
-   library supplies the provenance check against the trusted builders, but
-   this repository ships no admission controller that serves it, so test the
-   deployment's own. A build from the wrong source must be refused at release
-   and again at admission (`OPS-102`).
+   library supplies the provenance check against the trusted builders and an
+   admission webhook handler (`admission::Webhook`, path `/admit/pods`). This
+   repository ships no binary or manifest that serves the handler in a
+   cluster, so test the deployment's own. A build from the wrong source must
+   be refused at release and again at admission (`OPS-102`).
 
 ## Exit check
 
@@ -100,8 +101,9 @@ release half runs in `.github/workflows/slsa-provenance.yml` on each dispatch
 and each `v*` tag. Its gate job tries a wrong repository, a tampered archive,
 a branch ref and a commit that main does not contain, and fails unless each is
 refused. It publishes nothing. The admission half has no drill here, because
-this repository ships no admission controller. Record that as an outstanding
-drill gap, and test the deployment's own admission controller by hand.
+nothing in this repository serves the admission handler in a cluster. Record
+that as an outstanding drill gap, and test the deployment's own admission
+controller by hand.
 
 ## Not yet automated
 

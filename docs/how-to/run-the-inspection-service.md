@@ -20,7 +20,7 @@ You need three things, each produced by a step this page does not repeat.
 | An upstream auditor, optionally | A service of a model family distinct from the agents' that answers the same `/v1/audit` contract, with its SPIFFE ID and its model pin | Your model-serving deployment |
 
 The process checks what it is given before it serves, and does not start when
-a check fails. It names the member or the file that failed.
+a check fails. For most failures it names the member or the file that failed.
 
 | What | What the process requires |
 | --- | --- |
@@ -212,13 +212,18 @@ domains and every audit caller's tenant against the shares, builds the
 admission queue once to prove the shares can be served, checks the ranges of
 the deadline and timeout limits, checks the mode of the private key and loads
 the identity files. It opens no socket, so it is safe to run beside a live
-process. A failure prints one line that names the member or the file and exits
-with a non-zero status. The exceptions are the admission shares. A `reserved`
-total over `workers`, a `limit` under its `reserved`, and a `limit` total over
-1,365 are all reported only as
-`tatarus-inspectd: admission: audit admission unavailable`. A `workers`,
-`reserved`, `weight` or `limit` of zero, or over 65,535, is reported as a
-schema error that shows the value but not the member.
+process. A failure prints one line and exits with a non-zero status. Most
+lines name the member or the file. The exceptions are these. A `reserved`
+total over `workers`, a `limit` under its `reserved`, a `limit` total over
+1,365, and an empty `admission.tenants` map when `audit_callers` is empty are
+all reported only as `tatarus-inspectd: admission: audit admission
+unavailable`. A value of the wrong kind, or a number outside the range of its
+type, is reported as a schema error that shows what was found and what was
+expected, but not the member. A `workers`, `reserved`, `weight` or `limit` of
+zero or over 65,535, and a `port` over 65,535, are cases of this. A `listen`
+that is not an address is reported as a schema error that shows neither the
+value nor the member. A JSON syntax error or a duplicate member name is
+reported with a line and a column only.
 
 Run it in the deployment's change process before every restart. `serve` repeats
 these checks and adds one that `check-config` does not make: it refuses a leaf
@@ -319,8 +324,10 @@ An answer that is not JSON within the depth and node limits, or is not the
 envelope, is logged at `INFO`; an `audit` document with no `verdict` string
 counts as not the envelope. Nothing is logged for an answer over 64 KiB, or for
 an `audit` document that has a `verdict` string and fails the schema in any
-other way. So an upstream that adds a member such as `confidence` turns every
-verdict into `unsure` with no log line. The type is `AuditorResponse` in
+other way. So an upstream that adds a member such as `confidence` to the
+`audit` document turns every verdict into `unsure` with no log line. The same
+member beside `pin` and `audit` also turns every verdict into `unsure`, and is
+logged at `INFO` as an answer that is not the envelope. The type is `AuditorResponse` in
 `crates/tatarus-inspection/src/router.rs`.
 
 ## When it refuses
@@ -332,7 +339,8 @@ the scanners cannot screen a window, which takes a window over the
 normaliser's 4 MiB, so not with the default `max_window_bytes`) and
 `unserialisable` (500, not expected). The listener itself refuses some
 requests with an empty body: `503` when a handler passes `request_timeout_ms`
-or the connection is being closed, `401` when the caller's certificate has
+or the connection is being cut off because a certificate or the trust bundle
+has lapsed, `401` when the caller's certificate has
 lapsed or the trust bundle no longer vouches for it, and `503` when this
 process's own certificate has lapsed. Connections over the connection limits,
 and failed handshakes, are closed with no HTTP response at all. The clients
@@ -345,9 +353,9 @@ on the audit route.
 | --- | --- | --- |
 | `caller_not_allowed` | 403 | The caller's SPIFFE ID against `classify_callers` or `audit_callers` |
 | `pin_mismatch` | 409 | The pin the gateway's client is configured with against `detector_pin` or `model_pin`; the two deployments disagree about which detector or model is in service |
-| `wrong_schema`, `malformed`, `body_unreadable`, `duplicate_index`, `no_windows`, `bad_deadline` | 400 | The client version; the body is not the contract. `body_unreadable`: the body did not arrive within `body_read_timeout_ms`. `bad_deadline`: the request's `deadline_ms` is zero or over `max_deadline_ms`; compare the client's inline and hold deadlines. A body nested deeper than 8 levels or with too many nodes is `malformed`. An audit request with an unknown member in the request or its `view` is `malformed` too, but an unknown member inside a goal turn or a read source is dropped, not refused. |
+| `wrong_schema`, `malformed`, `body_unreadable`, `duplicate_index`, `no_windows`, `bad_deadline` | 400 | The client version; the body is not the contract. `body_unreadable`: the body did not arrive within `body_read_timeout_ms`, or the connection failed or the caller ended the body before it was complete. `bad_deadline`: the request's `deadline_ms` is zero or over `max_deadline_ms`; compare the client's inline and hold deadlines. A body nested deeper than 8 levels or with too many nodes is `malformed`. An audit request with an unknown member in the request or its `view` is `malformed` too, but an unknown member inside a goal turn or a read source is dropped, not refused. |
 | `body_too_large`, `too_many_windows`, `window_too_large` | 413 | On `/v1/classify`, `max_classify_body_bytes`, `max_windows` and `max_window_bytes` against the client's window configuration; a default client reaches `body_too_large` first, at about 500 uncached windows. On `/v1/audit`, `max_audit_body_bytes`. |
-| `shed` | 503 | The admission queue shed an inline audit. Either the tenant's lane is full (its outstanding audits have reached `limit`, or it holds its share of the queue's 4,096 tickets), or the projected finish is not before the caller's deadline. The queue assumes the tenant runs only its `reserved` audits at a time, each taking `service_time_ms`, so the n-th outstanding audit is projected at ceil(n / `reserved`) x `service_time_ms`. With `service_time_ms` 250, `reserved` 2 and the default 1,000 ms deadline, the seventh concurrent inline audit is shed whatever `limit` is. Raise `limit` for the first cause. For the second, raise `reserved` (keeping the sum of the reservations within `workers`) or lower the estimate once it is measured. Adding workers without raising `reserved` changes nothing. |
+| `shed` | 503 | The admission queue shed an inline audit. Either the tenant's lane is full (its outstanding audits have reached `limit`, or it holds its share of the queue's 4,096 tickets), or the projected finish is not before the caller's deadline. The queue assumes the tenant runs only its `reserved` audits at a time, each taking `service_time_ms`, so the n-th outstanding audit is projected at ceil(n / `reserved`) x `service_time_ms`. With `service_time_ms` 250, `reserved` 2 and the default 1,000 ms deadline, the seventh concurrent inline audit is shed whatever `limit` is. For the first cause, raise `limit` only if the tenant's outstanding audits have reached it. A lane that holds its share of the queue's tickets is full whatever its `limit`. For the second, raise `reserved` (keeping the sum of the reservations within `workers`) or lower the estimate once it is measured. Adding workers without raising `reserved` changes nothing. |
 | `unavailable` | 503 | The queue refused the audit, and it is not an inline shed. For a hold audit, the tenant is over its `limit` or holds its share of the queue's tickets, or the audit could not finish inside its ticket's lifetime. For any audit, the system clock has stepped backwards (every audit is refused until the clock passes the latest time the queue has seen), or the assignment could not be completed. |
 | `deadline` | 504 | The upstream did not answer within the caller's deadline less `upstream_margin_ms`, or within `max_upstream_call_ms`; no worker took the audit before it ran out of time; or the queue judged the answer late. For the second cause look at `workers`, `reserved` and `service_time_ms`, and at the system clock: after it steps backwards no queued audit reaches a worker. |
 | `upstream_outage` | 502 | The upstream answered with another status, did not echo its pin, answered as the proposer's model family, or could not be reached. Check the upstream's identity, pin and health. |

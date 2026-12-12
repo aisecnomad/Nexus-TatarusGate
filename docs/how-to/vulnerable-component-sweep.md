@@ -47,7 +47,7 @@ unresolved entries as affected until review resolves them (see step 3).
    ```
 
    Set `$SUPPLY_CHAIN_ONCALL` to an identifier of 1 to 256 characters from
-   letters, digits and `._:/-`, for example `person:7f3a9c`. An email address
+   ASCII letters, digits and `._:/-`, for example `person:7f3a9c`. An email address
    or a name with spaces is refused. `$BACKEND` must be the backend's
    registered name: lowercase letters, digits and inner hyphens, up to 63
    characters. A kill whose value the Token Service cannot read as a backend

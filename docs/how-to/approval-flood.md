@@ -40,7 +40,7 @@ not the last, because a flood is how an attacker buys a tired approver.
      --owner "$SECOPS_ONCALL" --reason-code approval_flood
    ```
 
-   Set `$SECOPS_ONCALL` to an identifier of 1 to 256 characters from letters,
+   Set `$SECOPS_ONCALL` to an identifier of 1 to 256 characters from ASCII letters,
    digits and `._:/-`, for example `person:7f3a9c`. An email address or a name
    with spaces is refused. A kill whose value the Token Service cannot read
    as its kind (a SPIFFE ID for `workload`) stops every mint, and no tool in
@@ -65,19 +65,23 @@ not the last, because a flood is how an attacker buys a tired approver.
   redemption of them is blocked until they expire.
 - Time from the alert to the kill is recorded; the target is 10 minutes.
 - The approver group's latest drill report (false-accept rate with its
-  sample size and interval, `OPS-108`) is reviewed with the group owner, not
-  per individual (`OPS-113`). A group with no report is recorded as a gap. No
-  false-accept rate is computed from the flood's own tickets.
+  sample size and 95% confidence interval, `OPS-108`, `DEP-289`) is reviewed
+  with the group owner, not per individual (`OPS-113`). A group with no
+  report is recorded as a gap. No false-accept rate is computed from the
+  flood's own tickets.
 
 ## Drill
 
 The specification asks for this drill every quarter (`OPS-096`). One agent
 floods a group's queue, and the drill is meant to prove the rate limits, the
 lanes and the alert: the limits shed the excess, other lanes keep their
-capacity, and the alert fires and names the source. The flood tickets must be
-drill tickets, minted for a test identity against a sink backend (`OPS-105`,
-`OPS-114`; see [Run approver drills](run-approver-drills.md)). The drill does
-not exist yet: no attack loop is built in this repository, and nothing
+capacity, and the alert fires and names the source. The flood tickets should be
+drill tickets, minted for a test identity against a sink backend (`OPS-114`;
+see [Run approver drills](run-approver-drills.md)), so that no approver is
+asked to approve a real action. The specification does not say whether drill
+tickets on real queues count toward the throughput limits and the
+approval-pressure alert (`OPS-Q15`), so settle that before relying on them to
+exercise the limits. The drill does not exist yet: no attack loop is built in this repository, and nothing
 applies the rate limits, lanes or alert to the desk's queue. Until it does,
 rehearse steps 1 to 5 by hand on the reference deployment and record the
 missing drill as an outstanding drill gap.
