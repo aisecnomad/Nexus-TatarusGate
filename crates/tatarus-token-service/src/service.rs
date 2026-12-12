@@ -534,8 +534,8 @@ pub struct FederatedRootMintRequest {
     /// Optional target tool.
     pub target_tool: Option<ToolName>,
     /// Requested scopes for `target_backend`, held to the entry agent's grants in the entry
-    /// file as every root's are. The credential's own scopes are the provider's and are
-    /// returned in [`FederatedMint::identity`] for the receipt, not mapped onto these.
+    /// file as every root's are. Signed OIDC routes also require each scope in the
+    /// verified provider identity. No signed workload route means no workload mint.
     pub requested_scopes: BTreeSet<ScopeName>,
     /// Requested hop budget.
     pub requested_hops: Option<u8>,
@@ -1006,10 +1006,8 @@ pub enum MintError {
     /// configured for the provider and tenant (`RMP-032`, `RMP-034`).
     #[error("federated credential refused: {0}")]
     Federation(#[from] FederationError),
-    /// A two-legged federated credential names a workload outside the trust domain, and a
-    /// delegation tree's subject is a person's handle or a workload SPIFFE ID. No tree is
-    /// opened for it until the subject form carries a federated workload (known limit FED4).
-    #[error("a federated workload credential opens no delegation tree")]
+    /// A verified workload has no signed mapping to a registered service.
+    #[error("federated workload requires a signed workload binding")]
     FederatedWorkloadUnsupported,
     /// The entry agent is not in the tenant the federated credential is for, or the
     /// credential's adapter is configured for another tenant. A tenant's credential opens
@@ -2951,7 +2949,8 @@ impl TokenService {
     /// [`FederationRouter`] for `tenant` and `provider`, and the tree is opened by
     /// [`TokenService::mint_root`] for the subject it names: a person's handle derived from
     /// the provider's issuer and the credential's subject, so that the same person has the same
-    /// handle whichever path verified them. The tree ends no later than the credential expires,
+    /// handle whichever path verified them. A service account needs an explicit signed
+    /// mapping to its registered agent SPIFFE ID. The tree ends no later than the credential expires,
     /// and when `session_issuer` is set it runs under the provider's session, keyed by the
     /// credential's `sid`, which the service polls as ADR 0024 fixes.
     ///
@@ -2959,7 +2958,7 @@ impl TokenService {
     /// [`MintError::FederationNotConfigured`] with no router, [`MintError::Federation`] for a
     /// credential the adapter refuses or a provider with no adapter for the tenant,
     /// [`MintError::FederatedTenantMismatch`] for an entry agent outside the tenant,
-    /// [`MintError::FederatedWorkloadUnsupported`] for a two-legged credential, and the
+    /// [`MintError::FederatedWorkloadUnsupported`] for an unmapped two-legged credential, and the
     /// errors of [`TokenService::mint_root`].
     pub fn mint_root_federated(
         &mut self,
@@ -2972,15 +2971,14 @@ impl TokenService {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
-        let router = match &self.signed_routes {
-            Some(routes) => {
-                routes.bind(&mut req, now)?;
-                &routes.router
-            }
-            None => self
-                .federation
-                .as_ref()
-                .ok_or(MintError::FederationNotConfigured)?,
+        let (router, workload) = match &self.signed_routes {
+            Some(routes) => (&routes.router, routes.bind(&mut req, now)?),
+            None => (
+                self.federation
+                    .as_ref()
+                    .ok_or(MintError::FederationNotConfigured)?,
+                None,
+            ),
         };
         // Before the credential is handed to a provider's adapter, which may call out.
         check_advisory_label(req.advisory_label.as_deref())?;
@@ -3041,14 +3039,15 @@ impl TokenService {
         if bootstrap.max_tree_ends_at <= now {
             return Err(MintError::TreeExpiredOrExhausted);
         }
-        let sub = match identity.flow {
-            AuthFlow::ThreeLegged => Subject::User(self.derive_user_handle(
+        let sub = match (identity.flow, workload) {
+            (AuthFlow::ThreeLegged, None) => Subject::User(self.derive_user_handle(
                 key_manager,
                 &identity.tenant,
                 &identity.issuer,
                 &identity.subject,
             )?),
-            AuthFlow::TwoLegged => return Err(MintError::FederatedWorkloadUnsupported),
+            (AuthFlow::TwoLegged, Some(grant)) => Subject::Service(grant.resolve(&identity)?),
+            _ => return Err(MintError::FederatedWorkloadUnsupported),
         };
         let session = match (&req.session_issuer, &identity.session_id) {
             (None, _) => None,
