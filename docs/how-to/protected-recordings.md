@@ -3,11 +3,24 @@
 Use `Authority::inspect_recording` for buffered Zone 3 recordings on an internal, compartment-restricted route. This adds a release boundary to the [recorded media worker](media-inspection.md) and [PostgreSQL taint authority](live-taint.md). It consumes the original bytes. Do not send or retain another copy to forward later.
 
 Before enabling this route, apply [the schema upgrade](../../crates/tatarus-state-store/sql/live_taint.sql)
-as the isolated migration owner. Allow for a table lock and a backfill. The upgrade
-keeps grants, labels and revision floors. It marks older trees carrying both flags
-as incomplete because their histories cannot rule out a lost read. New clients
-refuse recording observations against the old schema. On rollback disable
-the route and retain the upgraded schema.
+as the isolated migration owner. Schedule a pause for exclusive locks on
+`binding`, `tree` and `lease`. The script requires that role to own the schema
+and all three permanent tables. On an ownership or type mismatch, keep the
+route disabled. Verify the migration role and object provenance against the
+provisioning record before retrying. Do not transfer ownership as a shortcut.
+
+The first upgrade preserves grants, labels and revision floors. It marks
+historical sensitive trees incomplete because their aggregate labels cannot
+prove that every sensitive write was classified. Reapplying the script keeps
+each recorded classification. Every new sensitive write must supply a sensitive
+class of its own. A compartment, Public or Internal label alone leaves a
+permanent gap even if an earlier or later write supplies a sensitive class.
+For hosted reads, register a sensitive class on each sensitive tool. An
+incomplete registration now refuses the entire request before dispatch, even
+when another tool or a previous read supplied a class. Policy still checks
+the combined exposure. Only the new source labels enter the write.
+New clients refuse recording observations against the old schema. On rollback
+disable the route and retain the upgraded schema.
 
 1. Resolve the tenant, tree and minimum revision from verified delegation state. Build a `RecordingRoute` from the trusted catalogue with a nonempty class set, one authorized compartment, a fresh restricted list, policy digest, processing domain and pinned detector. The converter must be isolated and have a verified identity in that domain. Enforce the ingress size limit before allocating the upload.
 2. Pass an independent policy check that looks up current authorization for the exact tree, source digest, decoder, route and deployment pins. It must check compartment membership and every carried label at both `Stage::Conversion` and `Stage::Release`. Preload state, perform no external I/O in the callback and refuse stale inputs. A classifier cannot supply this authorization.

@@ -1,7 +1,16 @@
 -- Apply as a dedicated, non-login schema owner. Runtime roles receive only
 -- schema USAGE and individual function grants. The identity mapping is admin-only.
 BEGIN;
+SET LOCAL search_path = pg_catalog, pg_temp;
 CREATE SCHEMA IF NOT EXISTS tatarus_taint;
+-- IF NOT EXISTS alone would adopt another role's authority on a retry.
+-- Check the effective migration owner even when run by an administrator.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+                   WHERE n.nspname = 'tatarus_taint' AND r.rolname = current_user)
+    THEN RAISE EXCEPTION 'taint schema ownership mismatch'; END IF;
+END $$;
 REVOKE ALL ON SCHEMA tatarus_taint FROM PUBLIC;
 
 CREATE TABLE IF NOT EXISTS tatarus_taint.binding (
@@ -20,18 +29,6 @@ CREATE TABLE IF NOT EXISTS tatarus_taint.tree (
     PRIMARY KEY (tenant, txn)
 );
 
--- Older rows with both flags may include an abandoned read, even if an
--- earlier source supplied a known sensitive label. Backfill once and keep
--- subsequent classifications and revision floors intact on reapplication.
-ALTER TABLE tatarus_taint.tree
-    ADD COLUMN IF NOT EXISTS classification_incomplete boolean;
-UPDATE tatarus_taint.tree
-    SET classification_incomplete = untrusted AND sensitive
-    WHERE classification_incomplete IS NULL;
-ALTER TABLE tatarus_taint.tree
-    ALTER COLUMN classification_incomplete SET DEFAULT false,
-    ALTER COLUMN classification_incomplete SET NOT NULL;
-
 CREATE TABLE IF NOT EXISTS tatarus_taint.lease (
     tenant text NOT NULL,
     txn text NOT NULL,
@@ -42,6 +39,30 @@ CREATE TABLE IF NOT EXISTS tatarus_taint.lease (
     PRIMARY KEY (tenant, txn, nonce),
     FOREIGN KEY (tenant, txn) REFERENCES tatarus_taint.tree
 );
+
+-- Pin the three relations through the backfill and function replacement.
+LOCK TABLE tatarus_taint.binding, tatarus_taint.tree, tatarus_taint.lease
+    IN ACCESS EXCLUSIVE MODE;
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+        WHERE c.relnamespace = 'tatarus_taint'::regnamespace
+          AND c.relname IN ('binding', 'tree', 'lease')
+          AND c.relkind = 'r' AND c.relpersistence = 'p'
+          AND r.rolname = current_user) <> 3
+    THEN RAISE EXCEPTION 'taint table ownership or type mismatch'; END IF;
+END $$;
+
+-- Historical labels are a union. They cannot prove that every sensitive
+-- write was classified. Backfill once without changing revision floors.
+ALTER TABLE tatarus_taint.tree
+    ADD COLUMN IF NOT EXISTS classification_incomplete boolean;
+UPDATE tatarus_taint.tree
+    SET classification_incomplete = sensitive
+    WHERE classification_incomplete IS NULL;
+ALTER TABLE tatarus_taint.tree
+    ALTER COLUMN classification_incomplete SET DEFAULT false,
+    ALTER COLUMN classification_incomplete SET NOT NULL;
 
 -- Invoked only by the root issuer. Duplicate opens never reset an existing tree.
 CREATE OR REPLACE FUNCTION tatarus_taint.open_tree(p_tenant text, p_txn text, p_expiry_ms bigint)
@@ -118,10 +139,16 @@ BEGIN
             revision = t.revision + 1,
             untrusted = t.untrusted OR p_untrusted OR abandoned,
             sensitive = t.sensitive OR p_sensitive OR abandoned,
-            -- Failed scans report both flags with no labels. A later label
-            -- from a different source cannot classify this missing result.
+            -- Match Label::Class on this write alone. A compartment, Public,
+            -- Internal or a class from another write cannot fill a gap.
             classification_incomplete = t.classification_incomplete OR abandoned
-                OR (p_sensitive AND cardinality(p_labels) = 0),
+                OR (p_sensitive AND NOT EXISTS (
+                    SELECT FROM unnest(p_labels::jsonb[]) AS label
+                    WHERE label IN ('{"class":"personal_data"}', '{"class":"secret"}',
+                                    '{"class":"mnpi"}')
+                       OR (jsonb_typeof(label #> '{class,custom}') = 'string'
+                           AND label #>> '{class,custom}' ~ '[^[:space:]]')
+                )),
             labels = ARRAY(SELECT DISTINCT x FROM unnest(t.labels || p_labels) x ORDER BY x)
             WHERE tenant = p_tenant AND txn = p_txn RETURNING * INTO t;
     END IF;
