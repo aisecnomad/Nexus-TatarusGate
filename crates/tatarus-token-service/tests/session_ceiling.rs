@@ -654,3 +654,19 @@ fn a_root_taken_back_leaves_no_session_and_no_live_tree_behind() {
     assert_eq!(edge.endings().len(), 1);
     assert_eq!(edge.endings()[0].trees, vec![kept.claims.txn]);
 }
+
+#[test]
+fn a_new_root_removes_expired_trees_from_their_sessions_without_a_separate_sweep() {
+    let mut edge = Edge::new(Signals::Neither);
+    let old = edge.user_root(
+        "alice",
+        1,
+        T0.plus(MINUTE),
+        Some(edge_session("sid-1", "alice")),
+    );
+    edge.mint(old, T0).unwrap();
+    let current = edge.user_root("bob", 3, T0.plus(HOUR), Some(edge_session("sid-2", "bob")));
+    edge.mint(current, T0.plus(MINUTE)).unwrap();
+    assert_eq!(edge.svc.store_size().trees, 1);
+    assert_eq!(edge.svc.store_size().sessions, 1);
+}

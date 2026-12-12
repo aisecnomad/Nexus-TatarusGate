@@ -947,21 +947,18 @@ pub enum MintError {
     /// with a dispatch intent of its own.
     #[error("a token was already minted for operation `{0}`")]
     OperationAlreadyMinted(OperationId),
-    /// The exchange names a tool the entry file marks as high-impact, or puts under a
-    /// cumulative limit, and names no operation. A call of such a tool is dispatched under a
-    /// dispatch intent, and its token is minted for that one operation, so the exchange names
-    /// it ([`ExchangeRequest::operation_binding`]).
-    #[error("an exchange toward high-impact tool `{tool}` of `{backend}` must name its operation")]
+    /// Only an exchange under a dispatch intent can issue a token for a high-impact
+    /// or limited tool ([`ExchangeRequest::operation_binding`]).
+    #[error("a token for high-impact tool `{tool}` of `{backend}` requires an operation")]
     OperationRequired {
         /// The backend entry.
         backend: BackendName,
         /// The high-impact tool.
         tool: ToolName,
     },
-    /// The exchange names no tool toward a backend whose entry marks tools as high-impact or
-    /// puts them under a cumulative limit. A token for every tool of the backend would reach
-    /// those tools under no intent, so the exchange names the tool it is for.
-    #[error("an exchange toward `{0}`, which has high-impact tools, must name the tool it is for")]
+    /// A token for every tool of the backend would reach high-impact or limited
+    /// tools without an intent. The mint must name the tool.
+    #[error("a token for `{0}`, which has high-impact tools, must name the tool it is for")]
     ToolSelectorRequired(BackendName),
     /// The tool is under a cumulative limit and the exchange carries no canonical request to
     /// read the amount from ([`ExchangeRequest::canonical_request`], `RMP-037`).
@@ -1587,6 +1584,30 @@ fn check_advisory_label(label: Option<&str>) -> Result<(), MintError> {
     }
 }
 
+/// Check every way to issue a token against the current signed catalog (RMP-037).
+/// Only an exchange can bind an operation. It must then verify the held intent.
+fn check_tool_binding(
+    backend: Option<&MinimalBackendEntry>,
+    tool: Option<&ToolName>,
+    operation: Option<&(OperationId, Sha256Digest)>,
+) -> Result<(), MintError> {
+    let Some(backend) = backend else {
+        return Ok(()); // The resolved target is an agent.
+    };
+    match tool {
+        Some(tool) if operation.is_none() && backend.is_high_impact(tool) => {
+            Err(MintError::OperationRequired {
+                backend: backend.name.clone(),
+                tool: tool.clone(),
+            })
+        }
+        None if backend.has_high_impact_tools() => {
+            Err(MintError::ToolSelectorRequired(backend.name.clone()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
 pub struct TokenService {
     service_spiffe: SpiffeId,
@@ -1614,6 +1635,8 @@ pub struct TokenService {
     edge_sessions_required: bool,
     /// The adapters that verify federated credentials, by tenant and provider.
     federation: Option<FederationRouter>,
+    /// The signed catalog takes precedence over any programmatic router.
+    signed_routes: Option<crate::oidc::Routes>,
     /// The approval tickets held for redemption at the mint, and the Registry their approvers
     /// are checked against.
     approvals: ApprovalDesk,
@@ -1659,7 +1682,14 @@ impl TokenService {
         )
         .map_err(|e: CertificateError| MintError::KeyManagement(e.to_string()))?;
 
+        let signed_routes = crate::oidc::Routes::compile(&catalog)
+            .map_err(|_| MintError::InvalidParameter("invalid signed federation routes"))?;
+        let session_policies = signed_routes
+            .as_ref()
+            .map(crate::oidc::Routes::policies)
+            .unwrap_or_default();
         Ok(Self {
+            signed_routes,
             service_spiffe,
             issuer_uri,
             working_key,
@@ -1671,7 +1701,7 @@ impl TokenService {
             store: TransactionalStore::default(),
             intent_capacity: MAX_INTENTS_ON_RECORD,
             pod_isolation: BTreeMap::new(),
-            session_policies: BTreeMap::new(),
+            session_policies,
             sessions: BTreeMap::new(),
             tree_sessions: BTreeMap::new(),
             edge_sessions_required: false,
@@ -1788,11 +1818,19 @@ impl TokenService {
     /// strictly higher `version` (`RMP-043` anti-rollback).
     ///
     /// # Errors
-    /// Returns [`MintError::InvalidParameter`] if `next.version() <= self.catalog.version()`.
+    /// Returns [`MintError::InvalidParameter`] if the version does not increase
+    /// or the federation bindings change. Restart to change a binding, after
+    /// draining credentials as described in the federation runbook.
     pub fn update_catalog(&mut self, next: SignedEntryCatalog) -> Result<(), MintError> {
         if next.version() <= self.catalog.version() {
             return Err(MintError::InvalidParameter(
                 "entry catalog version must strictly increase",
+            ));
+        }
+        // Rebuilding the router here would clear its replay cache.
+        if self.catalog.federation != next.federation {
+            return Err(MintError::InvalidParameter(
+                "changing federation bindings requires restart",
             ));
         }
         self.catalog = next;
@@ -1840,15 +1878,28 @@ impl TokenService {
     /// `now` is taken as given. A time ahead of the real one drops trees that are still live,
     /// and their tokens are refused from then on: pass the clock the mints are given.
     pub fn drop_ended_trees(&mut self, now: UnixMillis) -> usize {
+        let dropped = self.expire_trees(now);
+        self.prune_sessions(now);
+        dropped
+    }
+
+    // A mint only visits the sessions of trees whose deadline passed. The
+    // full sweep also collects ended sessions past their retention period.
+    fn expire_trees(&mut self, now: UnixMillis) -> usize {
         let dropped = self.store.drop_ended_trees(now);
         for txn in &dropped {
             if let Some(key) = self.tree_sessions.remove(txn)
                 && let Some(session) = self.sessions.get_mut(&key)
             {
                 session.end_tree(txn);
+                if !session.is_ended()
+                    && session.live_trees().is_empty()
+                    && session.trees_to_end().is_empty()
+                {
+                    self.sessions.remove(&key);
+                }
             }
         }
-        self.prune_sessions(now);
         dropped.len()
     }
 
@@ -2504,8 +2555,22 @@ impl TokenService {
     /// ungranted scopes, invalid `client_id`/TTL/hops, a missing or ended session, a working
     /// certificate the roots do not vouch for, active revocation, or state-isolation conflict.
     /// A request that names an operation is refused with [`CoreMintError::NoIntent`]: see
-    /// [`RootMintRequest::operation_binding`].
+    /// [`RootMintRequest::operation_binding`]. A catalog with federation bindings
+    /// only opens trees through [`TokenService::mint_root_federated`].
     pub fn mint_root(
+        &mut self,
+        req: RootMintRequest,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<MintedToken, MintError> {
+        if self.signed_routes.is_some() {
+            return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
+        }
+        self.open_root(req, roots, revocations, now)
+    }
+
+    fn open_root(
         &mut self,
         req: RootMintRequest,
         roots: &TrustRoots,
@@ -2517,7 +2582,7 @@ impl TokenService {
         }
         // Every tree that is opened makes room first, so the store holds the live trees and not
         // every tree there has been. An ended tree mints nothing, so this refuses nobody.
-        self.store.drop_ended_trees(now);
+        self.expire_trees(now);
         // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
         revocations.check_workload(&req.edge_caller)?;
         // A token for one operation is the token of a high-impact call, and is minted only
@@ -2617,7 +2682,8 @@ impl TokenService {
         // A root carries no approval and bypasses the exchange rules. Apply rule 11 here too:
         // neither a destructive scope nor a target whose taint cannot be read may gain
         // authority through this entry point when the same exchange would require approval.
-        if let Some(backend) = self.catalog.backend_by_name(&req.target_backend)
+        let backend_entry = self.catalog.backend_by_name(&req.target_backend);
+        if let Some(backend) = backend_entry
             && (backend.external_sink
                 || req
                     .requested_scopes
@@ -2628,6 +2694,8 @@ impl TokenService {
                 ExchangeError::ApprovalRequired,
             )));
         }
+
+        check_tool_binding(backend_entry, req.target_tool.as_ref(), None)?;
 
         let agent_max_hops = agent.max_hops.unwrap_or(HOPS_DEFAULT);
         if agent_max_hops > HOPS_CEILING {
@@ -2816,6 +2884,7 @@ impl TokenService {
 
     /// Gives the service the adapters that verify federated credentials
     /// ([`TokenService::mint_root_federated`]). Returns the router replaced, if any.
+    /// This fallback is never consulted for a catalog with signed federation routes.
     pub fn set_federation_router(&mut self, router: FederationRouter) -> Option<FederationRouter> {
         self.federation.replace(router)
     }
@@ -2840,7 +2909,7 @@ impl TokenService {
     /// errors of [`TokenService::mint_root`].
     pub fn mint_root_federated(
         &mut self,
-        req: FederatedRootMintRequest,
+        mut req: FederatedRootMintRequest,
         key_manager: &dyn KeyManager,
         roots: &TrustRoots,
         revocations: &RevocationSet,
@@ -2849,10 +2918,16 @@ impl TokenService {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
-        let router = self
-            .federation
-            .as_ref()
-            .ok_or(MintError::FederationNotConfigured)?;
+        let router = match &self.signed_routes {
+            Some(routes) => {
+                routes.bind(&mut req, now)?;
+                &routes.router
+            }
+            None => self
+                .federation
+                .as_ref()
+                .ok_or(MintError::FederationNotConfigured)?,
+        };
         // Before the credential is handed to a provider's adapter, which may call out.
         check_advisory_label(req.advisory_label.as_deref())?;
         let agent_namespace = self
@@ -2877,6 +2952,12 @@ impl TokenService {
             .resolve_target(&req.target_backend)
             .ok_or_else(|| MintError::UnregisteredEntry(req.target_backend.as_str().to_owned()))?;
 
+        // Reject an impossible root before the adapter consumes a one-use credential.
+        check_tool_binding(
+            self.catalog.backend_by_name(&req.target_backend),
+            req.target_tool.as_ref(),
+            None,
+        )?;
         let bootstrap = router.bootstrap_exchange(
             req.provider,
             req.flow,
@@ -2890,6 +2971,14 @@ impl TokenService {
             return Err(MintError::FederatedTenantMismatch {
                 credential: identity.tenant,
                 agent: req.tenant,
+            });
+        }
+        // The provider's verified scope and the signed agent grant both
+        // constrain a federated root. Neither may widen the other.
+        if self.signed_routes.is_some() && !req.requested_scopes.is_subset(&identity.scopes) {
+            return Err(MintError::UnauthorizedScopes {
+                agent: req.entry_agent,
+                target: req.target_backend,
             });
         }
         if bootstrap.max_tree_ends_at <= now {
@@ -2942,7 +3031,7 @@ impl TokenService {
             .map_or(identity.issued_at, |started| {
                 started.min(identity.issued_at)
             });
-        let token = self.mint_root(
+        let token = self.open_root(
             RootMintRequest {
                 edge_caller: req.edge_caller,
                 client_id: req.client_id,
@@ -3265,23 +3354,11 @@ impl TokenService {
         // from nothing the caller says, and they must be the bytes the binding names, which
         // the intent on record names too.
         let backend_entry = self.catalog.backend_by_name(&req.target_backend);
-        match &req.target_tool {
-            Some(tool) => {
-                if req.operation_binding.is_none()
-                    && backend_entry.is_some_and(|entry| entry.is_high_impact(tool))
-                {
-                    return Err(MintError::OperationRequired {
-                        backend: req.target_backend.clone(),
-                        tool: tool.clone(),
-                    });
-                }
-            }
-            None => {
-                if backend_entry.is_some_and(MinimalBackendEntry::has_high_impact_tools) {
-                    return Err(MintError::ToolSelectorRequired(req.target_backend.clone()));
-                }
-            }
-        }
+        check_tool_binding(
+            backend_entry,
+            req.target_tool.as_ref(),
+            req.operation_binding.as_ref(),
+        )?;
         let canonical_request: Option<&[u8]> =
             match (&req.canonical_request, &req.operation_binding) {
                 (None, _) => None,
@@ -3715,22 +3792,28 @@ impl TokenService {
         // change, since marking does not withdraw the grant; and the tree may have read untrusted
         // and sensitive content since the mint, which the service cannot see either. A token
         // that carries an approval is refused below, as not renewable at all.
+        let backend_entry = self.catalog.backend_by_name(&req.target_backend);
         if prev.approval.is_none()
-            && self
-                .catalog
-                .backend_by_name(&req.target_backend)
-                .is_some_and(|backend| {
-                    backend.external_sink
-                        || prev
-                            .scope
-                            .names()
-                            .any(|scope| backend.destructive_scopes.contains(scope))
-                })
+            && backend_entry.is_some_and(|backend| {
+                backend.external_sink
+                    || prev
+                        .scope
+                        .names()
+                        .any(|scope| backend.destructive_scopes.contains(scope))
+            })
         {
             return Err(MintError::CoreMint(CoreMintError::Refused(
                 ExchangeError::ApprovalRequired,
             )));
         }
+
+        // The signed catalog can now require an operation even though the grant
+        // is unchanged. Use the original selector, never a replacement from the caller.
+        check_tool_binding(
+            backend_entry,
+            prev_meta.target_tool.as_ref(),
+            prev_meta.operation_binding.as_ref(),
+        )?;
 
         let actor_isolation = actor_agent.effective_isolation();
         self.enforce_pod_state_isolation(
