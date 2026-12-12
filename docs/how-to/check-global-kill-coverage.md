@@ -52,13 +52,20 @@ a valid legacy queue once. Legacy queues have no signed history witness,
 so verify the original tier independently for that first sync. Never run
 the old writer on the upgraded format.
 
-The node restores pending and overflow denials immediately. It must replay
-the signed tier before admitting work. A complete read, direct commit or
-outbox drain retains the signed prefix. A partial read can advance the
-prefix but cannot grant freshness. The guard pins the cluster and the
-exact snapshot. On restart, only a matching staged file can finish an
-interrupted rename. Protect the whole directory independently. Restoring
-or deleting both the queue and its guard together can erase that protection.
+The node immediately restores pending and overflow denials and any denials
+seen only on a conflicting signed history. Those conflict records stay
+local across restarts. They do not enter the outbox, advance the signed
+prefix or count as applications in a drill. A separate explicit kill or
+replay of the same target on the original history supersedes the local
+record. Legacy queues cannot supply conflict records.
+
+The node must replay the signed tier before admitting work. A complete
+read, direct commit or outbox drain retains the signed prefix. A partial
+read can advance the prefix but cannot grant freshness. The guard pins
+the cluster and the exact snapshot. On restart, only a matching staged
+file can finish an interrupted rename. Protect the whole directory
+independently. Restoring or deleting both the queue and its guard together
+can erase that protection.
 
 Alert on `outbox_needs_alert()`. Treat `StorageFailure` or
 `OutboxUnreadable` as an uncertain outcome. Isolate the node, preserve
@@ -67,8 +74,9 @@ with the original quorum. The drain recognizes an existing signed kill
 by origin, target and issuance time. Check direct requests separately
 against that log and reissue missing kills. Confirm a full sync, an empty
 outbox and target denial before serving traffic. For rollback, drain on
-the new version and keep the checkpoint intact. An older reader needs a
-separate fresh queue and cannot retain the history check across restarts.
+the new version and keep the checkpoint intact. Resolve any conflict-only
+denials before switching to an older reader. It needs a separate fresh
+queue and cannot retain the history check across restarts.
 
 ### Qualification limits
 

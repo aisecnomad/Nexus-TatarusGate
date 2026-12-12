@@ -562,6 +562,9 @@ pub struct ClusterRevocationNode {
     cluster_id: String,
     connected_to_global: bool,
     local_revocations: BTreeSet<RevocationTarget>,
+    /// Denials seen only on conflicting histories. Retain the first signed
+    /// issue time for storage, never as an application time or delivery request.
+    conflict_denials: BTreeMap<RevocationTarget, UnixMillis>,
     applied_sequences: BTreeMap<u64, UnixMillis>,
     prefix: Option<(u64, Sha256Digest)>,
     pending_outbox: VecDeque<(RevocationTarget, UnixMillis)>,
@@ -654,6 +657,7 @@ impl ClusterRevocationNode {
             cluster_id: cluster_id.into(),
             connected_to_global: true,
             local_revocations: BTreeSet::new(),
+            conflict_denials: BTreeMap::new(),
             applied_sequences: BTreeMap::new(),
             prefix: None,
             pending_outbox: VecDeque::new(),
@@ -668,7 +672,8 @@ impl ClusterRevocationNode {
     }
 
     /// Attaches single-writer storage before the first read or write.
-    /// Restores queued denials and the signed history prefix, never freshness.
+    /// Restores queued and conflict-only denials and the signed history
+    /// prefix, never freshness.
     /// Reserve the path, its `.next` staging file and `.checkpoint` guard
     /// (including guard sidecars) in a private persistent directory.
     /// Without this, restart loses the queue and the history witness.
@@ -801,6 +806,8 @@ impl ClusterRevocationNode {
     ) -> KillDispatchReceipt {
         // Always enforce locally immediately.
         self.local_revocations.insert(target.clone());
+        // This explicit request will either commit or enter the outbox.
+        self.conflict_denials.remove(&target);
 
         let status = if self.connected_to_global && self.check_history(tier).is_ok() {
             match tier.commit_global_kill(signer, &self.cluster_id, target.clone(), issued_at) {
@@ -980,8 +987,12 @@ impl ClusterRevocationNode {
         if let Err(reason) = history {
             // Keep both sets of denials. Never credit a conflicting
             // history with freshness, applied times or outbox delivery.
-            self.local_revocations
-                .extend(read.entries.into_iter().map(|e| e.target));
+            for entry in read.entries {
+                if self.local_revocations.insert(entry.target.clone()) {
+                    self.conflict_denials.insert(entry.target, entry.issued_at);
+                }
+            }
+            self.persist_outbox()?;
             return Err(reason);
         }
         let complete = read.is_complete();
@@ -990,6 +1001,8 @@ impl ClusterRevocationNode {
             self.global_head = self.global_head.max(entry.sequence);
             if !self.applied_sequences.contains_key(&entry.sequence) {
                 self.remember(tier, entry.sequence, now);
+                // The accepted signed prefix now covers this denial.
+                self.conflict_denials.remove(&entry.target);
                 self.local_revocations.insert(entry.target);
                 newly_applied = newly_applied.saturating_add(1);
             }

@@ -176,6 +176,9 @@ impl ClusterRevocationNode {
         for (target, issued_at) in &self.overflow {
             body.push_str(&outbox_line("overflow", target, *issued_at));
         }
+        for (target, issued_at) in &self.conflict_denials {
+            body.push_str(&outbox_line("conflict", target, *issued_at));
+        }
         if store.save(&self.cluster_id, &body).is_err() {
             self.storage_failed = true;
             self.last_global_sync = None;
@@ -218,6 +221,9 @@ impl ClusterRevocationNode {
                 }
                 "overflow" => {
                     self.overflow.insert(target, issued_at);
+                }
+                "conflict" if text.starts_with(HEADER) => {
+                    self.conflict_denials.insert(target, issued_at);
                 }
                 _ => return Err(INVALID),
             }

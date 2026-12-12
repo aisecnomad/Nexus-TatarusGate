@@ -117,6 +117,69 @@ fn restart_refuses_a_rewritten_or_shorter_prefix_after_read_write_or_reconcile()
 }
 
 #[test]
+fn conflicting_denials_survive_recovery_without_becoming_global_kills() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue");
+    let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut global = tier(&key);
+    global
+        .commit_global_kill(&key, "east", target(1), UnixMillis(1))
+        .unwrap();
+    let mut conflict = tier(&key);
+    for id in 2..=5 {
+        conflict
+            .commit_global_kill(&key, "east", target(id), UnixMillis(2))
+            .unwrap();
+    }
+    let mut node = open(&path);
+    node.sync_from_global(&global, UnixMillis(3)).unwrap();
+    assert_eq!(
+        node.sync_from_global(&conflict, UnixMillis(4)),
+        Err(GlobalTierError::HistoryMismatch)
+    );
+    assert_eq!(node.applied_at(2), None);
+    drop(node);
+
+    let mut node = open(&path);
+    assert_eq!(admit(&node, 2), ClusterAdmission::Revoked);
+    assert!(!node.outbox_needs_alert());
+    node.reconcile_with_global(&mut global, &key, UnixMillis(5))
+        .unwrap();
+    assert_eq!(global.head_sequence(), 1);
+    assert_eq!(node.applied_at(2), None);
+    assert_eq!(admit(&node, 2), ClusterAdmission::Revoked);
+    assert_eq!(admit(&node, 6), ClusterAdmission::Allowed);
+
+    // An independent request may commit directly or wait in the outbox.
+    node.try_issue_kill(&mut global, &key, target(3), UnixMillis(6))
+        .unwrap();
+    node.set_global_connectivity(false);
+    node.try_issue_kill(&mut global, &key, target(4), UnixMillis(7))
+        .unwrap();
+    global
+        .commit_global_kill(&key, "east", target(5), UnixMillis(8))
+        .unwrap();
+    node.set_global_connectivity(true);
+    node.sync_from_global(&global, UnixMillis(9)).unwrap();
+    drop(node);
+
+    let mut node = open(&path);
+    assert_eq!(admit(&node, 2), ClusterAdmission::Revoked);
+    assert_eq!(admit(&node, 4), ClusterAdmission::Revoked);
+    assert_eq!(node.pending_outbox_len(), 1);
+    // Targets 3 and 5 now come from the original signed history on replay.
+    assert!(!node.is_listed(&target(3)));
+    assert!(!node.is_listed(&target(5)));
+    node.reconcile_with_global(&mut global, &key, UnixMillis(10))
+        .unwrap();
+    assert_eq!(global.head_sequence(), 4);
+    assert!(!node.outbox_needs_alert());
+    for id in 1..=5 {
+        assert_eq!(admit(&node, id), ClusterAdmission::Revoked);
+    }
+}
+
+#[test]
 fn another_writer_cluster_or_stale_queue_cannot_replace_a_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queue");
@@ -275,6 +338,7 @@ fn upgrade_keeps_legacy_pending_and_overflow_denials_and_validates_each_entry() 
     let two = "overflow\tprincipal\tusr_0000000000000002\t2\n";
     for bad in [
         format!("{one}{one}"),
+        one.replace("pending", "conflict"),
         one.trim_end().to_owned(),
         format!("{one}\n"),
     ] {
