@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 380 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 376 partial, over 818 named tests.
+Branch `main`. 380 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 376 partial, over 822 named tests.
 
 ## By section
 
@@ -2162,7 +2162,7 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50 ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline miss. `OpaConfig::local` sets 5 ms; `OpaAdvisor::start` refuses a deadline under 1 ms or over 50 ms; a scripted advisor on a Unix socket that never answers is a `Timeout` at the configured deadline and the next consultation is answered.
+**Shows.** `AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50 ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline miss. `OpaConfig::local` sets 5 ms; `OpaAdvisor::start` refuses a deadline under 1 ms or over 50 ms; a scripted advisor on a Unix socket that never answers is a `Timeout` at the configured deadline and the next consultation is answered; an answer 5 ms into a 50 ms deadline is used, and one 15 ms after it is a `Timeout` that is not delivered to the next consultation.
 
 **Does not show.** A remote advisor: the adapter speaks only to a local Unix socket (`OA3`). The 5 ms deadline against a real OPA was measured by hand on one container and not on the reference rig (`OA4`).
 
@@ -2170,6 +2170,7 @@ Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 - `tatarus-advisor-opa::advisor::an_advisor_that_does_not_answer_is_a_timeout_at_the_deadline`
 - `tatarus-advisor-opa::advisor::a_deadline_outside_the_allowed_range_is_refused_at_start`
+- `tatarus-advisor-opa::advisor::an_answer_inside_the_deadline_is_used_and_one_after_it_is_never_used`
 
 ### POL-034: An advisor that misses its deadline gives 503
 
@@ -2191,7 +2192,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny` with `Reason::PolicyError` (`403`) and never `503`. Through the OPA adapter, some forty bodies that are not the contract (not JSON, a repeated member, an unknown member, an empty object for an undefined rule, another spelling of a decision, a member that does not belong to the decision, an answer over 4,096 bytes or nested too deep, a status such as 400 or 500) are `Malformed`, and the real `DecisionEngine` denies them with `PolicyError`.
+**Shows.** Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny` with `Reason::PolicyError` (`403`) and never `503`. Through the OPA adapter, some fifty bodies that are not the contract (not JSON, a repeated member, an unknown member, a member that is null, an empty object for an undefined rule, another spelling of a decision, a member that does not belong to the decision, an answer over 4,096 bytes, bytes that are not HTTP, a status such as 400 or 500), and an input over the configured size, which is not sent, are `Malformed`, and the real `DecisionEngine` denies them with `PolicyError`.
 
 **Does not show.** HTTP wire response writer on a deployed path (`OA1`).
 
@@ -2199,14 +2200,16 @@ Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 - `tatarus-advisor-opa::engine::an_answer_that_cannot_be_used_denies_with_policy_error`
 - `tatarus-advisor-opa::advisor::an_answer_that_is_not_one_of_the_three_denies_and_is_never_no_objection`
-- `tatarus-advisor-opa::advisor::an_answer_too_large_or_too_deep_to_be_a_decision_denies`
+- `tatarus-advisor-opa::advisor::an_answer_too_large_to_be_a_decision_denies`
+- `tatarus-advisor-opa::advisor::bytes_that_are_not_an_http_answer_deny_and_an_answer_cut_short_is_an_outage`
+- `tatarus-advisor-opa::advisor::an_input_over_the_limit_is_denied_unasked_and_one_under_it_is_asked`
 - `tatarus-advisor-opa::advisor::an_input_with_no_canonical_form_is_denied_and_nothing_is_sent`
 
 ### POL-036: An advisor require_approval that names no rule is a deny with policy_error
 
 Partial; security-critical; components at level library.
 
-**Shows.** `require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule. Through the OPA adapter, `require_approval` without a rule, without approvers, without a count of 1 or 2, or with a rule whose owner is not the configured one is `Malformed`; a hold with a rule opens `ApprovalPendingGroup` in the real `DecisionEngine` for the group, rota and count the advisor named.
+**Shows.** `require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule. Through the OPA adapter, `require_approval` without a rule, without approvers, without a count of 1 or 2, with two approvers of `self`, or with a rule whose owner is not the configured one is `Malformed`; a hold with a rule opens `ApprovalPendingGroup` in the real `DecisionEngine` for the group, rota and count the advisor named.
 
 **Does not show.** Ticket creation in the Token Service from the resulting `HeldCall`. Nothing checks that the configured rule owner is distinct from a team namespace (`OA7`).
 
@@ -4872,6 +4875,7 @@ Tests:
 - `tatarus-advisor-opa::engine::an_answer_that_cannot_be_used_denies_with_policy_error`
 - `tatarus-advisor-opa::engine::an_advisor_that_does_not_answer_is_an_outage_and_the_call_does_not_run`
 - `tatarus-advisor-opa::advisor::a_listener_that_runs_as_another_account_is_asked_nothing`
+- `tatarus-advisor-opa::advisor::the_platforms_own_rule_owner_is_refused_at_start`
 
 ### RMP-049: Phase 2 delivers publish-time proofs built on the Engine's own evaluation code
 

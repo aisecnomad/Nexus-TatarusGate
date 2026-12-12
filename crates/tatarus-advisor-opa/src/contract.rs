@@ -3,7 +3,8 @@
 //!
 //! # Request
 //!
-//! `POST <decision path>` with `Content-Type: application/json` and the body
+//! `POST <decision path>?strict-builtin-errors=true` with `Content-Type:
+//! application/json` and the body
 //!
 //! ```json
 //! {"input":{"format":"tatarus-policy/decision-input/1","principal":{…},"action":"…","resource":{…},"context":{…}}}
@@ -11,6 +12,13 @@
 //!
 //! The value of `input` is the canonical decision-input document, byte for
 //! byte.
+//!
+//! The query parameter is not a choice of the configuration. Without it OPA
+//! treats a built-in function that fails (a date that does not parse, a
+//! division by zero) as an undefined value, the rule body it is in does not
+//! match, and a policy that ends in `allow` then answers `allow`: a deny
+//! rule that could not be evaluated would be read as no objection. With it
+//! OPA answers `500`, which denies the call.
 //!
 //! # Answer
 //!
@@ -26,13 +34,15 @@
 //!
 //! Everything else is an answer that cannot be used, and denies:
 //!
-//! - a body that is not JSON, repeats a member, or has a member this version
-//!   does not know (OPA's own `decision_id` beside `result` is accepted and
-//!   ignored);
+//! - a body that is not JSON, repeats a member, has a member this version
+//!   does not know, or has a member that is `null` (OPA's own `decision_id`
+//!   beside `result` is accepted and ignored);
 //! - no `result`: the path names a rule the policy does not define;
 //! - a `decision` other than those three, in any other spelling;
 //! - `require_approval` without a rule, without approvers or without a count
-//!   of 1 or 2, because approval is given per rule;
+//!   of 1 or 2, because approval is given per rule, and one that asks two
+//!   people of `"self"`, which nobody could satisfy. A count is read by its
+//!   value, so `1.0` is 1;
 //! - a member that does not belong to the decision, such as a rule on
 //!   `allow`: an answer that says two things is not read as one of them;
 //! - a rule whose owner is not the one configured for this advisor. Rule ids
@@ -57,6 +67,14 @@ pub const MAX_DEADLINE: Duration = Duration::from_millis(50);
 pub const MAX_ANSWER_BYTES: usize = 4096;
 /// The name of the rule a deny carries when the advisor gave none.
 pub const UNNAMED_DENY: &str = "unnamed-deny";
+/// The largest decision-input document an adapter sends unless it is
+/// configured otherwise.
+pub const DEFAULT_MAX_INPUT_BYTES: usize = 128 * 1024;
+/// The largest value that limit may be given.
+pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// What the adapter adds to the decision path. See the [module](self).
+const STRICT: &str = "?strict-builtin-errors=true";
 
 const ANSWER_LIMITS: Limits = Limits::new(MAX_ANSWER_BYTES, 4, 32);
 const MAX_PATH_BYTES: usize = 256;
@@ -106,6 +124,13 @@ impl DecisionPath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The request target: the path, and the query that makes OPA report a
+    /// built-in function that failed as an error.
+    #[must_use]
+    pub fn request_target(&self) -> String {
+        format!("{}{STRICT}", self.0)
+    }
 }
 
 /// The request body for a decision-input document: `{"input":<document>}`.
@@ -123,17 +148,28 @@ pub fn request_body(document: &[u8]) -> Vec<u8> {
     body
 }
 
+/// Reads a member that is there. A member that is `null` is not one that is
+/// absent: OPA writes a `null` the policy produced as it is, and a policy
+/// that produced one did not say what it meant.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {
     /// Present when OPA logs decisions. It is not read.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     #[expect(
         dead_code,
         reason = "accepted so that an OPA with decision logs is not refused"
     )]
     decision_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     result: Option<Answer>,
 }
 
@@ -141,15 +177,15 @@ struct Response {
 #[serde(deny_unknown_fields)]
 struct Answer {
     decision: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     rule: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     approvers: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     group: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     rota: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     approver_count: Option<u8>,
 }
 
@@ -207,7 +243,8 @@ pub fn read_answer(body: &[u8], owner: &Namespace) -> Result<AdvisorVerdict, Adv
                 _ => return Err(AdvisorFailure::Malformed),
             };
             let approvers = match (who, group, rota) {
-                ("self", None, None) => Approvers::SelfUser,
+                // Two approvers are two people, and `self` is one.
+                ("self", None, None) if approver_count == ApproverCount::One => Approvers::SelfUser,
                 ("group", Some(group), Some(rota)) => Approvers::Group {
                     group: GroupName::parse(&group).map_err(|_| AdvisorFailure::Malformed)?,
                     rota: GroupName::parse(&rota).map_err(|_| AdvisorFailure::Malformed)?,

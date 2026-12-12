@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -17,6 +19,7 @@ use tatarus_core::{
     ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
     Namespace, ScopeName, SpiffeId, Subject, TaintFlags, TaintView, ToolName, TrustTier,
 };
+use tatarus_engine::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort as _};
 use tatarus_net::PeerCredPolicy;
 use tatarus_policy::{
     CallContext, DecisionInput, PolicyAction, Principal, Tool, VerifiedApprovals,
@@ -74,8 +77,14 @@ pub(crate) enum Script {
     Silence,
     /// Send the head and half the body, then nothing.
     HalfABody(Vec<u8>),
+    /// Send the head and half the body, then close.
+    CutShort(Vec<u8>),
     /// Close the connection without an answer.
     HangUp,
+    /// Answer `200` with this body after a pause.
+    After(Duration, Vec<u8>),
+    /// Write these bytes as they are, and close.
+    Raw(Vec<u8>),
 }
 
 /// One request as the stand-in received it.
@@ -89,6 +98,7 @@ pub(crate) struct FakeOpa {
     pub(crate) socket: PathBuf,
     scripts: Sender<Script>,
     pub(crate) received: Receiver<Received>,
+    connections: Arc<AtomicUsize>,
 }
 
 fn read_request(stream: &mut UnixStream) -> Option<Received> {
@@ -137,11 +147,14 @@ impl FakeOpa {
         let listener = UnixListener::bind(&socket).unwrap();
         let (scripts, next) = channel::<Script>();
         let (seen, received) = channel();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         std::thread::spawn(move || {
             // Connections that must stay open are kept until the test ends.
             let mut held = Vec::new();
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let Ok(script) = next.recv() else { break };
                 let Some(request) = read_request(&mut stream) else {
                     continue;
@@ -159,8 +172,20 @@ impl FakeOpa {
                         stream.write_all(&body[..body.len() / 2]).ok();
                         held.push(stream);
                     }
+                    Script::CutShort(body) => {
+                        stream.write_all(head("200 OK", body.len()).as_bytes()).ok();
+                        stream.write_all(&body[..body.len() / 2]).ok();
+                    }
                     Script::Silence => held.push(stream),
                     Script::HangUp => {}
+                    Script::After(pause, body) => {
+                        std::thread::sleep(pause);
+                        stream.write_all(head("200 OK", body.len()).as_bytes()).ok();
+                        stream.write_all(&body).ok();
+                    }
+                    Script::Raw(bytes) => {
+                        stream.write_all(&bytes).ok();
+                    }
                 }
             }
         });
@@ -169,7 +194,51 @@ impl FakeOpa {
             socket,
             scripts,
             received,
+            connections,
         }
+    }
+
+    /// How many connections the stand-in has accepted.
+    pub(crate) fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Consults `advisor` about `input` with `script` queued for it, and
+    /// returns the answer with the request the stand-in read.
+    ///
+    /// When the answer is a timeout the question is asked again, a few
+    /// times. The tests that use this are about what an answer means, and
+    /// the longest deadline an adapter takes is 50 ms, which a busy machine
+    /// can miss. A test about the deadline itself does not use it.
+    pub(crate) fn ask(
+        &self,
+        advisor: &mut OpaAdvisor,
+        input: &DecisionInput,
+        script: impl Fn() -> Script,
+    ) -> (Result<AdvisorVerdict, AdvisorFailure>, Option<Received>) {
+        let mut last = (Err(AdvisorFailure::Timeout), None);
+        for _ in 0..8 {
+            self.next(script());
+            let answer = advisor.consult(input);
+            let request = self.received.recv_timeout(LONG).ok();
+            last = (answer, request);
+            if last.0 != Err(AdvisorFailure::Timeout) {
+                break;
+            }
+        }
+        last
+    }
+
+    /// [`FakeOpa::ask`] about a small refund, with a `200` and `body`.
+    pub(crate) fn answer_to(
+        &self,
+        advisor: &mut OpaAdvisor,
+        body: &str,
+    ) -> Result<AdvisorVerdict, AdvisorFailure> {
+        self.ask(advisor, &refund(1), || {
+            Script::Answer("200 OK", body.as_bytes().to_vec())
+        })
+        .0
     }
 
     pub(crate) fn next(&self, script: Script) {

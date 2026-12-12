@@ -15,8 +15,8 @@
 //!
 //! [`contract`] fixes both directions.
 //!
-//! The Engine sends `POST <decision path>` with the body
-//! `{"input":<document>}`. The document is
+//! The Engine sends `POST <decision path>?strict-builtin-errors=true` with
+//! the body `{"input":<document>}`. The document is
 //! [`DecisionInput::canonical_document`](tatarus_policy::DecisionInput::canonical_document):
 //! the bytes whose SHA-256 is the permit's input digest, in the layout
 //! `tatarus-policy/decision-input/1`. The advisor is sent what the Engine
@@ -32,7 +32,8 @@
 //! | No answer inside the deadline | `Timeout` | `503` |
 //! | No socket, nothing listening, or a listener that runs as another account | `Unavailable` | `503` |
 //! | OPA says it is overloaded or not ready (`429`, `502`, `503`, `504`) | `Unavailable` | `503` |
-//! | An answer that cannot be used: any other status, a body that is not the contract's, an undefined decision | `Malformed` | deny, `policy_error` |
+//! | An answer that cannot be used: any other status (a policy that failed to evaluate is `500`), bytes that are not HTTP, a body that is not the contract's, an undefined decision | `Malformed` | deny, `policy_error` |
+//! | A decision input whose document is over the configured limit, or that has no canonical form | `Malformed`, and nothing is sent | deny, `policy_error` |
 //!
 //! Nothing here turns a failure into "no objection". An OPA that is asked for
 //! a rule it does not define answers `200` with no result, and that is an
@@ -52,6 +53,6 @@ pub mod contract;
 
 pub use advisor::{OpaAdvisor, OpaAdvisorError, OpaConfig};
 pub use contract::{
-    DEFAULT_DEADLINE, DecisionPath, InvalidDecisionPath, MAX_ANSWER_BYTES, MAX_DEADLINE,
-    UNNAMED_DENY, read_answer, request_body,
+    DEFAULT_DEADLINE, DEFAULT_MAX_INPUT_BYTES, DecisionPath, InvalidDecisionPath, MAX_ANSWER_BYTES,
+    MAX_DEADLINE, MAX_INPUT_BYTES, UNNAMED_DENY, read_answer, request_body,
 };

@@ -39,7 +39,14 @@ impl Opa {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("opa.sock");
         let child = Command::new(binary)
-            .args(["run", "--server", "--log-level", "error", "--addr"])
+            .args([
+                "run",
+                "--server",
+                "--disable-telemetry",
+                "--log-level",
+                "error",
+                "--addr",
+            ])
             .arg(format!("unix://{}", socket.display()))
             .arg(policy)
             .stdin(Stdio::null())
@@ -203,4 +210,52 @@ fn a_real_opa_whose_policy_fails_to_evaluate_denies() {
     let mut advisor = opa.advisor("/v1/data/tatarus/advisor/decision");
     warm(&mut advisor);
     assert_eq!(advisor.consult(&refund(1)), Err(AdvisorFailure::Malformed));
+}
+
+#[test]
+#[ignore = "needs an OPA binary: set TATARUS_OPA_BIN"]
+fn a_real_opa_whose_deny_rule_hits_a_builtin_error_denies_and_does_not_fall_through_to_allow() {
+    // The shape the how-to prescribes: a deny, and `allow` at the end of the
+    // chain. The deny's condition calls a built-in function that fails on
+    // this input. Left to its default, OPA treats that as "undefined", the
+    // deny does not match, and the answer is `allow`. The adapter asks with
+    // `strict-builtin-errors`, OPA answers 500, and the call is denied.
+    let dir = TempDir::new().unwrap();
+    let policy = dir.path().join("builtin.rego");
+    std::fs::write(
+        &policy,
+        "package tatarus.advisor\n\n\
+         decision := {\"decision\": \"deny\", \"rule\": \"opa::after-cutoff\"} if {\n\
+         \ttime.parse_rfc3339_ns(input.context.input.note) > 0\n\
+         } else := {\"decision\": \"allow\"}\n",
+    )
+    .unwrap();
+    let opa = Opa::start(&policy);
+    let mut advisor = opa.advisor("/v1/data/tatarus/advisor/decision");
+
+    // A note that is a time: the deny matches.
+    let mut dated = refund(1);
+    dated.context.input = serde_json::json!({ "note": "2026-01-01T00:00:00Z" });
+    for _ in 0..20 {
+        if advisor.consult(&dated) != Err(AdvisorFailure::Timeout) {
+            break;
+        }
+    }
+    assert_eq!(
+        advisor.consult(&dated),
+        Ok(AdvisorVerdict::RestrictDeny {
+            rule_id: RuleId::parse("opa::after-cutoff").unwrap()
+        })
+    );
+    // A note that is not: the built-in fails, and the call is denied. It is
+    // never "no objection".
+    let mut undated = refund(1);
+    undated.context.input = serde_json::json!({ "note": "tomorrow" });
+    assert_eq!(advisor.consult(&undated), Err(AdvisorFailure::Malformed));
+    // No note at all is not an error in Rego. The condition is false and
+    // the chain ends in `allow`: a policy must say what a missing member
+    // means, and this one does not.
+    let mut silent = refund(1);
+    silent.context.input = serde_json::json!({ "amount_cents": 1 });
+    assert_eq!(advisor.consult(&silent), Ok(AdvisorVerdict::NoObjection));
 }

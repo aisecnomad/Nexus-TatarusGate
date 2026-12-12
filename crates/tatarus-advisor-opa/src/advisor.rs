@@ -7,10 +7,18 @@
 //! started a runtime of its own there would panic. The adapter therefore
 //! owns one worker thread with a small runtime of its own. A consultation
 //! hands the worker a request and waits for the answer, for at most the
-//! deadline. The wait is the only thing the calling thread does, so however
-//! the advisor or the socket behaves, the call returns by the deadline.
+//! deadline. However the advisor or the socket behaves, the wait ends at the
+//! deadline.
 //!
-//! The calling thread is blocked for that long. With the deadline of an
+//! The deadline is the advisor's: it starts when the request is ready to be
+//! sent. Writing the decision input as a document comes before it and is the
+//! Engine's own work, in proportion to the size of the call's arguments. An
+//! input whose document is over the configured limit is not sent at all and
+//! the call is denied, because an advisor that cannot read the arguments in
+//! its deadline would otherwise turn every such call into an outage that a
+//! retry cannot end.
+//!
+//! The calling thread is blocked for the wait. With the deadline of an
 //! advisor on the same host that is at most five milliseconds on the routes
 //! that consult it.
 
@@ -29,7 +37,8 @@ use tatarus_policy::DecisionInput;
 use tokio::time::Instant;
 
 use crate::contract::{
-    DEFAULT_DEADLINE, DecisionPath, MAX_ANSWER_BYTES, MAX_DEADLINE, read_answer, request_body,
+    DEFAULT_DEADLINE, DEFAULT_MAX_INPUT_BYTES, DecisionPath, MAX_ANSWER_BYTES, MAX_DEADLINE,
+    MAX_INPUT_BYTES, read_answer, request_body,
 };
 
 /// Where the advisor is and what is expected of it.
@@ -43,10 +52,14 @@ pub struct OpaConfig {
     /// The path of the rule that holds the decision.
     pub decision_path: DecisionPath,
     /// The owner every rule the advisor names must have, for example `opa`.
-    /// No Cedar policy of the floor or of a team should use it.
+    /// It cannot be the platform's own. No Cedar policy of a team should use
+    /// it either, and nothing here can check that.
     pub rule_owner: Namespace,
-    /// How long one consultation may take, from 1 ms to [`MAX_DEADLINE`].
+    /// How long the advisor has to answer, from 1 ms to [`MAX_DEADLINE`].
     pub deadline: Duration,
+    /// The largest decision-input document that is sent, in bytes, up to
+    /// [`MAX_INPUT_BYTES`]. A call with a larger one is denied unasked.
+    pub max_input_bytes: usize,
 }
 
 impl OpaConfig {
@@ -65,6 +78,7 @@ impl OpaConfig {
             decision_path,
             rule_owner,
             deadline: DEFAULT_DEADLINE,
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
         }
     }
 }
@@ -75,6 +89,14 @@ pub enum OpaAdvisorError {
     /// The deadline is under a millisecond or over [`MAX_DEADLINE`].
     #[error("the advisor deadline must be between 1 ms and 50 ms")]
     Deadline,
+    /// The rule owner is the platform's. An advisor that could name the
+    /// floor's rules could open a hold that an approval given for the floor
+    /// satisfies.
+    #[error("the advisor's rule owner is reserved for the platform")]
+    ReservedOwner,
+    /// The input limit is zero or over [`MAX_INPUT_BYTES`].
+    #[error("the advisor's input limit must be between 1 byte and 4 MiB")]
+    InputLimit,
     /// The worker thread or its runtime could not be started.
     #[error("the advisor's worker could not be started")]
     Worker(#[source] std::io::Error),
@@ -93,6 +115,7 @@ struct Job {
 pub struct OpaAdvisor {
     jobs: SyncSender<Job>,
     deadline: Duration,
+    max_input_bytes: usize,
 }
 
 impl std::fmt::Debug for Job {
@@ -116,22 +139,38 @@ impl OpaAdvisor {
         if config.deadline < Duration::from_millis(1) || config.deadline > MAX_DEADLINE {
             return Err(OpaAdvisorError::Deadline);
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(OpaAdvisorError::Worker)?;
+        if config.rule_owner.is_reserved() {
+            return Err(OpaAdvisorError::ReservedOwner);
+        }
+        if config.max_input_bytes == 0 || config.max_input_bytes > MAX_INPUT_BYTES {
+            return Err(OpaAdvisorError::InputLimit);
+        }
         // One request may wait while the worker finishes the one before it.
         let (jobs, queue) = mpsc::sync_channel::<Job>(1);
-        let deadline = config.deadline;
+        let (started, ready) = mpsc::sync_channel::<std::io::Result<()>>(1);
         let worker = Worker {
             client: UdsClient::new(config.socket, config.server),
-            decision_path: config.decision_path,
+            target: config.decision_path.request_target(),
             rule_owner: config.rule_owner,
         };
         std::thread::Builder::new()
             .name("tatarus-opa-advisor".to_owned())
             .spawn(move || {
+                // The runtime is made and dropped on this thread. Dropped on
+                // the caller's, inside a runtime of the caller's, it would
+                // panic.
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        drop(started.try_send(Err(error)));
+                        return;
+                    }
+                };
+                drop(started.try_send(Ok(())));
                 // Ends when the adapter, which holds the only sender, is dropped.
                 for job in queue {
                     let answer = runtime.block_on(worker.ask(job.body, job.deadline));
@@ -141,7 +180,20 @@ impl OpaAdvisor {
                 }
             })
             .map_err(OpaAdvisorError::Worker)?;
-        Ok(Self { jobs, deadline })
+        match ready.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(OpaAdvisorError::Worker(error)),
+            Err(_) => {
+                return Err(OpaAdvisorError::Worker(std::io::Error::other(
+                    "the worker ended before it started",
+                )));
+            }
+        }
+        Ok(Self {
+            jobs,
+            deadline: config.deadline,
+            max_input_bytes: config.max_input_bytes,
+        })
     }
 
     /// The deadline of one consultation.
@@ -160,6 +212,11 @@ fn failure_of(error: &ClientError) -> AdvisorFailure {
         // The request is one this adapter built. If the client will not send
         // it, the fault is here, and the call is denied.
         ClientError::InvalidRequest(_) => AdvisorFailure::Malformed,
+        // Bytes arrived and are not an HTTP response: an answer that cannot
+        // be used, like a body that is not the contract's.
+        ClientError::AfterSend(AfterSendError::Transport(error)) if error.is_parse() => {
+            AdvisorFailure::Malformed
+        }
         // A listener that is not the advisor is an advisor that is not there.
         // The rest are a connection that could not be made, or one that ended
         // before an answer.
@@ -174,7 +231,7 @@ fn failure_of(error: &ClientError) -> AdvisorFailure {
 
 struct Worker {
     client: UdsClient,
-    decision_path: DecisionPath,
+    target: String,
     rule_owner: Namespace,
 }
 
@@ -185,7 +242,7 @@ impl Worker {
         }
         let request = Request::builder()
             .method(Method::POST)
-            .uri(self.decision_path.as_str())
+            .uri(self.target.as_str())
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(Full::new(body))
             .map_err(|_| AdvisorFailure::Malformed)?;
@@ -215,6 +272,10 @@ impl Worker {
                 .map_err(|error| match error {
                     BodyError::DeadlineExceeded => AdvisorFailure::Timeout,
                     BodyError::TooLarge { .. } => AdvisorFailure::Malformed,
+                    // A body that is not HTTP framing is an answer that
+                    // cannot be used. One that stops before its announced
+                    // end is an advisor that went away while answering.
+                    BodyError::Read(error) if error.is_parse() => AdvisorFailure::Malformed,
                     BodyError::Read(_) => AdvisorFailure::Unavailable,
                 })?;
         read_answer(&body, &self.rule_owner)
@@ -223,19 +284,26 @@ impl Worker {
 
 impl PolicyAdvisorPort for OpaAdvisor {
     fn consult(&mut self, input: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure> {
-        let deadline = Instant::now()
-            .checked_add(self.deadline)
-            .ok_or(AdvisorFailure::Unavailable)?;
         // An input with no canonical form is one that Cedar denies, so the
         // Engine does not ask about it. If it is asked, nothing is sent and
         // the call is denied: there is no document that says what was asked.
         let document = input
             .canonical_document()
             .ok_or(AdvisorFailure::Malformed)?;
+        // Too large to ask about is not an outage: the same call would be
+        // too large again. It is denied.
+        if document.len() > self.max_input_bytes {
+            return Err(AdvisorFailure::Malformed);
+        }
+        let body = Bytes::from(request_body(&document));
+        // The advisor's time starts now that there is something to send.
+        let deadline = Instant::now()
+            .checked_add(self.deadline)
+            .ok_or(AdvisorFailure::Unavailable)?;
         let (reply, answer) = mpsc::sync_channel(1);
         self.jobs
             .try_send(Job {
-                body: Bytes::from(request_body(&document)),
+                body,
                 deadline,
                 reply,
             })

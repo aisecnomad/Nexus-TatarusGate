@@ -11,17 +11,20 @@ use std::time::{Duration, Instant};
 
 use common::{FakeOpa, LONG, PATH, Script, advisor_at, me, owner, refund};
 use tatarus_advisor_opa::{
-    DEFAULT_DEADLINE, DecisionPath, MAX_ANSWER_BYTES, MAX_DEADLINE, OpaAdvisor, OpaAdvisorError,
-    OpaConfig, read_answer, request_body,
+    DEFAULT_DEADLINE, DEFAULT_MAX_INPUT_BYTES, DecisionPath, MAX_ANSWER_BYTES, MAX_DEADLINE,
+    MAX_INPUT_BYTES, OpaAdvisor, OpaAdvisorError, OpaConfig, read_answer, request_body,
 };
-use tatarus_core::{GroupName, RuleId};
+use tatarus_core::{GroupName, Namespace, RuleId};
 use tatarus_engine::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
 use tatarus_net::PeerCredPolicy;
 use tatarus_policy::{ApproverCount, Approvers};
 
-/// A deadline that a loaded test machine keeps, used where the test is not
-/// about the deadline.
+/// The longest deadline there is, used where the test is not about the
+/// deadline. A busy machine can still miss it, so those tests ask through
+/// [`FakeOpa::ask`], which asks again after a timeout.
 const ROOMY: Duration = MAX_DEADLINE;
+
+const ALLOW: &str = r#"{"result":{"decision":"allow"}}"#;
 
 fn rule(id: &str) -> RuleId {
     RuleId::parse(id).unwrap()
@@ -34,12 +37,18 @@ fn the_advisor_is_sent_the_document_the_permit_digest_covers() {
     let opa = FakeOpa::start();
     let mut advisor = opa.advisor(ROOMY);
     let input = refund(12_500);
-    opa.answer(r#"{"result":{"decision":"allow"}}"#);
-    assert_eq!(advisor.consult(&input), Ok(AdvisorVerdict::NoObjection));
+    let (answer, sent) = opa.ask(&mut advisor, &input, || {
+        Script::Answer("200 OK", ALLOW.as_bytes().to_vec())
+    });
+    assert_eq!(answer, Ok(AdvisorVerdict::NoObjection));
 
-    let sent = opa.received.recv().unwrap();
+    let sent = sent.unwrap();
+    // The path that was configured, and the query that makes OPA report a
+    // built-in function that failed as an error and not as "undefined".
     assert!(
-        sent.head.starts_with(&format!("POST {PATH} HTTP/1.1\r\n")),
+        sent.head.starts_with(&format!(
+            "POST {PATH}?strict-builtin-errors=true HTTP/1.1\r\n"
+        )),
         "{}",
         sent.head
     );
@@ -74,7 +83,74 @@ fn an_input_with_no_canonical_form_is_denied_and_nothing_is_sent() {
     let mut input = refund(1);
     input.context.input = serde_json::json!({ "amount": 1.5 });
     assert_eq!(advisor.consult(&input), Err(AdvisorFailure::Malformed));
-    assert!(opa.received.try_recv().is_err());
+    // The stand-in counts a connection when it accepts one, before it reads
+    // anything, so this is "no connection was made" and not "no script was
+    // queued".
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(opa.connections(), 0);
+
+    // The stand-in is there and would have answered.
+    assert_eq!(
+        opa.answer_to(&mut advisor, ALLOW),
+        Ok(AdvisorVerdict::NoObjection)
+    );
+    assert!(opa.connections() >= 1);
+}
+
+#[test]
+fn an_input_over_the_limit_is_denied_unasked_and_one_under_it_is_asked() {
+    let opa = FakeOpa::start();
+    let mut advisor = opa.advisor(ROOMY);
+    let sized = |bytes: usize| {
+        let mut input = refund(1);
+        input.context.input = serde_json::json!({ "note": "n".repeat(bytes) });
+        input
+    };
+
+    // Over the limit: the same call would be over it again, so this is a
+    // deny and not an outage, and the advisor is not asked.
+    let over = sized(DEFAULT_MAX_INPUT_BYTES);
+    assert!(over.canonical_document().unwrap().len() > DEFAULT_MAX_INPUT_BYTES);
+    assert_eq!(advisor.consult(&over), Err(AdvisorFailure::Malformed));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(opa.connections(), 0);
+
+    // Just under it: asked, whole. Writing a document of this size takes
+    // time of its own, and that time is not the advisor's.
+    let under = sized(DEFAULT_MAX_INPUT_BYTES.saturating_sub(2048));
+    let document = under.canonical_document().unwrap();
+    assert!(document.len() <= DEFAULT_MAX_INPUT_BYTES);
+    let (answer, sent) = opa.ask(&mut advisor, &under, || {
+        Script::Answer("200 OK", ALLOW.as_bytes().to_vec())
+    });
+    assert_eq!(answer, Ok(AdvisorVerdict::NoObjection));
+    assert_eq!(sent.unwrap().body, request_body(&document));
+
+    // The limit is configuration, inside a fixed range.
+    let config = |max_input_bytes| OpaConfig {
+        max_input_bytes,
+        ..OpaConfig::local(
+            &opa.socket,
+            me(),
+            DecisionPath::parse(PATH).unwrap(),
+            owner(),
+        )
+    };
+    for bad in [0, MAX_INPUT_BYTES.saturating_add(1), usize::MAX] {
+        assert!(
+            matches!(
+                OpaAdvisor::start(config(bad)),
+                Err(OpaAdvisorError::InputLimit)
+            ),
+            "{bad}"
+        );
+    }
+    let mut small = OpaAdvisor::start(OpaConfig {
+        deadline: ROOMY,
+        ..config(64)
+    })
+    .unwrap();
+    assert_eq!(small.consult(&refund(1)), Err(AdvisorFailure::Malformed));
 }
 
 // ---- What each answer becomes --------------------------------------------------
@@ -83,10 +159,7 @@ fn an_input_with_no_canonical_form_is_denied_and_nothing_is_sent() {
 fn a_deny_and_a_hold_keep_what_the_advisor_named() {
     let opa = FakeOpa::start();
     let mut advisor = opa.advisor(ROOMY);
-    let mut ask = |body: &str| {
-        opa.answer(body);
-        advisor.consult(&refund(1))
-    };
+    let mut ask = |body: &str| opa.answer_to(&mut advisor, body);
     assert_eq!(
         ask(r#"{"result":{"decision":"deny","rule":"opa::no-refunds-at-night"}}"#),
         Ok(AdvisorVerdict::RestrictDeny {
@@ -183,6 +256,15 @@ const UNUSABLE: &[&str] = &[
     r#"{"result":{"decision":"require_approval","rule":"opa::x","approvers":"group","approver_count":1}}"#,
     r#"{"result":{"decision":"require_approval","rule":"opa::x","approvers":"group","group":"finance-approvers","approver_count":1}}"#,
     r#"{"result":{"decision":"require_approval","rule":"opa::x","approvers":"self","group":"finance-approvers","rota":"finance-oncall","approver_count":1}}"#,
+    // Two approvers of `self`: two people, and `self` is one.
+    r#"{"result":{"decision":"require_approval","rule":"opa::x","approvers":"self","approver_count":2}}"#,
+    // A member that is `null` is not a member that is absent. OPA writes a
+    // `null` the policy produced as it is.
+    r#"{"result":{"decision":"allow","rule":null}}"#,
+    r#"{"result":{"decision":"allow","approvers":null,"group":null,"rota":null,"approver_count":null}}"#,
+    r#"{"decision_id":null,"result":{"decision":"allow"}}"#,
+    r#"{"result":{"decision":"deny","rule":null}}"#,
+    r#"{"result":{"decision":null}}"#,
     // A rule that is not the advisor's to name: the floor's, a team's, or
     // not a rule id at all.
     r#"{"result":{"decision":"deny","rule":"platform::no-payments"}}"#,
@@ -208,10 +290,14 @@ fn an_answer_that_is_not_one_of_the_three_denies_and_is_never_no_objection() {
     // And through the socket, for a few of them.
     let opa = FakeOpa::start();
     let mut advisor = opa.advisor(ROOMY);
-    for body in ["{}", r#"{"result":{"decision":"permit"}}"#, "not json"] {
-        opa.answer(body);
+    for body in [
+        "{}",
+        r#"{"result":{"decision":"permit"}}"#,
+        "not json",
+        r#"{"result":{"decision":"allow","rule":null}}"#,
+    ] {
         assert_eq!(
-            advisor.consult(&refund(1)),
+            opa.answer_to(&mut advisor, body),
             Err(AdvisorFailure::Malformed),
             "{body}"
         );
@@ -219,7 +305,34 @@ fn an_answer_that_is_not_one_of_the_three_denies_and_is_never_no_objection() {
 }
 
 #[test]
-fn an_answer_too_large_or_too_deep_to_be_a_decision_denies() {
+fn bytes_that_are_not_an_http_answer_deny_and_an_answer_cut_short_is_an_outage() {
+    let opa = FakeOpa::start();
+    let mut advisor = opa.advisor(ROOMY);
+    // Something answered, and not in HTTP: an answer that cannot be used.
+    for bytes in [
+        &b"allow\n"[..],
+        b"{\"result\":{\"decision\":\"allow\"}}",
+        b"HTTP/1.1 200 OK\r\nthis is not a header\r\n\r\n{\"result\":{\"decision\":\"allow\"}}",
+        b"HTTP/9.9 200 OK\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let (answer, _) = opa.ask(&mut advisor, &refund(1), || Script::Raw(bytes.to_vec()));
+        assert_eq!(
+            answer,
+            Err(AdvisorFailure::Malformed),
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    // An answer that stops before the end it announced is an advisor that
+    // went away while answering: an outage, and never the half that came.
+    let (answer, _) = opa.ask(&mut advisor, &refund(1), || {
+        Script::CutShort(ALLOW.as_bytes().to_vec())
+    });
+    assert_eq!(answer, Err(AdvisorFailure::Unavailable));
+}
+
+#[test]
+fn an_answer_too_large_to_be_a_decision_denies() {
     let padded = format!(
         r#"{{"decision_id":"{}","result":{{"decision":"allow"}}}}"#,
         "a".repeat(MAX_ANSWER_BYTES)
@@ -228,19 +341,21 @@ fn an_answer_too_large_or_too_deep_to_be_a_decision_denies() {
         read_answer(padded.as_bytes(), &owner()),
         Err(AdvisorFailure::Malformed)
     );
-    let deep = format!(
-        r#"{{"result":{{"decision":"allow","rule":{}1{}}}}}"#,
-        "[".repeat(40),
-        "]".repeat(40)
+    // The same answer at a size that fits is read: it was the size.
+    let fits = format!(
+        r#"{{"decision_id":"{}","result":{{"decision":"allow"}}}}"#,
+        "a".repeat(MAX_ANSWER_BYTES / 2)
     );
     assert_eq!(
-        read_answer(deep.as_bytes(), &owner()),
-        Err(AdvisorFailure::Malformed)
+        read_answer(fits.as_bytes(), &owner()),
+        Ok(AdvisorVerdict::NoObjection)
     );
     let opa = FakeOpa::start();
     let mut advisor = opa.advisor(ROOMY);
-    opa.next(Script::Answer("200 OK", padded.into_bytes()));
-    assert_eq!(advisor.consult(&refund(1)), Err(AdvisorFailure::Malformed));
+    assert_eq!(
+        opa.answer_to(&mut advisor, &padded),
+        Err(AdvisorFailure::Malformed)
+    );
 }
 
 #[test]
@@ -257,12 +372,10 @@ fn a_status_other_than_200_is_never_an_answer() {
         "204 No Content",
         "301 Moved Permanently",
     ] {
-        opa.next(Script::Answer(status, allow.clone()));
-        assert_eq!(
-            advisor.consult(&refund(1)),
-            Err(AdvisorFailure::Malformed),
-            "{status}"
-        );
+        let (answer, _) = opa.ask(&mut advisor, &refund(1), || {
+            Script::Answer(status, allow.clone())
+        });
+        assert_eq!(answer, Err(AdvisorFailure::Malformed), "{status}");
     }
     // The advisor says it cannot answer now: an outage.
     for status in [
@@ -271,12 +384,10 @@ fn a_status_other_than_200_is_never_an_answer() {
         "503 Service Unavailable",
         "504 Gateway Timeout",
     ] {
-        opa.next(Script::Answer(status, allow.clone()));
-        assert_eq!(
-            advisor.consult(&refund(1)),
-            Err(AdvisorFailure::Unavailable),
-            "{status}"
-        );
+        let (answer, _) = opa.ask(&mut advisor, &refund(1), || {
+            Script::Answer(status, allow.clone())
+        });
+        assert_eq!(answer, Err(AdvisorFailure::Unavailable), "{status}");
     }
 }
 
@@ -300,22 +411,47 @@ fn an_advisor_that_does_not_answer_is_a_timeout_at_the_deadline() {
     }
     // The worker is not left behind on the silent connection: the next
     // consultation is answered.
-    opa.answer(r#"{"result":{"decision":"deny"}}"#);
     assert!(matches!(
-        advisor.consult(&refund(1)),
+        opa.answer_to(&mut advisor, r#"{"result":{"decision":"deny"}}"#),
         Ok(AdvisorVerdict::RestrictDeny { .. })
     ));
+}
+
+#[test]
+fn an_answer_inside_the_deadline_is_used_and_one_after_it_is_never_used() {
+    let opa = FakeOpa::start();
+    let mut advisor = opa.advisor(MAX_DEADLINE);
+    let allow = || ALLOW.as_bytes().to_vec();
+
+    // Well inside the deadline: used.
+    let (answer, _) = opa.ask(&mut advisor, &refund(1), || {
+        Script::After(Duration::from_millis(5), allow())
+    });
+    assert_eq!(answer, Ok(AdvisorVerdict::NoObjection));
+
+    // After it: a timeout, every time. The answer is an `allow`, and it is
+    // late, so it is nobody's answer: not this call's, and not the next
+    // call's, which gets the deny that was meant for it.
+    for _ in 0..10 {
+        opa.next(Script::After(
+            MAX_DEADLINE.saturating_add(Duration::from_millis(15)),
+            allow(),
+        ));
+        assert_eq!(advisor.consult(&refund(1)), Err(AdvisorFailure::Timeout));
+        let next = opa.answer_to(&mut advisor, r#"{"result":{"decision":"deny"}}"#);
+        assert!(
+            matches!(next, Ok(AdvisorVerdict::RestrictDeny { .. })),
+            "{next:?}"
+        );
+    }
 }
 
 #[test]
 fn a_connection_that_ends_without_an_answer_is_an_outage() {
     let opa = FakeOpa::start();
     let mut advisor = opa.advisor(ROOMY);
-    opa.next(Script::HangUp);
-    assert_eq!(
-        advisor.consult(&refund(1)),
-        Err(AdvisorFailure::Unavailable)
-    );
+    let (answer, _) = opa.ask(&mut advisor, &refund(1), || Script::HangUp);
+    assert_eq!(answer, Err(AdvisorFailure::Unavailable));
 }
 
 #[test]
@@ -350,6 +486,45 @@ fn a_deadline_outside_the_allowed_range_is_refused_at_start() {
         Duration::from_millis(5)
     );
     OpaAdvisor::start(config(MAX_DEADLINE)).unwrap();
+}
+
+#[test]
+fn the_platforms_own_rule_owner_is_refused_at_start() {
+    let config = |owner: &str| {
+        OpaConfig::local(
+            "/nonexistent/opa.sock",
+            me(),
+            DecisionPath::parse(PATH).unwrap(),
+            Namespace::parse(owner).unwrap(),
+        )
+    };
+    // An advisor that owned the platform's names could open a hold that an
+    // approval given for a rule of the floor satisfies.
+    assert!(matches!(
+        OpaAdvisor::start(config("platform")),
+        Err(OpaAdvisorError::ReservedOwner)
+    ));
+    OpaAdvisor::start(config("opa")).unwrap();
+}
+
+#[test]
+fn an_adapter_can_be_started_and_dropped_inside_a_runtime() {
+    // The Engine may run on an asynchronous runtime. The adapter's own
+    // runtime lives and ends on its worker thread, so neither starting nor
+    // dropping the adapter there panics.
+    let opa = FakeOpa::start();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut advisor = opa.advisor(ROOMY);
+        assert_eq!(
+            opa.answer_to(&mut advisor, ALLOW),
+            Ok(AdvisorVerdict::NoObjection)
+        );
+        drop(advisor);
+    });
 }
 
 // ---- Who is on the socket ------------------------------------------------------------
