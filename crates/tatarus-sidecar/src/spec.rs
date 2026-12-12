@@ -1,0 +1,399 @@
+//! The configuration file `tatarus-sidecar` reads: one JSON document that
+//! names everything the three subcommands need.
+//!
+//! ```json
+//! {
+//!   "listen_port": 15001,
+//!   "engine_socket": "/run/tatarus/engine.sock",
+//!   "sidecar_identity": "spiffe://example.org/ns/agents/sa/sidecar",
+//!   "exclusive_credentials": true,
+//!   "agent_uid": 20001,
+//!   "sidecar_uid": 20002,
+//!   "engine_uid": 20002,
+//!   "credential_dir": "/var/run/tatarus/credentials",
+//!   "ruleset_path": "/run/tatarus/ruleset.nft",
+//!   "rules": [
+//!     { "domain": "api.example.com", "port": 443 },
+//!     { "domain": "registry.internal.example", "port": 443, "internal": true }
+//!   ],
+//!   "limits": { "max_connections": 256 }
+//! }
+//! ```
+//!
+//! Unknown fields are refused, so a misspelt limit cannot silently leave the
+//! default in force. Domains must be lowercase DNS names, because the proxy
+//! lowercases what the agent sends and compares exactly.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::config::{SIDECAR_DEFAULT_LISTEN_PORT, SidecarConfig, SidecarConfigError};
+use crate::head::{HeadLimits, validate_host};
+use crate::netfilter::EgressRule;
+use crate::proxy::ProxyLimits;
+use crate::ruleset::RulesetSpec;
+
+/// The largest configuration file read.
+pub const MAX_SPEC_BYTES: usize = 1 << 20;
+
+/// Why a configuration file was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum SpecError {
+    /// The file is over [`MAX_SPEC_BYTES`].
+    #[error("the configuration is larger than {MAX_SPEC_BYTES} bytes")]
+    TooLarge,
+    /// The file is not the expected JSON document.
+    #[error("the configuration does not parse: {0}")]
+    Json(#[source] serde_json::Error),
+    /// The core fields do not make a [`SidecarConfig`].
+    #[error("the configuration is invalid: {0}")]
+    Config(#[source] SidecarConfigError),
+    /// The agent and the sidecar are the same user.
+    #[error(
+        "agent_uid and sidecar_uid are both {uid}; the sidecar must run as a user the agent cannot become"
+    )]
+    SameUid {
+        /// The shared uid.
+        uid: u32,
+    },
+    /// A rule's domain is not a lowercase DNS name.
+    #[error("rule {index}: {domain:?} is not a lowercase DNS name")]
+    BadDomain {
+        /// The rule's position in the list.
+        index: usize,
+        /// The domain as written.
+        domain: String,
+    },
+    /// A rule names port zero.
+    #[error("rule {index}: port 0 is not a destination")]
+    ZeroPort {
+        /// The rule's position in the list.
+        index: usize,
+    },
+    /// A limit is zero or otherwise unusable.
+    #[error("limits.{field} must be greater than zero")]
+    ZeroLimit {
+        /// The limit's name.
+        field: &'static str,
+    },
+    /// A path is empty.
+    #[error("{field} must not be empty")]
+    EmptyPath {
+        /// The field's name.
+        field: &'static str,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleEntry {
+    domain: String,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    internal: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LimitsEntry {
+    #[serde(default)]
+    max_connections: Option<usize>,
+    #[serde(default)]
+    connection_lifetime_secs: Option<u64>,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    authority_timeout_ms: Option<u64>,
+    #[serde(default)]
+    connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    shutdown_grace_secs: Option<u64>,
+    #[serde(default)]
+    max_head_bytes: Option<usize>,
+    #[serde(default)]
+    max_body_bytes: Option<u64>,
+    #[serde(default)]
+    head_read_timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecFile {
+    #[serde(default)]
+    listen_port: Option<u16>,
+    engine_socket: String,
+    sidecar_identity: String,
+    exclusive_credentials: bool,
+    agent_uid: u32,
+    sidecar_uid: u32,
+    #[serde(default)]
+    engine_uid: Option<u32>,
+    credential_dir: PathBuf,
+    ruleset_path: PathBuf,
+    #[serde(default)]
+    rules: Vec<RuleEntry>,
+    #[serde(default)]
+    limits: LimitsEntry,
+}
+
+/// A validated configuration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarSpec {
+    config: SidecarConfig,
+    agent_uid: u32,
+    sidecar_uid: u32,
+    engine_uid: u32,
+    credential_dir: PathBuf,
+    ruleset_path: PathBuf,
+    rules: Vec<EgressRule>,
+    limits: ProxyLimits,
+}
+
+impl SidecarSpec {
+    /// Parses and validates a configuration document.
+    ///
+    /// # Errors
+    /// [`SpecError`] naming the first problem.
+    pub fn parse(bytes: &[u8]) -> Result<Self, SpecError> {
+        if bytes.len() > MAX_SPEC_BYTES {
+            return Err(SpecError::TooLarge);
+        }
+        let file: SpecFile = serde_json::from_slice(bytes).map_err(SpecError::Json)?;
+        let config = SidecarConfig::new(
+            file.listen_port.unwrap_or(SIDECAR_DEFAULT_LISTEN_PORT),
+            file.engine_socket,
+            file.sidecar_identity,
+            file.exclusive_credentials,
+        )
+        .map_err(SpecError::Config)?;
+        if file.agent_uid == file.sidecar_uid {
+            return Err(SpecError::SameUid {
+                uid: file.agent_uid,
+            });
+        }
+        if file.credential_dir.as_os_str().is_empty() {
+            return Err(SpecError::EmptyPath {
+                field: "credential_dir",
+            });
+        }
+        if file.ruleset_path.as_os_str().is_empty() {
+            return Err(SpecError::EmptyPath {
+                field: "ruleset_path",
+            });
+        }
+        let mut rules = Vec::with_capacity(file.rules.len());
+        for (index, entry) in file.rules.into_iter().enumerate() {
+            let valid = validate_host(&entry.domain).ok();
+            if valid.as_deref() != Some(entry.domain.as_str()) {
+                return Err(SpecError::BadDomain {
+                    index,
+                    domain: entry.domain,
+                });
+            }
+            if entry.port == Some(0) {
+                return Err(SpecError::ZeroPort { index });
+            }
+            rules.push(EgressRule::new(entry.domain, entry.port).with_internal(entry.internal));
+        }
+        let limits = limits_from(&file.limits)?;
+        Ok(Self {
+            config,
+            agent_uid: file.agent_uid,
+            sidecar_uid: file.sidecar_uid,
+            engine_uid: file.engine_uid.unwrap_or(file.sidecar_uid),
+            credential_dir: file.credential_dir,
+            ruleset_path: file.ruleset_path,
+            rules,
+            limits,
+        })
+    }
+
+    /// The core configuration.
+    #[must_use]
+    pub fn config(&self) -> &SidecarConfig {
+        &self.config
+    }
+
+    /// The user the agent runs as.
+    #[must_use]
+    pub fn agent_uid(&self) -> u32 {
+        self.agent_uid
+    }
+
+    /// The user the sidecar runs as.
+    #[must_use]
+    pub fn sidecar_uid(&self) -> u32 {
+        self.sidecar_uid
+    }
+
+    /// The user the Engine's socket must be served by.
+    #[must_use]
+    pub fn engine_uid(&self) -> u32 {
+        self.engine_uid
+    }
+
+    /// The directory the sidecar's credentials live in.
+    #[must_use]
+    pub fn credential_dir(&self) -> &Path {
+        &self.credential_dir
+    }
+
+    /// The ruleset file the init container applied.
+    #[must_use]
+    pub fn ruleset_path(&self) -> &Path {
+        &self.ruleset_path
+    }
+
+    /// The egress allowlist.
+    #[must_use]
+    pub fn rules(&self) -> &[EgressRule] {
+        &self.rules
+    }
+
+    /// The proxy limits.
+    #[must_use]
+    pub fn limits(&self) -> &ProxyLimits {
+        &self.limits
+    }
+
+    /// What the ruleset is rendered from.
+    #[must_use]
+    pub fn ruleset_spec(&self) -> RulesetSpec<'_> {
+        RulesetSpec {
+            agent_uid: self.agent_uid,
+            sidecar_uid: self.sidecar_uid,
+            listen_port: self.config.listen_port(),
+            rules: &self.rules,
+        }
+    }
+}
+
+fn limits_from(entry: &LimitsEntry) -> Result<ProxyLimits, SpecError> {
+    let mut limits = ProxyLimits::default();
+    let mut head = HeadLimits::default();
+    fn positive<T: PartialEq + Default>(
+        value: Option<T>,
+        field: &'static str,
+    ) -> Result<Option<T>, SpecError> {
+        match value {
+            Some(value) if value == T::default() => Err(SpecError::ZeroLimit { field }),
+            other => Ok(other),
+        }
+    }
+    if let Some(value) = positive(entry.max_connections, "max_connections")? {
+        limits.max_connections = value;
+    }
+    if let Some(value) = positive(entry.connection_lifetime_secs, "connection_lifetime_secs")? {
+        limits.connection_lifetime = Duration::from_secs(value);
+    }
+    if let Some(value) = positive(entry.idle_timeout_secs, "idle_timeout_secs")? {
+        limits.idle_timeout = Duration::from_secs(value);
+    }
+    if let Some(value) = positive(entry.authority_timeout_ms, "authority_timeout_ms")? {
+        limits.authority_timeout = Duration::from_millis(value);
+    }
+    if let Some(value) = positive(entry.connect_timeout_ms, "connect_timeout_ms")? {
+        limits.connect_timeout = Duration::from_millis(value);
+    }
+    if let Some(value) = positive(entry.shutdown_grace_secs, "shutdown_grace_secs")? {
+        limits.shutdown_grace = Duration::from_secs(value);
+    }
+    if let Some(value) = positive(entry.max_head_bytes, "max_head_bytes")? {
+        head.max_head_bytes = value;
+        head.max_request_line_bytes = head.max_request_line_bytes.min(value);
+    }
+    if let Some(value) = positive(entry.max_body_bytes, "max_body_bytes")? {
+        head.max_body_bytes = value;
+    }
+    if let Some(value) = positive(entry.head_read_timeout_secs, "head_read_timeout_secs")? {
+        head.read_timeout = Duration::from_secs(value);
+    }
+    limits.head = head;
+    Ok(limits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"{
+        "engine_socket": "/run/tatarus/engine.sock",
+        "sidecar_identity": "spiffe://example.org/ns/a/sa/sidecar",
+        "exclusive_credentials": true,
+        "agent_uid": 20001,
+        "sidecar_uid": 20002,
+        "credential_dir": "/var/run/tatarus/credentials",
+        "ruleset_path": "/run/tatarus/ruleset.nft",
+        "rules": [{"domain": "api.example.com", "port": 443}]
+    }"#;
+
+    #[test]
+    fn minimal_parses_with_defaults() {
+        let spec = SidecarSpec::parse(MINIMAL.as_bytes()).unwrap();
+        assert_eq!(spec.config().listen_port(), SIDECAR_DEFAULT_LISTEN_PORT);
+        assert_eq!(spec.engine_uid(), 20_002);
+        assert_eq!(spec.limits(), &ProxyLimits::default());
+        assert_eq!(spec.rules().len(), 1);
+        assert!(!spec.rules()[0].internal());
+        assert_eq!(spec.ruleset_spec().listen_port, SIDECAR_DEFAULT_LISTEN_PORT);
+    }
+
+    #[test]
+    fn refusals() {
+        let same_uid = MINIMAL.replace("20002", "20001");
+        assert!(matches!(
+            SidecarSpec::parse(same_uid.as_bytes()),
+            Err(SpecError::SameUid { uid: 20_001 })
+        ));
+        let upper = MINIMAL.replace("api.example.com", "API.example.com");
+        assert!(matches!(
+            SidecarSpec::parse(upper.as_bytes()),
+            Err(SpecError::BadDomain { index: 0, .. })
+        ));
+        let literal = MINIMAL.replace("api.example.com", "10.0.0.1");
+        assert!(matches!(
+            SidecarSpec::parse(literal.as_bytes()),
+            Err(SpecError::BadDomain { index: 0, .. })
+        ));
+        let zero = MINIMAL.replace("\"port\": 443", "\"port\": 0");
+        assert!(matches!(
+            SidecarSpec::parse(zero.as_bytes()),
+            Err(SpecError::ZeroPort { index: 0 })
+        ));
+        let unknown = MINIMAL.replace("\"rules\"", "\"rulez\": [], \"rules\"");
+        assert!(matches!(
+            SidecarSpec::parse(unknown.as_bytes()),
+            Err(SpecError::Json(_))
+        ));
+        let zero_limit = MINIMAL.replace(
+            "\"rules\"",
+            "\"limits\": {\"max_connections\": 0}, \"rules\"",
+        );
+        assert!(matches!(
+            SidecarSpec::parse(zero_limit.as_bytes()),
+            Err(SpecError::ZeroLimit {
+                field: "max_connections"
+            })
+        ));
+        assert!(matches!(
+            SidecarSpec::parse(&vec![b' '; MAX_SPEC_BYTES + 1]),
+            Err(SpecError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn limits_apply() {
+        let with_limits = MINIMAL.replace(
+            "\"rules\"",
+            "\"limits\": {\"max_connections\": 3, \"authority_timeout_ms\": 250, \"max_head_bytes\": 2048}, \"rules\"",
+        );
+        let spec = SidecarSpec::parse(with_limits.as_bytes()).unwrap();
+        assert_eq!(spec.limits().max_connections, 3);
+        assert_eq!(spec.limits().authority_timeout, Duration::from_millis(250));
+        assert_eq!(spec.limits().head.max_head_bytes, 2048);
+        assert_eq!(spec.limits().head.max_request_line_bytes, 2048);
+    }
+}

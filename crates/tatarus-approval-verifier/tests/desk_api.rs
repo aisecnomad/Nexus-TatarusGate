@@ -1,0 +1,321 @@
+//! The desk behind mutual TLS, and the Verifier reaching it as a remote desk.
+
+#![cfg(test)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use common::{RP_ID, TICKET_ID, TestWorld, Transport, group_hold_wire, loopback, sign_challenge};
+use http::header::CONTENT_TYPE;
+use http::{HeaderValue, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use tatarus_approval::RelyingParty;
+use tatarus_approval_verifier::wire::{AssertionSubmission, Decision};
+use tatarus_approval_verifier::{
+    BoxFuture, DeskApi, DeskError, DeskLimits, LocalDesk, Notice, Notifier, NotifyError,
+    OutcomeKind, RemoteDesk, TicketDesk,
+};
+use tatarus_core::{RuleId, TicketId, TrustDomain};
+use tatarus_crypto::Secret;
+use tatarus_net::{
+    Address, Client, Destination, ExpectedServer, ServerLimits, ServerTlsPolicy, serve,
+    server_config,
+};
+use tokio::sync::oneshot;
+
+const RULE: &str = "finance::transfer_approval";
+
+/// Remembers every notice, and can be told to fail.
+#[derive(Default)]
+struct RecordingNotifier {
+    notices: Mutex<Vec<Notice>>,
+    fail: Mutex<bool>,
+}
+
+impl Notifier for RecordingNotifier {
+    fn notify(&self, notices: &[Notice]) -> BoxFuture<'_, Result<(), NotifyError>> {
+        let fail = *self.fail.lock().unwrap();
+        if !fail {
+            self.notices.lock().unwrap().extend_from_slice(notices);
+        }
+        Box::pin(async move {
+            if fail {
+                Err(NotifyError::Transport("down".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+struct Served {
+    desk: Arc<LocalDesk>,
+    notifier: Arc<RecordingNotifier>,
+    destination: Destination,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<tatarus_net::ShutdownReport>,
+}
+
+async fn serve_desk(world: &TestWorld, transport: &Transport) -> Served {
+    let desk = Arc::new(LocalDesk::new(
+        world.registry_with(|_| {}),
+        RelyingParty::new(common::ORIGIN, RP_ID).unwrap(),
+        Secret::new(&[7; 32]),
+        transport.clock.clone(),
+        DeskLimits::default(),
+    ));
+    let notifier = Arc::new(RecordingNotifier::default());
+    let api = Arc::new(DeskApi::new(
+        desk.clone(),
+        notifier.clone(),
+        BTreeSet::from([transport.spiffe("engine")]),
+        BTreeSet::from([transport.spiffe("approval-verifier")]),
+    ));
+    let tls = server_config(
+        transport.source("approval-desk"),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([TrustDomain::parse(common::DOMAIN).unwrap()]),
+            require_pod_uid: false,
+        },
+    )
+    .unwrap();
+    let (listener, port) = loopback().await;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
+        let api = api.clone();
+        async move { api.handle(request, &peer).await }
+    };
+    let task = tokio::spawn(serve(
+        listener,
+        tls,
+        ServerLimits::default(),
+        handler,
+        async {
+            stopped.await.ok();
+        },
+    ));
+    Served {
+        desk,
+        notifier,
+        destination: Destination {
+            address: Address::new("127.0.0.1", port).unwrap(),
+            expected: ExpectedServer::Exact(transport.spiffe("approval-desk")),
+        },
+        stop,
+        task,
+    }
+}
+
+fn post_json(path: &str, body: &impl serde::Serialize) -> Request<Full<Bytes>> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(Full::new(Bytes::from(serde_json::to_vec(body).unwrap())))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_through_the_remote_desk()
+{
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let served = serve_desk(&world, &transport).await;
+
+    // The Engine's identity may register; the Verifier's may not.
+    let engine = Client::new(transport.source("engine"));
+    let verifier = Client::new(transport.source("approval-verifier"));
+    let intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let refused = verifier
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &intake),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(served.desk.held(), 0);
+
+    let response = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &intake),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let receipt: tatarus_approval_verifier::IntakeReceipt =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(receipt.notified);
+    assert_eq!(
+        served.notifier.notices.lock().unwrap().len(),
+        receipt.recipients.len()
+    );
+
+    // The Verifier, through the remote desk port.
+    let remote = RemoteDesk::new(
+        verifier.clone(),
+        served.destination.clone(),
+        Duration::from_secs(5),
+    );
+    let ticket = TicketId::parse(TICKET_ID).unwrap();
+    let page = remote.page(&ticket).await.unwrap();
+    assert_eq!(page.h, receipt.h);
+    assert_eq!(page.tool, "transfer_funds");
+    let challenge = remote
+        .challenge(&ticket, &RuleId::parse(RULE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(challenge.rp_id, RP_ID);
+    transport.clock.advance(Duration::from_secs(5));
+    let rp = RelyingParty::new(common::ORIGIN, RP_ID).unwrap();
+    let built = sign_challenge(
+        &rp,
+        world.key_of("person:alice"),
+        &challenge.challenge_id,
+        &page.h,
+        1,
+    );
+    let outcome = remote
+        .submit(
+            &ticket,
+            AssertionSubmission {
+                rule: RULE.to_owned(),
+                decision: Decision::Approve,
+                challenge_id: challenge.challenge_id,
+                credential_id: world.credential_of("person:alice"),
+                authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+                client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+                signature: tatarus_crypto::b64url_encode(&built.signature_der),
+                entry_code: Some(receipt.notice.code.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+
+    // The Engine reads the state; the Verifier's identity may not.
+    let status = engine
+        .send(
+            &served.destination,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/tickets/{TICKET_ID}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.status(), StatusCode::OK);
+    let status: tatarus_approval_verifier::TicketStatus =
+        serde_json::from_slice(&status.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status.state, tatarus_approval_verifier::StateWire::Approved);
+    assert_eq!(status.approvals[0].person, "person:alice");
+    let forbidden = verifier
+        .send(
+            &served.destination,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/tickets/{TICKET_ID}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Refusals come back as refusals: an unknown ticket, a stale challenge.
+    let unknown = TicketId::parse("apr-43434343-4343-4343-8343-434343434343").unwrap();
+    assert!(matches!(
+        remote.page(&unknown).await,
+        Err(DeskError::UnknownTicket)
+    ));
+    let closed = remote
+        .challenge(&ticket, &RuleId::parse(RULE).unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(closed, DeskError::Remote { status: 409, .. }));
+    assert_eq!(closed.code(), "ticket_closed");
+
+    served.stop.send(()).ok();
+    served.task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notice_that_cannot_be_delivered_drops_the_ticket() {
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let served = serve_desk(&world, &transport).await;
+    *served.notifier.fail.lock().unwrap() = true;
+    let engine = Client::new(transport.source("engine"));
+    let intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let response = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &intake),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(served.desk.held(), 0);
+    served.stop.send(()).ok();
+    served.task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_desk_that_is_not_the_pinned_identity_or_is_down_is_unavailable() {
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let served = serve_desk(&world, &transport).await;
+    let verifier = Client::new(transport.source("approval-verifier"));
+    let wrong_identity = Destination {
+        expected: ExpectedServer::Exact(transport.spiffe("someone-else")),
+        ..served.destination.clone()
+    };
+    let remote = RemoteDesk::new(verifier.clone(), wrong_identity, Duration::from_secs(5));
+    let ticket = TicketId::parse(TICKET_ID).unwrap();
+    assert!(matches!(
+        remote.page(&ticket).await,
+        Err(DeskError::Unavailable)
+    ));
+    served.stop.send(()).ok();
+    served.task.await.unwrap();
+    let down = RemoteDesk::new(verifier, served.destination, Duration::from_secs(2));
+    assert!(matches!(
+        down.page(&ticket).await,
+        Err(DeskError::Unavailable)
+    ));
+}

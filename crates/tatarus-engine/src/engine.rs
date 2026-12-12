@@ -1,17 +1,19 @@
 //! Phase 2 Local Decision Engine orchestrating Gate 4 (`tatarus-schema`),
 //! Gate 5 (`tatarus-policy` + restrict-only [`PolicyAdvisorPort`] +
-//! identity-keyed [`BudgetLedger`]), action-class receipt recording, and
-//! [`tatarus_pep::EngineReply`] bridging (`RMP-048`, `RMP-050`, `RMP-053`,
-//! `RMP-062`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`).
+//! identity-keyed [`BudgetLedger`] + fixed-threshold [`BehaviourMonitor`]),
+//! action-class receipt recording, and [`tatarus_pep::EngineReply`] bridging
+//! (`RMP-048`, `RMP-050`, `RMP-053`, `RMP-062`, `LIFE-147`, `LIFE-199`,
+//! `MED-166`, `MED-167`, `THR-050`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use tatarus_behaviour_detector::{Anomaly, CallRecord, Profile, Verdict};
 use tatarus_core::{
-    ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, OperationId, Outcome, Reason,
-    Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
-    UnixMillis,
+    ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, ManualClock, OperationId,
+    Outcome, Reason, Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId,
+    TraceId, Txn, UnixMillis,
 };
 use tatarus_crypto::HmacKey;
 use tatarus_inspection::{ArgZoneIndex, ValueKind};
@@ -25,6 +27,10 @@ use tatarus_policy::{
 use tatarus_schema::{CompiledSchema, project};
 
 use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
+use crate::behaviour::{
+    BehaviourMonitor, BehaviourMonitorError, anomaly_reason, anomaly_retry_after_secs,
+    call_signature, tree_identity,
+};
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
 
 /// Derives a validated Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from
@@ -220,9 +226,10 @@ pub struct EngineCallRequest<'a> {
 /// Summary kind recorded on every [`EngineDecisionRecord`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedOutcome {
-    /// Call passed Gate 4, Gate 5 Cedar + advisor, and budget checks.
+    /// Call passed Gate 4, Gate 5 Cedar + advisor, budget, and behaviour checks.
     Allow,
-    /// Call was denied by Gate 4 schema, Gate 5 Cedar floor/team, or advisor.
+    /// Call was denied by Gate 4 schema, Gate 5 Cedar floor/team, advisor, or the
+    /// behaviour detector ([`EngineDecisionRecord::anomaly`] says which threshold).
     Deny,
     /// Call was held for human approval.
     Hold,
@@ -247,6 +254,9 @@ pub struct EngineDecisionRecord {
     pub input_digest: Option<Sha256Digest>,
     /// Elapsed Cedar policy evaluation latency in microseconds (`RMP-062`).
     pub policy_eval_micros: u64,
+    /// The behaviour threshold that denied the call, when the deny came from the
+    /// fixed-threshold detector (`THR-050`).
+    pub anomaly: Option<Anomaly>,
 }
 
 /// Forwardable payload returned when the Engine allows a call.
@@ -349,14 +359,25 @@ impl EvaluationOutput {
     }
 }
 
+/// One allowed call that has not been closed: its budget reservation and the
+/// delegation tree whose in-flight count it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenOperation {
+    reservation: Reservation,
+    tree: Txn,
+}
+
 /// Phase 2 Local Decision Engine (`engine` component).
 pub struct DecisionEngine {
     policy_store: PolicyStore,
     budgets: BudgetLedger,
-    open_operations: BTreeMap<OperationId, Reservation>,
+    open_operations: BTreeMap<OperationId, OpenOperation>,
     /// Whether Gate 5b consults the advisor. This is deployment configuration.
     /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
     advisor_required: bool,
+    /// Fixed-threshold behaviour detector, always on (`THR-050`). Its profile is
+    /// deployment configuration; a request cannot choose it.
+    behaviour: BehaviourMonitor,
 }
 
 impl DecisionEngine {
@@ -368,7 +389,36 @@ impl DecisionEngine {
             budgets,
             open_operations: BTreeMap::new(),
             advisor_required: false,
+            behaviour: BehaviourMonitor::with_default_profile(),
         }
+    }
+
+    /// Replaces the behaviour detector's [`DEFAULT_PROFILE`](tatarus_behaviour_detector::DEFAULT_PROFILE)
+    /// with `profile`. The detector cannot be turned off: every call is checked.
+    ///
+    /// # Errors
+    /// Returns [`BehaviourMonitorError`] when `profile` fails
+    /// [`Profile::validate`]; the engine keeps its current monitor then.
+    pub fn with_behaviour_profile(
+        mut self,
+        profile: Profile,
+    ) -> Result<Self, BehaviourMonitorError> {
+        self.behaviour = BehaviourMonitor::new(profile)?;
+        Ok(self)
+    }
+
+    /// Replaces the behaviour detector with a fully built [`BehaviourMonitor`],
+    /// for a deployment that sets its own tracked-tree bound or idle duration.
+    #[must_use]
+    pub fn with_behaviour_monitor(mut self, monitor: BehaviourMonitor) -> Self {
+        self.behaviour = monitor;
+        self
+    }
+
+    /// Read-only access to the behaviour detector's per-tree state.
+    #[must_use]
+    pub const fn behaviour(&self) -> &BehaviourMonitor {
+        &self.behaviour
     }
 
     /// Sets whether every call consults the external advisor (`TG-AUD-094`).
@@ -399,8 +449,14 @@ impl DecisionEngine {
 
     /// Evaluates a call through Gate 4 (canonical JSON + strict schema validation
     /// & typed projection), Gate 5a (Cedar platform floor + team Cedar/JSON rules),
-    /// Gate 5b (restrict-only external advisor), and Gate 5c (identity-keyed budget
-    /// reservation), recording [`ActionClasses`] (`RMP-050`) and Cedar latency (`RMP-062`).
+    /// Gate 5b (restrict-only external advisor), Gate 5c (identity-keyed budget
+    /// reservation), and Gate 5d (fixed-threshold behaviour detector, `THR-050`),
+    /// recording [`ActionClasses`] (`RMP-050`) and Cedar latency (`RMP-062`).
+    ///
+    /// The behaviour check runs last, once the call is otherwise admissible and its
+    /// budget is reserved, so that an `Allow` is exactly one in-flight call of its
+    /// tree and a behaviour deny releases the reservation it would have held. The
+    /// detector's counters advance on a deny as well: a retry storm does not reset it.
     pub fn evaluate_call(
         &mut self,
         req: &EngineCallRequest<'_>,
@@ -429,6 +485,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Deny,
                             input_digest: None,
                             policy_eval_micros: 0,
+                            anomaly: None,
                         },
                     };
                 }
@@ -451,6 +508,7 @@ impl DecisionEngine {
                         outcome: RecordedOutcome::Deny,
                         input_digest: None,
                         policy_eval_micros: 0,
+                        anomaly: None,
                     },
                 };
             }
@@ -472,6 +530,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: None,
                     policy_eval_micros: 0,
+                    anomaly: None,
                 },
             };
         }
@@ -491,6 +550,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: None,
                     policy_eval_micros: 0,
+                    anomaly: None,
                 },
             };
         };
@@ -515,6 +575,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: None,
                     policy_eval_micros: 0,
+                    anomaly: None,
                 },
             };
         }
@@ -560,6 +621,7 @@ impl DecisionEngine {
                         outcome: RecordedOutcome::Deny,
                         input_digest: None,
                         policy_eval_micros,
+                        anomaly: None,
                     },
                 };
             }
@@ -591,6 +653,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Deny,
                             input_digest: opt_input_digest,
                             policy_eval_micros,
+                            anomaly: None,
                         },
                     };
                 }
@@ -626,6 +689,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Deny,
                             input_digest: opt_input_digest,
                             policy_eval_micros,
+                            anomaly: None,
                         },
                     };
                 }
@@ -642,6 +706,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Outage,
                             input_digest: opt_input_digest,
                             policy_eval_micros,
+                            anomaly: None,
                         },
                     };
                 }
@@ -667,6 +732,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Hold,
                     input_digest: opt_input_digest,
                     policy_eval_micros,
+                    anomaly: None,
                 },
             };
         }
@@ -686,6 +752,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: None,
                     policy_eval_micros,
+                    anomaly: None,
                 },
             };
         };
@@ -722,6 +789,7 @@ impl DecisionEngine {
                         outcome: RecordedOutcome::BudgetExhausted,
                         input_digest: Some(input_digest),
                         policy_eval_micros,
+                        anomaly: None,
                     },
                 };
             }
@@ -744,12 +812,77 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: Some(input_digest),
                     policy_eval_micros,
+                    anomaly: None,
                 },
             };
         }
 
-        self.open_operations
-            .insert(req.operation_id.clone(), reservation);
+        // 6. Gate 5d: Fixed-threshold behaviour detector (`THR-050`, `OBS-144`, `OBS-145`).
+        // Restrict-only and fail-closed: a tree the detector cannot name is denied, and a
+        // broken threshold denies and releases the reservation taken at Gate 5c.
+        let tree_id = match tree_identity(self.policy_store.trust_domain(), req.txn) {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = self.budgets.release(reservation);
+                let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                    .with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Deny {
+                        refusal,
+                        policy_denial: None,
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::Deny,
+                        input_digest: Some(input_digest),
+                        policy_eval_micros,
+                        anomaly: None,
+                    },
+                };
+            }
+        };
+        let call_record = CallRecord {
+            tree_id,
+            tool_name: req.tool.name.clone(),
+            call_signature: call_signature(
+                &req.tool.name,
+                &tatarus_canon::to_canonical_bytes(&canonical),
+            ),
+        };
+        let clock = ManualClock::new(now);
+        if let Verdict::Deny(anomaly) = self.behaviour.check(req.txn, &call_record, &clock) {
+            let _ = self.budgets.release(reservation);
+            let mut refusal = Refusal::new(anomaly_reason(anomaly.kind), Stage::Authorize)
+                .with_trace(req.trace_id.clone());
+            if let Some(secs) = anomaly_retry_after_secs(self.behaviour.profile(), anomaly.kind) {
+                refusal = refusal.with_retry_after_secs(secs);
+            }
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: Some(input_digest),
+                    policy_eval_micros,
+                    anomaly: Some(anomaly),
+                },
+            };
+        }
+
+        self.open_operations.insert(
+            req.operation_id.clone(),
+            OpenOperation {
+                reservation,
+                tree: req.txn.clone(),
+            },
+        );
 
         EvaluationOutput {
             decision: EngineDecision::Allow(Box::new(EngineAllowed {
@@ -766,20 +899,23 @@ impl DecisionEngine {
                 outcome: RecordedOutcome::Allow,
                 input_digest: Some(input_digest),
                 policy_eval_micros,
+                anomaly: None,
             },
         }
     }
 
-    /// Gate 8 settlement of exact call usage (`MED-167`).
+    /// Gate 8 settlement of exact call usage (`MED-167`). Closing the operation also
+    /// ends its call for the behaviour detector.
     pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
         let ok = self.budgets.settle(reservation, actual_units);
         self.forget_dead_operations(reservation);
         ok
     }
 
-    /// Releases a budget reservation when a call is rejected or never dispatched (`LIFE-147`).
+    /// Releases a budget reservation when a call is rejected or never dispatched
+    /// (`LIFE-147`), and ends its call for the behaviour detector.
     pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
-        self.open_operations.retain(|_, &mut r| r != reservation);
+        self.forget_operations_of(reservation);
         self.budgets.release(reservation)
     }
 
@@ -788,7 +924,24 @@ impl DecisionEngine {
     /// settlement leaves the reservation live, so its mapping stays.
     fn forget_dead_operations(&mut self, reservation: Reservation) {
         if self.budgets.reserved_units(reservation).is_none() {
-            self.open_operations.retain(|_, &mut r| r != reservation);
+            self.forget_operations_of(reservation);
+        }
+    }
+
+    /// Drops every operation mapped to `reservation` and tells the behaviour detector
+    /// that each one's call has ended, so the tree's in-flight count comes back down.
+    fn forget_operations_of(&mut self, reservation: Reservation) {
+        let mut ended: Vec<Txn> = Vec::new();
+        self.open_operations.retain(|_, open| {
+            if open.reservation == reservation {
+                ended.push(open.tree.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for tree in &ended {
+            self.behaviour.complete(tree);
         }
     }
 
@@ -808,6 +961,9 @@ impl DecisionEngine {
     ///   operation again with the outcome it learns. The return value then says whether
     ///   the operation is still open.
     ///
+    /// Whatever the outcome, closing the operation ends its call for the behaviour
+    /// detector, so the tree's in-flight count comes back down.
+    ///
     /// Returns `true` when the release or settlement took effect and the operation is
     /// closed, and for an [`Outcome::Unknown`] without usage when the operation is still
     /// open. Returns `false` when the operation is not open, and also when the ledger
@@ -824,7 +980,7 @@ impl DecisionEngine {
         if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
             return self.open_operations.contains_key(operation);
         }
-        let Some(reservation) = self.open_operations.get(operation).copied() else {
+        let Some(reservation) = self.open_operations.get(operation).map(|o| o.reservation) else {
             return false;
         };
         let ok = match outcome {
@@ -838,8 +994,10 @@ impl DecisionEngine {
         };
         // The key is known here, so the mapping goes by key once the ledger no longer
         // holds the reservation; a refused settlement leaves both in place.
-        if self.budgets.reserved_units(reservation).is_none() {
-            self.open_operations.remove(operation);
+        if self.budgets.reserved_units(reservation).is_none()
+            && let Some(closed) = self.open_operations.remove(operation)
+        {
+            self.behaviour.complete(&closed.tree);
         }
         ok
     }

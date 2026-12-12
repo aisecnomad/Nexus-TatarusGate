@@ -1,0 +1,158 @@
+# A sample Pod with the boundary sidecar's data plane beside one agent.
+#
+# Three containers. An init container with NET_ADMIN applies the nftables
+# ruleset that `tatarus-sidecar ruleset` renders from the same configuration
+# and leaves the applied file on a shared volume. The sidecar, as uid 20002,
+# checks the three boundary conditions (its own uid, a 0700 credential
+# directory, the digest of that file) and then serves the proxy on
+# 127.0.0.1:15001. The agent, as uid 20001, is pointed at the proxy by
+# HTTPS_PROXY and HTTP_PROXY, and the ruleset drops every other packet its
+# uid sends, DNS included.
+#
+# This is a sample, not a tested manifest: the pilot CI exercises the
+# namespace, admission and identity manifests in this directory and not this
+# Pod. Replace the images, the configuration ConfigMap and the Engine
+# container before use. The Engine is expected to serve the egress authority
+# on the Unix socket in the `engine` volume as uid 20002; it is not in this
+# sample.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agent-with-sidecar
+  labels:
+    app.kubernetes.io/name: agent-with-sidecar
+spec:
+  serviceAccountName: tatarus-sidecar-workload
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    # Applies the ruleset before the agent starts. The only container with a
+    # capability, and it exits before the agent runs. It needs an image with
+    # the nft binary. The applied text is left at /run/tatarus/ruleset.nft
+    # for the sidecar's boundary check; the sidecar cannot read the kernel's
+    # netfilter state itself.
+    - name: apply-ruleset
+      image: REPLACE_ME/tatarus-sidecar:VERSION
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          tatarus-sidecar ruleset --config /etc/tatarus/sidecar.json > /run/tatarus/ruleset.nft
+          nft -f /run/tatarus/ruleset.nft
+          chmod 0444 /run/tatarus/ruleset.nft
+          # The credential directory the sidecar checks: 0700 and owned by
+          # the sidecar's uid. An emptyDir is root-owned and world-writable
+          # at its root, so the directory is made one level down.
+          install -d -m 0700 -o 20002 -g 20002 /var/run/tatarus/credentials
+      securityContext:
+        runAsUser: 0
+        runAsNonRoot: false
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+          add: ["NET_ADMIN"]
+      volumeMounts:
+        - name: config
+          mountPath: /etc/tatarus
+          readOnly: true
+        - name: ruleset
+          mountPath: /run/tatarus
+        - name: credentials
+          mountPath: /var/run/tatarus
+  containers:
+    - name: sidecar
+      image: REPLACE_ME/tatarus-sidecar:VERSION
+      args: ["serve", "--config", "/etc/tatarus/sidecar.json"]
+      securityContext:
+        runAsUser: 20002
+        runAsGroup: 20002
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: config
+          mountPath: /etc/tatarus
+          readOnly: true
+        - name: ruleset
+          mountPath: /run/tatarus
+          readOnly: true
+        # The Engine's Unix socket. The agent container does not mount it.
+        - name: engine
+          mountPath: /run/tatarus-engine
+        # The sidecar's credentials: /var/run/tatarus/credentials, mode
+        # 0700, owned by uid 20002, mounted nowhere else in the Pod. What
+        # fills it (a Workload API fetch, a projected token the sidecar
+        # copies) is the deployment's choice.
+        - name: credentials
+          mountPath: /var/run/tatarus
+      readinessProbe:
+        exec:
+          command: ["tatarus-sidecar", "check-boundary", "--config", "/etc/tatarus/sidecar.json"]
+        periodSeconds: 30
+    - name: agent
+      image: REPLACE_ME/agent:VERSION
+      env:
+        - name: HTTPS_PROXY
+          value: http://127.0.0.1:15001
+        - name: HTTP_PROXY
+          value: http://127.0.0.1:15001
+        - name: NO_PROXY
+          value: ""
+      securityContext:
+        runAsUser: 20001
+        runAsGroup: 20001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      # No volumes: the agent holds no credential, no socket and no
+      # configuration of the sidecar.
+  volumes:
+    - name: config
+      configMap:
+        name: tatarus-sidecar-config
+        items:
+          - key: sidecar.json
+            path: sidecar.json
+    - name: ruleset
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
+    - name: engine
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
+    - name: credentials
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
+---
+# The configuration all three subcommands read. Domains are lowercase DNS
+# names; `internal: true` is the only way a destination may resolve to a
+# private, loopback or link-local address.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tatarus-sidecar-config
+data:
+  sidecar.json: |
+    {
+      "listen_port": 15001,
+      "engine_socket": "/run/tatarus-engine/engine.sock",
+      "sidecar_identity": "spiffe://example.org/ns/tatarus-sidecar-pilot/sa/tatarus-sidecar-workload",
+      "exclusive_credentials": true,
+      "agent_uid": 20001,
+      "sidecar_uid": 20002,
+      "engine_uid": 20002,
+      "credential_dir": "/var/run/tatarus/credentials",
+      "ruleset_path": "/run/tatarus/ruleset.nft",
+      "rules": [
+        { "domain": "api.example.com", "port": 443 }
+      ],
+      "limits": { "max_connections": 256 }
+    }

@@ -58,9 +58,9 @@ components:
     - tatarus-registry
     - tatarus-trust
     - tatarus-crypto
-    note: WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page
-      view rendering and bidirectional/control-character sanitisation exist as a library. No HTTP server
-      or browser HTML frontend is built.
+    - tatarus-approval-verifier
+    - tatarus-net
+    note: 'WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page view rendering and sanitisation in tatarus-approval. tatarus-approval-verifier adds the service: the signing page on the relying-party origin (server-only TLS 1.3 listener, strict CSP, same-origin check, per-address connection slots), the TicketDesk port with a LocalDesk (intake, challenge, assertion verification, deny, refusal budget, entry-code key derivation per tenant and UTC day) and a RemoteDesk client, the mTLS desk API with separate intake and ceremony caller allowlists, the independent-notice Notifier port (webhook and redacted log), a serve/desk binary with SIGHUP identity and Registry reload. 17 integration tests. Recorded deviation: the LocalDesk may be co-located with the page in one process for the reference deployment (APR-007, APR-009 ask for the Token Service to hold tickets); the enrolment ceremony and Secure Payment Confirmation are not built.'
   revocation:
     level: library
     crates:
@@ -101,11 +101,17 @@ components:
     - tatarus-wal
     - tatarus-trust
     - tatarus-crypto
+    - tatarus-legal-hold
     note: SVID-attested Ed25519 node audit key enrolment, per-node RFC 8785 canonical receipt chains,
       RFC 6962 Merkle trees (0x00/0x01 domain separation, inclusion and consistency proofs), Key-Manager
       countersigned checkpoints with lag alerts, unflushed stream gap markers, verified spool gap closure,
-      evidence pack export, and three-way WAL/mint completeness reconciliation. No network server or external
-      database is built here.
+      evidence pack export, and three-way WAL/mint completeness reconciliation. tatarus-legal-hold adds
+      Phase 3a legal holds (OBS-110, OBS-111), a bounded register of holds naming subjects or delegation
+      trees, a retention sweep under the 400-day/30-day default policy that keeps held records past their
+      period and deletes them at the next sweep after the hold is lifted, RFC 8785 canonical SHA-256
+      digested receipts for placing and lifting, is_held queries for the memory-guard erasure path, and
+      authorisation as a port because OBS-Q16 leaves the role open (10 tests). No network server or
+      external database is built here.
   egress:
     level: library
     crates:
@@ -129,17 +135,16 @@ components:
     level: library
     crates:
     - tatarus-inspection
-    note: Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed
-      window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data
-      zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking.
-      No GPU/ONNX classifier inference or cloud guardrail HTTP connectors yet.
+    - tatarus-inference
+    - tatarus-net
+    note: 'Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking in tatarus-inspection. tatarus-inference adds the pinned classifier client over mTLS: model pin (family, id, digest) checked on every answer, bounded JSON answers, fail-closed outcomes on timeout, transport fault, pin mismatch or malformed answer. No GPU/ONNX in-process inference; the classifier is a pinned remote endpoint.'
   deep-path:
-    level: primitives
+    level: library
     crates:
     - tatarus-inspection
-    note: Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family
-      check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules
-      and multimodal policy. No auditor model inference service yet.
+    - tatarus-inference
+    - tatarus-net
+    note: 'Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules and multimodal policy in tatarus-inspection. tatarus-inference adds the auditor client: inline and hold deadlines, the hold continuation with a pending audit handle, the view sent as zones and sources never values, pin and family checks on the answer, malformed answers read as unsure (INS-Q18), and the approver-availability rule for an outage on a high-impact call. 31 tests across pin, transport, auditor and classifier. No tatarus-inspectd service binary yet.'
   approval-broker:
     level: library
     crates:
@@ -228,11 +233,8 @@ components:
       with automatic assurance downgrade for cooperative mode and fail-open. 29 tests.'
   sidecar:
     level: library
-    crates: [tatarus-sidecar]
-    note: 'Boundary sidecar enforcement point: three boundary conditions (separate identity,
-      network isolation, exclusive credentials), validated sidecar configuration, and
-      default-deny egress filtering with domain-port rule matching. 14 tests. Live iptables
-      wiring, Engine integration, and pod network policy are separate.'
+    crates: [tatarus-sidecar, tatarus-crypto]
+    note: 'Boundary sidecar enforcement point: the three boundary conditions (separate identity, network isolation, exclusive credentials), validated configuration, default-deny egress filtering with domain-port rules, and the tatarus-sidecar binary: CONNECT and absolute-URI forward proxy, the Authority port that asks the Engine over its Unix socket before any egress, nftables ruleset rendering with a golden digest, a bounded egress recorder, and the pod manifest under deploy/sidecar. 75 tests. The Engine endpoint the sidecar consults (/v1/egress/authorize) is specified in authority.rs and not yet served by the Engine; the pod manifest is not exercised in CI.'
   memory-guard:
     level: library
     crates: [tatarus-memory, tatarus-memory-guard]
@@ -292,9 +294,7 @@ components:
   behaviour-detector:
     level: library
     crates: [tatarus-behaviour-detector]
-    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition,
-      loop detection, concurrency. Profile with conservative Release 1a defaults (200
-      calls/tree, 20/window, 10s window). Hourly control canary with 5 probes. 6 tests.'
+    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition, loop detection, concurrency, with the conservative Release 1a profile (200 calls/tree, 20/window, 10s window) and the hourly control canary. The Engine now runs the detector in its decision path as Gate 5d (tatarus-engine/src/behaviour.rs): after the budget reservation, errors deny, per-tree counters bounded at 65,536 trees, anomalies recorded in the decision record. 6 detector tests and 15 Engine wiring tests. Tension recorded: OBS-143 and OBS-150 describe detection off the request path; the roadmap''s Phase 3a deliverable is enforcement with fixed thresholds, which is what the in-path gate provides.'
   state-store:
     level: library
     crates:
