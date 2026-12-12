@@ -45,7 +45,6 @@ use tatarus_vault::{
 };
 use tatarus_vault_hashicorp::{CertLogin, HashiCorpConfig, HashiCorpVault, SecretSpec};
 
-const ROOT: &str = "tatarus-live-root";
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
 fn free_port() -> u16 {
@@ -62,6 +61,7 @@ struct LiveVault {
     dir: tempfile::TempDir,
     child: Child,
     dev: String,
+    root: zeroize::Zeroizing<String>,
     tls: SocketAddr,
 }
 
@@ -94,20 +94,25 @@ impl LiveVault {
             ),
         )
         .unwrap();
-        let log = std::fs::File::create(dir.path().join("vault.log")).unwrap();
+        let mut root = zeroize::Zeroizing::new(String::with_capacity(64));
+        let bytes = zeroize::Zeroizing::new(tatarus_crypto::random::random_array::<32>().unwrap());
+        for byte in bytes.iter() {
+            use std::fmt::Write as _;
+            write!(&mut *root, "{byte:02x}").unwrap();
+        }
         let child = Command::new(&bin)
             .args([
                 "server",
                 "-dev",
                 "-dev-no-store-token",
-                &format!("-dev-root-token-id={ROOT}"),
                 &format!("-dev-listen-address={dev}"),
                 &format!("-config={d}/listener.hcl"),
             ])
             .env_clear()
             .env("HOME", dir.path())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
+            .env("VAULT_DEV_ROOT_TOKEN_ID", root.as_str())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let vault = Self {
@@ -115,38 +120,33 @@ impl LiveVault {
             dir,
             child,
             dev,
+            root,
             tls,
         };
         let give_up = Instant::now() + Duration::from_secs(30);
         while !vault.try_cli(&["status"], None).0 {
-            assert!(
-                Instant::now() < give_up,
-                "vault did not start: {}",
-                vault.log()
-            );
+            assert!(Instant::now() < give_up, "Vault did not start");
             std::thread::sleep(Duration::from_millis(100));
         }
         vault
-    }
-
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.path().join("vault.log")).unwrap_or_default()
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
-    fn try_cli(&self, args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
-        self.run_cli(ROOT, args, stdin)
+    fn try_cli(&self, args: &[&str], stdin: Option<&str>) -> (bool, String) {
+        self.run_cli(self.root.as_str(), args, stdin)
     }
 
     /// Runs the Vault CLI with `token` against the development listener.
-    fn try_cli_as(&self, token: &str, args: &[&str]) -> (bool, String, String) {
+    fn try_cli_as(&self, token: &str, args: &[&str]) -> (bool, String) {
         self.run_cli(token, args, None)
     }
 
-    fn run_cli(&self, token: &str, args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
+    /// What the CLI writes to standard error is not kept: an error can
+    /// quote what it was given, such as the database's URL.
+    fn run_cli(&self, token: &str, args: &[&str], stdin: Option<&str>) -> (bool, String) {
         let mut child = Command::new(&self.bin)
             .args(args)
             .env_clear()
@@ -159,7 +159,7 @@ impl LiveVault {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         if let Some(input) = stdin {
@@ -174,7 +174,6 @@ impl LiveVault {
         (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
         )
     }
 
@@ -184,19 +183,9 @@ impl LiveVault {
     }
 
     fn cli_with(&self, args: &[&str], stdin: Option<&str>) -> String {
-        let (ok, stdout, stderr) = self.try_cli(args, stdin);
-        // The database's URL holds its administrator's password.
-        let shown: Vec<&str> = args
-            .iter()
-            .map(|arg| {
-                if arg.starts_with("connection_url=") {
-                    "connection_url=<withheld>"
-                } else {
-                    arg
-                }
-            })
-            .collect();
-        assert!(ok, "vault {shown:?}: {stderr}");
+        let (ok, stdout) = self.try_cli(args, stdin);
+        // The command and its path only: no value given to it.
+        assert!(ok, "vault {:?} failed", &args[..args.len().min(2)]);
         stdout
     }
 
@@ -272,14 +261,19 @@ impl LiveVault {
     /// Vault's database engine on the PostgreSQL at `url`, with a role whose
     /// credentials live four minutes.
     fn configure_database(&self, url: &str) {
-        self.cli(&[
-            "write",
-            "database/config/billing",
-            "plugin_name=postgresql-database-plugin",
-            &format!("connection_url={url}"),
-            "allowed_roles=billing",
-            "verify_connection=true",
-        ]);
+        // The URL holds the administrator's password: on standard input,
+        // and not on the command line.
+        self.cli_with(
+            &[
+                "write",
+                "database/config/billing",
+                "plugin_name=postgresql-database-plugin",
+                "connection_url=-",
+                "allowed_roles=billing",
+                "verify_connection=true",
+            ],
+            Some(url),
+        );
         self.cli(&[
             "write",
             "database/roles/billing",
@@ -446,7 +440,7 @@ fn live_a_passthrough_lease_is_what_it_looks_like() {
         "-no-default-policy",
         "-field=token",
     ]);
-    let (ok, mount, stderr) = vault.try_cli_as(
+    let (ok, mount) = vault.try_cli_as(
         token.trim(),
         &[
             "read",
@@ -454,7 +448,7 @@ fn live_a_passthrough_lease_is_what_it_looks_like() {
             "sys/internal/ui/mounts/lkv/finance/api",
         ],
     );
-    assert!(ok, "{stderr}");
+    assert!(ok, "a token of the gateway's policy could not ask");
     let mount: serde_json::Value = serde_json::from_str(&mount).unwrap();
     assert_eq!(mount["data"]["type"], "kv", "{mount}");
     assert_eq!(mount["data"]["path"], "lkv/", "{mount}");
@@ -599,7 +593,7 @@ fn postgres() -> (String, String, String) {
 fn logs_in(host: &str, port: &str, user: &str, password: &str) -> bool {
     Command::new("psql")
         .args([
-            "-h", host, "-p", port, "-U", user, "-d", "postgres", "-Atc", "select 1",
+            "-X", "-w", "-h", host, "-p", port, "-U", user, "-d", "postgres", "-Atc", "select 1",
         ])
         .env("PGPASSWORD", password)
         .env("PGCONNECT_TIMEOUT", "5")
@@ -612,15 +606,26 @@ fn logs_in(host: &str, port: &str, user: &str, password: &str) -> bool {
 
 /// The roles Vault's database engine made.
 fn vault_roles(url: &str) -> Vec<String> {
+    // Keep the bootstrap URL off the command line. Parse its credentials
+    // with the workspace driver, including percent-encoded characters.
+    let config = url.parse::<tokio_postgres::Config>().unwrap();
+    let password = std::str::from_utf8(config.get_password().unwrap()).unwrap();
+    let (_, location) = url.split_once('@').unwrap();
+    let endpoint = format!("postgresql://{location}");
     let output = Command::new("psql")
+        .env("PGUSER", config.get_user().unwrap())
+        .env("PGPASSWORD", password)
         .args([
-            url,
+            "-X",
+            "-w",
+            "-d",
+            &endpoint,
             "-Atc",
             "select rolname from pg_roles where rolname like 'v-%' order by rolname",
         ])
         .output()
         .unwrap();
-    assert!(output.status.success());
+    assert!(output.status.success(), "database role query failed");
     String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -687,7 +692,7 @@ fn live_a_database_credential_is_released_with_its_lease_and_ends_with_it() {
         | ReleaseOutcome::Denied { .. }
         | ReleaseOutcome::Outage(_)) => panic!("{other:?}"),
     };
-    assert_ne!(second.format_egress_header_value(), password);
+    assert!(second.format_egress_header_value() != password);
     assert_eq!(
         vault_roles(&url)
             .iter()

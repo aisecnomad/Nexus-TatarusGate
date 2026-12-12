@@ -306,7 +306,13 @@ impl HashiCorpVault {
 /// request was handed over: what that took is not added to the wait.
 fn wait_for<T>(answer: &mpsc::Receiver<T>, deadline: Instant) -> Result<T, VaultError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    answer.recv_timeout(remaining).map_err(|error| match error {
+    let result = answer.recv_timeout(remaining);
+    // A ready message wins even with a zero timeout. Include time waiting
+    // for the caller to be scheduled in the same monotonic budget.
+    if Instant::now() >= deadline {
+        return Err(VaultError::Timeout);
+    }
+    result.map_err(|error| match error {
         RecvTimeoutError::Timeout => VaultError::Timeout,
         RecvTimeoutError::Disconnected => VaultError::Unavailable,
     })
@@ -942,4 +948,19 @@ async fn body_of(
             BodyError::Read(_) => VaultError::Unavailable,
         })?;
     Ok(Zeroizing::new(Vec::from(body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_answers_cannot_outlive_the_deadline() {
+        let (sender, receiver) = mpsc::channel();
+        assert!(sender.send(()).is_ok());
+        assert_eq!(
+            wait_for(&receiver, Instant::now()),
+            Err(VaultError::Timeout)
+        );
+    }
 }

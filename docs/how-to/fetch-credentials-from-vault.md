@@ -250,8 +250,11 @@ returns `Unavailable` for both.
 Vault answers `403` both for a token it revoked or forgot and for a path the
 policy does not allow. One new login tells them apart, and the token in hand
 is kept until a new one comes; after that a `403` on that path is read as
-the policy's answer for ten seconds. A login that failed is not tried again
-by a read for one second.
+the policy's answer for ten seconds. A login that failed, or took more than
+its two seconds, is not tried again by a read for one second. A read whose
+own deadline passes while it waits for a login fails with `Timeout` and
+leaves the login running, so it starts no such wait: the next read uses the
+token the login brings.
 
 ## Run the tests against your Vault or OpenBao
 

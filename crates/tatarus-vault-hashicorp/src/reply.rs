@@ -123,8 +123,7 @@ fn document(body: &[u8]) -> Option<Scrubbed> {
     reply.as_object().is_some().then_some(reply)
 }
 
-/// Whether `reply` has an object at `data`. Without this check a pointer
-/// such as `/data/0` would find the first element of an array.
+/// Whether `reply` has an object at `data`.
 fn has_data(reply: &Value) -> bool {
     reply.get("data").and_then(Value::as_object).is_some()
 }
@@ -134,10 +133,10 @@ fn absent(member: Option<&Value>) -> bool {
     member.is_none_or(Value::is_null)
 }
 
-/// Takes the string at `pointer` out of `document`, leaving an empty one,
-/// so that the value is moved and not copied.
-fn take_string(document: &mut Value, pointer: &str) -> Option<String> {
-    match document.pointer_mut(pointer) {
+/// Move the string out of a named member without copying it. Both levels
+/// are objects, including when the field name is a string of digits.
+fn take_string(document: &mut Value, group: &str, field: &str) -> Option<String> {
+    match document.get_mut(group)?.get_mut(field) {
         Some(Value::String(value)) => Some(std::mem::take(value)),
         Some(
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_),
@@ -194,9 +193,7 @@ pub(crate) fn read_lease(body: &[u8], field: &str, engine: &str) -> Result<Lease
     if lease_id.len() > MAX_LEASE_ID_BYTES || !has_data(&reply) {
         return Err(unusable());
     }
-    // The field has only letters, digits, `-`, `_` and `.`: it is one
-    // token of a JSON pointer as written.
-    let value = take_string(&mut reply, &format!("/data/{field}")).ok_or_else(unusable)?;
+    let value = take_string(&mut reply, "data", field).ok_or_else(unusable)?;
     let value = Zeroizing::new(value);
     if value.is_empty() || value.len() > MAX_SECRET_BYTES {
         return Err(unusable());
@@ -231,7 +228,7 @@ pub(crate) fn read_login(body: &[u8]) -> Option<Login> {
         Some(uses) if uses.as_u64() == Some(0) => {}
         Some(_) => return None,
     }
-    let token = Zeroizing::new(take_string(&mut reply, "/auth/client_token")?);
+    let token = Zeroizing::new(take_string(&mut reply, "auth", "client_token")?);
     if token.is_empty()
         || token.len() > MAX_TOKEN_BYTES
         || !token.bytes().all(|b| b.is_ascii_graphic())
@@ -255,8 +252,8 @@ pub(crate) fn read_mount(body: &[u8]) -> Option<Mount> {
     if !has_data(&reply) {
         return None;
     }
-    let engine = take_string(&mut reply, "/data/type")?;
-    let path = take_string(&mut reply, "/data/path")?;
+    let engine = take_string(&mut reply, "data", "type")?;
+    let path = take_string(&mut reply, "data", "path")?;
     (!engine.is_empty() && !path.is_empty()).then_some(Mount { engine, path })
 }
 
