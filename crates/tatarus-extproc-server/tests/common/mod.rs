@@ -308,70 +308,118 @@ pub enum Event {
     PayloadSent(Vec<u8>),
 }
 
-pub struct DurableReplicas {
-    roots: Arc<TrustRoots>,
-    stores: Vec<Arc<WalStore>>,
-}
-
 pub struct Replicas {
-    disk: Mutex<Option<DurableReplicas>>,
     identities: Vec<SpiffeId>,
     modes: Mutex<Vec<Mode>>,
     /// Records each replica holds, by digest: a replica holds a digest once.
     held: Mutex<Vec<BTreeMap<Sha256Digest, WalRecord>>>,
     pub timeline: Arc<Mutex<Vec<Event>>>,
     sent: Mutex<usize>,
+    disk: std::sync::OnceLock<DiskReplicas>,
+    refuse_mints: std::sync::atomic::AtomicBool,
+}
+
+// The exchange pilot uses the real store and its sync-before-acknowledge
+// rule. Transport failure injection stays outside the persistence boundary.
+struct DiskReplicas {
+    roots: Arc<TrustRoots>,
+    stores: Vec<tokio::sync::Mutex<Option<WalStore>>>,
+    dir: TempDir,
+}
+
+impl DiskReplicas {
+    fn open(dir: &TempDir, slot: usize) -> WalStore {
+        let (store, report) =
+            WalStore::open(&dir.path().join(slot.to_string()), default_log_options()).unwrap();
+        assert_eq!(report.repeated_entries, 0);
+        assert_eq!(report.conflicting_entries, 0);
+        store
+    }
+    fn verify(&self, record: &WalRecord) -> VerifiedRecord {
+        let verified = record
+            .verify_with_chain(record.chain().unwrap(), &self.roots, NOW)
+            .unwrap();
+        assert!(writers().may_write(verified.subject(), verified.statement()));
+        verified
+    }
 }
 
 impl Replicas {
+    pub fn persist(&self, roots: &Arc<TrustRoots>) {
+        self.disk.get_or_init(|| {
+            assert_eq!(self.appends_attempted(), 0);
+            let dir = TempDir::new().unwrap();
+            let stores = (0..self.identities.len())
+                .map(|i| tokio::sync::Mutex::new(Some(DiskReplicas::open(&dir, i))))
+                .collect();
+            DiskReplicas {
+                roots: roots.clone(),
+                stores,
+                dir,
+            }
+        });
+    }
+
+    pub fn refuse_mints(&self) {
+        self.refuse_mints
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Close each writer before reconstructing its index. Read from the
+    /// reopened logs only, without consulting the transport's in-memory map.
+    pub async fn recovered(&self) -> Vec<VerifiedRecords> {
+        let disk = self.disk.get().unwrap();
+        let mut recovered = Vec::new();
+        for (slot, mutex) in disk.stores.iter().enumerate() {
+            let mut guard = mutex.lock().await;
+            drop(guard.take());
+            let store = DiskReplicas::open(&disk.dir, slot);
+            let mut records = Vec::new();
+            for position in 1..=store.last_position() {
+                let stored = store.get(position).await.unwrap().unwrap();
+                records.push(disk.verify(&stored.record));
+            }
+            recovered.push(sort(records));
+            *guard = Some(store);
+        }
+        recovered
+    }
+
     pub fn new(modes: Vec<Mode>) -> Arc<Self> {
         let count = modes.len();
         Arc::new(Self {
-            disk: Mutex::new(None),
             identities: (0..count).map(replica_id).collect(),
             modes: Mutex::new(modes),
             held: Mutex::new(vec![BTreeMap::new(); count]),
             timeline: Arc::new(Mutex::new(Vec::new())),
             sent: Mutex::new(0),
+            disk: std::sync::OnceLock::new(),
+            refuse_mints: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    /// Require real durable appends before the simulated transports can acknowledge.
-    pub fn enable_disk(&self, dir: &std::path::Path, roots: Arc<TrustRoots>) {
-        let stores = (0..self.identities.len())
-            .map(|slot| {
-                Arc::new(
-                    WalStore::open(&dir.join(format!("wal-{slot}")), default_log_options())
-                        .unwrap()
-                        .0,
-                )
-            })
-            .collect();
-        *self.disk.lock().unwrap() = Some(DurableReplicas { roots, stores });
-    }
-
-    /// Reopen all independent stores after shutting down the service and check
-    /// every digest against both its original acknowledgments and a quorum.
-    pub fn verify_recovery(&self, dir: &std::path::Path, quorum: usize) {
-        drop(self.disk.lock().unwrap().take().unwrap());
-        let stores: Vec<_> = (0..self.identities.len())
-            .map(|slot| {
-                WalStore::open(&dir.join(format!("wal-{slot}")), default_log_options())
-                    .unwrap()
-                    .0
+    /// Check each acknowledged digest on its own replica and on a quorum
+    /// after reopening the signed logs. Stop all writers before this call.
+    pub async fn verify_recovery(&self, quorum: usize) {
+        let recovered = self.recovered().await;
+        let indexes: Vec<_> = recovered
+            .iter()
+            .map(|records| {
+                records
+                    .intents
+                    .iter()
+                    .map(|r| r.digest())
+                    .chain(records.mints.iter().map(|r| r.digest()))
+                    .chain(records.outcomes.iter().map(|r| r.digest()))
+                    .collect::<std::collections::BTreeSet<_>>()
             })
             .collect();
         let held = self.held.lock().unwrap();
+        assert_eq!(indexes.len(), held.len());
         for (slot, records) in held.iter().enumerate() {
             for digest in records.keys() {
-                assert!(stores[slot].position_of(digest).is_some());
-                assert!(
-                    stores
-                        .iter()
-                        .filter(|s| s.position_of(digest).is_some())
-                        .count()
-                        >= quorum
-                );
+                assert!(indexes[slot].contains(digest));
+                assert!(indexes.iter().filter(|s| s.contains(digest)).count() >= quorum);
             }
         }
     }
@@ -502,23 +550,27 @@ impl Transport for Replicas {
             }
             match mode {
                 Mode::Ack | Mode::Slow(_) => {
-                    let digest = record.digest();
-                    let disk = self
-                        .disk
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|d| (d.roots.clone(), d.stores[slot].clone()));
-                    let position = if let Some((roots, store)) = disk {
-                        let chain = record.chain().unwrap().clone();
-                        let verified = record
-                            .clone()
-                            .verify_with_chain(&chain, &roots, NOW)
-                            .unwrap();
-                        store.append(&verified).await.unwrap().position
+                    if record.kind() == StatementKind::MintRecord
+                        && self.refuse_mints.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(TransportError::Refused(
+                            tatarus_core::Reason::RecordUnavailable,
+                        ));
+                    }
+                    let position = if let Some(disk) = self.disk.get() {
+                        let verified = disk.verify(record);
+                        let guard = disk.stores[slot].lock().await;
+                        guard
+                            .as_ref()
+                            .unwrap()
+                            .append(&verified)
+                            .await
+                            .unwrap()
+                            .position
                     } else {
                         1
                     };
+                    let digest = record.digest();
                     self.held.lock().unwrap()[slot].insert(digest, record.clone());
                     self.timeline.lock().unwrap().push(Event::Acked {
                         replica: slot,
