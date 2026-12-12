@@ -6,7 +6,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+mod malformed;
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ use tatarus_core::{
     BackendName, Namespace, Outcome, Reason, RouteId, Stage, ToolName, UnixMillis, UserHandle,
 };
 use tatarus_devpki::DevCa;
+use tatarus_net::ExpectedServer;
 use tatarus_trace::{
     Attributes, BaggagePolicy, ExportStats, ExportTask, ExporterConfig, ExporterError, Hop, Origin,
     Span, SpanContext, SpanKind, SpanName, SpanSink, SpanStatus, exporter,
@@ -309,6 +312,64 @@ fn nothing_the_caller_sent_beyond_the_trace_reaches_the_collector() {
 }
 
 #[test]
+fn no_part_of_a_refused_traceparent_reaches_the_collector() {
+    let world = World::new();
+    let collector = FakeCollector::start(&world);
+    let mut running = Running::start(
+        &world,
+        ExporterConfig {
+            batch_spans: 64,
+            ..config(collector.address)
+        },
+    );
+    // Each value that Gate 1 refuses, with a tracestate that would be kept
+    // beside a good one.
+    for value in malformed::NOT_A_TRACEPARENT {
+        let (context, origin) =
+            SpanContext::accept(&[value.as_bytes()], &[b"vendor=opaque-state"]).unwrap();
+        assert_eq!(origin, Origin::StartedInvalid, "{value:?}");
+        running
+            .sink
+            .record(span(context).with_attributes(Attributes {
+                trace_origin: Some(origin),
+                ..Attributes::default()
+            }));
+    }
+    let count = u64::try_from(malformed::NOT_A_TRACEPARENT.len()).unwrap();
+    settled(&running.sink, |stats| stats.exported == count);
+    running.stop(&world);
+
+    let raw = String::from_utf8(
+        collector
+            .exports()
+            .iter()
+            .flat_map(|export| export.raw.clone())
+            .collect(),
+    )
+    .unwrap()
+    .to_ascii_lowercase();
+    for absent in [
+        malformed::TRACE,
+        &malformed::TRACE[..16],
+        malformed::CALLER,
+        "opaque-state",
+        "tracestate",
+    ] {
+        assert!(!raw.contains(absent), "{absent} reached the collector");
+    }
+    // Every span is in a trace of the gateway's own, with no parent.
+    let spans = collector.spans();
+    assert_eq!(spans.len(), malformed::NOT_A_TRACEPARENT.len());
+    for span in &spans {
+        assert_eq!(span.get("parentSpanId"), None, "{span}");
+        assert_eq!(
+            attribute(span, "tatarus.trace.origin"),
+            Some(&serde_json::json!({"stringValue": "started_invalid_inbound"}))
+        );
+    }
+}
+
+#[test]
 fn a_full_queue_drops_and_counts_and_never_waits() {
     let world = World::new();
     let collector = FakeCollector::start(&world);
@@ -566,13 +627,111 @@ fn shutdown_gives_a_silent_collector_one_export_deadline_and_no_more() {
         drop(stopped.await);
     }));
     let took = began.elapsed();
-    // One deadline of 500 ms, and some room for a slow machine; never the
-    // ten deadlines that sending each queued batch would take.
-    assert!(took < Duration::from_millis(2_500), "{took:?}");
+    // One deadline of 500 ms, and some room for a slow machine; never a
+    // second deadline, and never the ten that sending each queued batch
+    // would take.
+    assert!(took < Duration::from_millis(900), "{took:?}");
     let stats = sink.stats();
     assert_eq!(stats.exported, 0);
-    assert_eq!(stats.failed.saturating_add(stats.dropped), 10, "{stats:?}");
+    assert_eq!(stats.dropped, 0, "{stats:?}");
+    assert_eq!(
+        stats.failed.saturating_add(stats.abandoned),
+        10,
+        "{stats:?}"
+    );
     assert!(stats.failed <= 2, "{stats:?}");
+}
+
+#[test]
+fn shutdown_during_an_export_ends_one_deadline_after_the_signal() {
+    let world = World::new();
+    let collector = FakeCollector::start(&world);
+    for _ in 0..3 {
+        collector.next(Script::Silence(Duration::from_secs(5)));
+    }
+    let (sink, task) = exporter(
+        ExporterConfig {
+            batch_spans: 1,
+            export_deadline: Duration::from_secs(1),
+            ..config(collector.address)
+        },
+        world.client(),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        sink.record(span(context()));
+    }
+    let mut running = Running::run(&world, sink, task);
+    // The first batch is in flight when the task is told to stop.
+    let waiting = Instant::now();
+    while collector.exports().is_empty() {
+        assert!(waiting.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let took = running.stop(&world);
+    // The batch in flight ends at its own deadline, which is earlier, and
+    // the batches after it share one deadline from the signal: about a
+    // second. Not that second and then a deadline of its own for the next
+    // batch.
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    let stats = running.sink.stats();
+    assert_eq!(stats.queued, 3);
+    assert_eq!(stats.exported, 0);
+    assert_eq!(stats.failed.saturating_add(stats.abandoned), 3, "{stats:?}");
+}
+
+#[test]
+fn a_task_that_is_dropped_counts_what_it_held_as_abandoned() {
+    let world = World::new();
+    let collector = FakeCollector::start(&world);
+    collector.next(Script::Silence(Duration::from_secs(5)));
+    let (sink, task) = exporter(
+        ExporterConfig {
+            batch_spans: 2,
+            ..config(collector.address)
+        },
+        world.client(),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        sink.record(span(context()));
+    }
+    // A timeout around the task cuts it off while its first batch is in
+    // flight: two spans in flight and three queued.
+    world.block_on(async {
+        let cut = tokio::time::timeout(
+            Duration::from_millis(300),
+            task.run(std::future::pending::<()>()),
+        )
+        .await;
+        assert!(cut.is_err());
+    });
+    assert_eq!(collector.exports().len(), 1);
+    assert_eq!(
+        sink.stats(),
+        ExportStats {
+            queued: 5,
+            abandoned: 5,
+            ..ExportStats::default()
+        }
+    );
+    // A span recorded after is refused at once.
+    sink.record(span(context()));
+    assert_eq!(sink.stats().dropped, 1);
+
+    // A task that never ran counts what was queued.
+    let (sink, task) = exporter(config(collector.address), world.client()).unwrap();
+    sink.record(span(context()));
+    drop(task);
+    assert_eq!(
+        sink.stats(),
+        ExportStats {
+            queued: 1,
+            abandoned: 1,
+            ..ExportStats::default()
+        }
+    );
 }
 
 #[test]
@@ -708,6 +867,17 @@ fn a_configuration_outside_its_limits_is_refused() {
     for (config, error) in refused {
         assert_eq!(exporter(config, world.client()).err(), Some(error));
     }
+    // A collector that is to prove one of no SPIFFE IDs could never be sent
+    // a span.
+    let mut nobody_at_all = base.clone();
+    nobody_at_all.collector.expected = ExpectedServer::AnyOf(BTreeSet::new());
+    assert_eq!(
+        exporter(nobody_at_all, world.client()).err(),
+        Some(ExporterError::Collector)
+    );
+    let mut one_of_one = base.clone();
+    one_of_one.collector.expected = ExpectedServer::AnyOf(BTreeSet::from([collector_id()]));
+    assert!(exporter(one_of_one, world.client()).is_ok());
     for config in [
         ExporterConfig {
             queue_spans: 65_536,
@@ -770,8 +940,9 @@ fn shutdown_shares_one_deadline_across_queued_batches() {
             queued: 3,
             exported: 1,
             failed: 1,
-            dropped: 1,
+            dropped: 0,
             rejected: 0,
+            abandoned: 1,
         }
     );
     assert_eq!(collector.exports().len(), 2);
@@ -845,6 +1016,11 @@ fn dropping_the_last_sink_also_limits_the_backlog_to_one_deadline() {
         sink.record(span(context()));
     }
     drop(sink);
+    let began = Instant::now();
     world.block_on(task.run(std::future::pending()));
+    // One deadline of 500 ms from the moment the last sink went, and room
+    // for a slow machine: not one deadline for each queued batch.
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(900), "{took:?}");
     assert_eq!(collector.exports().len(), 1);
 }

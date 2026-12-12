@@ -49,12 +49,17 @@ fn hex_of(bytes: &[u8]) -> String {
     text
 }
 
+/// How many draws an ID may take before the random source is taken to have
+/// failed. A working source gives all zeros once in 2^64 draws or fewer.
+const ID_DRAWS: usize = 4;
+
 /// A new trace ID from the system's random source. It is never all zero.
 ///
 /// # Errors
-/// Returns [`RandomError`] when the random source fails.
+/// Returns [`RandomError`] when the random source fails, and when it gives
+/// all zeros four times running, which a working source does not.
 pub fn new_trace_id() -> Result<TraceId, RandomError> {
-    loop {
+    for _ in 0..ID_DRAWS {
         let bytes = random_array::<16>()?;
         if bytes != [0; 16]
             && let Ok(id) = TraceId::parse(&hex_of(&bytes))
@@ -62,6 +67,7 @@ pub fn new_trace_id() -> Result<TraceId, RandomError> {
             return Ok(id);
         }
     }
+    Err(RandomError)
 }
 
 /// The ID of one span: 16 lower-case hexadecimal digits, not all zero.
@@ -72,14 +78,16 @@ impl SpanId {
     /// A new span ID from the system's random source.
     ///
     /// # Errors
-    /// Returns [`RandomError`] when the random source fails.
+    /// Returns [`RandomError`] when the random source fails, and when it
+    /// gives all zeros four times running, which a working source does not.
     pub fn generate() -> Result<Self, RandomError> {
-        loop {
+        for _ in 0..ID_DRAWS {
             let bytes = random_array::<8>()?;
             if bytes != [0; 8] {
                 return Ok(Self(bytes));
             }
         }
+        Err(RandomError)
     }
 
     /// Reads 16 lower-case hexadecimal digits that are not all zero.
@@ -200,9 +208,17 @@ impl TraceParent {
 }
 
 /// A `tracestate` that was checked. It is opaque: nothing here reads a
-/// member, and it is never written into a span.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// member, it is never written into a span, and its `Debug` form says how
+/// long it is and not what it holds, so that a debug log of a context does
+/// not carry the caller's vendor state either.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TraceState(String);
+
+impl std::fmt::Debug for TraceState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TraceState({} bytes)", self.0.len())
+    }
+}
 
 fn is_key_char(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/')
@@ -244,9 +260,16 @@ impl TraceState {
     /// Reads the `tracestate` of a request: the values of its header lines,
     /// in order. Several lines are one list.
     ///
-    /// Returns `None` for no line, and for a list that is not accepted: one
-    /// over [`MAX_TRACESTATE_BYTES`] or [`MAX_TRACESTATE_MEMBERS`], with an
-    /// empty or malformed member, or with a key that appears twice.
+    /// Empty and white-space-only members are accepted and not kept, as the
+    /// W3C text requires ("Empty and whitespace-only list members are
+    /// allowed. Vendors MUST accept empty tracestate headers", section
+    /// 3.3.1.1): an empty header line, or a comma too many, is one. They
+    /// count towards [`MAX_TRACESTATE_MEMBERS`], as in the list's grammar.
+    ///
+    /// Returns `None` when no member is kept, and for a list that is not
+    /// accepted: one over [`MAX_TRACESTATE_BYTES`] or
+    /// [`MAX_TRACESTATE_MEMBERS`], with a malformed member, or with a key
+    /// that appears twice.
     #[must_use]
     pub fn parse(lines: &[&[u8]]) -> Option<Self> {
         // Every pair of adjacent field lines contributes a comma, even
@@ -262,28 +285,28 @@ impl TraceState {
             }
             joined.push_str(std::str::from_utf8(line).ok()?);
         }
-        if joined.is_empty() {
-            return None;
-        }
+        let mut kept: Vec<&str> = Vec::new();
         let mut keys: Vec<&str> = Vec::new();
-        for member in joined.split(',') {
+        for (index, member) in joined.split(',').enumerate() {
+            if index >= MAX_TRACESTATE_MEMBERS {
+                return None;
+            }
             // White space is allowed around a comma and nowhere else.
             let member = member.trim_matches([' ', '\t']);
+            if member.is_empty() {
+                continue;
+            }
             let (key, value) = member.split_once('=')?;
             if !valid_key(key) || !valid_value(value) || keys.contains(&key) {
                 return None;
             }
             keys.push(key);
-            if keys.len() > MAX_TRACESTATE_MEMBERS {
-                return None;
-            }
+            kept.push(member);
         }
-        let normal = joined
-            .split(',')
-            .map(|member| member.trim_matches([' ', '\t']))
-            .collect::<Vec<_>>()
-            .join(",");
-        Some(Self(normal))
+        if kept.is_empty() {
+            return None;
+        }
+        Some(Self(kept.join(",")))
     }
 
     /// The header value: the members, separated by commas.

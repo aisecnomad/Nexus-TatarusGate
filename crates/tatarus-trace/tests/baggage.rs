@@ -136,16 +136,12 @@ fn a_list_over_a_limit_is_dropped_whole() {
     assert_eq!(accept(&policy(), &[&at_limit]).as_deref(), Some("txn=a"));
     assert_eq!(accept(&policy(), &[&format!("{at_limit}z")]), None);
 
-    // One member of 4096 bytes is read, one of 4097 is not.
+    // One member may take all the list allows: the W3C text of 30 May 2024
+    // sets no limit of its own for a member.
     let member = |bytes: usize| format!("pad={}", "x".repeat(bytes - "pad=".len()));
-    assert_eq!(
-        accept(&policy(), &[&format!("txn=a,{}", member(4096))]).as_deref(),
-        Some("txn=a")
-    );
-    assert_eq!(
-        accept(&policy(), &[&format!("txn=a,{}", member(4097))]),
-        None
-    );
+    let widest = format!("txn=a,{}", member(8192 - "txn=a,".len()));
+    assert_eq!(widest.len(), 8192);
+    assert_eq!(accept(&policy(), &[&widest]).as_deref(), Some("txn=a"));
 }
 
 #[test]
@@ -184,6 +180,9 @@ fn a_key_that_cannot_be_a_baggage_key_is_refused_by_the_policy() {
 
 #[test]
 fn split_and_coalesced_empty_members_have_the_same_result() {
+    // Unlike `tracestate`, the grammar of baggage has no empty member, and
+    // an empty header line adds one: the list is refused however the lines
+    // are split.
     let policy = policy();
     assert_eq!(accept(&policy, &[",txn=a"]), None);
     assert_eq!(accept(&policy, &["", "txn=a"]), None);

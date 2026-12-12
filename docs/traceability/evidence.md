@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 856 named tests.
+Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 858 named tests.
 
 ## By section
 
@@ -701,7 +701,7 @@ Tests:
 
 Partial; not security-critical; components at level primitives.
 
-**Shows.** SpanContext::accept, the check Gate 1 is to make, continues a well formed context and starts a new trace for 29 malformed traceparent values, for bytes that are not text and for two traceparent values; none of the received IDs or the tracestate that came with them is in the outbound headers or in an exported span. A tracestate over 512 bytes or 32 members, with a repeated key or outside the grammar is dropped while the trace continues.
+**Shows.** SpanContext::accept, the check Gate 1 is to make, continues a well formed context and starts a new trace for 29 malformed traceparent values, for bytes that are not text and for two traceparent values; none of the received IDs or the tracestate that came with them is in the outbound headers. A span made from each of the 29 refused contexts reaches the collector with none of those IDs or that tracestate in its bytes and with no parent. A tracestate over 512 bytes or 32 members, with a repeated key or outside the grammar is dropped while the trace continues; empty members, which the W3C text requires a receiver to accept, are accepted and not sent on.
 
 **Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). Receipts: the library does not write them, so that no malformed value reaches a receipt is not shown.
 
@@ -710,7 +710,9 @@ Tests:
 - `tatarus-trace::context::a_traceparent_that_is_not_version_00_exactly_starts_a_new_trace_and_none_of_it_is_kept`
 - `tatarus-trace::context::two_traceparents_start_a_new_trace_even_when_each_is_well_formed`
 - `tatarus-trace::context::a_tracestate_that_is_not_accepted_is_discarded_and_the_trace_continues`
+- `tatarus-trace::context::empty_members_are_accepted_and_not_kept_however_the_lines_are_split`
 - `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+- `tatarus-trace::export::no_part_of_a_refused_traceparent_reaches_the_collector`
 
 ### LIFE-017: A gate 1 failure refuses the connection or returns 401
 
@@ -3820,9 +3822,9 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A span of tatarus-trace has a fixed name and a closed set of typed attributes, none of which takes free text. Seeded tracestate and baggage values, a baggage member holding an e-mail address, and the IDs of a refused traceparent are absent from every byte the collector received.
+**Shows.** A span of tatarus-trace has a fixed name and a closed set of typed attributes, none of which takes free text, and no field for baggage or a tracestate. Seeded tracestate values and the IDs of refused traceparent values are absent from every byte the collector received. Seeded baggage, including a member holding an e-mail address, is absent too, by the type: the test cannot hand it to the exporter.
 
-**Does not show.** Traces only, and only spans made by this library: receipts, metrics, logs and the baggage sent to internal hops are not covered (TR5). The seeded prompt, tool arguments, tool result and user token of the verification are not sent through a gateway, because none calls the library (TR1).
+**Does not show.** Traces only, and only spans made by this library: receipts, metrics, logs and the baggage sent to internal hops are not covered (TR5). The seeded prompt, tool arguments, tool result and user token of the verification are not sent through a gateway, because none calls the library (TR1). The attribute types check shape and not origin, so a caller that sets one from a request field exports it (TR11).
 
 Tests:
 - `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
@@ -4131,12 +4133,13 @@ Tests:
 - `tatarus-trace::context::no_traceparent_starts_a_new_trace_and_a_tracestate_alone_is_discarded`
 - `tatarus-trace::context::a_tracestate_that_is_not_accepted_is_discarded_and_the_trace_continues`
 - `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+- `tatarus-trace::export::no_part_of_a_refused_traceparent_reaches_the_collector`
 
 ### OBS-116: Trace baggage is restricted to an allowlist
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** BaggagePolicy keeps only allowlisted keys, matched exactly, and drops their properties; the other members are absent from the baggage sent on. A list that is malformed, over 8192 bytes or 180 members, with a member over 4096 bytes, or naming an allowed key twice is dropped whole. No baggage member, allowed or not, is in an exported span.
+**Shows.** BaggagePolicy keeps only allowlisted keys, matched exactly, and drops their properties; the other members are absent from the baggage sent on. A list that is malformed, over 8192 bytes or 180 members, or naming an allowed key twice is dropped whole, and so is one with an empty member, which the baggage grammar does not have. A Span has no field that takes baggage, so no member can be exported: that holds by the type, and the test of the collector bytes does not hand baggage to the exporter.
 
 **Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The value of an allowed key is carried as sent and is not checked (TR5).
 

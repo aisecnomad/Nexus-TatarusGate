@@ -4,9 +4,9 @@
 //! # The request path
 //!
 //! [`SpanSink::record`] puts a span in the queue or, if the queue is full,
-//! drops it and counts it. It does not wait, does not allocate beyond the
-//! span, and has no error to return. The queue is the only memory the
-//! exporter holds beyond one batch in flight.
+//! drops it and counts it. It does not wait and has no error to return. The
+//! queue takes its memory in blocks as it fills, up to its configured size,
+//! and is the only memory the exporter holds beyond one batch.
 //!
 //! # The export
 //!
@@ -16,6 +16,14 @@
 //! configured SPIFFE ID, inside the export deadline. A batch that is not
 //! accepted is counted and dropped. It is not sent again: a collector that
 //! is down costs the spans of the outage and nothing else.
+//!
+//! # Stopping
+//!
+//! The task stops when its shutdown signal completes or when every sink is
+//! dropped. From that moment, what is still queued, and the batch in
+//! flight, share one export deadline; what is not sent by then is counted
+//! as abandoned. A task that is dropped instead of being let to finish
+//! counts what it held as abandoned too.
 //!
 //! A trace is not evidence. What a call was and what was decided is in the
 //! signed receipt, which is written before the answer and does not depend
@@ -30,7 +38,7 @@ use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::Full;
-use tatarus_net::{Client, Destination};
+use tatarus_net::{Client, Destination, ExpectedServer};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -54,7 +62,10 @@ pub struct ExporterConfig {
     pub queue_spans: usize,
     /// How many spans go in one request: 1 to [`MAX_BATCH_SPANS`].
     pub batch_spans: usize,
-    /// How long a span may wait for its batch to fill: 10 ms to 60 s.
+    /// How long the task waits for a batch to fill once it has taken the
+    /// batch's first span: 10 ms to 60 s. The task takes no span while an
+    /// export is in flight, so a span can wait up to an export deadline
+    /// more than this.
     pub batch_interval: Duration,
     /// How long one export may take: 100 ms to 30 s.
     pub export_deadline: Duration,
@@ -91,6 +102,10 @@ pub enum ExporterError {
     /// The export deadline is under 100 ms or over 30 s.
     #[error("the export deadline is 100 ms to 30 s")]
     Deadline,
+    /// The collector is to prove one of an empty set of SPIFFE IDs, so no
+    /// server could ever be sent a span.
+    #[error("the collector is named by no SPIFFE ID")]
+    Collector,
 }
 
 #[derive(Debug, Default)]
@@ -100,15 +115,21 @@ struct Counters {
     exported: AtomicU64,
     rejected: AtomicU64,
     failed: AtomicU64,
+    abandoned: AtomicU64,
 }
 
 /// What became of the spans handed to a [`SpanSink`], since it was made.
+///
+/// Every queued span ends in exactly one of `exported`, `rejected`, `failed`
+/// and `abandoned`, so once the task has ended, `queued` is their sum. The
+/// counts are read one at a time: while spans are recorded and sent, a
+/// snapshot can be off by the spans in motion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExportStats {
     /// Spans that were put in the queue.
     pub queued: u64,
-    /// Spans refused by a full or closed queue, plus queued spans that
-    /// could not be attempted before the shutdown deadline.
+    /// Spans refused at [`SpanSink::record`]: the queue was full, or the
+    /// task had stopped. They were never queued.
     pub dropped: u64,
     /// Spans a collector accepted.
     pub exported: u64,
@@ -118,6 +139,11 @@ pub struct ExportStats {
     /// deadline, no connection, a server that is not the collector, or a
     /// status other than `200`.
     pub failed: u64,
+    /// Queued spans the task gave up on: those not sent by the deadline
+    /// that began when the task was told to stop, and those it still held
+    /// when it was dropped. A batch that was in flight when the task was
+    /// dropped may have reached the collector all the same.
+    pub abandoned: u64,
 }
 
 /// The request path's end of the exporter. Cloning it is cheap, and every
@@ -149,6 +175,7 @@ impl SpanSink {
             exported: read(&self.counters.exported),
             rejected: read(&self.counters.rejected),
             failed: read(&self.counters.failed),
+            abandoned: read(&self.counters.abandoned),
         }
     }
 }
@@ -157,6 +184,10 @@ impl SpanSink {
 #[derive(Debug)]
 pub struct ExportTask {
     queue: mpsc::Receiver<Span>,
+    /// The spans taken off the queue and not yet settled: the batch being
+    /// filled, or the one in flight. Held here, and not in a local of
+    /// [`ExportTask::run`], so that a task that is dropped counts them.
+    batch: Vec<Span>,
     writer: BatchWriter,
     batch_spans: usize,
     batch_interval: Duration,
@@ -200,6 +231,9 @@ pub fn exporter(
     {
         return Err(ExporterError::Deadline);
     }
+    if matches!(&config.collector.expected, ExpectedServer::AnyOf(ids) if ids.is_empty()) {
+        return Err(ExporterError::Collector);
+    }
     let (sender, receiver) = mpsc::channel(config.queue_spans);
     let counters = Arc::new(Counters::default());
     Ok((
@@ -209,6 +243,7 @@ pub fn exporter(
         },
         ExportTask {
             queue: receiver,
+            batch: Vec::new(),
             writer: BatchWriter {
                 counters,
                 client,
@@ -224,20 +259,20 @@ pub fn exporter(
 
 impl ExportTask {
     /// Sends batches until `shutdown` completes or every [`SpanSink`] is
-    /// dropped, then sends what is still queued, inside one more export
-    /// deadline, and returns.
+    /// dropped. From that moment, the batch in flight and what is still
+    /// queued share one export deadline; the task then returns, and what it
+    /// could not send by then is counted as abandoned.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         tokio::pin!(shutdown);
-        let mut batch = Vec::new();
         let give_up = loop {
             tokio::select! {
                 biased;
                 () = &mut shutdown => break self.deadline(),
-                ready = self.fill(&mut batch) => if !ready { break self.deadline(); },
+                ready = self.fill() => if !ready { break self.deadline(); },
             }
             let deadline = self.deadline();
             let stop = {
-                let sending = self.writer.export(&batch, deadline);
+                let sending = self.writer.export(&self.batch, deadline);
                 tokio::pin!(sending);
                 tokio::select! {
                     biased;
@@ -251,12 +286,12 @@ impl ExportTask {
                     () = &mut sending => self.queue.is_closed().then_some(deadline),
                 }
             };
-            batch.clear();
+            self.batch.clear();
             if let Some(stop) = stop {
                 break stop;
             }
         };
-        self.drain(batch, give_up).await;
+        self.drain(give_up).await;
     }
 
     fn deadline(&self) -> Instant {
@@ -264,24 +299,26 @@ impl ExportTask {
         now.checked_add(self.export_deadline).unwrap_or(now)
     }
 
-    /// Keep partially collected spans in the caller's batch across cancellation.
-    async fn fill(&mut self, batch: &mut Vec<Span>) -> bool {
+    /// Fills [`ExportTask::batch`] until it is full or its interval has
+    /// passed. Returns `false` when every sink is gone: the task is to stop.
+    /// The spans taken stay in the batch if this is cancelled.
+    async fn fill(&mut self) -> bool {
         if self.queue.is_closed() {
             return false;
         }
         let Some(first) = self.queue.recv().await else {
             return false;
         };
-        batch.push(first);
+        self.batch.push(first);
         let Some(full_at) = Instant::now().checked_add(self.batch_interval) else {
             return true;
         };
-        while batch.len() < self.batch_spans && !self.queue.is_closed() {
+        while self.batch.len() < self.batch_spans && !self.queue.is_closed() {
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(full_at) => break,
                 span = self.queue.recv() => match span {
-                    Some(span) => batch.push(span),
+                    Some(span) => self.batch.push(span),
                     None => return false,
                 },
             }
@@ -289,34 +326,53 @@ impl ExportTask {
         !self.queue.is_closed()
     }
 
-    /// The partial batch and every queued batch share one absolute deadline.
-    async fn drain(&mut self, mut batch: Vec<Span>, give_up: Instant) {
+    /// Sends the batch being filled and every queued batch, all inside one
+    /// absolute deadline, and counts what is left at it as abandoned.
+    async fn drain(&mut self, give_up: Instant) {
         self.queue.close();
         loop {
-            while batch.len() < self.batch_spans {
+            while self.batch.len() < self.batch_spans {
                 let Some(span) = self.queue.recv().await else {
                     break;
                 };
-                batch.push(span);
+                self.batch.push(span);
             }
-            if batch.is_empty() {
+            if self.batch.is_empty() {
                 return;
             }
             if Instant::now() >= give_up {
-                let spans = u64::try_from(batch.len()).unwrap_or(u64::MAX);
-                self.writer
-                    .counters
-                    .dropped
-                    .fetch_add(spans, Ordering::Relaxed);
+                self.writer.abandon(self.batch.len());
             } else {
-                self.writer.export(&batch, give_up).await;
+                self.writer.export(&self.batch, give_up).await;
             }
-            batch.clear();
+            self.batch.clear();
         }
     }
 }
 
+impl Drop for ExportTask {
+    /// A task that is dropped before it finished, such as one cut off by a
+    /// timeout around [`ExportTask::run`], did not settle the spans it held
+    /// or the spans still queued: they are counted as abandoned. A task
+    /// that finished holds none.
+    fn drop(&mut self) {
+        self.queue.close();
+        let mut held = self.batch.len();
+        while self.queue.try_recv().is_ok() {
+            held = held.saturating_add(1);
+        }
+        self.writer.abandon(held);
+    }
+}
+
 impl BatchWriter {
+    fn abandon(&self, spans: usize) {
+        if spans > 0 {
+            let spans = u64::try_from(spans).unwrap_or(u64::MAX);
+            self.counters.abandoned.fetch_add(spans, Ordering::Relaxed);
+        }
+    }
+
     async fn export(&self, batch: &[Span], deadline: Instant) {
         let spans = u64::try_from(batch.len()).unwrap_or(u64::MAX);
         let rejected = self.send(batch, deadline).await;

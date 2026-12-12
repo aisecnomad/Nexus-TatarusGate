@@ -4,12 +4,13 @@
 #![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod malformed;
+
 use std::collections::BTreeSet;
 
+use malformed::{CALLER, NOT_A_TRACEPARENT, TRACE};
 use tatarus_trace::{Hop, Origin, SpanContext, SpanId, TraceParent, TraceState};
 
-const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
-const CALLER: &str = "00f067aa0ba902b7";
 const GOOD: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
 fn accept(traceparent: &[&str], tracestate: &[&str]) -> (SpanContext, Origin) {
@@ -48,47 +49,6 @@ fn a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_
     assert_eq!(child.parent(), Some(context.span_id()));
     assert_ne!(child.span_id(), context.span_id());
 }
-
-/// Values that are not a version 00 traceparent.
-const NOT_A_TRACEPARENT: &[&str] = &[
-    "",
-    " ",
-    "00",
-    "garbage",
-    // Another version, and the version that is never valid.
-    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    // A later version with a field this version does not know.
-    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-what",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-what",
-    // Upper case.
-    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01",
-    // An ID of all zeros.
-    "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
-    // Too short, too long, and not hexadecimal.
-    "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e47366-00f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g",
-    "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902bg-01",
-    // The right length with the fields in the wrong places.
-    "00-4bf92f3577b34da6a3ce929d0e0e47-3600f067aa0ba902b7-01",
-    "00_4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7_01",
-    "0-04bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    // White space, a control character, and a second value in one line.
-    " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 ",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01,00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    // Digits that are not ASCII, and a sign a number parser would take.
-    "00-４bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-+0f067aa0ba902b7-01",
-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+1",
-];
 
 #[test]
 fn a_traceparent_that_is_not_version_00_exactly_starts_a_new_trace_and_none_of_it_is_kept() {
@@ -186,9 +146,6 @@ fn a_tracestate_that_is_not_accepted_is_discarded_and_the_trace_continues() {
         vec!["vendor"],
         vec!["=value"],
         vec!["vendor="],
-        vec!["vendor=a,,other=b"],
-        vec!["vendor=a,"],
-        vec![""],
         // Keys and values outside the grammar.
         vec!["Vendor=a"],
         vec!["1vendor=a"],
@@ -283,9 +240,66 @@ fn span_ids_are_sixteen_digits_never_zero_and_differ() {
 }
 
 #[test]
-fn split_and_coalesced_empty_members_have_the_same_result() {
-    assert!(TraceState::parse(&[b",a=x"]).is_none());
-    assert!(TraceState::parse(&[b"", b"a=x"]).is_none());
-    assert!(TraceState::parse(&[b"a=x", b""]).is_none());
-    assert!(TraceState::parse(&[b"a=x", b"b=y"]).is_some());
+fn empty_members_are_accepted_and_not_kept_however_the_lines_are_split() {
+    // W3C Trace Context, section 3.3.1.1: "Empty and whitespace-only list
+    // members are allowed. Vendors MUST accept empty tracestate headers".
+    for lines in [
+        vec!["vendor=a,,other=b"],
+        vec!["vendor=a, ,other=b"],
+        vec!["vendor=a,\t,other=b,"],
+        vec![",vendor=a,other=b"],
+        vec!["", "vendor=a,other=b"],
+        vec!["vendor=a", "", "other=b"],
+        vec!["vendor=a,other=b", ""],
+        vec!["vendor=a", " ", "other=b"],
+    ] {
+        let (context, origin) = accept(&[GOOD], &lines);
+        assert_eq!(origin, Origin::Continued, "{lines:?}");
+        assert_eq!(
+            context.outbound(Hop::Internal).tracestate.as_deref(),
+            Some("vendor=a,other=b"),
+            "{lines:?}"
+        );
+    }
+
+    // A header with nothing in it is accepted, and there is nothing to send
+    // on: the trace continues.
+    for lines in [vec![""], vec![" "], vec!["", ""], vec![",,"]] {
+        let (context, origin) = accept(&[GOOD], &lines);
+        assert_eq!(origin, Origin::Continued, "{lines:?}");
+        assert_eq!(context.trace_id().as_str(), TRACE, "{lines:?}");
+        assert_eq!(
+            context.outbound(Hop::Internal).tracestate,
+            None,
+            "{lines:?}"
+        );
+    }
+
+    // An empty member is a member of the list, as in its grammar: 32 in all
+    // are read, 33 are not.
+    let with_an_empty = |count: usize| {
+        let mut members: Vec<String> = (1..count).map(|n| format!("k{n}=v")).collect();
+        members.push(String::new());
+        members.join(",")
+    };
+    assert_eq!(
+        TraceState::parse(&[with_an_empty(32).as_bytes()])
+            .unwrap()
+            .as_str(),
+        with_an_empty(32).trim_end_matches(',')
+    );
+    assert!(TraceState::parse(&[with_an_empty(33).as_bytes()]).is_none());
+}
+
+#[test]
+fn a_debug_print_of_a_context_does_not_show_the_callers_tracestate() {
+    let (context, _) = accept(&[GOOD], &["vendor=secret-tenant-4711"]);
+    let printed = format!("{context:?}");
+    assert!(!printed.contains("secret-tenant-4711"), "{printed}");
+    assert!(printed.contains("TraceState(25 bytes)"), "{printed}");
+    // The header the next hop gets is unchanged.
+    assert_eq!(
+        context.outbound(Hop::Internal).tracestate.as_deref(),
+        Some("vendor=secret-tenant-4711")
+    );
 }

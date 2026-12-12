@@ -11,8 +11,9 @@
 //! - [`baggage`]: baggage held to an allowlist (`OBS-116`) and never handed
 //!   to a destination outside the boundary (`OBS-126`).
 //! - [`span`]: a span whose name is one of a fixed list and whose attributes
-//!   are a closed set of typed values, so that no request content can be
-//!   written into one (`OBS-003`, `OBS-120`).
+//!   are a closed set of typed values, none of them free text (`OBS-003`,
+//!   `OBS-120`). The types check shape and not origin: which values go in
+//!   is the caller's choice.
 //! - [`otlp`] and [`export`]: the OTLP/HTTP JSON encoding, and an exporter
 //!   with a bounded queue that never blocks or fails a request
 //!   (`LIFE-112`).
@@ -58,7 +59,7 @@ pub mod span;
 
 pub use baggage::{
     Baggage, BaggagePolicy, InvalidBaggageKey, MAX_BAGGAGE_BYTES, MAX_BAGGAGE_KEY_BYTES,
-    MAX_BAGGAGE_MEMBER_BYTES, MAX_BAGGAGE_MEMBERS,
+    MAX_BAGGAGE_MEMBERS,
 };
 pub use context::{
     Hop, InvalidTraceParent, MAX_TRACESTATE_BYTES, MAX_TRACESTATE_MEMBERS, Origin, OutboundTrace,

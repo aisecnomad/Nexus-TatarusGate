@@ -12,12 +12,13 @@ use std::collections::BTreeSet;
 
 use crate::context::Hop;
 
-/// The most bytes of baggage that are read (W3C Baggage, section 3.3.2).
+/// The most bytes of baggage that are read, all header lines together (W3C
+/// Baggage, Candidate Recommendation Snapshot of 30 May 2024, section 3.3.2:
+/// a platform must carry a list of up to 8192 bytes and 64 members).
 pub const MAX_BAGGAGE_BYTES: usize = 8192;
-/// The most members of a baggage list.
+/// The most members of a baggage list: what the list's grammar allows
+/// (section 3.3.1, `list-member 0*179( OWS "," OWS list-member )`).
 pub const MAX_BAGGAGE_MEMBERS: usize = 180;
-/// The most bytes of one member.
-pub const MAX_BAGGAGE_MEMBER_BYTES: usize = 4096;
 /// The most bytes of a key on the allowlist.
 pub const MAX_BAGGAGE_KEY_BYTES: usize = 64;
 
@@ -98,8 +99,9 @@ impl BaggagePolicy {
     /// Only the members whose key is allowed are kept, without their
     /// properties. Nothing is kept of a list that is over
     /// [`MAX_BAGGAGE_BYTES`] or [`MAX_BAGGAGE_MEMBERS`], has a member that
-    /// does not follow the format or is over [`MAX_BAGGAGE_MEMBER_BYTES`],
-    /// or names an allowed key twice.
+    /// does not follow the format, or names an allowed key twice. An empty
+    /// member, which an empty header line also makes, does not follow it:
+    /// unlike `tracestate`, the baggage grammar has none.
     #[must_use]
     pub fn accept(&self, lines: &[&[u8]]) -> Baggage {
         self.read(lines).unwrap_or_default()
@@ -128,9 +130,6 @@ impl BaggagePolicy {
                 return None;
             }
             let member = trim(member);
-            if member.len() > MAX_BAGGAGE_MEMBER_BYTES {
-                return None;
-            }
             let mut parts = member.split(';');
             let (key, value) = parts.next()?.split_once('=')?;
             let (key, value) = (trim(key), trim(value));

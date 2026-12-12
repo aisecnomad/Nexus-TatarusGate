@@ -4,11 +4,19 @@
 //! # What a span can say
 //!
 //! By default no trace carries raw personal data out of the boundary
-//! (`OBS-003`). A span here cannot carry any: its name is one of a fixed
+//! (`OBS-003`). A span here takes no free text: its name is one of a fixed
 //! list, and each attribute is a value of a type whose constructor checked
 //! it. There is no attribute that takes a string, so no header, argument,
-//! prompt, token claim, baggage member or `tracestate` can be written into
-//! one. The user is the opaque handle and nothing else (`OBS-120`).
+//! prompt or token claim can be written into one as it is, and a span has
+//! no place for baggage or a `tracestate` at all. The user is the opaque
+//! handle and nothing else (`OBS-120`).
+//!
+//! The types check shape, not origin. A tool name, a SPIFFE ID or a label
+//! is checked for its characters and its length, and a string a caller
+//! chose that fits them, such as a tool name the registry did not match or
+//! data written in those characters, is exported as it is. Set attributes
+//! from what the gateway resolved (the registry's tool, the verified
+//! workload), never from the request's own fields.
 
 use tatarus_core::{
     BackendName, Namespace, Outcome, Reason, RouteId, SpiffeId, Stage, ToolName, UnixMillis,
@@ -87,7 +95,9 @@ pub struct Attributes {
     pub route: Option<RouteId>,
     /// The backend (`tatarus.backend`).
     pub backend: Option<BackendName>,
-    /// The tool, once it was matched against the registry (`tatarus.tool`).
+    /// The tool the registry matched (`tatarus.tool`). Nothing here checks
+    /// that it was matched: set it from the registry entry, not from the
+    /// name the request gave.
     pub tool: Option<ToolName>,
     /// Whether the trace was continued or started here
     /// (`tatarus.trace.origin`).
