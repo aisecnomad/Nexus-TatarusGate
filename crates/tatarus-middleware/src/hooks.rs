@@ -213,7 +213,8 @@ mod tests {
         async fn authorize(&self, _: &Scope, _: Check<'_>) -> Decision {
             Decision::Deny
         }
-        async fn hook(&self, _: Peer, event: &Event) -> Decision {
+        async fn authenticated_hook(&self, caller: crate::HookPeer, event: &Event) -> Decision {
+            assert_eq!(caller.pid(), std::process::id());
             self.0.fetch_add(1, Ordering::Relaxed);
             if event.session != "abc" || event.input != json!({"command":"hello"}) {
                 return Decision::Deny;

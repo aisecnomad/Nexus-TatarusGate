@@ -11,6 +11,15 @@ tatarus-core = { path = "../tatarus-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tatarus-middleware = { path = "../tatarus-middleware", version = "0.1.0" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+
 [dev-dependencies]
 proptest = { workspace = true }
 

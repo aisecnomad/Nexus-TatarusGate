@@ -2692,8 +2692,13 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
+ "serde_json",
+ "tatarus-canon",
  "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-middleware",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

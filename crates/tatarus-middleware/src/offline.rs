@@ -152,6 +152,33 @@ impl VerifiedProfile {
         event: &Event,
         engine: &impl LocalEngine,
     ) -> Decision {
+        self.evaluate(state, now, peer, event, engine, None)
+    }
+
+    /// Check the exact tree from an independently authenticated daemon
+    /// registration before screening or committing a positive receipt.
+    #[must_use]
+    pub fn decide_for_tree(
+        &self,
+        state: &State,
+        now: UnixMillis,
+        peer: Peer,
+        event: &Event,
+        engine: &impl LocalEngine,
+        tree: &Txn,
+    ) -> Decision {
+        self.evaluate(state, now, peer, event, engine, Some(tree))
+    }
+
+    fn evaluate(
+        &self,
+        state: &State,
+        now: UnixMillis,
+        peer: Peer,
+        event: &Event,
+        engine: &impl LocalEngine,
+        tree: Option<&Txn>,
+    ) -> Decision {
         let profile = &self.0;
         let start = profile.synchronized.plus(STALE);
         let valid = event.valid()
@@ -163,7 +190,10 @@ impl VerifiedProfile {
             && now >= start
             && now < profile.expires
             && now < start.plus(MAX_OFFLINE);
-        let operation = valid.then(|| engine.resolve(peer, event)).flatten();
+        let operation = valid
+            .then(|| engine.resolve(peer, event))
+            .flatten()
+            .filter(|operation| tree.is_none_or(|expected| expected == &operation.tree));
         let allowed = operation.as_ref().is_some_and(|op| {
             matches!(op.action, Action::LocalEdit | Action::SandboxedTest)
                 && op.confined
