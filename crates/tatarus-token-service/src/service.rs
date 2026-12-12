@@ -947,21 +947,18 @@ pub enum MintError {
     /// with a dispatch intent of its own.
     #[error("a token was already minted for operation `{0}`")]
     OperationAlreadyMinted(OperationId),
-    /// The exchange names a tool the entry file marks as high-impact, or puts under a
-    /// cumulative limit, and names no operation. A call of such a tool is dispatched under a
-    /// dispatch intent, and its token is minted for that one operation, so the exchange names
-    /// it ([`ExchangeRequest::operation_binding`]).
-    #[error("an exchange toward high-impact tool `{tool}` of `{backend}` must name its operation")]
+    /// Only an exchange under a dispatch intent can issue a token for a high-impact
+    /// or limited tool ([`ExchangeRequest::operation_binding`]).
+    #[error("a token for high-impact tool `{tool}` of `{backend}` requires an operation")]
     OperationRequired {
         /// The backend entry.
         backend: BackendName,
         /// The high-impact tool.
         tool: ToolName,
     },
-    /// The exchange names no tool toward a backend whose entry marks tools as high-impact or
-    /// puts them under a cumulative limit. A token for every tool of the backend would reach
-    /// those tools under no intent, so the exchange names the tool it is for.
-    #[error("an exchange toward `{0}`, which has high-impact tools, must name the tool it is for")]
+    /// A token for every tool of the backend would reach high-impact or limited
+    /// tools without an intent. The mint must name the tool.
+    #[error("a token for `{0}`, which has high-impact tools, must name the tool it is for")]
     ToolSelectorRequired(BackendName),
     /// The tool is under a cumulative limit and the exchange carries no canonical request to
     /// read the amount from ([`ExchangeRequest::canonical_request`], `RMP-037`).
@@ -1584,6 +1581,30 @@ fn check_advisory_label(label: Option<&str>) -> Result<(), MintError> {
             Err(MintError::InvalidParameter("invalid advisory_label"))
         }
         Some(_) | None => Ok(()),
+    }
+}
+
+/// Check every way to issue a token against the current signed catalog (RMP-037).
+/// Only an exchange can bind an operation. It must then verify the held intent.
+fn check_tool_binding(
+    backend: Option<&MinimalBackendEntry>,
+    tool: Option<&ToolName>,
+    operation: Option<&(OperationId, Sha256Digest)>,
+) -> Result<(), MintError> {
+    let Some(backend) = backend else {
+        return Ok(()); // The resolved target is an agent.
+    };
+    match tool {
+        Some(tool) if operation.is_none() && backend.is_high_impact(tool) => {
+            Err(MintError::OperationRequired {
+                backend: backend.name.clone(),
+                tool: tool.clone(),
+            })
+        }
+        None if backend.has_high_impact_tools() => {
+            Err(MintError::ToolSelectorRequired(backend.name.clone()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -2661,7 +2682,8 @@ impl TokenService {
         // A root carries no approval and bypasses the exchange rules. Apply rule 11 here too:
         // neither a destructive scope nor a target whose taint cannot be read may gain
         // authority through this entry point when the same exchange would require approval.
-        if let Some(backend) = self.catalog.backend_by_name(&req.target_backend)
+        let backend_entry = self.catalog.backend_by_name(&req.target_backend);
+        if let Some(backend) = backend_entry
             && (backend.external_sink
                 || req
                     .requested_scopes
@@ -2672,6 +2694,8 @@ impl TokenService {
                 ExchangeError::ApprovalRequired,
             )));
         }
+
+        check_tool_binding(backend_entry, req.target_tool.as_ref(), None)?;
 
         let agent_max_hops = agent.max_hops.unwrap_or(HOPS_DEFAULT);
         if agent_max_hops > HOPS_CEILING {
@@ -2928,6 +2952,12 @@ impl TokenService {
             .resolve_target(&req.target_backend)
             .ok_or_else(|| MintError::UnregisteredEntry(req.target_backend.as_str().to_owned()))?;
 
+        // Reject an impossible root before the adapter consumes a one-use credential.
+        check_tool_binding(
+            self.catalog.backend_by_name(&req.target_backend),
+            req.target_tool.as_ref(),
+            None,
+        )?;
         let bootstrap = router.bootstrap_exchange(
             req.provider,
             req.flow,
@@ -3282,23 +3312,11 @@ impl TokenService {
         // from nothing the caller says, and they must be the bytes the binding names, which
         // the intent on record names too.
         let backend_entry = self.catalog.backend_by_name(&req.target_backend);
-        match &req.target_tool {
-            Some(tool) => {
-                if req.operation_binding.is_none()
-                    && backend_entry.is_some_and(|entry| entry.is_high_impact(tool))
-                {
-                    return Err(MintError::OperationRequired {
-                        backend: req.target_backend.clone(),
-                        tool: tool.clone(),
-                    });
-                }
-            }
-            None => {
-                if backend_entry.is_some_and(MinimalBackendEntry::has_high_impact_tools) {
-                    return Err(MintError::ToolSelectorRequired(req.target_backend.clone()));
-                }
-            }
-        }
+        check_tool_binding(
+            backend_entry,
+            req.target_tool.as_ref(),
+            req.operation_binding.as_ref(),
+        )?;
         let canonical_request: Option<&[u8]> =
             match (&req.canonical_request, &req.operation_binding) {
                 (None, _) => None,
@@ -3732,22 +3750,28 @@ impl TokenService {
         // change, since marking does not withdraw the grant; and the tree may have read untrusted
         // and sensitive content since the mint, which the service cannot see either. A token
         // that carries an approval is refused below, as not renewable at all.
+        let backend_entry = self.catalog.backend_by_name(&req.target_backend);
         if prev.approval.is_none()
-            && self
-                .catalog
-                .backend_by_name(&req.target_backend)
-                .is_some_and(|backend| {
-                    backend.external_sink
-                        || prev
-                            .scope
-                            .names()
-                            .any(|scope| backend.destructive_scopes.contains(scope))
-                })
+            && backend_entry.is_some_and(|backend| {
+                backend.external_sink
+                    || prev
+                        .scope
+                        .names()
+                        .any(|scope| backend.destructive_scopes.contains(scope))
+            })
         {
             return Err(MintError::CoreMint(CoreMintError::Refused(
                 ExchangeError::ApprovalRequired,
             )));
         }
+
+        // The signed catalog can now require an operation even though the grant
+        // is unchanged. Use the original selector, never a replacement from the caller.
+        check_tool_binding(
+            backend_entry,
+            prev_meta.target_tool.as_ref(),
+            prev_meta.operation_binding.as_ref(),
+        )?;
 
         let actor_isolation = actor_agent.effective_isolation();
         self.enforce_pod_state_isolation(
