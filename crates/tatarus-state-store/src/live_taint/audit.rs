@@ -2,7 +2,7 @@
 //! An aligned verdict is only eligibility for a fresh authorization check.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tatarus_core::{Clock, Sha256Digest, TaintView, TicketId, UnixMillis};
@@ -16,6 +16,7 @@ use super::{Authority, Exposure, Scope, Snapshot, Unavailable};
 
 struct Binding {
     scope: Scope,
+    minimum: AtomicI64,
     digest: Sha256Digest,
     expiry: UnixMillis,
     floor: TaintView,
@@ -80,6 +81,7 @@ impl<'a> LiveAudits<'a> {
         input.tree_taint = input.tree_taint.combine(state.view());
         let id = ticket.ticket_id().clone();
         let binding = Arc::new(Binding {
+            minimum: AtomicI64::new(state.scope.minimum),
             scope: state.scope,
             floor: input.tree_taint,
             claimed: AtomicBool::new(false),
@@ -190,11 +192,10 @@ impl<'a> LiveAudits<'a> {
         {
             return Err(Unavailable);
         }
-        let floor = Scope {
-            minimum: scope.minimum.max(binding.scope.minimum),
-            ..scope.clone()
-        };
-        let mut state = self.primary.sink_snapshot(&floor).await?;
+        let mut state = self
+            .primary
+            .sink_snapshot_tracked(scope, &binding.minimum)
+            .await?;
         // Only one current caller may run the synchronous policy check. A
         // failed or interrupted check burns this attempt until expiry.
         if clock.now() >= binding.expiry || binding.claimed.swap(true, Ordering::AcqRel) {

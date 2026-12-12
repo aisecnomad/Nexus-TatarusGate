@@ -71,10 +71,13 @@ impl Enforcement for LiveEnforcement<'_> {
         if !self.bound(session) {
             return Err(Unavailable);
         }
-        let Ok(snapshot) = self.authority.sink_snapshot(&self.checkpoint()).await else {
+        let Ok(snapshot) = self
+            .authority
+            .sink_snapshot_tracked(&self.scope, &self.minimum)
+            .await
+        else {
             return Ok(TaintView::Unknown);
         };
-        self.observe(&snapshot.scope)?;
         // This route cannot clear compartment or data-class restrictions.
         if !snapshot.exposure.labels.is_empty() {
             return Ok(TaintView::Unknown);

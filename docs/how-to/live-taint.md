@@ -35,7 +35,12 @@ PostgreSQL startup packet. Rotate sessions with workload identities.
    No external effects belong inside this callback. Unknown state or an unresolved
    read blocks privileged commits. A non-mint decision can use `sink_view` for
    the two flags only. A missing or rolled-back record counts as fully tainted.
-   Never substitute a cached clean value.
+   Never substitute a cached clean value. Each poll advances the minimum
+   revision for the next poll, even when reads remain pending. For a retryable
+   sink, use `sink_snapshot_tracked` with one revision counter per verified
+   tenant and tree. Keep that counter across timeouts. Persist the highest
+   confirmed revision in trusted state before handing the tree to another
+   process. An in-memory counter cannot detect rollback across a restart.
 4. For registered hosted reads, `begin_hosted` requires the reviewed route
    catalogue and the Engine's policy decision on the original model state and
    combined tool exposure. Reject unsupported requests or strip them before

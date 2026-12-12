@@ -189,7 +189,7 @@ async fn concurrent_read_and_commit_use_one_database_authority() {
     assert!(merged.scope.minimum > release.scope.minimum);
     assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
 
-    check_audit_retries(&reader, &sink).await;
+    check_audit_retries(&reader, &sink, &world).await;
     let fresh = open(&reader, 2).await;
     sink.decide(&fresh, async |state, tx| {
         assert_eq!(state.view(), TaintView::Known(TaintFlags::CLEAN));
@@ -258,6 +258,52 @@ async fn unresolved_or_abandoned_reads_never_clear_the_tree() {
         TaintView::Known(TaintFlags::ALL)
     );
     assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+
+    // Every observation attempts lease cleanup. Record that statement even
+    // when no rows expire, then restore a clean revision only after both
+    // independent waiters have committed a poll with a pending read.
+    let _pending = primary
+        .begin_read(&scope, CALL_DEADLINE, &Exposure::default())
+        .await
+        .unwrap();
+    let mut decider = world.connect(WRITER).await.unwrap();
+    world.db.sql(
+        DATABASE,
+        "CREATE TABLE public.polls (pid integer PRIMARY KEY);
+         CREATE FUNCTION public.note_poll() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO public.polls VALUES (pg_backend_pid()) ON CONFLICT DO NOTHING;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER note_poll AFTER DELETE ON tatarus_taint.lease
+             FOR EACH STATEMENT EXECUTE FUNCTION public.note_poll()",
+    );
+    let restore = async {
+        let start = Instant::now();
+        while world.query("SELECT count(*) FROM public.polls") != "2" {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        world.db.sql(
+            DATABASE,
+            "UPDATE tatarus_taint.tree SET revision=1, untrusted=false, sensitive=false;
+             DELETE FROM tatarus_taint.lease",
+        );
+    };
+    let mut applied = false;
+    let (view, decision, ()) = tokio::join!(
+        observer.sink_view(&scope),
+        decider.decide(&scope, async |_, _| {
+            applied = true;
+            Ok(())
+        }),
+        restore
+    );
+    assert_eq!(
+        (view, decision.is_ok(), applied),
+        (TaintView::Unknown, false, false)
+    );
+
     world.db.sql(
         DATABASE,
         "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA tatarus_taint FROM tatarus_writer",
@@ -416,7 +462,7 @@ async fn hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text() 
     assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "1");
 }
 
-async fn check_audit_retries(reader: &Authority, observer: &Authority) {
+async fn check_audit_retries(reader: &Authority, observer: &Authority, world: &World) {
     use std::collections::BTreeMap;
     use std::num::NonZeroU16;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -579,6 +625,37 @@ async fn check_audit_retries(reader: &Authority, observer: &Authority) {
     assert!(
         matches!(a.or(b).unwrap(), TicketRedemption::DispatchStoredBytes {request_bytes, ..} if request_bytes == [1])
     );
+    // An unavailable audit retry may be attempted again, but the new attempt
+    // must not forget a pending revision observed before the timeout.
+    assert!(matches!(
+        queue
+            .submit(&SystemClock, &scope, &config, &input, ticket(7))
+            .await,
+        Ok(Admission::Wait(DeepPathMode::Hold, _))
+    ));
+    let job = queue.take(&SystemClock, Pool::HighImpact).unwrap().unwrap();
+    queue.finish(&SystemClock, job, aligned).await.unwrap();
+    let _pending = reader
+        .begin_read(&scope, CALL_DEADLINE, &Exposure::default())
+        .await
+        .unwrap();
+    let seventh = id(7);
+    let retry = || {
+        queue.redeem(&SystemClock, &scope, &seventh, |_, _| {
+            checks.fetch_add(1, Ordering::Relaxed);
+            RetryPolicyCheck::Allow
+        })
+    };
+    assert!(retry().await.is_err());
+    world.db.sql(
+        DATABASE,
+        "UPDATE tatarus_taint.tree SET revision=revision-1
+            WHERE (tenant, txn) IN (SELECT tenant, txn FROM tatarus_taint.lease);
+         DELETE FROM tatarus_taint.lease",
+    );
+    assert!(retry().await.is_err());
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+
     let low = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
     let mut inline = RouteInspectionConfig::new(
         RouterMode::DeepOnRisk,
