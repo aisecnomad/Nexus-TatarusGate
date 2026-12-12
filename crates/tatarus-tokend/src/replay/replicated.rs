@@ -255,6 +255,27 @@ impl Drop for Cluster {
     }
 }
 
+/// The first call on the killed session must already have failed closed.
+/// Only probe with a known duplicate or an exhausted allocation. A cold
+/// reconnect can spend the entire production deadline on TLS and grants.
+/// Never repeat a write that might legitimately succeed, a wrong verdict
+/// or an early error. Persistent unavailability also fails the drill.
+async fn expect_reconnected_denial<E: Eq + std::fmt::Debug>(
+    unavailable: E,
+    expected: E,
+    mut probe: impl AsyncFnMut() -> Result<(), E>,
+) {
+    assert_ne!(unavailable, expected);
+    for attempt in 1..=4 {
+        let started = Instant::now();
+        let answer = probe().await;
+        if answer.as_ref() != Err(&unavailable) || started.elapsed() < POSTGRES || attempt == 4 {
+            assert_eq!(answer, Err(expected), "reconnect probe {attempt}");
+            return;
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires unprivileged PostgreSQL 17+ server and client binaries"]
 async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
@@ -318,6 +339,15 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         restart.consume(&actor, &fresh, expiry).await,
         Err(ReplayError::Unavailable)
     );
+    // Prove that the reconnected writer still rejects the original nonce
+    // before asking it to commit a fresh one exactly once.
+    expect_reconnected_denial(
+        ReplayError::Unavailable,
+        ReplayError::AlreadyUsed,
+        async || restart.consume(&actor, &nonce, expiry).await,
+    )
+    .await;
+    assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "1");
     restart
         .consume(&actor, &Jti::from_random([5; 16]), expiry)
         .await
@@ -381,10 +411,12 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
             .await,
         Err(ReplayError::Unavailable)
     );
-    assert_eq!(
-        restarted.admit_federated(key, until).await,
-        Err(ReplayError::AlreadyUsed)
-    );
+    expect_reconnected_denial(
+        ReplayError::Unavailable,
+        ReplayError::AlreadyUsed,
+        async || restarted.admit_federated(key, until).await,
+    )
+    .await;
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "3");
 
     drop(restarted);
@@ -454,7 +486,17 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         fresh.reserve_mint(&charge(9, 9, 9, 25)).await,
         Err(MintReservationError::Unavailable)
     );
-    assert_eq!(fresh.reserve_mint(&charge(10, 1, 6, 1)).await, exhausted);
+    let over_limit = charge(10, 1, 6, 1);
+    expect_reconnected_denial(
+        MintReservationError::Unavailable,
+        MintReservationError::OverLimit,
+        async || fresh.reserve_mint(&over_limit).await,
+    )
+    .await;
+    assert_eq!(
+        db.sql("SELECT count(*),sum(amount) FROM tatarus_proof.limited_mint"),
+        "3|160"
+    );
     let mut wide = charge(11, 10, 10, u64::MAX);
     wide.ceiling = u64::MAX;
     fresh.reserve_mint(&wide).await.unwrap();

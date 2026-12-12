@@ -507,6 +507,12 @@ impl Spool {
     /// then closes the stream as flushed. Gives up delivering after
     /// `deadline`; the ledger then sees an unflushed end (`OBS-065`) and the
     /// spool keeps what it did not deliver.
+    ///
+    /// The deadline applies to delivery. The shipper checks it between
+    /// bounded [`LedgerLink`] calls. Shutdown also waits for accepted writes
+    /// and joins the writer, shipper and monitor. A successful flush triggers
+    /// compaction. A stalled signer or disk can therefore block this call
+    /// indefinitely (`RS13` in the known limits).
     #[must_use]
     pub fn shutdown(mut self, deadline: Duration) -> ShutdownReport {
         let deadline = Instant::now()
