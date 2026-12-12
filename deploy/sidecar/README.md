@@ -177,9 +177,12 @@ They are operational logs, with no durability guarantee.
 
 **Ruleset generation.** `tatarus-sidecar ruleset --config sidecar.json`
 prints a deterministic `nft -f` ruleset and its SHA-256 on stderr. The chain
-hooks `output` with policy `drop`: established and related traffic is
-accepted; the agent's uid may reach `127.0.0.1:<listen_port>` over `lo` and
-nothing else, DNS included; the sidecar's uid may send DNS and open TCP
+hooks `output` with policy `drop`: the agent's uid may reach
+`127.0.0.1:<listen_port>` over `lo` and nothing else, DNS included, and every
+other packet it sends is dropped before any connection-tracking rule is
+reached, so a connection that something outside opens to the agent cannot be
+used to send data back out past the proxy; established and related traffic is
+then accepted; the sidecar's uid may send DNS and open TCP
 connections to the ports the allowlist names (a rule without a port opens
 every TCP port for the sidecar's uid, and the rendering says so); everything
 else is dropped. The same rules in any order give the same text and digest.

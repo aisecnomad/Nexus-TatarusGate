@@ -492,16 +492,25 @@ async fn an_assertion_from_another_origin_or_an_unknown_credential_is_refused_an
         .unwrap_err();
     assert!(matches!(refused, DeskError::Assertion(_)));
 
-    // A credential the Registry does not know.
+    // A credential the Registry does not know is refused and is not counted:
+    // anyone with the ticket link can send one, so it must not use up the
+    // ticket's refusal budget. Many of them leave the ticket pending.
     let unknown = AssertionSubmission {
         credential_id: tatarus_crypto::b64url_encode(&[0xee; 16]),
         ..submission.clone()
     };
-    let refused = desk.submit(&ticket(), unknown).await.unwrap_err();
-    assert!(matches!(
-        refused,
-        DeskError::Assertion(AssertionError::UnknownCredential)
-    ));
+    for _ in 0..40 {
+        let refused = desk.submit(&ticket(), unknown.clone()).await.unwrap_err();
+        assert!(matches!(
+            refused,
+            DeskError::Assertion(AssertionError::UnknownCredential)
+        ));
+    }
+    assert_eq!(
+        desk.page(&ticket()).await.unwrap().state,
+        StateWire::Pending,
+        "unknown credentials must not void the ticket"
+    );
 
     // A revoked approver's valid signature is refused too.
     let built = sign_challenge(
@@ -518,7 +527,10 @@ async fn an_assertion_from_another_origin_or_an_unknown_credential_is_refused_an
         signature: tatarus_crypto::b64url_encode(&built.signature_der),
         ..submission.clone()
     };
-    // The third refusal reaches the limit: the ticket is void.
+    // That is the second counted refusal; the third reaches the limit and the
+    // ticket is void.
+    let refused = desk.submit(&ticket(), revoked.clone()).await.unwrap_err();
+    assert!(matches!(refused, DeskError::Assertion(_)));
     let refused = desk.submit(&ticket(), revoked).await.unwrap_err();
     assert!(matches!(refused, DeskError::Exhausted));
     assert_eq!(desk.page(&ticket()).await.unwrap().state, StateWire::Void);

@@ -647,16 +647,16 @@ impl LocalDesk {
         }
 
         // Whose authenticator signed. A credential the Registry does not know
-        // is refused like a bad signature, and counted like one.
+        // is refused like a bad signature but is not counted against the
+        // ticket: anyone holding the ticket link can send one, and counting it
+        // would let them void the ticket without ever holding a key. Entry
+        // codes can only be guessed by a caller whose credential resolves, and
+        // those refusals are counted.
         let resolved = CredentialId::parse(&submission.credential_id)
             .ok()
             .and_then(|credential_id| registry.approver_by_credential_id(&credential_id));
         let Some((approver, credential)) = resolved else {
-            return Err(refuse(
-                held,
-                self.limits.max_refused_assertions,
-                AssertionError::UnknownCredential,
-            ));
+            return Err(DeskError::Assertion(AssertionError::UnknownCredential));
         };
         // A payment ticket takes the browser's own confirmation and nothing
         // else (`APR-077`). The page says which path it took; a plain
@@ -797,8 +797,13 @@ impl TicketDesk for LocalDesk {
     }
 }
 
-/// Counts a refused assertion and voids the ticket at the limit.
+/// Counts a refused assertion and voids the ticket at the limit. A ticket
+/// that is no longer pending (already approved, say) is not counted and is
+/// never voided by a refusal: a refused signature must not undo an approval.
 fn refuse(held: &mut Held, limit: u8, error: AssertionError) -> DeskError {
+    if !matches!(held.ticket.state(), TicketState::Pending) {
+        return DeskError::Assertion(error);
+    }
     held.refused_assertions = held.refused_assertions.saturating_add(1);
     if held.refused_assertions >= limit {
         // Already terminal is fine: the ticket stays as it was.

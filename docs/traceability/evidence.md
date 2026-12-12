@@ -10,20 +10,20 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 8 full and 403 partial, over 855 named tests.
+Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 6 full and 405 partial, over 855 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 1 | 3 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 4 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 23 |
 | Delegation | DEL | 124 | 3 | 46 |
 | Authorization and policy | POL | 142 | 0 | 48 |
-| Human approval | APR | 129 | 4 | 26 |
+| Human approval | APR | 129 | 3 | 27 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 14 |
 | Data protection | DAT | 172 | 0 | 0 |
@@ -44,9 +44,11 @@ Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-cr
 
 ### PRIN-031: An approval challenge is fresh for 5 minutes
 
-Full; security-critical; components at level library.
+Partial; security-critical; components at level library.
 
 **Shows.** The desk refuses an assertion over a challenge issued more than five minutes earlier on the injected clock (`CHALLENGE_TTL`), and over a challenge already consumed. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
+
+**Does not show.** Freshness is counted from the moment the desk issued the challenge, not from page load. The signing page asks for its challenge only when the approver clicks, so a page that was loaded long before is not refused for its age; only a signature more than five minutes after its challenge was issued is. No test signs at six minutes after page load.
 
 Tests:
 - `tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes`
@@ -2895,9 +2897,11 @@ Tests:
 
 ### APR-088: Challenge freshness is 5 minutes from page load, bounding the age of a signature
 
-Full; security-critical; components at level library.
+Partial; security-critical; components at level library.
 
 **Shows.** A challenge issued by the desk is accepted once; a second assertion over the same challenge is refused as `challenge_invalid`. A fresh challenge over which no assertion arrives for five minutes on the injected clock is refused in the same way, so no signature older than `CHALLENGE_TTL` is accepted, and a fresh challenge replaces it. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
+
+**Does not show.** Freshness is counted from the moment the desk issued the challenge, not from page load. The signing page asks for its challenge only when the approver clicks, so a page that was loaded long before is not refused for its age; only a signature more than five minutes after its challenge was issued is. No test signs at six minutes after page load.
 
 Tests:
 - `tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes`

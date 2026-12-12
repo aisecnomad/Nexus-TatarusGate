@@ -43,7 +43,11 @@ one actor for both actions. It cannot establish two independent approvals.
    deletion suspended and reconcile against the authoritative writer. A
    successful `LegalHoldRegister::place` changes the local register
    immediately. An external write failure cannot roll it back. A local
-   digest alone is insufficient evidence of placement.
+   digest alone is insufficient evidence of placement. The register has no
+   constructor that restores holds from a store, so after a restart it is
+   empty and `retention_filter` would call every overdue record deletable:
+   keep deletion off until the holds have been placed again from the
+   authoritative record.
 4. Check a copy of the inventory using the original event times and current
    authority. In the in-memory model, `retention_filter` reports
    `WithinRetention` for current records and `Held` for overdue records

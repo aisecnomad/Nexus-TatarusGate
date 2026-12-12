@@ -2,11 +2,14 @@ schema_version: 1
 branch: main
 evidence:
 - requirement: PRIN-031
-  covers: full
+  covers: partial
   tests:
   - tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes
   - tatarus-approval-verifier::ceremony::a_signature_is_accepted_until_its_challenge_is_five_minutes_old
   shows: 'The desk refuses an assertion over a challenge issued more than five minutes earlier on the injected clock (`CHALLENGE_TTL`), and over a challenge already consumed. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
+
+    '
+  not_shown: 'Freshness is counted from the moment the desk issued the challenge, not from page load. The signing page asks for its challenge only when the approver clicks, so a page that was loaded long before is not refused for its age; only a signature more than five minutes after its challenge was issued is. No test signs at six minutes after page load.
 
     '
 - requirement: PRIN-079
@@ -3933,11 +3936,14 @@ evidence:
 
     '
 - requirement: APR-088
-  covers: full
+  covers: partial
   tests:
   - tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes
   - tatarus-approval-verifier::ceremony::a_signature_is_accepted_until_its_challenge_is_five_minutes_old
   shows: 'A challenge issued by the desk is accepted once; a second assertion over the same challenge is refused as `challenge_invalid`. A fresh challenge over which no assertion arrives for five minutes on the injected clock is refused in the same way, so no signature older than `CHALLENGE_TTL` is accepted, and a fresh challenge replaces it. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
+
+    '
+  not_shown: 'Freshness is counted from the moment the desk issued the challenge, not from page load. The signing page asks for its challenge only when the approver clicks, so a page that was loaded long before is not refused for its age; only a signature more than five minutes after its challenge was issued is. No test signs at six minutes after page load.
 
     '
 - requirement: APR-089

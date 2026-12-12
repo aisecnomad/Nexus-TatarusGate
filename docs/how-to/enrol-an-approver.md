@@ -163,7 +163,10 @@ ticket. The desk refuses plain assertions for that ticket.
      challenge, names this origin exactly and is not cross-origin;
    - the authenticator data carries this relying party's ID hash, the user
      was present and verified, and the credential is not backup-eligible
-     (a synced passkey is not bound to a device and is refused, `KEY-084`);
+     (a synced passkey is not bound to a device and is refused, `KEY-084`;
+     with attestation `none` these flags are what the authenticator says
+     about itself, and the desk has no certificate to check them against, so
+     "device-bound" here means "reports itself as not synced");
    - the attested credential has an identifier of 16 to 1023 bytes that
      matches the one the page presented, and an ES256 key on P-256; an
      Ed25519 key is refused because the Registry loader accepts ES256
@@ -284,7 +287,10 @@ ticket. The desk refuses plain assertions for that ticket.
    A grant for a person with a `revoked` entry is still accepted, because
    revocation is how a lost authenticator is replaced; the signers clear the
    flag in the same file that adds the new credential and drops the old
-   identifiers, and not before they have checked the sign-in.
+   identifiers, and not before they have checked the sign-in. The record the
+   desk returns always says `revoked: false`, whatever the Registry holds for
+   that person, so compare it with the person's current entry before signing
+   and do not paste it over a revoked one.
 
 ## Exit check
 
