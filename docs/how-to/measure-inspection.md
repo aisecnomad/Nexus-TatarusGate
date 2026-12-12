@@ -63,15 +63,20 @@ The capture uses `schema` of `tatarus.inspection-capture.v1`, the exact
 Count related trials as one group. Fix the grouping and aggregation rule
 before testing. Do not give related variants new independent IDs. Use one
 representative per legitimate task. Do not double count shared batch time.
-Report the actual GPU and auditor counters with the attribution method.
+Report the actual GPU and auditor counters with the attribution method. The
+calculator checks active time against elapsed time per attempt. Review the
+collector traces separately for overlap across concurrent attempts.
 
 ## Interpret the output
 
 Latency uses nearest-rank p50, p95 and p99. The chosen uncached percentile
 must be at most 100 ms. Prefix hits must hold or improve. The calculator
-flags a proposed inline default above 1,000 ms at p95 and reports the
-counts beyond both 1,000 and 2,000 ms. A hold reaching its deadline stays
-pending. Track GPU-seconds per window and auditor-seconds per audit by
+flags a proposed inline default at or above 1,000 ms at p95. Both deadline
+counts include equality. A verdict must arrive before the deadline for the
+caller to use it immediately. A hold reaching 2,000 ms returns a pending
+ticket while the audit continues.
+
+Track GPU-seconds per window and auditor-seconds per audit by
 dividing summed active time by the corresponding total count.
 
 Compare the upper end of each two-sided 95% Wilson score interval with
@@ -79,7 +84,9 @@ Compare the upper end of each two-sided 95% Wilson score interval with
 zero-event row also reports the exact one-sided upper bound, approximately
 three divided by the group count. For the paired adaptive difference,
 subtract the bounds of the two discordant proportions in opposite order.
-The two 97.5% Wilson intervals give a conservative Bonferroni comparison.
+The Bonferroni adjustment uses two 97.5% Wilson intervals for a nominal
+95% comparison. Wilson coverage is approximate and can fall below the
+nominal level for small samples or rare outcomes.
 An upper difference above zero leaves non-regression unproven. Keep an
 unqualified auditor off the blocking path.
 

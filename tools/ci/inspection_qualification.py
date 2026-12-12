@@ -11,6 +11,8 @@ from statistics import NormalDist
 import sys
 
 LIMIT = 32 * 1024 * 1024
+INLINE_DEADLINE_NS = 1_000_000_000
+HOLD_DEADLINE_NS = 2_000_000_000
 PINS = ("environment_sha256", "workload_sha256", "collector_sha256", "detector_sha256",
         "candidate_sha256", "incumbent_sha256")
 GROUPS = ("prefix", "fixed", "adaptive", "legitimate")
@@ -159,7 +161,7 @@ def evaluate(plan, capture):
         misses.append("fast")
     if on < off:
         misses.append("prefix")
-    if plan["default_mode"] == "inline" and audit["p95"] > 1_000_000_000:
+    if plan["default_mode"] == "inline" and audit["p95"] >= INLINE_DEADLINE_NS:
         misses.append("inline")
 
     windows = sum(r["windows"] for r in fast)
@@ -167,8 +169,8 @@ def evaluate(plan, capture):
         "schema": "tatarus.inspection-report.v1", "release_authorized": False,
         **{k: v for k, v in plan.items() if k not in ("groups", "schema")},
         "method": "nearest-rank", "uncached_ns": uncached, "audit_ns": audit,
-        "past_inline_deadline": sum(r["elapsed_ns"] > 1_000_000_000 for r in deep),
-        "past_hold_deadline": sum(r["elapsed_ns"] > 2_000_000_000 for r in deep),
+        "past_inline_deadline": sum(r["elapsed_ns"] >= INLINE_DEADLINE_NS for r in deep),
+        "past_hold_deadline": sum(r["elapsed_ns"] >= HOLD_DEADLINE_NS for r in deep),
         "prefix_hits": {"off": off, "on": on, "n": len(capture["prefix_on"])},
         "windows": windows, "audits": len(deep), "fast_checks": len(fast),
         "gpu_seconds_per_window": sum(r["gpu_ns"] for r in fast) / (windows * 10**9),

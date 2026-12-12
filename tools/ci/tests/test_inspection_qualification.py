@@ -83,6 +83,32 @@ class InspectionTests(unittest.TestCase):
         self.assertNotIn("inline", check.evaluate(plan, capture)["misses"])
         self.assertIn("fixed", check.evaluate(*fixture(n=20))["misses"])
 
+    def test_inline_p95_must_arrive_before_the_deadline(self):
+        plan, capture = fixture()
+        for row in capture["deep"][-6:]:
+            row["elapsed_ns"] = 1_000_000_000
+        result = check.evaluate(plan, capture)
+        self.assertEqual(result["audit_ns"]["p95"], 1_000_000_000)
+        self.assertEqual(result["misses"], ["inline"])
+        self.assertEqual(result["past_inline_deadline"], 6)
+
+        capture["deep"][-6]["elapsed_ns"] -= 1
+        result = check.evaluate(plan, capture)
+        self.assertEqual(result["audit_ns"]["p95"], 999_999_999)
+        self.assertEqual(result["misses"], [])
+        self.assertEqual(result["past_inline_deadline"], 5)
+
+    def test_hold_counts_pending_at_the_deadline(self):
+        plan, capture = fixture()
+        plan["default_mode"] = "hold"
+        for row in capture["deep"][-6:]:
+            row["elapsed_ns"] = 1_999_999_999
+        capture["deep"][-1]["elapsed_ns"] = 2_000_000_000
+        result = check.evaluate(plan, capture)
+        self.assertEqual(result["misses"], [])
+        self.assertEqual(result["past_inline_deadline"], 6)
+        self.assertEqual(result["past_hold_deadline"], 1)
+
     def test_failed_calls_bad_values_and_mismatched_groups_refused(self):
         for path, value in [
             (["failures"], 1), (["failures"], False), (["fast"], []),
