@@ -77,6 +77,9 @@ impl Tool {
 
     /// The tool's definition as `tools/list` serves it.
     #[must_use]
+    // The gateway's schema subset rejects arbitrary regexes. The connector
+    // enforces the character set with RecordId and IdempotencyKey before
+    // calling the backend. Keep this wire schema compilable by the gateway.
     pub fn definition(self) -> serde_json::Value {
         match self {
             Self::GetRecord => serde_json::json!({
@@ -91,8 +94,7 @@ impl Tool {
                         "record_id": {
                             "type": "string",
                             "minLength": 1,
-                            "maxLength": 64,
-                            "pattern": "^[A-Za-z0-9._-]+$"
+                            "maxLength": 64
                         }
                     }
                 },
@@ -115,8 +117,7 @@ impl Tool {
                         "record_id": {
                             "type": "string",
                             "minLength": 1,
-                            "maxLength": 64,
-                            "pattern": "^[A-Za-z0-9._-]+$"
+                            "maxLength": 64
                         },
                         "note": {
                             "type": "string",
@@ -126,8 +127,7 @@ impl Tool {
                         "idempotency_key": {
                             "type": "string",
                             "minLength": 1,
-                            "maxLength": 128,
-                            "pattern": "^[A-Za-z0-9._-]+$"
+                            "maxLength": 128
                         }
                     }
                 },

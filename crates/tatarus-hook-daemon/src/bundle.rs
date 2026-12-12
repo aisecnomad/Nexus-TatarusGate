@@ -2,9 +2,8 @@
 //!
 //! The daemon pulls signed policy bundles from the PAP at a regular
 //! interval (default 10 seconds). When the bundle has not been
-//! refreshed for longer than [`STALENESS_LIMIT_MS`] (15 minutes), the
-//! daemon switches to its offline profile: local edits continue but all
-//! networked actions are denied.
+//! refreshed for [`STALENESS_LIMIT_MS`] (15 minutes), only a separately
+//! authorized offline operation can proceed.
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{Sha256Digest, UnixMillis};
@@ -23,8 +22,7 @@ pub enum BundleStaleness {
     /// The bundle is older than one pull interval but within the
     /// staleness limit.
     Aging,
-    /// The bundle is older than [`STALENESS_LIMIT_MS`] and the daemon
-    /// has switched to the offline profile.
+    /// The bundle reached its limit or freshness cannot be established.
     Stale,
 }
 
@@ -56,8 +54,16 @@ impl BundleState {
         }
     }
 
-    /// Records a successful bundle pull.
+    /// Record a verified synchronization. Reject a regressing clock or
+    /// two different bundles claiming the same synchronization instant.
     pub fn record_pull(&mut self, digest: Sha256Digest, now: UnixMillis) {
+        if let Some(last) = self.last_pull
+            && (now < last || (now == last && self.bundle_digest != Some(digest)))
+        {
+            self.bundle_digest = None;
+            self.record_failure();
+            return;
+        }
         self.bundle_digest = Some(digest);
         self.last_pull = Some(now);
         self.total_pulls = self.total_pulls.saturating_add(1);
@@ -74,7 +80,7 @@ impl BundleState {
         self.bundle_digest.as_ref()
     }
 
-    /// Whether a bundle has ever been loaded.
+    /// Whether a bundle is loaded without a detected rollback.
     #[must_use]
     pub fn has_bundle(&self) -> bool {
         self.bundle_digest.is_some()
@@ -83,21 +89,28 @@ impl BundleState {
     /// Evaluates how stale the bundle is at the given time.
     #[must_use]
     pub fn staleness(&self, now: UnixMillis) -> BundleStaleness {
-        let Some(last) = self.last_pull else {
+        let Some(age) = self.age(now) else {
             return BundleStaleness::Stale;
         };
-        let age_ms = now.as_millis().saturating_sub(last.as_millis());
-        if age_ms < 0 {
-            return BundleStaleness::Stale;
-        }
-        let age = u64::try_from(age_ms).unwrap_or(0);
-        if age <= self.pull_interval_ms {
-            BundleStaleness::Fresh
-        } else if age <= STALENESS_LIMIT_MS {
-            BundleStaleness::Aging
-        } else {
+        if age >= STALENESS_LIMIT_MS {
             BundleStaleness::Stale
+        } else if age <= self.pull_interval_ms {
+            BundleStaleness::Fresh
+        } else {
+            BundleStaleness::Aging
         }
+    }
+
+    fn age(&self, now: UnixMillis) -> Option<u64> {
+        self.bundle_digest?;
+        let last = self.last_pull?;
+        u64::try_from(now.as_millis().checked_sub(last.as_millis())?).ok()
+    }
+
+    pub(crate) fn offline_window(&self, now: UnixMillis) -> bool {
+        const END: u64 = STALENESS_LIMIT_MS + 72 * 60 * 60 * 1000;
+        self.age(now)
+            .is_some_and(|age| (STALENESS_LIMIT_MS..END).contains(&age))
     }
 
     /// Total successful pulls.
@@ -158,13 +171,17 @@ mod tests {
     }
 
     #[test]
-    fn at_exactly_staleness_limit_is_still_aging() {
+    fn the_fifteen_minute_boundary_ends_online_authority() {
         let mut state = BundleState::new(DEFAULT_PULL_INTERVAL_MS);
         state.record_pull(digest(1), UnixMillis(100_000));
         let at_limit = 100_000 + i64::try_from(STALENESS_LIMIT_MS).unwrap_or(i64::MAX);
         assert_eq!(
-            state.staleness(UnixMillis(at_limit)),
+            state.staleness(UnixMillis(at_limit.saturating_sub(1))),
             BundleStaleness::Aging
+        );
+        assert_eq!(
+            state.staleness(UnixMillis(at_limit)),
+            BundleStaleness::Stale
         );
     }
 
@@ -246,4 +263,24 @@ mod property_tests {
             prop_assert_eq!(stale, BundleStaleness::Stale);
         }
     }
+}
+
+#[test]
+fn configured_pull_frequency_cannot_extend_policy_freshness() {
+    let mut state = BundleState::new(u64::MAX);
+    state.record_pull(Sha256Digest::from_bytes([1; 32]), UnixMillis(1));
+    assert_eq!(state.staleness(UnixMillis(900_002)), BundleStaleness::Stale);
+}
+
+#[test]
+fn rollback_during_pull_cannot_restore_freshness() {
+    let mut state = BundleState::new(DEFAULT_PULL_INTERVAL_MS);
+    let digest = Sha256Digest::from_bytes([1; 32]);
+    state.record_pull(digest, UnixMillis(100));
+    state.record_pull(Sha256Digest::from_bytes([2; 32]), UnixMillis(99));
+    assert_eq!(state.staleness(UnixMillis(99)), BundleStaleness::Stale);
+    assert_eq!(state.staleness(UnixMillis(101)), BundleStaleness::Stale);
+    assert_eq!(state.total_failures(), 1);
+    state.record_pull(digest, UnixMillis(102));
+    assert_eq!(state.staleness(UnixMillis(102)), BundleStaleness::Fresh);
 }

@@ -24,6 +24,7 @@ http-body-util.workspace = true
 http.workspace = true
 bytes.workspace = true
 prost.workspace = true
+rustix.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zeroize.workspace = true

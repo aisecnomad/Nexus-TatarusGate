@@ -1,0 +1,121 @@
+"""Constrain two approved MPL exceptions to the native framework CI manifest.
+
+Reads the pinned dependency-review action's *unfiltered* dependency-changes
+output. An absent, truncated or malformed report fails closed. The action still
+checks vulnerabilities and every other licence; this is an additional gate, not
+a replacement. No network, third-party imports or execution of manifest text.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+MANIFEST = "sdk/python/framework_tests/requirements.txt"
+APPROVED = {
+    "certifi": (
+        "2026.11.20",
+        "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+    ),
+    "orjson": (
+        "3.13.0",
+        "bceadfd314bd238f584fc229a4bbaf0e573597e7a026dec5429fbf29fd66c641",
+    ),
+}
+
+
+def check_changes(raw: str) -> None:
+    """Reject additions of either excepted package outside its exact grant."""
+    if not raw or len(raw) > 1_048_576:
+        raise ValueError("missing or oversized dependency change report")
+    changes = json.loads(raw)
+    if not isinstance(changes, list):
+        raise ValueError("dependency change report is not a list")  # noqa: TRY004 -- invalid JSON document value
+    for change in changes:
+        if not isinstance(change, dict) or any(
+            not isinstance(change.get(key), str)
+            for key in (
+                "change_type",
+                "manifest",
+                "ecosystem",
+                "name",
+                "version",
+                "package_url",
+            )
+        ):
+            raise ValueError("malformed dependency change")
+        if change["change_type"] not in {"added", "removed"}:
+            raise ValueError("unknown dependency change type")
+        if change["change_type"] == "removed":
+            continue
+        name = re.sub(r"[-_.]+", "-", change["name"].lower())
+        # Check names as well as PURLs: no alternate spelling or inconsistent
+        # API metadata may evade the scope guard while matching the action.
+        purl_name = change["package_url"].split("@", 1)[0]
+        matches = [
+            package
+            for package in APPROVED
+            if name == package or purl_name == f"pkg:pypi/{package}"
+        ]
+        for package in matches:
+            version, _ = APPROVED[package]
+            if (
+                name != package
+                or change["version"] != version
+                or change["package_url"] != f"pkg:pypi/{package}@{version}"
+                or change["ecosystem"] != "pip"
+                or change["manifest"] != MANIFEST
+            ):
+                raise ValueError("MPL exception used outside the approved CI grant")
+
+
+def check_lock(root: Path) -> None:
+    """Bind the approved versions to reviewed wheel hashes in the one manifest."""
+    path = root / MANIFEST
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("framework lock must be a regular file")
+    content = path.read_text(encoding="utf-8")
+    found: dict[str, str] = {}
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(
+            r"([A-Za-z0-9_.-]+)==([^\s]+) --hash=sha256:([a-f0-9]{64})", line
+        )
+        if not match:
+            raise ValueError(
+                "framework lock contains an unpinned or indirect requirement"
+            )
+        name = re.sub(r"[-_.]+", "-", match[1].lower())
+        if name in found:
+            raise ValueError("duplicate framework dependency")
+        found[name] = line
+        if name in APPROVED and (match[2], match[3]) != APPROVED[name]:
+            raise ValueError("MPL exception version or wheel hash changed")
+    if not APPROVED.keys() <= found.keys():
+        raise ValueError(
+            "unused MPL exception; remove it with the corresponding dependency"
+        )
+
+
+def main() -> int:
+    try:
+        check_changes(os.environ.get("DEPENDENCY_CHANGES", ""))
+        check_lock(Path(__file__).resolve().parents[2])
+    except (ValueError, OSError, RecursionError):
+        # Do not echo untrusted dependency metadata as workflow commands.
+        print(
+            "CI-only licence scope check failed; review the report and pinned manifest.",
+            file=sys.stderr,
+        )
+        return 1
+    print("Exact-version MPL exceptions are confined to the framework CI manifest.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

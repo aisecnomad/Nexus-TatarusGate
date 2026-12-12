@@ -105,6 +105,8 @@ pub trait ConsentAuthority {
     /// Registry facts about the requested action. The adapter binds client
     /// registration, agent, resource and scopes to authenticated claims or
     /// dispatch records, and checks consent and revocation at release time.
+    /// This read must be repeatable and live. The vault checks before storage
+    /// access and again after unwrapping, within the same release budget.
     fn select_grant(
         &self,
         proof: &VerifiedReleaseProof,
@@ -264,6 +266,7 @@ impl<S: GrantStore, K: KeyCustody> NativeVault<S, K> {
         request: &VerifiedCredentialReleaseRequest<'_>,
         now: UnixMillis,
     ) -> Result<ReleaseOutcome, Error> {
+        let started = Instant::now();
         if request.caller_role != CallerRole::EgressGateway || request.secret_ref.is_some() {
             return Err(Error::Consent);
         }
@@ -300,7 +303,34 @@ impl<S: GrantStore, K: KeyCustody> NativeVault<S, K> {
             secret_ref: Some(&secret_ref),
             ..request.clone()
         };
-        Ok(broker.release_verified_with_model_lease(&request, &mut adapter, now, false))
+        let result = broker.release_verified_with_model_lease(&request, &mut adapter, now, false);
+        // Key custody and durable storage can overlap revocation. Never hand
+        // the credential to egress on the strength of the first lookup alone.
+        if let ReleaseOutcome::Released { credential, .. } = &result {
+            let checked = now.plus(started.elapsed());
+            if checked >= facts.expires_at()
+                || authority
+                    .select_grant(proof, request.target_backend, checked)
+                    .as_ref()
+                    != Some(&grant)
+            {
+                return Err(Error::Consent);
+            }
+            let elapsed = started.elapsed();
+            let completed = now.plus(elapsed);
+            if elapsed > crate::VAULT_DEADLINE || completed >= credential.expires_at() {
+                return Ok(ReleaseOutcome::Outage(crate::VaultOutage {
+                    http_status: 503,
+                    retry_after_secs: crate::DEFAULT_VAULT_RETRY_AFTER_SECS,
+                    reason: tatarus_core::Reason::DependencyUnavailable,
+                    detail: VaultError::Timeout,
+                }));
+            }
+            if completed >= facts.expires_at() {
+                return Err(Error::Consent);
+            }
+        }
+        Ok(result)
     }
 }
 

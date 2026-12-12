@@ -15,9 +15,9 @@
 //!    via `SO_PEERCRED` on Linux, refusing connections from unexpected
 //!    processes.
 //! 3. **Fail-closed.** When the policy bundle is stale (> 15 minutes),
-//!    the daemon switches to an offline profile that denies all
-//!    networked actions. When the daemon itself is unreachable, the SDK
-//!    hook script denies.
+//!    the daemon requires independent signed offline authority for
+//!    eligible local work. A tool request by itself cannot authorize
+//!    offline use. When the daemon is unreachable, the hook must deny.
 //! 4. **Lower-assurance receipts.** Hook verdicts are cooperative — the
 //!    OS sandbox is the real boundary — so receipts are marked
 //!    accordingly.
@@ -31,5 +31,6 @@ pub use bundle::{BundleStaleness, BundleState, DEFAULT_PULL_INTERVAL_MS, STALENE
 pub use peer::{PeerCredential, PeerVerifyError, verify_peer};
 pub use session::{SessionConfig, SessionState};
 pub use verdict::{
-    HookDenyReason, HookVerdict, ToolPhase, ToolRequest, resolve_headless, resolve_offline,
+    HookDenyReason, HookVerdict, OfflineAuthority, OfflineContext, ToolPhase, ToolRequest,
+    resolve_headless, resolve_managed_offline, resolve_offline,
 };

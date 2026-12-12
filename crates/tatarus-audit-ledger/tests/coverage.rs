@@ -2,6 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
+#[path = "coverage/monitor.rs"]
+mod monitor;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
