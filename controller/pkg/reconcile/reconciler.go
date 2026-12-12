@@ -471,6 +471,15 @@ func (r *ControlPlaneReconciler) RestoreRegistryCheckpoint(cp RegistryCheckpoint
 	return nil
 }
 
+// Called only for a route that lost authority under a grant, quarantine
+// or Registry change. A no-op administrative update cannot enable filtering.
+func (r *ControlPlaneReconciler) withdrawLocked(key string) {
+	delete(r.routes, key)
+	if r.discovery != nil && r.discovery.reviews != nil {
+		r.discovery.reviews.pendingWithdrawal = true
+	}
+}
+
 // BindHostNamespaces restricts a virtual host to routes declared in the specified
 // namespaces (Gateway API allowedRoutes host ownership; CC-SWARM-016) and immediately
 // evicts any already-admitted routes on that host from unauthorized namespaces.
@@ -491,7 +500,7 @@ func (r *ControlPlaneReconciler) BindHostNamespaces(host string, namespaces ...s
 	r.allowedHostNamespaces[lowerHost] = allowed
 	for key, rt := range r.routes {
 		if rt.Host == lowerHost && !allowed[rt.Namespace] {
-			delete(r.routes, key)
+			r.withdrawLocked(key)
 		}
 	}
 	r.revision++
@@ -517,7 +526,7 @@ func (r *ControlPlaneReconciler) BindBackendNamespaces(backendName string, names
 	r.allowedBackendNamespaces[backendName] = allowed
 	for key, rt := range r.routes {
 		if stringsTrimPrefixCluster(rt.BackendCluster) == backendName && !allowed[rt.Namespace] {
-			delete(r.routes, key)
+			r.withdrawLocked(key)
 		}
 	}
 	r.revision++
@@ -620,7 +629,7 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 	for key, rt := range r.routes {
 		backend := stringsTrimPrefixCluster(rt.BackendCluster)
 		if r.backends[backend] != BackendActive || !r.namespaceAllowedForBackendLocked(rt.Namespace, backend) {
-			delete(r.routes, key)
+			r.withdrawLocked(key)
 		}
 	}
 	r.revision++
@@ -643,7 +652,7 @@ func (r *ControlPlaneReconciler) QuarantineBackend(backendName string) {
 	}
 	for key, rt := range r.routes {
 		if stringsTrimPrefixCluster(rt.BackendCluster) == backendName {
-			delete(r.routes, key)
+			r.withdrawLocked(key)
 		}
 	}
 	r.revision++
@@ -1068,7 +1077,8 @@ func (r *ControlPlaneReconciler) Snapshot() XdsClusterSnapshot {
 
 // SnapshotForPublication also gates redistribution of previously admitted
 // routes. Check all scopes against one view and review each backend once.
-// Failed distribution never evicts a route or advances the revision.
+// During a withdrawal, omit routes with unavailable authority. A change
+// to the published set advances the revision without evicting those routes.
 func (r *ControlPlaneReconciler) SnapshotForPublication() (XdsClusterSnapshot, error) {
 	if r.discovery == nil || r.discovery.reviews == nil {
 		r.mu.RLock()
@@ -1091,9 +1101,45 @@ func (r *ControlPlaneReconciler) SnapshotForPublication() (XdsClusterSnapshot, e
 			targets = append(targets, promotionTarget{route.Namespace, backend})
 		}
 	}
-	if err := r.checkAuthorityLocked(r.registryDigest, targets, owners); err != nil {
-		return XdsClusterSnapshot{}, err
+	guard := r.discovery.reviews
+	// Reading a snapshot does not acknowledge it at the proxy. Keep the
+	// same revision eligible for retries even after a fully authorized read.
+	retrying := guard.withdrawalDigest != "" && guard.withdrawalRevision == snap.Revision
+	if !guard.pendingWithdrawal && !retrying {
+		if err := r.checkAuthorityLocked(r.registryDigest, targets, owners, nil); err != nil {
+			return XdsClusterSnapshot{}, err
+		}
+		return snap, nil
 	}
+
+	// A stale tenant must neither keep another tenant's revoked route live
+	// nor receive traffic itself. One invalid global view excludes all routes.
+	omitted := make(map[promotionTarget]bool)
+	if err := r.checkAuthorityLocked(r.registryDigest, targets, owners, omitted); err != nil {
+		snap.Routes = snap.Routes[:0]
+	} else {
+		allowed := snap.Routes[:0]
+		for _, route := range snap.Routes {
+			backend := stringsTrimPrefixCluster(route.BackendCluster)
+			if !omitted[promotionTarget{owners[backend], backend}] && !omitted[promotionTarget{route.Namespace, backend}] {
+				allowed = append(allowed, route)
+			}
+		}
+		snap.Routes = allowed
+	}
+	guard.pendingWithdrawal = len(snap.Routes) != len(r.routes)
+	if guard.pendingWithdrawal {
+		snap.Routes = snap.Routes[:len(snap.Routes):len(snap.Routes)]
+		snap.seal()
+	}
+	// A change in live evidence alone can change a withdrawal's projection.
+	// Identical retries keep their digest and revision.
+	if retrying && guard.withdrawalDigest != snap.DigestSHA256 {
+		r.revision++
+		snap.Revision = r.revision
+		snap.seal()
+	}
+	guard.withdrawalRevision, guard.withdrawalDigest = snap.Revision, snap.DigestSHA256
 	return snap, nil
 }
 
@@ -1128,11 +1174,16 @@ func (r *ControlPlaneReconciler) snapshotLocked() XdsClusterSnapshot {
 		PolicyVersion:   r.rollout.ActiveVersion,
 		Routes:          routes,
 	}
-	// Deterministic digest over the sorted snapshot metadata for xDS ETag/versioning.
+	snap.seal()
+	return snap
+}
+
+// Deterministic digest over the actual emitted routes and metadata.
+func (snap *XdsClusterSnapshot) seal() {
+	snap.DigestSHA256 = ""
 	raw, _ := json.Marshal(snap)
 	sum := sha256.Sum256(raw)
 	snap.DigestSHA256 = hex.EncodeToString(sum[:])
-	return snap
 }
 
 func cloneEnvoyXdsRoute(rt EnvoyXdsRoute) EnvoyXdsRoute {

@@ -43,6 +43,12 @@ type WorkloadReviews interface {
 type reviewGuard struct {
 	pins  map[string]ReviewPin
 	store WorkloadReviews
+
+	// Only actual route evictions permit a filtered publication. Keep the
+	// desired routes so recovery can re-authorize them on a later retry.
+	pendingWithdrawal  bool
+	withdrawalRevision uint64
+	withdrawalDigest   string
 }
 
 // NewGovernedReconciler checks signed Registry, discovery coverage and the
@@ -114,13 +120,17 @@ func verifyReview(data []byte, pin ReviewPin, target WorkloadTarget, now time.Ti
 	}
 }
 
-func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[string]string) error {
+func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[string]string, omitted map[promotionTarget]bool) error {
 	guard := r.discovery.reviews
 	if guard == nil {
 		return nil
 	} // Existing discovery-only profile.
-	var firstExpiry time.Time
+	expiries := make(map[promotionTarget]time.Time, len(owners))
 	for backend, namespace := range owners {
+		owner := promotionTarget{namespace, backend}
+		if omitted[owner] {
+			continue
+		}
 		target := WorkloadTarget{RegistryDigest: digest, Namespace: namespace, Backend: backend}
 		pin, ok := guard.pins[namespace]
 		status := "missing_review"
@@ -133,15 +143,24 @@ func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[st
 		if status != "verified" {
 			audit := status == "inventory_refused" && pin.AuditInventory
 			if err := guard.store.RecordFailure(ReviewFailure{Target: target, Reason: status, AuditOnly: audit}); err != nil || !audit {
-				return ErrWorkloadReview
+				if omitted == nil {
+					return ErrWorkloadReview
+				}
+				omitted[owner] = true
+				continue
 			}
 		}
-		if firstExpiry.IsZero() || expiry.Before(firstExpiry) {
-			firstExpiry = expiry
-		}
+		expiries[owner] = expiry
 	}
-	if len(owners) > 0 && !r.currentTime().Before(firstExpiry) {
-		return ErrWorkloadReview
+	// A later backend read or journal append may have outlived a prior review.
+	now := r.currentTime()
+	for owner, expiry := range expiries {
+		if !now.Before(expiry) {
+			if omitted == nil {
+				return ErrWorkloadReview
+			}
+			omitted[owner] = true
+		}
 	}
 	return nil
 }
