@@ -660,13 +660,17 @@ async fn a_connection_is_not_reused_after_this_workloads_certificate_is_replaced
     };
     let write = |pod_n: u8| {
         let issued = pki.issue(&spiffe("agent"), Some(&crate::common::pod(pod_n)));
-        std::fs::write(&paths.certificate_chain, issued.cert_chain_pem()).unwrap();
+        crate::common::write_file(
+            &paths.certificate_chain,
+            issued.cert_chain_pem().as_bytes(),
+            0o644,
+        );
         crate::common::write_file(
             &paths.private_key,
             issued.private_key_pem().as_bytes(),
             0o600,
         );
-        std::fs::write(&paths.trust_bundle, pki.ca.bundle_pem()).unwrap();
+        crate::common::write_file(&paths.trust_bundle, pki.ca.bundle_pem().as_bytes(), 0o644);
     };
     write(1);
     let source = IdentitySource::from_files(paths.clone(), pki.clock.clone()).unwrap();
@@ -782,13 +786,17 @@ async fn a_pooled_connection_whose_trust_bundle_is_replaced_is_retired_before_se
         private_key: dir.path().join("key.pem"),
         trust_bundle: dir.path().join("bundle.pem"),
     };
-    std::fs::write(&paths.certificate_chain, agent_cert.cert_chain_pem()).unwrap();
+    crate::common::write_file(
+        &paths.certificate_chain,
+        agent_cert.cert_chain_pem().as_bytes(),
+        0o644,
+    );
     crate::common::write_file(
         &paths.private_key,
         agent_cert.private_key_pem().as_bytes(),
         0o600,
     );
-    std::fs::write(&paths.trust_bundle, &combined_bundle).unwrap();
+    crate::common::write_file(&paths.trust_bundle, combined_bundle.as_bytes(), 0o644);
 
     let source = IdentitySource::from_files(paths.clone(), pki.clock.clone()).unwrap();
     let client = Client::new(source.clone());
@@ -809,7 +817,7 @@ async fn a_pooled_connection_whose_trust_bundle_is_replaced_is_retired_before_se
 
     // Replacing only the trust bundle (keeping the client leaf cert and key identical)
     // rotates the trust generation and forces connection retirement before send.
-    std::fs::write(&paths.trust_bundle, pki.ca.bundle_pem()).unwrap();
+    crate::common::write_file(&paths.trust_bundle, pki.ca.bundle_pem().as_bytes(), 0o644);
     source.reload().unwrap();
     let third = text(
         send_get(&client, server.addr, &spiffe("backend"))

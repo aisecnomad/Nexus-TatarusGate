@@ -210,7 +210,7 @@ pub(crate) async fn serve(
         }
     };
     let distribution = async {
-        listener.run(state, updates.subscribe(), shutdown).await;
+        listener.run(state, updates, shutdown).await;
         Ok(())
     };
     tokio::try_join!(unix, distribution)?;

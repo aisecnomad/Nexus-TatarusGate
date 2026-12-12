@@ -322,6 +322,53 @@ fn distinct_consent_fields_and_untrusted_callers_cannot_release_existing_token()
 }
 
 #[test]
+fn consent_is_still_required_after_key_custody_returns() {
+    struct ChangingConsent<'a> {
+        grant: Grant,
+        keys: &'a Keys,
+    }
+    impl ConsentAuthority for ChangingConsent<'_> {
+        fn enrollment_allowed(
+            &self,
+            _: &Grant,
+            _: Sha256Digest,
+            _: UnixMillis,
+            _: UnixMillis,
+        ) -> bool {
+            false
+        }
+        fn select_grant(
+            &self,
+            _: &VerifiedReleaseProof,
+            _: &BackendName,
+            _: UnixMillis,
+        ) -> Option<Grant> {
+            (self.keys.unwrap_count.get() == 0).then(|| self.grant.clone())
+        }
+    }
+    let (_dir, keys, mut vault) = setup();
+    let grant = grant("tenant-a");
+    enroll(&mut vault, &grant);
+    let proof = proof(&grant, None);
+    let authority = ChangingConsent {
+        grant: grant.clone(),
+        keys: &keys,
+    };
+    let outcome = vault.release(
+        &mut VaultBroker::default(),
+        &authority,
+        &request(&grant, &proof),
+        NOW,
+    );
+    assert_eq!(keys.unwrap_count.get(), 1);
+    assert!(
+        !matches!(outcome, Ok(ReleaseOutcome::Released { .. })),
+        "released after consent withdrawal"
+    );
+    assert!(matches!(outcome, Err(Error::Consent)));
+}
+
+#[test]
 fn revoked_consent_and_custody_outage_deny_even_previously_released_model_route() {
     let (_dir, keys, mut vault) = setup();
     let grant = grant("tenant-a");

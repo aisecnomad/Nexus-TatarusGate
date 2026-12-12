@@ -354,6 +354,23 @@ jobs:
           grep -Fx 'test postgres::collector_clock_cannot_move_the_watermark_past_the_database_clock ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
           grep -Fx 'test postgres::a_collected_nonce_cannot_be_replayed ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
           grep -Fx 'test postgres::the_documented_repair_lowers_a_raised_watermark ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+      - name: Verify live taint across independent PostgreSQL sessions
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="docker.io/library/postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9"
+          executable="$(cargo test --locked -p tatarus-state-store --test live_taint --no-run --message-format=json |
+            jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.kind == ["test"] and .target.name == "live_taint") | .executable]
+                     | select(length == 1) | .[0]')"
+          docker run --rm --network none --read-only --user postgres --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777 \
+            --mount "type=bind,source=$executable,target=/usr/local/bin/acceptance,readonly" \
+            --entrypoint /usr/local/bin/acceptance "$image" --ignored --test-threads=1 | tee "$RUNNER_TEMP/live-taint.log"
+          for case_name in concurrent_read_and_commit_use_one_database_authority \
+                           unresolved_or_abandoned_reads_never_clear_the_tree \
+                           hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text; do
+            grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/live-taint.log"
+          done
       - name: Authenticate the native replay client and wait for PostgreSQL replication
         shell: bash
         run: |
@@ -361,6 +378,28 @@ jobs:
           cargo test --locked -p tatarus-postgres-replay --test postgres -- --exact --ignored native_postgres_exchange \
             | tee "$RUNNER_TEMP/native-postgres-replay.log"
           grep -Fx 'test native_postgres_exchange ... ok' "$RUNNER_TEMP/native-postgres-replay.log"
+      - name: Enforce memory and discovery persistence against PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="docker.io/library/postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9"
+          runtime=(docker run --rm --network none --read-only --user postgres --cap-drop ALL
+                   --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777)
+          version="$("${runtime[@]}" --entrypoint initdb "$image" --version)"
+          echo "$version"
+          [[ "$version" =~ ^initdb\ \(PostgreSQL\)\ ([0-9]+)\. ]]
+          (( BASH_REMATCH[1] >= 17 ))
+          run_case() {
+            local package="$1" case_name="$2" executable
+            executable="$(cargo test --locked -p "$package" --test postgres --no-run --message-format=json |
+              jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.kind == ["test"] and .target.name == "postgres") | .executable]
+                       | select(length == 1) | .[0]')"
+            "${runtime[@]}" --mount "type=bind,source=$executable,target=/usr/local/bin/acceptance,readonly" \
+              --entrypoint /usr/local/bin/acceptance "$image" --exact --ignored "$case_name" | tee "$RUNNER_TEMP/$package-postgres.log"
+            grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/$package-postgres.log"
+          }
+          run_case tatarus-memory tls_store_persists_encrypted_records_and_preserves_tombstones
+          run_case tatarus-governance scope_budget_and_replay_state_survive_new_sessions
 
   controller:
     name: Go differential verifiers (vet, race tests, package boundary)
@@ -569,6 +608,29 @@ jobs:
       - name: Fuzz workspace advisories, bans, licences and sources against fuzz/deny.toml
         run: cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml --all-features check advisories bans licenses sources
 
+  middleware:
+    name: Framework middleware (native runners and Unix peers)
+    needs: inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-locked external framework test dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/framework-env"
+          "$RUNNER_TEMP/framework-env/bin/python" -m pip install --only-binary=:all: --require-hashes -r sdk/python/framework_tests/requirements.txt
+      - name: Cooperative client and native framework tests
+        env:
+          PYTHONPATH: sdk/python:sdk/python/tests
+        run: |
+          python -W error::ResourceWarning -m unittest discover -s sdk/python/tests -p 'test_middleware*.py' -v
+          "$RUNNER_TEMP/framework-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/framework_tests -v
+
   msrv:
     name: Builds on the declared rust-version
     needs: inventory
@@ -632,7 +694,7 @@ jobs:
   verified-ci:
     name: Verified CI
     if: always()
-    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar]
+    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar, middleware]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
