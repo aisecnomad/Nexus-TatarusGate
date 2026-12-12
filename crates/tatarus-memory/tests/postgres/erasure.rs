@@ -1,0 +1,319 @@
+//! Exercise the managed coordinator using the real journal, holds, encrypted
+//! native store and signed receipts. Only the remote APIs are fixtures.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use tatarus_core::{BackendName, KeyId, OperationId, Sha256Digest, SpiffeId, Subject, UserHandle};
+use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey, aead::SealingKey, sha256};
+use tatarus_memory::erasure::{
+    Attempt, AuthorizeCustody, CUSTODY_SCHEMA, CustodyPlan, Error, KeyCustody, Outcome, Plan,
+    PostgresErasure, Presence, Provider, Retirement, Selector, Target,
+};
+use tatarus_memory::{EntryKey, Insert, Owner, PostgresStore, Record, Store, Unavailable};
+use tatarus_net::IdentitySource;
+
+use super::{DATABASE, Database, Keys, WRITER, connect_eraser};
+
+struct Approval(Sha256Digest);
+
+impl AuthorizeCustody for Approval {
+    fn permits(&self, _: &CustodyPlan, digest: Sha256Digest) -> Result<bool, Unavailable> {
+        Ok(self.0 == digest)
+    }
+}
+
+struct Managed {
+    record: Mutex<Option<Vec<u8>>>,
+    lagging: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl Provider for &Managed {
+    async fn delete(&self, attempt: &Attempt<'_>) -> Result<(), Unavailable> {
+        assert_eq!(attempt.target().partition.store.as_str(), "managed");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.lagging.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        *self.record.lock().unwrap() = None;
+        Err(Unavailable) // Committed but the response was lost.
+    }
+
+    async fn read_back(&self, _: &Attempt<'_>) -> Result<Presence, Unavailable> {
+        Ok(if self.record.lock().unwrap().is_some() {
+            Presence::Present
+        } else {
+            Presence::Absent
+        })
+    }
+}
+
+struct Manager {
+    active: Mutex<BTreeMap<KeyId, Secret<32>>>,
+    signer: SigningKey,
+    wrong_receipt: AtomicBool,
+}
+
+impl KeyCustody for &Manager {
+    async fn exclusive(&self, _: &Retirement<'_>) -> Result<bool, Unavailable> {
+        Ok(true)
+    }
+
+    async fn destroy(&self, item: &Retirement<'_>) -> Result<(), Unavailable> {
+        let mut active = self.active.lock().unwrap();
+        for version in item.versions() {
+            drop(active.remove(version));
+        }
+        Err(Unavailable) // The independent signed evidence must resolve this.
+    }
+
+    async fn proof(&self, item: &Retirement<'_>) -> Result<Vec<u8>, Unavailable> {
+        assert!(
+            item.versions()
+                .is_disjoint(&self.active.lock().unwrap().keys().cloned().collect())
+        );
+        let mut statement = item.statement()?;
+        if self.wrong_receipt.load(Ordering::SeqCst) {
+            statement.push(0);
+        }
+        Ok(self.signer.sign(&statement).unwrap())
+    }
+}
+
+pub(super) async fn exercise(
+    db: &Database,
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    reader: &PostgresStore<Keys>,
+    mut record: Record,
+    eraser: PostgresErasure,
+) {
+    db.sql(DATABASE, CUSTODY_SCHEMA);
+    db.sql(
+        DATABASE,
+        "GRANT SELECT ON tatarus_memory.tombstone TO tatarus_eraser;
+        GRANT INSERT, SELECT ON tatarus_memory.retirement TO tatarus_eraser",
+    );
+    let native_version = KeyId::parse("dedicated-v1").unwrap();
+    let native_key = Secret::random().unwrap();
+    let writer = PostgresStore::connect(
+        source.clone(),
+        server.clone(),
+        db.address,
+        DATABASE,
+        WRITER,
+        Keys {
+            id: native_version.clone(),
+            key: SealingKey::new(&native_key).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let owner = UserHandle::from_bytes([44; 8]);
+    record.provenance.writer = Subject::User(owner.clone());
+    record.provenance.key.partition.owner = Owner::Personal(owner.clone());
+    record.provenance.key.id = OperationId::from_random([43; 16]);
+    assert!(matches!(writer.insert(&record).await, Ok(Insert::Written)));
+    record.provenance.key.id = OperationId::from_random([44; 16]);
+    assert!(matches!(writer.insert(&record).await, Ok(Insert::Written)));
+    let native = record.provenance.key.partition.clone();
+    let mut remote = native.clone();
+    remote.store = BackendName::parse("managed").unwrap();
+    let key = EntryKey {
+        partition: remote.clone(),
+        id: record.provenance.key.id.clone(),
+    };
+    let target = |partition, selector| Target {
+        partition,
+        selector,
+        backups_expire_at: record.provenance.expires_at,
+    };
+    let make = |native_selector, remote_version: &str| {
+        CustodyPlan::new(
+            Plan::new(
+                OperationId::from_random([45; 16]),
+                native.tenant.clone(),
+                owner.clone(),
+                vec![
+                    target(native.clone(), native_selector),
+                    target(remote.clone(), Selector::PersonalPartition),
+                ],
+            )
+            .unwrap(),
+            BTreeMap::from([
+                (native.clone(), BTreeSet::from([native_version.clone()])),
+                (
+                    remote.clone(),
+                    BTreeSet::from([
+                        KeyId::parse(remote_version).unwrap(),
+                        KeyId::parse("backup-only").unwrap(),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap()
+    };
+    let plan = make(Selector::PersonalPartition, "remote-1");
+    let remote_key = Secret::random().unwrap();
+    let ciphertext = SealingKey::new(&remote_key)
+        .unwrap()
+        .seal(b"disposable provider", record.text.as_bytes())
+        .unwrap();
+    let provider = Managed {
+        record: Mutex::new(Some(ciphertext)),
+        lagging: AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+    };
+    let manager = Manager {
+        active: Mutex::new(BTreeMap::from([
+            (native_version.clone(), native_key),
+            (KeyId::parse("remote-1").unwrap(), remote_key),
+            (
+                KeyId::parse("backup-only").unwrap(),
+                Secret::random().unwrap(),
+            ),
+        ])),
+        signer: SigningKey::generate(SignatureAlgorithm::Es256).unwrap(),
+        wrong_receipt: AtomicBool::new(false),
+    };
+    let configured = |session: PostgresErasure, domain: BackendName| {
+        session
+            .with_custody(
+                BTreeMap::from([(
+                    (remote.tenant.clone(), domain, remote.store.clone()),
+                    &provider,
+                )]),
+                &manager,
+                manager.signer.public_key(),
+            )
+            .unwrap()
+    };
+    let blocked = configured(eraser, BackendName::parse("other").unwrap());
+    assert_eq!(blocked.digest(&plan), Err(Error::Scope));
+    drop(blocked);
+    let service = configured(
+        connect_eraser(source, server, db).await,
+        remote.domain.clone(),
+    );
+    let approval = Approval(service.digest(&plan).unwrap());
+    assert_eq!(
+        service.erase(&plan, &Approval(sha256(b"other"))).await,
+        Err(Error::Denied)
+    );
+    // One unselected native write uses the same key. Even a validly
+    // authorized subset cannot destroy the key for both.
+    let shared = make(
+        Selector::Writes(BTreeSet::from([record.provenance.key.id.clone()])),
+        "remote-1",
+    );
+    let shared_approval = Approval(service.digest(&shared).unwrap());
+    assert_eq!(
+        service.erase(&shared, &shared_approval).await,
+        Err(Error::Scope)
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert!(!service.blocks(&key, &[]).await.unwrap());
+    assert!(writer.get(&record.provenance.key).await.unwrap().is_some());
+
+    drop(writer); // Drain the writer and release its cached data key.
+    let pending = || Ok(Outcome::Pending(BTreeSet::from([remote.store.clone()])));
+    assert_eq!(service.erase(&plan, &approval).await, pending());
+    assert!(service.blocks(&key, &[]).await.unwrap());
+    assert!(reader.get(&record.provenance.key).await.unwrap().is_none());
+    assert_eq!(manager.active.lock().unwrap().len(), 2);
+    let mut other = key.clone();
+    other.partition.owner = Owner::Personal(UserHandle::from_bytes([8; 8]));
+    assert!(!service.blocks(&other, &[]).await.unwrap());
+    assert!(
+        service
+            .blocks(&other, std::slice::from_ref(&key))
+            .await
+            .unwrap()
+    );
+    drop(service);
+
+    let service = configured(
+        connect_eraser(source, server, db).await,
+        remote.domain.clone(),
+    );
+    let altered = make(Selector::PersonalPartition, "remote-2");
+    let altered_approval = Approval(service.digest(&altered).unwrap());
+    assert_eq!(
+        service.erase(&altered, &altered_approval).await,
+        Err(Error::Unavailable(Unavailable))
+    );
+    // Verify that the prior operation survived the failed retry. Await its
+    // rollback on this session before the synchronous fixture takes the lock.
+    assert!(service.blocks(&key, &[]).await.unwrap());
+    let hold = |active: bool| {
+        db.sql(
+            DATABASE,
+            &format!(
+                "SET lock_timeout = '1s'; SELECT tatarus_memory.set_legal_hold('finance','{}',{active})",
+                owner.as_str()
+            ),
+        );
+    };
+    hold(true);
+    provider.lagging.store(false, Ordering::SeqCst);
+    assert_eq!(
+        service.erase(&plan, &approval).await,
+        Ok(Outcome::LegalHold)
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert!(provider.record.lock().unwrap().is_some());
+    hold(false);
+
+    manager.wrong_receipt.store(true, Ordering::SeqCst);
+    assert_eq!(service.erase(&plan, &approval).await, pending());
+    assert!(provider.record.lock().unwrap().is_none());
+    let receipts = || db.sql(DATABASE, "SELECT count(*) FROM tatarus_memory.retirement");
+    assert_eq!(receipts().trim(), "1");
+    manager.wrong_receipt.store(false, Ordering::SeqCst);
+    let second = configured(
+        connect_eraser(source, server, db).await,
+        remote.domain.clone(),
+    );
+    let (left, right) = tokio::join!(
+        service.erase(&plan, &approval),
+        second.erase(&plan, &approval)
+    );
+    assert_eq!(left, Ok(Outcome::Complete));
+    assert_eq!(right, Ok(Outcome::Complete));
+    assert_eq!(receipts().trim(), "2");
+    assert!(manager.active.lock().unwrap().is_empty());
+    let calls = provider.calls.load(Ordering::SeqCst);
+    assert_eq!(service.erase(&plan, &approval).await, Ok(Outcome::Complete));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+    assert!(service.blocks(&key, &[]).await.unwrap());
+
+    // A partially restored database cannot prove completion just because
+    // the operation row says it is complete.
+    let flip_signature = || {
+        db.sql(
+            DATABASE,
+            "UPDATE tatarus_memory.retirement SET
+        signature = set_byte(signature, 0, get_byte(signature, 0) # 1)",
+        )
+    };
+    flip_signature();
+    assert_eq!(service.erase(&plan, &approval).await, Err(Error::Denied));
+    assert!(service.blocks(&key, &[]).await.unwrap());
+    flip_signature();
+    db.sql(
+        DATABASE,
+        &format!(
+            "DELETE FROM tatarus_memory.tombstone WHERE tenant = 'finance' AND operation = '{}'",
+            plan.data().id().as_str(),
+        ),
+    );
+    assert_eq!(
+        service.erase(&plan, &approval).await,
+        Err(Error::Unavailable(Unavailable))
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+}

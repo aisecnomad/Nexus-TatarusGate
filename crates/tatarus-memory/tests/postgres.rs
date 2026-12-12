@@ -5,6 +5,8 @@
 
 #[path = "../../tatarus-approval/tests/common/mod.rs"]
 mod approval_fixture;
+#[path = "postgres/erasure.rs"]
+mod custody;
 #[path = "../../../tests/support/postgres.rs"]
 mod fixture;
 
@@ -113,6 +115,14 @@ async fn erasure_session(
         GRANT INSERT, UPDATE (completed) ON tatarus_memory.erasure TO tatarus_eraser;
         GRANT INSERT ON tatarus_memory.tombstone TO tatarus_eraser;
         GRANT EXECUTE ON FUNCTION tatarus_memory.lock_subject(text, text), tatarus_memory.lock_partition(bytea) TO tatarus_eraser");
+    connect_eraser(source, server, db).await
+}
+
+async fn connect_eraser(
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    db: &Database,
+) -> PostgresErasure {
     let client = client_config(source.clone(), ExpectedServer::Exact(server.clone())).unwrap();
     let socket = TcpStream::connect(db.address).await.unwrap();
     let (stream, _) = client
@@ -411,6 +421,26 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             .await
             .is_err()
     );
+    // A caller cannot finalize the recorded plan by checking a smaller,
+    // empty selection while carrying the original digest.
+    let substitute = Plan::new(
+        plan.id().clone(),
+        plan.tenant().clone(),
+        plan.subject().clone(),
+        vec![Target {
+            partition: record.provenance.key.partition.clone(),
+            selector: Selector::Writes(BTreeSet::from([OperationId::from_random([12; 16])])),
+            backups_expire_at: plan.retain_until(),
+        }],
+    )
+    .unwrap();
+    assert!(
+        eraser
+            .complete(&substitute, plan.digest().unwrap())
+            .await
+            .is_err(),
+        "a different selector must never finalize the journal"
+    );
     assert!(writer.get(&record.provenance.key).await.unwrap().is_none());
     assert!(writer.get(&intact_key).await.unwrap().is_none());
     db.sql(
@@ -466,6 +496,10 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         "f"
     );
     Box::pin(check_personal_promotion(&writer, &eraser, &db)).await;
+    Box::pin(custody::exercise(
+        &db, &source, &server, &writer, record, eraser,
+    ))
+    .await;
 }
 
 fn promotion_assertion(
