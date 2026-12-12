@@ -518,6 +518,136 @@ fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts(
 }
 
 #[test]
+fn signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool() {
+    let world = AuditTestWorld::new();
+    let (gateway, key, enrolled) = world.enrol_node("gateway-instance", T0);
+    let (tokens, ts_key, ts_enrolled) = world.enrol_node("token-service", T0);
+    let grants = wal_writers(&[&gateway], &tokens);
+    let op = OperationId::from_random([0x51; 16]);
+    let jti = Jti::from_random([0xd1; 16]);
+    let intent = make_intent(&gateway, &op, T0);
+    let chain = Arc::new(enrolled.chain);
+    let from_gateway = |statement| {
+        WalRecord::sign(&statement, &key)
+            .unwrap()
+            .with_chain(Arc::clone(&chain))
+    };
+    let wal = [
+        from_gateway(Statement::Intent(intent.clone())),
+        WalRecord::sign(
+            &Statement::Mint(make_mint(&tokens, Some(op.clone()), jti.clone(), T0)),
+            &ts_key,
+        )
+        .unwrap()
+        .with_chain(Arc::new(ts_enrolled.chain)),
+        from_gateway(Statement::Outcome(DispatchOutcome {
+            operation_id: op.clone(),
+            node: gateway.clone(),
+            time: T0.plus(Duration::from_secs(1)),
+            outcome: Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        })),
+    ];
+    let at = T0.plus(Duration::from_secs(2));
+    let settled = T0.plus(Duration::from_secs(90));
+    let mut receipt = sample_receipt_body(&gateway, 1, at, Some(op.clone()), Some(jti));
+    receipt.txn = intent.txn;
+
+    let report = |body, signer: &SigningKey, certificate: &tatarus_trust::NodeChain| {
+        let mut ledger = AuditLedger::new(world.ledger_id.clone());
+        ledger
+            .register_node_chain(certificate.clone(), &world.roots, T0)
+            .unwrap();
+        let signed = SignedReceipt::sign(body, None, signer).unwrap().0;
+        ledger.append_receipt(&signed, &world.roots, at).unwrap();
+        reconcile_ledger_and_wal(
+            &ledger,
+            &wal,
+            &grants,
+            |r| r.verify_with_chain(r.chain().unwrap(), &world.roots, settled),
+            settled,
+        )
+    };
+    assert!(report(receipt.clone(), &key, &chain).is_clean());
+    let mismatched = |result: tatarus_audit_ledger::LedgerReconciliationReport| {
+        for expected in [
+            AuditAlertKind::RequestWithoutReceipt,
+            AuditAlertKind::StructuralDiscrepancy,
+        ] {
+            assert!(
+                result
+                    .alerts
+                    .iter()
+                    .any(|a| a.kind == expected && a.operation_id.as_ref() == Some(&op)),
+                "{result:?}"
+            );
+        }
+    };
+    let pod = tatarus_core::PodUid::parse("pod-00000000-0000-4000-8000-000000000002").unwrap();
+    let (_, other_key, other) = world.enrol_node_pod("gateway-instance", Some(pod.clone()), T0);
+    let mut wrong_pod = receipt.clone();
+    wrong_pod.pod_uid = Some(pod);
+    mismatched(report(wrong_pod, &other_key, &other.chain));
+    let mut wrong_backend = receipt.clone();
+    wrong_backend.backend = Some(BackendName::parse("different-backend").unwrap());
+    mismatched(report(wrong_backend, &key, &chain));
+    let mut wrong_tool = receipt.clone();
+    wrong_tool.tool = Some(ToolName::parse("different_tool").unwrap());
+    mismatched(report(wrong_tool, &key, &chain));
+    let mut wrong_pin = receipt.clone();
+    wrong_pin.tool_pin = Some(sha256(b"different pin"));
+    mismatched(report(wrong_pin, &key, &chain));
+    let mut missing_outcome = receipt.clone();
+    missing_outcome.dispatch_outcome = None;
+    mismatched(report(missing_outcome, &key, &chain));
+    receipt.tool_pin = None;
+    mismatched(report(receipt, &key, &chain));
+}
+
+#[test]
+fn a_mint_without_a_pod_requires_a_receipt_from_the_same_certified_key() {
+    let world = AuditTestWorld::new();
+    let name = "unbound-token-service";
+    let (node, key, enrolled) = world.enrol_node_pod(name, None, T0);
+    let (_, other_key, other) = world.enrol_node_pod(name, None, T0);
+    let jti = Jti::from_random([0xc3; 16]);
+    let mint = make_mint(&node, None, jti.clone(), T0);
+    let mut receipt =
+        common::sample_receipt_body_for_pod(&node, None, 1, T0, None, Some(jti.clone()));
+    receipt.txn = mint.txn.clone();
+    receipt.dispatch_outcome = None;
+    let record = WalRecord::sign(&Statement::Mint(mint), &key)
+        .unwrap()
+        .with_chain(Arc::new(enrolled.chain.clone()));
+    let now = T0.plus(Duration::from_secs(60));
+    let check = |chain, signer: &SigningKey| {
+        let mut ledger = AuditLedger::new(world.ledger_id.clone());
+        ledger.register_node_chain(chain, &world.roots, T0).unwrap();
+        let signed = SignedReceipt::sign(receipt.clone(), None, signer)
+            .unwrap()
+            .0;
+        ledger.append_receipt(&signed, &world.roots, T0).unwrap();
+        reconcile_ledger_and_wal(
+            &ledger,
+            std::slice::from_ref(&record),
+            &wal_writers(&[], &node),
+            |r| r.verify_with_chain(r.chain().unwrap(), &world.roots, now),
+            now,
+        )
+    };
+    assert!(check(enrolled.chain, &key).is_clean());
+    let report = check(other.chain, &other_key);
+    assert!(report.alerts.iter().any(|a| {
+        a.kind == AuditAlertKind::TokenWithoutMatchingRequest && a.jti.as_ref() == Some(&jti)
+    }));
+    assert!(report.alerts.iter().any(|a| {
+        a.kind == AuditAlertKind::StructuralDiscrepancy && a.jti.as_ref() == Some(&jti)
+    }));
+}
+
+#[test]
 fn a_mint_and_an_approval_use_signed_by_an_enforcement_point_do_not_stand_in_for_the_token_services()
  {
     use tatarus_wal::statement::{ApprovalUse, Approver, Approvers};

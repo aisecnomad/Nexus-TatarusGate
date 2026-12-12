@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 435 of 3,889 requirements have an entry (377 of 2,757 security-critical): 6 full and 429 partial, over 992 named tests.
+Branch `main`. 435 of 3,889 requirements have an entry (377 of 2,757 security-critical): 6 full and 429 partial, over 995 named tests.
 
 ## By section
 
@@ -5475,13 +5475,16 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Receipts written to `AuditLedger` are verifiable in-chain and covered by node-signed and Key-Manager-countersigned RFC 6962 Merkle checkpoints with verified inclusion and consistency proofs.
+**Shows.** Receipts written to `AuditLedger` are verifiable in-chain and covered by node-signed and Key-Manager-countersigned RFC 6962 Merkle checkpoints with verified inclusion and consistency proofs. A pinned, signed checkpoint detects replica loss or rewritten history. Receipt reconciliation checks writer instance, backend, tool and pin.
 
-**Does not show.** Standalone network Audit Ledger daemon and PostgreSQL/object-store persistence.
+**Does not show.** Independent monotonic checkpoint retention, network Audit Ledger operation and production scheduling.
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
 - `tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering`
+- `tatarus-wal::suite::e2e::replica_union_rejects_lost_or_rewritten_prefixes_even_when_the_quorum_is_unchanged`
+- `tatarus-audit-ledger::reconciliation::signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool`
+- `tatarus-audit-ledger::reconciliation::a_mint_without_a_pod_requires_a_receipt_from_the_same_certified_key`
 
 ### RMP-037: Phase 1 keeps running totals for high-impact limits in the Token Service's database
 

@@ -1230,6 +1230,7 @@ impl EnrolledKeyEntry {
 
 #[derive(Debug, Clone)]
 struct VerifiedStoredReceipt {
+    writer: tatarus_wal::Writer,
     payload: ReceiptEnvelopePayload,
     canonical_payload_bytes: Vec<u8>,
     link_hash: Sha256Digest,
@@ -1614,6 +1615,7 @@ impl AuditLedger {
 
         let link_hash = sha256(&reencoded);
         Ok(VerifiedStoredReceipt {
+            writer: tatarus_wal::Writer::of_certified(&certified),
             payload: untrusted_payload,
             canonical_payload_bytes: reencoded,
             link_hash,
@@ -2513,8 +2515,15 @@ impl AuditLedger {
         })
     }
 
-    pub(crate) fn verified_receipts_with_instance(&self) -> Vec<(&NodeInstanceId, &ReceiptBody)> {
-        self.iter_verified_receipts().collect()
+    pub(crate) fn verified_receipts_with_writer(
+        &self,
+    ) -> impl Iterator<Item = (&tatarus_wal::Writer, &ReceiptBody)> {
+        self.nodes.values().flat_map(|state| {
+            state
+                .receipts
+                .iter()
+                .map(|receipt| (&receipt.writer, &receipt.payload.body))
+        })
     }
 
     pub(crate) fn enrolled_audit_keys(
