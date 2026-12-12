@@ -85,7 +85,6 @@ use tatarus_net::{
     server_config,
 };
 use tatarus_revocation_api::DistributionClient;
-use tatarus_revocation_state::revocation::Replica;
 use tatarus_wal::{MtlsTransport, ReplicaSpec, Replication, WalClient};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -319,18 +318,6 @@ async fn run(args: ServeArgs) -> Result<()> {
         state_directory: args.state_dir,
     };
 
-    // The revocation replica starts unverified, so every call is refused
-    // until the feed has verified a heartbeat for its head.
-    let replica = Arc::new(Mutex::new(
-        Replica::new(
-            &args.revocation_cluster,
-            read_public_key(&args.revocation_entry_key).context("--revocation-entry-key")?,
-            read_public_key(&args.revocation_freshness_key)
-                .context("--revocation-freshness-key")?,
-        )
-        .context("revocation replica")?,
-    ));
-
     // Pinned to the SPIFFE ID it starts with: the audit key is certified for
     // that workload, and a reload must not make this node another one.
     let identity = IdentitySource::from_files_pinned(
@@ -346,6 +333,19 @@ async fn run(args: ServeArgs) -> Result<()> {
     // The signed state, every check of which runs before anything is served.
     let (inputs, loaded) =
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
+    // The revocation replica starts unverified, so every call is refused
+    // until the feed has verified a heartbeat for its head.
+    let replica = Arc::new(Mutex::new(
+        inputs
+            .revocation_replica(
+                &args.revocation_cluster,
+                read_public_key(&args.revocation_entry_key).context("--revocation-entry-key")?,
+                read_public_key(&args.revocation_freshness_key)
+                    .context("--revocation-freshness-key")?,
+            )
+            .context("revocation replica")?,
+    ));
+
     eprintln!(
         "tatarus-extproc-server: registry version {}, policy bundle version {}",
         loaded.trust.registry.version(),
