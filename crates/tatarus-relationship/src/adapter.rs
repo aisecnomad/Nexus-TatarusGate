@@ -332,9 +332,7 @@ impl RelationshipAdapter {
                     record,
                 );
                 if !late_reply.user_has_relationship || !in_scope {
-                    if let Some((_, prev)) = self.cache.remove_entry(&key) {
-                        self.fifo_order.remove(&prev.fifo_seq);
-                    }
+                    self.remove_cached_answer(&key);
                     return decide_conjunction(late_reply.user_has_relationship, in_scope, false);
                 }
                 Err(StoreError::Timeout)
@@ -362,6 +360,15 @@ impl RelationshipAdapter {
                 )
             }
             Err(store_err) => {
+                // A malformed or incomplete decision can carry an explicit
+                // negative for one question. A later outage must not revive
+                // an earlier affirmative for this query.
+                if matches!(
+                    store_err,
+                    StoreError::MalformedReply | StoreError::TraversalLimitExceeded
+                ) {
+                    self.remove_cached_answer(&key);
+                }
                 // 4. Outage/timeout fallback: ONLY for `Effect::ReadOnly` (`DEP-128`)
                 //    AND ONLY while entry age <= 5 s (`DEP-129`) with non-zero TTL.
                 if query.tool_effect == Effect::ReadOnly
@@ -392,6 +399,12 @@ impl RelationshipAdapter {
                     detail: store_err,
                 })
             }
+        }
+    }
+
+    fn remove_cached_answer(&mut self, key: &CacheKey) {
+        if let Some(previous) = self.cache.remove(key) {
+            self.fifo_order.remove(&previous.fifo_seq);
         }
     }
 

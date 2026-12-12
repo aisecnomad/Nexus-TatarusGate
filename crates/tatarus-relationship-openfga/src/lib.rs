@@ -25,14 +25,16 @@
 //! | --- | --- |
 //! | No answer inside the deadline (50 ms at most) | `Timeout` |
 //! | No listener, a failed handshake, a server that proves another SPIFFE ID, a connection that ends early | `Unavailable` |
-//! | `429` or any `5xx`, or OpenFGA reports an internal error for a question | `Unavailable` |
+//! | `429` or any `5xx`, or internal errors with no negative or invalid result | `Unavailable` |
+//! | A negative answer alongside an internal error | `MalformedReply` |
+//! | A question hits the model resolution limit | `TraversalLimitExceeded` |
 //! | Any other status, an answer under another model, a body that is not the contract's, a question OpenFGA calls invalid | `MalformedReply` |
 //!
 //! [`RelationshipAdapter`](tatarus_relationship::RelationshipAdapter) turns
 //! every one of them into `503`, and falls back to an answer it cached at
 //! most five seconds ago only for `Unavailable` and `Timeout` and only for a
-//! read-only tool. Nothing here turns a failure, or a missing boolean, into
-//! "allowed".
+//! read-only tool. A malformed answer or traversal failure invalidates the
+//! cached decision for that query, even if the next call encounters an outage.
 //!
 //! # Who answers
 //!
