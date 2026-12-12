@@ -14,6 +14,7 @@ on:
       - 'crates/tatarus-net/**'
       - 'Cargo.lock'
       - 'examples/envoy-baseline/main.go'
+      - 'deploy/devcontainer/**'
   push:
     branches: [main]
     paths:
@@ -28,6 +29,7 @@ on:
       - 'crates/tatarus-net/**'
       - 'Cargo.lock'
       - 'examples/envoy-baseline/main.go'
+      - 'deploy/devcontainer/**'
 
 permissions:
   contents: read
@@ -127,6 +129,27 @@ jobs:
             | tee "$RUNNER_TEMP/envoy-read.log"
           grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-read.log"
           grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-read.log"
+      - name: Require a devcontainer relay read, scope denial and mint outage through stock Envoy
+        env:
+          TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
+        run: |
+          set -euo pipefail
+          name=live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage
+          cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored --color never "$name" \
+            | tee "$RUNNER_TEMP/envoy-relay.log"
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-relay.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-relay.log"
+      - name: Require a network-isolated workspace read through the host socket
+        env:
+          TATARUS_DEVCONTAINER_IMAGE: docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+        run: |
+          set -euo pipefail
+          docker pull "$TATARUS_DEVCONTAINER_IMAGE"
+          name=isolated_workbench_read_reaches_the_engine
+          cargo test --locked -p tatarus-extproc-server --test devproxy -- --exact --ignored --color never "$name" \
+            | tee "$RUNNER_TEMP/devproxy.log"
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/devproxy.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/devproxy.log"
       - name: Run the server against a grpc-go client
         run: |
           set -euo pipefail
@@ -143,6 +166,8 @@ jobs:
           path: |
             ${{ runner.temp }}/envoy-live.log
             ${{ runner.temp }}/envoy-read.log
+            ${{ runner.temp }}/envoy-relay.log
+            ${{ runner.temp }}/devproxy.log
             ${{ runner.temp }}/grpc-go-interop.log
           if-no-files-found: warn
           retention-days: 14

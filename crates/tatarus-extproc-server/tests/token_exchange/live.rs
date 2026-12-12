@@ -42,7 +42,7 @@ fn identity(
     let life = Duration::from_millis(current.0.abs_diff(NOW.0))
         .saturating_add(GENEROUS.saturating_mul(20));
     let issued = ca.issue_workload(id, pod, life, current.min(NOW)).unwrap();
-    if matches!(name, "envoy" | "egress") {
+    if matches!(name, "envoy" | "egress" | "agent") {
         fs::write(dir.join(format!("{name}.pem")), issued.cert_chain_pem()).unwrap();
         let key = dir.join(format!("{name}.key"));
         fs::write(&key, issued.private_key_pem()).unwrap();
@@ -267,12 +267,20 @@ async fn annotation_requires_current_reversal_evidence_before_mint() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
 async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange() {
+    run_read_pilot(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
+async fn devcontainer_relay_through_stock_envoy_with_mint_quorum_outage() {
+    run_read_pilot(true).await;
+}
+
+async fn run_read_pilot(through_relay: bool) {
     let dir = TempDir::new().unwrap();
     let mut world = World::new();
     world.annotation = true;
-    world
-        .replicas
-        .enable_disk(dir.path(), world.pki.roots.clone());
+    world.replicas.persist(&world.pki.roots);
     let ca = world.take_ca();
     fs::write(dir.path().join("ca.pem"), ca.bundle_pem()).unwrap();
     let _proxy = identity(
@@ -442,6 +450,22 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
         })
         .await;
     let (_envoy, destination) = start(dir.path(), harness.addr.port(), port).await;
+    if through_relay {
+        check_relay(
+            dir.path(),
+            &destination,
+            &minted,
+            &world,
+            &observed,
+            &tokens,
+        )
+        .await;
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        world.replicas.verify_recovery(2).await;
+        return;
+    }
     let client = tatarus_net::Client::new(workload);
     let call = || {
         request(
@@ -636,7 +660,7 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
     harness.stop().await;
     stop.send(()).unwrap();
     task.await.unwrap();
-    world.replicas.verify_recovery(dir.path(), 2).await;
+    world.replicas.verify_recovery(2).await;
 }
 
 fn task(
@@ -727,4 +751,120 @@ fn exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body() {
     let different = tatarus_crypto::sha256(b"altered");
     usage.request = &different;
     assert!(!grant.covers(&usage, NOW));
+}
+
+#[path = "../../src/bin/tatarus-devproxy/relay.rs"]
+mod relay;
+
+// Run the production relay handler in front of stock Envoy. The dedicated
+// process test covers the Unix socket and peer UID check separately.
+async fn check_relay(
+    dir: &Path,
+    dest: &Destination,
+    token: &MintedToken,
+    world: &World,
+    observed: &ObservedBackend,
+    tokens: &TokenServiceProcess,
+) {
+    use clap::Parser;
+    use tatarus_crypto::random::random_array;
+    use tatarus_revocation_state::{receipt::verify, signing_key_from_seed};
+
+    let private = |name: &str, data: &[u8]| {
+        let file = dir.join(name);
+        fs::write(&file, data).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let record = "inv-2026-001";
+    private("token", token.compact_jws.as_bytes());
+    private("session", common::deployment::SESSION.as_bytes());
+    private("record", record.as_bytes());
+    private("arguments.key", &random_array::<32>().unwrap());
+    let seed = random_array::<32>().unwrap();
+    private("audit.key", &seed);
+    let journal = dir.join("receipts");
+    let opts = relay::Options::parse_from([
+        "tatarus-devproxy",
+        "--socket",
+        dir.join("relay.sock").to_str().unwrap(),
+        "--envoy",
+        &format!("127.0.0.1:{}", dest.address.port()),
+        "--envoy-id",
+        common::envoy::envoy().as_str(),
+        "--inputs",
+        dir.to_str().unwrap(),
+        "--receipts",
+        journal.to_str().unwrap(),
+    ]);
+    let relay = relay::Relay::open(&opts).unwrap();
+    let read = |target: &str| {
+        let bytes = tools_call(READ_TOOL, target, 1);
+        http::Request::post("/mcp")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("content-length", bytes.len())
+            .body(Full::new(Bytes::from(bytes)))
+            .unwrap()
+    };
+    let response = relay.handle(read(record)).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let returned = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&returned).unwrap();
+    assert_eq!(body["result"]["structuredContent"]["id"], record);
+    assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(tokens.records().len(), 1);
+
+    // The third acknowledgement can arrive after a successful quorum.
+    assert!(
+        common::envoy::eventually(|| {
+            let wal = world.replicas.sorted(&world.pki.roots);
+            wal.intents.len() == 1
+                && wal.outcomes.len() == 1
+                && wal.mints.len() == 1
+                && world.replicas.holders(&wal.intents[0].digest()) == 3
+                && world.replicas.holders(&wal.outcomes[0].digest()) == 3
+                && world.replicas.holders(&wal.mints[0].digest()) == 3
+        })
+        .await
+    );
+    let attempts = world.replicas.appends_attempted();
+    assert_eq!(
+        relay.handle(read("inv-2026-002")).await.unwrap().status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(world.replicas.appends_attempted(), attempts);
+    world.replicas.refuse_mints();
+    assert_eq!(
+        relay.handle(read(record)).await.unwrap().status(),
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(tokens.records().len(), 1);
+    let wal = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(wal.intents.len(), 2);
+    assert_eq!(wal.mints.len(), 1);
+    assert_eq!(wal.outcomes.len(), 2);
+    assert_ne!(
+        wal.outcomes[0].statement().operation_id,
+        wal.outcomes[1].statement().operation_id
+    );
+    for kind in [Outcome::Committed, Outcome::NotSent] {
+        let outcome = wal
+            .outcomes
+            .iter()
+            .find(|x| x.statement().outcome == kind)
+            .unwrap()
+            .statement();
+        assert!(
+            wal.intents
+                .iter()
+                .any(|x| x.statement().operation_id == outcome.operation_id)
+        );
+    }
+    drop(relay);
+    let key = signing_key_from_seed(&seed).unwrap().public_key();
+    assert_eq!(
+        verify(&journal, "devproxy", &key, None).unwrap().sequence,
+        5
+    );
 }

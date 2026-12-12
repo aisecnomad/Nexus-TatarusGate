@@ -20,9 +20,10 @@ export TATARUS_ENVOY_BIN=/absolute/path/to/envoy-linux-amd64
 cargo test --locked -p tatarus-extproc-server --test deployment_path --test token_exchange --test inputs
 cargo test --locked -p tatarus-extproc --test wal_intent -p tatarus-tokend --test extproc_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
+cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage
 ```
 
-Require one passing live case. Check each observation separately.
+Require a pass from each stock Envoy case. Check each observation separately.
 
 | Request | Required observation |
 | --- | --- |
@@ -34,6 +35,8 @@ Require one passing live case. Check each observation separately.
 | Connector provisioned with a different signed task | HTTP 403 after exchange. No mutation. |
 | Authorized annotation followed by an identical retry | Two HTTP 200 responses. Only the second reports replay. The independent backend journal has one note for the exact record and key. |
 | Operator retraction | The journal retains a retraction. The record has no active note. |
+| Devcontainer relay reads an unassigned record | HTTP 403 before another WAL append, mint or backend read. |
+| Relay read with intent quorum available and mint quorum unavailable | HTTP 503, no further backend read, one new intent closed as `NotSent`. Verify the five signed relay events for the three calls. |
 | Signed annotation with missing, expired or wrong-release reversal evidence in the gRPC suite | HTTP 403, no mint and a `NotSent` outcome even with current backend commitments. Restoring the reviewed evidence permits the same call. |
 | Same read without intent quorum | HTTP 503. No further mint or backend invocation. |
 | Quorum restored, exchange unavailable | HTTP 503. A new intent closes as `NotSent`. The backend read count stays at one. |
@@ -147,3 +150,20 @@ transport and failure injection are in process. The backend journal is in
 memory. Keep traffic stopped if its state is lost. The rehearsal does not
 establish cross-restart business idempotency, live task issuance, budget
 recovery, a multi-zone quorum or independent deployment qualification.
+
+The pilot uses the Token Service’s `WalMintLog`. Three local replica stores
+verify the signed records and sync them before acknowledgement. The
+exchange test closes and reopens the stores and checks the three record
+digests on each. The connector independently verifies the token. Match
+its token ID and scope to the signed mint and the caller, subject, tree
+and audience to the intent. A default read has no operation binding
+under [ADR 0006](../adr/0006-delegation-tokens-at-a-gateway.md). Do not infer one from those
+shared fields or treat them as fresh proof of possession.
+
+The replica transport and backend are local fixtures. They do not test
+zone failure or independent backend durability. The relay case enters
+at the host handler. See the [workbench checks](../../deploy/devcontainer/README.md)
+for separate socket and Docker tests. The file loader’s floor check runs
+separately. The relay accepts reads only. The separate annotation exercise above
+covers one reversible operation. Independent receipt reconciliation and
+deployment gates remain open.

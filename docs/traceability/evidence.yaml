@@ -6286,6 +6286,8 @@ evidence:
   - tatarus-extproc::wal_intent::a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry
   - tatarus-extproc::wal_intent::a_sent_call_that_is_dropped_leaves_its_intent_for_reconciliation_to_report
   - tatarus-extproc::wal_intent::an_outcome_the_node_key_will_not_sign_is_reported_and_is_not_retryable
+  - tatarus-extproc-server::token_exchange::the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it
+  - tatarus-extproc-server::token_exchange::a_durable_intent_does_not_replace_the_mint_quorum
   shows: 'The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent`
     (binding the forward''s operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is
     acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including
@@ -6314,16 +6316,9 @@ evidence:
     response is delivered and the outcome is returned unsigned and not retryable; a sent call that is
     dropped is reported by reconciliation.
 
-    '
-  not_shown: 'A deployed gateway process wiring `DispatchRecorder` into agentgateway or Envoy live
-    traffic (the Envoy path is exercised in process, with scripted replicas, Engine and Token Service),
-    three-zone physical WAL deployment, or continuous production reconciliation. On the Envoy path
-    only the intent and the outcome are written: no mint record, approval-use record or receipt, so
-    reconciliation of a committed high-impact call there reports those three as missing. What the
-    backend did is the adapter''s reading of the response and nothing checks it. Nothing retries an
-    unrecorded outcome on its own.
-
-    '
+    A first-party read exercises the real mint logger and reopens three replica stores. It matches the signed mint to the credential verified at the receiver. Losing the mint quorum after intent closes the operation as not sent.'
+  not_shown: |
+    Separate zones and production reconciliation. The transport is local, the read mint has no operation binding and these tests do not establish independent proof of writes or automatic outcome recovery.
 - requirement: RMP-036
   covers: partial
   tests:
@@ -6690,6 +6685,14 @@ evidence:
   not_shown: 'A passing run of the Cedar scenarios on the Phase 2 exit commit with the integrated Engine.
 
     '
+- requirement: RMP-098
+  covers: partial
+  tests:
+  - tatarus-extproc-server::devproxy::relay_handler_runs_the_engine_and_refuses_out_of_scope_and_unrecorded_reads
+  shows: |
+    The relay reconstructs one authorised record read and verifies the reply. It refuses substitutions and missing quorum and emits signed local receipts.
+  not_shown: |
+    Container network isolation, operating system peer enforcement, a model route and deployment qualification.
 - requirement: RMP-109
   covers: partial
   tests:
