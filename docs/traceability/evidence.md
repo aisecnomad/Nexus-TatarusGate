@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-critical): 4 full and 360 partial, over 687 named tests.
+Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-critical): 4 full and 362 partial, over 699 named tests.
 
 ## By section
 
@@ -18,7 +18,7 @@ Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-cr
 | --- | --- | ---: | ---: | ---: |
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
-| Enforcement modes | MODE | 182 | 0 | 27 |
+| Enforcement modes | MODE | 182 | 0 | 28 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 23 |
 | Delegation | DEL | 124 | 3 | 46 |
@@ -38,7 +38,7 @@ Branch `main`. 364 of 3,889 requirements have an entry (323 of 2,757 security-cr
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 39 |
+| Roadmap | RMP | 171 | 0 | 40 |
 
 ## The entries
 
@@ -108,7 +108,7 @@ Tests:
 
 ### ARCH-072: Agents never read third-party credentials
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** A canary credential planted in `InMemoryExternalVault` is released only to `CallerRole::EgressGateway`, refused to `CallerRole::AgentWorkload`, omitted from `Debug` output, and scrubbed from upstream error text before delivery to an agent.
 
@@ -411,6 +411,21 @@ Partial; security-critical; components at level library, none, primitives.
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
 - `tatarus-envoy::differential_replay::envoy_forward_replaces_client_body_with_engine_authorised_payload`
+
+### MODE-146: Hook events are reconciled against gateway LLM receipts to find ungoverned sessions
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** AuditLedger::reconcile_coverage reads authenticated ledger receipts and matches hook activity by delegation tree, originating principal and actor. A gateway-observed session with no matching event is listed by its receipt sequence. Deployment assignments pin producer node, pod and mode. Another pod or a producer claiming another mode cannot supply coverage. Current and historical audit keys shared across roles are refused. Explicit model-route selection preserves matching local hook events while excluding unrelated gateway traffic.
+
+**Does not show.** Native hook and model traffic collection, signed deployment assignment distribution, scheduled reconciliation and operator alert delivery. A cooperative producer can fabricate observations under its own key. Session matching proves only the presence of a corresponding event. All covered replicas require countersigned checkpoints through the report window.
+
+Tests:
+- `tatarus-audit-ledger::coverage::hook_events_cover_only_the_same_session_principal_and_actor`
+- `tatarus-audit-ledger::coverage::an_unassigned_pod_cannot_supply_the_missing_observation`
+- `tatarus-audit-ledger::coverage::signed_receipt_cannot_promote_its_producer_to_gateway`
+- `tatarus-audit-ledger::coverage::shared_historical_audit_keys_cannot_establish_independent_coverage`
+- `tatarus-audit-ledger::coverage::model_route_selection_preserves_local_hook_events_and_ignores_other_routes`
 
 ### MODE-153: Every Engine verifies a bundle's signatures
 
@@ -1857,7 +1872,7 @@ Tests:
 
 ### DEL-100: High-assurance mode: DPoP or RFC 9421 proof bound to target, body hash, token hash, time and nonce
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate binding causes a refusal.
 
@@ -2287,7 +2302,7 @@ Tests:
 
 ### POL-079: Code execution through a gateway runs only in a sandbox, whatever the route's mode
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Release 1a ships no sandbox, and the shipped floor refuses every tool in the `code_execution` class outright (`platform::no-code-execution`), whatever approvals the context carries: through this floor no code-execution call is dispatched anywhere. This is the stand that ADR 0027 takes for the release, not the sandbox dispatch the requirement describes.
 
@@ -2837,7 +2852,7 @@ Tests:
 
 ### MED-068: A tool pin is SHA-256 over the RFC 8785 canonical JSON of the whole descriptor a model can see
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered members are the same set; a test that links both crates compares them.
 
@@ -2863,7 +2878,7 @@ Tests:
 
 ### MED-070: The hashing scheme is named rfc8785-jcs-v2 and matches the reference AgentBOM tool
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never current, and the Registry refuses it even when its digest is right.
 
@@ -3072,7 +3087,7 @@ Tests:
 
 ### SUP-062: Per-tool definition digests in an AgentBOM are facts that become the tool pins
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The off-cluster verifier and the two-reviewer Registry load share a three-tool candidate fixture. All three stored pins match the reviewed inventory. Changing one live title hides that tool and the other two remain visible.
 
@@ -3083,7 +3098,7 @@ Tests:
 
 ### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The Registry agrees with the recorded peer descriptor vectors, including the approved live-read restriction for a null description. Three compiled pins pass through signed Registry loading with their original scheme and digest.
 
@@ -3400,7 +3415,7 @@ Tests:
 
 ### KEY-039: A working key is accepted only with its certificate
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** For delegation tokens, the requirement's verification as written. A verifier pins the Token Service's keys from certificates checked against roots pinned by the digest of their file. A token from a key with a valid certificate from the pinned issuer root is accepted and names its key by the key's thumbprint. A token with a valid ES256 signature from a key with no certificate is refused (`UnknownKey`). A certificate is refused from the moment it ends (it is accepted in its last millisecond), and one signed by the issuer root of another key manager verifies under no pinned root (`CertificateError::Dsse`), so neither key is ever pinned. A token from a key used after its certificate ended is refused. Only a token-signing certificate for the Token Service's workload and an ES256 key is pinned; a revocation-entry certificate, one for another workload, an Ed25519 key, one key twice, no key and more than 64 keys are refused. A token carries the weakest custody of its key's chain, and a key pinned with no certificate (`IssuerKeys::uncertified`) gives evaluation custody.
 
@@ -3474,7 +3489,7 @@ Tests:
 
 ### THR-068: Receipts from middleware, tool hooks and cooperative sidecars are labelled lower-assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before they can be signed, appended to an authenticated ledger or recovered from a historical spool. Correctly labelled receipts retain their mode and label through ledger ingestion and evidence export. A contradictory signed historical record is rejected without changing the chain, Merkle root or open gap, while a corrected sequence recovers successfully.
 
@@ -3530,7 +3545,7 @@ Tests:
 
 ### OBS-044: Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence. Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
 
@@ -4777,6 +4792,23 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-109: Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Authenticated receipt ingestion, node and pod assignments, exact call correlation and countersigned checkpoints compose through the production AuditLedger API. Matching binds the session, principal, actor, trace, backend, tool, pin and keyed argument digest. Repeated calls consume distinct observations. Missing and excess receipts are reported individually. Empty traffic, unfinished windows, open gaps and absent checkpoints cannot establish coverage. Gateway, sidecar, middleware and hook roles cannot overlap in the deployment assignment.
+
+**Does not show.** A running hook or sidecar deployment, collection and alert delivery, production performance, and common argument-hash key distribution. Use an authenticated deployment assignment and split report windows at deployment changes. The scan is bounded to 100000 stored receipts, 1024 assigned replicas and 16 observer groups. Qualification requires measured traffic.
+
+Tests:
+- `tatarus-audit-ledger::coverage::exact_calls_reconcile_for_each_observer_mode_and_repeated_calls_keep_multiplicity`
+- `tatarus-audit-ledger::coverage::one_observation_cannot_cover_two_gateway_calls`
+- `tatarus-audit-ledger::coverage::every_call_binding_is_checked_even_under_valid_signatures`
+- `tatarus-audit-ledger::coverage::extra_observer_calls_are_reported_and_administrative_receipts_do_not_count`
+- `tatarus-audit-ledger::coverage::checkpoint_and_gap_evidence_are_required_even_when_every_call_matches`
+- `tatarus-audit-ledger::coverage::empty_traffic_and_invalid_windows_cannot_establish_coverage`
+- `tatarus-audit-ledger::coverage::deployment_roles_must_be_disjoint_and_nonempty`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
