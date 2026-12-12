@@ -1,0 +1,971 @@
+{
+  "scope": "Isolated native compatibility tests only; no runtime distribution",
+  "review_date": "2026-12-10",
+  "direct_dependencies": [
+    "crewai==1.15.51"
+  ],
+  "python": "3.12",
+  "platform": "Linux x86_64",
+  "provenance": "Resolver wheel SHA-256 and PyPI version metadata/advisories; no signature or provenance attestation verified",
+  "packages": [
+    {
+      "name": "aiofiles",
+      "version": "24.1.0",
+      "license": "Apache-2.0",
+      "sha256": "b4ec55f4195e3eb5d7abd1bf7e061763e864dd4954231fb8539a0ef8bb8260e5",
+      "advisory_source": "https://pypi.org/pypi/aiofiles/24.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "aiohappyeyeballs",
+      "version": "2.7.1",
+      "license": "PSF-2.0",
+      "sha256": "9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472",
+      "advisory_source": "https://pypi.org/pypi/aiohappyeyeballs/2.7.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "aiohttp",
+      "version": "3.14.5",
+      "license": "Apache-2.0 AND MIT",
+      "sha256": "20f085697d7e911f1f73c43ed03fafbed1e7121797e2eb5428efa80398060584",
+      "advisory_source": "https://pypi.org/pypi/aiohttp/3.14.5/json",
+      "published_advisories": []
+    },
+    {
+      "name": "aiosignal",
+      "version": "1.4.0",
+      "license": "Apache 2.0",
+      "sha256": "053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e",
+      "advisory_source": "https://pypi.org/pypi/aiosignal/1.4.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "aiosqlite",
+      "version": "0.21.0",
+      "license": "License :: OSI Approved :: MIT License",
+      "sha256": "2549cf4057f95f53dcba16f2b64e8e2791d7e1adedb13197dd8ed77bb226d7d0",
+      "advisory_source": "https://pypi.org/pypi/aiosqlite/0.21.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "annotated-doc",
+      "version": "0.0.7",
+      "license": "MIT",
+      "sha256": "6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6",
+      "advisory_source": "https://pypi.org/pypi/annotated-doc/0.0.7/json",
+      "published_advisories": []
+    },
+    {
+      "name": "annotated-types",
+      "version": "0.8.0",
+      "license": "MIT",
+      "sha256": "f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0",
+      "advisory_source": "https://pypi.org/pypi/annotated-types/0.8.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "anyio",
+      "version": "4.16.0",
+      "license": "MIT",
+      "sha256": "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026",
+      "advisory_source": "https://pypi.org/pypi/anyio/4.16.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "appdirs",
+      "version": "1.4.4",
+      "license": "MIT",
+      "sha256": "a841dacd6b99318a741b166adb07e19ee71a274450e68237b4650ca1055ab128",
+      "advisory_source": "https://pypi.org/pypi/appdirs/1.4.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "attrs",
+      "version": "26.1.0",
+      "license": "MIT",
+      "sha256": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
+      "advisory_source": "https://pypi.org/pypi/attrs/26.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "cel-python",
+      "version": "0.5.0",
+      "license": "not declared in package metadata",
+      "sha256": "d0f85008b89655c2bb18d797d2fa3f96f2ed80f4a3b43b0e8138c6646581e5f6",
+      "advisory_source": "https://pypi.org/pypi/cel-python/0.5.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "license": "MPL-2.0",
+      "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+      "advisory_source": "https://pypi.org/pypi/certifi/2026.11.20/json",
+      "published_advisories": []
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1",
+      "license": "MIT-0",
+      "sha256": "c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf",
+      "advisory_source": "https://pypi.org/pypi/cffi/2.1.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "license": "MIT",
+      "sha256": "e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6",
+      "advisory_source": "https://pypi.org/pypi/charset-normalizer/3.5.3/json",
+      "published_advisories": []
+    },
+    {
+      "name": "click",
+      "version": "8.5.1",
+      "license": "BSD-3-Clause",
+      "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+      "advisory_source": "https://pypi.org/pypi/click/8.5.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "crewai",
+      "version": "1.15.51",
+      "license": "not declared in package metadata",
+      "sha256": "3aeba017619bab59330a5f02abf4ff3565a7b821f224d30ff030d76b395dc1d1",
+      "advisory_source": "https://pypi.org/pypi/crewai/1.15.51/json",
+      "published_advisories": []
+    },
+    {
+      "name": "crewai-cli",
+      "version": "1.15.51",
+      "license": "not declared in package metadata",
+      "sha256": "144780c0d979a5f3c4c534515b2d185813de621e989a4a7554c3ef4d2f57a027",
+      "advisory_source": "https://pypi.org/pypi/crewai-cli/1.15.51/json",
+      "published_advisories": []
+    },
+    {
+      "name": "crewai-core",
+      "version": "1.15.51",
+      "license": "not declared in package metadata",
+      "sha256": "a5aa83d1e2e9416d2c1d453ec993812b5b1e0a17277919137a4630f5c87e1abb",
+      "advisory_source": "https://pypi.org/pypi/crewai-core/1.15.51/json",
+      "published_advisories": []
+    },
+    {
+      "name": "cryptography",
+      "version": "51.0.1",
+      "license": "Apache-2.0 OR BSD-3-Clause",
+      "sha256": "17805e0fa1d90997b0841d4091e7f96b333af9ad5807f6dfee3ea2e630f5ed54",
+      "advisory_source": "https://pypi.org/pypi/cryptography/51.0.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "deprecation",
+      "version": "2.1.0",
+      "license": "Apache 2",
+      "sha256": "a10811591210e1fb0e768a8c25517cabeabcba6f0bf96564f8ff45189f90b14a",
+      "advisory_source": "https://pypi.org/pypi/deprecation/2.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "distro",
+      "version": "1.9.0",
+      "license": "Apache License, Version 2.0",
+      "sha256": "7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2",
+      "advisory_source": "https://pypi.org/pypi/distro/1.9.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "docstring_parser",
+      "version": "0.18.0",
+      "license": "MIT",
+      "sha256": "b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b",
+      "advisory_source": "https://pypi.org/pypi/docstring_parser/0.18.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "et_xmlfile",
+      "version": "2.0.0",
+      "license": "MIT",
+      "sha256": "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa",
+      "advisory_source": "https://pypi.org/pypi/et_xmlfile/2.0.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "filelock",
+      "version": "4.4.2",
+      "license": "MIT",
+      "sha256": "6387bd4d45630542a034e393a66e014c9b65a31c5f384b8bdbe383084d9ff55d",
+      "advisory_source": "https://pypi.org/pypi/filelock/4.4.2/json",
+      "published_advisories": []
+    },
+    {
+      "name": "frozenlist",
+      "version": "1.8.0",
+      "license": "Apache-2.0",
+      "sha256": "494a5952b1c597ba44e0e78113a7266e656b9794eec897b19ead706bd7074383",
+      "advisory_source": "https://pypi.org/pypi/frozenlist/1.8.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "fsspec",
+      "version": "2026.9.0",
+      "license": "BSD-3-Clause",
+      "sha256": "8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f",
+      "advisory_source": "https://pypi.org/pypi/fsspec/2026.9.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "google-re2",
+      "version": "1.1.20261208",
+      "license": "License :: OSI Approved :: BSD License",
+      "sha256": "6c1e8adc9b88dde70075e20bcfef28f422f39238c906317e2d3f626e17e68f63",
+      "advisory_source": "https://pypi.org/pypi/google-re2/1.1.20261208/json",
+      "published_advisories": []
+    },
+    {
+      "name": "googleapis-common-protos",
+      "version": "1.76.0",
+      "license": "Apache-2.0",
+      "sha256": "59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac",
+      "advisory_source": "https://pypi.org/pypi/googleapis-common-protos/1.76.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "grpcio",
+      "version": "1.86.0",
+      "license": "Apache-2.0",
+      "sha256": "89c611fed8c28cc7963d92ce5364f4f380c8928186db90b636046aa52944cd5c",
+      "advisory_source": "https://pypi.org/pypi/grpcio/1.86.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "h11",
+      "version": "0.16.0",
+      "license": "MIT",
+      "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86",
+      "advisory_source": "https://pypi.org/pypi/h11/0.16.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "h2",
+      "version": "4.4.1",
+      "license": "MIT",
+      "sha256": "0e25f1462b23c9cb82d9eb02e28bc706dac2a68cb457c6a0d74d63c8a2a5d0e6",
+      "advisory_source": "https://pypi.org/pypi/h2/4.4.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "hf-xet",
+      "version": "1.8.2",
+      "license": "Apache-2.0",
+      "sha256": "37ca99065226ae1795d51108603d3b7822e2f95b6e643aa10a10ab59d0704802",
+      "advisory_source": "https://pypi.org/pypi/hf-xet/1.8.2/json",
+      "published_advisories": []
+    },
+    {
+      "name": "hpack",
+      "version": "4.2.0",
+      "license": "MIT",
+      "sha256": "858ac0b02280fa582b5080d68db0899c62a80375e0e5413a74970c5e518b6986",
+      "advisory_source": "https://pypi.org/pypi/hpack/4.2.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "httpcore",
+      "version": "1.0.9",
+      "license": "BSD-3-Clause",
+      "sha256": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55",
+      "advisory_source": "https://pypi.org/pypi/httpcore/1.0.9/json",
+      "published_advisories": []
+    },
+    {
+      "name": "httpcore2",
+      "version": "2.18.1",
+      "license": "BSD-3-Clause",
+      "sha256": "7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252",
+      "advisory_source": "https://pypi.org/pypi/httpcore2/2.18.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "httpx",
+      "version": "0.28.1",
+      "license": "BSD-3-Clause",
+      "sha256": "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad",
+      "advisory_source": "https://pypi.org/pypi/httpx/0.28.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "httpx-sse",
+      "version": "0.4.3",
+      "license": "MIT",
+      "sha256": "0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc",
+      "advisory_source": "https://pypi.org/pypi/httpx-sse/0.4.3/json",
+      "published_advisories": []
+    },
+    {
+      "name": "httpx2",
+      "version": "2.18.1",
+      "license": "BSD-3-Clause",
+      "sha256": "72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372",
+      "advisory_source": "https://pypi.org/pypi/httpx2/2.18.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "huggingface_hub",
+      "version": "2.7.0",
+      "license": "Apache-2.0",
+      "sha256": "25ba03433b07d6283d9e2e44dec70dc81995018c2800d72653dcb2ec2a2f8ad6",
+      "advisory_source": "https://pypi.org/pypi/huggingface_hub/2.7.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "hyperframe",
+      "version": "6.1.0",
+      "license": "The MIT License (MIT)\n\nCopyright (c) 2014 Cory Benfield\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in\nall copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN\nTHE SOFTWARE.\n",
+      "sha256": "b03380493a519fce58ea5af42e4a42317bf9bd425596f7a0835ffce80f1a42e5",
+      "advisory_source": "https://pypi.org/pypi/hyperframe/6.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "idna",
+      "version": "3.21",
+      "license": "BSD-3-Clause",
+      "sha256": "387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7",
+      "advisory_source": "https://pypi.org/pypi/idna/3.21/json",
+      "published_advisories": []
+    },
+    {
+      "name": "instructor",
+      "version": "1.15.4",
+      "license": "MIT",
+      "sha256": "00e0ecda80fd9746fb6d082d3f9641e193adb1d8849f0775f91519a82aeff968",
+      "advisory_source": "https://pypi.org/pypi/instructor/1.15.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "Jinja2",
+      "version": "3.1.6",
+      "license": "License :: OSI Approved :: BSD License",
+      "sha256": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67",
+      "advisory_source": "https://pypi.org/pypi/Jinja2/3.1.6/json",
+      "published_advisories": []
+    },
+    {
+      "name": "jiter",
+      "version": "0.14.0",
+      "license": "MIT",
+      "sha256": "c1dcfbeb93d9ecd9ca128bbf8910120367777973fa193fb9a39c31237d8df165",
+      "advisory_source": "https://pypi.org/pypi/jiter/0.14.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "jmespath",
+      "version": "1.1.0",
+      "license": "MIT",
+      "sha256": "a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64",
+      "advisory_source": "https://pypi.org/pypi/jmespath/1.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "json5",
+      "version": "0.10.0",
+      "license": "Files: Everything except for the benchmarks/*.json files.\n\nApache License\n                           Version 2.0, January 2004\n                        http://www.apache.org/licenses/\n\n   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n\n   1. Definitions.\n\n      \"License\" shall mean the terms and conditions for use, reproduction,\n      and distribution as defined by Sections 1 through 9 of this document.\n\n      \"Licensor\" shall mean the copyright owner or entity authorized by\n      the copyright owner that is granting the License.\n\n      \"Legal Entity\" shall mean the union of the acting entity and all\n      other entities that control, are controlled by, or are under common\n      control with that entity. For the purposes of this definition,\n      \"control\" means (i) the power, direct or indirect, to cause the\n      direction or management of such entity, whether by contract or\n      otherwise, or (ii) ownership of fifty percent (50%) or more of the\n      outstanding shares, or (iii) beneficial ownership of such entity.\n\n      \"You\" (or \"Your\") shall mean an individual or Legal Entity\n      exercising permissions granted by this License.\n\n      \"Source\" form shall mean the preferred form for making modifications,\n      including but not limited to software source code, documentation\n      source, and configuration files.\n\n      \"Object\" form shall mean any form resulting from mechanical\n      transformation or translation of a Source form, including but\n      not limited to compiled object code, generated documentation,\n      and conversions to other media types.\n\n      \"Work\" shall mean the work of authorship, whether in Source or\n      Object form, made available under the License, as indicated by a\n      copyright notice that is included in or attached to the work\n      (an example is provided in the Appendix below).\n\n      \"Derivative Works\" shall mean any work, whether in Source or Object\n      form, that is based on (or derived from) the Work and for which the\n      editorial revisions, annotations, elaborations, or other modifications\n      represent, as a whole, an original work of authorship. For the purposes\n      of this License, Derivative Works shall not include works that remain\n      separable from, or merely link (or bind by name) to the interfaces of,\n      the Work and Derivative Works thereof.\n\n      \"Contribution\" shall mean any work of authorship, including\n      the original version of the Work and any modifications or additions\n      to that Work or Derivative Works thereof, that is intentionally\n      submitted to Licensor for inclusion in the Work by the copyright owner\n      or by an individual or Legal Entity authorized to submit on behalf of\n      the copyright owner. For the purposes of this definition, \"submitted\"\n      means any form of electronic, verbal, or written communication sent\n      to the Licensor or its representatives, including but not limited to\n      communication on electronic mailing lists, source code control systems,\n      and issue tracking systems that are managed by, or on behalf of, the\n      Licensor for the purpose of discussing and improving the Work, but\n      excluding communication that is conspicuously marked or otherwise\n      designated in writing by the copyright owner as \"Not a Contribution.\"\n\n      \"Contributor\" shall mean Licensor and any individual or Legal Entity\n      on behalf of whom a Contribution has been received by Licensor and\n      subsequently incorporated within the Work.\n\n   2. Grant of Copyright License. Subject to the terms and conditions of\n      this License, each Contributor hereby grants to You a perpetual,\n      worldwide, non-exclusive, no-charge, royalty-free, irrevocable\n      copyright license to reproduce, prepare Derivative Works of,\n      publicly display, publicly perform, sublicense, and distribute the\n      Work and such Derivative Works in Source or Object form.\n\n   3. Grant of Patent License. Subject to the terms and conditions of\n      this License, each Contributor hereby grants to You a perpetual,\n      worldwide, non-exclusive, no-charge, royalty-free, irrevocable\n      (except as stated in this section) patent license to make, have made,\n      use, offer to sell, sell, import, and otherwise transfer the Work,\n      where such license applies only to those patent claims licensable\n      by such Contributor that are necessarily infringed by their\n      Contribution(s) alone or by combination of their Contribution(s)\n      with the Work to which such Contribution(s) was submitted. If You\n      institute patent litigation against any entity (including a\n      cross-claim or counterclaim in a lawsuit) alleging that the Work\n      or a Contribution incorporated within the Work constitutes direct\n      or contributory patent infringement, then any patent licenses\n      granted to You under this License for that Work shall terminate\n      as of the date such litigation is filed.\n\n   4. Redistribution. You may reproduce and distribute copies of the\n      Work or Derivative Works thereof in any medium, with or without\n      modifications, and in Source or Object form, provided that You\n      meet the following conditions:\n\n      (a) You must give any other recipients of the Work or\n          Derivative Works a copy of this License; and\n\n      (b) You must cause any modified files to carry prominent notices\n          stating that You changed the files; and\n\n      (c) You must retain, in the Source form of any Derivative Works\n          that You distribute, all copyright, patent, trademark, and\n          attribution notices from the Source form of the Work,\n          excluding those notices that do not pertain to any part of\n          the Derivative Works; and\n\n      (d) If the Work includes a \"NOTICE\" text file as part of its\n          distribution, then any Derivative Works that You distribute must\n          include a readable copy of the attribution notices contained\n          within such NOTICE file, excluding those notices that do not\n          pertain to any part of the Derivative Works, in at least one\n          of the following places: within a NOTICE text file distributed\n          as part of the Derivative Works; within the Source form or\n          documentation, if provided along with the Derivative Works; or,\n          within a display generated by the Derivative Works, if and\n          wherever such third-party notices normally appear. The contents\n          of the NOTICE file are for informational purposes only and\n          do not modify the License. You may add Your own attribution\n          notices within Derivative Works that You distribute, alongside\n          or as an addendum to the NOTICE text from the Work, provided\n          that such additional attribution notices cannot be construed\n          as modifying the License.\n\n      You may add Your own copyright statement to Your modifications and\n      may provide additional or different license terms and conditions\n      for use, reproduction, or distribution of Your modifications, or\n      for any such Derivative Works as a whole, provided Your use,\n      reproduction, and distribution of the Work otherwise complies with\n      the conditions stated in this License.\n\n   5. Submission of Contributions. Unless You explicitly state otherwise,\n      any Contribution intentionally submitted for inclusion in the Work\n      by You to the Licensor shall be under the terms and conditions of\n      this License, without any additional terms or conditions.\n      Notwithstanding the above, nothing herein shall supersede or modify\n      the terms of any separate license agreement you may have executed\n      with Licensor regarding such Contributions.\n\n   6. Trademarks. This License does not grant permission to use the trade\n      names, trademarks, service marks, or product names of the Licensor,\n      except as required for reasonable and customary use in describing the\n      origin of the Work and reproducing the content of the NOTICE file.\n\n   7. Disclaimer of Warranty. Unless required by applicable law or\n      agreed to in writing, Licensor provides the Work (and each\n      Contributor provides its Contributions) on an \"AS IS\" BASIS,\n      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or\n      implied, including, without limitation, any warranties or conditions\n      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A\n      PARTICULAR PURPOSE. You are solely responsible for determining the\n      appropriateness of using or redistributing the Work and assume any\n      risks associated with Your exercise of permissions under this License.\n\n   8. Limitation of Liability. In no event and under no legal theory,\n      whether in tort (including negligence), contract, or otherwise,\n      unless required by applicable law (such as deliberate and grossly\n      negligent acts) or agreed to in writing, shall any Contributor be\n      liable to You for damages, including any direct, indirect, special,\n      incidental, or consequential damages of any character arising as a\n      result of this License or out of the use or inability to use the\n      Work (including but not limited to damages for loss of goodwill,\n      work stoppage, computer failure or malfunction, or any and all\n      other commercial damages or losses), even if such Contributor\n      has been advised of the possibility of such damages.\n\n   9. Accepting Warranty or Additional Liability. While redistributing\n      the Work or Derivative Works thereof, You may choose to offer,\n      and charge a fee for, acceptance of support, warranty, indemnity,\n      or other liability obligations and/or rights consistent with this\n      License. However, in accepting such obligations, You may act only\n      on Your own behalf and on Your sole responsibility, not on behalf\n      of any other Contributor, and only if You agree to indemnify,\n      defend, and hold each Contributor harmless for any liability\n      incurred by, or claims asserted against, such Contributor by reason\n      of your accepting any such warranty or additional liability.\n\n   END OF TERMS AND CONDITIONS\n\n   APPENDIX: How to apply the Apache License to your work.\n\n      To apply the Apache License to your work, attach the following\n      boilerplate notice, with the fields enclosed by brackets \"{}\"\n      replaced with your own identifying information. (Don't include\n      the brackets!)  The text should be enclosed in the appropriate\n      comment syntax for the file format. We also recommend that a\n      file or class name and description of purpose be included on the\n      same \"printed page\" as the copyright notice for easier\n      identification within third-party archives.\n\n   Copyright {yyyy} {name of copyright owner}\n\n   Licensed under the Apache License, Version 2.0 (the \"License\");\n   you may not use this file except in compliance with the License.\n   You may obtain a copy of the License at\n\n       http://www.apache.org/licenses/LICENSE-2.0\n\n   Unless required by applicable law or agreed to in writing, software\n   distributed under the License is distributed on an \"AS IS\" BASIS,\n   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n   See the License for the specific language governing permissions and\n   limitations under the License.\n\n---\n\nFile: benchmarks/64KB-min.json\n\nMIT License\n\nCopyright (c) Microsoft Corporation.\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE\n\n---\n\nFile: benchmarks/bitly-usa-gov.json\n\nThe MIT License (MIT)\n\nCopyright (c) 2017 Wes McKinney\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n\n---\n\nFile: benchmarks/twitter.json\n\nThe MIT License (MIT)\n\nCopyright (c) 2014 Milo Yip\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
+      "sha256": "19b23410220a7271e8377f81ba8aacba2fdd56947fbb137ee5977cbe1f5e8dfa",
+      "advisory_source": "https://pypi.org/pypi/json5/0.10.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "json_repair",
+      "version": "0.60.1",
+      "license": "MIT",
+      "sha256": "ba6ff974f2a8bef2f7768144a7f03f870a816443f03da27a49cdd0ec31a78049",
+      "advisory_source": "https://pypi.org/pypi/json_repair/0.60.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "jsonref",
+      "version": "1.1.0",
+      "license": "MIT",
+      "sha256": "590dc7773df6c21cbf948b5dac07a72a251db28b0238ceecce0a2abfa8ec30a9",
+      "advisory_source": "https://pypi.org/pypi/jsonref/1.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "jsonschema",
+      "version": "4.26.0",
+      "license": "MIT",
+      "sha256": "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce",
+      "advisory_source": "https://pypi.org/pypi/jsonschema/4.26.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "jsonschema-specifications",
+      "version": "2025.9.1",
+      "license": "MIT",
+      "sha256": "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe",
+      "advisory_source": "https://pypi.org/pypi/jsonschema-specifications/2025.9.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "lance-namespace",
+      "version": "0.13.0",
+      "license": "Apache-2.0",
+      "sha256": "438c7b17aef421c21c138196e715f2510d62f07e865372047f87c1e75e618c7a",
+      "advisory_source": "https://pypi.org/pypi/lance-namespace/0.13.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "lance-namespace-urllib3-client",
+      "version": "0.13.0",
+      "license": "Apache-2.0",
+      "sha256": "fb361eb4f6c7f2d1f9e92809609657b73e38241393e9c4516e12d6b6ee643a0a",
+      "advisory_source": "https://pypi.org/pypi/lance-namespace-urllib3-client/0.13.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "lancedb",
+      "version": "0.42.1",
+      "license": "License :: OSI Approved :: Apache Software License",
+      "sha256": "1657a7c0e65983a5c81a94a9354c2d10387264dd2815b1fd2c7872a2bcc38d1f",
+      "advisory_source": "https://pypi.org/pypi/lancedb/0.42.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "lark",
+      "version": "1.3.1",
+      "license": "MIT",
+      "sha256": "c629b661023a014c37da873b4ff58a817398d12635d3bbb2c5a03be7fe5d1e12",
+      "advisory_source": "https://pypi.org/pypi/lark/1.3.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "linkify-it-py",
+      "version": "2.2.0",
+      "license": "MIT",
+      "sha256": "3adc40eb5af300b2605fcfdb968c24e1d780a90f1f2221af7c15e5111e94d443",
+      "advisory_source": "https://pypi.org/pypi/linkify-it-py/2.2.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "markdown-it-py",
+      "version": "4.3.0",
+      "license": "License :: OSI Approved :: MIT License",
+      "sha256": "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa",
+      "advisory_source": "https://pypi.org/pypi/markdown-it-py/4.3.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "MarkupSafe",
+      "version": "3.0.4",
+      "license": "BSD-3-Clause",
+      "sha256": "8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581",
+      "advisory_source": "https://pypi.org/pypi/MarkupSafe/3.0.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "mcp",
+      "version": "1.30.0",
+      "license": "MIT",
+      "sha256": "666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0",
+      "advisory_source": "https://pypi.org/pypi/mcp/1.30.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "mdit-py-plugins",
+      "version": "0.7.0",
+      "license": "License :: OSI Approved :: MIT License",
+      "sha256": "7f8e30403f3dd8bfe3afcdcbc6e61066d3f2e714167507b9c26eb385ec399353",
+      "advisory_source": "https://pypi.org/pypi/mdit-py-plugins/0.7.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "mdurl",
+      "version": "0.1.2",
+      "license": "License :: OSI Approved :: MIT License",
+      "sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8",
+      "advisory_source": "https://pypi.org/pypi/mdurl/0.1.2/json",
+      "published_advisories": []
+    },
+    {
+      "name": "multidict",
+      "version": "7.2.1",
+      "license": "Apache-2.0",
+      "sha256": "1fb8c1a3480c130c3a6422d5f16f3cad6552bf08c2089dd288ba7134649183b5",
+      "advisory_source": "https://pypi.org/pypi/multidict/7.2.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.5",
+      "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+      "sha256": "704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507",
+      "advisory_source": "https://pypi.org/pypi/numpy/2.5.5/json",
+      "published_advisories": []
+    },
+    {
+      "name": "oauthlib",
+      "version": "4.0.1",
+      "license": "BSD-3-Clause",
+      "sha256": "498a298876e996301950a5b053d12c31628bb7b895db03666430c69ce182eb61",
+      "advisory_source": "https://pypi.org/pypi/oauthlib/4.0.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "openai",
+      "version": "2.54.0",
+      "license": "Apache-2.0",
+      "sha256": "89089789197ccdb87f173a03145ed1598d00795220c93e96cf712b1cbf5e5f2b",
+      "advisory_source": "https://pypi.org/pypi/openai/2.54.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "openpyxl",
+      "version": "3.1.5",
+      "license": "MIT",
+      "sha256": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
+      "advisory_source": "https://pypi.org/pypi/openpyxl/3.1.5/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-api",
+      "version": "1.46.1",
+      "license": "Apache-2.0",
+      "sha256": "d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-api/1.46.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-exporter-http-transport",
+      "version": "0.67b1",
+      "license": "Apache-2.0",
+      "sha256": "6033e0c5e4bbd071027c35d0672e007212442d4000581161bb68ebc1c92c58a6",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-exporter-http-transport/0.67b1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-exporter-otlp-common",
+      "version": "0.67b1",
+      "license": "Apache-2.0",
+      "sha256": "44c546c30665de895347b37aab81dc7ae73d477bf740aae9ef28431b522d4015",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-exporter-otlp-common/0.67b1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-exporter-otlp-proto-common",
+      "version": "1.46.1",
+      "license": "Apache-2.0",
+      "sha256": "5af8affe98740d4c20e413bff798f91331ded047a8d1e6ddafc75251a450e0bc",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-exporter-otlp-proto-common/1.46.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-exporter-otlp-proto-http",
+      "version": "1.46.1",
+      "license": "Apache-2.0",
+      "sha256": "590dd406c4f17d83f6e54108ce8ba5cddd4d9294c4dfb0cfb919e8566919d35e",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-exporter-otlp-proto-http/1.46.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-proto",
+      "version": "1.46.1",
+      "license": "Apache-2.0",
+      "sha256": "434cad6e36f5a009a35805abb0feb3fd7a061a9ab43fcf8b33312d2a550b9793",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-proto/1.46.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-sdk",
+      "version": "1.46.1",
+      "license": "Apache-2.0",
+      "sha256": "39a60b871ead2d8679c355e1e03c03ad95a4815c36b7f6d62c9d7bcc2a72a80b",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-sdk/1.46.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "opentelemetry-semantic-conventions",
+      "version": "0.67b1",
+      "license": "Apache-2.0",
+      "sha256": "d791e8a68949c606b1e47c0eaadca2ea7e100923852e7cd0d2957f5c6b46b19c",
+      "advisory_source": "https://pypi.org/pypi/opentelemetry-semantic-conventions/0.67b1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "license": "Apache-2.0 OR BSD-2-Clause",
+      "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+      "advisory_source": "https://pypi.org/pypi/packaging/26.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pdfminer.six",
+      "version": "20260107",
+      "license": "MIT",
+      "sha256": "366585ba97e80dffa8f00cebe303d2f381884d8637af4ce422f1df3ef38111a9",
+      "advisory_source": "https://pypi.org/pypi/pdfminer.six/20260107/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pdfplumber",
+      "version": "0.11.11",
+      "license": "License :: OSI Approved :: MIT License",
+      "sha256": "81fd7c493ac69a0645a68da49320e4e2cace05d99824439accc7b5b3d955f3bc",
+      "advisory_source": "https://pypi.org/pypi/pdfplumber/0.11.11/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pendulum",
+      "version": "3.3.0",
+      "license": "MIT License",
+      "sha256": "73d4e6cdc93ac6492445bd495303b79227ea4f7e97001a69dbcf49008a942afa",
+      "advisory_source": "https://pypi.org/pypi/pendulum/3.3.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pillow",
+      "version": "13.0.0",
+      "license": "MIT-CMU",
+      "sha256": "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca",
+      "advisory_source": "https://pypi.org/pypi/pillow/13.0.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "platformdirs",
+      "version": "4.14.10",
+      "license": "MIT",
+      "sha256": "07e98f10d92bf06a67da3ed7c0ddaf972b44d2325294e42e63bf7ac56eb98207",
+      "advisory_source": "https://pypi.org/pypi/platformdirs/4.14.10/json",
+      "published_advisories": []
+    },
+    {
+      "name": "portalocker",
+      "version": "2.7.0",
+      "license": "BSD-3-Clause",
+      "sha256": "a07c5b4f3985c3cf4798369631fb7011adb498e2a46d8440efc75a8f29a0f983",
+      "advisory_source": "https://pypi.org/pypi/portalocker/2.7.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "propcache",
+      "version": "0.5.4",
+      "license": "Apache-2.0",
+      "sha256": "2814ecd8e818f487bee4b0f921bc4d1c176cc5fc71ac0f072d0fa67eda4ac14b",
+      "advisory_source": "https://pypi.org/pypi/propcache/0.5.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "protobuf",
+      "version": "7.37.0",
+      "license": "BSD-3-Clause",
+      "sha256": "b711b8fea9ed92527a2239b1fc22b6f70a05ef1d58ff602d4698e35f10b271c7",
+      "advisory_source": "https://pypi.org/pypi/protobuf/7.37.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pyarrow",
+      "version": "26.0.1",
+      "license": "Apache-2.0",
+      "sha256": "c718bf97a92a6dea97fd1062c3b9f9e2e83cb9cc926e752289fa4ffff41738f9",
+      "advisory_source": "https://pypi.org/pypi/pyarrow/26.0.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pycparser",
+      "version": "3.12",
+      "license": "BSD-3-Clause",
+      "sha256": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e",
+      "advisory_source": "https://pypi.org/pypi/pycparser/3.12/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pydantic",
+      "version": "2.12.5",
+      "license": "MIT",
+      "sha256": "e561593fccf61e8a20fc46dfc2dfe075b8be7d0188df33f221ad1f0139180f9d",
+      "advisory_source": "https://pypi.org/pypi/pydantic/2.12.5/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pydantic-settings",
+      "version": "2.16.4",
+      "license": "MIT",
+      "sha256": "4847e7bee4579e8cc3c74beb22e462807270811e6aaadb4d07271a481e9daa75",
+      "advisory_source": "https://pypi.org/pypi/pydantic-settings/2.16.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pydantic_core",
+      "version": "2.41.5",
+      "license": "MIT",
+      "sha256": "eceb81a8d74f9267ef4081e246ffd6d129da5d87e37a77c9bde550cb04870c1c",
+      "advisory_source": "https://pypi.org/pypi/pydantic_core/2.41.5/json",
+      "published_advisories": []
+    },
+    {
+      "name": "Pygments",
+      "version": "2.21.0",
+      "license": "BSD-2-Clause",
+      "sha256": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9",
+      "advisory_source": "https://pypi.org/pypi/Pygments/2.21.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "PyJWT",
+      "version": "2.15.1",
+      "license": "MIT",
+      "sha256": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193",
+      "advisory_source": "https://pypi.org/pypi/PyJWT/2.15.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "pypdfium2",
+      "version": "5.15.2",
+      "license": "BSD-3-Clause, Apache-2.0, dependency licenses",
+      "sha256": "dc31aea5b0fb9fefc9b537a65f4113980b2c40798445736a7e6565bc85161e37",
+      "advisory_source": "https://pypi.org/pypi/pypdfium2/5.15.2/json",
+      "published_advisories": []
+    },
+    {
+      "name": "python-dateutil",
+      "version": "4.0.0",
+      "license": "BSD-3-Clause",
+      "sha256": "a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c",
+      "advisory_source": "https://pypi.org/pypi/python-dateutil/4.0.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "python-dotenv",
+      "version": "1.2.4",
+      "license": "BSD-3-Clause",
+      "sha256": "42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc",
+      "advisory_source": "https://pypi.org/pypi/python-dotenv/1.2.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "python-multipart",
+      "version": "0.0.34",
+      "license": "Apache-2.0",
+      "sha256": "ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91",
+      "advisory_source": "https://pypi.org/pypi/python-multipart/0.0.34/json",
+      "published_advisories": []
+    },
+    {
+      "name": "PyYAML",
+      "version": "6.0.4",
+      "license": "MIT",
+      "sha256": "93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0",
+      "advisory_source": "https://pypi.org/pypi/PyYAML/6.0.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "qdrant-client",
+      "version": "1.14.3",
+      "license": "Apache-2.0",
+      "sha256": "66faaeae00f9b5326946851fe4ca4ddb1ad226490712e2f05142266f68dfc04d",
+      "advisory_source": "https://pypi.org/pypi/qdrant-client/1.14.3/json",
+      "published_advisories": []
+    },
+    {
+      "name": "referencing",
+      "version": "0.37.0",
+      "license": "MIT",
+      "sha256": "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231",
+      "advisory_source": "https://pypi.org/pypi/referencing/0.37.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "regex",
+      "version": "2026.1.15",
+      "license": "Apache-2.0 AND CNRI-Python",
+      "sha256": "c32bef3e7aeee75746748643667668ef941d28b003bfc89994ecf09a10f7a1b5",
+      "advisory_source": "https://pypi.org/pypi/regex/2026.1.15/json",
+      "published_advisories": []
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2",
+      "license": "Apache-2.0",
+      "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0",
+      "advisory_source": "https://pypi.org/pypi/requests/2.34.2/json",
+      "published_advisories": []
+    },
+    {
+      "name": "rich",
+      "version": "14.3.4",
+      "license": "MIT",
+      "sha256": "07e7adb4690f68864777b1450859253bed81a99a31ac321ac1817b2313558952",
+      "advisory_source": "https://pypi.org/pypi/rich/14.3.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "rpds-py",
+      "version": "2026.9.1",
+      "license": "MIT",
+      "sha256": "addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab",
+      "advisory_source": "https://pypi.org/pypi/rpds-py/2026.9.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "shellingham",
+      "version": "1.5.4",
+      "license": "ISC License",
+      "sha256": "7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686",
+      "advisory_source": "https://pypi.org/pypi/shellingham/1.5.4/json",
+      "published_advisories": []
+    },
+    {
+      "name": "sniffio",
+      "version": "1.3.1",
+      "license": "MIT OR Apache-2.0",
+      "sha256": "2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2",
+      "advisory_source": "https://pypi.org/pypi/sniffio/1.3.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "sse-starlette",
+      "version": "3.7.1",
+      "license": "BSD-3-Clause",
+      "sha256": "c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f",
+      "advisory_source": "https://pypi.org/pypi/sse-starlette/3.7.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "starlette",
+      "version": "1.10.0",
+      "license": "BSD-3-Clause",
+      "sha256": "478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4",
+      "advisory_source": "https://pypi.org/pypi/starlette/1.10.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "tenacity",
+      "version": "9.2.1",
+      "license": "Apache-2.0",
+      "sha256": "9e56f17539296baab7beabb08b92f6ee3d7be92d8be72d763360677c2ad6580e",
+      "advisory_source": "https://pypi.org/pypi/tenacity/9.2.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "textual",
+      "version": "8.2.8",
+      "license": "MIT",
+      "sha256": "267375fd402dc8d981457212efa71f0e3365fd17bba144ba9bb3ed7563cb374a",
+      "advisory_source": "https://pypi.org/pypi/textual/8.2.8/json",
+      "published_advisories": []
+    },
+    {
+      "name": "tokenizers",
+      "version": "0.23.3",
+      "license": "License :: OSI Approved :: Apache Software License",
+      "sha256": "376851d22bcf9d650a5c3090bb83e6cf9e895fbf0595369fa4cd43c1f69b5f87",
+      "advisory_source": "https://pypi.org/pypi/tokenizers/0.23.3/json",
+      "published_advisories": []
+    },
+    {
+      "name": "tomli",
+      "version": "2.0.2",
+      "license": "License :: OSI Approved :: MIT License",
+      "sha256": "2ebe24485c53d303f690b0ec092806a085f07af5a5aa1464f3931eec36caaa38",
+      "advisory_source": "https://pypi.org/pypi/tomli/2.0.2/json",
+      "published_advisories": []
+    },
+    {
+      "name": "tomli_w",
+      "version": "1.1.0",
+      "license": "License :: OSI Approved :: MIT License",
+      "sha256": "1403179c78193e3184bfaade390ddbd071cba48a32a2e62ba11aae47490c63f7",
+      "advisory_source": "https://pypi.org/pypi/tomli_w/1.1.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.1",
+      "license": "MPL-2.0 AND MIT",
+      "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+      "advisory_source": "https://pypi.org/pypi/tqdm/4.70.1/json",
+      "published_advisories": []
+    },
+    {
+      "name": "truststore",
+      "version": "0.10.5",
+      "license": "MIT",
+      "sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c",
+      "advisory_source": "https://pypi.org/pypi/truststore/0.10.5/json",
+      "published_advisories": []
+    },
+    {
+      "name": "typer",
+      "version": "0.29.3",
+      "license": "MIT",
+      "sha256": "1fd37275046faecc86caa2e0e313978c10db71533fc0fe1a48f4e03a60efc23c",
+      "advisory_source": "https://pypi.org/pypi/typer/0.29.3/json",
+      "published_advisories": []
+    },
+    {
+      "name": "typing-inspection",
+      "version": "0.4.5",
+      "license": "MIT",
+      "sha256": "bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39",
+      "advisory_source": "https://pypi.org/pypi/typing-inspection/0.4.5/json",
+      "published_advisories": []
+    },
+    {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "license": "PSF-2.0",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "advisory_source": "https://pypi.org/pypi/typing_extensions/4.16.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "tzdata",
+      "version": "2026.6",
+      "license": "Apache-2.0",
+      "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+      "advisory_source": "https://pypi.org/pypi/tzdata/2026.6/json",
+      "published_advisories": []
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.0",
+      "license": "MIT",
+      "sha256": "0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3",
+      "advisory_source": "https://pypi.org/pypi/urllib3/2.8.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "uv",
+      "version": "0.13.14",
+      "license": "MIT OR Apache-2.0",
+      "sha256": "85c4e2d5f0523ada5960ac12795462083e0b5a28a32498637563704d7bff4632",
+      "advisory_source": "https://pypi.org/pypi/uv/0.13.14/json",
+      "published_advisories": []
+    },
+    {
+      "name": "uvicorn",
+      "version": "0.56.0",
+      "license": "BSD-3-Clause",
+      "sha256": "978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d",
+      "advisory_source": "https://pypi.org/pypi/uvicorn/0.56.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "yarl",
+      "version": "1.25.1",
+      "license": "Apache-2.0",
+      "sha256": "c6f117789d22dce188e5754e8bc65b7e6ebf8cb73963b9fa761f672a5883769d",
+      "advisory_source": "https://pypi.org/pypi/yarl/1.25.1/json",
+      "published_advisories": []
+    }
+  ],
+  "approved_license_exception": {
+    "package": "tqdm",
+    "version": "4.70.1",
+    "license": "MPL-2.0 AND MIT",
+    "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+    "scope": "Approved 2026-12-11 for this wheel in sdk/python/crewai_tests/requirements.txt only"
+  }
+}

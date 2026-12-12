@@ -14,7 +14,7 @@ use tatarus_core::{KeyId, UnixMillis};
 use tatarus_crypto::{PublicKey, dsse};
 
 /// Trusted configuration maps producer-specific key IDs to public keys and roles.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SigningPin {
     /// Key identifier used by the producer in the DSSE envelope.
     pub key_id: KeyId,

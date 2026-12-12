@@ -26,6 +26,25 @@ cargo build --locked -p tatarusctl
 python3 -B examples/revocation_latency.py --gateways 4 --evidence ./revocation-drill.jsonl
 ```
 
+For a repeatable run, take the expected executable digest from independently verified
+build output. Supply the same pin during collection and replay. Both commands below
+use a dedicated history. Run the replay on a closed copy after stopping the collector.
+
+```bash
+python3 -B examples/revocation_latency.py --gateways 4 --evidence ./candidate.jsonl \
+  --binary-sha256 "$REVIEWED_CTL_SHA256"
+python3 -B examples/revocation_latency.py --gateways 4 --evidence ./candidate.jsonl \
+  --binary-sha256 "$REVIEWED_CTL_SHA256" --check-window
+```
+
+With mTLS, include both `--tls-fixture PATH` and `--fixture-sha256 DIGEST` alongside the
+CLI pin. Collection requires regular files with execute permission. It hashes and
+executes private snapshots. Replay reads the recorded digests without opening either
+program. A mismatch, mixed versions or an inconsistent slowest watcher stops the
+check. After a binary change, retain the old history and start
+a fresh file. Legacy files remain readable without pins for diagnostics. Digests describe
+a local run. They cannot authenticate the collector, clock or exported history.
+
 The latency drill runs once a minute until stopped. Each round launches a disposable authority and the requested number of watcher processes, waits for their initial gate observations, then revokes a new test transaction. Use `--rounds 3 --interval 0` for a short validation run. A bounded run returns a failure status if any watcher lacks a verified measurement. The evidence file preserves rounds across invocations.
 
 The authority timestamps a new record immediately after the journal sync, before publishing its head. The drill matches that head to the signed acknowledgment. Each watcher timestamps its first denial of the same head. All timestamps use the host's monotonic clock, so CLI startup, log collection, and wall-clock adjustments stay outside the measured interval. Retried kills keep their original commit identity and emit no new commit timing.

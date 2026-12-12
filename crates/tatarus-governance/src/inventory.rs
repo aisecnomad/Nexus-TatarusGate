@@ -39,7 +39,7 @@ pub struct InventoryPin {
 }
 
 /// A compiled component that can be indexed or shown to reviewers.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ComponentFact {
     /// Stable reference inside the native inventory.
     pub reference: String,
@@ -48,7 +48,7 @@ pub struct ComponentFact {
 }
 
 /// Named facts backed by a verified native inventory. No policy grants are emitted.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedInventory {
     tenant: Namespace,
     #[serde(serialize_with = "serialize_prefixed")]
