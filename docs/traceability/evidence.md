@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 8 full and 403 partial, over 848 named tests.
+Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 8 full and 403 partial, over 853 named tests.
 
 ## By section
 
@@ -2649,13 +2649,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A completed enrolment yields the approver record exactly as a Registry file carries it, with the new public key, its credential identifier and the relying-party ID, and a re-enrolment names the credentials it replaces so that the signers drop them. The Verifier never writes the Registry. The Registry loads a file only when two reviewers with the reviewer role have signed it. A file with too few signatures, or one signed by someone without the role, does not load and does not advance the version, so a key in an unsigned file is not in the Registry.
+**Shows.** A completed enrolment yields the approver record exactly as a Registry file carries it, with the new public key, its credential identifier and the relying-party ID, and a re-enrolment names the credentials it replaces so that the signers drop them. The Verifier never writes the Registry. The Registry loads a file only when two reviewers with the reviewer role have signed it. A file with too few signatures, or one signed by someone without the role, does not load and does not advance the version, so a key in an unsigned file is not in the Registry. A grant that carries a user handle another person holds in the Registry is refused at attestation against the Registry as it stands then, after a reload too, and the refusal counts towards the session limit. The person who holds the handle can still enrol under it.
 
-**Does not show.** The signing step is not built, and the command the how-to names for it is a stand-in. The rule shown is the file's two-signature rule rather than a signature on the approver entry itself, and the Token Service accepting assertions under the new key is not shown.
+**Does not show.** The signing step is not built: no command in this repository edits or signs a Registry file, and the how-to says so. The rule shown is the file's two-signature rule rather than a signature on the approver entry itself, and the Token Service accepting assertions under the new key is not shown.
 
 Tests:
 - `tatarus-approval-verifier::enrolment::a_grant_opens_a_session_and_an_attestation_yields_the_registry_record`
 - `tatarus-approval-verifier::enrolment::a_re_enrolment_names_the_credentials_it_replaces`
+- `tatarus-approval-verifier::enrolment::a_grant_cannot_assign_another_persons_user_handle_after_a_registry_reload`
 - `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
 - `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
@@ -3682,7 +3683,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** The sidecar puts a stream that stays open to the Engine again, at an interval after the question that let it through, and the question is the one it first asked. A refusal cuts both sockets at once and relays nothing more, for a tunnel and for a plain request whose response is still streaming. An error, or an answer that does not come in time, cuts the stream as well and is recorded as an outage. A tunnel whose every later answer is an allow stays up, and its record counts the questions. The interval is 60 seconds unless the configuration names another, and the configuration refuses less than a second. With the running binary and a stand-in Engine on a Unix socket, a deny cuts a tunnel that was open and the log line says so.
+**Shows.** The sidecar puts a stream that stays open to the Engine again. Each interval is counted from the start of the previous question, so a slow answer does not stretch the cadence, and the question is the one it first asked. A check that falls due while the connection is still being set up is answered before the tunnel's 200 or any forwarded byte: a refusal gives 403 and nothing reaches the destination. A refusal cuts both sockets at once and relays nothing more, for a tunnel and for a plain request whose response is still streaming. An error, or an answer that does not come in time (an allow that arrives after the authority's deadline too), cuts the stream as well and is recorded as an outage. A tunnel whose every later answer is an allow stays up, and its record counts the questions. The interval is 60 seconds unless the configuration names another, and the configuration refuses less than a second. With the running binary and a stand-in Engine on a Unix socket, a deny cuts a tunnel that was open and the log line says so.
 
 **Does not show.** The tests shorten the interval. A stream held for five minutes with about five decisions 60 seconds apart, as the verification text describes, was not run, and the record the proxy writes is not the node's revocation log. The Engine that answers is a stand-in: the real `tatarus-engined` was not in the loop with a stream that was open. Only the sidecar's egress streams are put to the Engine again. Streams through a gateway's inbound path are not, and a policy change does not start an earlier question (`REV-117`). The agent's own sockets are not the proxy's to cut: the kernel ruleset does that.
 
@@ -3693,6 +3694,10 @@ Tests:
 - `tatarus-sidecar::proxy::a_later_question_that_is_not_answered_in_time_cuts_the_tunnel_as_an_outage`
 - `tatarus-sidecar::proxy::a_plain_request_with_a_streaming_response_is_cut_by_a_later_deny`
 - `tatarus-sidecar::proxy::the_engine_over_its_socket_is_asked_the_same_question_again_and_its_deny_cuts_the_tunnel`
+- `tatarus-sidecar::proxy::a_late_ready_allow_is_an_outage_before_connect`
+- `tatarus-sidecar::proxy::a_late_ready_allow_cuts_the_tunnel_without_another_question`
+- `tatarus-sidecar::proxy::reauthorization_intervals_do_not_accumulate_authority_latency`
+- `tatarus-sidecar::proxy::an_overdue_check_finishes_before_the_tunnel_opens`
 - `tatarus-sidecar::cli::serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_the_cut`
 - `tatarus-sidecar::lib::spec::tests::the_reauthorization_interval_defaults_to_sixty_seconds`
 - `tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_below_the_bound_is_refused`
@@ -3879,7 +3884,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A re-enrolment's document names every credential the person already holds in the loaded Registry (two in the test) as replaced, so the signers revoke them when they sign the new one in, and it carries the new credential alone. For a person the Registry does not know it replaces nothing.
+**Shows.** A re-enrolment's document names every credential the person already holds in the loaded Registry (two in the test) as replaced, so the signers drop them when they sign the new one in, and it carries the new credential alone. For a person the Registry does not know it replaces nothing.
 
 **Does not show.** The Registry change itself and the desk's refusal of an assertion from the old authenticator after the next file is published are not shown for the enrolment path. No test shows that nothing rotates a key on a timer.
 
@@ -4867,9 +4872,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** At redemption, `redemption_verdict` answers `VoidDrill` for any ticket whose subject is a drill identity or whose backend is a registered sink, and `NotADrill` for an ordinary ticket; the verdict does not depend on what the approver did.
+**Shows.** Asked about a ticket, `redemption_verdict` answers `VoidDrill` for any one whose subject is a drill identity or whose backend is a registered sink, and `NotADrill` for an ordinary ticket; the verdict does not depend on what the approver did.
 
-**Does not show.** The Token Service and Engine applying the verdict before redemption and dispatch. A no-op sink alone cannot establish that nothing was dispatched.
+**Does not show.** The Token Service and Engine asking for the verdict before redemption and dispatch (nothing outside the drill crate calls it). A no-op sink alone cannot establish that nothing was dispatched.
 
 Tests:
 - `tatarus-approval-drill::drill::an_approval_of_a_drill_ticket_is_void_by_construction`

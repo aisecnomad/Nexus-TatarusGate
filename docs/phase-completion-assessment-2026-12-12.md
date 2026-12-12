@@ -246,6 +246,6 @@ Scored again with the rule in Method, the Built (library) measure moves as follo
 
 The 3a change is four rows: the Verifier from Absent to Built (+1), behaviour detection from Partial to Built (+0.5), runbooks from Absent to Partial (+0.5), and restore and legal holds from Absent to Partial (+0.5).
 
-Two additions are not scored because no row above names them. One is the approver drill library, `tatarus-approval-drill` (`OPS-105` to `OPS-115` and `DEP-289`), which the desk does not yet consult. The other is the Engine egress authority behind the sidecar's `/v1/egress/authorize`: its revocation state is a signed state document (or an unsigned one in a private directory) in place of the revocation replica.
+Two additions are not scored because no row above names them. One is the approver drill library, `tatarus-approval-drill` (`OPS-105` to `OPS-115` and `DEP-289`), which nothing in this repository calls yet: not the desk, the Token Service or the Engine. The other is the Engine egress authority behind the sidecar's `/v1/egress/authorize`: its revocation state is a signed state document (or an unsigned one in a private directory) in place of the revocation replica.
 
 The branch adds 32 evidence rows, 28 `partial` and 4 `full`, and extends 2 existing rows (`INS-124`, `INS-153`). `evidence.py` reports 411 requirements with evidence on the branch against 379 at `9aa28f4`, and 8 `full` rows against 4. The `full` rows are `APR-071`, `APR-073`, `APR-088`, `PRIN-031`. Each `partial` row states in `not_shown` what its tests do not show.

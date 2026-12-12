@@ -7,8 +7,9 @@
 //! at and before a byte of the body is read, so it learns nothing about which
 //! routes exist. A caller on one list only gets `403` on the other route. A
 //! listed caller that asks for a route that does not exist gets `404`.
-//! Headers that claim an identity or a forwarding chain are dropped on
-//! arrival: nothing in a request names the caller.
+//! A fixed list of forwarding, client-address and client-certificate headers
+//! is dropped on arrival, and nothing here reads an identity from a header or
+//! a body, so nothing in a request names the caller.
 //!
 //! Bodies are read to a bound, within a time bound, and parsed strictly (no
 //! duplicate members, no unknown members in the request types of this crate,

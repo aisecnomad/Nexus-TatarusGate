@@ -10,9 +10,10 @@
 //!
 //! Both routes are reached over mutual TLS through `tatarus-net`. The caller is
 //! whoever the handshake proved, checked against a per-route allowlist of
-//! SPIFFE IDs; nothing in a header or a body names the caller, and headers
-//! that claim an identity are dropped on arrival. A caller on neither list is
-//! refused with `403` whatever method and path it asks for.
+//! SPIFFE IDs; nothing in a header or a body names the caller, and a fixed
+//! list of forwarding and client-identity headers is dropped on arrival. A
+//! caller on neither list is refused with `403` whatever method and path it
+//! asks for.
 //!
 //! # Fail closed, bounded, deterministic where possible
 //!
