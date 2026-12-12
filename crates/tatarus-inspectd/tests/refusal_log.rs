@@ -48,7 +48,8 @@ async fn a_flood_of_refusals_is_logged_a_kind_at_a_time_and_counted_in_full() {
     let served = Served::spawn(&pki, Options::default()).await;
     let to = served.destination();
     // In the trust domain and on neither list, and the gateway, which is
-    // listed and sends bodies that are not the schema.
+    // listed, sends bodies that are not the schema and asks for a path the
+    // service does not serve.
     let flooder = pki.client(&spiffe("acme", "flooder"));
     let gateway = pki.client(&pki.gateway);
 
@@ -59,6 +60,8 @@ async fn a_flood_of_refusals_is_logged_a_kind_at_a_time_and_counted_in_full() {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = raw(&gateway, &to, Method::POST, "/v1/audit", b"not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = raw(&gateway, &to, Method::GET, "/nowhere", b"").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
     // Stopping the service writes the counts that no line has carried.
     served.stop().await;
@@ -74,19 +77,20 @@ async fn a_flood_of_refusals_is_logged_a_kind_at_a_time_and_counted_in_full() {
         }
     }
     assert_eq!(
-        accounted, 120,
+        accounted, 160,
         "every refusal is on a line or in a count:\n{written}"
     );
-    // Three kinds of refusal, each written in full when it first happened (and
+    // Four kinds of refusal, each written in full when it first happened (and
     // again only if a whole interval passed in the middle of the test).
     assert!(
-        (3..=6).contains(&full),
-        "{full} full lines for 120 refusals:\n{written}"
+        (4..=8).contains(&full),
+        "{full} full lines for 160 refusals:\n{written}"
     );
     for (route, status, code) in [
         ("/v1/audit", "403", "caller_not_allowed"),
         ("other", "403", "caller_not_allowed"),
         ("/v1/audit", "400", "malformed"),
+        ("other", "404", "no_such_route"),
     ] {
         let named = written.lines().any(|line| {
             line.contains("message=\"request refused\"")

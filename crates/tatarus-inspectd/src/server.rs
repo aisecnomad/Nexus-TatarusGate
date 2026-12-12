@@ -200,7 +200,13 @@ impl InspectionApi {
         match route {
             Route::Classify => self.classify(caller, body).await,
             Route::Audit => self.audit(caller, body).await,
-            Route::Other => error(StatusCode::NOT_FOUND, "no_such_route"),
+            Route::Other => self.refuse(
+                caller,
+                None,
+                route.label(),
+                StatusCode::NOT_FOUND,
+                "no_such_route",
+            ),
         }
     }
 

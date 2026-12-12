@@ -167,8 +167,11 @@ whatever the request asked for, so a stalled upstream cannot hold a worker
 longer. Each is from 1 to 900,000, the 15-minute life of a pending ticket.
 `body_read_timeout_ms` is how long a body may take to arrive once its head
 has, from 1 to `request_timeout_ms`; a slower body is refused as
-`body_unreadable`. `check-config` refuses a value outside these ranges and
-names the limit.
+`body_unreadable`. A configuration that sets `request_timeout_ms` below the
+default `body_read_timeout_ms` of 10,000 has to set `body_read_timeout_ms` too,
+because the default is applied when the member is left out and is then over
+the limit. `check-config` refuses a value outside these ranges and names the
+limit.
 
 The upstream is asked with what is left of the caller's deadline less
 `upstream_margin_ms`, and never for longer than `max_upstream_call_ms`, so the
@@ -260,7 +263,8 @@ full at most once every ten seconds, with `suppressed`, the number of refusals
 of that kind counted since the last line. Counts still waiting are written as
 `refusals were counted and not written one by one` every ten seconds and when
 the process stops. Add the `suppressed` counts when you alert on a rate. The
-refusal for an unknown route (`404`) is not logged.
+`404` that a listed caller gets for an unknown method or path is counted and
+logged the same way, under the route `other`.
 
 The listener logs a handler that passes `request_timeout_ms` as the warning
 `a handler exceeded the request timeout`. It counts the connections it closes
