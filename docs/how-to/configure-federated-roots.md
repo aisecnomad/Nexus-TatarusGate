@@ -1,4 +1,4 @@
-# Open a user tree from an OIDC access token
+# Open a user or service tree from an OIDC access token
 
 Use this profile on one evaluation instance of the [Token Service](run-the-token-service.md).
 It covers the expiry signal in [ADR 0024](../adr/0024-session-check-and-expiry-rule.md).
@@ -59,6 +59,49 @@ refuses sender-bound credentials. The edge must still enforce its own route and
 session controls. Confirm these settings with the issuer before enabling a
 route. Provider defaults may differ.
 
+## Bind a service account instead of a user
+
+Omitting `workload` keeps the existing user-only route. Add the following
+member **inside a binding** to permit only a two-legged service account.
+Use the provider subject, the registered entry agent’s exact SPIFFE ID and
+the opaque handle of its accountable human owner. Registry reviewers must
+check this assignment against the provider directory and the ownership
+record. The service checks the handle's format. Ownership grants no user
+authority. An older reader rejects this member. Rust callers constructing
+`Binding` directly use `workload: None` for a user route.
+
+```json
+{
+  "workload": {
+    "subject": "batch-principal",
+    "spiffe_id": "spiffe://prod.tatarus.internal/ns/finance/sa/planner-agent",
+    "owner": "usr_7c1f3a9e5b2d4f08"
+  }
+}
+```
+
+The following restrictions supplement the shared issuer, signature, access
+token, client and audience checks. They describe the accepted fixture profile.
+Confirm actual claim issuance and mapping before considering any deployment.
+
+| Provider | Workload credential |
+|---|---|
+| Keycloak | Matching `azp`, an explicit client-credentials grant or matching service-account username, no user claims and scopes in `scope` |
+| Entra | Also sign `workload.entra_object_id` with the service principal’s object GUID. Require matching `tid`, `oid` and `azp`, `idtyp=app`, permissions in `roles` and no delegated `scp` |
+| Okta | Matching `sub`, `cid` and signed client ID, no `uid`, and scopes in the `scp` array |
+
+For both Keycloak flows, if the issuer supplies both `gty` and `grant_type`,
+their values must agree.
+
+Use `two_legged` on the federated endpoint. Omit both session fields. The
+edge must verify the agent SVID and supply the attested pod UID and certificate
+thumbprint. This endpoint trusts the registered edge for those two values.
+No caller can select a different subject. The token and mint record use the
+registered agent SPIFFE ID. The same service-subject revocation covers all
+routes to this identity. Neither the provider subject nor the human owner
+becomes the token's user. The same credential expiry and both scope
+checks apply. Keep AWS and Google STS outside this profile.
+
 ## Run and verify
 
 1. Run `tatarus-tokend check-config --config /etc/tatarus/tokend.json` against
@@ -66,10 +109,10 @@ route. Provider defaults may differ.
    must fail before the catalog version advances.
 2. Start the single service instance. From the registered edge use
    `POST /v1/token/root/federated` over mutual TLS with
-   [FederatedRootBody](../../crates/tatarus-token-api/src/wire.rs), flow
-   `three_legged` and the reviewed client, tenant, provider and entry agent.
-   The service supplies the session policy name. Any supplied `session_issuer`
-   must match it. Scopes must be present on the verified credential and in the
+   [FederatedRootBody](../../crates/tatarus-token-api/src/wire.rs), the signed
+   route's flow and the reviewed client, tenant, provider and entry agent.
+   For `three_legged`, the service supplies the session policy name. Any
+   supplied `session_issuer` must match it. Scopes must be present on the verified credential and in the
    signed agent grant. Each tree ends no later than credential expiry.
 3. Confirm a successful request produces one WAL mint record. Check that
    a different tenant, an unapproved client, a repeated credential and
