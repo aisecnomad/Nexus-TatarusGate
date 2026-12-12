@@ -27,11 +27,18 @@ default `SELECT` on `pg_catalog.pg_roles`. The `GRANT` statements take an SQL
 identifier too: double-quote a login whose name has upper-case letters, starts
 with a digit or has other special characters, for example `"Shop_Service"`.
 
-An existing installation keeps the functions it was created with. To adopt
-the exact match there, apply the current `step` and `open_tree` definitions
-with `CREATE OR REPLACE FUNCTION` in one transaction. Then list
+For existing installations, pause clients for exclusive locks on `binding`,
+`tree` and `lease`. Run the [complete migration](../../crates/tatarus-state-store/sql/live_taint.sql)
+as the original isolated owner. In one transaction it backfills
+`tree.classification_incomplete` and installs both functions. The new `step`
+requires this column. On failure keep clients paused, check object ownership
+and retry the complete script after correcting the cause.
+
+Before resuming, run
 `SELECT principal::oid, principal::text, tenant FROM tatarus_taint.binding`
-and check each row against the intended login before re-enabling the client.
+and verify every mapping against the intended login. Historical sensitive
+trees remain ineligible for [recording release](protected-recordings.md).
+On client rollback retain the upgraded schema and disable the recording route.
 
 Grant `EXECUTE` on `tatarus_taint.open_tree(text,text,bigint)` **only** to
 the root issuer. Bind that role to the same namespace and allow its
