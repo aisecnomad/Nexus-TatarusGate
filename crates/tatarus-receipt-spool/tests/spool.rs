@@ -1027,6 +1027,83 @@ fn a_full_spool_still_writes_its_final_checkpoint_at_shutdown() {
     assert_eq!(checkpoint.payload.tree_size, 3);
 }
 
+#[test]
+fn a_signer_panic_counts_the_unpublished_batch_and_queue_once() {
+    let ledger = Ledger::new();
+    let mut node = Node::new(&ledger);
+    ledger.clock.advance(Duration::from_millis(1));
+    let key = ledger.enrol(&node.sa_name, node.stream.pod_uid.clone(), ledger.now());
+    let signer = HeldSigner::new(key);
+    node.audit_key = signer.clone();
+    let alerts = Alerts::new();
+    let mut config = node.config(100);
+    config.batch_receipts = 1;
+    ledger.set_down(true);
+    let spool = node.open_with(config, spool_key(1), alerts.clone());
+    let recorder = spool.recorder();
+    recorder.record(node.receipt(1)).unwrap();
+    wait_until("one durable receipt", || spool.status().receipts == 1);
+
+    // One receipt in the signer, two waiting behind it. The durable prefix
+    // is still awaiting delivery and must not be included in the loss.
+    signer.hold(true);
+    let accepted = record_many(&node, &recorder, 3);
+    signer.panic_on_release();
+    assert_eq!(accepted, 3);
+    wait_until("writer failure", || {
+        matches!(recorder.admit_high_impact(), Admission::Refuse { .. })
+    });
+    assert_eq!(recorder.record(node.receipt(5)), Err(RecordError::Failed));
+    ledger.set_down(false);
+    let report = spool.shutdown(PATIENCE);
+    assert_eq!(report.lost, 3);
+    assert_eq!(report.receipts, 1);
+    assert_eq!(report.undelivered, 0);
+    assert!(!report.flushed);
+    assert_eq!(ledger.chain_len(&node.stream), 1);
+    assert_eq!(
+        alerts.count(|a| matches!(a, SpoolAlert::WriterFailed { .. })),
+        1
+    );
+    assert_eq!(
+        alerts.count(|a| matches!(a, SpoolAlert::ReceiptsLost { .. })),
+        1
+    );
+    assert!(
+        alerts
+            .all()
+            .contains(&SpoolAlert::ReceiptsLost { count: 3 })
+    );
+}
+
+#[test]
+fn a_signer_panic_on_the_final_checkpoint_loses_no_durable_receipts() {
+    let ledger = Ledger::new();
+    let mut node = Node::new(&ledger);
+    ledger.clock.advance(Duration::from_millis(1));
+    let key = ledger.enrol(&node.sa_name, node.stream.pod_uid.clone(), ledger.now());
+    let signer = HeldSigner::new(key);
+    node.audit_key = signer.clone();
+    let alerts = Alerts::new();
+    let spool = node.open_observed(100, alerts.clone());
+    spool.recorder().record(node.receipt(1)).unwrap();
+    wait_until("one durable receipt", || spool.status().receipts == 1);
+    signer.panic_on_release();
+    let report = spool.shutdown(PATIENCE);
+    assert!(!report.flushed);
+    assert_eq!(report.lost, 0);
+    assert_eq!(report.undelivered, 0);
+    assert_eq!(ledger.chain_len(&node.stream), 1);
+    assert_eq!(
+        alerts.count(|a| matches!(a, SpoolAlert::WriterFailed { .. })),
+        1
+    );
+    assert_eq!(
+        alerts.count(|a| matches!(a, SpoolAlert::ReceiptsLost { .. })),
+        0
+    );
+}
+
 /// An observer the node supplies that panics. The spool's thread ends, and
 /// the end is recorded: a shutdown or a drop returns instead of waiting for
 /// the thread for ever.
