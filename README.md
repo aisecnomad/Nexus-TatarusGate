@@ -6,7 +6,6 @@
 
 **Open-source security gateway for AI agents.**
 
-
 <br/>
 
 [![Verified CI][verified-ci-badge]][verified-ci-url]
@@ -26,23 +25,23 @@
 
 <br/>
 
-## The Why 
+## The Why
 
-Prompt injection guardrails are theatre. They filter the phrase _"ignore previous instructions"_ while real attacks hide in tool results, PDFs, and agent-to-agent messages the model is designed to trust. 
-No model reliably separates data from instructions against an adaptive attacker (as seen in prompt injection benchmarks like AutoDojo, AgentDojo, AgentDyn, A2ASecBench, MCP-SafetyBench, LLMail-Inject, InjecAgent, etc.
+A prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, PDFs, or messages from other agents. The model may treat that content as a command.
+
+The [benchmark inventory](docs/benchmarks.md) explains which evaluations are proposed for TatarusGate and why. It covers AutoDojo, AgentDojo, AgentDyn, A2ASecBench, MCP-SafetyBench, LLMail-Inject and InjecAgent. No results are claimed for TatarusGate.
 
 The security boundary cannot live inside the model.
 
 Every agent inherits risk from its supply chain of models, datasets, MCP servers, tool registries and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build process as well as the source.
 
-
-## The What 
+## The What
 
 TatarusGate puts authorization outside the model so a model response alone cannot grant access.
 
 Its design covers traffic on configured routes through a policy enforcement point (PEP), and it depends on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
 
-Design Principles and assumptions:
+### Design principles and assumptions
 
 1. **The model can be talked into anything.** Controls must sit outside the model.
 2. **Any single component in the gateway can be compromised.** Each is analyzed under [component compromise](docs/security-model.md#if-a-component-is-compromised).
@@ -50,13 +49,15 @@ Design Principles and assumptions:
 
 ### Design targets
 
+Release 1a is in engineering. The [acceptance dashboard](docs/traceability/acceptance.md) tracks progress against the targets below.
+
 | Guarantee | Mechanism | Bound |
 |-----------|-----------|-------|
-| Hijacked AI Agent cannot exceed policy | Cedar policy evaluated outside the model; platform floor that team policy cannot weaken | Evaluation error = deny |
-| AI Agent Authority only narrows | RFC 8693 token exchange at each hop, single audience, key-bound, 60 s max lifetime | Agent hop budget of 2 by default, 3 at most |
+| A hijacked AI agent cannot exceed policy | Cedar policy evaluated outside the model; platform floor that team policy cannot weaken | Evaluation error = deny |
+| An AI agent’s authority only narrows | RFC 8693 token exchange at each hop, single audience, key-bound, 60 s max lifetime | Agent hop budget of 2 by default, 3 at most |
 | Untrusted content cannot grant authority | Data zones by origin, spotlighting, taint tracking, inspection — can only restrict, never grant | Fast path < 100 ms |
 | Human approves what policy holds | WebAuthn signature over exact request digest | Single use, 5 min challenge |
-| A kill switch stop new authority | Gateway push and a check at token minting | Connected gateways target < 1 s p99 to last dispatch. In-flight calls can still arrive. The kill does not cancel work already accepted. See [RC-6](docs/release-contract.md#rc-6-new-authority-can-be-stopped-and-an-effect-is-bounded-at-the-resource). |
+| A kill switch stops new authority | Gateway push and a check at token minting | Connected gateways target < 1 s p99 to last dispatch. In-flight calls can still arrive. The kill does not cancel work already accepted. See [RC-6](docs/release-contract.md#rc-6-new-authority-can-be-stopped-and-an-effect-is-bounded-at-the-resource). |
 | High-impact dispatch requires a durable record | Write intent to the Receipt WAL before dispatch and record the outcome afterward | [RC-7](docs/release-contract.md#rc-7-no-record-no-action) covers missing outcomes and reconciliation |
 
 ## Architecture
@@ -200,8 +201,7 @@ python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Code provenance is on the [code provenance](docs/governance/code-provenance.md) page.
 
-**Release 1a is in engineering.** The controls, performance targets and editions below describe the target architecture.
-See the [release contract](docs/release-contract.md) for scope and the [acceptance dashboard](docs/traceability/acceptance.md) for deployment evidence.
+The controls, performance targets and editions described here reflect the target architecture. See the [Release 1a contract](docs/release-contract.md) for scope and the [acceptance dashboard](docs/traceability/acceptance.md) for deployment evidence.
 
 ## Security
 
