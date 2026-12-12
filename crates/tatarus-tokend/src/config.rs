@@ -58,7 +58,7 @@ use crate::feed::{IntentPump, RevocationFollower};
 use crate::mintlog::WalMintLog;
 use crate::replay::{Database, MemoryReplayStore};
 use crate::revocation::ReplicaView;
-use crate::server::{EndpointParts, TokenEndpoint};
+use crate::server::{EndpointParts, SessionChecks, TokenEndpoint};
 
 /// The largest configuration file. A file this large is not a configuration.
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
@@ -646,6 +646,19 @@ impl Config {
     /// Anything in [`Config::verify`], the identity cannot be loaded, the node key or issuer
     /// key is not for this service's identity, or a socket cannot be bound.
     pub async fn start(self) -> Result<Running> {
+        self.start_inner(None).await
+    }
+
+    /// Starts with the host's trusted session adapters and policies. User roots
+    /// require a session and [`Running::run`] supervises its checks.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::start`].
+    pub async fn start_with_session_checks(self, checks: SessionChecks) -> Result<Running> {
+        self.start_inner(Some(checks)).await
+    }
+
+    async fn start_inner(self, checks: Option<SessionChecks>) -> Result<Running> {
         let verified = self.verify()?;
         let identity = self.identity.load().await?;
         let own = identity.current().spiffe_id().clone();
@@ -728,7 +741,7 @@ impl Config {
             self.request_timeout_ms
                 .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS),
         );
-        let endpoint = TokenEndpoint::new(EndpointParts {
+        let parts = EndpointParts {
             service,
             roots: verified.roots.clone(),
             revocation: view,
@@ -739,7 +752,11 @@ impl Config {
             replay,
             request_timeout: timeout,
             admission: self.admission.limits()?,
-        });
+        };
+        let endpoint = match checks {
+            Some(checks) => TokenEndpoint::new_with_session_checks(parts, checks),
+            None => TokenEndpoint::new(parts),
+        };
         let endpoint = Arc::new(match writer {
             Some(writer) => endpoint.with_writer(writer),
             None => endpoint,
