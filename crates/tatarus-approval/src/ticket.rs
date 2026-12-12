@@ -1,6 +1,8 @@
 //! Single-use approval ticket state machine, separation of duties, rota checks,
 //! and protocol pause signals (`ADR 0012`, `APR-017`, `APR-034..060`, `APR-085..100`, `APR-115..116`).
 
+pub mod verifier;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 

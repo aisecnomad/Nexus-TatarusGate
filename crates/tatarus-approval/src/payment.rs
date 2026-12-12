@@ -60,6 +60,10 @@ impl PaymentRoute {
 }
 
 impl PaymentConfirmation {
+    pub(crate) const fn relying_party(&self) -> &RelyingParty {
+        &self.rp
+    }
+
     pub(crate) fn bind(
         spec: &TicketSpec,
         route: &PaymentRoute,
