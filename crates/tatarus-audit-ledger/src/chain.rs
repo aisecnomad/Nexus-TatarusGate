@@ -153,7 +153,8 @@ pub struct ReceiptBody {
     pub sub: Subject,
     /// Current actor workload identity (`OBS-016`).
     pub actor: SpiffeId,
-    /// Enforcement mode (`OBS-017`).
+    /// Enforcement mode reported by the producer (`OBS-017`). Enrolment authenticates
+    /// the node identity. A consumer relying on a boundary must also verify its deployment.
     pub mode: EnforcementMode,
     /// Lower-assurance flag set for cooperative modes (`OBS-044`).
     pub lower_assurance: bool,
@@ -207,10 +208,19 @@ impl ReceiptBody {
     /// Computes the SHA-256 digest of this receipt body's RFC 8785 canonical JSON (`OBS-039`).
     ///
     /// # Errors
-    /// Returns [`LedgerError::CanonicalEncoding`] if serialization fails.
+    /// Returns [`LedgerError::InvalidSchema`] for an unknown schema,
+    /// [`LedgerError::MissingLowerAssurance`] for a cooperative receipt missing its label,
+    /// or [`LedgerError::CanonicalEncoding`] if serialization fails.
     pub fn canonical_hash(&self) -> Result<Sha256Digest, LedgerError> {
         if self.schema != RUNTIME_RECEIPT_SCHEMA {
             return Err(LedgerError::InvalidSchema);
+        }
+        if !self.mode.is_boundary() && !self.lower_assurance {
+            return Err(LedgerError::MissingLowerAssurance {
+                instance: self.instance_id(),
+                mode: self.mode,
+                seq: self.seq,
+            });
         }
         let bytes =
             canonical_bytes_of(self).map_err(|e| LedgerError::CanonicalEncoding(e.to_string()))?;
@@ -247,7 +257,7 @@ impl SignedReceipt {
     /// `0x00` into the replica's RFC 6962 Merkle tree).
     ///
     /// # Errors
-    /// Returns [`LedgerError`] if `seq == 0`, `prev_receipt_hash` disagrees with `seq`, or signing fails.
+    /// Returns [`LedgerError`] if the body or chain link is invalid or the node cannot sign.
     pub fn sign(
         body: ReceiptBody,
         prev_receipt_hash: Option<Sha256Digest>,
@@ -1062,6 +1072,16 @@ pub enum LedgerError {
     /// Unknown `schema` field in receipt or checkpoint.
     #[error("unknown receipt or checkpoint schema version")]
     InvalidSchema,
+    /// A cooperative receipt omitted the required lower-assurance label (`THR-068`, `OBS-044`).
+    #[error("receipt at {instance} seq {seq} in {} mode must set lower_assurance", .mode.as_str())]
+    MissingLowerAssurance {
+        /// Workload and optional pod named by the receipt.
+        instance: NodeInstanceId,
+        /// Cooperative mode declared by the receipt.
+        mode: EnforcementMode,
+        /// Sequence number of the rejected receipt.
+        seq: u64,
+    },
     /// `receipt_hash` does not match `SHA-256(JCS(body))` (`OBS-039`).
     #[error("receipt_hash does not match canonical ReceiptBody digest at `{node_id}` seq {seq}")]
     ReceiptHashMismatch {
@@ -2038,6 +2058,10 @@ impl AuditLedger {
     /// Atomic: if any receipt or checkpoint root check fails, the replica's chain and open gaps
     /// remain completely unchanged.
     ///
+    /// A historical spool containing a cooperative receipt without the required label
+    /// leaves the gap open. Preserve the signed spool and checkpoints for investigation.
+    /// Editing the label changes the committed hash and invalidates the original evidence.
+    ///
     /// # Errors
     /// Returns [`LedgerError`] on missing open gap, signature/hash/sequence failure, or checkpoint
     /// root mismatch.
@@ -2437,14 +2461,30 @@ impl AuditLedger {
         out
     }
 
+    pub(crate) fn iter_verified_receipts(
+        &self,
+    ) -> impl Iterator<Item = (&NodeInstanceId, &ReceiptBody)> {
+        self.nodes.iter().flat_map(|(instance, state)| {
+            state
+                .receipts
+                .iter()
+                .map(move |receipt| (instance, &receipt.payload.body))
+        })
+    }
+
     pub(crate) fn verified_receipts_with_instance(&self) -> Vec<(&NodeInstanceId, &ReceiptBody)> {
-        let mut out = Vec::new();
-        for (inst, state) in &self.nodes {
-            for r in &state.receipts {
-                out.push((inst, &r.payload.body));
-            }
-        }
-        out
+        self.iter_verified_receipts().collect()
+    }
+
+    pub(crate) fn enrolled_audit_keys(
+        &self,
+        instances: &BTreeSet<NodeInstanceId>,
+    ) -> BTreeSet<&KeyId> {
+        instances
+            .iter()
+            .filter_map(|instance| self.nodes.get(instance))
+            .flat_map(|state| state.chains_by_kid.keys())
+            .collect()
     }
 
     /// Returns all stored checkpoints for `instance`.

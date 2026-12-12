@@ -15,6 +15,10 @@ use http::header::{HeaderMap, HeaderName};
 /// `-Client-Cert` and whatever comes next.
 const FORWARDED_PREFIX: &str = "x-forwarded-";
 
+/// The prefix of Envoy's own request metadata. A caller who can set one can
+/// plant a path override or a peer identity the next hop would trust.
+const ENVOY_PREFIX: &str = "x-envoy-";
+
 /// The prefix of this product's own headers. A request that arrives with one
 /// either carries a value the receiving service is meant to read, which the
 /// caller of [`strip_untrusted_headers`] names, or is trying to plant a value
@@ -26,10 +30,14 @@ const TATARUS_PREFIX: &str = "x-tatarus-";
 /// client certificate.
 const EXACT_NAMES: &[&str] = &[
     "forwarded",
+    "x-forwarded",
     "x-real-ip",
     "x-client-ip",
     "x-cluster-client-ip",
     "x-original-forwarded-for",
+    "x-originating-ip",
+    "x-original-url",
+    "x-rewrite-url",
     "x-envoy-external-address",
     "x-envoy-peer-metadata",
     "x-envoy-peer-metadata-id",
@@ -61,15 +69,18 @@ fn is_untrusted(name: &HeaderName, keep: &[HeaderName]) -> bool {
         // kept header is a different name and is not kept.
         return !keep.contains(name);
     }
-    text.starts_with(FORWARDED_PREFIX) || EXACT_NAMES.contains(&text)
+    text.starts_with(FORWARDED_PREFIX)
+        || text.starts_with(ENVOY_PREFIX)
+        || EXACT_NAMES.contains(&text)
 }
 
 /// Removes caller-supplied identity and forwarding headers from a request and
 /// returns how many header names were removed.
 ///
-/// Removed are `Forwarded`, every `X-Forwarded-*`, `X-Real-IP`, the other
-/// client-address and client-certificate headers listed in this module, and
-/// every `X-Tatarus-*` header that is not in `keep`.
+/// Removed are `Forwarded`, every `X-Forwarded-*` and the bare `X-Forwarded`,
+/// `X-Real-IP`, the other client-address, path-override and client-certificate
+/// headers listed in this module, every `X-Envoy-*`, and every `X-Tatarus-*`
+/// header that is not in `keep`.
 ///
 /// `keep` is the per-call allowlist of product headers the receiving route
 /// reads from its caller, for example the approval ticket header on a retry.
@@ -125,7 +136,12 @@ mod tests {
             "x-forwarded-groups",
             "x-forwarded-client-cert",
             "x-forwarded-anything-new",
+            "x-forwarded",
             "x-real-ip",
+            "x-originating-ip",
+            "x-original-url",
+            "x-rewrite-url",
+            "x-envoy-original-path",
             "x-client-ip",
             "x-cluster-client-ip",
             "x-original-forwarded-for",

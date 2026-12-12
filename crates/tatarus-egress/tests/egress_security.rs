@@ -99,7 +99,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     let expected_base = format!(
         concat!(
             "\"@method\": POST\n",
-            "\"@target-uri\": https://partner.example.com:443/v1/partner/events?tenant=a\n",
+            "\"@target-uri\": https://partner.example.com/v1/partner/events?tenant=a\n",
             "\"content-digest\": sha-256=:{digest}:\n",
             "\"@signature-params\": (\"@method\" \"@target-uri\" \"content-digest\");",
             "created=1800000000;expires=1800000060;nonce=\"{nonce}\";keyid=\"partner-acme/{key}\"",
@@ -387,14 +387,15 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
     // A credentialed request follows no redirect, not even to its own pinned
-    // origin (`IDN-128`, `TG-AUD-090`). An uncredentialed one may stay on it.
+    // origin (`IDN-128`, `TG-AUD-090`). An uncredentialed one does not either:
+    // redirects are disabled.
     assert_eq!(
         gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", true),
         Err(EgressDenyReason::RedirectAfterCredentialInjection)
     );
-    assert!(
-        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", false)
-            .is_ok()
+    assert_eq!(
+        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", false),
+        Err(EgressDenyReason::RedirectsDisabled)
     );
     // The approval records the injection, so a transport that reports no
     // credential cannot have the redirect followed with it.
@@ -883,25 +884,26 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
             .any(|(k, v)| k == "host" && v == "api.public-tool.example:443")
     );
 
+    // Redirects are disabled, including back to the pinned origin, before any
+    // second address check (`TG-AUD-090`).
     let rebind_ip = [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))];
-    assert!(matches!(
+    assert_eq!(
         gw.validate_redirect_target_with_ips(
             &approved,
             "https://api.public-tool.example",
             &rebind_ip,
             false
         ),
-        Err(EgressDenyReason::SsrfBlocked(_))
-    ));
+        Err(EgressDenyReason::RedirectsDisabled)
+    );
     assert_eq!(
         gw.validate_redirect_target_with_ips(
             &approved,
             "https://api.public-tool.example",
             &ips,
             false
-        )
-        .map(|permit| permit.vetted_ips().to_vec()),
-        Ok(ips.clone())
+        ),
+        Err(EgressDenyReason::RedirectsDisabled)
     );
 }
 
@@ -1087,6 +1089,67 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
     )
     .unwrap();
     assert!(verifier.verify(&msg, Some(&s_honest), &keyring, T0).is_ok());
+}
+
+#[test]
+fn one_partner_filling_its_replay_quota_does_not_starve_another() {
+    use tatarus_egress::sign_partner_message;
+
+    let origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
+    let noisy = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let other = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut keyring = PartnerKeyRing::new();
+    keyring.insert("partner-noisy", noisy.public_key().clone());
+    keyring.insert("partner-other", other.public_key().clone());
+    // Capacity 2 is the whole cache when it is shared. A second partner must
+    // still verify (`TG-AUD-058`).
+    let mut verifier =
+        PartnerMessageVerifier::new(Duration::from_secs(60), Duration::from_secs(30), 2);
+    let msg = PartnerMessage {
+        method: "POST",
+        origin: &origin,
+        path_and_query: "/v1/events",
+        body: b"{}",
+    };
+    for _ in 0..2 {
+        let signed = sign_partner_message(
+            &noisy,
+            "partner-noisy",
+            &msg,
+            &fresh_nonce(),
+            T0,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(verifier.verify(&msg, Some(&signed), &keyring, T0).is_ok());
+    }
+    let blocked = sign_partner_message(
+        &noisy,
+        "partner-noisy",
+        &msg,
+        &fresh_nonce(),
+        T0,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(
+        verifier.verify(&msg, Some(&blocked), &keyring, T0),
+        Err(PartnerSignatureError::PartnerReplayQuotaExceeded)
+    );
+    let other_sig = sign_partner_message(
+        &other,
+        "partner-other",
+        &msg,
+        &fresh_nonce(),
+        T0,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert!(
+        verifier
+            .verify(&msg, Some(&other_sig), &keyring, T0)
+            .is_ok()
+    );
 }
 
 /// One outbound request with no credential, no partner nonce and no break-glass.
@@ -1669,21 +1732,17 @@ fn an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopbac
                     &set,
                     false
                 ),
-                Err(EgressDenyReason::SsrfBlocked(
-                    OriginError::LocalOrMetadataResolvedIp
-                )),
+                Err(EgressDenyReason::RedirectsDisabled),
                 "redirect to {set:?}"
             );
         }
     }
 
-    // 4. A redirect to no address is refused too, and one to private
-    //    addresses gets its permit.
+    // 4. A redirect is refused whether the address set is empty or private.
+    //    Redirects are disabled before the address check (`TG-AUD-090`).
     assert_eq!(
         gw.validate_redirect_target_with_ips(&approved, "https://ledger.corp.example", &[], false),
-        Err(EgressDenyReason::SsrfBlocked(
-            OriginError::NonGlobalResolvedIp
-        ))
+        Err(EgressDenyReason::RedirectsDisabled)
     );
     assert_eq!(
         gw.validate_redirect_target_with_ips(
@@ -1691,20 +1750,17 @@ fn an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopbac
             "https://ledger.corp.example",
             &supplied,
             false
-        )
-        .map(|permit| permit.vetted_ips().to_vec()),
-        Ok(supplied.clone())
+        ),
+        Err(EgressDenyReason::RedirectsDisabled)
     );
 }
 
-/// `CCA-002`, `SUP-056`: a same-origin redirect whose host is resolved again
-/// goes through the same rule. The fresh addresses are checked, and the permit
-/// returned names the only ones the redirect hop may dial.
+/// `TG-AUD-090`: a redirect is not a second hop. Same-origin targets are
+/// refused, a credentialed request is refused as such, and a different origin
+/// is still cross-origin. Kills and address checks on a redirect hop do not
+/// run, because the redirect is refused first.
 #[test]
 fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
-    use std::net::SocketAddr;
-    use tatarus_egress::{EgressDialError, OriginError};
-
     let saas = PinnedOrigin::parse("https://api.saas-dial.example:8443").unwrap();
     let internal = PinnedOrigin::parse("https://ledger.corp.example").unwrap();
     let mut gw = EgressGateway::new(EgressPool::Trusted);
@@ -1726,7 +1782,6 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
     let fresh: Vec<IpAddr> = vec!["93.184.216.35".parse().unwrap()];
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/redirect-agent");
     let tree = txn("del-00000000-0000-4000-8000-000000000300");
-    let first_lookup = vec![first];
     let original = approve(
         &mut gw,
         &request(
@@ -1734,63 +1789,28 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
             &tree,
             EgressTrafficKind::ToolCall,
             &saas,
-            &first_lookup,
+            &[first],
         ),
     );
-
-    let permit = gw
-        .validate_redirect_target_with_ips(
+    assert!(!original.credential_injected());
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
             &original,
             "https://API.saas-dial.example:8443",
             &fresh,
             false,
-        )
-        .unwrap();
-    assert_eq!(permit.pinned_origin(), &saas);
-    // No credential went into the first hop, so the redirect may stay on its
-    // origin. A transport that reports one gets no permit (`IDN-128`).
-    assert!(!original.credential_injected());
+        ),
+        Err(EgressDenyReason::RedirectsDisabled)
+    );
     assert_eq!(
         gw.validate_redirect_target_with_ips(
             &original,
             "https://api.saas-dial.example:8443",
             &fresh,
             true,
-        )
-        .map(|permit| permit.vetted_ips().to_vec()),
+        ),
         Err(EgressDenyReason::RedirectAfterCredentialInjection)
     );
-    assert_eq!(permit.vetted_ips(), fresh.as_slice());
-    assert_eq!(permit.check_dial(SocketAddr::new(fresh[0], 8443)), Ok(()));
-    assert_eq!(
-        permit.check_dial(SocketAddr::new(first, 8443)),
-        Err(EgressDialError::AddressNotVetted(first))
-    );
-    assert_eq!(
-        permit.check_dial(SocketAddr::new(fresh[0], 443)),
-        Err(EgressDialError::PortNotPinned {
-            pinned: 8443,
-            attempted: 443,
-        })
-    );
-
-    // An empty, rebound or partly private answer is refused, and so is another origin.
-    let rebound: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
-    let mixed: Vec<IpAddr> = vec![fresh[0], "127.0.0.1".parse().unwrap()];
-    for bad in [&[][..], rebound.as_slice(), mixed.as_slice()] {
-        assert_eq!(
-            gw.validate_redirect_target_with_ips(
-                &original,
-                "https://api.saas-dial.example:8443",
-                bad,
-                false
-            ),
-            Err(EgressDenyReason::SsrfBlocked(
-                OriginError::NonGlobalResolvedIp
-            )),
-            "{bad:?}"
-        );
-    }
     assert_eq!(
         gw.validate_redirect_target_with_ips(
             &original,
@@ -1800,9 +1820,6 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
         ),
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
-
-    // An internal-backend redirect binds the supplied addresses unchecked, as
-    // `prepare_outbound` does.
     let private: Vec<IpAddr> = vec!["10.20.30.40".parse().unwrap()];
     let original_internal = approve(
         &mut gw,
@@ -1814,119 +1831,20 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
             &private,
         ),
     );
-    let permit = gw
-        .validate_redirect_target_with_ips(
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
             &original_internal,
             "https://ledger.corp.example",
             &private,
             false,
-        )
-        .unwrap();
-    assert_eq!(permit.vetted_ips(), private.as_slice());
-    assert_eq!(permit.check_dial(SocketAddr::new(private[0], 443)), Ok(()));
-
-    // The redirect is a new hop: an untrusted-tier gateway gives no permit to
-    // an internal backend, even for a redirect of another gateway's approval.
-    let mut untrusted = EgressGateway::new(EgressPool::UntrustedTier);
-    untrusted
-        .register_route(EgressRoutePolicy {
-            origin: internal.clone(),
-            class: DestinationClass::InternalBackend,
-            kind: EgressTrafficKind::ToolCall,
-            partner_id: None,
-        })
-        .unwrap();
-    let rebound: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
-    assert_eq!(
-        untrusted.validate_redirect_target_with_ips(
-            &original_internal,
-            "https://ledger.corp.example",
-            &rebound,
-            false,
         ),
-        Err(EgressDenyReason::UntrustedPoolInternalBackendForbidden)
-    );
-
-    // A model route needs an agentic caller on the redirect hop too: a
-    // registration withdrawn between the hops refuses the redirect.
-    let model = PinnedOrigin::parse("https://api.models.example").unwrap();
-    gw.register_route(EgressRoutePolicy {
-        origin: model.clone(),
-        class: DestinationClass::ExternalRemoteSaas,
-        kind: EgressTrafficKind::ModelRoute,
-        partner_id: None,
-    })
-    .unwrap();
-    gw.set_agentic_caller(workload.clone(), true);
-    let to_model = approve(
-        &mut gw,
-        &request(
-            &workload,
-            &tree,
-            EgressTrafficKind::ToolCall,
-            &model,
-            &fresh,
-        ),
-    );
-    gw.set_agentic_caller(workload.clone(), false);
-    assert_eq!(
-        gw.validate_redirect_target_with_ips(
-            &to_model,
-            "https://api.models.example",
-            &fresh,
-            false
-        ),
-        Err(EgressDenyReason::ServerNotRegisteredAsAgentic)
-    );
-
-    // A tree or workload killed between the hops gets no permit.
-    let other_tree = txn("del-00000000-0000-4000-8000-000000000301");
-    let on_other_tree = approve(
-        &mut gw,
-        &request(
-            &workload,
-            &other_tree,
-            EgressTrafficKind::ToolCall,
-            &saas,
-            &first_lookup,
-        ),
-    );
-    gw.kill_tree(&tree);
-    assert_eq!(
-        gw.validate_redirect_target_with_ips(
-            &original,
-            "https://api.saas-dial.example:8443",
-            &fresh,
-            false
-        ),
-        Err(EgressDenyReason::TreeKilled)
-    );
-    assert!(
-        gw.validate_redirect_target_with_ips(
-            &on_other_tree,
-            "https://api.saas-dial.example:8443",
-            &fresh,
-            false
-        )
-        .is_ok()
-    );
-    gw.kill_workload(&workload);
-    assert_eq!(
-        gw.validate_redirect_target_with_ips(
-            &on_other_tree,
-            "https://api.saas-dial.example:8443",
-            &fresh,
-            false
-        ),
-        Err(EgressDenyReason::WorkloadKilled)
+        Err(EgressDenyReason::RedirectsDisabled)
     );
 }
 
-/// `CCA-002`, `REV-032`, `IDN-140`, `DEL-080`: a redirect hop is admitted for
-/// the identity its first hop was approved for, read from the approval. The
-/// redirect takes no request, so no other workload, tree or traffic kind can be
-/// put in its place, and a kill or a withdrawn registration between the hops
-/// refuses it.
+/// `TG-AUD-090`: a redirect is refused for the identity the first hop was
+/// approved for, including after that workload or tree is killed. The kill
+/// still applies to a new request; it is not reached on a redirect.
 #[test]
 fn a_redirect_is_admitted_for_the_identity_its_approval_was_given_for() {
     let saas = PinnedOrigin::parse("https://api.saas-redirect.example").unwrap();
@@ -1940,64 +1858,28 @@ fn a_redirect_is_admitted_for_the_identity_its_approval_was_given_for() {
     })
     .unwrap();
     let killed = spiffe("spiffe://corp.example/ns/agents/sa/killed");
-    let other = spiffe("spiffe://corp.example/ns/agents/sa/other");
-    let agentic = spiffe("spiffe://corp.example/ns/agents/sa/agentic");
     let tree = txn("del-00000000-0000-4000-8000-000000000302");
-    let killed_tree = txn("del-00000000-0000-4000-8000-000000000303");
     let ips = public_ip();
-    let tool = EgressTrafficKind::ToolCall;
-
-    // 1. Workload: an approval whose workload is killed after the first hop
-    //    gets no permit. Another workload's approval still does, and its permit
-    //    names that workload, tree, kind and origin.
-    let for_killed = approve(&mut gw, &request(&killed, &tree, tool, &saas, &ips));
-    let for_other = approve(&mut gw, &request(&other, &tree, tool, &saas, &ips));
+    let for_killed = approve(
+        &mut gw,
+        &request(&killed, &tree, EgressTrafficKind::ToolCall, &saas, &ips),
+    );
     gw.kill_workload(&killed);
     assert_eq!(
         gw.validate_redirect_target_with_ips(&for_killed, same_origin, &ips, false),
-        Err(EgressDenyReason::WorkloadKilled)
+        Err(EgressDenyReason::RedirectsDisabled)
     );
-    let permit = gw
-        .validate_redirect_target_with_ips(&for_other, same_origin, &ips, false)
-        .unwrap();
-    assert_eq!(permit.workload(), &other);
-    assert_eq!(permit.txn(), &tree);
-    assert_eq!(permit.traffic_kind(), tool);
-    assert_eq!(permit.pinned_origin(), &saas);
-    assert_eq!(permit.vetted_ips(), ips.as_slice());
-
-    // 2. Tree: an approval whose tree is killed after the first hop gets no
-    //    permit; the other tree is not affected.
-    let on_killed_tree = approve(&mut gw, &request(&other, &killed_tree, tool, &saas, &ips));
-    gw.kill_tree(&killed_tree);
-    assert_eq!(
-        gw.validate_redirect_target_with_ips(&on_killed_tree, same_origin, &ips, false),
-        Err(EgressDenyReason::TreeKilled)
-    );
-    assert!(
-        gw.validate_redirect_target_with_ips(&for_other, same_origin, &ips, false)
-            .is_ok()
-    );
-
-    // 3. Traffic kind: the kind the first hop declared still applies. Once the
-    //    caller's agentic registration is withdrawn, the redirect of its model
-    //    call to a tool route is refused, and that of its tool call is not.
-    gw.set_agentic_caller(agentic.clone(), true);
-    let as_model = approve(
-        &mut gw,
-        &request(&agentic, &tree, EgressTrafficKind::ModelRoute, &saas, &ips),
-    );
-    let as_tool = approve(&mut gw, &request(&agentic, &tree, tool, &saas, &ips));
-    gw.set_agentic_caller(agentic.clone(), false);
-    assert_eq!(
-        gw.validate_redirect_target_with_ips(&as_model, same_origin, &ips, false),
-        Err(EgressDenyReason::ServerNotRegisteredAsAgentic)
-    );
-    let permit = gw
-        .validate_redirect_target_with_ips(&as_tool, same_origin, &ips, false)
-        .unwrap();
-    assert_eq!(permit.workload(), &agentic);
-    assert_eq!(permit.traffic_kind(), tool);
+    assert!(matches!(
+        gw.prepare_outbound(
+            &request(&killed, &tree, EgressTrafficKind::ToolCall, &saas, &ips),
+            None,
+            T0,
+        ),
+        EgressOutcome::Deny {
+            detail: EgressDenyReason::WorkloadKilled,
+            ..
+        }
+    ));
 }
 
 /// `CCA-016`, `F104-2`: `register_route` returns its refusal to the caller.

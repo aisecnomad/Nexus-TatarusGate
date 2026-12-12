@@ -150,26 +150,51 @@ var UntrustedHeaderPrefixesStrippedAtEdge = []string{
 	"mcp-",
 }
 
+// foldEdgeHeaderName matches tatarus-envoy fold_header_name: ASCII letters
+// lowercased, every run of other bytes turned into one '-', separators at
+// either end dropped, and any leading CGI "http-" removed (TG-AUD-002).
+func foldEdgeHeaderName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range strings.TrimSpace(name) {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteByte(byte(r - 'A' + 'a'))
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+		default:
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "-") {
+				b.WriteByte('-')
+			}
+		}
+	}
+	folded := strings.TrimRight(b.String(), "-")
+	for strings.HasPrefix(folded, "http-") {
+		folded = strings.TrimPrefix(folded, "http-")
+	}
+	return folded
+}
+
 // IsUntrustedEdgeHeader reports whether header name must be stripped at the
 // Envoy edge under UntrustedHeadersStrippedAtEdge, UntrustedHeaderPrefixesStrippedAtEdge,
-// or underscore-folded/authorization-alias variants matching tatarus-envoy.
+// or separator-folded and CGI-prefixed spellings matching tatarus-envoy (TG-AUD-002).
 func IsUntrustedEdgeHeader(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
+	folded := foldEdgeHeaderName(name)
+	if folded == "" {
 		return false
 	}
-	collapsed := strings.ReplaceAll(strings.ReplaceAll(lower, "_", ""), "-", "")
-	if collapsed == "authorization" || collapsed == "proxyauthorization" {
+	compact := strings.ReplaceAll(folded, "-", "")
+	if compact == "authorization" || compact == "proxyauthorization" {
 		return true
 	}
-	folded := strings.ReplaceAll(lower, "_", "-")
 	for _, h := range UntrustedHeadersStrippedAtEdge {
 		if folded == h {
 			return true
 		}
 	}
 	for _, prefix := range UntrustedHeaderPrefixesStrippedAtEdge {
-		if strings.HasPrefix(folded, prefix) {
+		stem := strings.TrimRight(prefix, "-")
+		if strings.HasPrefix(folded, prefix) || folded == stem {
 			return true
 		}
 	}
