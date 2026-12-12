@@ -1,81 +1,58 @@
-# Legal holds
+# Place and lift compliance holds
 
-| | |
-|---|---|
-| Trigger | A hold is requested for a data subject or a delegation tree, or an existing hold is to be lifted (`OBS-110`) |
-| Owner | Platform security, with the authority that requests the hold; which role may place or lift one is open in the specification (`OBS-Q16`) |
-| Target | The hold is in force before the next retention run, and its receipt is durable before the hold exists |
-| What stops while it runs | Deletion for the subjects and trees the hold names: retention keeps their receipts, approvals and assertions past 400 days and their request logs past 30, and an erasure request for a held subject is suspended. Nothing else changes; the held subjects' calls keep running |
+One enrolled tenant compliance reviewer may place a hold. Two distinct
+reviewers must approve lifting it. The original placement never counts as
+a vote to lift. Workloads cannot vote. These rules resolve the authority
+portion of OBS-Q16.
 
-A hold is a register entry, a receipt and a question the retention sweep
-asks. `tatarus-legal-hold` holds the register
-(`LegalHoldRegister`), writes the receipts (`HoldReceipt`, RFC 8785 bytes
-with a SHA-256 digest) and runs the sweep (`retention_filter`). The
-embedding service supplies the authority (`HoldAuthority`), the durable
-store for the receipts and the records to sweep.
+## Before accepting a request
 
-## Steps
+Use a separate `LegalHoldRegister` per verified tenant. Resolve a stable
+person ID from each authenticated reviewer session. Map multiple logins
+for the same human to one ID. Never take an actor, tenant, timestamp or
+permission from agent output or a caller's request body.
 
-### Place a hold
+Configure `HoldAuthority` with the current compliance directory and an
+independent trusted clock. Use `DenyAll` when the directory is unavailable.
+A static `ActorAllowList` represents one pinned tenant roster. Discard
+outstanding votes on roster changes and restart. Preserve the holds.
 
-1. Record the request: who asks, which subjects (as their opaque `sub`) and
-   which trees (`txn`), and why. The reason is kept in the receipt, bounded
-   at 1024 bytes.
-2. Place the hold as the authorised actor. The register refuses an actor the
-   `HoldAuthority` port does not allow, an empty target list, more than 256
-   targets, or a register at its capacity of 65,536 holds, and changes
-   nothing when it refuses.
+## Decisions
 
-   ```bash
-   tatarus-hold place --actor "$PERSON" --subject "$SUB" --tree "$TXN" --reason "$REASON" --receipts "$RECEIPT_DIR"
-   ```
+1. Call `place` with the exact subject and delegation-tree targets and a
+   non-sensitive case reference. The register accepts up to 256 targets
+   and 1,024 bytes of reason text. Retain the returned hold ID and receipt.
+2. For a lift, show the case, tenant and exact targets to a reviewer.
+   Call `endorse_lift` using that person's authenticated session. The hold
+   remains active. A retry cannot extend the five-minute window.
+3. A second person independently reviews the same case and calls `lift`.
+   The register checks both reviewers against the directory again. A
+   refused lift leaves both subject and tree protections intact. If the
+   endorsement has expired, collect a fresh one.
+4. Serialize changes with retention and erasure. Commit the register change
+   and canonical receipt together in the embedding service before reporting
+   success or permitting deletion. On a lost acknowledgement reconcile the
+   durable state before retrying. Keep deletion paused on disagreement.
 
-3. Append the `placed` receipt to the audit ledger as an administrative
-   action whose payload digest is the receipt digest, with the canonical
-   bytes kept beside it. The register has already produced bytes and digest
-   before it changed; a hold whose receipt cannot be written is rolled back,
-   so a hold never silently exists.
-4. Confirm the next retention run keeps the held records: its report lists
-   each kept record with `Held(hold-N)`.
+The next sweep may delete expired records only when no overlapping hold
+remains. Run the same checks on restored backups. Keep holds in force if
+any store cannot confirm the decision.
 
-### Lift a hold
+## Deployment and recovery
 
-1. Lift as an authorised actor. Lifting a lifted or unknown hold is refused.
+The v2 receipt commits to the tenant and, for lifts, both people and both
+decision times. Upgrade readers before activating v2 writers. Retain v1
+evidence for historical verification. Keep all outstanding holds active
+during migration and collect fresh endorsements. On rollback pause erasure
+and preserve the v2 journal. Never reinterpret a single vote as a release.
 
-   ```bash
-   tatarus-hold lift --actor "$PERSON" --hold "$HOLD_ID" --receipts "$RECEIPT_DIR"
-   ```
+Monitor rejected votes, missing receipts and the count of protected records.
+The register is an in-memory library. Durable storage, authentication and
+propagation to each independent store are responsibilities of the embedding
+service. Pause the affected deletion jobs until those integrations are verified.
 
-2. Append the `lifted` receipt as in step 3 above.
-3. Nothing is deleted by the lift. The next retention run deletes what the
-   hold protected and that is past its period, and a suspended erasure for
-   the subject resumes when the memory guard next asks `is_held`.
-
-## Exit check
-
-- The receipt for the placement or the lift is in the ledger, and its digest
-  equals the SHA-256 of the canonical bytes stored beside it.
-- For a placement: a retention run on a copy of the records reports the
-  named subject's and tree's records as kept with the hold's id, and nothing
-  else of the same age as kept.
-- For a lift: the next retention run reports those records deleted.
-
-## Drill
-
-With the retention job's own test, on every release: the OBS-110 scenario in
-`crates/tatarus-legal-hold/tests/legal_hold.rs` places a hold, moves the
-clock past 400 days, lifts, and sweeps again.
+Run the register and retention drill with
 
 ```sh
 cargo test --locked -p tatarus-legal-hold --test legal_hold
 ```
-
-## Not yet automated
-
-`tatarus-hold` is the operator command this runbook names over
-`LegalHoldRegister::place` and `lift`; the library exists, the command does
-not. The retention jobs of the audit ledger and the Token Service do not yet
-call `retention_filter`, and the memory guard's erasure orchestrator does
-not yet consult `is_held`; each is tracked against `OBS-110`. Until then a
-hold is enforced by pausing the retention job for the affected store, and
-the drill records that it was.

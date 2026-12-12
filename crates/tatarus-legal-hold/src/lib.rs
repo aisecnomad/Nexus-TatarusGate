@@ -74,21 +74,15 @@
 //! delete has expired with that record; a backup that contains a held
 //! record is kept, held, until the hold is lifted and the next sweep runs.
 //!
-//! # Open question OBS-Q16: who may place or lift a hold
+//! # Compliance review (OBS-Q16)
 //!
-//! The specification gives retention periods and says a hold is receipted,
-//! but does not say which role may place or lift one; the console's role
-//! list has no legal or compliance role. This crate therefore does not fix
-//! the role. It records whoever acted as an [`Actor`], a person by opaque
-//! [`PersonId`](tatarus_core::PersonId) or a workload by
-//! [`SpiffeId`](tatarus_core::SpiffeId), in both the hold and the receipt,
-//! and asks the [`HoldAuthority`] port before acting. The port is the
-//! embedding service's: [`DenyAll`] is the fail-closed default until a
-//! deployment answers the question, [`ActorAllowList`] serves a deployment
-//! that names its hold officers in configuration, and a two-person rule or a
-//! role lookup is a few lines against the trait. When the specification
-//! settles the role, the port is where it lands; the receipts written in the
-//! meantime already say who did what.
+//! Use one register per verified tenant. Resolve the person from an
+//! authenticated session for each decision. A single enrolled reviewer can
+//! place a hold. An independent second person must confirm an explicit
+//! [endorsement](LegalHoldRegister::endorse_lift) within five minutes.
+//! Both reviewers must remain eligible at confirmation. Placement never
+//! counts as endorsement. A workload cannot act as either reviewer.
+//! [DenyAll] is the safe default when no directory is available.
 //!
 //! OBS-Q16 also leaves open what "request logs" covers and whether the 400
 //! day default may be set below a six-month floor. [`RetentionPolicy`] takes
@@ -105,7 +99,7 @@ mod retention;
 pub use authority::{ActorAllowList, DenyAll, HoldAuthority};
 pub use error::{HoldAction, LegalHoldError};
 pub use hold::{
-    Actor, Hold, HoldId, HoldReason, HoldSpec, HoldTarget, Lift, MAX_REASON_BYTES,
+    Actor, Endorsement, Hold, HoldId, HoldReason, HoldSpec, HoldTarget, Lift, MAX_REASON_BYTES,
     MAX_TARGETS_PER_HOLD,
 };
 pub use receipt::{HOLD_RECEIPT_SCHEMA, HoldReceipt, HoldReceiptKind};

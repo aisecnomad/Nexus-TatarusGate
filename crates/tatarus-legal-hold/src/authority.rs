@@ -1,80 +1,83 @@
-//! The authorisation port.
-//!
-//! The specification does not say which role may place or lift a legal hold
-//! (open question OBS-Q16), so this crate does not decide. The embedding
-//! service implements [`HoldAuthority`] against its own role model and the
-//! register consults it before every placement and lifting. The actor is
-//! recorded in the receipt either way, so whoever is later given the role,
-//! the ledger shows who acted.
+//! Eligibility of a tenant compliance reviewer. The register independently
+//! enforces the number of reviewers, their distinctness and the approval age.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use tatarus_core::{Namespace, PersonId, UnixMillis};
 
 use crate::hold::{Actor, Hold, HoldSpec};
 
-/// Decides whether an actor may place or lift a hold.
-///
-/// Both methods are pure: they are given everything they need and are not
-/// expected to read a clock or a store. A port that cannot decide returns
-/// `false`, which the register turns into
-/// [`LegalHoldError::NotAuthorised`](crate::LegalHoldError::NotAuthorised).
+/// Resolve an authenticated person's current compliance enrolment and
+/// permission on this exact tenant and case. Return false on uncertainty.
 pub trait HoldAuthority: Send + Sync + fmt::Debug {
-    /// Whether `actor` may place a hold with this specification.
-    fn may_place(&self, actor: &Actor, spec: &HoldSpec) -> bool;
+    /// Whether this person may place the specified hold.
+    fn may_place(
+        &self,
+        tenant: &Namespace,
+        person: &PersonId,
+        spec: &HoldSpec,
+        now: UnixMillis,
+    ) -> bool;
 
-    /// Whether `actor` may lift this hold. The hold is passed whole so a port
-    /// can, for example, let only the placer or a second person lift it.
-    fn may_lift(&self, actor: &Actor, hold: &Hold) -> bool;
+    /// Whether this person may vote to lift the specified hold.
+    fn may_lift(&self, tenant: &Namespace, person: &PersonId, hold: &Hold, now: UnixMillis)
+    -> bool;
 }
 
-/// Refuses every actor. The safe default until a deployment has answered
-/// OBS-Q16 and wired a real port.
+/// Refuses every person when authority cannot be established.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DenyAll;
 
 impl HoldAuthority for DenyAll {
-    fn may_place(&self, _actor: &Actor, _spec: &HoldSpec) -> bool {
+    fn may_place(&self, _: &Namespace, _: &PersonId, _: &HoldSpec, _: UnixMillis) -> bool {
         false
     }
-
-    fn may_lift(&self, _actor: &Actor, _hold: &Hold) -> bool {
+    fn may_lift(&self, _: &Namespace, _: &PersonId, _: &Hold, _: UnixMillis) -> bool {
         false
     }
 }
 
-/// Allows a fixed set of actors to both place and lift holds.
-///
-/// Enough for a deployment that names its legal-hold officers in
-/// configuration, and for tests. A port that distinguishes placing from
-/// lifting, or that applies a two-person rule, implements
-/// [`HoldAuthority`] itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A pinned tenant roster. Use a current directory implementation for
+/// mutable membership. A person with more than one login has one person ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorAllowList {
-    actors: BTreeSet<Actor>,
+    tenant: Namespace,
+    people: BTreeSet<PersonId>,
 }
 
 impl ActorAllowList {
-    /// Builds the list from the actors allowed.
+    /// Construct from approved enrolments. Workload identities are ineligible.
     #[must_use]
-    pub fn new(actors: impl IntoIterator<Item = Actor>) -> Self {
-        Self {
-            actors: actors.into_iter().collect(),
-        }
+    pub fn new(tenant: Namespace, actors: impl IntoIterator<Item = Actor>) -> Self {
+        let people = actors
+            .into_iter()
+            .filter_map(|actor| match actor {
+                Actor::Person(person) => Some(person),
+                Actor::Workload(_) => None,
+            })
+            .collect();
+        Self { tenant, people }
     }
 
-    /// Whether `actor` is on the list.
+    /// Whether this person belongs to this tenant's roster.
     #[must_use]
-    pub fn contains(&self, actor: &Actor) -> bool {
-        self.actors.contains(actor)
+    pub fn contains(&self, tenant: &Namespace, person: &PersonId) -> bool {
+        &self.tenant == tenant && self.people.contains(person)
     }
 }
 
 impl HoldAuthority for ActorAllowList {
-    fn may_place(&self, actor: &Actor, _spec: &HoldSpec) -> bool {
-        self.contains(actor)
+    fn may_place(
+        &self,
+        tenant: &Namespace,
+        person: &PersonId,
+        _: &HoldSpec,
+        _: UnixMillis,
+    ) -> bool {
+        self.contains(tenant, person)
     }
 
-    fn may_lift(&self, actor: &Actor, _hold: &Hold) -> bool {
-        self.contains(actor)
+    fn may_lift(&self, tenant: &Namespace, person: &PersonId, _: &Hold, _: UnixMillis) -> bool {
+        self.contains(tenant, person)
     }
 }

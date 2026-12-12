@@ -3,12 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tatarus_core::{Subject, Txn, UnixMillis};
+use std::time::Duration;
+use tatarus_core::{Namespace, Subject, Txn, UnixMillis};
 
 use crate::authority::HoldAuthority;
 use crate::error::{HoldAction, LegalHoldError};
-use crate::hold::{Actor, Hold, HoldId, HoldSpec, HoldTarget, Lift};
-use crate::receipt::{HoldReceipt, HoldReceiptKind};
+use crate::hold::{Actor, Endorsement, Hold, HoldId, HoldSpec, HoldTarget, Lift};
+use crate::receipt::HoldReceipt;
+
+const REVIEW_WINDOW: Duration = Duration::from_secs(300);
+const DENY_LIFT: LegalHoldError = LegalHoldError::NotAuthorised {
+    action: HoldAction::Lift,
+};
 
 /// How many holds a register built with [`LegalHoldRegister::new`] keeps,
 /// lifted ones included.
@@ -29,6 +35,8 @@ pub const DEFAULT_CAPACITY: usize = 65_536;
 /// consulting them cheap.
 #[derive(Debug)]
 pub struct LegalHoldRegister {
+    tenant: Namespace,
+    pending: BTreeMap<HoldId, Endorsement>,
     authority: Box<dyn HoldAuthority>,
     capacity: usize,
     next_id: u64,
@@ -40,14 +48,20 @@ pub struct LegalHoldRegister {
 impl LegalHoldRegister {
     /// An empty register of [`DEFAULT_CAPACITY`] that consults `authority`.
     #[must_use]
-    pub fn new(authority: Box<dyn HoldAuthority>) -> Self {
-        Self::with_capacity(authority, DEFAULT_CAPACITY)
+    pub fn new(tenant: Namespace, authority: Box<dyn HoldAuthority>) -> Self {
+        Self::with_capacity(tenant, authority, DEFAULT_CAPACITY)
     }
 
     /// An empty register that refuses to hold more than `capacity` holds.
     #[must_use]
-    pub fn with_capacity(authority: Box<dyn HoldAuthority>, capacity: usize) -> Self {
+    pub fn with_capacity(
+        tenant: Namespace,
+        authority: Box<dyn HoldAuthority>,
+        capacity: usize,
+    ) -> Self {
         Self {
+            tenant,
+            pending: BTreeMap::new(),
             authority,
             capacity,
             next_id: 1,
@@ -74,7 +88,12 @@ impl LegalHoldRegister {
         actor: &Actor,
         now: UnixMillis,
     ) -> Result<(HoldId, HoldReceipt), LegalHoldError> {
-        if !self.authority.may_place(actor, &spec) {
+        let Actor::Person(person) = actor else {
+            return Err(LegalHoldError::NotAuthorised {
+                action: HoldAction::Place,
+            });
+        };
+        if now <= UnixMillis::EPOCH || !self.authority.may_place(&self.tenant, person, &spec, now) {
             return Err(LegalHoldError::NotAuthorised {
                 action: HoldAction::Place,
             });
@@ -86,14 +105,7 @@ impl LegalHoldRegister {
         }
         let hold_id = HoldId::from_u64(self.next_id);
         let (names, reason) = spec.into_parts();
-        let receipt = HoldReceipt::new(
-            HoldReceiptKind::Placed,
-            hold_id,
-            &names,
-            actor,
-            now,
-            &reason,
-        )?;
+        let receipt = HoldReceipt::new(&self.tenant, hold_id, &names, actor, now, &reason, None)?;
 
         for target in &names {
             match target {
@@ -116,7 +128,63 @@ impl LegalHoldRegister {
         Ok((hold_id, receipt))
     }
 
-    /// Lifts a hold and returns the receipt of lifting it.
+    fn check_review(
+        &self,
+        id: HoldId,
+        actor: &Actor,
+        now: UnixMillis,
+    ) -> Result<(), LegalHoldError> {
+        let hold = self.holds.get(&id).ok_or(LegalHoldError::Unknown(id))?;
+        if !hold.is_active() {
+            return Err(LegalHoldError::AlreadyLifted(id));
+        }
+        let Actor::Person(person) = actor else {
+            return Err(DENY_LIFT);
+        };
+        if now < hold.placed_at() || !self.authority.may_lift(&self.tenant, person, hold, now) {
+            return Err(DENY_LIFT);
+        }
+        Ok(())
+    }
+
+    /// Record a first vote from an authenticated reviewer. This does not
+    /// change retention. Retrying the same vote cannot extend its lifetime.
+    /// Discard pending votes on restart or replacement of the roster.
+    ///
+    /// # Errors
+    /// Rejects missing, inactive or unauthorized cases. A different reviewer
+    /// cannot overwrite a live vote and must use [Self::lift] to confirm it.
+    pub fn endorse_lift(
+        &mut self,
+        id: HoldId,
+        actor: &Actor,
+        now: UnixMillis,
+    ) -> Result<(), LegalHoldError> {
+        self.check_review(id, actor, now)?;
+        if let Some(first) = self.pending.get(&id) {
+            if now < first.at {
+                return Err(DENY_LIFT);
+            }
+            if now.since(first.at) < REVIEW_WINDOW {
+                return if &first.by == actor {
+                    Ok(())
+                } else {
+                    Err(DENY_LIFT)
+                };
+            }
+        }
+        self.pending.insert(
+            id,
+            Endorsement {
+                by: actor.clone(),
+                at: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// A second, distinct tenant reviewer confirms the outstanding vote.
+    /// Recheck both people before removing any subject or tree index.
     ///
     /// Lifting deletes nothing. The records the hold protected become
     /// eligible again, and the next retention sweep deletes those past their
@@ -133,27 +201,27 @@ impl LegalHoldRegister {
         actor: &Actor,
         now: UnixMillis,
     ) -> Result<HoldReceipt, LegalHoldError> {
+        self.check_review(hold_id, actor, now)?;
         let hold = self
             .holds
             .get(&hold_id)
             .ok_or(LegalHoldError::Unknown(hold_id))?;
-        if !hold.is_active() {
-            return Err(LegalHoldError::AlreadyLifted(hold_id));
+        let first = self.pending.get(&hold_id).ok_or(DENY_LIFT)?;
+        if &first.by == actor || now < first.at || now.since(first.at) >= REVIEW_WINDOW {
+            return Err(DENY_LIFT);
         }
-        if !self.authority.may_lift(actor, hold) {
-            return Err(LegalHoldError::NotAuthorised {
-                action: HoldAction::Lift,
-            });
-        }
+        self.check_review(hold_id, &first.by, now)?;
         let receipt = HoldReceipt::new(
-            HoldReceiptKind::Lifted,
+            &self.tenant,
             hold_id,
             hold.names(),
             actor,
             now,
             hold.reason(),
+            Some(first),
         )?;
 
+        let endorsement = self.pending.remove(&hold_id).ok_or(DENY_LIFT)?;
         for target in hold.names() {
             match target {
                 HoldTarget::Subject(subject) => {
@@ -166,6 +234,7 @@ impl LegalHoldRegister {
         }
         if let Some(hold) = self.holds.get_mut(&hold_id) {
             hold.set_lifted(Lift {
+                endorsement,
                 by: actor.clone(),
                 at: now,
             });

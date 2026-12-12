@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 387 of 3,889 requirements have an entry (343 of 2,757 security-critical): 8 full and 379 partial, over 797 named tests.
+Branch `main`. 387 of 3,889 requirements have an entry (343 of 2,757 security-critical): 8 full and 379 partial, over 800 named tests.
 
 ## By section
 
@@ -4077,20 +4077,23 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `LegalHoldRegister::place` records a hold naming one subject and one delegation tree. A `retention_filter` run on the injected clock 401 days after the records were written marks every record of that subject and that tree `Keep(Held(hold_id))` while three records of the same age for other subjects and trees are `Delete`; a second sweep changes nothing. Lifting the hold deletes nothing by itself; the next sweep deletes the three held records. Request logs expire after 30 days and receipts, approvals and assertions after 400 on the default policy. `is_held` and `is_tree_held` answer the memory guard's erasure path while a hold is active and stop answering once it is lifted.
+**Shows.** `LegalHoldRegister::place` records a hold naming one subject and one delegation tree. A `retention_filter` run on the injected clock 401 days after the records were written marks every record of that subject and that tree `Keep(Held(hold_id))` while three records of the same age for other subjects and trees are `Delete`; a second sweep changes nothing. One tenant compliance reviewer places the hold. Two distinct reviewers must authorize release for the same active case within five minutes. A stale vote, a revoked reviewer, a workload or a single person cannot release it. Lifting the hold deletes nothing by itself; the next sweep deletes the three held records. Request logs expire after 30 days and receipts, approvals and assertions after 400 on the default policy. `is_held` and `is_tree_held` answer the memory guard's erasure path while a hold is active and stop answering once it is lifted.
 
-**Does not show.** The sweep is a pure function over records the embedding service supplies; wiring it into the audit ledger's and the Token Service's retention jobs, and into the memory guard's erasure orchestrator, is not done here. Which role may place or lift a hold is open (`OBS-Q16`) and left to the `HoldAuthority` port.
+**Does not show.** The sweep is a pure function over records the embedding service supplies; wiring it into the audit ledger's and the Token Service's retention jobs, and into the memory guard's erasure orchestrator, is not done here. The embedding service must authenticate the reviewer and supply the live directory.
 
 Tests:
 - `tatarus-legal-hold::legal_hold::obs_110_hold_suspends_deletion_for_named_subject_and_tree_until_lifted`
 - `tatarus-legal-hold::legal_hold::request_logs_expire_after_thirty_days_and_receipts_after_four_hundred`
 - `tatarus-legal-hold::legal_hold::the_memory_guard_erasure_path_sees_holds_come_and_go`
+- `tatarus-legal-hold::legal_hold::a_placement_never_authorizes_a_lone_release`
+- `tatarus-legal-hold::legal_hold::the_register_enforces_tenant_person_case_and_freshness`
+- `tatarus-legal-hold::legal_hold::both_people_must_still_be_eligible_when_the_second_vote_arrives`
 
 ### OBS-111: Placing or lifting a legal hold is receipted
 
 Partial; security-critical; components at level library.
 
-**Shows.** Placing a hold returns a `HoldReceipt` of kind `Placed` and lifting it one of kind `Lifted`; the two carry distinct digests, each digest is the SHA-256 of the receipt's RFC 8785 canonical bytes, and the bytes name the schema, the kind, the actor and the RFC 3339 time. The same hold placed in two registers, with its targets given in either order, yields identical bytes.
+**Shows.** Placing a hold returns a `HoldReceipt` of kind `Placed` and lifting it one of kind `Lifted`; the two carry distinct digests, each digest is the SHA-256 of the receipt's RFC 8785 canonical bytes, and the v2 bytes bind the tenant, action, actor and time, including the independent first reviewer and endorsement time for a lift. The same hold placed in two registers for the same tenant, with its targets given in either order, yields identical bytes.
 
 **Does not show.** Appending the receipt to the audit ledger's receipt chain as an administrative action is documented and not wired; no ledger receipt is written by this crate.
 
