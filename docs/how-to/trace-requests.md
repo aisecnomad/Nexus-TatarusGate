@@ -60,12 +60,14 @@ prove that SPIFFE ID is sent nothing.
 queue is full, drops it and counts it. `sink.stats()` gives the counts of spans queued, dropped
 (refused by a full queue, or after the task stopped), exported, rejected by the collector,
 failed, and abandoned (queued and given up on when the task stopped). Every queued span ends in
-one of the last four, so once the task has ended `queued` is their sum. Watch `dropped`,
+one of the last four. Once the task and concurrent calls to `record` finish,
+`queued` is their sum. Watch `dropped`,
 `failed` and `abandoned`: spans are best effort and are not sent again.
 
 The task stops when its shutdown signal completes or when every sink is dropped. From that
-moment the batch in flight and what is still queued share one export deadline, and what is not
-sent by then is abandoned. A task that is dropped instead, for instance by a timeout around
+moment the batch in flight and what is still queued share one export deadline.
+An attempt that times out counts as failed. Spans still waiting for an attempt at
+the deadline count as abandoned. A task dropped early, for instance by a timeout around
 `run`, counts what it held as abandoned; a batch that was in flight may still have reached the
 collector. An HTTP 200 with an unreadable body contributes zero reported rejections, so
 `exported` alone cannot establish durable receipt. Check the collector too.

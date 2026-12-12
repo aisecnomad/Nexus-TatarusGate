@@ -6110,7 +6110,8 @@ evidence:
     is removed denies the next call although an earlier answer is cached, a store that is stopped refuses
     a call to a tool that is not read-only with 503, and a store that does not answer is a timeout at
     the deadline. An answer under another model, an answer that is not two booleans, a question the
-    store calls invalid and a status other than 200 are refused and are not covered by a cached answer.
+    store calls invalid and a non-200 status other than 429 or a 5xx are refused without cache fallback.
+    A 429 or 5xx indicates unavailability and can allow a valid cached answer for a read-only call.
     A server with another SPIFFE ID, or with a certificate from another authority, is sent nothing.
     The server in these tests is a scripted one that answers in the shape OpenFGA 1.23.0 answers in
     and, like the TLS listener of OpenFGA, speaks HTTP/1.1 without ALPN; one test repeats the main

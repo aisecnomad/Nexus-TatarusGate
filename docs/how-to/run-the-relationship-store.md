@@ -117,6 +117,10 @@ larger model is refused at start.
 
 ## Start OpenFGA
 
+Provision the PostgreSQL database and migrate its schema with the matching
+OpenFGA release before starting the server. The live tests use the in-memory
+datastore and do not verify this PostgreSQL deployment.
+
 The adapter speaks mutual TLS and sends a request only to a server that
 proves the SPIFFE ID you configure. OpenFGA can present a workload
 certificate on its HTTP listener:

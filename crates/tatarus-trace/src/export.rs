@@ -21,8 +21,8 @@
 //!
 //! The task stops when its shutdown signal completes or when every sink is
 //! dropped. From that moment, what is still queued, and the batch in
-//! flight, share one export deadline; what is not sent by then is counted
-//! as abandoned. A task that is dropped instead of being let to finish
+//! flight, share one export deadline. An attempt that times out fails.
+//! Spans still awaiting an attempt are abandoned. A task that is dropped
 //! counts what it held as abandoned too.
 //!
 //! A trace is not evidence. What a call was and what was decided is in the
@@ -63,9 +63,8 @@ pub struct ExporterConfig {
     /// How many spans go in one request: 1 to [`MAX_BATCH_SPANS`].
     pub batch_spans: usize,
     /// How long the task waits for a batch to fill once it has taken the
-    /// batch's first span: 10 ms to 60 s. The task takes no span while an
-    /// export is in flight, so a span can wait up to an export deadline
-    /// more than this.
+    /// batch's first span: 10 ms to 60 s. Time spent in the queue behind
+    /// earlier batches is additional.
     pub batch_interval: Duration,
     /// How long one export may take: 100 ms to 30 s.
     pub export_deadline: Duration,
@@ -121,9 +120,9 @@ struct Counters {
 /// What became of the spans handed to a [`SpanSink`], since it was made.
 ///
 /// Every queued span ends in exactly one of `exported`, `rejected`, `failed`
-/// and `abandoned`, so once the task has ended, `queued` is their sum. The
-/// counts are read one at a time: while spans are recorded and sent, a
-/// snapshot can be off by the spans in motion.
+/// and `abandoned`, so once the task and concurrent calls to `record` have
+/// returned, `queued` is their sum. The counts are read one at a time,
+/// so a snapshot can be off by the spans in motion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExportStats {
     /// Spans that were put in the queue.
@@ -260,8 +259,8 @@ pub fn exporter(
 impl ExportTask {
     /// Sends batches until `shutdown` completes or every [`SpanSink`] is
     /// dropped. From that moment, the batch in flight and what is still
-    /// queued share one export deadline; the task then returns, and what it
-    /// could not send by then is counted as abandoned.
+    /// queued share one export deadline. Unattempted spans remaining when
+    /// the task returns count as abandoned.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         tokio::pin!(shutdown);
         let give_up = loop {
@@ -327,41 +326,44 @@ impl ExportTask {
     }
 
     /// Sends the batch being filled and every queued batch, all inside one
-    /// absolute deadline, and counts what is left at it as abandoned.
+    /// absolute deadline. Drop accounts for anything left at the deadline.
     async fn drain(&mut self, give_up: Instant) {
         self.queue.close();
         loop {
             while self.batch.len() < self.batch_spans {
-                let Some(span) = self.queue.recv().await else {
+                // A producer may hold a slot when the queue closes. Flush
+                // ready spans first and bound the wait for publication too.
+                if !self.batch.is_empty() && self.queue.is_empty() {
+                    break;
+                }
+                let Ok(Some(span)) = tokio::time::timeout_at(give_up, self.queue.recv()).await
+                else {
                     break;
                 };
                 self.batch.push(span);
             }
-            if self.batch.is_empty() {
+            if self.batch.is_empty() || Instant::now() >= give_up {
                 return;
             }
-            if Instant::now() >= give_up {
-                self.writer.abandon(self.batch.len());
-            } else {
-                self.writer.export(&self.batch, give_up).await;
-            }
+            self.writer.export(&self.batch, give_up).await;
             self.batch.clear();
         }
     }
 }
 
 impl Drop for ExportTask {
-    /// A task that is dropped before it finished, such as one cut off by a
-    /// timeout around [`ExportTask::run`], did not settle the spans it held
-    /// or the spans still queued: they are counted as abandoned. A task
-    /// that finished holds none.
+    /// Account for any spans still held when the shutdown deadline expires
+    /// or when a caller drops [`ExportTask::run`] early.
     fn drop(&mut self) {
         self.queue.close();
-        let mut held = self.batch.len();
-        while self.queue.try_recv().is_ok() {
-            held = held.saturating_add(1);
-        }
-        self.writer.abandon(held);
+        // Only try_send writes here. Each slot acquired before close will
+        // publish a span, even if it is still invisible to try_recv.
+        let occupied = self
+            .queue
+            .max_capacity()
+            .saturating_sub(self.queue.capacity());
+        self.writer
+            .abandon(self.batch.len().saturating_add(occupied));
     }
 }
 
@@ -417,5 +419,76 @@ impl BatchWriter {
                 .await
                 .map_or(0, |body| rejected_spans(&body)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SpanContext, SpanKind, SpanName};
+    use tatarus_core::{Clock, SpiffeId, SystemClock, TrustDomain};
+    use tatarus_devpki::DevCa;
+    use tatarus_net::{IdentitySource, WorkloadIdentity};
+
+    fn pair() -> (SpanSink, ExportTask) {
+        let ca = DevCa::generate(&TrustDomain::parse("dev.example").unwrap()).unwrap();
+        let id = SpiffeId::parse("spiffe://dev.example/ns/test/sa/trace").unwrap();
+        let cert = ca
+            .issue_workload(&id, None, Duration::from_secs(3600), SystemClock.now())
+            .unwrap();
+        let identity = WorkloadIdentity::from_pem(
+            cert.cert_chain_pem().as_bytes(),
+            cert.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let client = Client::new(IdentitySource::fixed(identity, Arc::new(SystemClock)));
+        let collector = Destination {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 4318)).into(),
+            expected: ExpectedServer::Exact(id),
+        };
+        let mut config = ExporterConfig::new(collector, ServiceName::parse("gateway").unwrap());
+        config.export_deadline = Duration::from_millis(100);
+        exporter(config, client).unwrap()
+    }
+
+    // Complete a successful record paused between try_send acquiring a slot
+    // and publishing its span. No network activity is needed for either test.
+    fn finish_record(sink: &SpanSink, permit: mpsc::Permit<'_, Span>) {
+        let now = SystemClock.now();
+        permit.send(Span::new(
+            SpanContext::accept(&[], &[]).unwrap().0,
+            SpanName::EngineDecision,
+            SpanKind::Internal,
+            now,
+            now,
+        ));
+        sink.counters.queued.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            sink.stats(),
+            ExportStats {
+                queued: 1,
+                abandoned: 1,
+                ..ExportStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn dropping_the_task_accounts_for_a_record_that_has_reserved_its_slot() {
+        let (sink, task) = pair();
+        let permit = sink.queue.try_reserve().unwrap();
+        drop(task);
+        finish_record(&sink, permit);
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_record_cannot_hold_shutdown_past_its_deadline() {
+        let (sink, task) = pair();
+        let permit = sink.queue.try_reserve().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task.run(std::future::ready(())))
+            .await
+            .expect("shutdown waited for the producer beyond the export deadline");
+        finish_record(&sink, permit);
     }
 }
