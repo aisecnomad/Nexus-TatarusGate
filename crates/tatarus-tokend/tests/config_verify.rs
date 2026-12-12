@@ -871,3 +871,36 @@ fn a_restart_cannot_change_revocation_streams_to_forget_the_prior_head() {
     assert_eq!(before, state_files(&deployment));
     assert!(original.verify().is_ok());
 }
+
+#[test]
+fn rejected_upgrade_does_not_pin_a_new_revocation_stream() {
+    let deployment = Deployment::new();
+    // The previous release retained a catalog but no revocation stream.
+    let state = deployment.path("state/token-service-versions.json");
+    tatarus_trust::VersionGuard::open(&state)
+        .unwrap()
+        .accept("entry-catalog", DOMAIN, 5, &sha256(b"prior catalog"))
+        .unwrap();
+    let before = state_files(&deployment);
+    let mut stale = deployment.config();
+    stale["revocation"]["cluster"] = json!("wrong-cluster");
+    let candidate = deployment.load(&stale).unwrap();
+    assert!(candidate.check().is_err());
+    assert!(refused(candidate.verify()).contains("entry catalog"));
+    assert!(
+        state_files(&deployment) == before,
+        "failed upgrade changed durable state"
+    );
+
+    deployment.write_catalog(6, 2);
+    deployment.write_node_key(&SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    assert!(candidate.verify().is_err());
+    assert!(
+        state_files(&deployment) == before,
+        "invalid node key changed durable state"
+    );
+    deployment.write_node_key(&deployment.node_key);
+    let corrected = deployment.load(&deployment.config()).unwrap();
+    corrected.check().unwrap();
+    corrected.verify().unwrap();
+}

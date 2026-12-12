@@ -66,7 +66,7 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 /// The largest key file: a PKCS#8 Ed25519 key is under 100 bytes, a raw public key is 32.
 const MAX_KEY_FILE_BYTES: u64 = 4096;
-/// Where the highest accepted catalog version is kept, under `state_dir`.
+/// The catalog and revocation stream checkpoints under `state_dir`.
 const VERSION_STATE: &str = "token-service-versions.json";
 const CATALOG_KIND: &str = "entry-catalog";
 const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
@@ -526,6 +526,23 @@ impl Config {
         Ok((roots, catalog))
     }
 
+    fn check_versions(&self, roots: &TrustRoots, catalog: &SignedEntryCatalog) -> Result<()> {
+        let observed = VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
+            .context("read the durable version state")?;
+        Replica::check_stream(&self.revocation.cluster, &observed)?;
+        observed
+            .would_accept(
+                CATALOG_KIND,
+                roots.trust_domain().as_str(),
+                catalog.version(),
+                catalog.digest(),
+            )
+            .context(
+                "the entry catalog is older than one this node accepted, or conflicts with it",
+            )?;
+        Ok(())
+    }
+
     /// Everything `serve` checks before it opens a socket, with nothing recorded and nothing
     /// locked: what `check-config` runs.
     ///
@@ -540,24 +557,12 @@ impl Config {
     pub fn check(&self) -> Result<Checked> {
         let now = SystemClock.now();
         let (roots, catalog) = self.signed_inputs(now)?;
-        let observed = VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
-            .context("read the durable version state")?;
-        Replica::check_stream(&self.revocation.cluster, &observed)?;
+        self.check_versions(&roots, &catalog)?;
         Replica::new(
             &self.revocation.cluster,
             read_public_key(&self.revocation.entry_key)?,
             read_public_key(&self.revocation.freshness_key)?,
         )?;
-        observed
-            .would_accept(
-                CATALOG_KIND,
-                roots.trust_domain().as_str(),
-                catalog.version(),
-                catalog.digest(),
-            )
-            .context(
-                "the entry catalog is older than one this node accepted, or conflicts with it",
-            )?;
         SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
         let node = self.node_signer(&roots, now)?;
         Ok(Checked {
@@ -579,6 +584,11 @@ impl Config {
         let (roots, catalog) = self.signed_inputs(now)?;
         let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
             .context("open the durable version state")?;
+        // Check both records under the guard's lock before either can advance.
+        // An older deployment may have a catalog but no stream binding yet.
+        self.check_versions(&roots, &catalog)?;
+        let keys = SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
+        let node = self.node_signer(&roots, now)?;
         let versions = Arc::new(versions);
         let replica = Replica::retained(
             &self.revocation.cluster,
@@ -597,8 +607,6 @@ impl Config {
             .context(
                 "the entry catalog is older than one this node accepted, or conflicts with it",
             )?;
-        let keys = SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
-        let node = self.node_signer(&roots, now)?;
         Ok(Verified {
             roots: Arc::new(roots),
             catalog,
