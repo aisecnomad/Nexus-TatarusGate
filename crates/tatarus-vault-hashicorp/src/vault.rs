@@ -46,10 +46,13 @@
 //! unless a new token is answered with something else than a `403` or an
 //! outage: a login that has not ended by the read's deadline, and a read
 //! with the new token that Vault did not answer, leave it standing. After a
-//! refused login, a login that has not ended by the read's deadline is not
-//! found too. Neither is an outage, which a model route's lease would cover
+//! refused login, a read that has no usable token is not found until a
+//! login succeeds: a login that has not ended by the read's deadline, or
+//! that met an outage, leaves the refusal standing, whichever reference the
+//! read is for and whether a read or the replacement of the token met the
+//! refusal. Neither is an outage, which a model route's lease would cover
 //! (`tatarus-vault`): access that Vault withdrew is not served from a lease
-//! while a slow login goes on.
+//! while a slow login goes on or while Vault cannot be reached.
 //!
 //! # What is released
 //!
@@ -75,11 +78,11 @@
 //! | What happened | Error |
 //! | --- | --- |
 //! | A reference that is not configured, or not a HashiCorp Vault one | `SecretNotFound`, without a request |
-//! | `404`; another `4xx` except `403`, `412` and `429`; a `403` that a new token is not answered otherwise for (see above); a login Vault refused, and one after it that has not ended by the deadline | `SecretNotFound` |
+//! | `404`; another `4xx` except `403`, `412` and `429`; a `403` that a new token is not answered otherwise for (see above); no usable token after a login Vault refused, until a login succeeds (see above) | `SecretNotFound` |
 //! | A reply without a lease, from another type of engine, or with a Vault or wrapping token in it; a mount of another type | `NonCompliantCredential(ForbiddenCredentialKind)` |
 //! | A credential whose lifetime has elapsed by handoff | `NonCompliantCredential(AlreadyExpired)` |
 //! | Any other `200` that is not a leased string in `data`, a `2xx` that is not `200`, more than 64 KiB, bytes that are not HTTP | `NonCompliantCredential(InvalidSecretValue)` |
-//! | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made | `Unavailable` |
+//! | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made unless a refusal stands | `Unavailable` |
 //! | The deadline, except as above | `Timeout` |
 
 use std::collections::BTreeMap;
@@ -690,6 +693,10 @@ struct Worker {
     pending: Option<Pending>,
     /// When the last login failed, and how. Cleared by one that succeeds.
     failed: Option<(Instant, LoginFailure)>,
+    /// Whether Vault refused a login and none has succeeded since. A later
+    /// login that met an outage does not clear it: Vault has not admitted
+    /// the workload again.
+    refused: bool,
     /// When a `403` on each path last started a login.
     forced: BTreeMap<String, Instant>,
 }
@@ -732,6 +739,7 @@ impl Worker {
             generation: 0,
             pending: None,
             failed: None,
+            refused: false,
             forced: BTreeMap::new(),
         }
     }
@@ -791,6 +799,7 @@ impl Worker {
                     self.session = Some(session);
                     self.generation = self.generation.wrapping_add(1);
                     self.failed = None;
+                    self.refused = false;
                     return;
                 }
                 None => LoginFailure::Refused,
@@ -801,9 +810,13 @@ impl Worker {
         match failure {
             // Vault no longer admits the workload: what the token in hand
             // would read, it should no longer get.
-            LoginFailure::Refused => self.session = None,
+            LoginFailure::Refused => {
+                self.session = None;
+                self.refused = true;
+            }
             // The token in hand stays in use while it is usable, and the
-            // next replacement is a few seconds away.
+            // next replacement is a few seconds away. A refusal before it
+            // stands: an outage is not Vault admitting the workload again.
             LoginFailure::Unavailable => {
                 if let Some(session) = self.session.as_mut() {
                     session.refresh_at = now.checked_add(REFRESH_RETRY);
@@ -845,6 +858,20 @@ impl Worker {
             .map(|(_, failure)| failure)
     }
 
+    /// What a read that has no usable token answers, after a login that
+    /// failed with `failure`: not found while a refusal stands, whatever a
+    /// login met after it. A refusal is not an outage that a model route's
+    /// lease may cover.
+    const fn without_token(&self, failure: Option<LoginFailure>) -> VaultError {
+        if self.refused {
+            return VaultError::SecretNotFound;
+        }
+        match failure {
+            Some(failure) => failure.for_read(),
+            None => VaultError::Unavailable,
+        }
+    }
+
     /// Logs in for [`HashiCorpVault::probe`], inside `deadline`, whatever
     /// the last login did, or waits for the login under way.
     async fn probe(&mut self, deadline: Instant) -> Result<(), VaultError> {
@@ -866,14 +893,14 @@ impl Worker {
         }
         if self.pending.is_none() {
             if let Some(failure) = self.recent_failure(now) {
-                return Err(failure.for_read());
+                return Err(self.without_token(Some(failure)));
             }
             self.start_login(now.checked_add(LOGIN_TIMEOUT).unwrap_or(now));
         }
-        if matches!(self.failed, Some((_, LoginFailure::Refused))) {
-            // Vault's last answer to a login was a refusal. A login that has
-            // not ended when the read is to be answered does not change it,
-            // and is not an outage.
+        if self.refused {
+            // Vault refused a login, and has not admitted the workload since.
+            // A login that has not ended when the read is to be answered does
+            // not change it, and is not an outage.
             self.await_login(answer_by(deadline))
                 .await
                 .map_err(|_timeout| VaultError::SecretNotFound)?;
@@ -883,9 +910,7 @@ impl Worker {
         if self.usable(Instant::now()) {
             return Ok(());
         }
-        Err(self
-            .failed
-            .map_or(VaultError::Unavailable, |(_, failure)| failure.for_read()))
+        Err(self.without_token(self.failed.map(|(_, failure)| failure)))
     }
 
     async fn read(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, VaultError> {

@@ -9,7 +9,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{FakeVault, Script, Stored, T0, TENANT, World, billing, reference, spec};
+use common::{
+    FakeVault, GLOBEX_PATH, Script, Stored, T0, TENANT, World, billing, globex, globex_reference,
+    reference, spec,
+};
 use tatarus_core::UnixMillis;
 use tatarus_vault::conformance::{self, ConformanceBackend, DEADLINE, Planted};
 use tatarus_vault::{ExternalVaultKind, VaultSecretRef};
@@ -31,7 +34,8 @@ fn named(reference: &str) -> VaultSecretRef {
 }
 
 /// The adapter and the stand-in, which holds the billing credential: a
-/// password from the database engine under a lease of four minutes.
+/// password from the database engine under a lease of four minutes, and a
+/// second tenant's from another role.
 struct Scripted {
     adapter: HashiCorpVault,
     vault: FakeVault,
@@ -55,6 +59,7 @@ impl Scripted {
             },
         );
         vault.store(REPORTS, Stored::Leased { lease_seconds: 240 });
+        vault.store(GLOBEX_PATH, Stored::Leased { lease_seconds: 240 });
         // The passthrough mount is configured as the database engine's, as a
         // mistake would.
         let mut adapter = world.vault_at(
@@ -64,6 +69,7 @@ impl Scripted {
                 spec("finance/passthrough", PASSTHROUGH),
                 spec("finance/missing", NO_ROLE),
                 spec("finance/reports", REPORTS),
+                globex(),
             ],
         );
         adapter.probe(Duration::from_secs(5)).unwrap();
@@ -106,6 +112,15 @@ impl ConformanceBackend for Scripted {
         )
     }
 
+    fn second_tenant(&mut self) -> Planted {
+        Planted {
+            reference: globex_reference(),
+            header_name: "x-api-key".to_owned(),
+            header_prefix: String::new(),
+            life: Duration::from_secs(240),
+        }
+    }
+
     fn long_lived(&mut self) -> VaultSecretRef {
         named("finance/passthrough")
     }
@@ -130,7 +145,8 @@ impl ConformanceBackend for Scripted {
     }
 
     /// Every read waits half a minute. A question about a mount is still
-    /// answered, but none is asked: the token in hand knows the mount.
+    /// answered: the token the withdrawal's login brought asks one about the
+    /// billing credential's path before its first read of it.
     fn silence(&mut self) {
         self.vault.hold(Script::Silence(Duration::from_secs(30)));
     }
@@ -157,13 +173,14 @@ fn conforms(openbao: bool) {
             }
             Err(failure) => panic!("{failure}"),
         };
-        assert_eq!(report.releases, 13);
+        assert_eq!(report.releases, 16);
         assert!(report.value_confirmed);
-        // Three credentials were issued, one for each release that got one
+        // Four credentials were issued, one for each release that got one
         // from the vault: the long-lived value was refused from what is
-        // mounted at its path and never read, and the silent vault issued
-        // nothing for the reads it held.
-        assert_eq!(backend.vault.issued().len(), 3);
+        // mounted at its path and never read, a reference of one tenant
+        // asked for under another was not configured and never read, and
+        // the silent vault issued nothing for the reads it held.
+        assert_eq!(backend.vault.issued().len(), 4);
         let passthrough = format!("/v1/{PASSTHROUGH}");
         assert!(
             backend

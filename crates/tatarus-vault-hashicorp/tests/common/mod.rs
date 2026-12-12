@@ -81,6 +81,27 @@ pub(crate) fn billing() -> SecretSpec {
     }
 }
 
+/// A second tenant, with a credential of its own.
+pub(crate) const GLOBEX: &str = "globex";
+pub(crate) const GLOBEX_REFERENCE: &str = "payroll/api-key";
+pub(crate) const GLOBEX_PATH: &str = "database/creds/globex";
+
+/// The second tenant's credential: a leased password from another role of
+/// the database engine, at another path and under another reference.
+pub(crate) fn globex() -> SecretSpec {
+    SecretSpec {
+        tenant_id: GLOBEX.to_owned(),
+        reference: GLOBEX_REFERENCE.to_owned(),
+        vault_path: GLOBEX_PATH.to_owned(),
+        ..billing()
+    }
+}
+
+/// The reference a route of the second tenant names for its credential.
+pub(crate) fn globex_reference() -> VaultSecretRef {
+    VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, GLOBEX, GLOBEX_REFERENCE).unwrap()
+}
+
 /// A secret at `vault_path`, named by `reference`.
 pub(crate) fn spec(reference: &str, vault_path: &str) -> SecretSpec {
     SecretSpec {

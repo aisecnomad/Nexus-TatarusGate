@@ -36,7 +36,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{World, billing, gateway, reference, spec, spiffe, vault_id};
+use common::{
+    World, billing, gateway, globex, globex_reference, reference, spec, spiffe, vault_id,
+};
 use tatarus_core::{BackendName, Clock, ManualClock, SpiffeId, Subject, SystemClock, UnixMillis};
 use tatarus_net::{Address, Destination, ExpectedServer};
 use tatarus_vault::conformance::{self, ConformanceBackend, Planted};
@@ -199,6 +201,7 @@ impl LiveVault {
              path \"secret/data/finance/*\" { capabilities = [\"read\"] }\n\
              path \"transit/keys/finance\" { capabilities = [\"read\"] }\n\
              path \"database/creds/billing\" { capabilities = [\"read\"] }\n\
+             path \"database/creds/globex\" { capabilities = [\"read\"] }\n\
              path \"database/creds/nothing\" { capabilities = [\"read\"] }\n",
         );
         if reports {
@@ -284,8 +287,9 @@ impl LiveVault {
         self.cli(&["secrets", "enable", "database"]);
     }
 
-    /// Vault's database engine on the PostgreSQL at `url`, with two roles
-    /// whose credentials live four minutes: billing and reports.
+    /// Vault's database engine on the PostgreSQL at `url`, with three roles
+    /// whose credentials live four minutes: billing and reports, and globex
+    /// for a second tenant.
     fn configure_database(&self, url: &str) {
         // The URL holds the administrator's password: on standard input,
         // and not on the command line.
@@ -295,12 +299,12 @@ impl LiveVault {
                 "database/config/billing",
                 "plugin_name=postgresql-database-plugin",
                 "connection_url=-",
-                "allowed_roles=billing,reports",
+                "allowed_roles=billing,reports,globex",
                 "verify_connection=true",
             ],
             Some(url),
         );
-        for role in ["billing", "reports"] {
+        for role in ["billing", "reports", "globex"] {
             self.cli(&[
                 "write",
                 &format!("database/roles/{role}"),
@@ -460,7 +464,8 @@ fn live_a_passthrough_lease_is_what_it_looks_like() {
     let read = vault.cli(&["read", "-format=json", "lkv/finance/api"]);
     let read: serde_json::Value = serde_json::from_str(&read).unwrap();
     let lease_id = read["lease_id"].as_str().unwrap().to_owned();
-    assert!(lease_id.starts_with("lkv/finance/api/"), "{read}");
+    // The reply holds the stored value: only the lease is printed.
+    assert!(lease_id.starts_with("lkv/finance/api/"), "{lease_id}");
     assert_eq!(read["lease_duration"], 120);
     vault.cli(&["lease", "revoke", "-sync", &lease_id]);
     let again = vault.cli(&["read", "-format=json", "lkv/finance/api"]);
@@ -822,11 +827,12 @@ fn live_a_database_credential_ends_with_the_token_that_read_it() {
 }
 
 /// A real server for the broker conformance suite (`IDN-114`): the billing
-/// role of the database engine for the short-lived secret, the value of the
-/// passthrough mount for the long-lived one, a path of the database engine
-/// with no role for the missing one, the reports role for the one whose
-/// access is withdrawn from the gateway's policy, a paused process for a
-/// vault that does not answer, and a seal to stop it.
+/// role of the database engine for the short-lived secret, the globex role
+/// for the second tenant's, the value of the passthrough mount for the
+/// long-lived one, a path of the database engine with no role for the
+/// missing one, the reports role for the one whose access is withdrawn from
+/// the gateway's policy, a paused process for a vault that does not answer,
+/// and a seal to stop it.
 struct Live {
     adapter: HashiCorpVault,
     vault: LiveVault,
@@ -866,6 +872,16 @@ impl ConformanceBackend for Live {
                 .filter(|role| !self.before.contains(role))
                 .any(|role| logs_in(&self.host, &self.port, role, header_value)),
         )
+    }
+
+    /// The globex role, for the tenant globex.
+    fn second_tenant(&mut self) -> Planted {
+        Planted {
+            reference: globex_reference(),
+            header_name: "x-api-key".to_owned(),
+            header_prefix: String::new(),
+            life: Duration::from_secs(240),
+        }
     }
 
     fn long_lived(&mut self) -> tatarus_vault::VaultSecretRef {
@@ -925,6 +941,7 @@ fn live_the_broker_conformance_suite_passes() {
     let mut secrets = stored();
     secrets.push(billing());
     secrets.push(spec("finance/reports", "database/creds/reports"));
+    secrets.push(globex());
     let mut adapter = vault.adapter(&world, &gateway(), secrets, manual());
     adapter.probe(Duration::from_secs(5)).unwrap();
     let (_, host, port) = postgres();
@@ -941,7 +958,7 @@ fn live_the_broker_conformance_suite_passes() {
         "conformance: {} releases, slowest {:?}",
         report.releases, report.slowest
     );
-    assert_eq!(report.releases, 13);
+    assert_eq!(report.releases, 16);
     // The released value logged in to PostgreSQL.
     assert!(report.value_confirmed);
     // The credentials it was given are gone from PostgreSQL.

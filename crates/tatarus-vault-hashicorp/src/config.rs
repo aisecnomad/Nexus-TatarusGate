@@ -161,7 +161,9 @@ pub enum ConfigError {
     },
     /// A secret's Vault path is another tenant's: what Vault issues there
     /// would be released to both. Two references of one tenant may name
-    /// the same path.
+    /// the same path. Paths are compared as written: two paths that Vault
+    /// serves from one role, such as `aws/creds/<role>` and `aws/sts/<role>`,
+    /// are not found to be the same.
     #[error("secret {index}: its Vault path is configured for another tenant")]
     SharedPath {
         /// The position of the second one.

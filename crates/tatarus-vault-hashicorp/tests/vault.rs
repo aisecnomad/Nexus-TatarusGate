@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use common::{
-    FakeVault, MOUNTS, REFERENCE, Script, Stored, T0, TENANT, VAULT_PATH, World, billing, gateway,
-    reference, spec, spiffe,
+    FakeVault, GLOBEX, GLOBEX_PATH, GLOBEX_REFERENCE, MOUNTS, REFERENCE, Script, Stored, T0,
+    TENANT, VAULT_PATH, World, billing, gateway, globex, globex_reference, reference, spec, spiffe,
 };
 use http::Method;
 use tatarus_core::{BackendName, Subject, TrustDomain};
@@ -147,11 +147,17 @@ fn the_first_read_logs_in_when_no_probe_did() {
 fn a_reference_that_is_not_configured_is_not_asked_about() {
     let world = World::new();
     let fake = FakeVault::start(&world);
-    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    fake.store(GLOBEX_PATH, Stored::Leased { lease_seconds: 240 });
+    // Two tenants, each with a credential of its own.
+    let mut vault = world.vault_at(fake.address, vec![billing(), globex()]);
     vault.probe(PROBE).unwrap();
     for other in [
         named("billing/other"),
-        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "globex", REFERENCE).unwrap(),
+        // Each tenant's reference under the other tenant, and under a tenant
+        // that has nothing configured.
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, GLOBEX, REFERENCE).unwrap(),
+        named(GLOBEX_REFERENCE),
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "initech", REFERENCE).unwrap(),
         // The right tenant and path, in another kind of vault.
         VaultSecretRef::new(ExternalVaultKind::AwsSecretsManager, TENANT, REFERENCE).unwrap(),
         VaultSecretRef::new(ExternalVaultKind::CustomExternal, TENANT, REFERENCE).unwrap(),
@@ -164,6 +170,20 @@ fn a_reference_that_is_not_configured_is_not_asked_about() {
     }
     assert_eq!(fake.reads(), 0);
     assert_eq!(fake.mount_checks(), 0);
+
+    // Each tenant's own reference is read, from its own path.
+    settled(&mut vault).unwrap();
+    settled_ref(&mut vault, &globex_reference()).unwrap();
+    let mut reads: Vec<String> = fake
+        .secret_reads()
+        .into_iter()
+        .map(|seen| seen.path)
+        .collect();
+    reads.dedup();
+    assert_eq!(
+        reads,
+        [format!("/v1/{VAULT_PATH}"), format!("/v1/{GLOBEX_PATH}")]
+    );
 }
 
 #[test]
@@ -380,13 +400,15 @@ fn a_revoked_token_is_replaced_by_one_new_login() {
         .into_iter()
         .map(|s| s.token.unwrap())
         .collect();
-    assert_eq!(
-        tokens,
-        [
-            "hvs.CAESIstandin0000",
-            "hvs.CAESIstandin0000",
-            "hvs.CAESIstandin0002"
-        ]
+    // Tokens are compared without printing them.
+    assert!(
+        tokens
+            == [
+                "hvs.CAESIstandin0000",
+                "hvs.CAESIstandin0000",
+                "hvs.CAESIstandin0002"
+            ],
+        "the reads did not use the first token and then the new one"
     );
 }
 
@@ -484,18 +506,33 @@ fn a_refused_login_is_a_refusal_and_is_not_tried_again_at_once() {
     assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
     assert_eq!(fake.logins(), 2);
 
-    // A login that Vault could not answer is an outage, and one it
-    // answered with another refusal is not.
+    // A login that Vault could not answer leaves the refusal standing, as
+    // one it refused again does: Vault has not admitted the workload since.
+    for status in [503, 429, 403] {
+        fake.login_status(Some(status));
+        std::thread::sleep(Duration::from_millis(1_100));
+        assert_eq!(
+            refusal(fetch(&mut vault)),
+            VaultError::SecretNotFound,
+            "{status}"
+        );
+    }
+    assert_eq!(fake.logins(), 5);
+    assert_eq!(fake.reads(), 0);
+
+    // Where no refusal stands, a login that Vault could not answer is an
+    // outage, and one it refused is not.
     for (status, expected) in [
         (503, VaultError::Unavailable),
         (429, VaultError::Unavailable),
         (403, VaultError::SecretNotFound),
     ] {
         fake.login_status(Some(status));
-        std::thread::sleep(Duration::from_millis(1_100));
-        assert_eq!(refusal(fetch(&mut vault)), expected, "{status}");
+        let mut fresh = world.vault_at(fake.address, vec![billing()]);
+        assert_eq!(fresh.probe(PROBE), Err(VaultError::Unavailable));
+        assert_eq!(refusal(fetch(&mut fresh)), expected, "{status}");
     }
-    assert_eq!(fake.logins(), 5);
+    assert_eq!(fake.logins(), 8);
     assert_eq!(fake.reads(), 0);
 
     // The same Vault admits it once its role does.
@@ -804,8 +841,19 @@ fn release(
     caller_role: CallerRole,
     route_kind: RouteKind,
 ) -> ReleaseOutcome {
+    release_of(broker, vault, &reference(), caller_role, route_kind)
+}
+
+/// [`release`], of `secret_ref`.
+fn release_of(
+    broker: &mut VaultBroker,
+    vault: &mut HashiCorpVault,
+    secret_ref: &VaultSecretRef,
+    caller_role: CallerRole,
+    route_kind: RouteKind,
+) -> ReleaseOutcome {
     let target = BackendName::parse("billing-api").unwrap();
-    let secret = reference().with_bound_backend(target.clone());
+    let secret = secret_ref.clone().with_bound_backend(target.clone());
     let proof = ReleaseProof::DelegationToken(DelegationTokenProof {
         token_id: "jti_01".to_owned(),
         subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
@@ -837,7 +885,23 @@ fn released(
     vault: &mut HashiCorpVault,
     route_kind: RouteKind,
 ) -> ReleaseOutcome {
-    let mut last = release(broker, vault, CallerRole::EgressGateway, route_kind);
+    released_of(broker, vault, &reference(), route_kind)
+}
+
+/// [`released`], of `secret_ref`.
+fn released_of(
+    broker: &mut VaultBroker,
+    vault: &mut HashiCorpVault,
+    secret_ref: &VaultSecretRef,
+    route_kind: RouteKind,
+) -> ReleaseOutcome {
+    let mut last = release_of(
+        broker,
+        vault,
+        secret_ref,
+        CallerRole::EgressGateway,
+        route_kind,
+    );
     for _ in 0..8 {
         match &last {
             ReleaseOutcome::Outage(outage) if outage.detail == VaultError::Timeout => {}
@@ -846,7 +910,13 @@ fn released(
             | ReleaseOutcome::Released { .. }
             | ReleaseOutcome::Outage(_) => break,
         }
-        last = release(broker, vault, CallerRole::EgressGateway, route_kind);
+        last = release_of(
+            broker,
+            vault,
+            secret_ref,
+            CallerRole::EgressGateway,
+            route_kind,
+        );
     }
     last
 }
@@ -983,7 +1053,8 @@ fn a_model_routes_lease_covers_an_outage_and_not_a_withdrawal() {
         Err(VaultError::SecretNotFound)
     );
     assert_eq!(fake.logins(), 2);
-    // An outage after that finds no lease to serve.
+    // An outage after that finds no lease to serve, and does not undo the
+    // refusal: the login it meets leaves it standing.
     fake.login_status(Some(503));
     std::thread::sleep(Duration::from_millis(1_100));
     assert_eq!(
@@ -993,8 +1064,9 @@ fn a_model_routes_lease_covers_an_outage_and_not_a_withdrawal() {
             CallerRole::EgressGateway,
             RouteKind::ModelProvider
         )),
-        Err(VaultError::Unavailable)
+        Err(VaultError::SecretNotFound)
     );
+    assert_eq!(fake.logins(), 3);
 }
 
 #[test]
@@ -1061,6 +1133,171 @@ fn after_a_refused_login_one_that_has_not_ended_is_not_an_outage() {
     std::thread::sleep(Duration::from_millis(800));
     settled(&mut vault).unwrap();
     assert_eq!(fake.logins(), 4);
+}
+
+#[test]
+fn a_refusal_stands_through_an_outage_until_a_login_succeeds() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    settled(&mut vault).unwrap();
+
+    // Vault no longer admits the gateway, and has revoked its tokens.
+    fake.admit(&gateway(), false);
+    fake.revoke_tokens();
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 2);
+
+    // Vault is then sealed. A read a second later logs in, the login meets
+    // the outage, and the refusal stands; it does too within a second of
+    // that login, when a read does not log in.
+    fake.login_status(Some(503));
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 3);
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 3);
+
+    // Vault is unsealed and admits the gateway again, with tokens that are
+    // replaced after two seconds. A login succeeds, and the refusal no
+    // longer stands.
+    fake.token_life(3);
+    fake.login_status(None);
+    fake.admit(&gateway(), true);
+    std::thread::sleep(Duration::from_millis(1_100));
+    let start = Instant::now();
+    settled(&mut vault).unwrap();
+    assert_eq!(fake.logins(), 4);
+    // Vault is sealed again. The token's replacement meets the outage, and
+    // once the token is in its last tenth, a read without one is an outage.
+    fake.login_status(Some(503));
+    sleep_until(start, Duration::from_millis(3_000));
+    assert_eq!(refusal(settled(&mut vault)), VaultError::Unavailable);
+    assert!(fake.logins() >= 5);
+}
+
+/// Vault stops admitting the gateway while its token is in use, and refuses
+/// the token's replacement: no read has seen the refusal yet. A model
+/// route's lease of the credential is there to serve.
+fn refused_behind_a_lease(fake: &FakeVault, broker: &mut VaultBroker, vault: &mut HashiCorpVault) {
+    assert_eq!(
+        served(released(broker, vault, RouteKind::ModelProvider)),
+        Ok(false)
+    );
+    fake.admit(&gateway(), false);
+    wait_for_logins(fake, 2);
+    std::thread::sleep(Duration::from_millis(150));
+}
+
+#[test]
+fn a_refusal_only_the_tokens_replacement_met_is_not_undone_by_a_sealed_vault() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    // Tokens that live three seconds are replaced after two.
+    fake.token_life(3);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    let mut broker = VaultBroker::default();
+    refused_behind_a_lease(&fake, &mut broker, &mut vault);
+    let reads = fake.reads();
+
+    // Vault is then sealed. A read logs in, the login meets the outage, and
+    // the refusal stands: the lease is not served, and it ends.
+    fake.login_status(Some(503));
+    fake.hold(Script::status(503, r#"{"errors":["Vault is sealed"]}"#));
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(
+        served(on_model_route(&mut broker, &mut vault)),
+        Err(VaultError::SecretNotFound)
+    );
+    assert_eq!(fake.logins(), 3);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(
+        served(on_model_route(&mut broker, &mut vault)),
+        Err(VaultError::SecretNotFound)
+    );
+    assert_eq!(fake.logins(), 4);
+    // No read reached Vault after the refusal.
+    assert_eq!(fake.reads(), reads);
+}
+
+#[test]
+fn a_refusal_only_the_tokens_replacement_met_is_not_undone_by_an_unreachable_vault() {
+    let world = World::new();
+    let mut fake = FakeVault::start(&world);
+    fake.token_life(3);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    let mut broker = VaultBroker::default();
+    refused_behind_a_lease(&fake, &mut broker, &mut vault);
+
+    // Vault can then not be reached: the read's login cannot be made, and
+    // the refusal stands.
+    fake.stop();
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(
+        served(on_model_route(&mut broker, &mut vault)),
+        Err(VaultError::SecretNotFound)
+    );
+}
+
+#[test]
+fn a_refusal_one_reference_met_stands_for_another() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    fake.store(
+        "database/creds/other",
+        Stored::Leased { lease_seconds: 240 },
+    );
+    let other = named("billing/other");
+    let mut vault = world.vault_at(
+        fake.address,
+        vec![billing(), spec("billing/other", "database/creds/other")],
+    );
+    vault.probe(PROBE).unwrap();
+    let mut broker = VaultBroker::default();
+    // A model route holds a lease of each.
+    assert_eq!(
+        served(released(&mut broker, &mut vault, RouteKind::ModelProvider)),
+        Ok(false)
+    );
+    assert_eq!(
+        served(released_of(
+            &mut broker,
+            &mut vault,
+            &other,
+            RouteKind::ModelProvider
+        )),
+        Ok(false)
+    );
+
+    // Vault no longer admits the gateway, and has revoked its tokens. A read
+    // of the first meets the refusal, and its lease ends.
+    fake.admit(&gateway(), false);
+    fake.revoke_tokens();
+    assert_eq!(
+        served(on_model_route(&mut broker, &mut vault)),
+        Err(VaultError::SecretNotFound)
+    );
+    assert_eq!(fake.logins(), 2);
+
+    // Vault is then sealed. The refusal stands for the other reference too:
+    // its lease is not served, and it ends.
+    fake.login_status(Some(503));
+    fake.hold(Script::status(503, r#"{"errors":["Vault is sealed"]}"#));
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(
+        served(release_of(
+            &mut broker,
+            &mut vault,
+            &other,
+            CallerRole::EgressGateway,
+            RouteKind::ModelProvider
+        )),
+        Err(VaultError::SecretNotFound)
+    );
+    assert_eq!(fake.logins(), 3);
 }
 
 #[test]

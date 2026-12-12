@@ -18,8 +18,15 @@ use tatarus_vault::{
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const LIFE_GIVEN: Duration = Duration::from_secs(120);
 const TENANT_A: &str = "tenant-a";
+/// The second tenant, and the path of its secret.
+const TENANT_B: &str = "tenant-b";
+const PAYROLL: &str = "payroll/api-key";
 /// The value the vault holds for the short-lived secret.
 const VALUE: &str = "conformance-secret-0001";
+/// How many releases a run asks the broker for, and how many of them call
+/// the vault: the agent's is refused before.
+const RELEASES: usize = 16;
+const CALLS: usize = 15;
 
 type Answer = Result<RawVaultReply, VaultError>;
 
@@ -47,9 +54,9 @@ struct Altered {
     /// The secret whose access the vault took away, and what the adapter
     /// answers for it.
     withdrawn: Option<(VaultSecretRef, VaultError)>,
-    /// How long the adapter waits for a silent vault before it answers
-    /// `Timeout`, once the vault is silent.
-    silent_for: Option<Duration>,
+    /// Once the vault is silent: how long the adapter waits for it, and
+    /// what it answers then.
+    silent: Option<(Duration, VaultError)>,
     /// Calls the broker made.
     calls: usize,
 }
@@ -61,9 +68,9 @@ impl ExternalVaultPort for Altered {
         deadline: Duration,
     ) -> Answer {
         self.calls = self.calls.saturating_add(1);
-        if let Some(wait) = self.silent_for {
-            std::thread::sleep(wait);
-            return Err(VaultError::Timeout);
+        if let Some((wait, answer)) = &self.silent {
+            std::thread::sleep(*wait);
+            return Err(answer.clone());
         }
         let asked = (self.ask)(secret_ref);
         if let Some((withdrawn, answer)) = &self.withdrawn
@@ -79,8 +86,9 @@ struct Backend {
     port: Altered,
     /// What the adapter answers for a secret whose access was withdrawn.
     withdrawn_answer: VaultError,
-    /// How long it waits for a silent vault.
+    /// How long it waits for a silent vault, and what it answers then.
     silent_wait: Duration,
+    silent_answer: VaultError,
 }
 
 impl Backend {
@@ -91,11 +99,12 @@ impl Backend {
                 ask: Clone::clone,
                 alter: |answer| answer,
                 withdrawn: None,
-                silent_for: None,
+                silent: None,
                 calls: 0,
             },
             withdrawn_answer: VaultError::SecretNotFound,
             silent_wait: tatarus_vault::VAULT_DEADLINE,
+            silent_answer: VaultError::Timeout,
         }
     }
 
@@ -140,6 +149,21 @@ impl ConformanceBackend for Backend {
         Some(header_value == format!("Bearer {VALUE}"))
     }
 
+    fn second_tenant(&mut self) -> Planted {
+        let reference =
+            VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, TENANT_B, PAYROLL).unwrap();
+        self.port.vault.insert(
+            reference.clone(),
+            stored("conformance-secret-0003", LIFE_GIVEN),
+        );
+        Planted {
+            reference,
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            life: LIFE_GIVEN,
+        }
+    }
+
     fn long_lived(&mut self) -> VaultSecretRef {
         let reference = reference("billing/static-key");
         self.port.vault.insert(
@@ -172,11 +196,11 @@ impl ConformanceBackend for Backend {
     }
 
     fn silence(&mut self) {
-        self.port.silent_for = Some(self.silent_wait);
+        self.port.silent = Some((self.silent_wait, self.silent_answer.clone()));
     }
 
     fn stop(&mut self) {
-        self.port.silent_for = None;
+        self.port.silent = None;
         self.port.vault.forced_error = Some(VaultError::Unavailable);
     }
 }
@@ -189,9 +213,8 @@ fn failed_check(mut backend: Backend) -> &'static str {
 fn the_in_memory_vault_conforms() {
     let mut backend = Backend::faithful();
     let report = conformance::run(&mut backend).unwrap();
-    // Thirteen releases: the agent's is refused before the vault is asked.
-    assert_eq!(report.releases, 13);
-    assert_eq!(backend.port.calls, 12);
+    assert_eq!(report.releases, RELEASES);
+    assert_eq!(backend.port.calls, CALLS);
     assert!(report.value_confirmed);
     // The silent vault was waited for until the deadline.
     assert!(report.slowest >= tatarus_vault::VAULT_DEADLINE);
@@ -200,12 +223,15 @@ fn the_in_memory_vault_conforms() {
 
 #[test]
 fn a_vault_that_answers_in_150_ms_conforms() {
+    // Slow, and inside the deadline: every call that reached the vault took
+    // 150 ms more, and the run passed.
     let mut backend = Backend::altered(|answer| {
         std::thread::sleep(Duration::from_millis(150));
         answer
     });
     let report = conformance::run(&mut backend).unwrap();
-    assert!(report.slowest >= Duration::from_millis(150));
+    assert_eq!(report.releases, RELEASES);
+    assert_eq!(backend.port.calls, CALLS);
 }
 
 #[test]
@@ -216,6 +242,38 @@ fn an_adapter_that_ignores_the_tenant_fails() {
         VaultSecretRef::new(asked.vault_kind(), TENANT_A, asked.secret_path()).unwrap()
     });
     assert_eq!(failed_check(backend), TENANT);
+}
+
+#[test]
+fn an_adapter_that_finds_a_known_tenants_secret_by_its_path_fails() {
+    // It refuses a tenant it holds nothing for, and once it knows the tenant
+    // finds the secret by its path: tenant B's call for tenant A's path gets
+    // tenant A's credential.
+    let backend = Backend::asking(|asked| {
+        if ![TENANT_A, TENANT_B].contains(&asked.tenant_id()) {
+            return asked.clone();
+        }
+        let owner = if asked.secret_path() == PAYROLL {
+            TENANT_B
+        } else {
+            TENANT_A
+        };
+        VaultSecretRef::new(asked.vault_kind(), owner, asked.secret_path()).unwrap()
+    });
+    // Tenant B's own secret is released; tenant A's path under tenant B is
+    // released too, where a secret the vault does not have was expected.
+    let failure = conformance::run(&mut { backend }).unwrap_err();
+    assert_eq!(failure.check, TENANT);
+    assert!(failure.found.starts_with("Released"), "{failure}");
+}
+
+#[test]
+fn an_adapter_that_reports_a_silent_vault_as_a_missing_secret_fails() {
+    // The model route would then lose its lease while the vault is down
+    // (`DEP-122`).
+    let mut backend = Backend::faithful();
+    backend.silent_answer = VaultError::SecretNotFound;
+    assert_eq!(failed_check(backend), SILENT);
 }
 
 #[test]

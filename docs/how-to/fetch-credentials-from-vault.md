@@ -223,7 +223,11 @@ vault.probe(Duration::from_secs(5))?;
   secret);
 - two secrets with the same tenant and reference;
 - one Vault path for two tenants: what Vault issues there would be released
-  to both (two references of one tenant may name the same path);
+  to both (two references of one tenant may name the same path). Paths are
+  compared as written, so two paths that reach one role, such as
+  `aws/creds/<role>` and `aws/sts/<role>`, are not caught: give each tenant
+  roles of its own
+  ([VH15](../kernel/known-limits.md#tatarus-vault-hashicorp));
 - a mount or role that is not such a name;
 - an empty set of SPIFFE IDs for Vault's listener.
 
@@ -243,17 +247,22 @@ for `Unavailable` and `Timeout` only (`DEP-122`); the other errors drop it.
 | A reference that is not configured, or not a HashiCorp Vault one | `SecretNotFound`, and Vault is not asked |
 | `404`; another `4xx` except `403`, `412` and `429` | `SecretNotFound` |
 | A `403` that no new token is answered otherwise for: `403` again after one new login, a `403` within ten seconds of one on the same path that caused a login, a new login that has not ended by the time the read is answered, or a read with the new token that ends in an outage or a timeout | `SecretNotFound` |
-| A login Vault refused (a `4xx` except `412` and `429`, or a reply that is not a usable token), and after one, a login that has not ended by the time the read is answered | `SecretNotFound` |
+| A login Vault refused (a `4xx` except `412` and `429`, or a reply that is not a usable token), and after one, until a login succeeds, a read with no usable token, whatever a later login met: a refusal, an outage, or no end by the time the read is answered | `SecretNotFound` |
 | A reply without a lease, from another type of engine, or with a Vault or wrapping token in it; a mount of another type | `NonCompliantCredential(ForbiddenCredentialKind)` |
+| A credential whose life has ended by the time it is handed over | `NonCompliantCredential(AlreadyExpired)` |
 | Any other `200` that is not a leased string in `data`, another `2xx`, more than 64 KiB, bytes that are not HTTP | `NonCompliantCredential(InvalidSecretValue)` |
-| `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made | `Unavailable` |
+| `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made while no refusal stands | `Unavailable` |
 | No answer inside the caller's deadline or 250 ms, whichever is shorter, except as above | `Timeout` |
 
 A login Vault refused is not an outage: Vault no longer admits the gateway,
-so a model route's lease ends, and the token in hand is no longer used. A
-replacement that could not be made leaves the token in hand in use until the
-last tenth of its life, and is tried again five seconds later. `probe`
-returns `Unavailable` for both.
+so the token in hand is no longer used, and every read is `SecretNotFound`,
+which ends a model route's lease, until a login succeeds. The refusal stands
+for every reference, whether a read or the token's replacement met it, and
+an outage after it does not undo it: a Vault that is sealed or cannot be
+reached once it has refused the gateway does not bring a lease back. A
+replacement that could not be made, with no refusal standing, leaves the
+token in hand in use until the last tenth of its life, and is tried again
+five seconds later. `probe` returns `Unavailable` for both.
 
 Vault answers `403` both for a token it revoked or forgot and for a path the
 policy does not allow. One new login tells them apart, and the token in hand
@@ -263,12 +272,13 @@ its two seconds, is not tried again by a read for one second.
 
 A read whose deadline passes while it waits for a login fails with `Timeout`
 and leaves the login running: the next read uses the token the login
-brings. Not when Vault's last word was a refusal. A read that Vault refused
-with `403`, and a read after a refused login, are answered `SecretNotFound`
-50 ms before their deadline if the login has not ended by then, and so is a
-read with the new token that ends in an outage or a timeout. Access that Vault
+brings. Not while a refusal stands. A read that Vault refused with `403`,
+and a read while a refused login stands, are answered `SecretNotFound` 50 ms
+before their deadline if the login has not ended by then, and so is a read
+with the new token that ends in an outage or a timeout. Access that Vault
 withdrew is therefore not served from a model route's lease while a slow
-login goes on ([VH14](../kernel/known-limits.md#tatarus-vault-hashicorp)).
+login goes on, except on a host too loaded to answer in those 50 ms
+([VH14](../kernel/known-limits.md#tatarus-vault-hashicorp)).
 
 ## Run the tests against your Vault or OpenBao
 
@@ -296,11 +306,15 @@ password must log in to PostgreSQL; the value of a key value mount with
 `leased_passthrough` as the long-lived one; a database path with no role as
 the missing one; a second database role that the gateway's policy then stops
 allowing, for a withdrawal; the server's process paused with `SIGSTOP`, for
-a vault that does not answer; and `operator seal` to stop it. The suite also
-asks for the short-lived secret's path under another tenant and another kind
-of vault, which must not be found. The same suite runs in CI against the
-in-memory vault and against this adapter with a scripted Vault, in the
-shapes of Vault and of OpenBao (`tests/conformance.rs`).
+a vault that does not answer; and `operator seal` to stop it. A third
+database role is a second tenant's secret: the suite reads it for that
+tenant, and asks for each tenant's path under the other, under a tenant with
+nothing configured and under another kind of vault, none of which may be
+found. The same suite runs in CI against the in-memory vault and against
+this adapter with a scripted Vault, in the shapes of Vault and of OpenBao
+(`tests/conformance.rs`). There a run whose only failures are timeouts is
+made again, up to three times, because a busy machine can miss 250 ms: in
+CI the deadline is the best of three runs.
 
 For OpenBao, set `TATARUS_VAULT_BIN` to the `bao` binary. Its command line
 reads `VAULT_ADDR` and `VAULT_TOKEN` when `BAO_ADDR` and `BAO_TOKEN` are not
