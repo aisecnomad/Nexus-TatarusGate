@@ -252,10 +252,14 @@ await notes.write("note", {"text": approved_text})
 
 The store wrapper supports single-key JSON object reads and writes. It
 disables implicit embedding and refresh-on-read. Keep the raw store out of
-the graph. The model node uses a buffered copy of a native `BaseChatModel`.
-It accepts ordinary human, system, AI and tool messages and only returns a
-checked AI message. Provider-side callbacks,
-implicit checkpointing and streams are outside this profile.
+the graph. The model node accepts ordinary human, system, AI and tool
+messages and only returns a checked AI message. Its private copy of the
+native `BaseChatModel` disables callbacks, caching and streaming. It invokes
+the model in a fresh async context with LangSmith tracing off, so bind
+credentials and routing directly to the model. Inherited context variables
+are unavailable there. Global LangChain debug mode prevents dispatch.
+Graph observers can still see inputs and approved state. Keep provider
+instrumentation, implicit checkpointing and streams outside this profile.
 
 For OpenAI Agents, use the named model and history wrappers together with
 `governed_function_tool`. Bind the underlying session to one owner and one
@@ -277,8 +281,13 @@ schemas, and checks text and function-call outputs. It refuses provider
 history references, uninspected request overrides, hosted tools, handoffs
 and streaming. Only the Runner should invoke tools. The history wrapper
 checks reads and appends and refuses destructive operations. Both wrappers
-reject provider item references, including references supplied by ID alone.
-An ordinary message can carry its own ID alongside its role and content.
+accept local text messages, function calls and string function results.
+A message can carry its own ID alongside its role and content. Provider
+references, hosted-tool definitions, configuration updates, reasoning,
+compaction, file and image items are refused, including on history replay.
+The daemon must still authorize each untrusted item and its contents.
+If a stored conversation contains unsupported items, stop and reconcile
+the store before resuming. The wrappers never silently drop a turn.
 OpenAI Agents 0.27.0 can append an independently approved user message
 **before** its model request. A later model refusal leaves that message in
 history.
@@ -290,7 +299,8 @@ or rolls back an already committed write. Monitor incomplete checks, refusal
 rates and first-party gateway receipts. Disable the affected route before
 rolling back an adapter. Keep unchecked stores and raw providers inaccessible.
 
-`sdk/python/framework_tests/test_model_memory.py` exercises the compiled
+`sdk/python/framework_tests/test_model_memory.py` and the adjacent
+`test_buffered_langgraph.py` exercise the compiled
 LangGraph and OpenAI Agents Runner, including denied reads, writes and model
 requests, blocked output, changed history bindings and provider errors. Its
 daemon returns test decisions over kernel socket pairs. Production daemon,
@@ -312,10 +322,11 @@ adapter's visible JSON arguments.
 OpenAI Agents accepts local `FunctionTool` instances only. Hosted tools, extra
 tool guardrails that can skip execution or replace output, and opaque output
 objects are unsupported. The copied tool preserves the native approval flag and
-disables timeout/cancellation error-as-result fallbacks. SDK tracing and other
-callbacks may observe content before an output check; configure telemetry with
-the required data-processing-domain controls. No model-stream safety or hosted
-tool coverage is claimed.
+disables timeout/cancellation error-as-result fallbacks. The buffered
+model requests disabled tracing from the delegate even when the Runner
+enables it. Keep Runner tracing disabled and restrict other callbacks and
+provider instrumentation to the approved data-processing domain. No
+model-stream safety or hosted tool coverage is claimed.
 
 Pydantic AI accepts an ordinary `FunctionToolset` containing async JSON tools.
 Synchronous tools are refused before execution so a worker thread cannot outlive

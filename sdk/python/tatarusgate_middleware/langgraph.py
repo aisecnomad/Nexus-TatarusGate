@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
+from contextvars import Context
 from typing import Any
 
 from .client import EngineSession, ProtocolError, snapshot
@@ -57,7 +59,10 @@ def governed_model_node(model: Any, session: EngineSession, *, route: str) -> An
 
     Keep provider selection, tool configuration and credentials outside state.
     The step rehydrates the checked message data on both sides of the await.
+    Bind provider credentials directly. The model runs without ambient graph
+    context, callbacks, caching or LangSmith tracing.
     """
+    from langchain_core.globals import get_debug
     from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_core.messages import (
         AIMessage,
@@ -67,12 +72,26 @@ def governed_model_node(model: Any, session: EngineSession, *, route: str) -> An
         messages_from_dict,
         messages_to_dict,
     )
+    from langsmith import tracing_context
 
     if not isinstance(model, BaseChatModel):
         raise TypeError("buffered_chat_model_required")
-    # Even ainvoke can opt into streaming when a callback is present.
-    # Do not alter a model another graph might use.
-    buffered = model.model_copy(update={"disable_streaming": True})
+    # Model-local callbacks and the shared cache see results before the graph
+    # does. Disable both on a copy so other users of the model are unaffected.
+    buffered = model.model_copy(
+        update={
+            "disable_streaming": True,
+            "callbacks": None,
+            "verbose": False,
+            "cache": False,
+        }
+    )
+
+    async def invoke_buffered(arguments: Any) -> Any:
+        with tracing_context(enabled=False, parent=False):
+            return await buffered.ainvoke(
+                messages_from_dict(arguments["messages"]), config={"callbacks": []}
+            )
 
     async def step(state: dict[str, Any]) -> dict[str, Any]:
         messages = state.get("messages")
@@ -83,8 +102,15 @@ def governed_model_node(model: Any, session: EngineSession, *, route: str) -> An
             raise ProtocolError("unsupported_chat_history")
 
         async def run(arguments: Any) -> Any:
+            # Global debug installs a console handler even without callbacks.
+            if get_debug():
+                raise ProtocolError("langgraph_debug_unsupported")
             try:
-                answer = await buffered.ainvoke(messages_from_dict(arguments["messages"]))
+                # Graph streams, child runnable configs and trace collectors
+                # also travel in context variables, independently of config.
+                answer = await asyncio.create_task(
+                    invoke_buffered(arguments), context=Context()
+                )
                 if type(answer) is AIMessage:
                     return messages_to_dict([answer])
             except Exception:

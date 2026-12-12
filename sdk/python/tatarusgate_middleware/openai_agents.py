@@ -54,16 +54,55 @@ def governed_function_tool(tool: Any, session: EngineSession) -> Any:
     )
 
 
-def _require_local_items(items: Any) -> None:
-    """Responses item references can omit their type. A local message can also have an ID."""
-    if type(items) is list and any(
-        type(item) is dict
-        and (
-            item.get("type") == "item_reference"
-            or (item.get("type") is None and "id" in item and "role" not in item)
+def _local_text(content: Any) -> bool:
+    if type(content) is str:
+        return True
+    return type(content) is list and bool(content) and all(
+        type(part) is dict
+        and part.get("type") in ("input_text", "output_text")
+        and type(part.get("text")) is str
+        and part.keys() <= {"type", "text", "annotations", "logprobs"}
+        for part in content
+    )
+
+
+def _local_item(item: Any) -> bool:
+    """Only self-contained text and local function turns can be replayed."""
+    if type(item) is not dict:
+        return False
+    if any(item.get(key) is not None and type(item[key]) is not str
+           for key in ("id", "status", "phase", "name")):
+        return False
+    kind = item.get("type", "message")
+    if kind == "message":
+        return (
+            item.keys() <= {"type", "role", "content", "id", "status", "phase"}
+            and item.get("role") in ("user", "assistant", "system", "developer")
+            and _local_text(item.get("content"))
         )
-        for item in items
-    ):
+    if type(item.get("call_id")) is not str or not item["call_id"]:
+        return False
+    # The SDK serializes optional provider fields even when unset.
+    if item.get("caller") is not None or item.get("namespace") is not None:
+        return False
+    if kind == "function_call":
+        return (
+            item.keys() <= {"type", "id", "status", "call_id", "name", "arguments",
+                            "caller", "namespace", "async_", "async"}
+            and all(item.get(key) is None or item[key] is False for key in ("async_", "async"))
+            and bool(item.get("name"))
+            and type(item.get("arguments")) is str
+        )
+    return (
+        kind == "function_call_output"
+        and item.keys() <= {"type", "id", "status", "call_id", "output", "caller",
+                            "name", "namespace"}
+        and type(item.get("output")) is str
+    )
+
+
+def _require_local_items(items: Any) -> None:
+    if type(items) is not list or not all(_local_item(item) for item in items):
         raise ProtocolError("unsupported_history_reference")
 
 
@@ -144,7 +183,7 @@ def governed_model(model: Any, session: EngineSession, *, route: str) -> Any:
     from copy import deepcopy
     from dataclasses import asdict
 
-    from agents import FunctionTool, Model, ModelResponse
+    from agents import FunctionTool, Model, ModelResponse, ModelTracing
     from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 
     if not isinstance(model, Model):
@@ -168,7 +207,8 @@ def governed_model(model: Any, session: EngineSession, *, route: str) -> Any:
             ):
                 raise ProtocolError("unsupported_model_request")
 
-            _require_local_items(input)
+            if type(input) is not str:
+                _require_local_items(input)
             settings = deepcopy(model_settings)
             request = {
                 "instructions": system_instructions,
@@ -202,7 +242,8 @@ def governed_model(model: Any, session: EngineSession, *, route: str) -> Any:
                         ],
                         output_schema=None,
                         handoffs=[],
-                        tracing=tracing,
+                        # Generation spans precede the Engine's output decision.
+                        tracing=ModelTracing.DISABLED,
                         previous_response_id=None,
                         conversation_id=None,
                         prompt=None,

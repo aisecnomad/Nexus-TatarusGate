@@ -16,6 +16,31 @@ from tatarusgate_middleware import langgraph, openai_agents
 from test_middleware_client import Daemon
 
 
+NONLOCAL_ITEMS = (
+    {"id": "msg_remote", "type": "item_reference"},
+    {"id": "msg_remote"},
+    {"id": "msg_remote", "type": None},
+    {"type": "additional_tools", "tools": [{"type": "mcp"}]},
+    {"type": "tool_search_output", "tools": [{"type": "code_interpreter"}]},
+    {"type": "configuration_update", "format": {"type": "json_schema"}},
+    {"type": "mcp_approval_response", "approval_request_id": "test", "approve": True},
+    {"type": "reasoning", "id": "rs_remote"},
+    {"type": "compaction", "encrypted_content": "opaque"},
+    {"role": "user", "content": [{"type": "input_file", "file_id": "file_remote"}]},
+    {"role": "user", "content": [{"type": "input_text"}]},
+    {"role": "user", "content": "text", "tools": []},
+    {"type": "function_call", "id": "fc_remote"},
+    {"type": "function_call_output", "call_id": "call-1", "output": []},
+)
+
+
+def text_model(text):
+    return ScriptedModel([[ResponseOutputMessage(
+        id="msg_answer", role="assistant", status="completed", type="message",
+        content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
+    )]])
+
+
 class NativeModelMemoryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.daemon = await Daemon().__aenter__()
@@ -241,19 +266,11 @@ class NativeModelMemoryTests(unittest.IsolatedAsyncioTestCase):
         store = SQLiteSession("local")
         self.addCleanup(store.close)
         history = openai_agents.GovernedHistory(store, session, route="notes")
-        answer = ResponseOutputMessage(
-            id="msg_answer", role="assistant", status="completed", type="message",
-            content=[ResponseOutputText(type="output_text", text="done", annotations=[])],
-        )
-        model = ScriptedModel([[answer]])
+        model = text_model("done")
         agent = Agent(name="worker", model=openai_agents.governed_model(model, session, route="chat"))
         config = RunConfig(tracing_disabled=True)
         local = {"id": "msg_local", "role": "user", "content": "test"}
-        for reference in (
-            {"id": "msg_remote", "type": "item_reference"},
-            {"id": "msg_remote"},
-            {"id": "msg_remote", "type": None},
-        ):
+        for reference in NONLOCAL_ITEMS:
             for target in (None, history):
                 with self.subTest(reference=reference, history=target is not None):
                     with self.assertRaisesRegex(ProtocolError, "unsupported_history_reference"):
@@ -268,17 +285,105 @@ class NativeModelMemoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_openai_rejects_a_reference_in_existing_history_before_appending(self):
         session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
-        store = SQLiteSession("existing")
-        self.addCleanup(store.close)
-        initial = [{"id": "msg_remote", "type": "item_reference"}]
-        await store.add_items(initial)
-        history = openai_agents.GovernedHistory(store, session, route="notes")
         model = ScriptedModel([])
         agent = Agent(name="worker", model=openai_agents.governed_model(model, session, route="chat"))
-        with self.assertRaisesRegex(ProtocolError, "unsupported_history_reference"):
-            await Runner.run(agent, "test", session=history, run_config=RunConfig(tracing_disabled=True))
-        self.assertEqual(len(model.calls), 0)
-        self.assertEqual(await store.get_items(), initial)
+        for item in NONLOCAL_ITEMS:
+            with self.subTest(item=item):
+                store = SQLiteSession("existing")
+                self.addCleanup(store.close)
+                await store.add_items([item])
+                history = openai_agents.GovernedHistory(store, session, route="notes")
+                with self.assertRaisesRegex(ProtocolError, "unsupported_history_reference"):
+                    await Runner.run(agent, "test", session=history,
+                                     run_config=RunConfig(tracing_disabled=True))
+                self.assertEqual(len(model.calls), 0)
+                self.assertEqual(await store.get_items(), [item])
+
+    async def test_openai_replays_local_text_calls_and_string_results(self):
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        store = SQLiteSession("local")
+        self.addCleanup(store.close)
+        history = openai_agents.GovernedHistory(store, session, route="notes")
+        local = [
+            {"role": "user", "content": [{"type": "input_text", "text": "test"}]},
+            {"type": "function_call", "call_id": "call-1", "name": "echo", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call-1", "output": "safe"},
+        ]
+        await history.add_items(local)
+        model = text_model("answer")
+        agent = Agent(name="worker", model=openai_agents.governed_model(model, session, route="chat"))
+        result = await Runner.run(agent, "next", session=history,
+                                  run_config=RunConfig(tracing_disabled=True))
+        self.assertEqual(result.final_output, "answer")
+        self.assertEqual(model.calls[0].input[:3], local)
+        self.assertEqual((await history.get_items())[-1]["content"][0]["text"], "answer")
+
+    async def test_openai_changed_history_during_read_withholds_result(self):
+        class ReboundSession(SQLiteSession):
+            async def get_items(self, limit=None):
+                items = await super().get_items(limit)
+                self.session_id = "other"
+                return items
+
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        store = ReboundSession("original")
+        self.addCleanup(store.close)
+        history = openai_agents.GovernedHistory(store, session, route="notes")
+        with self.assertRaisesRegex(ProtocolError, "history_unavailable"):
+            await history.get_items()
+        self.assertEqual([r.get("phase") for r in self.daemon.messages], [None, "before"])
+
+    async def test_openai_refuses_hosted_tools_handoffs_and_overrides_before_dispatch(self):
+        from agents import ModelRetrySettings, ModelSettings, WebSearchTool
+
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        model = ScriptedModel([])
+        wrapped = openai_agents.governed_model(model, session, route="chat")
+        for options, run_options in (
+            ({"tools": [WebSearchTool()]}, {}),
+            ({"handoffs": [Agent(name="other", model=wrapped)]}, {}),
+            ({"prompt": {"id": "remote"}}, {}),
+            ({"output_type": int}, {}),
+            ({"model_settings": ModelSettings(extra_query={"x": "y"})}, {}),
+            ({"model_settings": ModelSettings(extra_headers={"x": "y"})}, {}),
+            ({"model_settings": ModelSettings(extra_args={"x": "y"})}, {}),
+            ({"model_settings": ModelSettings(retry=ModelRetrySettings(max_retries=1))}, {}),
+            ({}, {"previous_response_id": "resp_remote"}),
+            ({}, {"conversation_id": "conv_remote"}),
+        ):
+            with self.subTest(options=options, run_options=run_options):
+                agent = Agent(name="worker", model=wrapped, **options)
+                with self.assertRaisesRegex(ProtocolError, "unsupported_model_request"):
+                    await Runner.run(agent, "test", run_config=RunConfig(tracing_disabled=True),
+                                     **run_options)
+                self.assertEqual(len(model.calls), 0)
+        self.assertFalse(any(r.get("kind") == "model" for r in self.daemon.messages))
+
+    async def test_openai_delegate_tracing_disabled_even_when_requested(self):
+        from agents import ModelSettings, ModelTracing
+
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        model = text_model("withheld")
+        wrapped = openai_agents.governed_model(model, session, route="chat")
+        self.block("model", "after")
+        with self.assertRaises(MiddlewareDenied):
+            await wrapped.get_response(
+                system_instructions=None, input="test", model_settings=ModelSettings(),
+                tools=[], output_schema=None, handoffs=[], tracing=ModelTracing.ENABLED,
+            )
+        self.assertEqual(len(model.calls), 1)
+        self.assertIs(model.calls[0].tracing, ModelTracing.DISABLED)
+
+    async def test_openai_rejects_provider_managed_output(self):
+        from openai.types.responses import ResponseReasoningItem
+
+        session = await self.daemon.client.register(framework="openai_agents", txn="txn-existing")
+        model = ScriptedModel([[ResponseReasoningItem(id="rs_remote", type="reasoning", summary=[])]])
+        agent = Agent(name="worker", model=openai_agents.governed_model(model, session, route="chat"))
+        with self.assertRaisesRegex(ProtocolError, "model_response_unavailable"):
+            await Runner.run(agent, "test", run_config=RunConfig(tracing_disabled=True))
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual([r.get("phase") for r in self.daemon.messages], [None, "before"])
 
     async def test_openai_unsupported_transport_and_provider_errors_stop_at_model(self):
         from agents import ModelSettings
