@@ -6,6 +6,8 @@
 mod fixture;
 #[path = "../../../tests/support/kube_apiserver.rs"]
 mod kubernetes;
+#[path = "admission/mesh.rs"]
+mod mesh;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -738,7 +740,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         .0,
         StatusCode::FORBIDDEN,
     );
-    qualify_kube_apiserver(&database, &ca, reader).await;
+    qualify_kube_apiserver(&database, &ca, reader.clone()).await;
     database.sql(
         DATABASE,
         "UPDATE tatarus_discovery.scope SET generation = 3",
@@ -749,6 +751,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     );
     stop.send(()).unwrap();
     handle.await.unwrap();
+    mesh::exercise(&database, &ca, reader).await;
 }
 
 async fn qualify_kube_apiserver(database: &Database, ca: &DevCa, reader: Arc<PostgresAdmission>) {
