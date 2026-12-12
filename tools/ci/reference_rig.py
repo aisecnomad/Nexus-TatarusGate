@@ -24,14 +24,35 @@ def object_members(pairs):
     return result
 
 
-def load_report(path, expected_sha256=None):
+def read_measurement(path, expected_digest):
+    require(path.is_file() and not path.is_symlink(), "expected a regular measurement file")
     with path.open("rb") as report:
         data = report.read(MAX_REPORT_BYTES + 1)
     if len(data) > MAX_REPORT_BYTES:
         raise ValueError("measurement report exceeds 32 MiB")
-    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
-        raise ValueError("measurement report differs from the reviewed digest")
-    return json.loads(data, object_pairs_hook=object_members)
+    digest = hashlib.sha256(data).hexdigest()
+    if expected_digest is not None:
+        require(digest == expected_digest, "measurement digest mismatch")
+    return json.loads(data.decode("utf-8"), object_pairs_hook=object_members), digest
+
+
+def load_report(path, expected_sha256=None):
+    return read_measurement(path, expected_sha256)[0]
+
+
+def reviewed_revisions(path=Path(__file__).with_name("agentgateway.lock")):
+    """Read the same data-only pins used by the fork rehearsal."""
+    pins = {}
+    for line in path.read_bytes().decode("ascii").split("\n"):
+        line = line.strip(" \t")
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"(AGENTGATEWAY_[A-Z0-9_]+)=([A-Za-z0-9._/:@+=-]+)", line)
+        require(match and match[1] not in pins, "invalid or duplicate agentgateway.lock entry")
+        pins[match[1]] = match[2]
+    revisions = pins.get("AGENTGATEWAY_UPSTREAM_COMMIT"), pins.get("AGENTGATEWAY_FORK_COMMIT")
+    require(all(hex_value(rev, 40) for rev in revisions), "missing agentgateway.lock source pin")
+    return revisions
 
 
 def require(condition, message):
@@ -102,6 +123,7 @@ def percentiles(samples):
 
 
 def compare(baseline, candidate, upstream_revision, candidate_revision):
+    require(upstream_revision != candidate_revision, "expected two different source revisions")
     validate(baseline, upstream_revision)
     validate(candidate, candidate_revision)
     require(all(baseline[name] == candidate[name] for name in ("rig", "workload", "duration_ms")),
@@ -128,10 +150,21 @@ def main(argv=None):
     parser.add_argument("fork", type=Path)
     parser.add_argument("--upstream-revision", required=True)
     parser.add_argument("--fork-revision", required=True)
+    parser.add_argument("--upstream-sha256", help="expected SHA-256 of the raw upstream report")
+    parser.add_argument("--fork-sha256", help="expected SHA-256 of the raw fork report")
     args = parser.parse_args(argv)
     try:
-        result = compare(load_report(args.upstream), load_report(args.fork),
-                         args.upstream_revision, args.fork_revision)
+        revisions = reviewed_revisions()
+        require((args.upstream_revision, args.fork_revision) == revisions,
+                "source revisions differ from agentgateway.lock")
+        require((args.upstream_sha256 is None) == (args.fork_sha256 is None),
+                "supply both measurement digests together")
+        upstream, base_digest = read_measurement(args.upstream, args.upstream_sha256)
+        fork, fork_digest = read_measurement(args.fork, args.fork_sha256)
+        result = compare(upstream, fork, *revisions)
+        result["upstream"]["report_sha256"] = base_digest
+        result["fork"]["report_sha256"] = fork_digest
+        result["report_digests_checked"] = args.upstream_sha256 is not None
     except (OSError, ValueError, RecursionError) as error:
         print(f"reference rig: {error}", file=sys.stderr)
         return 2
