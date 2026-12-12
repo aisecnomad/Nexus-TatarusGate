@@ -137,7 +137,10 @@ pub use config::{
     MAX_SUBJECT_ISSUERS, MAX_URI_LEN, MAX_WRITES_PER_MINUTE, MIN_MAX_AGE, PinnedKey,
     ReceiverConfig,
 };
-pub use ports::{RevocationSink, ScimLookup, SubjectResolver, Unavailable, UserRevocation};
+pub use ports::{
+    EventResolver, MappingError, RevocationSink, ScimLookup, SubjectResolver, Unavailable,
+    UserRevocation,
+};
 pub use receiver::{Accepted, Delivery, Dependency, Receiver};
 pub use rejection::{DeferReason, Deferral, ErrorCode, Rejection};
 pub use replay::{
