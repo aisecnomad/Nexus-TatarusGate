@@ -27,7 +27,10 @@ use. Two things set it apart, and both are enforced at minting
 
 - Its subject is a **drill identity**, a `UserHandle` registered for the
   purpose in the `DrillRegistry`. The registry refuses to mint for any
-  other handle, so a drill never names a real user's delegation.
+  other handle. It checks only the handle and the sink. The actor, tenant,
+  group, rota, rule and delegation tree come from the caller and are not
+  checked, so the caller must not name a real workload or the tree of a real
+  user's delegation in a drill.
 - Its backend is a **sink**, a `SinkBackend` registered with its own tools
   and targets. The registry refuses to mint against any other backend.
   The deployment supplies the sink, and it must perform no real action
