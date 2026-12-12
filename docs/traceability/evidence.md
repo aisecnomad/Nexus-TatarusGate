@@ -3087,7 +3087,7 @@ Tests:
 
 ### SUP-062: Per-tool definition digests in an AgentBOM are facts that become the tool pins
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The off-cluster verifier and the two-reviewer Registry load share a three-tool candidate fixture. All three stored pins match the reviewed inventory. Changing one live title hides that tool and the other two remain visible.
 
@@ -3098,7 +3098,7 @@ Tests:
 
 ### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The Registry agrees with the recorded peer descriptor vectors, including the approved live-read restriction for a null description. Three compiled pins pass through signed Registry loading with their original scheme and digest.
 
@@ -3489,7 +3489,7 @@ Tests:
 
 ### THR-068: Receipts from middleware, tool hooks and cooperative sidecars are labelled lower-assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before they can be signed, appended to an authenticated ledger or recovered from a historical spool. Correctly labelled receipts retain their mode and label through ledger ingestion and evidence export. A contradictory signed historical record is rejected without changing the chain, Merkle root or open gap, while a corrected sequence recovers successfully.
 
@@ -3545,7 +3545,7 @@ Tests:
 
 ### OBS-044: Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence. Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
 
@@ -4795,7 +4795,7 @@ Tests:
 
 ### RMP-109: Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Authenticated receipt ingestion, node and pod assignments, exact call correlation and countersigned checkpoints compose through the production AuditLedger API. Matching binds the session, principal, actor, trace, backend, tool, pin and keyed argument digest. Repeated calls consume distinct observations. Missing and excess receipts are reported individually. Empty traffic, unfinished windows, open gaps and absent checkpoints cannot establish coverage. Gateway, sidecar, middleware and hook roles cannot overlap in the deployment assignment.
 
