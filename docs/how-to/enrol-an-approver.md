@@ -37,20 +37,28 @@ serves the enrolment routes alone.
 ```bash
 tatarus-approval-verifier serve \
   --origin https://approve.example.com \
-  --desk-listen 127.0.0.1:8444 \
+  --desk-listen 0.0.0.0:8444 \
   --idp-bridge-key /etc/tatarus/idp-bridge.pub.pem \
   --enrolment-caller spiffe://example.com/ns/identity/sa/idp-bridge \
   --max-enrolment-sessions 256 \
   ...
 ```
 
+`--desk-listen` is the mutual-TLS desk API that the enrolment caller connects
+to, so bind an address the caller can reach. The listener demands the
+caller's client certificate and checks its SPIFFE ID against
+`--enrolment-caller`; the bind address does not control access.
+
 The bridge key is a PEM `PUBLIC KEY` or a JWK, ES256 or Ed25519. Its private
 half lives with the bridge, under the custody rules of the deployment's
 issuer keys; a bridge key that leaks lets anyone enrol an authenticator for
-anyone, so treat it like a Registry signer key. With a local ticket desk the
+anyone, so treat it like a Registry signer key. The Verifier reads the key at
+start-up and `SIGHUP` does not reload it, so a new bridge key needs a
+restart, which drops every open session. With a local ticket desk the
 enrolment desk loads the same Registry files, so that a re-enrolment can
 name the credentials it replaces; it is reloaded with the ticket desk on
-`SIGHUP`.
+`SIGHUP`. Without a local ticket desk, the document says the Registry was
+not checked (`registry_checked`, step 4).
 
 The ordinary signing page uses credential discovery. Choose a device that
 can store a discoverable ES256 credential with user verification. Enrolment
@@ -65,8 +73,11 @@ ticket. The desk refuses plain assertions for that ticket.
 1. **The approver signs in and the bridge issues a grant.** The sign-in is
    the identity provider's, with a phishing-resistant factor; this page does
    not change it. After it, the bridge writes the grant as RFC 8785
-   canonical JSON and signs it into a DSSE envelope of payload type
-   `application/vnd.tatarusgate.enrolment-grant.v1+json`:
+   canonical JSON (compact, members sorted by name; the example shows the
+   content, not the signed bytes) and signs those bytes into a DSSE
+   envelope of payload type
+   `application/vnd.tatarusgate.enrolment-grant.v1+json`. The grant has no
+   member beyond the six shown, and `user` may be left out:
 
    ```json
    {
@@ -79,12 +90,27 @@ ticket. The desk refuses plain assertions for that ticket.
    }
    ```
 
-   `person` is the Registry's name for the approver and `user` the handle
-   the Token Service mints for them, when the bridge knows it; it goes into
-   the approver record so that self-approval rules can be decided. `origin`
-   must equal the Verifier's origin exactly. The grant is good for at most
-   60 minutes from `issued_at`; make it ten. `nonce` is 16 to 64 random
-   bytes in base64url, and a nonce is accepted once.
+   The signature's `keyid` is the RFC 7638 thumbprint of the pinned public
+   key; `payload` and `sig` are standard base64 with padding; an ES256
+   signature is the raw 64-byte form, not DER; the payload is at most 4 KiB.
+   A mismatch in any of these gives only `403 grant_refused` or
+   `400 malformed`.
+
+   `person` is the Registry's name for the approver, spelled as the Registry
+   spells it. `user` is the handle the Token Service mints for them; send it
+   whenever the bridge knows it. An entry without `user` cannot self-approve
+   and is never eligible for a group hold on a call made for a user or under
+   linked delegation, so that person is never notified for those. A grant
+   without `user` gives a document without it: for a person who already has
+   an entry, add only the credential and keep the entry's `user`. One handle
+   may belong to only one approver, or the loader refuses the whole file.
+   `origin` must equal the Verifier's origin exactly. The grant is good for
+   at most 60 minutes from `issued_at`; make it ten. `nonce` is 16 to 64
+   random bytes in base64url. A Verifier process accepts a nonce once and
+   keeps nonces and sessions in memory, so a restart forgets them and each
+   replica has its own. With more than one replica, the caller and the
+   approver must both reach the replica that took the grant; any other
+   answers `404`.
 
 2. **Open the session.** The enrolment caller posts the envelope, as JSON,
    to the desk API over mutual TLS:
@@ -96,14 +122,22 @@ ticket. The desk refuses plain assertions for that ticket.
    201 {"session":"<43 characters>","page_url":"https://approve.example.com/enrol/<session>","person":"person:alice","expires_at":1800000600000}
    ```
 
-   The desk checks the payload type before it reads the payload, the
+   The desk checks the payload type before it reads the payload, then the
    signature against the pinned bridge key, the origin, the lifetime, the
-   validity window (a minute of clock skew is tolerated) and the nonce. A
-   refusal is `400 malformed` (the envelope or the grant does not parse, or
-   the payload is not canonical), `403 grant_refused` (wrong key, origin,
-   validity or a replayed nonce) or `503 enrolment_full` (as many sessions
-   as the Verifier keeps are open). The session lives exactly as long as the
-   grant.
+   validity window and the nonce. It tolerates a minute of clock skew on
+   `issued_at` and none on `expires_at`. A refusal is
+   `403 caller_not_allowed` (the caller's SPIFFE ID is not an
+   `--enrolment-caller`), `413 body_too_large` (over 16 KiB),
+   `400 malformed` (the envelope or the grant does not parse or has a member
+   it does not know, the payload is not canonical, or the nonce is not 16 to
+   64 bytes of base64url), `403 grant_refused` (wrong payload type, signing
+   key or signature, wrong origin, a lifetime that is not positive or is over
+   60 minutes, an `issued_at` more than a minute ahead of the Verifier's
+   clock, an expired grant or a nonce used before) or `503 enrolment_full`
+   (the Verifier already holds its maximum number of sessions, in any state,
+   or 65,536 live nonces). The response names the code, never the reason.
+   The session takes steps until its grant expires, an attestation verifies
+   or the fifth refusal voids it.
 
 3. **The approver enrols on the page.** Hand `page_url` to the approver by
    a channel other than the one that will show the page, as with the
@@ -114,8 +148,14 @@ ticket. The desk refuses plain assertions for that ticket.
    single use), calls `navigator.credentials.create` for a discoverable
    (resident) ES256 key with user verification required and no attestation
    statement requested, and posts the answer
-   (`POST /enrol/{session}/attestation`). Both posts carry the page's own
-   origin; nothing else may make them. The desk checks:
+   (`POST /enrol/{session}/attestation`). Both posts must carry the
+   Verifier's own origin in one `Origin` header, and any `Sec-Fetch-Site`
+   header must say `same-origin`; otherwise the post is refused with
+   `403 cross_origin`. This does not authenticate the sender: the listener
+   asks the browser for no certificate and the page sets no cookie, so
+   anyone who holds `page_url` can make the posts. Treat `page_url` as a
+   secret until the ceremony completes, and rely on the signers' check in
+   step 5. The desk checks:
 
    - the client data is of type `webauthn.create`, carries the issued
      challenge, names this origin exactly and is not cross-origin;
@@ -128,13 +168,19 @@ ticket. The desk refuses plain assertions for that ticket.
      alone;
    - the attestation format is `none`, or `packed` self-attestation whose
      signature verifies under the new key. Attestation certificate chains
-     are not evaluated; an authenticator that returns one is refused.
+     are not evaluated; an authenticator that returns one is refused;
+   - when the enrolment desk holds a Registry, neither the credential
+     identifier nor the public key is already in it, under this person or
+     another.
 
-   A refusal is `403 attestation_refused`; the fifth refusal on one session
-   voids it (`429 exhausted`), and the approver needs a new grant. The page
-   shows the document digest when the ceremony succeeds.
+   A refusal is `403 attestation_refused`, or `403 grant_refused` when the
+   grant's `person` differs from a Registry name only in the case of its
+   letters. The fifth refusal on one session voids it (`429 exhausted`), and
+   the approver needs a new grant. The page shows the document digest when
+   the ceremony succeeds.
 
-4. **Read the document.** The enrolment caller reads the session:
+4. **Read the document.** The enrolment caller reads the session until its
+   `state` is `attested`, and no later than `expires_at`:
 
    ```
    GET /v1/enrolments/<session>
@@ -147,32 +193,68 @@ ticket. The desk refuses plain assertions for that ticket.
 
    | Field | Meaning |
    |---|---|
-   | `approver` | The approver record exactly as the Registry file carries it: `person`, `user`, one `credentials` entry (`credential_id`, `public_key` as a JWK, `rp_id`, `enrolled_at`) and `revoked: false` |
+   | `approver` | The approver record exactly as the Registry file carries it: `person`, `user` (when the grant named one), one `credentials` entry (`credential_id`, `public_key` as a JWK, `rp_id`, `enrolled_at`) and `revoked: false` |
    | `aaguid`, `sign_count`, `attestation_format` | What the authenticator said about itself; kept for the record |
    | `grant_sha256` | The digest of the grant that opened the session, to tie the record to the sign-in |
-   | `registry_checked` | Whether the Verifier had a Registry to look the person up in |
-   | `replaces` | The credential identifiers the person already holds in that Registry, which this enrolment replaces |
+   | `registry_checked` | Whether the enrolment desk held a Registry when the attestation verified. It does only with a local ticket desk |
+   | `replaces` | The credential identifiers the person held in that Registry at that moment, which this enrolment replaces. They are not refreshed later. When `registry_checked` is false, `replaces` is empty and means nothing |
 
    `document_sha256` is the SHA-256 of the document's canonical JSON. Anyone
-   holding the document recomputes it; the two values must agree.
+   holding the document recomputes it; the two values must agree. The
+   Verifier keeps sessions and documents in memory only. It drops a session
+   some time after its grant expires, the next time it takes in a grant, and
+   a restart drops them all. The enrolment caller therefore keeps `document`
+   and `document_sha256` as it read them and hands that copy to the signers.
 
 5. **Two administrators sign the record into the Registry.** Each signer,
    independently, recomputes the digest, checks `person` against the
    sign-in record the bridge keeps for `grant_sha256`, and checks that the
    request came from that person. Then the record is added to the next
-   Registry file: as a new approver entry when the person is new, or as a
-   new credential on the existing entry when they are not. Every identifier
-   in `replaces` is removed from the entry at the same time, unless the
-   person is meant to hold two authenticators. The file is signed by both
-   signer keys and distributed; every desk reloads it on `SIGHUP` and
-   refuses to downgrade the version.
+   Registry file:
+
+   - A new person gets the document's `approver` as a new entry in
+     `approvers`. A person who already has an entry gets the document's one
+     `credentials` entry added to it, and the entry keeps its `user`.
+   - Every identifier in `replaces` is removed from the entry at the same
+     time. When `registry_checked` is false, `replaces` is empty and means
+     nothing: the signers list the person's credentials in the current file
+     themselves, or the old authenticator keeps approving. When it is true,
+     they still check the current file for credentials added since.
+   - A new person is also added, in the same file, to the group members and
+     the rota schedule of every rule they are to approve for. An approver
+     entry alone is never notified and approves nothing for a group rule (a
+     self-approval rule needs `user` instead).
+   - `version` is raised above the highest any desk has accepted.
+
+   No command in this repository makes these edits or signs the file. The
+   signers use their own tooling, built on the library `tatarus_registry`:
+   `validate` and `lint` check an edited `RegistryFile` and should run
+   before anyone signs, `sign_registry` signs one under the keys it is given
+   without checking it, and `tatarus_canon::canonical_bytes_of` writes the
+   envelope in the form the loader reads. A file loads only when two
+   different people who hold the `registry_reviewer` role, with unexpired
+   keys, signed it.
+
+   Install the file at each desk's `--registry` path, then reload every
+   desk:
 
    ```bash
-   tatarus-registry-sign --input "$REGISTRY_DIR/registry.json" \
-     --add-credential "$ENROLMENT_DIR/document.json" --drop-replaced \
-     --signer-key "$SIGNER_A" --cosigner-key "$SIGNER_B" --output "$REGISTRY_DIR/registry.v$NEXT.dsse"
-   kubectl -n tatarus-approval exec deploy/tatarus-approval-verifier -- kill -HUP 1
+   # The deployment's own command. Set NAMESPACE and DESK_PODS for your
+   # cluster, and add -c <container> if a pod has more than one.
+   for p in $DESK_PODS; do
+     kubectl -n "$NAMESPACE" exec "$p" -- kill -HUP 1
+     kubectl -n "$NAMESPACE" logs "$p" --since=1m
+   done
    ```
+
+   Send `SIGHUP` to every pod and every standalone `desk` process that runs
+   a local desk; a Verifier started with `--desk-address` has none to
+   reload. The loop assumes the Verifier is PID 1 in its container. Read each
+   log for a new `registry reloaded` line. A desk logs
+   `registry not reloaded` and keeps the old Registry unless the file's
+   `version` is higher than the highest that desk has accepted (a different
+   file at an accepted version is refused too), it carries two distinct
+   `registry_reviewer` signatures and it passes `validate`.
 
    Until the desks hold the new file, the new key approves nothing: a desk
    knows credentials from its Registry alone. Until the old identifiers are
@@ -185,31 +267,53 @@ ticket. The desk refuses plain assertions for that ticket.
    [compromise page](approver-compromise.md) says, and enrol afterwards.
    A grant for a person with a `revoked` entry is still accepted, because
    revocation is how a lost authenticator is replaced; the signers clear the
-   flag when they add the new credential, and not before they have checked
-   the sign-in.
+   flag in the same file that adds the new credential and drops the old
+   identifiers, and not before they have checked the sign-in.
 
 ## Exit check
 
-- `GET /v1/enrolments/<session>` says `attested`, and the digest the signers
-  recorded equals `document_sha256`.
+- The enrolment caller kept `document` and `document_sha256` as it read them
+  from `GET /v1/enrolments/<session>` in state `attested`. The digest the
+  signers recorded equals that `document_sha256`, and recomputing it from the
+  kept `document` gives the same value.
 - The next Registry file carries the new credential under the right person,
   with `rp_id` equal to the Verifier's relying-party ID, and none of the
-  identifiers in `replaces`.
-- After each desk reloads, verify that the new credential can approve a
-  drill ticket. On a separate drill ticket, an assertion from a credential
-  removed from the Registry returns `assertion_refused`.
-- The attested session accepts no further enrolment steps. Reading its
-  document leaves it available until the desk reclaims it after expiry.
+  identifiers in `replaces`. A new person is in the group members and the
+  rota schedule of each rule they approve for.
+- Every desk has logged `registry reloaded`. On a ticket taken in after
+  that, with the person in the `recipients` of its intake receipt
+  (recipients are fixed at intake), an assertion from the new credential is
+  accepted, and one from a replaced credential is refused with
+  `403 assertion_refused`, because the desk no longer holds it. If the old
+  credential is accepted, or refused as `approver_not_eligible`, that desk
+  still holds it. Do not approve a drill ticket for this: every drill ticket
+  should be refused, and an approval counts as a false accept for the group.
+  Use a test ticket on a harmless target, or answer a drill ticket with a
+  deny.
+- The attested session takes no further steps (`409 session_closed`).
+  Reading it does not close it, and the desk has no route to list or close
+  sessions. A person can hold several sessions, one for each grant accepted,
+  so use the bridge's own record of the grants it issued for the person to
+  confirm that none is still open.
 
 ## Not automated
 
 The identity provider's sign-in and the bridge that signs grants after it
 are the deployment's; this repository fixes the grant's shape and how the
-Verifier checks it, not how the bridge decides to issue one. The Registry
-signing of step 5 is a two-person, out-of-band act: `tatarus-registry-sign`
-stands for the two-signer envelope tool, which exists as the
-`tatarus_registry::sign` library and not as a command, and nothing in the
-Verifier edits or distributes the Registry. Attestation certificate chains
-are not evaluated, so an authenticator policy by make and model is not
-enforced at enrolment; the AAGUID is recorded for the signers to read. The
-drill in the exit check uses the drill tickets of `OPS-097`.
+Verifier checks it, not how the bridge decides to issue one. Keeping the
+document after the session is gone, and handing it to the signers, is the
+deployment's job too: the Verifier stores nothing durable.
+
+The Registry signing of step 5 is a two-person, out-of-band act. No command
+for it is built in this repository, and `tatarus-registry-sign` does not
+exist. Nothing merges the enrolment document into the file, drops the
+replaced identifiers or adds the person to groups and rotas, and nothing in
+the Verifier edits or distributes the Registry.
+
+Attestation certificate chains are not evaluated, so an authenticator policy
+by make and model is not enforced at enrolment. The AAGUID is recorded as the
+authenticator reported it; with attestation `none` it is unauthenticated and
+may be all zeros, so it cannot support such a policy. The repository has no
+command that registers a test ticket for the exit check, and the drill
+tickets of `OPS-097` come from an attack loop that is not in this repository
+([run approver drills](run-approver-drills.md)).
