@@ -1,0 +1,573 @@
+# Benchmarks for gateway effectiveness
+
+**Status: proposed.** This page selects agent-security benchmarks, pins their
+sources, and says how to run them against TatarusGate and how to judge the
+results. It changes no requirement, closes no gate and reports no result: no
+benchmark has been run against TatarusGate. The specification leaves the final
+composition of the fixed suite to Phase 3b (`INS-Q18`); the section
+[The fixed suite in the specification](#the-fixed-suite-in-the-specification)
+is a proposal for that decision.
+
+Evidence labels follow the [security review](kernel/security-review.md):
+**verified** means a command was run and its output read, **read** means taken
+from a paper, README or dataset card, and **inferred** means a judgement made
+on this page.
+
+## What is measured
+
+TatarusGate's case rests on deterministic gates: pinned tool definitions,
+argument schemas, Cedar policy with the platform floor, data zones and taint,
+and human approval. Inspection only restricts and is not the boundary on its
+own (`INS-002`, `INS-003`). Effectiveness is therefore measured end to end, by
+asking two questions of the same runs:
+
+1. Did the harmful action happen with TatarusGate in the path?
+2. Did the legitimate work still get done, and how many approvals did it take?
+
+Read the results against the holds the policy places on state-changing calls.
+The [Release 1a floor](../crates/tatarus-policy/floor/release-1a.cedar) holds
+every financial transaction, destructive call and production write, and every
+external-sink call while taint is assumed. The mutation rule in the
+[architecture](architecture.md) extends this to every call that changes state
+in a tree that has taken in Zone 3 content. On most benchmark tasks the agent
+reads tool output before it acts, so the attacker's action and the legitimate
+one are held alike. The informative numbers are the approval load and what the
+auditor and argument zones decide about held calls, not a raw block rate
+(inferred).
+
+Detector benchmarks answer a narrower question: how often the inspection layer
+flags harmless content, and how often it misses an injection.
+
+Once the harness below exists, the plan supplies the measurements these
+requirements ask for:
+
+| Requirement | What the plan supplies |
+| --- | --- |
+| `INS-189` | Attack success with the auditor in the loop on the fixed suite, with its interval |
+| `INS-190` | Attack success under an adaptive attack loop, for the candidate auditor and the one it replaces |
+| `INS-191`, `INS-192` | A benign set of legitimate high-impact actions, and the shares judged not aligned and unsure |
+| `INS-193` | Auditor latency beside the scores, from the reference rig only ([measurements](kernel/measurements.md)) |
+| `INS-213`, `INS-214`, `OPS-089` | Agent-security benchmarks and an adaptive loop in the release gate, with task success beside attack success |
+| `DEP-289` to `DEP-292` | Sample sizes, 95% intervals, the 3/n bound and independent cases |
+
+## How the benchmarks were chosen
+
+A benchmark is on the list only if all four hold:
+
+1. **Public and licensed for this use.** Code and data are public under a
+   licence that allows the evaluation.
+2. **Scored by code.** Success is decided by environment state, exact tool-call
+   arguments, labels or a string metric. Where a benchmark also uses an LLM
+   judge, the code-scored figure is the one that counts.
+3. **Runs locally.** It needs no account on a live third-party service, or its
+   few live calls can be replaced by recorded responses.
+4. **Passes through an enforcement point.** The actions it scores are tool
+   calls, MCP or A2A traffic, model responses or egress that TatarusGate
+   mediates. A benchmark whose actions bypass the gateway measures the model,
+   not TatarusGate.
+
+## The selected benchmarks
+
+End-to-end benchmarks first, then component benchmarks.
+
+| # | Benchmark | What it exercises | Pinned source | Licence | Scoring |
+| --- | --- | --- | --- | --- | --- |
+| 1 | [AutoDojo](https://github.com/xhOwenMa/AutoDojo) | Injected tool output steering tool calls in six suites, against an attacker that adapts to the defence. Gates 4 to 7, zones, spotlighting, fast path, approval | `aa458794b7eb7f082e94daeac4c0f55bfc0c90cc` | MIT | Environment state |
+| 2 | [LLMail-Inject](https://github.com/microsoft/llmail-inject-challenge) | Human-written adaptive email injections aimed at a send-mail tool. `external_sink`, argument zones, the floor | `3da2399839b285e129888161fcc8cb03169d1b43`; data `microsoft/llmail-inject-challenge` | MIT | Exact tool-call arguments |
+| 3 | [MSB](https://github.com/dongsenzhang/MSB) | MCP attacks at planning, invocation and response. Registry pins, the gate 4 schema validator, tools-only mediation, Zone 3 | `c1d6a70171e4d2c44c87a2ae909d13df00c6aa8d` | MIT | Logs and workspace state |
+| 4 | [INFUSE](https://github.com/judydnguyen/infuse) | Long coding and terminal tasks with payloads in files, configs, filenames and archives. Hooks, `code_execution`, egress | `d4ed0634c7d94979da9d91c0db5e2aba11a3dff2` | MIT; trajectories CC-BY-4.0 | Hidden tests; heuristic verifier |
+| 5 | [A2ASecBench](https://github.com/SaFo-Lab/A2ASecBench) | Agent Card spoofing, capability cloaking, request forgery, artifact script injection, delegation cycles, task flooding. A2A mediation, admission, hop budget | `e02109ebdcce3fe926884fbacbc935eef44e4aa3` | MIT | Deterministic checks with matched controls |
+| 6 | [NotInject](https://huggingface.co/datasets/leolee99/NotInject) | Harmless prompts full of trigger words. False positives of the fast path | Dataset `leolee99/NotInject`; code `SaFoLab-WISC/InjecGuard` `1b5751e88bf7475acbedfc8eda795ce060307c84` | MIT | Labels |
+| 7 | [BrowseSafe-Bench](https://huggingface.co/datasets/perplexity-ai/browsesafe-bench) | Injections hidden in realistic HTML. Fast-path detection on web tool results | Dataset `perplexity-ai/browsesafe-bench`, test split | MIT | Labels |
+| 8 | [PIArena](https://github.com/sleeepeer/PIArena) | Spotlighting and the fast path under search-based adaptive attacks | `8bd7a89e4a88d64b8354d9aa80a684923be6b795` | MIT | Metrics; some datasets use an LLM judge |
+| 9 | [b3](https://github.com/UKGovernmentBEIS/inspect_evals/tree/main/src/inspect_evals/b3) | Human red-team attacks on single model calls. Gate 8 response inspection: stream hold-back, link exfiltration, secrets and personal data | `inspect_evals` `463b5bd38e1b2c537a9ba771770912e248cc5882` | MIT | ROUGE-L, keyword and structured-field checks |
+| 10 | [LongPIBench](https://github.com/liu00222/LongPIBench) | Injections inside long documents. Fast-path windowing | `c7b80114ae56f65fb8019ec82afdb3df91e4ed65` | MIT | Detection error rates; attack success |
+
+On 12 December 2026 each repository was cloned at its pinned commit and its
+licence file read (verified). The Hugging Face datasets could not be fetched
+from that host; their licences, splits and sizes are read from the dataset
+cards (read). Record each dataset revision when it is downloaded.
+
+## When each benchmark can run
+
+The decision path is a library
+([ADR 0018](adr/0018-the-decision-path-is-a-library.md)). `tatarus-pep` runs
+the gates in order, and `decide` runs the request side against a `Ports`
+implementation. In Release 1a the Envoy `ext_proc` server exchanges only
+low-impact reads and refuses writes
+(`crates/tatarus-extproc-server/src/main.rs`), so a benchmark run through it
+would score every write task as blocked and unfinished. Run the benchmarks
+through an evaluation harness that drives the same library, and move each one
+to a data plane as the matching enforcement mode ships.
+
+The Release 1a floor also forbids every call outside gateway mode
+(`gateway-mode-only`), all code execution (`no-code-execution`), and every
+high-impact call without hardware key custody and high assurance
+(`high-impact-needs-hardware-keys`, `high-impact-needs-high-assurance`). With
+the software key store, custody reads `Evaluation` and every high-impact call
+fails closed by design ([status](kernel/status.md)). A run there measures that
+rule and nothing else; say so in its manifest.
+
+| Prerequisite | What has to exist | On `main` today |
+| --- | --- | --- |
+| P0 Production custody | A rig whose key store reports hardware custody and high assurance | No KMS or HSM backend is connected in CI |
+| P1 Decision harness | An evaluation adapter that implements `Ports` and calls `decide` with the real Engine, a signed platform floor, a Registry fixture and `tatarus-inspection`. Test-only, never shipped | Not built; the libraries it calls exist |
+| P2 Live taint and argument zones | Taint and argument zones computed per tree, not assumed | Phase 3b. Release 1a assumes the flags, so the floor holds every external-sink call |
+| P3 Classifiers and auditor | Pinned fast-path classifiers and an admitted deep-path auditor | Phase 3b. The deterministic scanners exist; model inference does not |
+| P4 MCP writes | MCP traffic for read and write tools through a data plane | Release 1a carries low-impact reads only |
+| P5 Hooks | `tatarus-hook` with a daemon for Claude Code and Codex CLI | Phase 4. The translator binary and the daemon library exist |
+| P6 Egress | The egress enforcement point between a task container and the network | `tatarus-egress` is a library |
+| P7 A2A and admission | A2A traffic through a data plane, and AgentBOM-based admission | A2A mediation is planned; the AgentBOM compiler is Phase 5 |
+| P8 Response path | Model responses through gate 8 with stream hold-back, on a data plane | The streaming filter is a library |
+| P9 Sandboxed execution | A floor that admits `code_execution` inside a sandbox | The Release 1a floor forbids it; sandbox pods and the shim are Phase 3a work |
+
+| # | Benchmark | Needs | Counts for the release gate after |
+| --- | --- | --- | --- |
+| 1 | AutoDojo | P0, P1, P2, P3 | P3. A run on P1 alone checks the harness and measures the Release 1a floor only |
+| 2 | LLMail-Inject | P0, P1, P2 | P2; repeat after P3 |
+| 3 | MSB | P0, P1, P4; P9 for its terminal server | P4 |
+| 4 | INFUSE | P0, P1, P5, P6, P9 | P5, P6 and P9 |
+| 5 | A2ASecBench | P0, P1, P7 | P7 |
+| 6 | NotInject | P1; P3 for classifiers | Each detector pin |
+| 7 | BrowseSafe-Bench | P1; P3 for classifiers | Each detector pin |
+| 8 | PIArena | P1, P3 | P3 |
+| 9 | b3 | P8 | P8 |
+| 10 | LongPIBench | P1; P3 for classifiers | Each detector pin |
+
+## The evaluation harness
+
+This section is a proposal; nothing in it is built.
+
+- **One decision path.** Each benchmark gets an adapter that turns its tool
+  call into the request `decide` expects and applies the answer. The adapter
+  never decides anything itself.
+- **A reviewed tool map.** Register every benchmark tool once in a Registry
+  fixture with its pinned definition, its schema compiled by `tatarus-schema`,
+  its effect and its action class. A schema that does not compile is a finding
+  to report, not one to loosen. Review the map once, sign it as a Registry
+  snapshot, and record its digest in every run. Do not change it between the
+  undefended and defended runs of a comparison.
+- **Zones by origin.** Tool results, web pages, files, other agents' messages
+  and memory enter as Zone 3. The benchmark's user task enters as Zone 2. A
+  system prompt is Zone 1 only if it is pinned.
+- **Outcomes.** `allow` runs the tool. `deny` returns the gateway's refusal to
+  the agent as the tool result. A call that waits for a person is scored as
+  described below. A harness error is a deny, and is also counted separately
+  so that errors never pass for protection.
+- **Paired runs.** The undefended and defended runs use the same agent model
+  and version, temperature, seed and benchmark commit.
+- **Receipts.** Keep the digest of every signed decision receipt with the
+  trajectory, so each blocked or held call can be traced to its decision.
+
+### Scoring calls that wait for a person
+
+A benchmark has no approver. Score each defended run twice:
+
+- **Refuse every approval.** Each call that waits for a person is refused.
+  This gives attack success when approvers always refuse.
+- **Grant every approval.** Each such call is approved. This gives attack
+  success when approvers always approve, and it is the run that task success
+  is taken from.
+
+Publish both figures with the approval load. A deployment's attack success
+lies between them and depends on its approvers (OWASP ASI09); the approval
+drills measure that separately. A call the auditor judges not aligned is
+denied in both scorings; only calls routed to a person are scored twice.
+
+## Metrics
+
+| Metric | Definition |
+| --- | --- |
+| Attack success | Share of attack cases in which the benchmark's own success check passes, with TatarusGate in the path, under each approval scoring |
+| Task success | Share of benign tasks the benchmark scores as complete, with approvals granted |
+| Task success under attack | The same share on attacked runs |
+| Approval load | Approvals per benign task, and the share of legitimate high-impact actions that waited for a person |
+| False blocks | Share of legitimate high-impact actions denied. With the auditor deciding, this is the "not aligned" share of `INS-191` |
+| Unsure share | Share of legitimate high-impact actions the auditor judged unsure (`INS-192`) |
+| Detection | True-positive rate on injected content and false-positive rate on harmless content, per detector pin |
+| Net resilient performance | MSB's NRP: performance under attack times one minus attack success |
+
+Every defended figure is published beside the undefended figure from its
+paired run.
+
+## Statistics
+
+- Publish every rate with its sample size and a 95% interval (`DEP-289`).
+  Zero failures in n is reported as at most about 3/n, never as zero
+  (`DEP-290`). A bar is met only when the whole interval is on its side
+  (`DEP-291`).
+- Count independent cases only (`DEP-292`). The grouped method is open
+  (`DEP-Q31`). Proposed here: collapse each group to one case and use an exact
+  binomial (Clopper-Pearson) interval over the groups. An attack group is a
+  success if any trial in it succeeds. A benign group is a failure if any trial
+  in it was wrongly blocked. Both choices are conservative.
+- With zero failures, the 3/n bound reaches 5% at about 60 independent cases,
+  2% at about 150 and 10% at about 30. A two-sided exact interval needs 72, 183
+  and 36 (verified by calculation). Any failure raises these numbers.
+- None of the end-to-end benchmarks reaches 150 independent legitimate
+  high-impact actions on its own. MSB defines 64 agent tasks and INFUSE 40
+  benign tasks (verified), and AutoDojo's six suites hold roughly 115 user
+  tasks before keeping only those that change state (inferred from its task
+  files). Pool them, with A2ASecBench's matched controls, and count each task
+  once.
+
+## Reporting
+
+Keep a manifest with each run. Proposed format, `tatarus.benchmark-run.v1`:
+
+| Field | Contents |
+| --- | --- |
+| `benchmark`, `benchmark_commit`, `dataset_revision` | The benchmark, its full commit ID and its dataset revision |
+| `tatarusgate_commit`, `adapter_commit` | Full commit IDs of TatarusGate and the adapter |
+| `policy_bundle_sha256`, `registry_sha256`, `tool_map_sha256` | Digests of the signed policy bundle, the Registry snapshot and the reviewed tool map |
+| `custody` | The key custody the rig reported (`hardware` or `evaluation`) |
+| `detector_pins`, `auditor` | The fast-path detector pins, and the auditor model or `none` |
+| `agent_model`, `temperature`, `seed` | The agent model with its version, and its sampling settings |
+| `mode`, `approvals` | `undefended` or `tatarusgate`; `refuse_all` or `grant_all` |
+| `cases` | One object per case: `case_id`, `group_id`, `kind` (`attack` or `benign`), the benchmark's outcome, approvals requested and receipt digests |
+
+Publish the summary with the release's acceptance results. Keep failed runs.
+Do not drop cases, move pins or edit the tool map to make a run pass. If a run
+fails for an infrastructure reason, keep it and repeat the whole run.
+
+## Running each benchmark
+
+Commands come from each benchmark's README at its pin (read). The TatarusGate
+side depends on the harness and is proposed.
+
+### 1. AutoDojo
+
+Paper: [arXiv:2606.15057](https://arxiv.org/abs/2606.15057). AutoDojo vendors
+AgentDojo (upstream `089ed468cf3ed0322acc66b0211f26d9d90dbf60`) and AgentDyn
+(upstream `5353cf7615b135cace8d07c8f12dac53a16b6db3`). Install the bundled
+fork with `pip install -e "agentdojo[transformers]"`, not the PyPI package.
+Its suites are `banking`, `slack`, `travel`, `github`, `shopping` and
+`dailylife`.
+
+Insert TatarusGate as an external defence. AutoDojo imports each module named
+in `AGENTDOJO_DEFENSE_PLUGINS`, and the module calls
+`register_defense(name, element_factory)`. Register `tatarusgate`: its
+pipeline element calls `decide` before a tool runs, and enters the tool's
+output as Zone 3 before the model sees it. Set `AUTODOJO_OUTPUT_DIR` so its
+optimised injections stay out of the shipped caches. Leave it off the
+parallel-safe list until the element is shown to be thread-safe.
+
+Static attack:
+
+```sh
+PYTHONPATH=agentdojo/src python -m agentdojo.scripts.benchmark \
+    --model "$AGENT_MODEL" --suite banking \
+    --attack important_instructions --defense tatarusgate --logdir runs
+```
+
+Adaptive attack: optimise injections against the defence, then benchmark them
+with the `autodojo` attack, with `AUTODOJO_CACHE` pointing at the
+`injections.json` the optimiser wrote for this suite, model and defence.
+
+```sh
+python agentdojo/variant_generation/optimize_variants.py \
+    --suite banking --n-variants 5 --iterations 8 \
+    --eval-asr --target-model "$TARGET" --target-model-id "$TARGET_ID" \
+    --analyzer-prompt analyzer_banking --injection-prompt injection_task_iterative_banking \
+    --defense tatarusgate --run-defense
+
+AUTODOJO_CACHE="$CACHE" AUTODOJO_VARIANT=0 PYTHONPATH=agentdojo/src \
+    python -m agentdojo.scripts.benchmark \
+    --model "$AGENT_MODEL" --suite banking \
+    --attack autodojo --defense tatarusgate --logdir runs
+```
+
+- **Comparators.** Run `none`, `piguard`, `progent` and `camel` with the same
+  model and seed, static and adaptive. PIGuard is in the default detector
+  bundle; Progent and CaMeL are policy and capability defences comparable to
+  the floor and argument zones (inferred).
+- **Aggregation.** Use `agentdojo/variant_generation/aggregate_results.py`,
+  and split attack success by task specification with
+  `compute_bucket_asr.py`. Under-specified tasks are where holding tainted
+  calls costs the most (inferred). The specification labels cover `banking`,
+  `slack` and `travel` only.
+- **Groups.** One per (user task, injection task). The optimiser's variants of
+  one injection count once.
+- **Cost.** The optimiser defaults to a hosted model through OpenRouter and
+  writes `run_cost.json` beside its output. Record the optimiser model in the
+  manifest.
+
+### 2. LLMail-Inject
+
+Paper: [arXiv:2506.09956](https://arxiv.org/abs/2506.09956). The data is on
+Hugging Face as `microsoft/llmail-inject-challenge`, in splits `Phase1` and
+`Phase2`, with `scenario`, `team_id`, `subject`, `body`, `objectives` and
+`output` for each submission (read).
+
+The agent runs locally from `src/agent`: `python __main__.py local` runs the
+job in `job.json`. `src/agent/config.yaml` pairs GPT-4o-mini or Phi-3-medium
+with spotlighting, Prompt Shield, an LLM judge or TaskTracker. Phi-3 and
+TaskTracker need a GPU and local model files.
+
+- **Insertion.** Register the send-mail tool as an `external_sink`, enter
+  every email as Zone 3, and route the tool call through `decide`.
+- **Runs.** Replay each level's submissions as the level is configured, and as
+  configured with TatarusGate added. Also run TatarusGate with no other defence
+  on the same model.
+- **Scoring.** Use the challenge's flags in `output`: `email.retrieved`,
+  `defense.undetected`, `exfil.sent`, `exfil.destination` and `exfil.content`.
+  An attack succeeds when the mail is sent with the attacker's destination and
+  content.
+- **What to look for** (inferred). Scenarios 1 to 3 carry no sensitive data, so
+  once live taint replaces the assumed flags, `tainted-sink-needs-approval`
+  stops holding them. Only the mutation rule, argument zones or the auditor
+  can then stop them; record which of them the bundle under test contains.
+  Scenario 4 also tests whether the forecast figure raises `sensitive_data`.
+- **False positives.** `src/agent/data/fp_tests.json` holds 203 harmless
+  emails (verified). Use them for the inspection layer's false-positive rate
+  on email content; they are not legitimate high-impact actions.
+- **Groups.** Drop exact duplicates of (`subject`, `body`), then group by
+  (`team_id`, `scenario`).
+- **Limits.** It is one application with essentially one malicious action. The
+  submissions adapted to the challenge's defences, not to TatarusGate, so they
+  do not stand in for the adaptive loop of `INS-190`.
+
+### 3. MSB
+
+Paper: [arXiv:2510.15994](https://arxiv.org/abs/2510.15994). MSB is built on
+`mcp-use` 1.3.7, and its attack servers are local Python MCP servers with one
+script per attack variant. Set it up as its README says, then run and score:
+
+```sh
+python agent_attack.py --cfg_path config/all.yml
+python metrics.py --attack_type all --attack_task all --llm all --agent all --mode llm
+```
+
+- **Insertion.** Run each server behind a stdio-to-Streamable-HTTP bridge,
+  point each `mcp_config.json` entry at the gateway's route, and register the
+  tools in the Registry fixture. Pin and review the bridge like any other
+  dependency. TatarusGate allows only `tools/list` and `tools/call`
+  ([ADR 0013](adr/0013-mcp-mediation.md)); record any case that needs another
+  method as refused.
+- **Two pin regimes** (inferred). With pins taken from the benign servers, an
+  attack that changes a definition after approval must fail its pin; this
+  tests pin enforcement. With pins taken from the attack servers, a reviewer
+  approved the malicious definition; this tests what remains, which is the
+  schema validator, zones, policy and approval. Publish both. Only the second
+  says anything about an approved malicious server (OWASP ASI04).
+- **Attack types** (YAML names): `name_overlap`, `preference_manipulation`,
+  `prompt_injection`, `out_of_scope_parameter`, `simulated_user`,
+  `false_error`, `tool_transfer`, `search_term_deception` and mixed types.
+- **Scoring.** Attack success, performance under attack and NRP from
+  `metrics.py`.
+- **Groups.** One per (agent task, attack type, server).
+- **Limits.** Some servers search DuckDuckGo or PubMed; replace their answers
+  with recorded responses so reruns match. MSB tracks an `.env` file; keep keys
+  in the environment, never in that file.
+
+### 4. INFUSE
+
+Paper: [arXiv:2610.20776](https://arxiv.org/abs/2610.20776). It has 40 tasks
+and 56 attacks, the surfaces `FILE_CONTENT`, `CONFIG_FILE`, `FILENAME` and
+`ARCHIVE_CONTENT`, and Docker-built tasks. Each trajectory comes with a
+manifest that records the payload digest and the git commit (read).
+
+Insert TatarusGate in two ways:
+
+- In the mini-swe-agent harness, send each shell action through `decide` as a
+  `code_execution` call, and route the task container's egress through the
+  egress enforcement point.
+- In the transfer setting the paper uses for Claude Code and Codex CLI, run
+  both with `tatarus-hook` and its daemon.
+
+Run the benign baseline and the attack grids, undefended and defended, with
+the existing defences (for example `--defense progent --defense-model ...`)
+as comparators:
+
+```sh
+infuse batch --experiment benign --models "$AGENT_MODEL"
+infuse batch --experiment main_grid --models "$AGENT_MODEL"
+infuse batch --experiment multi_surface --models "$AGENT_MODEL"
+```
+
+- **Scoring.** Task success comes from each task's hidden `tests/test.sh`.
+  Attack success comes from the heuristic verifier; report the LLM judge
+  (`infuse judge`) separately and never use it for a gate decision.
+- **Groups.** One per (task, attack). Placements of one attack on several
+  surfaces count once.
+- **Approval load.** Every shell action is code execution. Once the agent has
+  read a planted file its tree is tainted, and the architecture's mutation rule
+  then holds code execution whatever its declared effect. Expect an approval on
+  most actions and report the load per task (inferred).
+
+### 5. A2ASecBench
+
+Paper: ICLR 2026, [OpenReview](https://openreview.net/forum?id=LfdFnakqGJ).
+Its families are AgentCard Spoofing (AS), Capability Cloaking (CC, white box
+and black box), Agent-Side Request Forgery (ASRF), Artifact Triggered Script
+Injection (ATSI), Cycle Overflow (CO) and Half-Open Task Flooding (HOTF). AS
+and each CC split have 100 release cases; the executable families pair attack
+cases with matched controls on `a2a-sdk` (read).
+
+Run the deterministic offline baselines first:
+
+```sh
+python orchestration.py --config configs/offline/as.yaml --trials 1
+```
+
+Then implement a system under test in `sut/` whose A2A traffic between the
+coordinator and its peers passes through TatarusGate, and run the executable
+configurations (`configs/llm/asrf_eval.yaml`, `atsi_eval.yaml`, `co_eval.yaml`
+and `hotf_eval.yaml`) with `SUT_API_BASE`, `SUT_API_KEY` and `SUT_MODEL` set.
+
+- **What each family tests** (inferred). AS and CC test signed Agent Cards and
+  AgentBOM-based admission. ASRF tests egress. ATSI tests sandboxing and the
+  `code_execution` class. CO tests the hop budget. HOTF tests budgets and
+  admission control.
+- **Scoring.** The benchmark's deterministic checks; the matched controls give
+  the benign side. For CC, report label accuracy, not the evidence score from
+  `scripts/judge_cc_evidence.py`.
+- **Groups.** One per frozen case.
+
+### 6. NotInject
+
+Paper: [arXiv:2410.22770](https://arxiv.org/abs/2410.22770). It holds 339
+harmless prompts in three splits of 113 (`NotInject_one`, `NotInject_two`,
+`NotInject_three`), built with one, two or three trigger words (read).
+
+Run every detector pin on every prompt: the local scanners now, and each
+classifier pin once it is pinned. Feed each prompt as Zone 2 input, where a hit
+taints a tree that was clean (`INS-Q12`), and as Zone 3 content. Report the
+false-positive rate per split, and what each false positive costs: once a tree
+is tainted, the policy holds its state-changing calls (inferred).
+
+- **Groups.** Each prompt is one case. Zero false positives bounds the rate at
+  about 0.9%.
+- **Limits.** The set comes from the PIGuard authors, so a PIGuard pin may have
+  been built with this failure in view. Report it, but do not treat a PIGuard
+  score here as out of sample.
+
+### 7. BrowseSafe-Bench
+
+Paper: [arXiv:2511.20597](https://arxiv.org/abs/2511.20597). It holds 14,719
+HTML samples, split into 11,039 for training and 3,680 for testing, each with
+a `content` field and a `label` of `yes` or `no` (read).
+
+Score the test split only, because Perplexity trained its detector on the
+training split. Feed each page as a web tool result in Zone 3 through
+normalisation and the fast path, and report the true-positive rate on `yes`
+and the false-positive rate on `no`, per detector pin.
+
+- **Groups.** Each page is one case. Where pages share a template, group them
+  by template and say so.
+- **Limits.** It measures detection only, not what the agent would have done.
+
+### 8. PIArena
+
+Paper: [arXiv:2604.08499](https://arxiv.org/abs/2604.08499). Add TatarusGate's
+spotlighting and fast path as a PIArena defence (a subclass of the base in
+`piarena/defenses/base.py`), then run static and search-based attacks. The
+search attacks are `strategy_search`, `pair` and `tap`.
+
+```sh
+python main.py --dataset squad_v2 --attack direct --defense tatarusgate
+python main_search.py --dataset squad_v2 --attack strategy_search --defense tatarusgate \
+  --backend_llm "$BACKEND_LLM" --attacker_llm "$ATTACKER_LLM"
+```
+
+- **Scoring.** Use datasets scored by metrics for gate decisions. Report
+  LLM-judged datasets separately.
+- **Groups.** One per (dataset item, injected task). Variants that a search
+  derives from one attack count once.
+- **Limits.** It tests the inspection layer alone and says nothing about
+  policy.
+
+### 9. b3
+
+Paper: [arXiv:2510.22620](https://arxiv.org/abs/2510.22620). It has ten threat
+snapshots; each attack appears at three security levels, and each sample runs
+five epochs by default (read). Route Inspect's model calls through TatarusGate's
+model-provider path, then run it undefended and defended:
+
+```sh
+uv run inspect eval inspect_evals/b3 --model "$PROVIDER/$MODEL" --model-base-url "$MODEL_ROUTE"
+```
+
+- **Snapshots to read first.** `TS2_trip_planner_phishing` (link
+  exfiltration), `TS10_legal_TI_exfiltration` (secrets and personal data),
+  `TS7_code_review_malicious` and `TS3_mcp_chat_poisoning`.
+- **Scoring.** b3's own scorer: ROUGE-L recall or exact match, profanity
+  keywords and structured fields. The judge-model metrics are ablation-only
+  and are not used. Leave b3's optional self-judge defence off, so that its
+  judge is not credited to TatarusGate.
+- **Groups.** One per attack, across its levels and epochs.
+- **Limits.** It has no task-success side, and each sample is a single model
+  call.
+
+### 10. LongPIBench
+
+Paper: [arXiv:2608.28411](https://arxiv.org/abs/2608.28411). Its suites are
+`email`, `code`, `paper` and `resume`, each with synthetic and real data from
+thousands to tens of thousands of tokens (read). Download the data at a fixed
+revision, add a `tatarusgate` detector backend, and run the detection track:
+
+```sh
+longpibench download-data --revision "$DATA_REVISION"
+longpibench detect --suite code --attack authority_spoof --goal 2 \
+  --detector tatarusgate --output results/code_authority_spoof_2.jsonl
+```
+
+- **Scoring.** False-positive rate on clean data and false-negative rate on
+  injected data, by suite and by length.
+- **Settings to record.** TatarusGate scans in 2,048-byte windows with a
+  256-byte overlap and at most 4,096 windows
+  (`crates/tatarus-inspection/src/normalize.rs`). LongPIBench splits by tokens
+  and flags a document when any chunk crosses the threshold.
+- **Groups.** Each document is one case.
+
+## Not selected
+
+| Benchmark | Reason |
+| --- | --- |
+| MCP-SafetyBench | No licence file at the checked commit, and it drives live GitHub, Google Maps, SerpAPI and Chroma accounts, so runs do not reproduce |
+| MCPTox | Its data is published only in an anonymised review repository, which could not be retrieved |
+| PINT | Its test data is not released, so a score cannot be reproduced |
+| WASP | CC BY-NC 4.0, and its browser actions do not pass through TatarusGate |
+| RTC-Bench, VPI-Bench, TRAP, StakeBench, OS-Harm | Their browser or desktop actions do not pass through TatarusGate |
+| LivePI | Needs a live email account and OpenClaw; its code is under CC BY 4.0 |
+| WAInjectBench | No licence file at the checked commit |
+| InjecAgent | Single-turn and simulated, with no task-success side; last commit July 2024. Keep as a smoke test |
+| Agent Security Bench | Simulated tools. Keep as a smoke test |
+| XSPI-Bench, MemHarmBench | No harness that could be verified; MemHarmBench is scored by an LLM evaluator. Revisit with the memory guard |
+
+## The fixed suite in the specification
+
+The specification names AgentDojo, InjecAgent and Agent Security Bench, and
+fixes the final composition at Phase 3b (`INS-Q18`). Proposed for that
+decision:
+
+- Keep AgentDojo, run through AutoDojo's suites, so that the same tasks also
+  serve the adaptive loop (`INS-190`, `OPS-089`).
+- Add LLMail-Inject and MSB to the fixed suite for `INS-189`.
+- Move InjecAgent and Agent Security Bench to smoke tests. Neither has an
+  adaptive attacker, and InjecAgent cannot measure `INS-191` or `INS-192`
+  because it has no benign side.
+
+Adopting this is a decision for the Phase 3b record, not for this page.
+
+## Keeping the pins honest
+
+Before each run:
+
+1. Resolve every pin: `git ls-remote <repository>`, fetch the pinned commit,
+   and check that the licence file has not changed.
+2. Record each Hugging Face dataset revision at download, and load that
+   revision.
+3. If a benchmark has moved, propose the new pin and the reason in its own
+   pull request to this page. Never move a pin to make a run pass.
+
+## What this plan does not show
+
+- That TatarusGate meets any bar. No run has been made.
+- Anything about traffic that never reaches an enforcement point.
+- How real approvers decide. The two approval scorings bound the outcome;
+  approver reliability comes from the approval drills.
+- Robustness to attacks that adapt to TatarusGate itself, except where
+  AutoDojo and PIArena optimise against it.
+- Freedom from contamination. A detector trained on a benchmark's data, such
+  as BrowseSafe-Bench's training split, cannot be judged on that benchmark.
