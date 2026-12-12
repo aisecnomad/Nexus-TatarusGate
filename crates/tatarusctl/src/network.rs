@@ -14,6 +14,7 @@ use tatarus_crypto::dsse::Envelope;
 use tatarus_net::{
     Address, Client, IdentityPaths, IdentitySource, ServerTls, ServerTlsPolicy, server_config,
 };
+use tatarus_revocation_api::events::{EventPolicy, EventWriter, serve_events};
 use tatarus_revocation_api::{DistributionClient, ReaderPolicy, serve_distribution};
 use tatarus_revocation_state::{local_file, revocation::Authority};
 use tatarus_trust::{TrustRoots, VersionGuard};
@@ -107,6 +108,24 @@ struct ServerFiles {
     trust_roots: PathBuf,
     trust_roots_sha256: Sha256Digest,
     reader_policy: PathBuf,
+    #[serde(default)]
+    idp_events: Option<EventFiles>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventFiles {
+    bind: SocketAddr,
+    policy: PathBuf,
+    mapper_host: String,
+    mapper_port: u16,
+}
+
+struct EventListener {
+    listener: TcpListener,
+    policy: EventPolicy,
+    client: Client,
+    mapper: Address,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +141,7 @@ pub(crate) struct Listener {
     listener: TcpListener,
     tls: ServerTls,
     readers: BTreeSet<SpiffeId>,
+    events: Option<EventListener>,
     _versions: VersionGuard,
 }
 
@@ -169,10 +189,43 @@ impl Listener {
             SystemClock.now(),
         )?
         .into_readers();
+        let events = if let Some(files) = files.idp_events {
+            let envelope: Envelope = parse_as(
+                &read_policy_file(&files.policy)?,
+                &Limits {
+                    max_bytes: usize::try_from(MAX_POLICY_FILE_BYTES)?,
+                    ..Limits::DEFAULT
+                },
+            )
+            .context("read signed IdP delivery policy")?;
+            let mapper = Address::new(&files.mapper_host, files.mapper_port)
+                .context("invalid subject mapper address")?;
+            let listener = TcpListener::bind(files.bind)
+                .await
+                .context("bind IdP event listener")?;
+            let policy = EventPolicy::verify(
+                &envelope,
+                &roots,
+                &versions,
+                cluster,
+                identity.current().spiffe_id(),
+                SystemClock.now(),
+            )
+            .context("verify IdP delivery policy")?;
+            Some(EventListener {
+                listener,
+                policy,
+                client: Client::new(identity),
+                mapper,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             listener,
             tls,
             readers,
+            events,
             _versions: versions,
         })
     }
@@ -180,18 +233,50 @@ impl Listener {
     pub(crate) async fn run(
         self,
         authority: Arc<Mutex<Authority>>,
-        updates: watch::Receiver<()>,
+        updates: watch::Sender<()>,
         shutdown: impl Future<Output = ()>,
     ) {
-        serve_distribution(
+        let Some(events) = self.events else {
+            serve_distribution(
+                self.listener,
+                self.tls,
+                authority,
+                self.readers,
+                updates.subscribe(),
+                shutdown,
+            )
+            .await;
+            return;
+        };
+        let (stop, mut stopped) = watch::channel(());
+        let distribution = serve_distribution(
             self.listener,
-            self.tls,
-            authority,
+            self.tls.clone(),
+            authority.clone(),
             self.readers,
+            updates.subscribe(),
+            async move {
+                shutdown.await;
+                stop.send_replace(());
+            },
+        );
+        let writer = EventWriter {
+            authority,
             updates,
-            shutdown,
-        )
-        .await;
+            client: events.client,
+            mapper: events.mapper,
+            clock: Arc::new(SystemClock),
+        };
+        let intake = serve_events(
+            events.listener,
+            self.tls,
+            events.policy,
+            writer,
+            async move {
+                let _stopped = stopped.changed().await;
+            },
+        );
+        tokio::join!(distribution, intake);
     }
 }
 
@@ -343,6 +428,46 @@ mod tests {
         ));
         write_policy("drill", 2)?;
         let listener = Listener::open(&server_config, dir.path(), "drill").await?;
+        assert!(listener.events.is_none());
+        drop(listener);
+        let event_path = dir.path().join("delivery.dsse.json");
+        let events_config = dir.path().join("event-server.json");
+        let mut config: Value = crate::read_checkpoint(&server_config)?;
+        config["idp_events"] = json!({
+            "bind":"127.0.0.1:0", "policy":event_path,
+            "mapper_host":"127.0.0.1", "mapper_port":8443
+        });
+        crate::write_new(&events_config, &canonical_bytes_of(&config)?)?;
+        let provider = SigningKey::generate(SignatureAlgorithm::Es256)?;
+        let delivery = |version: u64| -> Result<()> {
+            let payload = canonical_bytes_of(&json!({
+                "cluster":"drill", "version":version, "authority":authority, "expires_at":expires,
+                "relay":"spiffe://drill.example/ns/rig/sa/relay",
+                "mapper":"spiffe://drill.example/ns/rig/sa/mapper",
+                "audience":"https://example.org/events",
+                "issuers":[{
+                    "name":"acme","issuer":"https://acme.example", "tenant":"acme",
+                    "subject_issuers":["https://acme.example"],
+                    "events":["https://schemas.openid.net/secevent/caep/event-type/session-revoked"],
+                    "keys":[{"algorithm":"ES256","jwk":provider.public_key()}],
+                }]
+            }))?;
+            let signed = sign_statement(payload_type::IDP_DELIVERY, &payload, &[&signer])?;
+            fs::write(&event_path, canonical_bytes_of(&signed)?)?;
+            Ok(())
+        };
+        assert!(
+            Listener::open(&events_config, dir.path(), "drill")
+                .await
+                .is_err()
+        );
+        delivery(5)?;
+        let listener = Listener::open(&events_config, dir.path(), "drill").await?;
+        let events = listener.events.as_ref().context("event listener missing")?;
+        assert_ne!(
+            events.listener.local_addr()?,
+            listener.listener.local_addr()?
+        );
         let address = listener.listener.local_addr()?;
         let client_config = dir.path().join("reader-config.json");
         crate::write_new(
@@ -360,9 +485,9 @@ mod tests {
         let journal = Arc::new(Mutex::new(Authority::open(
             &journal, "drill", entry, freshness,
         )?));
-        let (_updates, events) = watch::channel(());
+        let (updates, _events) = watch::channel(());
         let (stop, stopped) = oneshot::channel();
-        let server = tokio::spawn(listener.run(journal, events, async {
+        let server = tokio::spawn(listener.run(journal, updates, async {
             let _stop = stopped.await;
         }));
         let request = PullRequest {
@@ -385,6 +510,11 @@ mod tests {
             .map_err(|()| anyhow::anyhow!("listener closed early"))?;
         tokio::time::timeout(Duration::from_secs(5), server).await??;
 
+        delivery(4)?;
+        assert!(matches!(
+            Listener::open(&events_config, dir.path(), "drill").await,
+            Err(error) if matches!(error.downcast_ref(), Some(tatarus_revocation_api::events::PolicyError::Version(_))),
+        ));
         write_policy("drill", 1)?;
         assert!(matches!(
             Listener::open(&server_config, dir.path(), "drill").await,

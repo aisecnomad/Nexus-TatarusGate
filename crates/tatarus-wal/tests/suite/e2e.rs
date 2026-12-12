@@ -1339,3 +1339,130 @@ async fn the_health_of_a_fresh_replica_says_it_holds_nothing() {
         assert_eq!(health.conflicts_refused, 0);
     }
 }
+
+fn union_reader<'a>(cluster: &'a Cluster, grants: &'a WalAccess) -> tatarus_wal::UnionReader<'a> {
+    tatarus_wal::UnionReader::new(
+        Replication::quorum(cluster.specs(), 2).unwrap(),
+        &cluster.pki.roots,
+        grants,
+        100,
+    )
+}
+
+#[tokio::test]
+async fn replica_union_verifies_each_copy_and_keeps_a_lone_intent() {
+    use tatarus_wal::reconcile::FindingKind;
+
+    let cluster = Cluster::new(3).await;
+    let shared = cluster.intent(1);
+    let lone = cluster.intent(2);
+    let writer = cluster.transport(&engine(), None);
+    for spec in cluster.specs() {
+        writer.append(&spec, &shared, soon()).await.unwrap();
+    }
+    writer
+        .append(&cluster.replicas[2].spec(), &lone, soon())
+        .await
+        .unwrap();
+    let reader = cluster.transport(&auditor(), None);
+    let result = union_reader(&cluster, &default_access())
+        .read(&reader, NOW, soon())
+        .await
+        .unwrap();
+    assert_eq!(result.heads().len(), 3);
+    assert_eq!(result.heads()[&replica_id(2)].last_position, 2);
+    assert_eq!(result.records().intents.len(), 2);
+    assert!(result.unverified().is_empty());
+    let findings = result.reconcile(&tatarus_wal::ReceiptSummary::default(), NOW.plus(HOUR));
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::IntentWithoutOutcome)
+            .count(),
+        2
+    );
+    assert!(findings.iter().any(|f| f.records == [lone.digest()]));
+
+    // A good TLS session and a real signing key cannot replace the reader's writer grant.
+    let denied = union_reader(&cluster, &WalAccess::new())
+        .read(&reader, NOW, soon())
+        .await
+        .unwrap();
+    assert!(denied.records().intents.is_empty());
+    assert_eq!(denied.unverified().len(), 2);
+    assert!(
+        denied
+            .unverified()
+            .iter()
+            .all(|r| *r.error() == tatarus_wal::RecordError::WriterNotGranted)
+    );
+    let wrong = Pki::new(KeyCustody::Hardware);
+    let invalid = tatarus_wal::UnionReader::new(
+        Replication::quorum(cluster.specs(), 2).unwrap(),
+        &wrong.roots,
+        &default_access(),
+        100,
+    )
+    .read(&reader, NOW, soon())
+    .await
+    .unwrap();
+    assert!(invalid.records().intents.is_empty());
+    assert_eq!(invalid.unverified().len(), 2);
+    assert!(
+        invalid
+            .reconcile(&tatarus_wal::ReceiptSummary::default(), NOW)
+            .iter()
+            .all(|f| f.kind == FindingKind::UnverifiedRecord)
+    );
+}
+
+#[tokio::test]
+async fn replica_union_requires_every_replica_and_retries_after_recovery() {
+    let mut cluster = Cluster::new(3).await;
+    let reader = cluster.transport(&auditor(), None);
+    let outsider = cluster.transport(&outsider(), None);
+    let access = default_access();
+    assert!(
+        union_reader(&cluster, &access)
+            .read(&outsider, NOW, soon())
+            .await
+            .is_err()
+    );
+    let shared = cluster.intent(1);
+    cluster
+        .client(&engine(), DEADLINE)
+        .append(&shared)
+        .await
+        .unwrap();
+    cluster.wait_until_all_hold(&shared).await;
+    let short = tatarus_wal::UnionReader::new(
+        Replication::quorum(cluster.specs(), 2).unwrap(),
+        &cluster.pki.roots,
+        &access,
+        2,
+    );
+    assert!(matches!(
+        short.read(&reader, NOW, soon()).await,
+        Err(tatarus_wal::UnionError::Limit)
+    ));
+    cluster.replicas[2].stop().await;
+    assert!(
+        union_reader(&cluster, &access)
+            .read(&reader, NOW, soon())
+            .await
+            .is_err()
+    );
+    cluster.replicas[2].restart().await;
+    let result = union_reader(&cluster, &access)
+        .read(&reader, NOW, soon())
+        .await
+        .unwrap();
+    assert_eq!(result.records().intents.len(), 1);
+    assert_eq!(result.heads().len(), 3);
+    assert!(
+        union_reader(&cluster, &access)
+            .read(&reader, NOW, Instant::now())
+            .await
+            .is_err()
+    );
+}

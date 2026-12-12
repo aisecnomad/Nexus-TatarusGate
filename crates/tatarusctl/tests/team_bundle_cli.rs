@@ -1,4 +1,4 @@
-//! `tatarusctl policy verify --version-state` records a standalone team bundle's
+//! `tatarusctl policy verify --version-state PATH --advance-version-state` records a standalone team bundle's
 //! version only when two distinct policy signers signed it (`POL-131`;
 //! `CC-SWARM-022`, independent audit of the closed PRs).
 //!
@@ -62,6 +62,7 @@ fn verify(roots: &Path, digest: &str, bundle: &Path, state: &Path) -> Output {
             bundle.to_str().unwrap(),
             "--version-state",
             state.to_str().unwrap(),
+            "--advance-version-state",
             "--as-of-ms",
             &NOW_MS.to_string(),
         ])

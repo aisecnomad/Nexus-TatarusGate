@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
 	"testing"
@@ -510,6 +511,39 @@ func TestControlPlaneReconciler_ConcurrentRaceSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestUntrustedHeaderContractParity(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "untrusted-headers", "policy.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read untrusted-header contract: %v", err)
+	}
+	var policy struct {
+		Exact              []string `json:"exact"`
+		Prefixes           []string `json:"prefixes"`
+		UntrustedSpellings []string `json:"untrusted_spellings"`
+		TrustedSpellings   []string `json:"trusted_spellings"`
+	}
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		t.Fatalf("parse untrusted-header contract: %v", err)
+	}
+	if !reflect.DeepEqual(policy.Exact, UntrustedHeadersStrippedAtEdge) {
+		t.Fatalf("exact denylist drifted from the contract\ncontract: %#v\ngo: %#v", policy.Exact, UntrustedHeadersStrippedAtEdge)
+	}
+	if !reflect.DeepEqual(policy.Prefixes, UntrustedHeaderPrefixesStrippedAtEdge) {
+		t.Fatalf("prefix denylist drifted from the contract\ncontract: %#v\ngo: %#v", policy.Prefixes, UntrustedHeaderPrefixesStrippedAtEdge)
+	}
+	for _, spelling := range policy.UntrustedSpellings {
+		if !IsUntrustedEdgeHeader(spelling) {
+			t.Fatalf("IsUntrustedEdgeHeader(%q) = false, want true", spelling)
+		}
+	}
+	for _, spelling := range policy.TrustedSpellings {
+		if IsUntrustedEdgeHeader(spelling) {
+			t.Fatalf("IsUntrustedEdgeHeader(%q) = true, want false", spelling)
+		}
+	}
 }
 
 func TestEdgeHeaderStrippingSliceIsolationAndRollbackConvergence(t *testing.T) {

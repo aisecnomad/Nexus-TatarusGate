@@ -10,6 +10,9 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+fips = []
+
 [dependencies]
 tatarus-core.workspace = true
 aws-lc-rs.workspace = true

@@ -466,6 +466,21 @@ class Gateway(unittest.TestCase):
                     self.assertEqual((event["method"], wire["admitted"]), (request["method"], False))
                     self.assertEqual([call.args[0]["method"] for call in sends.call_args_list], ["tools/list"])
 
+    def test_catalog_pin_and_call_share_one_backend_connection(self):
+        """TG-AUD-085: tools/list and tools/call are one TLS connection."""
+        backend_connects = []
+        real_connect = http.client.HTTPSConnection.connect
+
+        def connect(sock, *args, **kwargs):
+            if sock.port == self.backend.server_port:
+                backend_connects.append(sock.port)
+            return real_connect(sock, *args, **kwargs)
+
+        with patch.object(http.client.HTTPSConnection, "connect", connect):
+            status, reply, _receipt = self.post()
+        self.assertEqual((status, reply.get("error")), (200, None), reply)
+        self.assertEqual(backend_connects, [self.backend.server_port])
+
     def test_upstream_refusal_and_outage(self):
         wrong_issuer = ec.generate_private_key(ec.SECP256R1()).public_key()
         with patch.object(self.backend, "issuer", wrong_issuer):
@@ -481,8 +496,8 @@ class Gateway(unittest.TestCase):
         egress = self.server.node.egress
         send = egress.send
 
-        def changed_output(request, mint):
-            result = send(request, mint)
+        def changed_output(request, mint, conn=None):
+            result = send(request, mint, conn)
             if request["method"] == "tools/call":
                 result["content"][0]["text"] = "unexpected upstream content"
             return result

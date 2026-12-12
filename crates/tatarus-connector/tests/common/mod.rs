@@ -73,7 +73,7 @@ pub fn domain() -> TrustDomain {
 
 /// The deployment.
 /// Issued certificates by workload and pod instance.
-type Identities = BTreeMap<(SpiffeId, Option<PodUid>), Arc<IdentitySource>>;
+type Identities = BTreeMap<(SpiffeId, Option<PodUid>), (Arc<IdentitySource>, Vec<u8>)>;
 
 pub struct World {
     pub ca: tatarus_devpki::DevCa,
@@ -173,6 +173,7 @@ impl World {
         let finance = Namespace::parse("finance").unwrap();
         let scopes = BTreeSet::from([scope("records:read"), scope("records:write")]);
         MinimalEntryCatalogDoc {
+            federation: Vec::new(),
             schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
             version: 1,
             trust_domain: domain(),
@@ -196,6 +197,9 @@ impl World {
                 ]),
             }],
             backends: vec![MinimalBackendEntry {
+                high_impact_tools: BTreeSet::new(),
+                external_sink: false,
+                cumulative_limits: BTreeMap::new(),
                 name: BackendName::parse(CONNECTOR_NAME).unwrap(),
                 namespace: finance,
                 spiffe_id: self.connector.clone(),
@@ -253,7 +257,7 @@ impl World {
     pub fn source(&self, id: &SpiffeId, pod: Option<&PodUid>) -> Arc<IdentitySource> {
         let key = (id.clone(), pod.cloned());
         let mut identities = self.identities.lock().unwrap();
-        if let Some(source) = identities.get(&key) {
+        if let Some((source, _)) = identities.get(&key) {
             return source.clone();
         }
         let issued = self
@@ -267,7 +271,7 @@ impl World {
         )
         .unwrap();
         let source = IdentitySource::fixed(workload, self.clock.clone());
-        identities.insert(key, source.clone());
+        identities.insert(key, (source.clone(), issued.certificate_der().to_vec()));
         source
     }
 
@@ -288,6 +292,7 @@ impl World {
     ) -> MintedToken {
         svc.mint_root(
             RootMintRequest {
+                session: None,
                 edge_caller: self.edge.clone(),
                 client_id: "edge-web".to_owned(),
                 sub: Subject::Service(spiffe("finance", "scheduler")),
@@ -323,12 +328,22 @@ impl World {
         now: UnixMillis,
     ) -> MintedToken {
         let root = self.root(svc, agent, now);
+        let pod = agent.pod_uid().unwrap();
+        let key = (agent.spiffe_id().clone(), Some(pod.clone()));
+        let der = self.identities.lock().unwrap().get(&key).unwrap().1.clone();
+        let forwarded = self
+            .source(&self.token_service, None)
+            .current()
+            .verify_forwarded_svid(&[der.into()], agent.spiffe_id(), pod, now)
+            .unwrap();
         svc.exchange(
             ExchangeRequest {
+                canonical_request: None,
+                approval: None,
                 subject_token: root.compact_jws,
                 caller: ExchangeCaller::Gateway {
                     peer: gateway.clone(),
-                    actor: agent.clone(),
+                    actor: forwarded.actor().clone(),
                 },
                 target_backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
                 target_tool: None,
@@ -374,6 +389,8 @@ impl World {
         let root = self.root(svc, agent, now);
         svc.exchange(
             ExchangeRequest {
+                canonical_request: None,
+                approval: None,
                 subject_token: root.compact_jws,
                 caller: ExchangeCaller::Direct(agent.clone()),
                 target_backend: BackendName::parse(CONNECTOR_NAME).unwrap(),

@@ -47,13 +47,44 @@ quota. Both reports use the same rig, workload and sampling interval.
 
 ```sh
 python3 tools/ci/reference_rig.py upstream.json fork.json \
-  --upstream-revision "$upstream_commit" --fork-revision "$fork_commit"
+  --upstream-revision "$upstream_commit" --fork-revision "$fork_commit" \
+  --upstream-sha256 "$upstream_report_digest" --fork-sha256 "$fork_report_digest"
 ```
+
+The source revisions must match the upstream and fork commits in `tools/ci/agentgateway.lock`
+in order. For release review, take both lowercase SHA-256 report digests from the independently
+authenticated build evidence. The comparator hashes the bytes it parses. Omitting both digests
+keeps the local diagnostic mode and sets `report_digests_checked` to `false`. A numerical
+`passes` result alone does not qualify the run. A digest mismatch requires recovering the
+original report or repeating the run with fresh provenance.
 
 The command returns `1` when the comparison exceeds either budget and `2` when evidence is
 incomplete or the test conditions differ. Release review authenticates the source and raw
 measurement artifacts before accepting the comparison. The measured release result remains open
 until both builds run on the reference rig.
+
+## Linux FIPS candidate
+
+From a committed Linux checkout, use the pinned Rust toolchain with Python
+3.12 or later, CMake, Go, libclang and binutils. Build the separate artifact
+and run the Rust workspace tests with the FIPS provider enabled.
+
+```sh
+cargo install --locked --version 0.73.2 bindgen-cli
+python3 -B tools/ci/build_fips.py --regression
+```
+
+The builder stages the commit with the pinned FIPS dependency profile and
+checks the Rust binding checksums. It verifies the AWS-LC 4.0.0 source
+archive against the certificate's security policy before compiling the
+static module and generating bindings from the installed headers. The CLI checks
+module mode, version, self-test and its rustls provider before handling every
+command. Use `tatarusctl fips-status` to print the result for this build.
+
+The **Linux FIPS candidate** workflow records hosted build and regression
+evidence. Release 2 qualification also needs the deployment operating
+environment and approved-mode evidence recorded against the module's security
+policy. [NIST CMVP certificate 5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596)
 
 ## Implementation Notes
 

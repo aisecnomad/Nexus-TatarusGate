@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ba791acc961884f8ad1fcb7d5746ace94d78544e23df93b71bfc5ccc0251442f # shrinks to zone = Zone2
+cc 80ca81d45c9545e77aedd3e229da79a254840ca115d7540c9beedcfc5f37e725 # shrinks to partition = Scratchpad, zone = Zone2
+cc 0666906bcb566739a603578567ac2641ccadf22cbb1ecfa8fc08773e532e1d07 # shrinks to taint = TaintFlags { untrusted_content: true, sensitive_data: false }, zone = Zone1

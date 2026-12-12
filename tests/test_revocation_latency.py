@@ -1,8 +1,11 @@
+from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import revocation_latency as drill
@@ -73,6 +76,7 @@ class RevocationLatencyTests(unittest.TestCase):
             "schema": drill.SCHEMA,
             "run": "a" * 32,
             "unix_ms": 1,
+            "head": HEAD,
             "committed_monotonic_ns": COMMIT,
             "gateways": [{"gateway": "watcher-1", "outcome": "denied", "latency_ns": 4,
                           "denied_monotonic_ns": COMMIT + 4}],
@@ -86,3 +90,114 @@ class RevocationLatencyTests(unittest.TestCase):
         row["gateways"][0]["latency_ns"] = 5
         with self.assertRaisesRegex(ValueError, "invalid denial timing"):
             drill.load_evidence(io.StringIO(json.dumps(row) + "\n"), 1)
+
+
+class SustainedDrillTests(unittest.TestCase):
+    MINUTE = 60_000
+
+    def sample(self, minute, latency=1):
+        gateway = {"gateway": "watcher-1", "outcome": "denied", "latency_ns": latency,
+                   "denied_monotonic_ns": COMMIT + latency}
+        return {
+            "schema": drill.SCHEMA, "run": f"{minute:032x}", "unix_ms": minute * self.MINUTE,
+            "committed_monotonic_ns": COMMIT, "head": {"sequence": 1, "hash": f"{minute:064x}"},
+            "gateways": [gateway], "slowest": gateway,
+        }
+
+    def test_smoke_measurement_does_not_cover_a_month(self):
+        sample = self.sample(1)
+        self.assertTrue(drill.rolling_summary([sample], 2 * self.MINUTE)["meets_local_target"])
+        result = drill.sustained_summary([sample], 2 * self.MINUTE)
+        self.assertEqual(result["missing_minutes"], 43_199)
+        self.assertFalse(result["meets_sustained_local_target"])
+
+    def test_window_requires_every_minute_and_no_padding(self):
+        with patch.object(drill, "WINDOW_MS", 3 * self.MINUTE):
+            samples = [self.sample(i) for i in (1, 2, 3, 4, 5)]
+            now = 5 * self.MINUTE + 35_000
+            # Closed minutes 2–4. Keep both boundary minutes in rolling storage.
+            summary = drill.sustained_summary(samples, now)
+            self.assertTrue(summary["meets_sustained_local_target"])
+            self.assertEqual(summary["rounds"], 3)
+            samples[2]["unix_ms"] += self.MINUTE - 1
+            self.assertTrue(drill.sustained_summary(samples, now)["meets_sustained_local_target"])
+            samples[2]["unix_ms"] += 1
+            result = drill.sustained_summary(samples, now)
+            self.assertFalse(result["meets_sustained_local_target"])
+            self.assertEqual(result["missing_minutes"], 1)
+            self.assertEqual(result["extra_rounds"], 1)
+
+    def test_window_check_reads_without_modifying_or_starting_a_drill(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(drill, "WINDOW_MS", 3 * self.MINUTE):
+            path = Path(folder) / "history"
+            rows = [self.sample(i) for i in (1, 2, 3)]
+            now = 4 * self.MINUTE + 59_999
+
+            def verify(expected):
+                source = "".join(json.dumps(row) + "\n" for row in rows)
+                path.write_text(source)
+                path.chmod(0o600)
+                output = io.StringIO()
+                with patch.object(sys, "argv", ["drill", "--check-window", "--evidence", str(path),
+                                               "--gateways", "1"]), redirect_stdout(output), \
+                        patch.object(drill.time, "time_ns", return_value=now * 1_000_000):
+                    self.assertEqual(drill.main(), 0 if expected else 1)
+                self.assertEqual(json.loads(output.getvalue())["meets_sustained_local_target"], expected)
+                self.assertEqual(path.read_text(), source)
+
+            verify(True)
+            rows[1] = self.sample(2, latency=drill.NS)
+            verify(False)
+            rows[1] = self.sample(2)
+            rows[1]["gateways"] = [{"gateway": "watcher-1", "outcome": "unavailable"}]
+            rows[1]["slowest"] = None
+            verify(False)
+            rows.pop(1)
+            verify(False)
+
+    def test_restart_refuses_ambiguous_history_before_append(self):
+        valid = json.dumps(self.sample(1)) + "\n"
+        repeated_commit = {**self.sample(2), "head": self.sample(1)["head"]}
+        for history in (
+            valid.replace('"watcher-1"', '"watcher-2"'),
+            valid.replace('"outcome":', '"outcome": "missed", "outcome":'),
+            valid.replace('"sequence": 1', '"sequence": true'),
+            valid + json.dumps(repeated_commit) + "\n",
+            valid.rstrip(),
+            json.dumps(self.sample(4)) + "\n",
+            json.dumps(self.sample(2)) + "\n" + valid,
+        ):
+            with self.subTest(history=history), self.assertRaises(ValueError):
+                drill.load_evidence(io.StringIO(history), 3 * self.MINUTE, drill.SCHEMA, 1)
+
+    def test_failed_round_survives_restart_and_next_measurement_waits_for_its_slot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "evidence"
+            argv = ["drill", str(path.parent / "missing-executable"), "--evidence", str(path),
+                    "--gateways", "1", "--rounds", "1"]
+            now = self.MINUTE * 1_000_000
+            with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
+                    patch.object(drill.time, "time_ns", return_value=now):
+                self.assertEqual(drill.main(), 1)
+            output = io.StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(output), \
+                    patch.object(drill.time, "time_ns", side_effect=[now, now, 2 * now, 2 * now]), \
+                    patch.object(drill.time, "sleep") as sleep:
+                self.assertEqual(drill.main(), 1)
+            sleep.assert_called_once_with(60)
+            summary = json.loads(output.getvalue())
+            self.assertEqual(summary["rolling"]["outcomes"]["no_commit_evidence"], 2)
+            self.assertEqual(summary["sustained"]["outcomes"]["no_commit_evidence"], 1)
+            self.assertFalse(summary["sustained"]["meets_sustained_local_target"])
+
+    def test_check_never_creates_history_or_reads_an_active_or_writable_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "evidence"
+            with self.assertRaises(FileNotFoundError), drill.evidence_file(path, readonly=True):
+                pass
+            with drill.evidence_file(path):
+                with self.assertRaises(BlockingIOError), drill.evidence_file(path, readonly=True):
+                    pass
+            path.chmod(0o660)
+            with self.assertRaises(ValueError), drill.evidence_file(path, readonly=True):
+                pass

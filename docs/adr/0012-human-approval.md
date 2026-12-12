@@ -68,7 +68,8 @@ and a short code that defeats a signing page that lies.
   notice is whatever the deployer's implementation makes it. With no
   independent channel, entry mode gives no protection, and the documentation
   says so.
-- Secure Payment Confirmation is not built.
+- [ADR 0031](0031-payment-confirmation.md) adds an opt-in server profile for
+  Secure Payment Confirmation. Native browser and hardware qualification remain open.
 - Tested with a software authenticator, and with a browser's virtual
   authenticator where the end-to-end suite runs. Not tested with hardware
   security keys.

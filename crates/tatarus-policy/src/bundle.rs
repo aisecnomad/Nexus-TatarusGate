@@ -282,18 +282,17 @@ pub enum FindingKind {
     #[error("policy uses `context` as a whole value; read its attributes instead")]
     WholeContextUse,
     /// A team permit constrains neither principal, action nor resource and
-    /// has no condition that restricts it: no `when` clause, or only `when`
-    /// and `unless` clauses guaranteed to hold for every request.
+    /// has no condition this crate can show restricts it.
     ///
     /// "Unconstrained" includes a scope that the schema allows anyway
     /// (`principal is Tatarus::Agent`, `resource is Tatarus::Tool`, an action
-    /// list or disjunction covering both actions). Guaranteed-true conditions
-    /// include constant folding of boolean operators and literal comparisons,
-    /// schema-required `has` checks, reflexive equality / `in` / `like "*"` /
-    /// `containsAll([])` on total pure expressions, excluded-middle
-    /// disjunctions (`P || !P`, `x == c || x != c`, `x < c || x >= c`), and
-    /// domain-guaranteed bounds (`context.hops_left >= 0`,
-    /// `principal.trust_tier >= 0`, `principal.autonomy_level >= 1`).
+    /// list or disjunction covering both actions). A `when` or `unless`
+    /// restricts the permit only when the guard can show it does not hold for
+    /// every request (a comparison, membership, boolean attribute or method
+    /// call on the request, or a boolean combination of those). A folded
+    /// tautology does not, and neither does a shape the analysis does not
+    /// recognise: an unmodelled always-true condition must not scope a
+    /// permit. An `unless` alone does not scope one.
     #[error(
         "permit is unscoped: principal, action and resource are unconstrained and no condition restricts it"
     )]
@@ -1351,18 +1350,16 @@ fn inspect_structure(
         }
     }
 
-    // A permit that is scoped to nothing and conditioned on nothing permits
-    // every call. `when { true }` and the other conditions that fold to a
-    // constant true are the same as having no condition.
+    // A permit whose head admits every request permits every call unless a
+    // condition demonstrably refuses some of them. A condition the guard
+    // cannot classify does not count (TG-AUD-005): enumerating tautologies
+    // leaves the next unmodelled always-true shape as a permit-all.
     if matches!(owner, BundleOwner::Team(_)) && policy.effect() == CedarEffect::Permit {
         let covers_everything = covers_whole_scope(policy, schema);
         if covers_everything {
-            match conditions.always_hold(Some(schema)) {
-                Ok(constant_true) => {
-                    if constant_true || !facts.has_when {
-                        kinds.push(FindingKind::UnscopedPermit);
-                    }
-                }
+            match conditions.team_permit_conditions_restrict(Some(schema)) {
+                Ok(true) => {}
+                Ok(false) => kinds.push(FindingKind::UnscopedPermit),
                 Err(fault) => kinds.push(not_analysable(fault)),
             }
         }
@@ -2211,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn known_limit_a_condition_that_is_true_for_every_request_but_is_not_a_constant_is_accepted() {
+    fn known_limit_a_condition_that_is_true_for_every_request_but_is_not_a_constant_is_refused() {
         // Grok-6, TG-AUD-005, AG-AUD-028: Domain-bounded comparisons, excluded-middle
         // disjunctions, exhaustive action disjunctions, schema-required `has` checks,
         // reflexive pure paths, wildcard `like "*"`, and `containsAll([])` are all
@@ -2251,6 +2248,22 @@ mod tests {
             "containsAll([]) must still emit UnscopedPermit"
         );
         assert!(load_team(empty_set_text).is_err());
+
+        // Literal decimal comparisons are true for every request and are not
+        // a shape the constant folder reduces. They must not scope a head that
+        // admits every principal, action and resource.
+        for condition in [
+            r#"decimal("1.0000") < decimal("2.0000")"#,
+            r#"decimal("1.0000") <= decimal("9.0000")"#,
+        ] {
+            let text = format!(
+                r#"@id("all") permit (principal, action, resource) when {{ {condition} }};"#
+            );
+            assert!(
+                errors(&lint_team(&text)).contains(&&FindingKind::UnscopedPermit),
+                "{condition}"
+            );
+        }
     }
 
     const FORBID_HEAD: &str =

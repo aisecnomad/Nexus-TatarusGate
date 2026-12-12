@@ -855,6 +855,38 @@ fn journals_and_retained_inputs_require_operator_write_control() -> Result<()> {
 }
 
 #[test]
+fn a_private_file_is_one_only_its_owner_can_use() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    use tatarus_revocation_state::local_file::{open_private_read, open_trusted_read};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("secret");
+    fs::write(&path, b"key")?;
+
+    // The owner alone, whatever the owner may do with it.
+    for mode in [0o600, 0o400, 0o700] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        assert!(open_private_read(&path).is_ok(), "mode {mode:o}");
+    }
+    // Anything for group or other, read included: a secret that another account can read is one
+    // it can use. The same files are fine to trust as a public file when only reads are open.
+    for mode in [0o640, 0o604, 0o644, 0o660, 0o606, 0o601, 0o610, 0o666] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        assert!(open_private_read(&path).is_err(), "mode {mode:o}");
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert!(open_trusted_read(&path).is_ok());
+
+    // A link to a good file, and something that is not a file, are not a private file.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let link = dir.path().join("link");
+    symlink(&path, &link)?;
+    assert!(open_private_read(&link).is_err());
+    assert!(open_private_read(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
 fn journals_refuse_filesystem_aliases_before_appending() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let journal = dir.path().join("receipts");

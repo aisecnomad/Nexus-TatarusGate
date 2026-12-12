@@ -12,6 +12,7 @@ use tatarus_core::{
 };
 
 use crate::approval::RotaSchedule;
+use crate::assurance::{self, AssuranceDeny};
 use crate::backend::ToolEntry;
 use crate::file::RegistryFile;
 
@@ -21,6 +22,9 @@ pub const ROTA_LOOKAHEAD: Duration = Duration::from_secs(24 * 60 * 60);
 /// The kind of a [`Finding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FindingCode {
+    /// An irreversible grant is denied by the signed route and backend assurance
+    /// preflight. The reason is part of the stable code.
+    AssuranceGap(AssuranceDeny),
     /// An agent of autonomy level L1 or L2 is granted a scope that contains a tool that
     /// writes. L1 and L2 may use read-only tools only, so the grant is either a mistake or
     /// a level that is set too low.
@@ -52,6 +56,7 @@ impl FindingCode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::AssuranceGap(reason) => reason.as_str(),
             Self::LowAutonomyWriteScope => "low_autonomy_write_scope",
             Self::ReadOnlyExternalSink => "read_only_external_sink",
             Self::SmallApproverGroup => "small_approver_group",
@@ -65,6 +70,9 @@ impl FindingCode {
     #[must_use]
     pub const fn describe(self) -> &'static str {
         match self {
+            Self::AssuranceGap(_) => {
+                "an agent grant reaches an irreversible tool without the required route and backend assurance"
+            }
             Self::LowAutonomyWriteScope => {
                 "an agent of autonomy level L1 or L2 is granted a scope that contains a tool that writes"
             }
@@ -167,6 +175,48 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
     }
 
     for agent in &file.agents {
+        for grant in &agent.grants {
+            for route in file
+                .routes
+                .iter()
+                .filter(|route| route.backend == grant.backend)
+            {
+                let backend = file.backends.iter().find(|b| b.name == route.backend);
+                let remote = file
+                    .remote_saas_mcp
+                    .iter()
+                    .find(|b| b.name == route.backend);
+                let tools = backend
+                    .map(|b| b.tools.as_slice())
+                    .or_else(|| remote.map(|r| r.tools.as_slice()));
+                if let Some(tools) = tools {
+                    for tool in tools
+                        .iter()
+                        .filter(|tool| grant.scopes.contains(&tool.scope))
+                    {
+                        let result = match (backend, remote) {
+                            (Some(backend), _) => assurance::preflight(route, backend, tool, now),
+                            (None, Some(remote)) => {
+                                assurance::preflight_remote(route, remote, tool)
+                            }
+                            (None, None) => continue,
+                        };
+                        if let Err(reason) = result {
+                            warn(
+                                FindingCode::AssuranceGap(reason),
+                                format!(
+                                    "{}/{}/{}/{}",
+                                    agent.name.as_str(),
+                                    route.id.as_str(),
+                                    grant.backend.as_str(),
+                                    tool.name.as_str()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if !matches!(
             agent.autonomy_level(),
             AutonomyLevel::L1 | AutonomyLevel::L2

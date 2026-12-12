@@ -5,7 +5,8 @@
 //! - the credential must not belong to a revoked approver and its `rp_id` must
 //!   equal the Approval Verifier's relying-party ID;
 //! - `clientDataJSON` must be strict JSON (`tatarus_canon::parse`) with
-//!   `type == "webauthn.get"`, the exact HTTPS origin of the Approval Verifier,
+//!   `type == "webauthn.get"` (or `payment.get` with exact signed payment
+//!   data for a payment ticket), the exact HTTPS origin of the Approval Verifier,
 //!   `crossOrigin` absent or `false`, `topOrigin` absent, and `challenge` equal
 //!   to `base64url(SHA-256("tatarusgate/webauthn-challenge/v1\x00" || challenge_id || H))`;
 //! - `authenticatorData` must match `SHA-256(rp_id)`, set **both** `UP` and
@@ -23,6 +24,7 @@ use tatarus_core::{KeyId, PersonId, RuleId, Sha256Digest, UserHandle};
 use tatarus_crypto::{SignatureAlgorithm, b64url_encode, constant_time_eq, sha256};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId};
 
+use crate::payment::PaymentConfirmation;
 use crate::ticket::ChallengeId;
 
 /// Domain tag for WebAuthn challenge derivation (`ADR 0012`).
@@ -159,9 +161,10 @@ pub struct AssertionResponse<'a> {
 /// Unforgeable witness that a registered authenticator signed `(challenge_id, H)`
 /// with user presence and user verification at the Approval Verifier's origin.
 ///
-/// All fields are private so only [`verify_assertion`] can construct one.
+/// Only the signature verifier can construct one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAssertion {
+    pub(crate) payment_binding: Option<Sha256Digest>,
     person: PersonId,
     user: Option<UserHandle>,
     key_id: KeyId,
@@ -248,8 +251,8 @@ pub enum AssertionError {
     /// `clientDataJSON` failed size or strict JSON parsing checks.
     #[error("malformed clientDataJSON: {0}")]
     ClientData(&'static str),
-    /// `clientDataJSON.type` is not `"webauthn.get"`.
-    #[error("clientDataJSON type is not webauthn.get")]
+    /// Signed ceremony type or payment data differs from the requested profile.
+    #[error("clientDataJSON ceremony does not match the ticket")]
     WrongCeremonyType,
     /// `clientDataJSON.challenge` does not match `SHA-256(domain || 0x00 || random || H)`.
     #[error("clientDataJSON challenge mismatch")]
@@ -309,6 +312,26 @@ pub fn verify_assertion(
     ceremony: &Ceremony<'_>,
     response: &AssertionResponse<'_>,
 ) -> Result<VerifiedAssertion, AssertionError> {
+    verify_bound(
+        rp,
+        approver,
+        credential,
+        stored_sign_count,
+        ceremony,
+        response,
+        None,
+    )
+}
+
+pub(crate) fn verify_bound(
+    rp: &RelyingParty,
+    approver: &ApproverEntry,
+    credential: &Credential,
+    stored_sign_count: u32,
+    ceremony: &Ceremony<'_>,
+    response: &AssertionResponse<'_>,
+    payment: Option<&PaymentConfirmation>,
+) -> Result<VerifiedAssertion, AssertionError> {
     if !constant_time_eq(
         response.credential_id.as_bytes(),
         credential.credential_id.as_str().as_bytes(),
@@ -325,7 +348,7 @@ pub fn verify_assertion(
         return Err(AssertionError::UnknownCredential);
     }
 
-    verify_client_data(rp, ceremony, response.client_data_json)?;
+    verify_client_data(rp, ceremony, response.client_data_json, payment)?;
     let (flags, sign_count) = verify_authenticator_data(rp, response.authenticator_data)?;
 
     let client_hash = sha256(response.client_data_json);
@@ -369,6 +392,7 @@ pub fn verify_assertion(
     }
 
     Ok(VerifiedAssertion {
+        payment_binding: payment.map(PaymentConfirmation::binding),
         person: approver.person.clone(),
         user: approver.user.clone(),
         key_id: credential.public_key.key_id().clone(),
@@ -385,6 +409,7 @@ fn verify_client_data(
     rp: &RelyingParty,
     ceremony: &Ceremony<'_>,
     client_data_json: &[u8],
+    payment: Option<&PaymentConfirmation>,
 ) -> Result<(), AssertionError> {
     if client_data_json.is_empty() || client_data_json.len() > MAX_CLIENT_DATA_BYTES {
         return Err(AssertionError::ClientData("empty or exceeds 4096 bytes"));
@@ -409,7 +434,14 @@ fn verify_client_data(
             | Value::Object(_) => None,
         }
     };
-    if str_field("type") != Some("webauthn.get") {
+    let expected_type = if payment.is_some() {
+        "payment.get"
+    } else {
+        "webauthn.get"
+    };
+    if str_field("type") != Some(expected_type)
+        || obj.get("payment") != payment.map(PaymentConfirmation::display)
+    {
         return Err(AssertionError::WrongCeremonyType);
     }
     let expected_challenge = encoded_webauthn_challenge(&ceremony.challenge_id, ceremony.h);

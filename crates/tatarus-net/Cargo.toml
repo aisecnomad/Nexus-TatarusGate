@@ -10,6 +10,9 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+fips = ["tatarus-crypto/fips"]
+
 [dependencies]
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
@@ -24,6 +27,7 @@ http-body-util.workspace = true
 http.workspace = true
 bytes.workspace = true
 prost.workspace = true
+rustix.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zeroize.workspace = true

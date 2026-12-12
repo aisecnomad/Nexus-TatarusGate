@@ -1,0 +1,514 @@
+//! Exercise the memory guard at its read, write and search entry points.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tatarus_core::{
+    BackendName, DataZone, GroupName, ManualClock, Namespace, OperationId, SpiffeId, Subject,
+    TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
+};
+use tatarus_crypto::{Secret, sha256};
+use tatarus_inspection::{DetectorPin, SpotlightingSeed};
+use tatarus_memory::{
+    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MAX_SEARCH_ENTRIES, Owner,
+    Partition, PartitionTrust, Record, SCRATCHPAD_LIFETIME, Session, Source, Store, Unavailable,
+};
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct TestStore {
+    records: Mutex<BTreeMap<EntryKey, Record>>,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+impl Store for TestStore {
+    async fn get(&self, key: &EntryKey) -> Result<Option<Record>, Unavailable> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.records.lock().unwrap().get(key).map(|entry| Record {
+            provenance: entry.provenance.clone(),
+            text: entry.text.clone(),
+        }))
+    }
+
+    async fn insert(&self, record: &Record) -> Result<Insert, Unavailable> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        let mut records = self.records.lock().unwrap();
+        let key = record.provenance.key.clone();
+        if let Some(original) = records.get(&key) {
+            return Ok(Insert::Existing(Box::new(original.provenance.clone())));
+        }
+        records.insert(
+            key,
+            Record {
+                provenance: record.provenance.clone(),
+                text: record.text.clone(),
+            },
+        );
+        Ok(Insert::Written)
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    deny: AtomicBool,
+    fail_taint: AtomicBool,
+    taint: Mutex<Vec<(Txn, TaintFlags)>>,
+}
+
+impl Enforcement for Gate {
+    async fn current_taint(&self, session: &Session<'_>) -> Result<TaintView, Unavailable> {
+        if self.fail_taint.load(Ordering::Relaxed) {
+            return Err(Unavailable);
+        }
+        let flags = self
+            .taint
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(tree, _)| tree == session.tree)
+            .fold(TaintFlags::CLEAN, |flags, (_, next)| flags.join(*next));
+        Ok(TaintView::Known(flags))
+    }
+
+    fn permits(&self, _: &Session<'_>, _: &EntryKey, _: Action) -> Result<bool, Unavailable> {
+        Ok(!self.deny.load(Ordering::Relaxed))
+    }
+
+    async fn raise_taint(&self, tree: &Txn, flags: TaintFlags) -> Result<(), Unavailable> {
+        if self.fail_taint.load(Ordering::Relaxed) {
+            return Err(Unavailable);
+        }
+        self.taint.lock().unwrap().push((tree.clone(), flags));
+        Ok(())
+    }
+}
+
+struct Rig {
+    alice: Subject,
+    groups: BTreeSet<GroupName>,
+    key: EntryKey,
+    actor: SpiffeId,
+    tree: Txn,
+    seed: SpotlightingSeed,
+    detector: DetectorPin,
+    clock: ManualClock,
+    store: TestStore,
+    gate: Gate,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let alice = UserHandle::from_bytes([7; 8]);
+        Self {
+            alice: Subject::User(alice.clone()),
+            groups: BTreeSet::from([GroupName::parse("operations").unwrap()]),
+            key: EntryKey {
+                partition: Partition {
+                    tenant: Namespace::parse("finance").unwrap(),
+                    store: BackendName::parse("memory").unwrap(),
+                    domain: BackendName::parse("eu-internal").unwrap(),
+                    owner: Owner::Personal(alice),
+                    trust: PartitionTrust::Curated,
+                },
+                id: OperationId::from_random([1; 16]),
+            },
+            actor: SpiffeId::parse("spiffe://example.org/ns/finance/sa/agent").unwrap(),
+            tree: Txn::from_random([2; 16]),
+            seed: SpotlightingSeed::from_secret(&Secret::new(&[3; 32])),
+            detector: DetectorPin::new("local", "1", "norm", 5_000, 8_000).unwrap(),
+            clock: ManualClock::new(UnixMillis::from_secs(1_000)),
+            store: TestStore::default(),
+            gate: Gate::default(),
+        }
+    }
+
+    fn session(&self) -> Session<'_> {
+        Session {
+            tenant: &self.key.partition.tenant,
+            domain: &self.key.partition.domain,
+            subject: &self.alice,
+            groups: &self.groups,
+            actor: &self.actor,
+            tree: &self.tree,
+            taint: TaintView::Known(TaintFlags::CLEAN),
+            sensitive_route: false,
+            sensitive_memory_enabled: false,
+            automatic_read: false,
+            spotlight: &self.seed,
+            turn: 1,
+        }
+    }
+
+    fn guard(&self) -> Guard<'_, TestStore, Gate> {
+        Guard::new(
+            &self.store,
+            &self.gate,
+            &self.clock,
+            GuardConfig {
+                detector: &self.detector,
+                policy_digest: sha256(b"test policy"),
+                curated_lifetime: Duration::from_secs(3_600),
+                compliance_list: None,
+            },
+        )
+    }
+
+    fn scratch(&self) -> EntryKey {
+        let mut entry = self.key.clone();
+        entry.partition.trust = PartitionTrust::Scratchpad;
+        entry
+    }
+}
+
+fn source() -> Source {
+    Source {
+        tool: ToolName::parse("remember").unwrap(),
+        model: None,
+        zone: DataZone::Zone2,
+        agent_output: false,
+    }
+}
+
+#[tokio::test]
+async fn tenant_domain_and_personal_scope_are_checked_before_storage() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let key = &rig.key;
+    guard
+        .write(&rig.session(), key.clone(), source(), "Monday review")
+        .await
+        .unwrap();
+
+    let other_tenant = Namespace::parse("research").unwrap();
+    let other_domain = BackendName::parse("us-internal").unwrap();
+    let bob = Subject::User(UserHandle::from_bytes([8; 8]));
+    let unauthorized = [
+        Session {
+            tenant: &other_tenant,
+            ..rig.session()
+        },
+        Session {
+            domain: &other_domain,
+            ..rig.session()
+        },
+        Session {
+            subject: &bob,
+            ..rig.session()
+        },
+    ];
+    for session in unauthorized {
+        assert!(matches!(
+            guard.read(&session, key).await,
+            Err(Error::Hidden)
+        ));
+        assert!(matches!(
+            guard
+                .write(&session, key.clone(), source(), "Other note")
+                .await,
+            Err(Error::Denied)
+        ));
+    }
+    assert_eq!(rig.store.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), 1);
+    let original = guard.read(&rig.session(), key).await.unwrap();
+    assert_eq!(original.text.as_str(), "Monday review");
+    assert_eq!(original.zone, DataZone::Zone2);
+    assert!(rig.gate.taint.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn team_membership_allows_scratch_access_without_direct_curated_writes() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let mut key = rig.key.clone();
+    key.partition.owner = Owner::Team(GroupName::parse("operations").unwrap());
+    assert!(matches!(
+        guard
+            .write(&rig.session(), key.clone(), source(), "Shared note")
+            .await,
+        Err(Error::Denied)
+    ));
+    key.partition.trust = PartitionTrust::Scratchpad;
+    guard
+        .write(&rig.session(), key.clone(), source(), "Shared note")
+        .await
+        .unwrap();
+
+    let groups = BTreeSet::new();
+    let outsider = Session {
+        groups: &groups,
+        ..rig.session()
+    };
+    assert!(matches!(
+        guard.read(&outsider, &key).await,
+        Err(Error::Hidden)
+    ));
+    assert_eq!(rig.store.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        guard.read(&rig.session(), &key).await.unwrap().zone,
+        DataZone::Zone3
+    );
+}
+
+#[tokio::test]
+async fn missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let unverified = Session {
+        taint: TaintView::Unknown,
+        ..rig.session()
+    };
+    assert!(matches!(
+        guard
+            .write(&unverified, rig.key.clone(), source(), "Quick note")
+            .await,
+        Err(Error::Denied)
+    ));
+    let scratch = rig.scratch();
+    let entry = guard
+        .write(&unverified, scratch.clone(), source(), "Quick note")
+        .await
+        .unwrap();
+    assert_eq!(entry.expires_at, entry.written_at.plus(SCRATCHPAD_LIFETIME));
+
+    rig.gate.fail_taint.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        guard.read(&rig.session(), &scratch).await,
+        Err(Error::Unavailable(_))
+    ));
+    rig.gate.fail_taint.store(false, Ordering::Relaxed);
+    let entry = guard.read(&rig.session(), &scratch).await.unwrap();
+    assert_eq!(entry.zone, DataZone::Zone3);
+    assert!(entry.text.starts_with("«TG:Z3:"));
+    assert!(entry.text.contains("Quick note"));
+    assert_eq!(
+        rig.gate.taint.lock().unwrap().as_slice(),
+        &[(
+            rig.tree.clone(),
+            TaintFlags {
+                untrusted_content: true,
+                sensitive_data: false,
+            }
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_clean_session_snapshot_cannot_outlive_a_scratch_read() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    guard
+        .write(&session, rig.scratch(), source(), "Remember this")
+        .await
+        .unwrap();
+    let entry = guard.read(&session, &rig.scratch()).await.unwrap();
+    assert_eq!(entry.zone, DataZone::Zone3);
+    let before = rig.store.writes.load(Ordering::Relaxed);
+    assert!(matches!(
+        guard
+            .write(&session, rig.key.clone(), source(), "Remember this")
+            .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(before, rig.store.writes.load(Ordering::Relaxed));
+    assert!(!rig.store.records.lock().unwrap().contains_key(&rig.key));
+    let another = Txn::from_random([9; 16]);
+    guard
+        .write(
+            &Session {
+                tree: &another,
+                ..session
+            },
+            rig.key.clone(),
+            source(),
+            "Independent",
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_live_taint_denies_a_clean_curated_write() {
+    let rig = Rig::new();
+    rig.gate.fail_taint.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        rig.guard()
+            .write(&rig.session(), rig.key.clone(), source(), "No write")
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn retries_preserve_original_expiry_and_reject_different_bytes() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let scratch = rig.scratch();
+    let first = guard
+        .write(&rig.session(), scratch.clone(), source(), "The first note")
+        .await
+        .unwrap();
+    rig.clock.set(first.written_at.plus(Duration::from_secs(2)));
+    let retry = guard
+        .write(&rig.session(), scratch.clone(), source(), "The first note")
+        .await
+        .unwrap();
+    assert_eq!(retry.expires_at, first.expires_at);
+    assert!(matches!(
+        guard
+            .write(
+                &rig.session(),
+                scratch.clone(),
+                source(),
+                "Replacement note"
+            )
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    rig.clock.set(first.expires_at);
+    assert!(matches!(
+        guard.read(&rig.session(), &scratch).await,
+        Err(Error::Hidden)
+    ));
+    assert!(matches!(
+        guard
+            .write(&rig.session(), scratch, source(), "The first note")
+            .await,
+        Err(Error::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn denied_routes_and_sensitive_content_never_write_to_the_store() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let sensitive = Session {
+        sensitive_route: true,
+        ..rig.session()
+    };
+    assert!(matches!(
+        guard
+            .write(&sensitive, rig.key.clone(), source(), "Internal note")
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        guard
+            .write(
+                &rig.session(),
+                rig.scratch(),
+                source(),
+                "Contact user@example.test"
+            )
+            .await,
+        Err(Error::Screened)
+    ));
+
+    rig.gate.deny.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        guard
+            .write(&rig.session(), rig.key.clone(), source(), "Internal note")
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        guard.read(&rig.session(), &rig.key).await,
+        Err(Error::Hidden)
+    ));
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.store.reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn search_drops_altered_and_wrong_store_chunks_and_labels_the_remainder() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let scratch = rig.scratch();
+    guard
+        .write(&rig.session(), scratch.clone(), source(), "Scratch note")
+        .await
+        .unwrap();
+    guard
+        .write(&rig.session(), rig.key.clone(), source(), "Curated note")
+        .await
+        .unwrap();
+    rig.store
+        .records
+        .lock()
+        .unwrap()
+        .get_mut(&rig.key)
+        .unwrap()
+        .text = Zeroizing::new("Changed note".to_owned());
+    let mut different_store = scratch.clone();
+    different_store.partition.store = BackendName::parse("separate-store").unwrap();
+
+    let result = guard
+        .read_search(
+            &rig.session(),
+            &[
+                scratch.clone(),
+                different_store,
+                rig.key.clone(),
+                scratch.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result
+            .entries
+            .iter()
+            .map(|entry| &entry.key)
+            .collect::<Vec<_>>(),
+        [&scratch]
+    );
+    assert_eq!(result.zone, Some(DataZone::Zone3));
+    assert!(matches!(
+        guard
+            .read_search(
+                &rig.session(),
+                &vec![scratch; MAX_SEARCH_ENTRIES.saturating_add(1)]
+            )
+            .await,
+        Err(Error::Limit)
+    ));
+}
+
+#[tokio::test]
+async fn automatic_reads_do_not_reingest_a_trees_own_output() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let generated = Source {
+        agent_output: true,
+        ..source()
+    };
+    guard
+        .write(&rig.session(), rig.key.clone(), generated, "Generated note")
+        .await
+        .unwrap();
+    let auto_read = Session {
+        automatic_read: true,
+        ..rig.session()
+    };
+    assert!(matches!(
+        guard.read(&auto_read, &rig.key).await,
+        Err(Error::Hidden)
+    ));
+    let new_tree = Txn::from_random([4; 16]);
+    let later = Session {
+        tree: &new_tree,
+        ..auto_read
+    };
+    assert_eq!(
+        guard.read(&later, &rig.key).await.unwrap().text.as_str(),
+        "Generated note"
+    );
+}
