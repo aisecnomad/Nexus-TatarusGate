@@ -57,6 +57,8 @@ mod b64;
 pub mod ct;
 pub mod digest;
 pub mod dsse;
+#[cfg(feature = "fips")]
+pub mod fips;
 mod framing;
 pub mod jws;
 pub mod kdf;

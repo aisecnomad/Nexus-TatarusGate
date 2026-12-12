@@ -1,0 +1,126 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1cb79eff..ae01d3a5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -180,2 +180,17 @@
+ [[package]]
++name = "aws-lc-fips-sys"
++version = "0.14.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b744eed18cd75d814effdf2aba2880f912abe0fe1c327b361341d31aba9a7005"
++dependencies = [
++ "bindgen",
++ "cc",
++ "cmake",
++ "dunce",
++ "fs_extra",
++ "pkg-config",
++ "regex",
++]
++
++[[package]]
+ name = "aws-lc-rs"
+@@ -185,2 +200,3 @@
+ dependencies = [
++ "aws-lc-fips-sys",
+  "aws-lc-sys",
+@@ -210,2 +226,21 @@
+ [[package]]
++name = "bindgen"
++version = "0.73.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
++dependencies = [
++ "bitflags",
++ "cexpr",
++ "clang-sys",
++ "log",
++ "prettyplease",
++ "proc-macro2",
++ "quote",
++ "regex",
++ "rustc-hash",
++ "shlex",
++ "syn 2.0.119",
++]
++
++[[package]]
+ name = "bit-set"
+@@ -377,2 +412,11 @@
+ [[package]]
++name = "cexpr"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
++dependencies = [
++ "nom",
++]
++
++[[package]]
+ name = "cfg-if"
+@@ -439,2 +483,13 @@
+ [[package]]
++name = "clang-sys"
++version = "1.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
++dependencies = [
++ "glob",
++ "libc",
++ "libloading",
++]
++
++[[package]]
+ name = "clap"
+@@ -1327,2 +1382,12 @@
+ [[package]]
++name = "libloading"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
++dependencies = [
++ "cfg-if",
++ "windows-link",
++]
++
++[[package]]
+ name = "libredox"
+@@ -1748,2 +1813,12 @@
+ [[package]]
++name = "prettyplease"
++version = "0.2.37"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
++dependencies = [
++ "proc-macro2",
++ "syn 2.0.119",
++]
++
++[[package]]
+ name = "proc-macro2"
+@@ -1933,2 +2008,8 @@
+ [[package]]
++name = "rustc-hash"
++version = "2.1.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
++
++[[package]]
+ name = "rustc-literal-escaper"
+diff --git a/Cargo.toml b/Cargo.toml
+index 1b0f6f9d..b47ff4eb 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -49,10 +49,10 @@
+ # Third-party crates: cryptography and TLS. All cryptography goes through
+ # tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
+ # swaps the `aws-lc-sys` feature for `fips` on this one line.
+-aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
++aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["fips"] }
+ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+ # No `tls12` feature: TLS 1.2 is not compiled in.
+-rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
++rustls = { version = "=0.23.48", default-features = false, features = ["fips", "std", "prefer-post-quantum"] }
+ tokio-rustls = { version = "=0.26.6", default-features = false }
+ rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
+ rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }

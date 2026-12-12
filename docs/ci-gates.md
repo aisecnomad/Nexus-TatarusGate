@@ -63,6 +63,29 @@ incomplete or the test conditions differ. Release review authenticates the sourc
 measurement artifacts before accepting the comparison. The measured release result remains open
 until both builds run on the reference rig.
 
+## Linux FIPS candidate
+
+From a committed Linux checkout, use the pinned Rust toolchain with Python
+3.12 or later, CMake, Go, libclang and binutils. Build the separate artifact
+and run the Rust workspace tests with the FIPS provider enabled.
+
+```sh
+cargo install --locked --version 0.73.2 bindgen-cli
+python3 -B tools/ci/build_fips.py --regression
+```
+
+The builder stages the commit with the pinned FIPS dependency profile and
+checks the Rust binding checksums. It verifies the AWS-LC 4.0.0 source
+archive against the certificate's security policy before compiling the
+static module and generating bindings from the installed headers. The CLI checks
+module mode, version, self-test and its rustls provider before handling every
+command. Use `tatarusctl fips-status` to print the result for this build.
+
+The **Linux FIPS candidate** workflow records hosted build and regression
+evidence. Release 2 qualification also needs the deployment operating
+environment and approved-mode evidence recorded against the module's security
+policy. [NIST CMVP certificate 5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596)
+
 ## Implementation Notes
 
 - Add a `latency.yml` workflow that runs the drill on every PR that touches the data plane or Engine.
