@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{FromSqlOwned, ToSql, Type};
 use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Statement, config::SslMode};
 
 const CONSUME: &str = "SELECT CASE WHEN current_setting('synchronous_standby_names') <> ''
@@ -31,6 +31,26 @@ const MINT_WRITER: &str = "SELECT has_function_privilege(current_user,
     AND NOT has_table_privilege(current_user, 'tatarus_proof.limited_mint','DELETE,TRUNCATE,TRIGGER')
     AND NOT has_any_column_privilege(current_user, 'tatarus_proof.limited_mint','SELECT,INSERT,UPDATE,REFERENCES')
     AND current_setting('transaction_isolation') = 'read committed'";
+
+/// Why a cumulative mint could not be reserved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MintReservationError {
+    /// The operation or signed token already has a reservation.
+    Duplicate,
+    /// This amount would exceed the user or agent ceiling.
+    OverLimit,
+    /// The writer could not establish a timely, durable decision.
+    Unavailable,
+}
+
+impl From<ReplayError> for MintReservationError {
+    fn from(error: ReplayError) -> Self {
+        match error {
+            ReplayError::AlreadyUsed => Self::Duplicate,
+            ReplayError::Unavailable => Self::Unavailable,
+        }
+    }
+}
 
 /// Authority derived from a verified operation, the catalog and the signed
 /// token. The database sees no credential, principal or request bytes.
@@ -149,12 +169,12 @@ impl Session {
         })
     }
 
-    /// Runs one admission transaction and returns whether the nonce was new.
-    async fn admit(
+    /// Return the database decision only after an acknowledged commit.
+    async fn admit<T: FromSqlOwned>(
         &mut self,
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
-    ) -> Result<bool, ReplayError> {
+    ) -> Result<T, ReplayError> {
         // The session is idle, so no earlier notice can still be in flight.
         self.notice.store(false, Ordering::SeqCst);
         let txn = self
@@ -162,7 +182,7 @@ impl Session {
             .transaction()
             .await
             .map_err(|_| ReplayError::Unavailable)?;
-        let accepted: bool = txn
+        let decision: T = txn
             .query_one(statement, values)
             .await
             .and_then(|row| row.try_get(0))
@@ -177,7 +197,7 @@ impl Session {
         if self.notice.load(Ordering::SeqCst) {
             return Err(ReplayError::Unavailable);
         }
-        Ok(accepted)
+        Ok(decision)
     }
 }
 
@@ -286,22 +306,24 @@ fn must_refuse(
     after < before || after >= expires_at || elapsed >= POSTGRES
 }
 
-/// Ends one admission. A refused result drops `session`, which retires the
-/// connection; only an accepted or already-used result returns it to `slot`.
-/// `times` is the database clock before and after the transaction and the
-/// proof's expiry; `elapsed` is the monotonic time since admission began.
-fn conclude(
+/// Only a timely decision returns the session to its slot. Check the clock
+/// before and after the transaction, the expiry and the monotonic deadline.
+fn conclude<T>(
     slot: &mut Option<Session>,
     session: Session,
-    accepted: bool,
+    decision: T,
     times: (UnixMillis, UnixMillis, UnixMillis),
     elapsed: Duration,
-) -> Result<(), ReplayError> {
+) -> Result<T, ReplayError> {
     let (before, after, expires_at) = times;
     if must_refuse(before, after, expires_at, elapsed) {
         return Err(ReplayError::Unavailable);
     }
     *slot = Some(session);
+    Ok(decision)
+}
+
+fn replay_result(accepted: bool) -> Result<(), ReplayError> {
     if accepted {
         Ok(())
     } else {
@@ -322,6 +344,7 @@ impl AsyncReplayStore for PostgresReplay {
             expires_at,
         )
         .await
+        .and_then(replay_result)
     }
 }
 
@@ -342,7 +365,11 @@ impl PostgresReplay {
     /// # Errors
     /// Refuses unavailable storage, unsupported isolation, or incorrect grants.
     pub async fn with_cumulative_limits(mut self) -> Result<Self, ReplayError> {
-        self.cumulative = Some(self.prepare_writer(MINT_WRITER, RESERVE_MINT).await?);
+        let statement = self.prepare_writer(MINT_WRITER, RESERVE_MINT).await?;
+        if !matches!(statement.columns(), [column] if column.type_() == &Type::TEXT) {
+            return Err(ReplayError::Unavailable);
+        }
+        self.cumulative = Some(statement);
         Ok(self)
     }
 
@@ -383,30 +410,37 @@ impl PostgresReplay {
     /// timestamps the row under both locks. Decimal parameters preserve u64.
     ///
     /// # Errors
-    /// A duplicate or exhausted limit is [`ReplayError::AlreadyUsed`].
-    /// An unconfigured writer, expired token or uncertain commit is unavailable.
-    pub async fn reserve_mint(&self, request: &LimitedMint) -> Result<(), ReplayError> {
+    /// [`MintReservationError`] distinguishes a duplicate from an exhausted
+    /// limit. An unconfigured writer, expired token or uncertain commit is unavailable.
+    pub async fn reserve_mint(&self, request: &LimitedMint) -> Result<(), MintReservationError> {
         let statement = self.cumulative.as_ref().ok_or(ReplayError::Unavailable)?;
         let window =
             i64::try_from(request.window.as_millis()).map_err(|_| ReplayError::Unavailable)?;
         if window <= 0 || !request.window.subsec_nanos().is_multiple_of(1_000_000) {
-            return Err(ReplayError::Unavailable);
+            return Err(MintReservationError::Unavailable);
         }
-        self.reserve(
-            statement,
-            &[
-                &request.operation.as_bytes().as_slice(),
-                &request.mint.as_bytes().as_slice(),
-                &request.user.as_bytes().as_slice(),
-                &request.agent.as_bytes().as_slice(),
-                &request.amount.to_string(),
-                &request.ceiling.to_string(),
-                &window,
-                &request.expires_at.as_millis(),
-            ],
-            request.expires_at,
-        )
-        .await
+        let decision: String = self
+            .reserve(
+                statement,
+                &[
+                    &request.operation.as_bytes().as_slice(),
+                    &request.mint.as_bytes().as_slice(),
+                    &request.user.as_bytes().as_slice(),
+                    &request.agent.as_bytes().as_slice(),
+                    &request.amount.to_string(),
+                    &request.ceiling.to_string(),
+                    &window,
+                    &request.expires_at.as_millis(),
+                ],
+                request.expires_at,
+            )
+            .await?;
+        match decision.as_str() {
+            "reserved" => Ok(()),
+            "duplicate" => Err(MintReservationError::Duplicate),
+            "over_limit" => Err(MintReservationError::OverLimit),
+            _ => Err(MintReservationError::Unavailable),
+        }
     }
 
     /// Spend a verified provider token's replay key through its full expiry.
@@ -426,14 +460,15 @@ impl PostgresReplay {
             expires_at,
         )
         .await
+        .and_then(replay_result)
     }
 
-    async fn reserve(
+    async fn reserve<T: FromSqlOwned>(
         &self,
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
         expires_at: UnixMillis,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<T, ReplayError> {
         let started = Instant::now();
         let admission = async {
             let mut slot = self.session.lock().await;
@@ -445,14 +480,14 @@ impl PostgresReplay {
             // timeout or ambiguous commit drops the driver and retires the
             // connection. A cancelled waiter has never taken the session.
             let mut session = slot.take().ok_or(ReplayError::Unavailable)?;
-            let accepted = session.admit(statement, values).await?;
+            let decision = session.admit(statement, values).await?;
             let after = self.valid_session()?;
             // The timeout below polls this future before its timer, so a
             // COMMIT result that was queued while the task stalled would win.
             conclude(
                 &mut slot,
                 session,
-                accepted,
+                decision,
                 (before, after, expires_at),
                 started.elapsed(),
             )
@@ -585,13 +620,16 @@ mod tests {
         assert!(slot.is_none(), "a late COMMIT must retire the session");
 
         let (session, _) = scripted_session(false).await;
-        assert_eq!(conclude(&mut slot, session, true, times, fast), Ok(()));
+        assert_eq!(
+            conclude(&mut slot, session, true, times, fast).and_then(replay_result),
+            Ok(())
+        );
         assert!(slot.is_some());
 
         let (session, _) = scripted_session(false).await;
         let mut slot = None;
         assert_eq!(
-            conclude(&mut slot, session, false, times, fast),
+            conclude(&mut slot, session, false, times, fast).and_then(replay_result),
             Err(ReplayError::AlreadyUsed)
         );
         assert!(slot.is_some(), "a replay verdict keeps the session");

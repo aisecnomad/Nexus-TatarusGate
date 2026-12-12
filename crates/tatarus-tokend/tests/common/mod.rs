@@ -148,6 +148,22 @@ pub(crate) struct RecordingLog {
     /// How long a record takes to be acknowledged. A record is kept only when it has been
     /// acknowledged, so a request that gave up on a slow log leaves nothing here.
     pub(crate) delay: Mutex<Duration>,
+    gate: Mutex<Option<AckGate>>,
+}
+
+struct AckGate {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+impl RecordingLog {
+    /// Signal when the next record arrives and wait for the test to allow its acknowledgement.
+    pub(crate) fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrival) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        *self.gate.lock().unwrap() = Some(AckGate { entered, release });
+        (arrival, resume)
+    }
 }
 
 impl MintLog for RecordingLog {
@@ -156,6 +172,11 @@ impl MintLog for RecordingLog {
         record: &'a MintRecord,
     ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
         Box::pin(async move {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).unwrap();
+                gate.release.await.unwrap();
+            }
             let delay = *self.delay.lock().unwrap();
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;

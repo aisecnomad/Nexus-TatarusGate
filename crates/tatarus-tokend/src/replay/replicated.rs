@@ -352,7 +352,9 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         window: Duration::from_secs(3600),
         expires_at: SystemClock.now().plus(Duration::from_secs(60)),
     };
-    let deny = Err(ReplayError::AlreadyUsed);
+    use tatarus_postgres_replay::MintReservationError;
+    let exhausted = Err(MintReservationError::OverLimit);
+    let reused = Err(MintReservationError::Duplicate);
     // Each pair would fit independently. Exercise both lock dimensions.
     for (a, b) in [
         (charge(1, 1, 1, 60), charge(2, 1, 2, 60)),
@@ -360,7 +362,7 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     ] {
         let (one, two) = tokio::join!(first.reserve_mint(&a), second.reserve_mint(&b));
         assert!(
-            (one == Ok(()) && two == deny) || (one == deny && two == Ok(())),
+            (one == Ok(()) && two == exhausted) || (one == exhausted && two == Ok(())),
             "{one:?} {two:?}"
         );
     }
@@ -371,16 +373,16 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     drop(first);
     drop(second);
     let fresh = connect().await.unwrap();
-    assert_eq!(fresh.reserve_mint(&charge(5, 1, 5, 41)).await, deny);
-    assert_eq!(fresh.reserve_mint(&charge(6, 5, 3, 41)).await, deny);
+    assert_eq!(fresh.reserve_mint(&charge(5, 1, 5, 41)).await, exhausted);
+    assert_eq!(fresh.reserve_mint(&charge(6, 5, 3, 41)).await, exhausted);
     let last = charge(7, 1, 3, 40);
     fresh.reserve_mint(&last).await.unwrap();
     let mut duplicate = charge(7, 8, 8, 10);
     duplicate.mint = sha256(b"resigned");
-    assert_eq!(fresh.reserve_mint(&duplicate).await, deny);
+    assert_eq!(fresh.reserve_mint(&duplicate).await, reused);
     let mut duplicate_token = charge(8, 8, 8, 10);
     duplicate_token.mint = last.mint;
-    assert_eq!(fresh.reserve_mint(&duplicate_token).await, deny);
+    assert_eq!(fresh.reserve_mint(&duplicate_token).await, reused);
     assert_eq!(
         db.sql("SELECT count(*),sum(amount) FROM tatarus_proof.limited_mint"),
         "3|160"
@@ -388,24 +390,24 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     assert_eq!(db.sql(terminate), "t");
     assert_eq!(
         fresh.reserve_mint(&charge(9, 9, 9, 25)).await,
-        Err(ReplayError::Unavailable)
+        Err(MintReservationError::Unavailable)
     );
-    assert_eq!(fresh.reserve_mint(&charge(10, 1, 6, 1)).await, deny);
+    assert_eq!(fresh.reserve_mint(&charge(10, 1, 6, 1)).await, exhausted);
     let mut wide = charge(11, 10, 10, u64::MAX);
     wide.ceiling = u64::MAX;
     fresh.reserve_mint(&wide).await.unwrap();
-    assert_eq!(fresh.reserve_mint(&charge(12, 10, 10, 1)).await, deny);
+    assert_eq!(fresh.reserve_mint(&charge(12, 10, 10, 1)).await, exhausted);
     // Simulate the end of a rolling window without sleeping an hour.
     db.sql("SET synchronous_commit=remote_apply; UPDATE tatarus_proof.limited_mint SET reserved_ms=reserved_ms-3601000");
     fresh.reserve_mint(&charge(13, 1, 3, 100)).await.unwrap();
-    assert_eq!(fresh.reserve_mint(&duplicate).await, deny);
+    assert_eq!(fresh.reserve_mint(&duplicate).await, reused);
     assert_eq!(
         db.sql("SELECT count(*) FROM tatarus_proof.limited_mint"),
         "5"
     );
 
     // The same gate must apply through the actual mTLS exchange route.
-    use limited::Path::{Direct, Forwarded, ReceiptOutage, Vouched};
+    use limited::Path::{Direct, Forwarded, LateConflict, ReceiptOutage, Vouched};
     let count = "SELECT count(*),sum(amount) FROM tatarus_proof.limited_mint WHERE reserved_ms > (extract(epoch FROM clock_timestamp())*1000)::bigint - 3600000";
     assert_eq!(db.sql(count), "1|100");
     limited::exchange(Some(connect().await.unwrap()), 70, 60, Vouched, 401).await;
@@ -413,14 +415,23 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     assert_eq!(db.sql(count), "1|100");
     limited::exchange(Some(connect().await.unwrap()), 72, 60, Direct, 200).await;
     assert_eq!(db.sql(count), "2|160");
-    limited::exchange(Some(connect().await.unwrap()), 73, 60, Direct, 403).await;
-    limited::exchange(Some(connect().await.unwrap()), 74, 60, Forwarded, 403).await;
+    // Duplicate operation with an amount that fits must have its own verdict.
+    limited::exchange(Some(connect().await.unwrap()), 72, 10, Direct, 403).await;
+    limited::exchange(Some(connect().await.unwrap()), 73, 60, Direct, 429).await;
+    // PostgreSQL remembers 60 while the restarted service has empty local totals.
+    // A definite refusal of 90 must leave the next 20 usable on this same tree.
+    let mut restarted =
+        limited::exchange(Some(connect().await.unwrap()), 74, 90, Forwarded, 429).await;
     assert_eq!(db.sql(count), "2|160");
-    limited::exchange(Some(connect().await.unwrap()), 75, 20, Forwarded, 200).await;
+    limited::exchange_again(&mut restarted, 75, 20, Forwarded, 200).await;
+    drop(restarted);
     assert_eq!(db.sql(count), "3|180");
+    // A late intent conflict withholds the token even when the WAL acknowledges it.
+    limited::exchange(Some(connect().await.unwrap()), 78, 10, LateConflict, 503).await;
+    assert_eq!(db.sql(count), "4|190");
     // A lost Receipt WAL acknowledgement never refunds an uncertain debit.
-    limited::exchange(Some(connect().await.unwrap()), 76, 20, ReceiptOutage, 503).await;
-    assert_eq!(db.sql(count), "4|200");
-    limited::exchange(Some(connect().await.unwrap()), 77, 1, Forwarded, 403).await;
-    assert_eq!(db.sql(count), "4|200");
+    limited::exchange(Some(connect().await.unwrap()), 76, 10, ReceiptOutage, 503).await;
+    assert_eq!(db.sql(count), "5|200");
+    limited::exchange(Some(connect().await.unwrap()), 77, 1, Forwarded, 429).await;
+    assert_eq!(db.sql(count), "5|200");
 }

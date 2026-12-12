@@ -15,7 +15,7 @@ use tatarus_exchange_proof::{
     verify_and_consume_async,
 };
 use tatarus_net::IdentitySource;
-use tatarus_postgres_replay::{LimitedMint, PostgresReplay};
+use tatarus_postgres_replay::{LimitedMint, MintReservationError, PostgresReplay};
 use tatarus_token_service::{ExchangeCaller, ExchangeRequest};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -112,6 +112,7 @@ impl AsyncReplayStore for Writer {
     ) -> Result<(), ReplayError> {
         self.reserve(Reservation::Proof(actor, nonce), expires_at)
             .await
+            .map_err(replay_error)
     }
 }
 
@@ -121,8 +122,20 @@ enum Reservation<'a> {
     Mint(&'a LimitedMint),
 }
 
+fn replay_error(error: MintReservationError) -> ReplayError {
+    match error {
+        MintReservationError::Duplicate => ReplayError::AlreadyUsed,
+        MintReservationError::OverLimit | MintReservationError::Unavailable => {
+            ReplayError::Unavailable
+        }
+    }
+}
+
 impl Writer {
-    pub(crate) async fn reserve_mint(&self, mint: &LimitedMint) -> Result<(), ReplayError> {
+    pub(crate) async fn reserve_mint(
+        &self,
+        mint: &LimitedMint,
+    ) -> Result<(), MintReservationError> {
         self.reserve(Reservation::Mint(mint), mint.expires_at).await
     }
 
@@ -130,7 +143,7 @@ impl Writer {
         &self,
         reservation: Reservation<'_>,
         expires_at: UnixMillis,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<(), MintReservationError> {
         // One physical session per instance. Waiting and reconnecting both
         // spend the same database deadline. Cancellation leaves the slot
         // empty. Never retry an uncertain transaction or switch to memory.
@@ -142,24 +155,30 @@ impl Writer {
                 None => self.config.connect(&self.source, self.required).await?,
             };
             if started.elapsed() >= POSTGRES {
-                return Err(ReplayError::Unavailable);
+                return Err(MintReservationError::Unavailable);
             }
             let result = match reservation {
                 Reservation::Mint(mint) => session.reserve_mint(mint).await,
-                Reservation::Proof(actor, nonce) => session.consume(actor, nonce, expires_at).await,
-                Reservation::Federated(key) => session.consume_federated(key, expires_at).await,
+                Reservation::Proof(actor, nonce) => session
+                    .consume(actor, nonce, expires_at)
+                    .await
+                    .map_err(Into::into),
+                Reservation::Federated(key) => session
+                    .consume_federated(key, expires_at)
+                    .await
+                    .map_err(Into::into),
             };
             // A ready future can win the timeout poll after a scheduler stall.
             if started.elapsed() >= POSTGRES {
-                return Err(ReplayError::Unavailable);
+                return Err(MintReservationError::Unavailable);
             }
-            if result != Err(ReplayError::Unavailable) {
+            if result != Err(MintReservationError::Unavailable) {
                 *slot = Some(session);
             }
             result
         })
         .await
-        .map_err(|_| ReplayError::Unavailable)?
+        .map_err(|_| MintReservationError::Unavailable)?
     }
 }
 
@@ -222,11 +241,10 @@ impl Authority {
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
         match self {
-            Self::Postgres(writer) => {
-                writer
-                    .reserve(Reservation::Federated(&key), expires_at)
-                    .await
-            }
+            Self::Postgres(writer) => writer
+                .reserve(Reservation::Federated(&key), expires_at)
+                .await
+                .map_err(replay_error),
             Self::Memory(store) => {
                 let mut ledger = store
                     .federation

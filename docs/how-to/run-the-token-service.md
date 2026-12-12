@@ -314,9 +314,14 @@ the operation and token digests with the amount and both counter keys in
 one PostgreSQL row. Each key includes the namespace, backend, tool and
 holder type. The database timestamps the charge after acquiring both
 transaction locks. It checks the user and agent windows separately.
-A charge at the exact ceiling fits. A duplicate or exhausted total returns
-403. The service waits for synchronous commit and then a separate Receipt
-WAL acknowledgement before releasing the token.
+A charge at the exact ceiling fits. Exceeding either total returns 429
+(`budget_exhausted`). A duplicate operation within budget returns 403
+(`policy_denied`). A definite database refusal releases only this mint's
+provisional local totals. Its one-use operation and tree debit stay spent.
+The service waits for synchronous commit and then a separate Receipt WAL
+acknowledgement before releasing the token. If an intent conflict arrives
+during either wait, the service withholds the token and keeps any committed
+charge.
 
 An uncertain commit or failed receipt returns 503. A committed charge
 continues to count through its window, including after a restart. The

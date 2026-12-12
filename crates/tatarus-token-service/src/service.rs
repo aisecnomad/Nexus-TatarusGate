@@ -811,6 +811,9 @@ pub struct MintedToken {
 /// counter key or amount comes from an independent caller assertion.
 #[derive(Clone)]
 pub struct CumulativeCharge {
+    // Local correlation only. Neither the wire request nor a mutable copy
+    // of the public mint record chooses which reservation can be removed.
+    operation_id: OperationId,
     /// Operation identity, independent of token re-signing.
     pub operation: Sha256Digest,
     /// Namespace, backend, tool and originating subject.
@@ -841,6 +844,7 @@ impl CumulativeCharge {
             ]))
         };
         Self {
+            operation_id: spend.operation.clone(),
             operation: sha256(&frame_fields(&[
                 b"tatarus.mint.operation.v1",
                 spend.operation.as_str().as_bytes(),
@@ -2040,6 +2044,50 @@ impl TokenService {
             }
         }
         dropped.len()
+    }
+
+    /// Check the original operation again after asynchronous storage work.
+    /// A conflicting record invalidates the intent even if its mint started
+    /// before the conflicting page arrived.
+    #[must_use]
+    pub fn cumulative_intent_current(&self, minted: &MintedToken, now: UnixMillis) -> bool {
+        minted.cumulative_charge().is_some_and(|charge| {
+            self.store
+                .intent_for(&charge.operation_id)
+                .is_some_and(|held| held.minted && held.intent.call_deadline > now)
+        })
+    }
+
+    /// Discard a provisional local debit only after the shared writer has
+    /// definitively declined this unpublished mint. Keep the operation spent
+    /// and the tree charged. Never call this for timeouts, lost acknowledgements
+    /// or Receipt WAL failures, where the shared debit might have committed.
+    pub fn discard_declined_charge(&mut self, minted: &MintedToken) {
+        let Some(charge) = minted.cumulative_charge() else {
+            return;
+        };
+        let id = &charge.operation_id;
+        let Some(keys) = self.store.reserved_ops.get(id) else {
+            return;
+        };
+        // Both reservations must still be provisional. An attested outcome
+        // received during the database wait takes precedence over cleanup.
+        if keys.len() != 2
+            || !keys.iter().all(|key| {
+                self.store.totals.get(key).is_some_and(|(rows, _)| {
+                    rows.iter()
+                        .any(|r| r.operation == *id && r.standing == Standing::Reserved)
+                })
+            })
+        {
+            return;
+        }
+        for key in keys {
+            if let Some((rows, version)) = self.store.totals.get_mut(key) {
+                rows.retain(|r| r.operation != *id);
+                *version = Version(version.0.saturating_add(1));
+            }
+        }
     }
 
     /// Takes back a mint whose record could not be made durable, so that a token that was never

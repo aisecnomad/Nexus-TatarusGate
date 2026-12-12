@@ -34,7 +34,7 @@ CREATE CONSTRAINT TRIGGER enforce_mint_commit_durability
 CREATE FUNCTION tatarus_proof.reserve_mint(
     op bytea, mint bytea, usr bytea, agent bytea,
     units numeric, cap numeric, window_ms bigint, expiry bigint
-) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
+) RETURNS text LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     now_ms bigint;
@@ -64,12 +64,13 @@ BEGIN
     IF expiry <= now_ms OR expiry > now_ms + 120000 THEN
         RAISE EXCEPTION 'invalid mint lifetime' USING ERRCODE = '22023';
     END IF;
+    -- As in the local mint, check the totals before claiming the operation.
     cutoff := now_ms - window_ms;
     IF units + COALESCE((SELECT sum(amount) FROM tatarus_proof.limited_mint
             WHERE user_key = usr AND reserved_ms > cutoff), 0) > cap
        OR units + COALESCE((SELECT sum(amount) FROM tatarus_proof.limited_mint
             WHERE agent_key = agent AND reserved_ms > cutoff), 0) > cap THEN
-        RETURN false;
+        RETURN 'over_limit';
     END IF;
     -- One immutable mint row charges both dimensions, including a lost
     -- acknowledgement. An operation and a signed token can each win once.
@@ -77,7 +78,7 @@ BEGIN
         (operation_key, mint_key, user_key, agent_key, reserved_ms, amount)
         VALUES (op, mint, usr, agent, now_ms, units)
         ON CONFLICT DO NOTHING;
-    RETURN FOUND;
+    RETURN CASE WHEN FOUND THEN 'reserved' ELSE 'duplicate' END;
 END
 $$;
 REVOKE ALL ON FUNCTION tatarus_proof.reserve_mint(bytea,bytea,bytea,bytea,numeric,numeric,bigint,bigint) FROM PUBLIC;

@@ -87,6 +87,7 @@ use crate::wire::{
     RenewBody, RootBody, SessionBody, TOKEN_EXCHANGE_GRANT, TokenResponse,
 };
 use tatarus_exchange_proof::{ProofError, ReplayError};
+use tatarus_postgres_replay::MintReservationError;
 
 /// How old the active working key is when the process replaces it: half the life its certificate
 /// has. A replacement that fails is tried again, with the other half of the life to spare.
@@ -451,7 +452,7 @@ impl TokenEndpoint {
             }
         }
         if minted.token.cumulative_charge().is_some()
-            && (Instant::now() >= deadline || !self.still_current(&minted))
+            && (!self.still_current(&minted) || Instant::now() >= deadline)
         {
             return self.withhold(
                 &minted,
@@ -480,7 +481,7 @@ impl TokenEndpoint {
             .exp
             .checked_mul(1000)
             .ok_or((Reason::DependencyUnavailable, "invalid mint expiry"))?;
-        if Instant::now() >= deadline || !self.still_current(minted) {
+        if !self.still_current(minted) || Instant::now() >= deadline {
             return Err((
                 Reason::DependencyUnavailable,
                 "stale mint before cumulative commit",
@@ -502,10 +503,18 @@ impl TokenEndpoint {
                 Reason::DependencyUnavailable,
                 "mint authority changed during cumulative commit",
             )),
-            Ok(Err(ReplayError::AlreadyUsed)) => {
-                Err((Reason::PolicyDenied, "cumulative policy refused the mint"))
+            Ok(Err(
+                error @ (MintReservationError::Duplicate | MintReservationError::OverLimit),
+            )) => {
+                self.with_service(|service| service.discard_declined_charge(&minted.token))
+                    .map_err(|_| (Reason::DependencyUnavailable, "local service unavailable"))?;
+                if error == MintReservationError::OverLimit {
+                    Err((Reason::BudgetExhausted, "cumulative limit exhausted"))
+                } else {
+                    Err((Reason::PolicyDenied, "duplicate cumulative mint"))
+                }
             }
-            Ok(Err(ReplayError::Unavailable)) | Err(_) => Err((
+            Ok(Err(MintReservationError::Unavailable)) | Err(_) => Err((
                 Reason::DependencyUnavailable,
                 "cumulative commit unavailable",
             )),
@@ -513,13 +522,17 @@ impl TokenEndpoint {
     }
 
     fn still_current(&self, minted: &Minted) -> bool {
-        let now = self.clock.now();
-        now >= minted.at
-            && now.as_secs() < minted.token.claims.exp
-            && self
-                .revocation
-                .current()
-                .is_ok_and(|current| current == minted.revocations)
+        self.with_service(|service| {
+            let now = self.clock.now();
+            now >= minted.at
+                && now.as_secs() < minted.token.claims.exp
+                && service.cumulative_intent_current(&minted.token, now)
+                && self
+                    .revocation
+                    .current()
+                    .is_ok_and(|current| current == minted.revocations)
+        })
+        .unwrap_or(false)
     }
 
     /// Refuses a request whose mint has no record behind it, after taking the mint back as far
