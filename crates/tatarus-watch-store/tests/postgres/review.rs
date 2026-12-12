@@ -67,6 +67,7 @@ pub(super) async fn exercise() {
     };
     let schedule = || Schedule::new(tenant(), jurisdiction(), vec![period.clone()]).unwrap();
     let keys = TestKeys {
+        period_calls: Arc::default(),
         periods: Arc::new(Mutex::new(BTreeMap::from([(
             period.key.clone(),
             Arc::new(PeriodKeys {
@@ -93,6 +94,7 @@ pub(super) async fn exercise() {
         ALTER TABLE tatarus_watch.access_ledger OWNER TO watch_owner;",
     );
     database.sql(DATABASE, &format!("SET ROLE watch_owner; {MIGRATION}"));
+    database.sql(DATABASE, include_str!("exact-logins.sql"));
     database.sql(DATABASE, "GRANT EXECUTE ON FUNCTION tatarus_watch.publish_review(text,text,bigint,bytea,text,text,bigint,bigint) TO tatarus_eraser;
         GRANT EXECUTE ON FUNCTION tatarus_watch.review_allows(text,text,boolean,bytea) TO tatarus_writer, elevated;");
     let registrar = connection_as(db_peer.clone(), &database, "tatarus_eraser").await;
@@ -196,6 +198,20 @@ pub(super) async fn exercise() {
     for _ in 0..2 {
         verified().publish_review(&registrar).await.unwrap();
     }
+    // A collector's refused reader check must not hold the review row
+    // hostage. The same review can be republished before this transaction ends.
+    let refused = direct.transaction().await.unwrap();
+    let allowed: bool = refused
+        .query_one(
+            "SELECT tatarus_watch.review_allows('finance','gb',false,$1)",
+            &[&sha256(&original).as_bytes().as_slice()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!allowed);
+    verified().publish_review(&registrar).await.unwrap();
+    refused.rollback().await.unwrap();
     let lock = direct.transaction().await.unwrap();
     let allowed: bool = lock
         .query_one(
@@ -320,21 +336,17 @@ pub(super) async fn exercise() {
             .unwrap(),
         )
         .unwrap();
-        let mut message = None;
+        let mut delivery = Delivery::new(&receiver);
         route()
             .forward(
-                &receiver,
+                &mut delivery,
                 &SystemClock,
                 (&matrix, &copy_grant.classes),
                 &signed,
                 text,
-                |grant, body| {
-                    message = Some((grant.to_owned(), body.to_owned()));
-                    Ok(())
-                },
             )
             .unwrap();
-        message.unwrap()
+        delivery.message.unwrap()
     };
     let (proof, body) = copy(b"first");
     assert!(matches!(

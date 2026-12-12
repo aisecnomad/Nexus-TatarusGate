@@ -18,7 +18,7 @@ CREATE TABLE tatarus_watch.current_review (
 -- Only the commitment and deployment metadata live in the database.
 CREATE TABLE tatarus_watch.review_history (LIKE tatarus_watch.current_review INCLUDING CONSTRAINTS,
     registered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    registrar regrole NOT NULL DEFAULT session_user::regrole,
+    registrar regrole NOT NULL,
     PRIMARY KEY (tenant, jurisdiction, generation)
 );
 
@@ -35,13 +35,18 @@ DECLARE
         date_trunc('quarter', start_at) + interval '3 months');
     writer_id regrole;
     reader_id regrole;
+    registrar_id regrole;
     completed_at timestamptz;
 BEGIN
+    -- session_user is already a login name. Casting it to regrole would
+    -- parse it again as a SQL identifier or numeric OID.
+    SELECT oid INTO STRICT registrar_id FROM pg_catalog.pg_roles
+        WHERE rolname = session_user;
     SELECT oid INTO STRICT writer_id FROM pg_roles
         WHERE rolname::text = p_collector AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls;
     SELECT oid INTO STRICT reader_id FROM pg_roles
         WHERE rolname::text = p_reader AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls;
-    IF session_user::regrole IN (writer_id, reader_id)
+    IF registrar_id IN (writer_id, reader_id)
        OR p_end IS NULL OR clock_timestamp() < start_at OR clock_timestamp() >= cutoff
        OR current_setting('synchronous_commit') NOT IN ('on','remote_apply')
        OR current_setting('fsync') <> 'on'
@@ -57,9 +62,9 @@ BEGIN
         WHERE prior.generation < excluded.generation;
     IF FOUND THEN
         INSERT INTO tatarus_watch.review_history
-            (tenant, jurisdiction, generation, review, collector, reader, reviewed_at, expires_at)
+            (tenant, jurisdiction, generation, review, collector, reader, reviewed_at, expires_at, registrar)
             VALUES (p_tenant, p_jurisdiction, p_generation, p_digest, writer_id,
-                    reader_id, start_at, cutoff);
+                    reader_id, start_at, cutoff, registrar_id);
     ELSIF NOT EXISTS (SELECT FROM tatarus_watch.current_review
             WHERE tenant = p_tenant AND jurisdiction = p_jurisdiction AND generation = p_generation
             AND review = p_digest AND collector = writer_id AND reader = reader_id
@@ -82,16 +87,24 @@ CREATE FUNCTION tatarus_watch.review_allows(
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     grant_row tatarus_watch.current_review%ROWTYPE;
+    login_id regrole;
     checked_at timestamptz;
 BEGIN
+    IF p_writing IS NULL THEN RETURN false; END IF;
+    SELECT oid INTO STRICT login_id FROM pg_catalog.pg_roles
+        WHERE rolname = session_user;
+    -- A refused request must not hold a shared lock on another login's
+    -- review and delay supersession. Recheck time after any lock wait.
     SELECT * INTO grant_row FROM tatarus_watch.current_review
-        WHERE tenant = p_tenant AND jurisdiction = p_jurisdiction FOR SHARE;
+        WHERE tenant = p_tenant AND jurisdiction = p_jurisdiction
+          AND login_id = CASE WHEN p_writing THEN collector ELSE reader END
+          AND review = coalesce(p_digest,
+              decode(nullif(current_setting('tatarus.watch_review', true), ''), 'hex'))
+          AND clock_timestamp() >= reviewed_at AND clock_timestamp() < expires_at
+        FOR SHARE;
     IF NOT FOUND THEN RETURN false; END IF;
     checked_at := clock_timestamp();
-    RETURN session_user::regrole = CASE WHEN p_writing THEN grant_row.collector ELSE grant_row.reader END
-        AND checked_at >= grant_row.reviewed_at AND checked_at < grant_row.expires_at
-        AND grant_row.review = coalesce(p_digest,
-            decode(nullif(current_setting('tatarus.watch_review', true), ''), 'hex'));
+    RETURN checked_at >= grant_row.reviewed_at AND checked_at < grant_row.expires_at;
 END $$;
 
 REVOKE ALL ON tatarus_watch.current_review, tatarus_watch.review_history FROM PUBLIC;

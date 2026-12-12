@@ -7,6 +7,7 @@ mod fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ const TTL: Duration = Duration::from_secs(180);
 #[derive(Clone)]
 struct TestKeys {
     periods: Arc<Mutex<BTreeMap<KeyId, Arc<PeriodKeys>>>>,
+    period_calls: Arc<AtomicUsize>,
     audit: Arc<SealingKey>,
 }
 
@@ -52,6 +54,7 @@ impl Custody for TestKeys {
     ) -> Result<Option<Arc<PeriodKeys>>, WatchError> {
         assert_eq!(tenant.as_str(), "finance");
         assert_eq!(jurisdiction.as_str(), "gb");
+        self.period_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.periods.lock().unwrap().get(key).cloned())
     }
 
@@ -171,11 +174,37 @@ fn approve(
     canonical_bytes_of(&dsse::sign(SEARCH_TYPE, &payload, signers).unwrap()).unwrap()
 }
 
+struct Delivery<'a> {
+    receiver: &'a PeerIdentity,
+    message: Option<(Vec<u8>, String)>,
+}
+
+impl<'a> Delivery<'a> {
+    fn new(receiver: &'a PeerIdentity) -> Self {
+        Self {
+            receiver,
+            message: None,
+        }
+    }
+}
+
+impl tatarus_watch_store::intake::CopyDestination for Delivery<'_> {
+    fn peer(&self) -> &PeerIdentity {
+        self.receiver
+    }
+
+    fn send(&mut self, signed: &[u8], text: &str) -> Result<(), WatchError> {
+        self.message = Some((signed.to_owned(), text.to_owned()));
+        Ok(())
+    }
+}
+
 async fn exercise_copy_route(
     ca: &DevCa,
     database: &Database,
-    writer: Recorder<TestKeys>,
-    watcher: WatchList,
+    [writer, other_writer]: [Recorder<TestKeys>; 2],
+    period_calls: &AtomicUsize,
+    mut watcher: WatchList,
     now: UnixMillis,
     subject: tatarus_core::Sha256Digest,
 ) {
@@ -203,6 +232,41 @@ async fn exercise_copy_route(
         domain: domain.clone(),
         authority: authority.public_key(),
     };
+    // One watched account and 64 different public issuers span two writes.
+    let mut large = String::from("cedar-account");
+    for i in 0..64 {
+        let issuer = format!("issuer{i:02}");
+        assert!(watcher.add(sha256(issuer.as_bytes()), &issuer));
+        large.push(' ');
+        large.push_str(&issuer);
+    }
+    let bulk_subject = sha256(b"large copy subject");
+    let bulk_id = sha256(b"large copy");
+    let alerts = watcher
+        .match_copy(&clock, bulk_id, &large)
+        .unwrap()
+        .into_iter()
+        .map(|alert| IndexedAlert {
+            subject: bulk_subject,
+            alert,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(alerts.len(), 65);
+    // The raw recorder remains bounded even for an authenticated collector.
+    assert!(matches!(
+        writer.record(&sender, &clock, &alerts).await,
+        Err(WatchError::Evidence)
+    ));
+
+    assert!(matches!(
+        Intake::new(
+            &id("other-room"),
+            route(),
+            other_writer,
+            WatchList::new(now, TTL)
+        ),
+        Err(WatchError::Denied)
+    ));
     let intake = Intake::new(&id("room"), route(), writer, watcher).unwrap();
     let mut matrix = DomainMatrix::new();
     matrix.register_domain(domain.clone());
@@ -233,9 +297,68 @@ async fn exercise_copy_route(
     missing.classes.clear();
     let mut changed = grant.clone();
     changed.domain.jurisdiction = "other".into();
-    let mut delivered = false;
+    let mut wrong_receiver = grant.clone();
+    wrong_receiver.receiver = id("other-room");
+    let mut future = grant.clone();
+    future.issued_at = now.plus(Duration::from_secs(1));
+    let mut long = grant.clone();
+    long.expires_at = now.plus(Duration::from_secs(301));
+    let wrong_purpose = canonical_bytes_of(
+        &dsse::sign(
+            SEARCH_TYPE,
+            &canonical_bytes_of(&grant).unwrap(),
+            &[&authority],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut changed_policy = matrix.clone();
+    changed_policy.register_domain(ProcessingDomain {
+        jurisdiction: "other".into(),
+        ..domain.clone()
+    });
+    for class in &grant.classes {
+        assert!(changed_policy.allow(class.clone(), &domain.id));
+    }
+    let mut delivery = Delivery::new(&receiver);
+    // Keep the grant current while only the authenticated destination expires.
+    let expires = receiver.not_after();
+    let across_expiry = CopyGrant {
+        issued_at: expires.minus(Duration::from_secs(1)),
+        expires_at: expires.plus(Duration::from_secs(1)),
+        ..grant.clone()
+    };
+    let proof = sign(&across_expiry, &authority);
+    let near_expiry = ManualClock::new(across_expiry.issued_at);
+    route()
+        .forward(
+            &mut delivery,
+            &near_expiry,
+            (&matrix, &grant.classes),
+            &proof,
+            text,
+        )
+        .unwrap();
+    assert!(delivery.message.take().is_some());
+    near_expiry.set(expires.plus(Duration::from_millis(1)));
+    assert!(matches!(
+        route().forward(
+            &mut delivery,
+            &near_expiry,
+            (&matrix, &grant.classes),
+            &proof,
+            text
+        ),
+        Err(WatchError::Denied)
+    ));
+    assert!(delivery.message.is_none());
     for (policy, signed, content) in [
         (&restricted, valid.clone(), text),
+        (&changed_policy, valid.clone(), text),
+        (&matrix, sign(&wrong_receiver, &authority), text),
+        (&matrix, sign(&future, &authority), text),
+        (&matrix, sign(&long, &authority), text),
+        (&matrix, wrong_purpose, text),
         (&matrix, sign(&other, &authority), text),
         (&matrix, sign(&missing, &authority), text),
         (&matrix, sign(&changed, &authority), text),
@@ -244,15 +367,11 @@ async fn exercise_copy_route(
     ] {
         assert!(matches!(
             route().forward(
-                &receiver,
+                &mut delivery,
                 &clock,
                 (policy, &grant.classes),
                 &signed,
-                content,
-                |_, _| {
-                    delivered = true;
-                    Ok(())
-                }
+                content
             ),
             Err(WatchError::Denied)
         ));
@@ -263,30 +382,22 @@ async fn exercise_copy_route(
             Err(WatchError::Denied)
         ));
     }
-    assert!(!delivered);
+    assert!(delivery.message.is_none());
     assert!(
         route()
             .forward(
-                &sender,
+                &mut Delivery::new(&sender),
                 &clock,
                 (&matrix, &grant.classes),
                 &valid,
-                text,
-                |_, _| Ok(())
+                text
             )
             .is_err()
     );
     let extra = BTreeSet::from([DataClass::Secret]);
     assert!(
         route()
-            .forward(
-                &receiver,
-                &clock,
-                (&matrix, &extra),
-                &valid,
-                text,
-                |_, _| Ok(())
-            )
+            .forward(&mut delivery, &clock, (&matrix, &extra), &valid, text)
             .is_err()
     );
     assert!(
@@ -302,21 +413,16 @@ async fn exercise_copy_route(
             .to_owned()
     };
     assert_eq!(count(), "1");
-    let mut queued = None;
     route()
         .forward(
-            &receiver,
+            &mut delivery,
             &clock,
             (&matrix, &grant.classes),
             &valid,
             text,
-            |proof, copy| {
-                queued = Some((proof.to_vec(), copy.to_owned()));
-                Ok(())
-            },
         )
         .unwrap();
-    let (proof, copy) = queued.unwrap();
+    let (proof, copy) = delivery.message.take().unwrap();
     // A policy change after delivery still prevents a match from being stored.
     assert!(
         intake
@@ -401,6 +507,54 @@ async fn exercise_copy_route(
         .await
         .unwrap();
     assert_eq!(count(), "2");
+    let empty = BTreeSet::new();
+    assert!(matches!(
+        route().forward(&mut delivery, &clock, (&matrix, &empty), &valid, text),
+        Err(WatchError::Denied)
+    ));
+    let bulk = CopyGrant {
+        classes: BTreeSet::from([DataClass::Public]),
+        copy_id: bulk_id,
+        subject: bulk_subject,
+        content: sha256(large.as_bytes()),
+        ..grant.clone()
+    };
+    let signed = sign(&bulk, &authority);
+    assert!(matches!(
+        route().forward(&mut delivery, &clock, (&matrix, &empty), &signed, &large),
+        Err(WatchError::Denied)
+    ));
+    assert!(delivery.message.is_none());
+    assert!(matrix.allow(DataClass::Public, &domain.id));
+    route()
+        .forward(&mut delivery, &clock, (&matrix, &empty), &signed, &large)
+        .unwrap();
+    let (proof, bulk_text) = delivery.message.take().unwrap();
+    // Expiry after writing the second chunk rolls back both chunks.
+    period_calls.store(0, Ordering::Relaxed);
+    let expires = Expires {
+        samples: 0.into(),
+        valid: now,
+        expired: bulk.expires_at,
+    };
+    assert!(matches!(
+        intake
+            .consume(&sender, &expires, &matrix, &proof, &bulk_text)
+            .await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(count(), "2");
+    assert_eq!(period_calls.swap(0, Ordering::Relaxed), 1);
+    let (delivery, retry) = tokio::join!(
+        intake.consume(&sender, &clock, &matrix, &proof, &bulk_text),
+        intake.consume(&sender, &clock, &matrix, &proof, &bulk_text)
+    );
+    delivery.unwrap();
+    retry.unwrap();
+    // All 65 matches share a period. Each delivery, including retries, must
+    // resolve it exactly once across both SQL writes.
+    assert_eq!(period_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(count(), "67");
     clock.set(grant.expires_at);
     assert!(matches!(
         intake.consume(&sender, &clock, &matrix, &valid, text).await,
@@ -476,6 +630,7 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
         })
     };
     let keys = TestKeys {
+        period_calls: Arc::default(),
         periods: Arc::new(Mutex::new(BTreeMap::from([
             (first.clone(), material(1, 2)),
             (second, material(3, 4)),
@@ -534,18 +689,29 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
     writer.record(&collector, &clock, &early).await.unwrap();
     clock.set(now.plus(Duration::from_secs(2)));
     writer.record(&collector, &clock, &early).await.unwrap();
-    let route_writer = Recorder::attach(
-        connection(db_peer.clone(), &database).await,
-        DATABASE,
-        schedule(),
-        id("collector"),
-        keys.clone(),
-    )
-    .await
-    .unwrap();
+    let route_writer = async || {
+        Recorder::attach(
+            connection(db_peer.clone(), &database).await,
+            DATABASE,
+            schedule(),
+            id("collector"),
+            keys.clone(),
+        )
+        .await
+        .unwrap()
+    };
     let mut matching = WatchList::new(now, TTL);
     assert!(matching.add(rule, "cedar-account"));
-    exercise_copy_route(&ca, &database, route_writer, matching, clock.now(), subject).await;
+    exercise_copy_route(
+        &ca,
+        &database,
+        [route_writer().await, route_writer().await],
+        &keys.period_calls,
+        matching,
+        clock.now(),
+        subject,
+    )
+    .await;
     writer
         .record(&collector, &clock, &events(b"later copy", subject))
         .await
@@ -559,7 +725,7 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
         database
             .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
             .trim(),
-        "3"
+        "68"
     );
     assert!(
         !database
@@ -657,7 +823,7 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
         database
             .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
             .trim(),
-        "3"
+        "68"
     );
     assert_eq!(
         database
@@ -678,7 +844,7 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
         restored
             .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
             .trim(),
-        "3"
+        "68"
     );
     let recovered = Reader::attach(
         connection(db_peer, &restored).await,
@@ -721,4 +887,16 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
             .trim(),
         "2"
     );
+    let bulk_subject = sha256(b"large copy subject");
+    let proof = approve(&analyst_id, bulk_subject, 5, now, &[&a, &b]);
+    let bulk = recovered.search(&analyst, &clock, &proof).await.unwrap();
+    assert_eq!(bulk.len(), 65);
+    assert!(
+        bulk.iter()
+            .all(|event| event.subject == bulk_subject
+                && event.alert.copy_id == sha256(b"large copy"))
+    );
+    let entries: BTreeSet<_> = bulk.iter().map(|event| event.alert.entry_id).collect();
+    assert_eq!(entries.len(), 65);
+    assert!(entries.contains(&rule));
 }

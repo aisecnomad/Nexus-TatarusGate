@@ -244,7 +244,7 @@ pub struct MinimalEntryCatalogDoc {
     /// Gateway identities allowed to present child tokens on egress (ADR 0006).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub forwarding_gateways: BTreeSet<SpiffeId>,
-    /// An optional signed set of routes for federated user roots. With any
+    /// An optional signed set of routes for federated roots. With any
     /// route present the service refuses the ordinary root endpoint. The field
     /// is omitted on older catalogs, whose bytes and behaviour are unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

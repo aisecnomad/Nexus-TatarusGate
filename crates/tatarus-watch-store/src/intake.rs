@@ -61,6 +61,20 @@ pub struct CopyRoute {
     pub authority: PublicKey,
 }
 
+/// Trusted, connection-bound publisher inside the isolated compliance queue.
+/// The peer must come from this connection's handshake. Never reconnect or
+/// redirect inside [`Self::send`]. Retry through [`CopyRoute::forward`] instead.
+pub trait CopyDestination {
+    /// Identity of the receiver on this live connection.
+    fn peer(&self) -> &PeerIdentity;
+
+    /// Deliver the authorized bytes over the connection that supplied [`Self::peer`].
+    ///
+    /// # Errors
+    /// Any change of peer or loss of the transport refuses delivery.
+    fn send(&mut self, signed: &[u8], text: &str) -> Result<(), WatchError>;
+}
+
 impl CopyRoute {
     fn verify(
         &self,
@@ -116,28 +130,30 @@ impl CopyRoute {
     /// A stale or mismatched route, identity, label or grant refuses delivery.
     pub fn forward(
         &self,
-        destination: &PeerIdentity,
+        destination: &mut impl CopyDestination,
         clock: &dyn Clock,
         policy: (&DomainMatrix, &BTreeSet<DataClass>),
         signed: &[u8],
         text: &str,
-        send: impl FnOnce(&[u8], &str) -> Result<(), WatchError>,
     ) -> Result<(), WatchError> {
         let now = clock.now();
         let (matrix, carried) = policy;
         let grant = self.verify(matrix, signed, text, now)?;
+        let peer = destination.peer();
         let release = clock.now();
-        if destination.spiffe_id() != &self.receiver
-            || release < destination.not_before()
-            || destination.is_expired_at(release)
+        if peer.spiffe_id() != &self.receiver
+            || release < peer.not_before()
+            || peer.is_expired_at(release)
             || release < now
             || release >= grant.expires_at
-            || carried.is_empty()
+            // An explicitly classified public copy can originate in a tree
+            // with no carried labels. Never infer public from missing evidence.
+            || (carried.is_empty() && grant.classes != BTreeSet::from([DataClass::Public]))
             || !carried.is_subset(&grant.classes)
         {
             return Err(WatchError::Denied);
         }
-        send(signed, text)
+        destination.send(signed, text)
     }
 }
 
@@ -183,8 +199,9 @@ impl<K: Custody> Intake<K> {
     /// content. This result is private to the isolated compliance worker.
     ///
     /// # Errors
-    /// Refuses unauthorized traffic before matching. A stale list or storage
-    /// failure requires private reconciliation and never affects the user.
+    /// Refuses unauthorized traffic before matching. Page compliance privately
+    /// for every error, including an unavailable list or unconfirmed commit.
+    /// Keep failures and retries off the originating request path.
     pub async fn consume(
         &self,
         source: &PeerIdentity,
