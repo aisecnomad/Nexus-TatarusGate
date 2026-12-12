@@ -209,7 +209,7 @@ pub fn is_valid_proof_id(id: &str) -> bool {
 }
 
 /// Who is requesting the credential release (`PRIN-133`, `ARCH-072`, `ARCH-178`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CallerRole {
     /// Authorized egress gateway / PEP trust boundary (`ARCH-176`, `ARCH-178`).
     EgressGateway,
