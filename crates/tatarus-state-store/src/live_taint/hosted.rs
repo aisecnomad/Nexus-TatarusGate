@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_core::{ActionClass, Clock, DataZone, Effect, Sha256Digest, ToolName};
 use tatarus_inspection::{
-    ComplianceList, DetectorPin, FastPathInput, InspectionAction, ReadSourceSummary, WindowCache,
-    WindowConfig, screen_fast_path,
+    ComplianceList, DataClass, DetectorPin, FastPathInput, InspectionAction, ReadSourceSummary,
+    WindowCache, WindowConfig, screen_fast_path,
 };
 use zeroize::Zeroizing;
 
@@ -23,7 +23,7 @@ pub struct RegisteredRead {
     pub effect: Effect,
     /// Complete action classification.
     pub classes: BTreeSet<ActionClass>,
-    /// Labels known at dispatch.
+    /// Labels known at dispatch. Each sensitive source needs its own class.
     pub source: Exposure,
 }
 
@@ -88,6 +88,27 @@ impl Authority {
         let mut external = false;
         for name in enabled {
             let entry = registry.get(name).ok_or(Unavailable)?;
+            // A prior read or a sibling tool cannot classify this source.
+            // Refuse incomplete registrations before authorizing dispatch.
+            let mut sensitive_class = false;
+            for label in &entry.source.labels {
+                match label {
+                    Label::Class(DataClass::Custom(name)) if name.trim().is_empty() => {
+                        return Err(Unavailable);
+                    }
+                    Label::Class(
+                        DataClass::PersonalData
+                        | DataClass::Secret
+                        | DataClass::Mnpi
+                        | DataClass::Custom(_),
+                    ) => sensitive_class = true,
+                    Label::Class(DataClass::Public | DataClass::Internal)
+                    | Label::Compartment(_) => {}
+                }
+            }
+            if entry.source.flags.sensitive_data != sensitive_class {
+                return Err(Unavailable);
+            }
             if entry.effect != Effect::ReadOnly
                 || entry.classes.is_empty()
                 || entry.classes.contains(&ActionClass::CodeExecution)
@@ -109,17 +130,22 @@ impl Authority {
             if prior.pending {
                 return Err(Unavailable);
             }
-            let mut combined = source;
-            combined.flags = combined.flags.join(prior.exposure.flags);
-            combined
-                .labels
-                .extend(prior.exposure.labels.iter().cloned());
+            // Policy sees the entire tree. Only this dispatch's delta
+            // enters the database, which already holds the prior labels.
+            let combined = Exposure {
+                flags: source.flags.join(prior.exposure.flags),
+                labels: source
+                    .labels
+                    .union(&prior.exposure.labels)
+                    .cloned()
+                    .collect(),
+            };
             if (external && combined.flags.is_exfiltration_risk())
                 || !authorize(&prior, &combined, &tools)
             {
                 return Err(Unavailable);
             }
-            let state = step(&tx, scope, "begin", Some(&nonce), ms, &combined).await?;
+            let state = step(&tx, scope, "begin", Some(&nonce), ms, &source).await?;
             tx.commit().await.map_err(|_| Unavailable)?;
             self.check()?;
             Ok(HostedRead {

@@ -1,13 +1,15 @@
 use serde::{Deserialize, Serialize};
-use tatarus_approval::{ApprovalSubject, ExclusionContext, PreviewBinding, RetryCaller, Ticket};
+use tatarus_approval::{
+    ApprovalSubject, Approvers, ExclusionContext, PreviewBinding, RetryCaller, Ticket,
+};
 use tatarus_canon::{Limits, Value, canonical_bytes_of, parse};
-use tatarus_core::{DataZone, Sha256Digest, TicketId, UnixMillis, UserHandle};
+use tatarus_core::{DataZone, Sha256Digest, Subject, TicketId, UnixMillis, UserHandle};
 use tatarus_crypto::sha256;
 use tatarus_registry::Registry;
 
-use crate::{EntryKey, Error, MAX_ENTRY_BYTES, Provenance, Record, Session, Unavailable};
+use crate::{EntryKey, Error, MAX_ENTRY_BYTES, Owner, Provenance, Record, Session, Unavailable};
 
-/// Registered tool whose approved invocation can promote personal memory.
+/// Registered tool whose approved invocation can promote reviewed memory.
 const TOOL_NAME: &str = "memory.promote";
 
 /// Approval metadata stored with the approved copy.
@@ -18,11 +20,11 @@ pub struct PromotionProvenance {
     pub source: EntryKey,
     /// SHA-256 of the exact authenticated source provenance.
     pub source_revision: Sha256Digest,
-    /// Approval Verifier ticket that the owner signed.
+    /// Approval Verifier ticket for this promotion.
     pub ticket: TicketId,
     /// Canonical Approval Verifier subject commitment.
     pub approval_digest: Sha256Digest,
-    /// Tenant-local owning user who approved the promotion.
+    /// Tenant-local owner or eligible group reviewer who signed the promotion.
     pub approver: UserHandle,
 }
 
@@ -81,7 +83,7 @@ impl PromotionBinding {
 }
 
 /// Exact source, destination and standing Approval Verifier inputs.
-pub struct PersonalPromotion<'a> {
+pub struct PromotionRequest<'a> {
     /// Scratchpad entry chosen by the request.
     pub source: &'a EntryKey,
     /// Exact curated destination chosen by the request.
@@ -96,12 +98,11 @@ pub struct PersonalPromotion<'a> {
     pub exclusions: &'a ExclusionContext,
 }
 
-impl PersonalPromotion<'_> {
+impl PromotionRequest<'_> {
     pub(crate) fn verify(
         &mut self,
         session: &Session<'_>,
         source: &Record,
-        owner: &UserHandle,
         now: UnixMillis,
     ) -> Result<PromotionProvenance, Error> {
         let binding = PromotionBinding::for_record(source, self.destination)?;
@@ -110,7 +111,7 @@ impl PersonalPromotion<'_> {
             || self.subject.backend != self.destination.partition.store
             || self.subject.arguments != binding.arguments
             || self.subject.preview != binding.preview
-            || self.subject.sub.as_user() != Some(owner)
+            || &self.subject.sub != session.subject
         {
             return Err(Error::Denied);
         }
@@ -119,28 +120,66 @@ impl PersonalPromotion<'_> {
             actor: session.actor,
             txn: session.tree,
         };
+        // The requester can use a different workload from the source writer.
+        // Include both ends in the verifier's registry and quorum checks.
+        let mut team_exclusions;
+        let exclusions = if matches!(self.destination.partition.owner, Owner::Team(_)) {
+            team_exclusions = self.exclusions.clone();
+            team_exclusions
+                .linked_actor_chains
+                .push(source.provenance.actor.clone());
+            match &source.provenance.writer {
+                Subject::Service(service) => {
+                    team_exclusions.linked_actor_chains.push(service.clone());
+                }
+                Subject::User(user) => {
+                    team_exclusions.linked_subjects.insert(user.clone());
+                }
+            }
+            &team_exclusions
+        } else {
+            self.exclusions
+        };
         self.ticket
-            .verify_for_engine(self.subject, caller, self.registry, self.exclusions, now)
+            .verify_for_engine(self.subject, caller, self.registry, exclusions, now)
             .map_err(|_| Error::Denied)?;
-        if !self
+        // Standing, revocation, the signed digest, chain exclusions and
+        // every required quorum were checked by verify_for_engine above.
+        // A signature for an unrelated rule cannot authorize a team copy.
+        let owner = &self.destination.partition.owner;
+        let approver = self
             .ticket
             .approvals_by_rule()
-            .values()
-            .flat_map(|rule| rule.values())
-            .any(|approval| {
-                self.registry
-                    .approver_by_person(&approval.person)
-                    .is_some_and(|person| person.user.as_ref() == Some(owner) && !person.revoked)
+            .iter()
+            .find_map(|(rule, approvals)| {
+                let hold = self.ticket.holds().get(rule)?;
+                approvals.values().find_map(|approval| {
+                    let person = self.registry.approver_by_person(&approval.person)?;
+                    let user = person.user.as_ref().filter(|_| !person.revoked)?;
+                    match (owner, &hold.approvers) {
+                        (Owner::Personal(expected), _)
+                            if user == expected && session.subject.as_user() == Some(expected) =>
+                        {
+                            Some(user.clone())
+                        }
+                        (Owner::Team(expected), Approvers::Group { group, .. })
+                            if expected == group
+                                && source.provenance.writer.as_user() != Some(user)
+                                && session.subject.as_user() != Some(user) =>
+                        {
+                            Some(user.clone())
+                        }
+                        _ => None,
+                    }
+                })
             })
-        {
-            return Err(Error::Denied);
-        }
+            .ok_or(Error::Denied)?;
         Ok(PromotionProvenance {
             source: self.source.clone(),
             source_revision: binding.revision,
             ticket: self.ticket.ticket_id().clone(),
             approval_digest: *self.ticket.h(),
-            approver: owner.clone(),
+            approver,
         })
     }
 }

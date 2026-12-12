@@ -3,7 +3,7 @@
 //! `ARCH-176`, `RMP-058`).
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{BackendName, Sha256Digest, Subject, UnixMillis};
+use tatarus_core::{BackendName, EnforcementMode, Sha256Digest, Subject, UnixMillis};
 use thiserror::Error;
 
 /// Maximum byte length of a tenant ID or secret path segment.
@@ -209,13 +209,33 @@ pub fn is_valid_proof_id(id: &str) -> bool {
 }
 
 /// Who is requesting the credential release (`PRIN-133`, `ARCH-072`, `ARCH-178`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CallerRole {
     /// Authorized egress gateway / PEP trust boundary (`ARCH-176`, `ARCH-178`).
     EgressGateway,
+    /// Independently authenticated, registered boundary sidecar at egress.
+    EgressBoundarySidecar,
     /// An agent workload: MUST NEVER receive raw third-party credentials
     /// (`PRIN-133`, `ARCH-072`).
     AgentWorkload,
+}
+
+impl CallerRole {
+    /// Map the authenticated egress peer's current deployment mode to a role.
+    /// Supply `None` for an unverified peer, stale Registry status or outage.
+    /// Never use a mode claimed by the agent or the originating hook.
+    #[must_use]
+    pub const fn from_authenticated_egress(mode: Option<EnforcementMode>) -> Self {
+        match mode {
+            Some(EnforcementMode::Gateway) => Self::EgressGateway,
+            Some(EnforcementMode::BoundarySidecar) => Self::EgressBoundarySidecar,
+            _ => Self::AgentWorkload,
+        }
+    }
+
+    pub(crate) const fn may_release(self) -> bool {
+        matches!(self, Self::EgressGateway | Self::EgressBoundarySidecar)
+    }
 }
 
 /// Verified delegation token proof presented at egress (`ARCH-176`).

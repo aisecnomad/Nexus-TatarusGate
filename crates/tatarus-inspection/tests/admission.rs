@@ -258,3 +258,56 @@ fn an_aligned_inline_ticket_never_outlives_the_inline_deadline() {
         .is_err()
     );
 }
+
+#[test]
+fn fast_path_still_refuses_expired_future_terminal_and_retained_tickets() {
+    let clock = ManualClock::new(UnixMillis::from_secs(100));
+    let mut queue = queue();
+    let classes = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
+    let config = RouteInspectionConfig::new(
+        RouterMode::DeepOnRisk,
+        Some(DeepPathMode::Inline),
+        classes.clone(),
+    )
+    .unwrap();
+    let input = RoutingInput {
+        tool_classes: classes,
+        tree_taint: TaintView::Known(TaintFlags::CLEAN),
+        uncertain_fast_path_score: false,
+        policy_requested_audit: false,
+    };
+    let make = |id, at| {
+        PendingAuditTicket::mint(
+            ticket(id),
+            Txn::from_random([id; 16]),
+            vec![id],
+            at,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+    };
+    let mut terminal = make(3, clock.now());
+    terminal.record_verdict(&clock, tatarus_inspection::AuditVerdict::Aligned);
+    let _queued = submit(&mut queue, &clock, "payments", 4, Pool::HighImpact).unwrap();
+    for invalid in [
+        make(1, UnixMillis::from_secs(70)),
+        make(2, UnixMillis::from_secs(101)),
+        terminal,
+        make(4, clock.now()),
+    ] {
+        assert_eq!(
+            queue.submit(&clock, &tenant("payments"), &config, &input, invalid),
+            Err(Unavailable)
+        );
+    }
+    assert_eq!(
+        queue.submit(
+            &clock,
+            &tenant("payments"),
+            &config,
+            &input,
+            make(5, clock.now())
+        ),
+        Ok(Admission::FastPath)
+    );
+}
