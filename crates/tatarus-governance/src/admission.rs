@@ -15,7 +15,8 @@ use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Clock, Namespace, ScopeName, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::sha256;
 use tatarus_net::{PeerIdentity, empty_response, json_response, read_limited_within};
-use tokio::time::Instant;
+use tokio::sync::RwLock;
+use tokio::time::{Instant, timeout};
 
 use crate::discovery::{AdmissionState, LedgerError, PostgresAdmission};
 use crate::{
@@ -33,7 +34,10 @@ const MAX_RULES: usize = 1024;
 
 /// Trusted release input. Populate it from the verified Registry and
 /// security-owned builder configuration. Request JSON cannot supply it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Rule {
+    /// Nonzero version of the verified Registry authorizing this release.
+    pub registry_version: u64,
     /// Tenant and namespace assigned by the Registry to this release.
     pub namespace: Namespace,
     /// Exact Kubernetes service account bound to the workload registration.
@@ -64,7 +68,8 @@ pub struct Rule {
 
 impl Rule {
     fn verify(&self, now: UnixMillis) -> Result<(), EvidenceError> {
-        if self.inventory.tenant() != &self.namespace
+        if self.registry_version == 0
+            || self.inventory.tenant() != &self.namespace
             || self.discovery_generation == 0
             || self.publisher.is_empty()
             || self.publisher.len() > 512
@@ -74,10 +79,8 @@ impl Rule {
                 .service_account
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
-            || !self.identity.as_str().ends_with(&format!(
-                "/ns/{}/sa/{}",
-                self.namespace, self.service_account
-            ))
+            || self.identity.namespace().as_ref() != Some(&self.namespace)
+            || self.identity.service_account() != Some(self.service_account.as_str())
             || self.image_name.is_empty()
             || self.image_name.len() > 256
             || self.image_name.contains('@')
@@ -141,14 +144,15 @@ impl<H: HoldReader> HoldReader for Arc<H> {
 /// Handler for the repository's authenticated HTTP server.
 pub struct Webhook<H, C> {
     api_server: SpiffeId,
-    catalog: BTreeMap<(Namespace, String), Rule>,
+    catalog: BTreeMap<(Namespace, String), RwLock<Rule>>,
     holds: H,
     clock: C,
 }
 
 impl<H: HoldReader, C: Clock> Webhook<H, C> {
-    /// Verify every rule before the handler starts. Evidence is verified again
-    /// at admission to enforce its exclusive expiry.
+    /// Restore an already approved catalog before the handler starts. Evidence
+    /// is verified again at admission to enforce its exclusive expiry.
+    /// Use [`Self::promote`] for changes to an enrolled workload.
     ///
     /// # Errors
     /// Refuses duplicate, empty or invalid configuration.
@@ -165,7 +169,7 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         for rule in rules {
             rule.verify(clock.now())?;
             let key = (rule.namespace.clone(), rule.service_account.clone());
-            if catalog.insert(key, rule).is_some() {
+            if catalog.insert(key, RwLock::new(rule)).is_some() {
                 return Err(EvidenceError::Scope);
             }
         }
@@ -175,6 +179,61 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
             holds,
             clock,
         })
+    }
+
+    /// Replace one reviewed workload from trusted Registry and builder inputs.
+    /// The primary's single admission snapshot is the decision point. The
+    /// workload lock orders that read with admissions and competing releases.
+    /// An identical retry rechecks live authority without changing the catalog.
+    ///
+    /// # Errors
+    /// Refuses stale or conflicting releases, identity or scope changes, weaker
+    /// assurance, invalid evidence and any absent or negative discovery decision.
+    pub async fn promote(
+        &self,
+        expected_version: u64,
+        expected_template: Sha256Digest,
+        next: Rule,
+    ) -> Result<(), LedgerError> {
+        let entry = self
+            .catalog
+            .get(&(next.namespace.clone(), next.service_account.clone()))
+            .ok_or(EvidenceError::Scope)?;
+        next.verify(self.clock.now())?;
+        let mut current = timeout(IO_DEADLINE, entry.write())
+            .await
+            .map_err(|_| LedgerError::Unavailable)?;
+        let retry = *current == next;
+        if !retry
+            && (current.registry_version != expected_version
+                || current.template_digest != expected_template
+                || next.registry_version <= current.registry_version
+                || next.identity != current.identity
+                || next.publisher != current.publisher
+                || next.discovery_scope != current.discovery_scope
+                || next.discovery_generation < current.discovery_generation
+                || next.minimum_level < current.minimum_level)
+        {
+            return Err(EvidenceError::Scope.into());
+        }
+        let state = self.discovery_state(&next).await?;
+        if state.held || !state.promotions_open {
+            return Err(EvidenceError::Scope.into());
+        }
+        next.verify(self.clock.now())?;
+        if !retry {
+            *current = next;
+        }
+        Ok(())
+    }
+
+    async fn discovery_state(&self, rule: &Rule) -> Result<AdmissionState, LedgerError> {
+        timeout(
+            IO_DEADLINE,
+            self.holds.admission_state(rule, self.clock.now()),
+        )
+        .await
+        .map_err(|_| LedgerError::Unavailable)?
     }
 
     /// Require the exact enrolled API server peer before reading or trusting JSON.
@@ -287,6 +346,10 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         else {
             return Ok(Some("UnreviewedWorkload"));
         };
+        // Keep this rule stable through the live ledger read and final decision.
+        let rule = timeout(IO_DEADLINE, rule.read())
+            .await
+            .map_err(|_| LedgerError::Unavailable)?;
         if request.user_info.username != rule.publisher
             || container.image
                 != format!("{}@sha256:{}", rule.image_name, rule.image_digest.to_hex())
@@ -295,9 +358,8 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         {
             return Ok(Some("UnreviewedWorkload"));
         }
-        let state = self.holds.admission_state(rule, self.clock.now()).await?;
-        // The rollout/configuration controller separately checks promotions_open.
-        // An incomplete scan does not hold a previously reviewed workload.
+        let state = self.discovery_state(&rule).await?;
+        // An incomplete scan blocks promotion, never an already approved Pod.
         if state.held {
             return Ok(Some("DiscoveryHold"));
         }

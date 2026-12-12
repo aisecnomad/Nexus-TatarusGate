@@ -50,3 +50,4 @@ jobs:
           digest="$(sha256sum < "$binary")"
           printf '### Linux FIPS candidate regression\n\nCommit `%s`\n\nTree `%s`\n\nTarget `%s`\n\ntatarusctl SHA-256 `%s`\n' \
             "$commit" "$tree" "$target" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
+          echo 'External capability cases were inventoried only. Release 2 qualification is still open.' >> "$GITHUB_STEP_SUMMARY"
