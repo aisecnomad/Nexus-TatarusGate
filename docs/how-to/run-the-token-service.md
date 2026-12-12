@@ -7,7 +7,7 @@ This page takes you from the files it needs to a running process and says what
 to look at when it refuses.
 
 It is evaluation grade until the Phase 0 key ceremony and a durable store
-exist: all of its state is in memory and its keys are in the software key
+exist: its live tree state is in memory and its keys are in the software key
 store. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
 (`TD1` to `TD16`) before you give it a task that matters.
 
@@ -105,7 +105,7 @@ The members that carry a security decision:
 | `receipt_wal.quorum` | Required with more than one replica, and a strict majority. With one replica it is omitted or `1`, and the receipts say that the topology is standalone. |
 | `receipt_wal.node_key`, `node_chain` | The chain must certify the key under the pinned roots, and its subject must be this process's own SPIFFE ID. Otherwise the process does not start. |
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
-| `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which is safe on one replica only ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
+| `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
 | `intent_feed` | Optional. Names the Receipt WAL replica to read dispatch intents from and the workloads allowed to write which kinds of statement, as that replica holds them. Without it, no exchange that names an operation can be served. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
@@ -246,7 +246,8 @@ reason says where to look.
 | `rate_limited` | 429 | The caller has spent its allowance for asking for mints (`admission`). `retry_after_secs`, and the `Retry-After` header, say when it holds a request again, 60 at most. The `detail` on the log line says which allowance. One caller that keeps seeing it is asking faster than the deployment planned for it, or is not the workload it should be. |
 | `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. The same answer is given when the table of callers is full and the caller is not in it, which the `detail` on the log line says ([TD2](../kernel/known-limits.md#tatarus-tokend)). |
 | `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). No mint in this process carries an approval today ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
-| `proof_required` | 401 | The caller must send the agent's own proof and the certificate chain, or `replay` is `"none"` |
+| `proof_required` | 401 | Check for a missing, invalid or reused proof, its certificate chain and whether `replay` is `"none"`. |
+| `dependency_unavailable` | 503 | For forwarded proofs check the [nonce writer](token-proof-replay.md) and synchronous replication. |
 | `unauthenticated` | 401 | A forwarded actor's chain does not verify for the identity and pod the gateway named: another certificate, an expired one, another trust domain, or a leaf sent without the intermediate that signed it ([TD17](../kernel/known-limits.md#tatarus-tokend)) |
 | `revoked` | 401 | A subject, tree, workload, pod, backend or tool is on the revocation list |
 | `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. An intent that names an approval is refused here too, because the service binds no approval at the mint and this process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)) |

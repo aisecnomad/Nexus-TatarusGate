@@ -189,6 +189,7 @@ impl Deployment {
         let finance = Namespace::parse("finance").unwrap();
         let refund = ScopeName::parse("payments:refund").unwrap();
         MinimalEntryCatalogDoc {
+            federation: Vec::new(),
             schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
             version,
             trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
@@ -713,4 +714,138 @@ fn a_request_deadline_outside_its_range_is_refused() {
     let mut config = deployment.config();
     config["request_timeout_ms"] = json!(250);
     assert!(deployment.load(&config).is_ok());
+}
+
+#[test]
+fn postgres_replay_is_explicit_strict_and_checked_without_a_connection() {
+    let deployment = Deployment::new();
+    let mut config = deployment.config();
+    for mode in [json!("none"), json!("single_replica_memory")] {
+        config["replay"] = mode;
+        deployment.load(&config).unwrap().check().unwrap();
+    }
+    config["replay"] = json!({"postgres": {
+        "address": "127.0.0.1:5432",
+        "identity": spiffe("tatarus-system","postgres"),
+        "database": "tokens",
+        "writer": "proof_writer"
+    }});
+    deployment.load(&config).unwrap().check().unwrap();
+    assert!(state_files(&deployment).is_empty());
+    for (field, value) in [
+        ("address", "127.0.0.1:0"),
+        ("address", "0.0.0.0:5432"),
+        ("database", "tokens\0"),
+        ("writer", ""),
+        ("identity", "postgres"),
+        ("sslmode", "disable"),
+        ("fallback", "single_replica_memory"),
+    ] {
+        let mut bad = config.clone();
+        bad["replay"]["postgres"][field] = json!(value);
+        assert!(deployment.load(&bad).is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn unreachable_proof_writer_prevents_startup() {
+    let deployment = Deployment::new();
+    let ca = tatarus_devpki::DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
+    let cert = ca
+        .issue_workload(&deployment.service, None, HOUR, deployment.now)
+        .unwrap();
+    deployment.write("cert.pem", cert.cert_chain_pem().as_bytes());
+    deployment.write("key.pem", cert.private_key_pem().as_bytes());
+    deployment.write("ca.pem", ca.bundle_pem().as_bytes());
+    let mut config = deployment.config();
+    config["identity"] = json!({
+        "certificate_chain": deployment.path("cert.pem"),
+        "private_key": deployment.path("key.pem"),
+        "trust_bundle": deployment.path("ca.pem")
+    });
+    let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    config["replay"] = json!({"postgres": {
+        "address": stalled.local_addr().unwrap(),
+        "identity": spiffe("tatarus-system","postgres"),
+        "database": "tokens",
+        "writer": "proof_writer"
+    }});
+    let Err(error) = deployment.load(&config).unwrap().start().await else {
+        panic!("started without the configured writer");
+    };
+    assert!(
+        error.to_string().contains("PostgreSQL proof writer"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn signed_federation_is_validated_before_the_catalog_version_advances() {
+    let deployment = Deployment::new();
+    let config = deployment.load(&deployment.config()).unwrap();
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let binding = json!({
+        "name": "finance-idp",
+        "edge": spiffe("tatarus-system", "gateway-edge"),
+        "entry_agent": "specialist-agent",
+        "provider": "keycloak",
+        "issuer": "https://idp.example/realms/finance",
+        "audience": "https://edge.example/finance",
+        "client_id": "edge-web",
+        "keys": {"current": key.public_key()},
+    });
+    let write = |bindings: Value| {
+        let mut catalog = serde_json::to_value(deployment.catalog_doc(2)).unwrap();
+        catalog["federation"] = bindings;
+        let signers: [&dyn tatarus_crypto::Signer; 2] =
+            [&deployment.reviewers[0], &deployment.reviewers[1]];
+        let payload = tatarus_canon::canonical_bytes_of(&catalog).unwrap();
+        let envelope = sign_statement(payload_type::REGISTRY, &payload, &signers).unwrap();
+        deployment.write(
+            "entry-catalog.json",
+            &tatarus_canon::canonical_bytes_of(&envelope).unwrap(),
+        );
+    };
+
+    write(json!([binding]));
+    assert_eq!(config.check().unwrap().catalog_version(), 2);
+    let before = state_files(&deployment);
+    let mut duplicate = binding.clone();
+    duplicate["issuer"] = json!("https://second.example/realms/finance");
+    duplicate["name"] = json!("second-idp");
+    write(json!([binding, duplicate]));
+    assert!(config.check().is_err());
+    assert!(config.verify().is_err());
+    for (field, value) in [
+        ("entry_agent", json!("absent-agent")),
+        ("edge", json!(spiffe("tatarus-system", "other-edge"))),
+        ("keys", json!({})),
+        (
+            "keys",
+            json!({"first": key.public_key(), "second": key.public_key()}),
+        ),
+        (
+            "keys",
+            json!({"current": {"kty": "EC", "x": "invalid", "y": "invalid", "crv": "P-256"}}),
+        ),
+        ("provider", json!("entra")),
+    ] {
+        let mut rejected = binding.clone();
+        rejected[field] = value;
+        write(json!([rejected]));
+        assert!(config.check().is_err(), "{field}");
+        assert!(config.verify().is_err(), "{field}");
+    }
+    let mut private = binding.clone();
+    private["keys"]["current"]["d"] = json!("invalid");
+    write(json!([private]));
+    assert!(config.verify().is_err());
+    assert_eq!(state_files(&deployment), before);
+
+    write(json!([binding]));
+    assert_eq!(config.verify().unwrap().catalog_version(), 2);
+    // An earlier signed catalog omitted the field and allowed ordinary roots.
+    deployment.write_catalog(1, 2);
+    assert!(config.check().is_err());
+    assert!(config.verify().is_err());
 }

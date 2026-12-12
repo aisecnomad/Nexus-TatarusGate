@@ -1,23 +1,202 @@
-//! A replay store for the high-assurance exchange that lives in this process.
-//!
-//! The proof an upstream agent signs for one exchange carries a nonce that may be used once
-//! (ADR 0006). The authority that enforces that has to be shared by every replica of the service,
-//! durable, and atomic: a nonce that one replica accepted must be refused by all the others, and
-//! must stay refused after a restart. That store is the PostgreSQL one
-//! (`tatarus-postgres-replay`). This one is neither shared nor durable, so it is correct for
-//! exactly one replica that is never restarted inside the life of a proof, and the process takes
-//! it only when told so in its configuration.
-//!
-//! It never evicts a live nonce to make room for another: at capacity it refuses, which refuses
-//! the exchange.
+//! Nonce admission for gateway-forwarded proofs. Production deployments can
+//! select the shared PostgreSQL writer. The in-memory store is local to one
+//! process and forgets all proofs on restart.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use tatarus_core::{Clock, Jti, SpiffeId, UnixMillis};
-use tatarus_exchange_proof::{ReplayError, ReplayStore};
+use anyhow::{Result, ensure};
+use serde::Deserialize;
+use tatarus_core::limits::deadline::POSTGRES;
+use tatarus_core::{Clock, Jti, ResourceUri, SpiffeId, UnixMillis};
+use tatarus_exchange_proof::{
+    AsyncReplayStore, ExchangeRequest as ProofRequest, ProofError, ReplayError, ReplayStore,
+    verify_and_consume_async,
+};
+use tatarus_net::IdentitySource;
+use tatarus_postgres_replay::PostgresReplay;
+use tatarus_token_service::{ExchangeCaller, ExchangeRequest};
+use tokio::sync::Mutex as AsyncMutex;
 
-use std::sync::Arc;
+/// Pinned server identity and routing data. Client authentication uses the
+/// service's rotating workload identity. No password or arbitrary DSN.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Database {
+    address: SocketAddr,
+    identity: SpiffeId,
+    database: String,
+    writer: String,
+}
+
+impl Database {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.address.port() != 0
+                && !self.address.ip().is_unspecified()
+                && !self.address.ip().is_multicast(),
+            "replay.postgres requires a concrete writer address and port"
+        );
+        for name in [&self.database, &self.writer] {
+            ensure!(
+                (1..=63).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                "invalid replay.postgres database or writer name"
+            );
+        }
+        Ok(())
+    }
+
+    async fn connect(&self, source: &Arc<IdentitySource>) -> Result<PostgresReplay, ReplayError> {
+        PostgresReplay::connect(
+            source.clone(),
+            self.identity.clone(),
+            self.address,
+            &self.database,
+            &self.writer,
+        )
+        .await
+    }
+
+    pub(crate) async fn open(self, source: Arc<IdentitySource>) -> Result<Writer, ReplayError> {
+        let session = self.connect(&source).await?;
+        Ok(Writer {
+            config: self,
+            source,
+            slot: AsyncMutex::new(Some(session)),
+        })
+    }
+}
+
+pub(crate) struct Writer {
+    config: Database,
+    source: Arc<IdentitySource>,
+    slot: AsyncMutex<Option<PostgresReplay>>,
+}
+
+impl AsyncReplayStore for Writer {
+    async fn consume(
+        &self,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        // One physical session per instance. Waiting and reconnecting both
+        // spend the same database deadline. Cancellation leaves the slot
+        // empty. Never retry an uncertain transaction or switch to memory.
+        let started = std::time::Instant::now();
+        tokio::time::timeout(POSTGRES, async {
+            let mut slot = self.slot.lock().await;
+            let session = match slot.take() {
+                Some(session) => session,
+                None => self.config.connect(&self.source).await?,
+            };
+            if started.elapsed() >= POSTGRES {
+                return Err(ReplayError::Unavailable);
+            }
+            let result = session.consume(actor, nonce, expires_at).await;
+            // A ready future can win the timeout poll after a scheduler stall.
+            if started.elapsed() >= POSTGRES {
+                return Err(ReplayError::Unavailable);
+            }
+            if result != Err(ReplayError::Unavailable) {
+                *slot = Some(session);
+            }
+            result
+        })
+        .await
+        .map_err(|_| ReplayError::Unavailable)?
+    }
+}
+
+pub(crate) enum Authority {
+    Memory(Arc<MemoryReplayStore>),
+    Postgres(Box<Writer>),
+}
+
+type Nonce = (SpiffeId, Jti, UnixMillis);
+
+/// One verification owns one admission. The private receipt exists only
+/// after the store committed and the proof verifier rechecked time and trust.
+struct Admission<'a> {
+    authority: &'a Authority,
+    consumed: OnceLock<Nonce>,
+}
+
+impl AsyncReplayStore for Admission<'_> {
+    async fn consume(
+        &self,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        match self.authority {
+            Authority::Memory(store) => store.consume(actor, nonce, expires_at)?,
+            Authority::Postgres(store) => store.consume(actor, nonce, expires_at).await?,
+        }
+        self.consumed
+            .set((actor.clone(), nonce.clone(), expires_at))
+            .map_err(|_| ReplayError::Unavailable)
+    }
+}
+
+/// The normal synchronous mint path verifies the entire proof again under
+/// its lock. Its store call can spend just this proof's prior commit once.
+pub(crate) struct Receipt(Mutex<Option<Nonce>>);
+
+impl ReplayStore for Receipt {
+    fn consume(
+        &self,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        let consumed = self.0.lock().map_err(|_| ReplayError::Unavailable)?.take();
+        match consumed {
+            Some((id, jti, expiry)) if &id == actor && &jti == nonce && expiry == expires_at => {
+                Ok(())
+            }
+            _ => Err(ReplayError::AlreadyUsed),
+        }
+    }
+}
+
+impl Authority {
+    pub(crate) async fn admit(
+        &self,
+        source: &IdentitySource,
+        request: &ExchangeRequest,
+        target: &ResourceUri,
+    ) -> Result<Receipt, ProofError> {
+        let ExchangeCaller::GatewayWithProof { actor, proof, .. } = &request.caller else {
+            return Err(ProofError::Invalid);
+        };
+        let binding =
+            ProofRequest::new(target, &proof.method, &proof.body, &request.subject_token)?;
+        let admission = Admission {
+            authority: self,
+            consumed: OnceLock::new(),
+        };
+        verify_and_consume_async(
+            source,
+            actor.spiffe_id(),
+            actor.pod_uid(),
+            &proof.chain,
+            &proof.compact_proof,
+            &binding,
+            &admission,
+        )
+        .await?;
+        let nonce = admission
+            .consumed
+            .into_inner()
+            .ok_or(ReplayError::Unavailable)?;
+        Ok(Receipt(Mutex::new(Some(nonce))))
+    }
+}
 
 /// How many live nonces the store holds. A proof lives for minutes and an agent signs one for
 /// each high-impact exchange, so this is far above any rate the service admits.
@@ -97,6 +276,37 @@ mod tests {
     }
 
     #[test]
+    fn an_acknowledgement_is_bound_to_one_exact_nonce_and_consumed_on_mismatch() {
+        let at = UnixMillis(60_000);
+        let new = || Receipt(Mutex::new(Some((actor(), jti(1), at))));
+        for (who, nonce, expiry) in [
+            (
+                SpiffeId::parse("spiffe://dev.example/ns/other/sa/agent").unwrap(),
+                jti(1),
+                at,
+            ),
+            (actor(), jti(2), at),
+            (actor(), jti(1), UnixMillis(60_001)),
+        ] {
+            let receipt = new();
+            assert_eq!(
+                receipt.consume(&who, &nonce, expiry),
+                Err(ReplayError::AlreadyUsed)
+            );
+            assert_eq!(
+                receipt.consume(&actor(), &jti(1), at),
+                Err(ReplayError::AlreadyUsed)
+            );
+        }
+        let receipt = new();
+        assert_eq!(receipt.consume(&actor(), &jti(1), at), Ok(()));
+        assert_eq!(
+            receipt.consume(&actor(), &jti(1), at),
+            Err(ReplayError::AlreadyUsed)
+        );
+    }
+
+    #[test]
     fn a_nonce_is_used_once() {
         let clock = Arc::new(ManualClock::new(UnixMillis(1_000)));
         let store = MemoryReplayStore::new(clock);
@@ -138,3 +348,6 @@ mod tests {
         assert_eq!(store.consume(&actor(), &jti(2), UnixMillis(9_000)), Ok(()));
     }
 }
+
+#[cfg(all(test, unix))]
+mod replicated;

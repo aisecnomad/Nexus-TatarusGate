@@ -173,6 +173,7 @@ impl World {
         let finance = Namespace::parse("finance").unwrap();
         let scopes = BTreeSet::from([scope("records:read"), scope("records:write")]);
         MinimalEntryCatalogDoc {
+            federation: Vec::new(),
             schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
             version: 1,
             trust_domain: domain(),

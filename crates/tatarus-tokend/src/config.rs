@@ -56,7 +56,7 @@ use tokio::net::TcpListener;
 use crate::admission::{AdmissionLimits, Allowance};
 use crate::feed::{IntentPump, RevocationFollower};
 use crate::mintlog::WalMintLog;
-use crate::replay::MemoryReplayStore;
+use crate::replay::{Database, MemoryReplayStore};
 use crate::revocation::ReplicaView;
 use crate::server::{EndpointParts, TokenEndpoint};
 
@@ -294,18 +294,19 @@ impl AdmissionFiles {
 }
 
 /// Whether, and how, a proof nonce is remembered.
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum ReplayMode {
     /// No store. A gateway-forwarded exchange that carries the agent's proof is refused, which
-    /// leaves high-assurance routes unserved. The default, because the alternative below is
-    /// safe only on one replica.
+    /// leaves high-assurance routes unserved. The default until an authority is configured.
     #[default]
     None,
     /// An in-memory store. A nonce is single-use on this process only. Two replicas would each
     /// accept the same proof once, and a restart forgets every nonce, so this is for a single
     /// replica and is chosen on purpose. The shared store is `tatarus-postgres-replay`.
     SingleReplicaMemory,
+    /// A shared PostgreSQL 17+ writer authenticated using direct mutual TLS.
+    Postgres(Database),
 }
 
 /// The process's configuration.
@@ -483,6 +484,9 @@ impl Config {
         );
         self.identity.validate()?;
         self.admission.limits()?;
+        if let ReplayMode::Postgres(db) = &self.replay {
+            db.validate()?;
+        }
         ensure!(
             !self.receipt_wal.replicas.is_empty(),
             "receipt_wal needs at least one replica"
@@ -669,21 +673,31 @@ impl Config {
             },
         )
         .context("configure mutual TLS")?;
+        // Check the writer identity, privileges and synchronous replication
+        // before opening a listener. There is no fallback to process memory.
+        let (replay, writer) = match self.replay {
+            ReplayMode::None => (None, None),
+            ReplayMode::SingleReplicaMemory => {
+                (Some(Arc::new(MemoryReplayStore::new(clock.clone()))), None)
+            }
+            ReplayMode::Postgres(db) => (
+                None,
+                Some(
+                    db.open(identity.clone())
+                        .await
+                        .context("connect to PostgreSQL proof writer")?,
+                ),
+            ),
+        };
         let listener = TcpListener::bind(self.bind)
             .await
             .context("bind the token endpoint")?;
 
-        let replay = match self.replay {
-            ReplayMode::None => None,
-            ReplayMode::SingleReplicaMemory => {
-                Some(Arc::new(MemoryReplayStore::new(clock.clone())))
-            }
-        };
         let timeout = Duration::from_millis(
             self.request_timeout_ms
                 .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS),
         );
-        let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
+        let endpoint = TokenEndpoint::new(EndpointParts {
             service,
             roots: verified.roots.clone(),
             revocation: view,
@@ -694,7 +708,11 @@ impl Config {
             replay,
             request_timeout: timeout,
             admission: self.admission.limits()?,
-        }));
+        });
+        let endpoint = Arc::new(match writer {
+            Some(writer) => endpoint.with_writer(writer),
+            None => endpoint,
+        });
         let pump = match &self.intent_feed {
             None => None,
             Some(feed) => Some(feed.pump(&verified.roots, transport, endpoint.clone(), clock)?),

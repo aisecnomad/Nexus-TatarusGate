@@ -413,6 +413,23 @@ impl Harness {
     }
 
     async fn start_with(request_timeout: Duration, admission: AdmissionLimits) -> Self {
+        Self::with_catalog(request_timeout, admission, catalog_doc()).await
+    }
+
+    pub(crate) async fn with_catalog(
+        request_timeout: Duration,
+        admission: AdmissionLimits,
+        catalog: MinimalEntryCatalogDoc,
+    ) -> Self {
+        Self::start_configured(request_timeout, admission, catalog, false).await
+    }
+
+    async fn start_configured(
+        request_timeout: Duration,
+        admission: AdmissionLimits,
+        catalog: MinimalEntryCatalogDoc,
+        proofs: bool,
+    ) -> Self {
         install_log();
         let dir = TempDir::new().unwrap();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
@@ -479,7 +496,7 @@ impl Harness {
         let roots = Arc::new(TrustRoots::load(&bytes, &sha256(&bytes)).unwrap());
 
         let signers: [&dyn tatarus_crypto::Signer; 2] = [&reviewer_a, &reviewer_b];
-        let signed = sign_minimal_entry_catalog(&catalog_doc(), &roots, &signers, 2, T0).unwrap();
+        let signed = sign_minimal_entry_catalog(&catalog, &roots, &signers, 2, T0).unwrap();
         let catalog = SignedEntryCatalog::load_from_bytes(&signed, &roots, 2, T0).unwrap();
         let service = TokenService::new(
             server_id.clone(),
@@ -510,7 +527,7 @@ impl Harness {
             key_manager: km.clone(),
             clock: clock.clone(),
             identity,
-            replay: None,
+            replay: proofs.then(|| Arc::new(tatarus_tokend::MemoryReplayStore::new(clock.clone()))),
             request_timeout,
             admission,
         }));
@@ -700,6 +717,7 @@ pub(crate) fn catalog_doc() -> MinimalEntryCatalogDoc {
     let invoke = ScopeName::parse("a2a:invoke").unwrap();
     let refund = ScopeName::parse("payments:refund").unwrap();
     MinimalEntryCatalogDoc {
+        federation: Vec::new(),
         schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
         version: 1,
         trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
@@ -823,6 +841,18 @@ pub(crate) struct World {
 }
 
 impl World {
+    pub(crate) async fn with_replay() -> Self {
+        Self::over(
+            Harness::start_configured(
+                Duration::from_secs(5),
+                AdmissionLimits::default(),
+                catalog_doc(),
+                true,
+            )
+            .await,
+        )
+    }
+
     pub(crate) async fn start() -> Self {
         Self::start_with_timeout(Duration::from_secs(5)).await
     }

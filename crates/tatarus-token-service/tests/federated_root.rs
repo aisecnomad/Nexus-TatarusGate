@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use support::{Phase1World, T0, cnf_for, name, pod, scopes, spiffe};
-use tatarus_core::{Namespace, Subject};
+use tatarus_core::{Namespace, Subject, ToolName};
 use tatarus_crypto::jws::sign_compact;
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_federation::{KeycloakAdapter, KeycloakConfig, PinnedKeySet};
@@ -226,6 +226,43 @@ fn a_persons_credential_opens_a_tree_for_their_handle_under_their_session() {
         ),
         "{replayed:?}"
     );
+}
+
+#[test]
+fn a_federated_root_cannot_open_a_tree_for_a_marked_tool() {
+    let mut fed = Federated::new();
+    let mut catalog = fed.world.default_catalog_doc();
+    catalog.version = catalog.version.checked_add(1).unwrap();
+    let payments = name("payments-mcp");
+    let tool = ToolName::parse("refund.create").unwrap();
+    catalog
+        .backends
+        .iter_mut()
+        .find(|b| b.name == payments)
+        .unwrap()
+        .high_impact_tools
+        .insert(tool.clone());
+    fed.svc
+        .update_catalog(fed.world.sign_and_load_catalog(&catalog).1)
+        .unwrap();
+    let credential = user_credential(&fed.key, "jti-marked");
+    let mut req = fed.request(credential.clone());
+    req.entry_agent = name("specialist-agent");
+    req.target_backend = payments.clone();
+    req.requested_scopes = scopes(&["payments:refund"]);
+    req.target_tool = Some(tool.clone());
+    let before = fed.svc.store_size();
+    assert_eq!(
+        fed.mint(req).err(),
+        Some(MintError::OperationRequired {
+            backend: payments,
+            tool
+        })
+    );
+    assert_eq!(fed.svc.store_size(), before);
+    // No verification was needed for this refusal. The edge can still use the
+    // credential to open a tree for the agent, then exchange under an intent.
+    fed.mint(fed.request(credential)).unwrap();
 }
 
 #[test]

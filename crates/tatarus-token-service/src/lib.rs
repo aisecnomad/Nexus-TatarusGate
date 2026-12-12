@@ -27,6 +27,7 @@ pub mod approvals;
 pub mod claims;
 pub mod entry_file;
 pub mod intent_feed;
+pub mod oidc;
 pub mod service;
 
 pub use approvals::{ApprovalEvidence, ApprovalRefusal, MAX_TICKETS_HELD};

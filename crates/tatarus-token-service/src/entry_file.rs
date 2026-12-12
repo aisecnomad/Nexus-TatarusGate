@@ -244,6 +244,11 @@ pub struct MinimalEntryCatalogDoc {
     /// Gateway identities allowed to present child tokens on egress (ADR 0006).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub forwarding_gateways: BTreeSet<SpiffeId>,
+    /// An optional signed set of routes for federated user roots. With any
+    /// route present the service refuses the ordinary root endpoint. The field
+    /// is omitted on older catalogs, whose bytes and behaviour are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub federation: Vec<crate::oidc::Binding>,
     /// Registered agent workloads.
     pub agents: Vec<MinimalAgentEntry>,
     /// Registered tool and A2A backends.
@@ -300,6 +305,9 @@ pub enum CatalogError {
         /// The scope marked destructive.
         scope: ScopeName,
     },
+    /// A federated route has a missing or ambiguous binding, or invalid pins.
+    #[error("invalid federation binding in signed entry catalog")]
+    InvalidFederation,
     /// DSSE envelope is malformed, tampered, or lacks required `Role::RegistryReviewer` signatures (`RMP-043`).
     #[error("signed entry file verification failed: {0}")]
     SignatureVerification(#[from] StatementError),
@@ -321,6 +329,7 @@ pub struct SignedEntryCatalog {
     trust_domain: TrustDomain,
     digest: Sha256Digest,
     reviewers: usize,
+    pub(crate) federation: Vec<crate::oidc::Binding>,
     edge_initiators: BTreeSet<SpiffeId>,
     forwarding_gateways: BTreeSet<SpiffeId>,
     agents_by_spiffe: BTreeMap<SpiffeId, MinimalAgentEntry>,
@@ -527,7 +536,8 @@ impl SignedEntryCatalog {
             check_grants(agent, &backends_by_name, &agents_by_name)?;
         }
 
-        Ok(Self {
+        let catalog = Self {
+            federation: doc.federation,
             version: doc.version,
             trust_domain: doc.trust_domain,
             digest,
@@ -538,7 +548,10 @@ impl SignedEntryCatalog {
             agents_by_name,
             backends_by_name,
             backends_by_uri,
-        })
+        };
+        // Check before the process records this version as accepted.
+        crate::oidc::Routes::compile(&catalog)?;
+        Ok(catalog)
     }
 
     /// Says whether a new [`MinimalAgentEntry`] could join this catalog, by the rules its own
