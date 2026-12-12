@@ -7,6 +7,7 @@ mod fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ const TTL: Duration = Duration::from_secs(180);
 #[derive(Clone)]
 struct TestKeys {
     periods: Arc<Mutex<BTreeMap<KeyId, Arc<PeriodKeys>>>>,
+    period_calls: Arc<AtomicUsize>,
     audit: Arc<SealingKey>,
 }
 
@@ -49,6 +51,7 @@ impl Custody for TestKeys {
     ) -> Result<Option<Arc<PeriodKeys>>, WatchError> {
         assert_eq!(tenant.as_str(), "finance");
         assert_eq!(jurisdiction.as_str(), "gb");
+        self.period_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.periods.lock().unwrap().get(key).cloned())
     }
 
@@ -188,8 +191,8 @@ impl tatarus_watch_store::intake::CopyDestination for Delivery<'_> {
 async fn exercise_copy_route(
     ca: &DevCa,
     database: &Database,
-    writer: Recorder<TestKeys>,
-    other_writer: Recorder<TestKeys>,
+    [writer, other_writer]: [Recorder<TestKeys>; 2],
+    period_calls: &AtomicUsize,
     mut watcher: WatchList,
     now: UnixMillis,
     subject: tatarus_core::Sha256Digest,
@@ -517,6 +520,7 @@ async fn exercise_copy_route(
         .unwrap();
     let (proof, bulk_text) = delivery.message.take().unwrap();
     // Expiry after writing the second chunk rolls back both chunks.
+    period_calls.store(0, Ordering::Relaxed);
     let expires = Expires {
         samples: 0.into(),
         valid: now,
@@ -529,12 +533,16 @@ async fn exercise_copy_route(
         Err(WatchError::Denied)
     ));
     assert_eq!(count(), "2");
+    assert_eq!(period_calls.swap(0, Ordering::Relaxed), 1);
     let (delivery, retry) = tokio::join!(
         intake.consume(&sender, &clock, &matrix, &proof, &bulk_text),
         intake.consume(&sender, &clock, &matrix, &proof, &bulk_text)
     );
     delivery.unwrap();
     retry.unwrap();
+    // All 65 matches share a period. Each delivery, including retries, must
+    // resolve it exactly once across both SQL writes.
+    assert_eq!(period_calls.load(Ordering::Relaxed), 2);
     assert_eq!(count(), "67");
     clock.set(grant.expires_at);
     assert!(matches!(
@@ -610,6 +618,7 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
         })
     };
     let keys = TestKeys {
+        period_calls: Arc::default(),
         periods: Arc::new(Mutex::new(BTreeMap::from([
             (first.clone(), material(1, 2)),
             (second, material(3, 4)),
@@ -684,8 +693,8 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
     exercise_copy_route(
         &ca,
         &database,
-        route_writer().await,
-        route_writer().await,
+        [route_writer().await, route_writer().await],
+        &keys.period_calls,
         matching,
         clock.now(),
         subject,

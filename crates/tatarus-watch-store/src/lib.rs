@@ -126,6 +126,26 @@ impl Schedule {
             })
             .ok_or(WatchError::Evidence)
     }
+
+    async fn recording_period(
+        &self,
+        custody: &impl Custody,
+        resolved: &mut BTreeMap<KeyId, Arc<PeriodKeys>>,
+        observed: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(&Period, Arc<PeriodKeys>), WatchError> {
+        // Validate each event even if another event already used this key.
+        let period = self.period(observed, now)?;
+        if let Some(keys) = resolved.get(&period.key) {
+            return Ok((period, Arc::clone(keys)));
+        }
+        let keys = custody
+            .period(&self.tenant, &self.jurisdiction, &period.key)
+            .await?
+            .ok_or(WatchError::Unavailable)?;
+        resolved.insert(period.key.clone(), Arc::clone(&keys));
+        Ok((period, keys))
+    }
 }
 
 /// Period key material under control-room custody.
@@ -406,6 +426,9 @@ impl<K: Custody> Recorder<K> {
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
             let mut deadline = peer.not_after().min(expires);
+            // Share at most MAX_PERIODS lookups across chunks in this transaction.
+            // Every retry must consult current custody again.
+            let mut resolved = BTreeMap::new();
             // Bound each SQL write, not the number of matches in an authorized
             // copy. Keep all chunks in this transaction so a failed late write
             // or an expired grant cannot leave a committed prefix.
@@ -415,17 +438,11 @@ impl<K: Custody> Recorder<K> {
                 let mut subjects = Vec::with_capacity(chunk.len());
                 let mut ciphertexts = Vec::with_capacity(chunk.len());
                 for event in chunk {
-                    let period = self.schedule.period(event.alert.observed_at, now)?;
+                    let (period, keys) = self
+                        .schedule
+                        .recording_period(&self.keys, &mut resolved, event.alert.observed_at, now)
+                        .await?;
                     deadline = deadline.min(period.destroy_at);
-                    let keys = self
-                        .keys
-                        .period(
-                            &self.schedule.tenant,
-                            &self.schedule.jurisdiction,
-                            &period.key,
-                        )
-                        .await?
-                        .ok_or(WatchError::Unavailable)?;
                     let identifier = address(&self.schedule, &event.alert)?;
                     let subject = index(&self.schedule, period, &keys, event.subject);
                     let aad = event_aad(&self.schedule, period, identifier, subject)?;
@@ -617,5 +634,81 @@ impl<K: Custody> Reader<K> {
         timeout(DB_DEADLINE, work)
             .await
             .map_err(|_| WatchError::Unavailable)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_crypto::Secret;
+
+    // Each key can be fetched exactly once before custody withdraws it.
+    struct OncePerPeriod(std::sync::Mutex<BTreeMap<KeyId, Arc<PeriodKeys>>>);
+
+    impl Custody for OncePerPeriod {
+        async fn period(
+            &self,
+            _: &Namespace,
+            _: &Namespace,
+            key: &KeyId,
+        ) -> Result<Option<Arc<PeriodKeys>>, WatchError> {
+            Ok(self.0.lock().unwrap().remove(key))
+        }
+
+        async fn audit(&self) -> Result<(KeyId, Arc<SealingKey>), WatchError> {
+            Err(WatchError::Unavailable)
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_reuses_only_the_exact_period_and_rechecks_retention() {
+        let period = |name, start, end, cutoff| Period {
+            id: ScopeName::parse(name).unwrap(),
+            key: KeyId::parse(name).unwrap(),
+            starts_at: UnixMillis(start),
+            ends_at: UnixMillis(end),
+            destroy_at: UnixMillis(cutoff),
+        };
+        let schedule = Schedule::new(
+            Namespace::parse("finance").unwrap(),
+            Namespace::parse("gb").unwrap(),
+            vec![period("one", 10, 20, 30), period("two", 20, 30, 40)],
+        )
+        .unwrap();
+        let material = || {
+            Arc::new(PeriodKeys {
+                sealing: SealingKey::new(&Secret::random().unwrap()).unwrap(),
+                index: HmacKey::from_secret(&Secret::random().unwrap()),
+            })
+        };
+        let first = material();
+        let second = material();
+        let custody = OncePerPeriod(std::sync::Mutex::new(BTreeMap::from([
+            (KeyId::parse("one").unwrap(), first.clone()),
+            (KeyId::parse("two").unwrap(), second.clone()),
+        ])));
+        let mut resolved = BTreeMap::new();
+        let now = UnixMillis(25);
+        for _ in 0..=MAX_BATCH {
+            for (at, expected) in [(UnixMillis(19), &first), (UnixMillis(20), &second)] {
+                let (_, actual) = schedule
+                    .recording_period(&custody, &mut resolved, at, now)
+                    .await
+                    .unwrap();
+                assert!(Arc::ptr_eq(&actual, expected));
+            }
+        }
+        assert!(matches!(
+            schedule
+                .recording_period(&custody, &mut resolved, UnixMillis(19), UnixMillis(30))
+                .await,
+            Err(WatchError::Evidence)
+        ));
+        assert!(matches!(
+            schedule
+                .recording_period(&custody, &mut BTreeMap::new(), UnixMillis(19), now)
+                .await,
+            Err(WatchError::Unavailable)
+        ));
     }
 }
