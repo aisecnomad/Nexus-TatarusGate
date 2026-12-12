@@ -159,7 +159,15 @@ impl Producer {
     }
 
     fn checkpoint(&self, world: &AuditTestWorld, ledger: &mut AuditLedger) {
-        let end = T0.plus(Duration::from_secs(5));
+        self.checkpoint_at(world, ledger, T0.plus(Duration::from_secs(5)));
+    }
+
+    fn checkpoint_at(
+        &self,
+        world: &AuditTestWorld,
+        ledger: &mut AuditLedger,
+        end: tatarus_core::UnixMillis,
+    ) {
         let checkpoint = SignedCheckpoint::sign(
             CheckpointPayload {
                 schema: CHECKPOINT_SCHEMA.to_owned(),

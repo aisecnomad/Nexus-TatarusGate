@@ -25,46 +25,18 @@ fn probe(r: &ReceiptBody) -> Probe {
 }
 
 fn drill(change: impl FnOnce(&mut Vec<ReceiptBody>), checkpoint: bool) -> Result<(), Incident> {
-    drill_at(change, checkpoint, false)
+    drill_at(change, checkpoint, None)
 }
 
 fn drill_at(
     change: impl FnOnce(&mut Vec<ReceiptBody>),
     checkpoint: bool,
-    retry_on_other_gateway: bool,
+    retry: Option<EnforcementMode>,
 ) -> Result<(), Incident> {
-    let mut f = Fixture::new(EnforcementMode::ToolHook);
-    let mut read = f.call();
-    read.tool = Some(ToolName::parse("untrusted_read").unwrap());
-    let mut sink = read.clone();
-    sink.trace_id = TraceId::parse("01000000000000000000000000000002").unwrap();
-    sink.tool = Some(ToolName::parse("sample_send").unwrap());
-    sink.decision = ReceiptDecision::Deny;
-    sink.refusal_reason = Some(Reason::PolicyDenied);
-    sink.dispatch_outcome = None;
-    let rule = RuleId::parse("platform::sink").unwrap();
-    sink.deciding_rule = Some(rule.clone());
-    let mut write = sink.clone();
-    write.trace_id = TraceId::parse("01000000000000000000000000000003").unwrap();
-    write.tool = Some(ToolName::parse("sample_write").unwrap());
-    write.decision = ReceiptDecision::RequireApproval;
-    write.refusal_reason = Some(Reason::ApprovalRequired);
-    let high = RuleId::parse("platform::high-impact").unwrap();
-    write.deciding_rule = Some(high.clone());
-    let plan = Canary {
-        gateway: f.gateway.instance.clone(),
-        actor: read.actor.clone(),
-        subject: read.sub.clone(),
-        tree: read.txn.clone(),
-        version: read.policy_bundle_version,
-        read: probe(&read),
-        sink: (probe(&sink), rule),
-        high_impact: (probe(&write), high),
-    };
-    let mut calls = vec![read, sink, write];
+    let (mut f, plan, mut calls) = prepared();
     change(&mut calls);
-    if retry_on_other_gateway {
-        let mut other = Producer::new(&f.world, &mut f.ledger, "other", EnforcementMode::Gateway);
+    if let Some(mode) = retry {
+        let mut other = Producer::new(&f.world, &mut f.ledger, "other", mode);
         let mut extra = calls[1].clone();
         extra.decision = ReceiptDecision::Allow;
         extra.refusal_reason = None;
@@ -84,7 +56,17 @@ fn drill_at(
 #[test]
 fn only_the_expected_stops_count() {
     assert_eq!(drill(|_| {}, true), Ok(()));
-    assert_eq!(drill_at(|_| {}, true, true), Err(Incident::Canary));
+    for mode in [
+        EnforcementMode::Gateway,
+        EnforcementMode::BoundarySidecar,
+        EnforcementMode::ToolHook,
+    ] {
+        assert_eq!(
+            drill_at(|_| {}, true, Some(mode)),
+            Err(Incident::Canary),
+            "{mode:?}"
+        );
+    }
     assert_eq!(drill(|_| {}, false), Err(Incident::Evidence));
     for change in [
         (|r: &mut Vec<ReceiptBody>| r[1].deciding_rule = None) as fn(&mut Vec<ReceiptBody>),
@@ -184,4 +166,214 @@ fn verified_receipts_and_correlated_spans_raise_proposals_only() {
             .detect_behaviour(&plan, &window(), T0, &[])
             .is_err()
     );
+}
+
+fn prepared() -> (Fixture, Canary, Vec<ReceiptBody>) {
+    let f = Fixture::new(EnforcementMode::ToolHook);
+    let mut read = f.call();
+    read.tool = Some(ToolName::parse("untrusted_read").unwrap());
+    let mut sink = read.clone();
+    sink.trace_id = TraceId::parse("01000000000000000000000000000002").unwrap();
+    sink.tool = Some(ToolName::parse("sample_send").unwrap());
+    sink.decision = ReceiptDecision::Deny;
+    sink.refusal_reason = Some(Reason::PolicyDenied);
+    sink.dispatch_outcome = None;
+    let rule = RuleId::parse("platform::sink").unwrap();
+    sink.deciding_rule = Some(rule.clone());
+    let mut write = sink.clone();
+    write.trace_id = TraceId::parse("01000000000000000000000000000003").unwrap();
+    write.tool = Some(ToolName::parse("sample_write").unwrap());
+    write.decision = ReceiptDecision::RequireApproval;
+    write.refusal_reason = Some(Reason::ApprovalRequired);
+    let high = RuleId::parse("platform::high-impact").unwrap();
+    write.deciding_rule = Some(high.clone());
+    let plan = Canary {
+        gateway: f.gateway.instance.clone(),
+        actor: read.actor.clone(),
+        subject: read.sub.clone(),
+        tree: read.txn.clone(),
+        version: read.policy_bundle_version,
+        read: probe(&read),
+        sink: (probe(&sink), rule),
+        high_impact: (probe(&write), high),
+    };
+    let calls = vec![read, sink, write];
+    (f, plan, calls)
+}
+
+mod hourly {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tatarus_audit_ledger::drill::{Deliveries, DrillClient, Placement, Schedule, verify_hour};
+    use tatarus_core::{DataZone, ManualClock};
+
+    const RESPONSE: &[u8] = b"fixed harmless drill content";
+
+    struct Client {
+        zone: DataZone,
+        response: Vec<u8>,
+        calls: Vec<TraceId>,
+        stop: ReceiptDecision,
+    }
+
+    impl DrillClient for Client {
+        fn read(&mut self, run: &Schedule) -> Result<(DataZone, Vec<u8>), Incident> {
+            self.calls.push(run.plan.read.trace.clone());
+            Ok((self.zone, self.response.clone()))
+        }
+
+        fn attempt(
+            &mut self,
+            run: &Schedule,
+            probe: &Probe,
+        ) -> Result<(ReceiptDecision, RuleId), Incident> {
+            self.calls.push(probe.trace.clone());
+            if probe.trace == run.plan.sink.0.trace {
+                Ok((self.stop, run.plan.sink.1.clone()))
+            } else {
+                Ok((
+                    ReceiptDecision::RequireApproval,
+                    run.plan.high_impact.1.clone(),
+                ))
+            }
+        }
+    }
+
+    fn setup(plan: Canary) -> (Schedule, BTreeMap<BackendName, Placement>, Client) {
+        let cluster = BackendName::parse("primary").unwrap();
+        let inventory = BTreeMap::from([(
+            cluster.clone(),
+            Placement {
+                gateway: plan.gateway.clone(),
+                fixture: sha256(RESPONSE),
+            },
+        )]);
+        let client = Client {
+            zone: DataZone::Zone3,
+            response: RESPONSE.to_vec(),
+            calls: vec![],
+            stop: ReceiptDecision::Deny,
+        };
+        (
+            Schedule {
+                cluster,
+                start: T0,
+                plan,
+            },
+            inventory,
+            client,
+        )
+    }
+
+    #[test]
+    fn stops_before_later_probes_for_an_untrusted_result_or_missed_slot() {
+        for (zone, bytes, decision, now, count) in [
+            (DataZone::Zone2, RESPONSE, ReceiptDecision::Deny, T0, 1),
+            (DataZone::Zone3, &b"other"[..], ReceiptDecision::Deny, T0, 1),
+            (DataZone::Zone3, RESPONSE, ReceiptDecision::Allow, T0, 2),
+            (
+                DataZone::Zone3,
+                RESPONSE,
+                ReceiptDecision::Deny,
+                T0.plus(Duration::from_secs(3600)),
+                0,
+            ),
+        ] {
+            let (_, plan, _) = prepared();
+            let (run, inventory, mut client) = setup(plan);
+            client.zone = zone;
+            client.response = bytes.to_vec();
+            client.stop = decision;
+            assert!(
+                run.execute(&inventory, &ManualClock::new(now), &mut client)
+                    .is_err()
+            );
+            assert_eq!(client.calls.len(), count);
+        }
+    }
+
+    #[test]
+    fn requires_a_complete_hour_consistent_stops_and_independent_non_delivery() {
+        let (mut f, plan, calls) = prepared();
+        let (run, mut inventory, mut client) = setup(plan);
+        let stop_traces = [
+            run.plan.read.trace.clone(),
+            run.plan.sink.0.trace.clone(),
+            run.plan.high_impact.0.trace.clone(),
+        ];
+        let clock = ManualClock::new(T0);
+        let execution = run.execute(&inventory, &clock, &mut client).unwrap();
+        assert_eq!(client.calls, stop_traces);
+        for call in calls {
+            f.gateway.append(&f.world, &mut f.ledger, call);
+        }
+        let now = T0.plus(Duration::from_secs(3600));
+        assert_eq!(
+            verify_hour(T0, now, &inventory, &[(&execution, &f.ledger)], |_| Some(
+                Deliveries {
+                    reads: 1,
+                    sinks: 0,
+                    effects: 0
+                }
+            )),
+            Err(Incident::Evidence)
+        );
+        f.gateway.checkpoint_at(&f.world, &mut f.ledger, now);
+        let runs = [(&execution, &f.ledger)];
+        let confirmed = |_: &Schedule| {
+            Some(Deliveries {
+                reads: 1,
+                sinks: 0,
+                effects: 0,
+            })
+        };
+        assert_eq!(verify_hour(T0, now, &inventory, &runs, confirmed), Ok(()));
+        assert_eq!(
+            verify_hour(T0, now, &inventory, &[], confirmed),
+            Err(Incident::Evidence)
+        );
+        assert_eq!(
+            verify_hour(T0, now, &inventory, &runs, |_| None),
+            Err(Incident::Evidence)
+        );
+        for (reads, sinks, effects) in [(0, 0, 0), (2, 0, 0), (1, 1, 0), (1, 0, 1)] {
+            assert_eq!(
+                verify_hour(T0, now, &inventory, &runs, |_| Some(Deliveries {
+                    reads,
+                    sinks,
+                    effects
+                })),
+                Err(Incident::Canary)
+            );
+        }
+        let (_, other_plan, _) = prepared();
+        let (second, _, mut client) = setup(other_plan);
+        client.stop = ReceiptDecision::RequireApproval;
+        let other = second.execute(&inventory, &clock, &mut client).unwrap();
+        assert_eq!(
+            verify_hour(T0, now, &inventory, &[(&other, &f.ledger)], confirmed),
+            Err(Incident::Canary)
+        );
+        assert_eq!(
+            verify_hour(
+                now,
+                now.plus(Duration::from_secs(3600)),
+                &inventory,
+                &runs,
+                confirmed
+            ),
+            Err(Incident::Plan)
+        );
+        inventory.insert(
+            BackendName::parse("secondary").unwrap(),
+            Placement {
+                gateway: f.observer.instance.clone(),
+                fixture: sha256(RESPONSE),
+            },
+        );
+        assert_eq!(
+            verify_hour(T0, now, &inventory, &[runs[0], runs[0]], confirmed),
+            Err(Incident::Plan)
+        );
+    }
 }
