@@ -124,3 +124,10 @@ class ReferenceRigTests(unittest.TestCase):
                 lock.write_text(text)
                 with self.assertRaises(ValueError):
                     reference_rig.reviewed_revisions(lock)
+
+    def test_report_cannot_change_configuration_between_measurements(self):
+        upstream = report(BASE, 100_000)
+        fork = report(FORK, 100_000)
+        fork["configuration_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            reference_rig.compare(upstream, fork, BASE, FORK)
