@@ -33,10 +33,10 @@ the signed approval commitment. Reading the original scratchpad still taints the
 caller. Promotion leaves that source intact and never extends its retention.
 
 `PostgresStore::connect` opens direct TLS to a pinned PostgreSQL 17+ SPIFFE
-identity. Apply `sql/memory.sql`, `sql/erasure.sql` and `sql/promotion.sql` in that
-order to the dedicated database through a migration role. Apply only the last
-migration to an existing database with erasure installed. Budget for its table
-lock when scheduling the migration. Grant the writer `USAGE` on the schema,
+identity. Apply `sql/memory.sql`, `sql/erasure.sql`, `sql/promotion.sql` and
+`sql/holds.sql` in that order through the migration owner. On an existing
+database apply only outstanding migrations. Apply each file atomically and
+budget for exclusive table locks. Grant the writer `USAGE` on the schema,
 `SELECT` on `entry` and `tombstone`, and `EXECUTE` on `tatarus_memory.put`.
 Grant `EXECUTE` on `tatarus_memory.promote` only to the identity serving the
 signed promotion route. Release that route after all readers and erasers
@@ -49,14 +49,52 @@ The native erasure journal records the operator-authorized plan and partition
 tombstones before it deletes bytes. A scratchpad tombstone immediately hides
 its promoted copies. Erasure deletes and reads back both the original and its
 copies within the native store.
-The legal-hold role uses `tatarus_memory.set_legal_hold`. It shares a subject lock
-with the eraser, so a hold committed first suspends the deletion. The dedicated
+The hold procedure shares a subject lock with the eraser. A hold that
+commits first suspends deletion until the last matching case closes. The dedicated
 mTLS erasure role needs `USAGE` on the schema, `SELECT` on `entry`, `erasure`
 and `legal_hold`, `INSERT` on `erasure` and `tombstone`, and column-level
 `UPDATE` on `entry.ciphertext` and `erasure.completed`. Grant `EXECUTE` on
 `lock_subject` and `lock_partition` to that role. Completion reads storage
 directly and retains the tombstones. Multi-provider deletion, key destruction
 and restoration from an independent tombstone record still require qualification.
+
+## Compliance holds for personal memory
+
+Drain the legacy hold service and pause erasure before applying `holds.sql`
+in a single transaction. It retires the three-argument setter and assigns
+each existing row a case UUID, preserving active and closed states. Reconcile
+the active inventory against the migration receipts before resuming. The
+upgraded writer and eraser refuse the old schema and reject sessions that
+can change holds, reviewer assignments or receipts.
+
+Use individually authenticated database logins over TLS. Shared service
+logins cannot represent different people. Grant reviewers schema `USAGE`
+and `EXECUTE` on `tatarus_memory.set_legal_hold(text,text,uuid,boolean)`
+only. A separate directory administrator inserts `hold_reviewer` rows with
+the tenant, login OID, opaque person ID and exclusive expiry. All logins
+for one human must map to the same person ID. Revoke by deleting the row
+before dropping or replacing a login. Re-enrol with a fresh grant ID.
+Never grant reviewers direct writes to the tables.
+
+Use a short read-committed transaction with synchronous commit. Submit
+the tenant, opaque user handle, unique case UUID and desired state as
+bound parameters. Confirm the transaction before reporting success.
+
+- One tenant reviewer places a case with `true`. The result is `placed`.
+- A call with `false` returns `pending` until a second distinct, currently
+  enrolled person confirms the same case within five minutes. An expired
+  or revoked vote cannot count. A valid second vote returns `lifted`.
+- After a lost response, repeat the same case, action and identity. A
+  retry cannot count as another person. A closed case cannot be reopened.
+  A subject with overlapping cases stays protected until all are closed.
+
+Monitor pending and rejected requests and reconcile `hold_receipt` with
+the case inventory. Keep subject IDs and case details out of metrics.
+If reconciliation fails, stop deletion and keep the new tables and holds
+intact. Recover forward without reinstating the legacy setter. The database
+records local decisions. It does not synchronize the separate audit archive.
+
+## Test the database boundary
 
 The acceptance test uses a disposable PostgreSQL instance, a development CA,
 and loopback TLS. Put the PostgreSQL 17+ `initdb`, `pg_ctl` and `psql` binaries on

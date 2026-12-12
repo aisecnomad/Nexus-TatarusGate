@@ -1,0 +1,159 @@
+//! The fixture owner provisions logins. Each decision runs in an independent
+//! database session under the indicated login with only reviewer privileges.
+
+use super::{DATABASE, Database, UserHandle};
+
+pub(super) fn migrate_and_check(db: &Database) {
+    db.sql(
+        DATABASE,
+        "
+        CREATE ROLE reviewer_a LOGIN;
+        GRANT USAGE ON SCHEMA tatarus_memory TO reviewer_a;
+        GRANT EXECUTE ON FUNCTION tatarus_memory.set_legal_hold(text,text,boolean) TO reviewer_a;
+        INSERT INTO tatarus_memory.legal_hold VALUES ('finance','usr_0000000000000001',true);
+    ",
+    );
+    db.sql(DATABASE, include_str!("../../sql/holds.sql"));
+    // A pre-upgrade grant must never allow one reviewer to clear a migrated case.
+    db.sql(
+        DATABASE,
+        "SET SESSION AUTHORIZATION reviewer_a;
+        DO $$ BEGIN
+            PERFORM tatarus_memory.set_legal_hold('finance','usr_0000000000000001',false);
+        EXCEPTION WHEN undefined_function OR insufficient_privilege THEN NULL;
+        END $$;",
+    );
+    assert_eq!(
+        db.sql(
+            DATABASE,
+            "SELECT active FROM tatarus_memory.legal_hold
+        WHERE tenant='finance' AND subject='usr_0000000000000001'"
+        )
+        .trim(),
+        "t",
+        "a lone reviewer must not clear a migrated hold"
+    );
+    db.sql(
+        DATABASE,
+        "
+        CREATE ROLE reviewer_b LOGIN;
+        CREATE ROLE reviewer_alias LOGIN;
+        CREATE ROLE reviewer_ops LOGIN;
+        GRANT USAGE ON SCHEMA tatarus_memory TO reviewer_b,reviewer_alias,reviewer_ops;
+        GRANT EXECUTE ON FUNCTION tatarus_memory.set_legal_hold(text,text,uuid,boolean)
+            TO reviewer_a,reviewer_b,reviewer_alias,reviewer_ops;
+        INSERT INTO tatarus_memory.hold_reviewer (tenant,login,person,valid_until) VALUES
+            ('finance','reviewer_a'::regrole,'person:a',clock_timestamp()+interval '1 hour'),
+            ('finance','reviewer_alias'::regrole,'person:a',clock_timestamp()+interval '1 hour'),
+            ('finance','reviewer_b'::regrole,'person:b',clock_timestamp()+interval '1 hour'),
+            ('ops','reviewer_ops'::regrole,'person:c',clock_timestamp()+interval '1 hour');
+    ",
+    );
+    // Keep actor, request and an existing case fixed while changing the tenant.
+    let other = UserHandle::from_bytes([6; 8]);
+    place(db, &other, 10);
+    let ident = other.as_str();
+    let accepted = db.sql(DATABASE, &format!("SET SESSION AUTHORIZATION reviewer_ops;
+        SELECT tatarus_memory.set_legal_hold('ops','{ident}','00000000-0000-0000-0000-000000000010',true);
+        SELECT tatarus_memory.set_legal_hold('ops','{ident}','00000000-0000-0000-0000-000000000010',false);"));
+    assert_eq!(accepted.trim(), "placed\npending");
+    db.sql(DATABASE, &format!("SET SESSION AUTHORIZATION reviewer_ops;
+        DO $$ BEGIN
+            PERFORM tatarus_memory.set_legal_hold('finance','{ident}','00000000-0000-0000-0000-000000000010',false);
+            RAISE EXCEPTION 'cross-tenant vote accepted';
+        EXCEPTION WHEN insufficient_privilege THEN NULL;
+        END $$;"));
+    db.sql(DATABASE, "SET SESSION AUTHORIZATION reviewer_a;
+        DO $$ BEGIN
+            PERFORM tatarus_memory.set_legal_hold('finance','usr_0000000000000002','00000000-0000-0000-0000-000000000010',false);
+            RAISE EXCEPTION 'wrong subject accepted';
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END $$;");
+    assert_eq!(events(db, 10), "placed");
+    request_lift(db, &other, 10);
+    // Revocation before the second vote invalidates the first approval.
+    db.sql(
+        DATABASE,
+        "DELETE FROM tatarus_memory.hold_reviewer WHERE login='reviewer_a'::regrole",
+    );
+    assert_eq!(decide(db, &other, 10, "reviewer_b", false), "pending");
+    db.sql(
+        DATABASE,
+        "INSERT INTO tatarus_memory.hold_reviewer (tenant,login,person,valid_until)
+        VALUES ('finance','reviewer_a'::regrole,'person:a',clock_timestamp()+interval '1 hour')",
+    );
+    assert_eq!(decide(db, &other, 10, "reviewer_b", false), "pending");
+    assert_eq!(decide(db, &other, 10, "reviewer_a", false), "lifted");
+    assert_eq!(events(db, 10), "placed,pending,pending,lifted");
+    // Two sessions starting together must produce a single transition.
+    place(db, &other, 11);
+    std::thread::scope(|s| {
+        let a = s.spawn(|| decide(db, &other, 11, "reviewer_a", false));
+        let b = s.spawn(|| decide(db, &other, 11, "reviewer_b", false));
+        let mut results = [a.join().unwrap(), b.join().unwrap()];
+        results.sort();
+        assert_eq!(results, ["lifted", "pending"]);
+    });
+    assert_eq!(events(db, 11), "placed,pending,lifted");
+    db.sql(DATABASE, &format!("SET SESSION AUTHORIZATION reviewer_a;
+        DO $$ BEGIN
+            PERFORM tatarus_memory.set_legal_hold('finance','{ident}','00000000-0000-0000-0000-000000000011',true);
+            RAISE EXCEPTION 'closed case reused';
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END $$;"));
+    // A late second reviewer starts a fresh vote. Age the fixture in place
+    // under the fixture owner to avoid a five-minute wall-clock sleep.
+    place(db, &other, 12);
+    request_lift(db, &other, 12);
+    db.sql(
+        DATABASE,
+        "UPDATE tatarus_memory.hold_reviewer SET valid_from=valid_from - interval '1 hour';
+        UPDATE tatarus_memory.hold_receipt SET recorded_at=recorded_at-interval '6 minutes'
+         WHERE tenant='finance' AND case_id='00000000-0000-0000-0000-000000000012'",
+    );
+    assert_eq!(decide(db, &other, 12, "reviewer_b", false), "pending");
+    assert_eq!(decide(db, &other, 12, "reviewer_a", false), "lifted");
+    assert_eq!(events(db, 12), "placed,pending,pending,lifted");
+}
+
+fn decide(db: &Database, owner: &UserHandle, id: u8, login: &str, active: bool) -> String {
+    let subject = owner.as_str();
+    let query = format!(
+        "SET SESSION AUTHORIZATION {login};
+         SELECT tatarus_memory.set_legal_hold('finance','{subject}','00000000-0000-0000-0000-{id:012}',{active})"
+    );
+    db.sql(DATABASE, &query).trim().to_owned()
+}
+
+fn events(db: &Database, id: u8) -> String {
+    db.sql(
+        DATABASE,
+        &format!(
+            "SELECT string_agg(event,',' ORDER BY sequence) FROM tatarus_memory.hold_receipt
+        WHERE tenant='finance' AND case_id='00000000-0000-0000-0000-{id:012}'"
+        ),
+    )
+    .trim()
+    .to_owned()
+}
+
+pub(super) fn place(db: &Database, owner: &UserHandle, id: u8) {
+    for _ in 0..2 {
+        assert_eq!(decide(db, owner, id, "reviewer_a", true), "placed");
+    }
+    assert_eq!(events(db, id), "placed");
+}
+
+pub(super) fn request_lift(db: &Database, owner: &UserHandle, id: u8) {
+    for login in ["reviewer_a", "reviewer_alias", "reviewer_a"] {
+        assert_eq!(decide(db, owner, id, login, false), "pending");
+    }
+    assert_eq!(events(db, id), "placed,pending");
+}
+
+pub(super) fn complete_lift(db: &Database, owner: &UserHandle, id: u8) {
+    for _ in 0..2 {
+        assert_eq!(decide(db, owner, id, "reviewer_b", false), "lifted");
+    }
+    assert_eq!(events(db, id), "placed,pending,lifted");
+}
