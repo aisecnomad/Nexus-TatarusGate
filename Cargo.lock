@@ -3117,6 +3117,8 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-revocation",
+ "tatarus-trust",
+ "tempfile",
  "thiserror",
 ]
 
