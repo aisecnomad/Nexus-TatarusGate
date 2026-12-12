@@ -17,6 +17,9 @@ import tarfile
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import revocation_latency as latency
+
 
 DOMAIN = "spire-rehearsal.test"
 AGENT = f"spiffe://{DOMAIN}/rehearsal/node"
@@ -164,17 +167,49 @@ def rehearse_revocation(server, agent, private_socket, workload_socket, parent, 
              "-dns", f"{role}.pod.tatarusgate.internal", "-x509SVIDTTL", "60"])
         identities.append(identity)
     wait_for_identities(agent, workload_socket, identities)
-    drill = Path(__file__).resolve().parents[1] / "revocation_latency.py"
-    output = run([sys.executable, "-B", drill, binary, "--gateways", str(readers),
-                  "--rounds", str(rounds), "--interval", "0", "--tls-fixture", fixture,
-                  "--fixture-workload-api", workload_socket, DOMAIN], timeout=45)
-    rows = [json.loads(line) for line in output.splitlines()]
-    if len(rows) != rounds:
-        raise RuntimeError("the revocation CLI did not complete all live trials")
-    summary = rows[-1]["rolling"]
-    if summary["outcomes"]["denied"] != readers * rounds or not summary["meets_local_target"]:
-        raise RuntimeError("the revocation CLI did not verify every signed denial within the local target")
-    return {"rounds": rounds, "readers": readers, "signed_denials": readers * rounds, "p99_ns": summary["p99_ns"]}
+    with tempfile.TemporaryDirectory(prefix="spire-drill-") as temporary:
+        directory = Path(temporary)
+        evidence = directory / "rounds.jsonl"
+        try:
+            pins = latency.stage_programs(directory, binary, fixture)
+            if not pins:
+                raise RuntimeError("missing revocation executable")
+            output = run([
+                sys.executable, "-B", Path(latency.__file__), directory / "tatarusctl",
+                "--gateways", str(readers), "--rounds", str(rounds), "--interval", "0",
+                "--tls-fixture", directory / "revocation_fixture",
+                "--binary-sha256", pins["tatarusctl"], "--fixture-sha256", pins["revocation_fixture"],
+                "--fixture-workload-api", workload_socket, DOMAIN, "--evidence", evidence,
+            ], timeout=45)
+            with latency.evidence_file(evidence, readonly=True) as history:
+                if os.fstat(history.fileno()).st_size > rounds * latency.MAX_EVIDENCE_LINE:
+                    raise ValueError("oversized rehearsal history")
+                if sum(1 for _ in history) != rounds:
+                    raise ValueError("unexpected rehearsal record count")
+                history.seek(0)
+                rows = latency.load_evidence(history, time.time_ns() // 1_000_000,
+                                             latency.MTLS_SCHEMA, readers)
+            if len(rows) != rounds or any(row.get("binaries") != pins for row in rows):
+                raise ValueError("wrong number of rounds or different executable")
+            summary = latency.summarize(rows)
+            printed = output.splitlines()
+            if (len(printed) != rounds or not summary["meets_local_target"]
+                    or summary["outcomes"]["denied"] != readers * rounds):
+                raise ValueError("incomplete or slow rehearsal")
+            for i, line in enumerate(printed):
+                result = json.loads(line, object_pairs_hook=latency.unique_members)
+                observed = [result["sample"], result["rolling"]]
+                replayed = [rows[i], latency.summarize(rows[:i + 1])]
+                if json.dumps(observed, sort_keys=True) != json.dumps(replayed, sort_keys=True):
+                    raise ValueError("revocation observations and summary disagree")
+        except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
+            raise RuntimeError("invalid SPIRE revocation drill evidence") from error
+    # Export only the recomputed result, public build digests and per-reader
+    # durations. Never transfer arbitrary values from the collector's output.
+    return {"rounds": rounds, "readers": readers, "binaries": pins,
+            "signed_denials": summary["outcomes"]["denied"], "p99_ns": summary["p99_ns"],
+            "latencies_ns": [[g["latency_ns"] for g in sorted(row["gateways"], key=lambda g: g["gateway"])]
+                             for row in rows]}
 
 
 def rehearse_expiry(server, agent, agent_process, private_socket, workload_socket, parent, test, env):

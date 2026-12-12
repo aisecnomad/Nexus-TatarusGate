@@ -21,8 +21,17 @@ python3 -B examples/spire-workload-api/rehearse.py \
   "$scratch/spire-1.16.0-linux-amd64-musl.tar.gz" "$binary"
 ```
 
-The rehearsal verifies the published archive digest before extracting the pinned binaries. It runs under local Unix attestation with a loopback-only server and ends all subprocesses. The workload test keys pass directly from the agent to the Rust process in memory. The report contains only the archive identity and the observed outcomes.
+The rehearsal verifies the published archive digest before extracting the pinned binaries. It runs under local Unix attestation with a loopback-only server and ends all subprocesses. The workload test keys pass directly from the agent to the Rust process in memory. The report contains public build digests and the observed outcomes.
 
 The hosted workflow also passes `--revocation-cli` and `--revocation-fixture` with the built `tatarusctl` and `revocation_fixture` paths. It enrolls an authority and two readers, then verifies both watchers deny each of three durably committed kills. The fixture uses synthetic pod UID names in SPIRE registrations. Kubernetes pod attestation has its own deployment gate.
+
+The runner snapshots both executables, supplies their SHA-256 digests to the collector
+and reopens the closed history read-only. Each printed sample and rolling summary
+must match the replay. In `native_revocation_cli`, compare `binaries` with the two
+reviewed builds and `latencies_ns` with `p99_ns`. Each row contains watcher 1 and
+watcher 2 in that order. For six observations p99 is the maximum. A mismatch,
+missed denial or p99 at or above one second fails the job. Check the build and
+collector together, then repeat on a fresh runner. This same-host check cannot
+establish independent provenance or the 30-day deployment result.
 
 Use `tatarus_net::IdentitySource::from_workload_api` with the mounted agent socket path, the exact SPIFFE ID, a clock and a startup deadline. Construct and bind serving listeners after this call succeeds. The native source enforces revocation of the selected SVID and retires it at certificate expiry when the agent is unreachable. This integration currently accepts a single trust domain and refuses snapshots that require CRL enforcement. The [Phase 0 network configuration](../../docs/phase-0.md#enable-network-distribution) shows how to select the native source in the revocation CLI.
