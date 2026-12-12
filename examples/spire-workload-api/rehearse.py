@@ -73,6 +73,19 @@ def redact(text):
     return CREDENTIAL_LIKE.sub(mask, text)
 
 
+def _cause(error, limit=200):
+    # Why evidence was refused, for the same public log. Part of what an exception says can
+    # come from the collector's output, so it is masked like any other line and then held to
+    # one bounded line: with no line break or other unprintable character left in it, nothing
+    # it says starts a log line of its own, where a command such as ::error:: would be read.
+    detail = "".join(c if c.isprintable() else " " for c in redact(str(error))).strip()
+    # The runner also reads its older ##[command] form, and that one anywhere in a line.
+    detail = detail.replace("##[", "## [")
+    if len(detail) > limit:
+        detail = detail[:limit] + " [truncated]"
+    return f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+
+
 def log_tail(text, lines=8):
     """The last `lines` lines of a log that may be printed: none that names a credential,
     and nothing in the others that is shaped like one."""
@@ -214,7 +227,7 @@ def rehearse_revocation(server, agent, private_socket, workload_socket, parent, 
                 if json.dumps(observed, sort_keys=True) != json.dumps(replayed, sort_keys=True):
                     raise ValueError("revocation observations and summary disagree")
         except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
-            raise RuntimeError("invalid SPIRE revocation drill evidence") from error
+            raise RuntimeError(f"invalid SPIRE revocation drill evidence ({_cause(error)})") from error
     # Export only the recomputed result, public build digests and per-reader
     # durations. Never transfer arbitrary values from the collector's output.
     return {"rounds": rounds, "readers": readers, "binaries": pins,
