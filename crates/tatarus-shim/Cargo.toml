@@ -1,0 +1,19 @@
+[package]
+name = "tatarus-shim"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tatarus-core = { path = "../tatarus-core" }
+tatarus-sandbox-model = { path = "../tatarus-sandbox-model" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
