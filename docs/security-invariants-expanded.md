@@ -1,6 +1,6 @@
 # Security invariants — test vectors and formal properties
 
-Expands the ten core [invariants](security-invariants.md) with concrete test vectors that must pass in Verified CI before a control can be claimed as supported.
+Draft for review. Expands the ten core [invariants](security-invariants.md) with concrete test vectors that must pass in Verified CI before a control can be claimed as supported.
 
 ## INV-01: Rules decide, models only advise
 
@@ -93,4 +93,4 @@ A data zone is a provenance trust label on content, set from its source when the
 
 ## CI requirements
 
-Every vector must have an executable test in Verified CI. A control is not “supported” until its vectors pass on the current head and are reproduced by an independent lane.
+Every vector must have an executable test or differential replay in Verified CI. A control is not “supported” until its vectors pass on the current head and are reproduced by an independent lane.

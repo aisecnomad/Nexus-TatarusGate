@@ -1,14 +1,18 @@
 # Phase 2 — Policy, Registry, and the Second Data Plane
 
-**Months 5–6** | Capabilities: 4 (policy), 10 (delegation), 11 (Envoy/agentgateway) | `RMP-048`–`RMP-067`
+**Target months 5–6**, pending the Phase 0 re-estimate (`RMP-006`).
+[Roadmap requirements](traceability/requirements/23-roadmap.yaml)
+`RMP-048`–`RMP-067` cover capabilities 4 (policy), 10 (delegation) and 11
+(Envoy and agentgateway).
 
-> All 13 Phase 2 libraries are merged on `main`. Live-rig and deployment exit gates remain open. Every item below states merged vs. open.
+The 13 deliverables include the fork decision (`RMP-060`). The matrix
+records merged work. Section 2 tracks the separate exit gates.
 
 ---
 
 ## 1. Phase 2 Components & Traceability Matrix
 
-> **Snapshot (`main@202b2b2`):** All **13 Phase 2 deliverables** — including finalized Round 13 decisions **V21** (`#150` at `0fdda1d`), **V24** (`#105` at `93419c1`, superseded `#96` closed), **V25** (`#115` at `d203e08` + `#118` at `fd556a2`), and **V26** (`#116` at `603ca80`) — are **merged on `main`** (**342 requirements with traceability evidence**; no Phase 2 vote holds remain open). Only live-rig/cluster deployment exit gates and the reference-rig reading of Cedar latency against `<= 600 µs` ([ADR 0028](adr/0028-policy-evaluation-target.md)) remain open.
+> At `main@202b2b2`, all **13 Phase 2 deliverables** — including finalized Round 13 decisions **V21** (`#150` at `0fdda1d`), **V24** (`#105` at `93419c1`, superseded `#96` closed), **V25** (`#115` at `d203e08` + `#118` at `fd556a2`), and **V26** (`#116` at `603ca80`) — had merged by 7 December 2026. The later policy target of at most 600 µs dates from 10 December ([ADR 0028](adr/0028-policy-evaluation-target.md)).
 
 | Roadmap ID | Deliverable | Primary Crate / Package | Merge Status & Honest Qualification Scope |
 | --- | --- | --- | --- |

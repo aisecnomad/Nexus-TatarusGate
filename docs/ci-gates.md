@@ -1,6 +1,6 @@
 # CI gates
 
-Active specification. See [`tools/ci/README.md`](../tools/ci/README.md) for which gates block merges today. Related: [security invariants](security-invariants.md), [kernel status](kernel/status.md).
+The **Current Status** column distinguishes blocking checks from targets. See [Verified CI](../.github/workflows/verified-ci.yml) for the jobs required by the aggregate check and [the CI guide](../tools/ci/README.md) for how to change a lane. Related: [security invariants](security-invariants.md), [kernel status](kernel/status.md).
 
 ## Additional CI Gates
 

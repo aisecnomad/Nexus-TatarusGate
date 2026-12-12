@@ -1,6 +1,6 @@
 # Verified CI
 
-`.github/workflows/verified-ci.yml` is the single required check for `main`. Runs on every pull request and push to `main`.
+Branch protection for `main` requires the **Verified CI** aggregate job in [`verified-ci.yml`](../../.github/workflows/verified-ci.yml). The workflow runs on every pull request, merge group and push to `main` without path filters.
 
 ## Shape
 
@@ -42,7 +42,7 @@ The `deny` job replaces `EmbarkStudios/cargo-deny-action` — that action's Dock
 
 ## Adding or changing a lane
 
-Each lane belongs to the workstream that owns its directory. Pin every action by full commit SHA with a trailing tag comment; `check_action_pins.py` enforces this. Retire a lane by deleting its `lanes.py` entry in the same PR that removes its directory.
+Each lane belongs to the workstream that owns its directory. Pin every action by full commit SHA with a trailing tag comment; `check_action_pins.py` enforces this. Add required jobs here so a workflow path filter cannot leave the check pending. Retire a lane by deleting its `lanes.py` entry in the same PR that removes its directory. Removing only its marker fails `lanes_guard.py`.
 
 Runs on `main` have their own concurrency group (never cancelled by the next merge). Branch runs are superseded by the next push.
 

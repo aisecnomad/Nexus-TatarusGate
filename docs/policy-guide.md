@@ -104,10 +104,11 @@ forbid (
 unless { context.approved_rules.contains("payments::refunds-need-approval") };
 ```
 
-- `unless` names the rule's own qualified ID (`<namespace>::<name>`). The loader refuses an approval rule without it.
-- `@approvers`: `"self"`, `"group:<name>"`. Groups name a `@rota`. `@approver_count("2")` requires two distinct people. `@code_mode`: `"compare"` or `"entry"`. Financial, destructive, and two-approver calls use entry mode regardless.
-- Approval is per rule. One rule's approval never lifts another.
+- `unless` names the rule's own qualified ID (`<namespace>::<name>`). The loader rejects a missing clause or any other read of `approved_rules`.
+- `@approvers` accepts `"self"` or `"group:<name>"`. Groups name a `@rota`. `@approver_count("2")` requires a group and two distinct people. `@code_mode` accepts `"compare"` or `"entry"`. Financial, destructive and two-approver calls require entry mode.
+- The request needs every hold from the floor, team policy and advisor. Each approval satisfies only its own rule.
 - Approval facts enter context only from a verified assertion. Team policy cannot set them.
+- Each bundle declares its `annotationSemantics` version. The Engine rejects unsupported versions.
 - Before opening an approval, the Engine re-evaluates as if all holds were satisfied. If the answer is still deny, it denies immediately.
 
 ### The TatarusGate Policy Model
@@ -210,7 +211,7 @@ An action is **high-impact** when its class is `code_execution`, `financial_tran
 | `production_database` | Read-only database roles for reads, parsed statements with row limits and timeouts, preview digest checked at dispatch; schema changes are denied | The call writes (entry mode for destructive calls) |
 | `external_sink` | No extra rule beyond egress origin pinning | The tree holds Zone 3 content and sensitive data |
 
-A high-impact call has a durable dispatch intent in the Receipt WAL before it is sent. Approval triggers on the condition in the table, not on every call in the class.
+A high-impact call has a durable dispatch intent in the Receipt WAL before it is sent. The table lists the approval conditions. The signing page discloses when the backend cannot enforce `expected-preview-digest` at commit.
 
 ---
 
@@ -232,7 +233,7 @@ permit (
 when { resource.effect == "read_only" };
 ```
 
-The effect is what the Registry records; no recorded effect = destructive. The loader refuses a team permit that constrains nothing, or whose conditions fold to `true`.
+An effect missing from the Registry counts as destructive. If the principal, action and resource together cover every request, the loader requires a condition it can prove restrictive.
 
 ### Require Approval for Every Financial Tool Call
 
@@ -424,8 +425,8 @@ Proofs run at bundle compilation in CI. A failed proof blocks signing and deploy
 ### Integration model
 
 - Sidecar or remote service, evaluated **after** Cedar
-- Returns `deny` or `hold` — never `permit`
-- Deadlines: 5 ms local, 50 ms remote. Missed deadline → 503 on that route
+- `deny` refuses the request and `require_approval` adds holds. `allow` indicates no objection and cannot grant permission or lift a hold.
+- Deadlines are 5 ms local and up to 50 ms remote. A missed deadline returns 503 on routes that consult the advisor.
 
 ### When to Use It
 
@@ -437,7 +438,7 @@ Proofs run at bundle compilation in CI. A failed proof blocks signing and deploy
 
 ### The Relationship Store
 
-[OpenFGA](https://openfga.dev/) handles ownership and team membership checks. The Engine evaluates the check (50 ms deadline; cached 5 s for read-only tools) against the delegation's task scope and passes `context.record_in_task_scope` to Cedar.
+[OpenFGA](https://openfga.dev/) handles ownership and team membership checks. The Engine checks the result against the delegation's task scope and passes `context.record_in_task_scope` to Cedar. On an outage or a missed 50 ms deadline, only read-only tools can use a cached result up to 5 s old.
 
 ---
 
@@ -453,14 +454,14 @@ Author ──► Review ──► Compile ──► Prove ──► Sign ──�
 2. **Review** — two-person for widening access; one for restrict-only
 3. **Compile** — CI validates syntax and compiles JSON/YAML
 4. **Prove** — publish-time proofs verify properties; failure blocks the pipeline
-5. **Sign** — two signers for floor; two for permitting team policy; one for restrict-only
-6. **Shadow** — new bundle evaluates alongside live; disagreements logged
-7. **Canary** — new bundle decides on 5% of traffic for 30 minutes
-8. **Enforce** — automatic rollback if availability budget burns
+5. **Sign** — both platform and standalone team bundles require two distinct policy signers, even for restrictive changes
+6. **Shadow** — the live bundle decides while the candidate runs alongside it and differences are logged
+7. **Canary** — the candidate decides on canary nodes. Roll back automatically if denial or `policy_error` rates rise beyond configured thresholds
+8. **Enforce** — publish to the fleet after the canary passes
 
 ### Signed Bundles
 
-The controller verifies signatures against pinned roots before distribution. Invalid or missing signature → rejected. **Rollback to an older version is refused.**
+Before distribution the controller verifies each signature and signer against pinned roots. Invalid or missing signatures cause rejection. **Older versions are refused.** A rollback re-signs the last good policy under a higher version.
 
 ### Staged enforcement
 
@@ -497,7 +498,7 @@ Every agent, tool, model, and MCP server has a Registry entry created from an [A
 
 ### State Isolation Modes
 
-Each Registry grant declares `stateIsolation` (default: `shared_mutable`):
+Each agent and MCP server must declare `stateIsolation` in its Registry entry. A missing declaration counts as `shared_mutable`.
 
 | Mode | Isolation Boundary | Operative Security Rule |
 |------|--------------------|-------------------------|

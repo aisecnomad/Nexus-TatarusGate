@@ -2,7 +2,10 @@
 
 Where the Rust workspace differs from what the specification prescribes, and what the specification asks for that is not built. Each deviation links to its decision record. If this page and the code disagree, the code is right — fix the page.
 
-**`main@202b2b2`:** 38 Rust crates (Phase 0–2 libraries + early Phase 3a/3b), Go controller. Networked service binaries, Helm packaging, and Phases 3a–5 unbuilt components remain open.
+The original inventory covered 38 Rust crates and the Go controller at
+`main@202b2b2` (7 December 2026). D16 records a later decision in [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md)
+of 10 December. The [release contract](../release-contract.md) tracks what
+the deployed path must demonstrate.
 
 ## Where the implementation differs
 
@@ -27,9 +30,10 @@ Where the Rust workspace differs from what the specification prescribes, and wha
 
 ## What the specification asks for that is not built
 
-Each item below has requirements in the register under
-`docs/traceability/requirements/` whose component coverage reflects its status
-([coverage report](../traceability/coverage.md)):
+These gaps describe the original inventory. Later work includes the
+[Token Service process](../../crates/tatarus-tokend/) and additional
+libraries. See [kernel status](status.md), [coverage](../traceability/coverage.md)
+and [test evidence](../traceability/evidence.md) for the scope of later work.
 
 - **Networked production service binaries & Kubernetes packaging:** standalone
   HTTP/mTLS servers for Token Service, Engine, Audit Ledger, Approval Verifier

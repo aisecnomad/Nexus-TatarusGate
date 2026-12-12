@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Pre-Release 1a.** No container image, package, Helm chart, or prebuilt binary has been published. A documented control is not a shipped control until its acceptance evidence is linked.
+> **Pre-Release 1a.** No release has been published. There is no container image, package, Helm chart, or prebuilt binary. Build the CLI from source with `cargo run --locked -p tatarusctl`. A documented control is not a shipped control until its acceptance evidence is linked.
 
 ## Reporting a vulnerability
 

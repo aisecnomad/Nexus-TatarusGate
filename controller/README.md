@@ -31,9 +31,9 @@ for deployments without discovery. Configure every connector scope in
 every scope covering each workload. Unmapped targets fail closed. This uses
 the broader SUP-089 response table while SUP-Q6 remains open.
 
-The embedding controller supplies one immutable, authenticated ledger view per candidate digest under the reconciliation lock. Read from a local, rollback-protected feed. Invalidate on disconnection or a newer report. The feed projects active inventory generation, latest complete generation, enforcement mode, last observation and latched freeze per tenant and scope. This module supplies no database transport or authority to clear a freeze.
+The embedding controller supplies one immutable, authenticated ledger view per candidate digest under the reconciliation lock. Use a local, rollback-protected feed independent of submitters and Registry reviewers. Set `ValidUntil` according to the source’s freshness policy. Invalidate the view on disconnection or a newer report. The feed projects active inventory generation, latest complete generation, enforcement mode, last observation and latched freeze per tenant and scope. This module supplies no database transport or authority to clear a freeze.
 
-After DSSE quorum and parent checks, a new or changed backend, signed route, xDS route or quarantine lift needs current coverage. Changes to shared Registry authority recheck all retained backends. Cross-namespace grants require both sides to pass. A refusal preserves the previous Registry and xDS state. Watch for `ErrPromotionFrozen` and `SUP-089`.
+After DSSE quorum and parent checks, a new or changed backend, signed route, xDS route or quarantine lift needs current coverage. Changes to shared Registry authority recheck all retained backends. Cross-namespace grants require both sides to pass. Removing a backend or route alone needs no fresh scan. A refusal preserves the previous Registry and xDS state. Watch for `ErrPromotionFrozen` and `SUP-089`.
 
 On restart, supply the last approved checkpoint from authenticated durable storage. The checkpoint omits signed records, so the next Registry version rechecks all retained backends. Keep promotions paused during rollback to a controller without this guard.
 

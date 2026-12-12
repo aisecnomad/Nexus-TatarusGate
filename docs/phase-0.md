@@ -1,6 +1,10 @@
 # Phase 0 foundations
 
-Based on the architecture specification (SHA-256 `d1846721...bcb86`). Phase 0 covers capability 8 (signed receipts, OpenTelemetry) and capability 11 (Envoy/agentgateway). See [upstream control inventory](upstream-control-inventory.md) for what the pinned gateway supplies vs. what TatarusGate builds. [License: MIT](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7383240070).
+The recorded SHA-256 of the supplied architecture DOCX is `d1846721f95535d073fc665f77f13238836d857f804728e8c15fb5a8859bcb86`.
+Acceptance checks that depend on its [missing companion tabs](spec/open-questions.md)
+remain open.
+
+Phase 0 covers capability 8 (signed receipts, OpenTelemetry and W3C Trace Context) and capability 11 (Envoy/agentgateway). See [upstream control inventory](upstream-control-inventory.md) for what the pinned gateway supplies vs. what TatarusGate builds. [License: MIT](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7383240070).
 
 ## Run the local drill
 
@@ -13,7 +17,10 @@ cargo test --locked --workspace --all-targets
 python3 tests/check_contracts.py
 ```
 
-The drill generates disposable keys, launches a Unix-socket authority, and verifies that two watchers see a kill through push-only, authority loss, rollback, and pull-only recovery. Reports local elapsed time from CLI submission to watcher denial. Contract replay uses OpenSSL 3.
+The Unix-socket drill uses disposable keys. Two watchers observe the first
+kill. One watcher then stays up through push-only service, authority loss,
+rollback and pull-only recovery. This local timing starts at CLI submission.
+Contract replay uses OpenSSL 3.
 
 ### Measure durable commit to denial
 
@@ -33,11 +40,18 @@ python3 -B examples/revocation_latency.py --gateways 4 --evidence ./candidate.js
 
 With mTLS, include `--tls-fixture PATH` and `--fixture-sha256 DIGEST` alongside the CLI pin. Collection hashes and executes private snapshots. Replay reads recorded digests without opening either program. A mismatch or inconsistency stops the check. After a binary change, retain old history and start fresh. Digests describe a local run — they cannot authenticate the collector, clock, or exported history.
 
-The drill runs once a minute until stopped. Each round launches a disposable authority and watchers, waits for initial gate observations, then revokes a test transaction. Use `--rounds 3 --interval 0` for a short run.
+The drill runs once a minute until stopped. Each round launches a disposable authority and watchers, waits for initial gate observations, then revokes a test transaction. Use `--rounds 3 --interval 0` with a separate file for a short run. A bounded run fails if any watcher lacks a verified denial.
 
-Timing uses the host's monotonic clock. The authority timestamps after journal sync. Each watcher timestamps first denial of the same head. `rolling.meets_local_target` checks all watchers denied and p99 < 1 s.
+The latency drill uses the host's monotonic clock from journal sync to
+each watcher's first denial of the head matched to the signed acknowledgement.
+`rolling.meets_local_target` can pass after one round. It requires every
+sampled watcher to deny and nearest-rank p99 across watcher observations
+to be below one second.
 
-For the sustained check, run the default 60-second schedule into its own evidence file. `sustained.meets_sustained_local_target` requires one round per closed UTC minute for 30 days, all watchers denied, p99 < 1 s. A burst cannot replace a missed minute.
+For `sustained.meets_sustained_local_target` those conditions must hold with
+exactly one round per closed UTC minute over 30 days (43,200 minutes).
+Check `missing_minutes`, `extra_rounds` and `outcomes` on failure. A burst
+cannot replace a missed minute.
 
 To check a snapshot without starting processes, use the original watcher count and transport option.
 
@@ -45,13 +59,13 @@ To check a snapshot without starting processes, use the original watcher count a
 python3 -B examples/revocation_latency.py --gateways 4 --evidence ./revocation-drill.jsonl --check-window
 ```
 
-The checker returns zero only for a passing sustained window. It refuses an active writer, unprotected files, or inconsistent history. Missing minutes remain gaps. This check cannot authenticate an exported measurement.
+The checker returns zero only for a passing sustained window. It refuses an active writer, unprotected files, or inconsistent history. Resume with the same command and history to retain failures. Preserve a torn log and recover an intact copy from a trusted snapshot. Missing minutes remain gaps. This check cannot authenticate an exported measurement.
 
 This drill measures a single host's reference revocation gate. The deployed acceptance run needs actual gateway dispatch paths, cluster membership, authenticated time, stream reset, mint refusal, and regional propagation.
 
 Freshness ladder and revocation view: `tatarus-revocation`. Journal, replica, receipt spool: `tatarus-revocation-state`. Operator CLI: `tatarusctl`. The journal uses `tatarus-crypto` and `tatarus-canon`.
 
-`tatarus-revocation-api` serves `POST /v1/revocations/pull` and `POST /v1/revocations/stream` over TLS 1.3 with SPIFFE peer authentication. Pulls return up to 64 signed records with a challenge-bound freshness heartbeat. Streams resume by sequence and hash as RFC 7464 JSON. Network tests verify reader authorization, cursor refusal, live signed kill, and subscription shutdown.
+`tatarus-revocation-api` serves `POST /v1/revocations/pull` and `POST /v1/revocations/stream` over TLS 1.3 with SPIFFE peer authentication. The service checks the signed reader allowlist before parsing the request. Each pull page returns up to 64 signed records. Only the final page carries the challenge-bound freshness heartbeat. Streams resume by sequence and hash as RFC 7464 JSON. Network tests verify reader authorization, cursor refusal, live signed kill, and subscription shutdown.
 
 ### Enable network distribution
 
@@ -136,7 +150,7 @@ rolling 30-day measurement from deployed enforcement points. [Hosted rehearsal](
 | Signed kill journal | Tenant-scoped entries, sequence and predecessor digest, RFC 8785 canonical JSON, and Ed25519 signatures. The authority signs a request-bound acknowledgment after local sync. Repeated submission of the same selector returns its original commit with a fresh acknowledgment. An independently retained checkpoint detects a restored prefix or a rewritten entry at the checkpoint position. | Rust regression tests and the two-subscriber local drill |
 | Revocation distribution | Watchers keep a push stream and run a pull on a separate socket every second. Both feeds resume by sequence and hash, authenticate entries with the pinned revocation-entry key, and require a heartbeat signed by the distinct freshness key at the verified head. The pull heartbeat also signs a fresh request challenge. The most recent consistent head governs clearance and verified kills from either feed take precedence. | Wrong key, role or cluster, corrupted entry or heartbeat timestamp, skipped sequence, replayed heartbeat, wrong pull challenge, clock skew, signed divergent histories, bounded pages, and live rollback and recovery |
 | Kill latency evidence | The recurring local drill measures durable commit to first denial against the signed journal head and records every watcher outcome. | Same-host monotonic timing, rolling nearest-rank p99, slowest watcher per round, and explicit unavailable and missing observations |
-| Degradation ladder | The shared `tatarus-revocation` crate classifies gateway freshness. From 5 seconds, only read-only calls and additive internal writes on already live trees can pass. From 15 minutes, only read-only calls on live trees can pass. Unverified state blocks requests, and known kills take precedence throughout. | Time-controlled tests at 2.5 seconds, 5 seconds, 30 seconds, and 15 minutes, and verified heartbeat binding for tree liveness |
+| Degradation ladder | The shared `tatarus-revocation` crate classifies gateway freshness. From 5 seconds, only read-only calls and additive internal writes on already live trees can pass. From 15 minutes, only read-only calls on live trees can pass. The Release 1a enforcement path is stricter and refuses every write from 5 seconds ([D16](kernel/deviations.md)). Unverified state blocks requests, and known kills take precedence throughout. | Time-controlled tests at 2.5 seconds, 5 seconds, 30 seconds, and 15 minutes, and verified heartbeat binding for tree liveness |
 | Local receipt spool | Per-node Ed25519 signatures and SHA-256 chain over canonical JSON, synchronized local appends, optional argument HMAC, and streaming verification against an externally retained head. Writers can require the retained checkpoint on reopen. | Bad signature, suffix loss, torn tail, wrong node, and writer rejection of shorter and divergent histories |
 | Reference evidence | Checksum-pinned agentgateway loopback rig, signed SymBiote inventories, and actual ShadowScan output samples. | Upstream baseline and CI fixture replay |
 | Build checks | Pinned Rust toolchain, workspace lockfile, dependency checks through cargo-deny, formatting, strict Clippy, tests, documentation, and both local drills. | Verified CI |
@@ -145,7 +159,14 @@ rolling 30-day measurement from deployed enforcement points. [Hosted rehearsal](
 
 The reference service uses private Unix sockets under a single-account directory. The CLI's `watch` evaluates the revocation gate for a synthetic transaction — passing grants no downstream permission.
 
-Keep keys, journals, spools, and checkpoints owned by one account. The CLI requires regular files and refuses group/other write access. Use the same release of authority and CLI. The authority uses distinct keys: entry key for journal records, freshness key for heartbeats. Watchers pin both public keys.
+Keep keys, journals, spools and checkpoints in operator-controlled
+directories. The CLI requires regular files owned by the running account
+and refuses group or other write access. Signing keys must be private.
+Signing keys and writable journals must each have one filesystem link.
+
+Use the same release of the authority and CLI. The entry key signs records
+and kill acknowledgements. A separate freshness key signs heartbeats.
+Watchers and checkpoint capture pin both public keys.
 
 When upgrading, generate a freshness keypair and retain the existing entry key, journal, and checkpoint.
 
@@ -183,17 +204,17 @@ Use separate receipt and revocation keys. Receipt callers supply opaque identifi
 
 ### Local failure handling
 
-- **Capture a checkpoint**. `tatarusctl revocation-checkpoint` emits sequence and hash after verifying the journal and a current heartbeat. Store independently of the journal. Pass to both `serve` and `watch` via `--checkpoint FILE` on restart.
+- **Capture a checkpoint**. Run `tatarusctl revocation-checkpoint --dir RUN_DIR --cluster CLUSTER --key REVOCATION_PUBLIC_KEY --freshness-key FRESHNESS_PUBLIC_KEY` on a trusted verifier. Supply the previous trusted head with `--checkpoint FILE` when refreshing. Store the verified output independently and pass it to both `serve` and `watch` on restart. A checkpoint protects only through its own sequence.
 - **Missing or suspect journal**. Stop the authority, preserve the file and receipts, check the last acknowledged head against retained evidence. Never recreate a journal for an existing cluster.
-- **Incomplete final line**. With the authority stopped, preserve a copy and run `tatarusctl repair-journal --journal JOURNAL --cluster CLUSTER --key REVOCATION_PUBLIC_KEY --checkpoint FILE`. It verifies every complete record and syncs removal of only the unterminated final line.
+- **Incomplete final line**. Stop the authority, preserve a copy and use the latest independently retained checkpoint. Run `tatarusctl repair-journal --journal JOURNAL --cluster CLUSTER --key REVOCATION_PUBLIC_KEY --checkpoint FILE`. It locks the journal, verifies every complete record and the checkpoint, and removes only a bounded unterminated tail. For a torn first append, use the independently recorded empty head `{"sequence":0,"hash":null}`. Restart with the trusted checkpoint for a nonempty head, or the repaired initialized journal for an empty one.
 - **Stale sockets**. Confirm the authority is stopped, then remove `subscribe.sock`, `pull.sock`, and `operator.sock` before restarting.
-- **Receipt verification failure**. Retain the original spool and expected head. The verifier checks signed records, continuity, and completeness through a retained head.
-- **Resume a receipt writer**. Pass the last trusted head to `tatarusctl receipt-append --checkpoint FILE`. The writer verifies the entire remaining chain while holding the write lock.
+- **Receipt verification failure**. Retain the original spool and expected head. The verifier checks signatures and continuity. Checking completeness requires an independently retained head.
+- **Resume a receipt writer**. Pass the last trusted head to `tatarusctl receipt-append --checkpoint FILE`. The writer checks the checkpoint and remaining chain under the write lock and refuses to create a missing spool. For an exact tip, use `receipt-verify --expected-head FILE`.
 - **Capacity**. Journal: 10,000 entries (V22/V23 reserves 2,000 for operator kills, caps IdP entries at 1,000/tenant). Spool: 100,000 receipts. Service bounds socket frames, I/O time, and concurrency.
 
 ## Upstream baseline
 
-Pin agentgateway `v1.8.1` at `b22a72a0`. The smoke rig verifies the executable digest, runs a loopback fixture, and checks an allowed request and a CEL refusal. The 15% fork overhead gate requires the production-shaped rig. [Source](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf) · [Release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1)
+Pin agentgateway `v1.8.1` at `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`. The smoke rig verifies the executable digest, runs a loopback fixture, and checks an allowed request and a CEL refusal. The local timing includes the fixture. The 15% overhead gate requires matched upstream and fork runs on the reference rig. [Source](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf) · [Release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1)
 
 ```bash
 gh release download v1.8.1 --repo agentgateway/agentgateway \
@@ -213,11 +234,11 @@ bash examples/upstream-cluster/run.sh \
   /tmp/tatarus-baseline/agentgateway-linux-amd64
 ```
 
-The script creates a fresh kind cluster and emits a JSON report. Production CNI fault behaviour and deployed kill propagation require separate qualification.
+The script creates a fresh kind cluster and emits a JSON report. To include the hosted checks below, pass the Collector Linux amd64 archive as argument 3 and the previous Linux amd64 gateway binary as argument 4. Production CNI fault behaviour and deployed kill propagation require separate qualification.
 
-The hosted baseline also runs OpenTelemetry Collector 0.166.0 (checksum-pinned). The gateway exports over a namespace-restricted OTLP connection. The check confirms W3C traceparent propagation and that synthetic request headers stay out of exported spans.
+The hosted baseline also runs OpenTelemetry Collector 0.166.0 (checksum-pinned). The gateway exports over a namespace-restricted OTLP connection. The check confirms W3C traceparent propagation and that the synthetic request header value stays out of exported spans.
 
-The hosted job rehearses rollback: deploys `v1.8.1` with a deliberate regression, confirms the `403`, rolls back to `v1.8.0`, and verifies the restore. [Previous release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.0)
+The hosted job rehearses rollback: deploys `v1.8.1` with a deliberate regression, confirms the `403`, rolls back to `v1.8.0`, and checks the restored executable digest and backend request count. [Previous release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.0)
 
 | Classification | Pinned upstream evidence and TatarusGate work |
 | --- | --- |
@@ -229,18 +250,22 @@ The hosted job rehearses rollback: deploys `v1.8.1` with a deliberate regression
 
 [Fixtures](../tests/fixtures/contracts) captured from synthetic input. SymBiote `0.2.0` (`5be645f2`) with hash-locked deps — native inventory and CycloneDX 1.7 projection, each with a test-only DSSE signature. [SymBiote v0.2.0](https://github.com/aisecnomad/Nexus-Symbiote/tree/5be645f2baef2f300ad983ce45992b2dd164b434)
 
-ShadowScan `0.1.4` (`cecf6775`) with hash-locked deps — exit 0 (clean), exit 1 (malformed inventory), exit 2 (unmatched finding), exit 3 (incomplete scan). Capability Card v2 stub generated and ingested. [ShadowScan source](https://github.com/aisecnomad/Nexus-ShadowScan/tree/cecf6775edf99b39a03ad60da7eb59be4fe35889)
+ShadowScan `0.1.4` (`cecf6775`) with hash-locked deps — exit 0 (clean), exit 1 (malformed inventory), exit 2 (unmatched finding), exit 3 (incomplete scan). The CLI ingested the Capability Card v2 stub as a discovery sample only. It carries no Registry approval. [ShadowScan source](https://github.com/aisecnomad/Nexus-ShadowScan/tree/cecf6775edf99b39a03ad60da7eb59be4fe35889)
 
 ## Release gates
+
+The phase inventory below records the original roadmap scope. See the
+[Release 1a contract](release-contract.md) for the later decision on the
+qualified path and [kernel status](kernel/status.md) for subsequent work.
 
 | Phase | Work still needed |
 | --- | --- |
 | 0 | Submit the two generic hooks upstream (`RMP-010`), qualify the 8-vCPU `10k req/s` reference rig (`<= 15%` overhead), collect a rolling 30-day deployed kill p99, choose the HSM/KMS and run a live ceremony, clear remaining non-MPL `agentgateway` binary-distribution licence findings, and record the Phase 0 re-estimation. |
 | 1 | Libraries for all 17 Phase 1 deliverables are merged on `main` (see [Phase 1](phase-1.md)); networked service binaries, live 3-AZ PostgreSQL/Valkey and SPIRE deployment, live Entra/Okta/STS runs, live node-compromise re-sign drill, and 3-AZ high-assurance cost measurements remain open. |
-| 2 | Libraries for all 13 Phase 2 deliverables are merged on `main` (see [Phase 2](phase-2.md)); the reference-rig reading of Cedar latency against `<= 600 µs` (ADR 0028), live paired fork-vs-Envoy wire differential replay, live MCP pin-mutation drill, live 3-region kill propagation (`<= 5 s`), and 8-vCPU deterministic unit costs remain open. |
+| 2 | The 13 [Phase 2](phase-2.md) deliverables, including the fork decision, are merged. The reference-rig reading of Cedar latency against `<= 600 µs` (ADR 0028), live paired fork-vs-Envoy wire differential replay, live MCP pin-mutation drill, live 3-region kill propagation (`<= 5 s`), and 8-vCPU deterministic unit costs remain open. |
 | 3a, Release 1a | `tatarus-approval` core and static taint are merged; own-origin Approval Verifier frontend & Token Service ticket binding, sandbox pods/shim/operation templates, behaviour detector, hourly control canary, runbooks & drills, regional restore/legal holds, and independent pentest/crypto review remain open. |
 | 3b, Release 1b | `tatarus-inspection` deterministic zones, spotlighting, PII/secrets/injection scanners, risk router, and streaming hold-back are merged; GPU fast-path and deep-path auditor inference services, calibrated quality/latency bars, live taint watermark/leases, and hosted-tool handling remain open. |
 | 4 | Implement boundary sidecars, cooperative middleware and hooks, persistent memory guards, native Vault, image inspection, and regional failover. |
 | 5, Release 2 | Implement AgentBOM admission and discovery reconciliation, MNPI barriers and processing domains, audio and video, erasure, Admin Console, and the qualified FIPS build. |
 
-Start with a first-party read-only route. Before opening write paths, verify default-deny egress, vault-only credentials, and applicable acceptance tests.
+Start with a first-party read-only route. Before opening writes, verify default-deny agent egress, vault-only credential release and the applicable acceptance tests in the target deployment.

@@ -6,7 +6,7 @@ MIT-licensed. Covers a read-only slice of phases 0–2 with a single fixed tenan
 
 ## Run the gateway
 
-Python 3.12 with OpenSSL and SQLite. From the repository root:
+Use Python 3.12 with OpenSSL and SQLite. `init` requires a new state directory (default `.state`). The local CA and leaf certificates expire after one day. Run these commands from the repository root.
 
 ```sh
 cd reference
@@ -36,7 +36,7 @@ The response contains HTTP 200, the text `Model Context Protocol`, and the recei
 
 When updating an existing rig, restart both listeners and run `call` again. Use `verify` and `export` to inspect signed receipts.
 
-The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a missing and an explicit null description. Registration and every observed backend listing reject unknown top-level fields. [Descriptor profile decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
+The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a missing and an explicit null description. Live registration and backend listings allow an omitted description, require a string when present and reject unknown top-level fields. [Descriptor profile decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 
 ## Follow a call through the gateway and catalog
 

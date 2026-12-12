@@ -1,6 +1,6 @@
 # Traceability
 
-3,900 normative statements from the specification, each with a stable ID for code, tests and status to reference.
+The register gives each of the specification’s 3,889 normative statements a stable ID for code, tests and status reports.
 
 | Piece | What it is | Check |
 | --- | --- | --- |

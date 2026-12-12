@@ -248,7 +248,7 @@ Where **lambda** is the call rate:
 
 ## Runbooks
 
-Each runbook is a versioned document with trigger, owner, steps, and exit check. None written yet. Times below are targets — drills confirm each. A missed target is changed or fixed, never left standing.
+The runbooks are planned. Each will record its trigger, owner, commands and exit check in version control. The times below are targets for drills. A missed target is changed or fixed, never left standing.
 
 | Runbook | Trigger | Owner | Target | What Stops |
 |---------|---------|-------|--------|-----------|
@@ -327,7 +327,7 @@ Each cluster has its own controller, Token Service keys, and policy bundles. No 
 - **Cumulative limits restart conservatively.** Each surviving cluster rebuilds running totals from receipts in object-lock storage before serving high-impact calls under a cumulative limit.
 - **Residency can forbid failover.** A tenant whose data may be processed only in the lost region waits for that region. The processing-domain matrix decides, never the load balancer.
 
-Regional failover is a runbook exercised twice a year.
+The planned regional failover drill runs twice a year.
 
 ---
 
