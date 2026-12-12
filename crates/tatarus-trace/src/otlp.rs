@@ -128,9 +128,10 @@ struct ExportRequest {
 }
 
 /// Nanoseconds since the epoch as decimal text. A time before the epoch is
-/// the epoch.
+/// the epoch. Later times saturate at the largest OTLP fixed64 value.
 fn nanos(time: UnixMillis) -> String {
-    u128::from(u64::try_from(time.0).unwrap_or(0))
+    u64::try_from(time.0)
+        .unwrap_or(0)
         .saturating_mul(1_000_000)
         .to_string()
 }
@@ -265,4 +266,20 @@ pub fn rejected_spans(body: &[u8]) -> u64 {
         .as_u64()
         .or_else(|| rejected.as_str().and_then(|text| text.parse().ok()))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nanoseconds_fit_otlp_fixed64_at_both_ends_of_the_clock() {
+        assert_eq!(nanos(UnixMillis(-1)), "0");
+        assert_eq!(
+            nanos(UnixMillis(18_446_744_073_709)),
+            "18446744073709000000"
+        );
+        assert_eq!(nanos(UnixMillis(18_446_744_073_710)), u64::MAX.to_string());
+        assert_eq!(nanos(UnixMillis(i64::MAX)), u64::MAX.to_string());
+    }
 }

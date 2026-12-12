@@ -31,7 +31,7 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::Full;
 use tatarus_net::{Client, Destination};
-use tokio::sync::mpsc::{self, error::TryRecvError};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::otlp::{MAX_ANSWER_BYTES, ServiceName, TRACES_PATH, export_request, rejected_spans};
@@ -107,8 +107,8 @@ struct Counters {
 pub struct ExportStats {
     /// Spans that were put in the queue.
     pub queued: u64,
-    /// Spans that were dropped because the queue was full, or because the
-    /// export task had ended.
+    /// Spans refused by a full or closed queue, plus queued spans that
+    /// could not be attempted before the shutdown deadline.
     pub dropped: u64,
     /// Spans a collector accepted.
     pub exported: u64,
@@ -157,13 +157,19 @@ impl SpanSink {
 #[derive(Debug)]
 pub struct ExportTask {
     queue: mpsc::Receiver<Span>,
+    writer: BatchWriter,
+    batch_spans: usize,
+    batch_interval: Duration,
+    export_deadline: Duration,
+}
+
+// Independent of the receiver so shutdown can close admission mid-export.
+#[derive(Debug)]
+struct BatchWriter {
     counters: Arc<Counters>,
     client: Client,
     collector: Destination,
     service: ServiceName,
-    batch_spans: usize,
-    batch_interval: Duration,
-    export_deadline: Duration,
 }
 
 /// Makes an exporter: the sink the request path records into, and the task
@@ -203,10 +209,12 @@ pub fn exporter(
         },
         ExportTask {
             queue: receiver,
-            counters,
-            client,
-            collector: config.collector,
-            service: config.service,
+            writer: BatchWriter {
+                counters,
+                client,
+                collector: config.collector,
+                service: config.service,
+            },
             batch_spans: config.batch_spans,
             batch_interval: config.batch_interval,
             export_deadline: config.export_deadline,
@@ -220,70 +228,98 @@ impl ExportTask {
     /// deadline, and returns.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         tokio::pin!(shutdown);
-        'serve: loop {
-            let first = tokio::select! {
+        let mut batch = Vec::new();
+        let give_up = loop {
+            tokio::select! {
                 biased;
-                () = &mut shutdown => break 'serve,
-                span = self.queue.recv() => span,
-            };
-            let Some(first) = first else {
-                // Every sink is gone, and the queue is empty.
-                return;
-            };
-            let mut batch = vec![first];
-            let Some(full_at) = Instant::now().checked_add(self.batch_interval) else {
-                self.export(batch).await;
-                continue;
-            };
-            while batch.len() < self.batch_spans {
+                () = &mut shutdown => break self.deadline(),
+                ready = self.fill(&mut batch) => if !ready { break self.deadline(); },
+            }
+            let deadline = self.deadline();
+            let stop = {
+                let sending = self.writer.export(&batch, deadline);
+                tokio::pin!(sending);
                 tokio::select! {
                     biased;
                     () = &mut shutdown => {
-                        self.export(batch).await;
-                        break 'serve;
+                        let give_up = self.deadline();
+                        self.queue.close();
+                        // Finish the original attempt once, on its original deadline.
+                        sending.await;
+                        Some(give_up)
                     }
-                    () = tokio::time::sleep_until(full_at) => break,
-                    span = self.queue.recv() => match span {
-                        Some(span) => batch.push(span),
-                        None => break,
-                    },
+                    () = &mut sending => self.queue.is_closed().then_some(deadline),
                 }
+            };
+            batch.clear();
+            if let Some(stop) = stop {
+                break stop;
             }
-            self.export(batch).await;
-        }
-        self.drain().await;
+        };
+        self.drain(batch, give_up).await;
     }
 
-    /// Sends what is queued now, and stops at one export deadline from the
-    /// start. What is still queued then is counted as dropped.
-    async fn drain(&mut self) {
-        // Spans recorded from here on are refused by the queue and counted
-        // by the sink.
+    fn deadline(&self) -> Instant {
+        let now = Instant::now();
+        now.checked_add(self.export_deadline).unwrap_or(now)
+    }
+
+    /// Keep partially collected spans in the caller's batch across cancellation.
+    async fn fill(&mut self, batch: &mut Vec<Span>) -> bool {
+        if self.queue.is_closed() {
+            return false;
+        }
+        let Some(first) = self.queue.recv().await else {
+            return false;
+        };
+        batch.push(first);
+        let Some(full_at) = Instant::now().checked_add(self.batch_interval) else {
+            return true;
+        };
+        while batch.len() < self.batch_spans && !self.queue.is_closed() {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(full_at) => break,
+                span = self.queue.recv() => match span {
+                    Some(span) => batch.push(span),
+                    None => return false,
+                },
+            }
+        }
+        !self.queue.is_closed()
+    }
+
+    /// The partial batch and every queued batch share one absolute deadline.
+    async fn drain(&mut self, mut batch: Vec<Span>, give_up: Instant) {
         self.queue.close();
-        let give_up = Instant::now().checked_add(self.export_deadline);
         loop {
-            let mut batch = Vec::new();
             while batch.len() < self.batch_spans {
-                match self.queue.try_recv() {
-                    Ok(span) => batch.push(span),
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                }
+                let Some(span) = self.queue.recv().await else {
+                    break;
+                };
+                batch.push(span);
             }
             if batch.is_empty() {
                 return;
             }
-            if give_up.is_none_or(|at| Instant::now() >= at) {
+            if Instant::now() >= give_up {
                 let spans = u64::try_from(batch.len()).unwrap_or(u64::MAX);
-                self.counters.dropped.fetch_add(spans, Ordering::Relaxed);
-                continue;
+                self.writer
+                    .counters
+                    .dropped
+                    .fetch_add(spans, Ordering::Relaxed);
+            } else {
+                self.writer.export(&batch, give_up).await;
             }
-            self.export(batch).await;
+            batch.clear();
         }
     }
+}
 
-    async fn export(&self, batch: Vec<Span>) {
+impl BatchWriter {
+    async fn export(&self, batch: &[Span], deadline: Instant) {
         let spans = u64::try_from(batch.len()).unwrap_or(u64::MAX);
-        let rejected = self.send(&batch).await;
+        let rejected = self.send(batch, deadline).await;
         match rejected {
             Some(rejected) => {
                 let rejected = rejected.min(spans);
@@ -302,9 +338,8 @@ impl ExportTask {
 
     /// Sends one batch. Returns how many of its spans the collector said it
     /// rejected, or `None` when the collector did not accept the batch.
-    async fn send(&self, batch: &[Span]) -> Option<u64> {
+    async fn send(&self, batch: &[Span], deadline: Instant) -> Option<u64> {
         let body = export_request(&self.service, batch)?;
-        let deadline = Instant::now().checked_add(self.export_deadline)?;
         let request = Request::builder()
             .method(Method::POST)
             .uri(TRACES_PATH)

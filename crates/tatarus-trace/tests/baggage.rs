@@ -181,3 +181,15 @@ fn a_key_that_cannot_be_a_baggage_key_is_refused_by_the_policy() {
         Err(InvalidBaggageKey)
     );
 }
+
+#[test]
+fn split_and_coalesced_empty_members_have_the_same_result() {
+    let policy = policy();
+    assert_eq!(accept(&policy, &[",txn=a"]), None);
+    assert_eq!(accept(&policy, &["", "txn=a"]), None);
+    assert_eq!(accept(&policy, &["txn=a", ""]), None);
+    assert_eq!(
+        accept(&policy, &["txn=a", "tenant.tier=gold"]),
+        Some("tenant.tier=gold,txn=a".to_owned())
+    );
+}

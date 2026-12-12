@@ -106,15 +106,18 @@ impl BaggagePolicy {
     }
 
     fn read(&self, lines: &[&[u8]]) -> Option<Baggage> {
+        // Every pair of adjacent field lines contributes a comma, even
+        // when a line is empty. Check the combined size before copying.
         let mut joined = String::new();
-        for line in lines {
-            if !joined.is_empty() {
+        for (index, line) in lines.iter().enumerate() {
+            let extra = line.len().checked_add(usize::from(index != 0))?;
+            if joined.len().checked_add(extra)? > MAX_BAGGAGE_BYTES {
+                return None;
+            }
+            if index != 0 {
                 joined.push(',');
             }
             joined.push_str(std::str::from_utf8(line).ok()?);
-            if joined.len() > MAX_BAGGAGE_BYTES {
-                return None;
-            }
         }
         let mut kept: Vec<(String, String)> = Vec::new();
         if joined.is_empty() {

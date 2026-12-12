@@ -2,9 +2,9 @@
 //! made of each span is read back from its own file exporter and compared
 //! field by field with what was sent.
 //!
-//! Ignored unless `TATARUS_OTELCOL_BIN` names a collector binary that has
-//! the OTLP receiver and the file exporter, such as the core distribution
-//! (`otelcol`) 0.120.1. Run with
+//! Set `TATARUS_OTELCOL_BIN` to a collector with the OTLP receiver and file
+//! exporter. The Linux amd64 core binary in archive v0.120.0 reports
+//! version 0.120.1. Select the ignored tests with
 //! `cargo test -p tatarus-trace --test live_collector -- --ignored`.
 
 #![cfg(test)]
