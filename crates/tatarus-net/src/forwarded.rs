@@ -9,25 +9,74 @@ use tatarus_crypto::sig::PublicKey;
 use crate::identity::{MAX_CHAIN_CERTIFICATES, MAX_IDENTITY_FILE_BYTES, WorkloadIdentity};
 use crate::peer::PeerIdentity;
 
-/// The subject key and certificate bounds after chain and workload checks.
-pub struct ForwardedSvid {
-    key: PublicKey,
-    thumbprint: Sha256Digest,
+/// A workload that a forwarded certificate chain names, and that did not connect.
+///
+/// This is not a [`PeerIdentity`], and the two types are kept apart on purpose. A peer signed a
+/// mutual TLS handshake with the key of its certificate, so it proved that it holds the key. An
+/// actor is a name that a gateway put in a request body: this crate checked that the chain it
+/// sent leads to the local trust anchors and names exactly the workload and pod the exchange was
+/// asked about, and nothing more. Whether the actor holds the key is shown by a request-bound
+/// proof, checked apart from this value, or not shown at all when the gateway only vouches.
+///
+/// Because the types differ, a request body cannot turn a caller into a connection peer: a
+/// function that asks for a [`PeerIdentity`] does not accept an actor, and the compiler refuses
+/// the call.
+///
+/// ```compile_fail
+/// use tatarus_net::{ForwardedActor, PeerIdentity};
+///
+/// fn wants_a_peer(_: &PeerIdentity) {}
+///
+/// fn given_an_actor(actor: &ForwardedActor) {
+///     wants_a_peer(actor);
+/// }
+/// ```
+///
+/// The same imports and calls compile when each function gets its own type, so the failure above
+/// is the mismatch and not a missing name.
+///
+/// ```
+/// use tatarus_net::{ForwardedActor, PeerIdentity};
+///
+/// fn wants_a_peer(_: &PeerIdentity) {}
+/// fn wants_an_actor(_: &ForwardedActor) {}
+///
+/// fn given_a_peer(peer: &PeerIdentity) {
+///     wants_a_peer(peer);
+/// }
+/// fn given_an_actor(actor: &ForwardedActor) {
+///     wants_an_actor(actor);
+/// }
+/// ```
+///
+/// A value exists only for a chain that [`WorkloadIdentity::verify_forwarded_svid`] accepted. The
+/// fields are private and there is no public constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedActor {
+    spiffe_id: SpiffeId,
+    pod_uid: PodUid,
+    certificate_thumbprint: Sha256Digest,
     not_before: UnixMillis,
     not_after: UnixMillis,
 }
 
-impl ForwardedSvid {
-    /// The public key to use for the agent's request signature.
+impl ForwardedActor {
+    /// The SPIFFE ID the leaf names, which is the one the exchange asked about.
     #[must_use]
-    pub fn key(&self) -> &PublicKey {
-        &self.key
+    pub fn spiffe_id(&self) -> &SpiffeId {
+        &self.spiffe_id
     }
 
-    /// RFC 8705 digest of the same leaf.
+    /// The pod instance the leaf names, which is the one the exchange asked about.
     #[must_use]
-    pub fn thumbprint(&self) -> &Sha256Digest {
-        &self.thumbprint
+    pub fn pod_uid(&self) -> &PodUid {
+        &self.pod_uid
+    }
+
+    /// SHA-256 over the DER encoding of the leaf, the `x5t#S256` value of RFC 8705.
+    #[must_use]
+    pub fn certificate_thumbprint(&self) -> &Sha256Digest {
+        &self.certificate_thumbprint
     }
 
     /// First instant of certificate validity.
@@ -40,6 +89,47 @@ impl ForwardedSvid {
     #[must_use]
     pub fn not_after(&self) -> UnixMillis {
         self.not_after
+    }
+}
+
+/// The subject key and the actor after chain and workload checks.
+pub struct ForwardedSvid {
+    key: PublicKey,
+    actor: ForwardedActor,
+}
+
+impl ForwardedSvid {
+    /// The public key to use for the agent's request signature.
+    #[must_use]
+    pub fn key(&self) -> &PublicKey {
+        &self.key
+    }
+
+    /// RFC 8705 digest of the same leaf.
+    #[must_use]
+    pub fn thumbprint(&self) -> &Sha256Digest {
+        self.actor.certificate_thumbprint()
+    }
+
+    /// The workload the validated leaf names, read with the rules a certificate presented on a
+    /// connection is read with. It is a [`ForwardedActor`] and not a [`PeerIdentity`]: the chain
+    /// was checked, and no handshake was signed with its key. Possession is the signature on the
+    /// exchange, checked separately.
+    #[must_use]
+    pub fn actor(&self) -> &ForwardedActor {
+        &self.actor
+    }
+
+    /// First instant of certificate validity.
+    #[must_use]
+    pub fn not_before(&self) -> UnixMillis {
+        self.actor.not_before()
+    }
+
+    /// Last instant of certificate validity.
+    #[must_use]
+    pub fn not_after(&self) -> UnixMillis {
+        self.actor.not_after()
     }
 }
 
@@ -84,8 +174,11 @@ impl WorkloadIdentity {
             UnixTime::since_unix_epoch(Duration::from_secs(seconds)),
         )
         .map_err(|_| ForwardedSvidError)?;
-        let peer = PeerIdentity::from_validated_leaf(leaf).map_err(|_| ForwardedSvidError)?;
-        if peer.spiffe_id() != actor || peer.pod_uid() != Some(pod) {
+        // The extraction rules of a connection's certificate read the leaf here too, so that a
+        // forwarded chain and a handshake cannot be read as two different workloads. The value
+        // is read and dropped: it is never handed out as a `PeerIdentity`.
+        let read = PeerIdentity::from_validated_leaf(leaf).map_err(|_| ForwardedSvidError)?;
+        if read.spiffe_id() != actor || read.pod_uid() != Some(pod) {
             return Err(ForwardedSvidError);
         }
         let cert = webpki::EndEntityCert::try_from(leaf).map_err(|_| ForwardedSvidError)?;
@@ -93,9 +186,13 @@ impl WorkloadIdentity {
             .map_err(|_| ForwardedSvidError)?;
         Ok(ForwardedSvid {
             key,
-            thumbprint: *peer.certificate_thumbprint(),
-            not_before: peer.not_before(),
-            not_after: peer.not_after(),
+            actor: ForwardedActor {
+                spiffe_id: actor.clone(),
+                pod_uid: pod.clone(),
+                certificate_thumbprint: *read.certificate_thumbprint(),
+                not_before: read.not_before(),
+                not_after: read.not_after(),
+            },
         })
     }
 }

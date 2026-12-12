@@ -1,0 +1,280 @@
+# How to run the Token Service
+
+`tatarus-tokend` is the Token Service as a process (`RMP-031`, ADR 0015). It
+serves the token endpoints over mutual TLS 1.3, admits a caller by its SPIFFE
+ID, and returns a token only after the mint is recorded on the Receipt WAL.
+This page takes you from the files it needs to a running process and says what
+to look at when it refuses.
+
+It is evaluation grade until the Phase 0 key ceremony and a durable store
+exist: its live tree state is in memory and its keys are in the software key
+store. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
+(`TD1` to `TD16`) before you give it a task that matters.
+
+## Prerequisites
+
+You need six things, each produced by a step this page does not repeat.
+
+| File | What it is | Where it comes from |
+| --- | --- | --- |
+| Trust roots | The root public keys and the registry reviewers, canonical JSON, pinned by its SHA-256 digest | The key ceremony ([key-ceremony.md](../key-ceremony.md)) |
+| Entry catalog | The signed list of agents, backends, scopes and limits, signed by at least two registry reviewers | `tatarus-token-service::sign_minimal_entry_catalog` |
+| Key store | The directory of the software key store (evaluation custody) | `SoftwareKeyStore::create` |
+| Node key and chain | An Ed25519 audit key (PKCS#8) for this service and the certificate chain from the enrolment key that vouches for it | `tatarus-trust::issue_node_certificate` |
+| Revocation keys | The two raw 32-byte Ed25519 public keys of the Revocation service: one signs entries, the other signs heartbeats | The Revocation service's key ceremony |
+| A workload identity | A SPIRE Workload API socket, or PEM files that a sidecar rotates | Your SPIRE deployment |
+
+The process checks who can change what it trusts before it reads it, and does
+not start when a check fails. It names the file or the directory that failed.
+
+| What | What the process requires |
+| --- | --- |
+| The configuration, trust roots, entry catalog and the two revocation public keys | A regular file owned by the account that runs the process and not writable by group or others |
+| The node key | The same, and not readable by group or others either: mode `0600` or `0400` |
+| The key store directory | Private to that account |
+| `state_dir`, the version state file and its lock file | Each owned by that account and not writable by group or others. This protects the record of the highest catalog version accepted, which is unsigned: whoever can replace it can have an old catalog accepted again. |
+| PEM identity files, when you use them | Owned by that account or by root and not writable by group or others, the private key readable by its owner alone. A link is followed and the file it leads to is checked, so a mounted secret volume works. |
+
+A volume that a platform makes group-writable is refused for `state_dir`, even
+when the group is the process's own: every member of the group could replace
+the state. On Kubernetes, do not set `fsGroup` on that volume. Run an init
+container that sets its owner to the account and its mode to `0700` instead.
+The directories above these files, access control lists and root are not
+checked ([TD13](../kernel/known-limits.md#tatarus-tokend)).
+
+## Build
+
+```bash
+cargo build --release --locked -p tatarus-tokend
+```
+
+The binary is `target/release/tatarus-tokend`.
+
+## Write the configuration
+
+The configuration is one JSON file. A member the process does not know is an
+error, so a misspelt setting cannot be ignored.
+
+```json
+{
+  "bind": "0.0.0.0:8443",
+  "identity": {
+    "workload_api_socket": "/run/spire/agent.sock",
+    "spiffe_id": "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/token-service",
+    "spire_agent_uid": 4242
+  },
+  "trust_roots": "/etc/tatarus/trust-roots.json",
+  "trust_roots_sha256": "<64 lowercase hex characters>",
+  "issuer": "https://tokens.tatarus.internal",
+  "entry_catalog": "/etc/tatarus/entry-catalog.json",
+  "entry_catalog_reviewers": 2,
+  "key_store": "/var/lib/tatarus/key-store",
+  "state_dir": "/var/lib/tatarus/state",
+  "receipt_wal": {
+    "replicas": [
+      { "host": "wal-0.tatarus.internal", "port": 7000,
+        "identity": "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/wal-0" },
+      { "host": "wal-1.tatarus.internal", "port": 7000,
+        "identity": "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/wal-1" },
+      { "host": "wal-2.tatarus.internal", "port": 7000,
+        "identity": "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/wal-2" }
+    ],
+    "quorum": 2,
+    "node_key": "/etc/tatarus/node.key",
+    "node_chain": "/etc/tatarus/node-chain.json"
+  },
+  "revocation": {
+    "host": "revocation.tatarus.internal",
+    "port": 7100,
+    "authority": "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/revocation",
+    "cluster": "cluster-a",
+    "entry_key": "/etc/tatarus/revocation-entry.pub",
+    "freshness_key": "/etc/tatarus/revocation-freshness.pub"
+  }
+}
+```
+
+The members that carry a security decision:
+
+| Member | What it decides |
+| --- | --- |
+| `trust_roots_sha256` | The roots are accepted only if they hash to this value, written as 64 lowercase hexadecimal characters without the `sha256:` prefix that `tatarusctl` takes. Pin it from the ceremony record, not from the file on disk. |
+| `entry_catalog_reviewers` | How many distinct registry reviewers must have signed the catalog. The library's floor of two applies when this is lower. |
+| `state_dir` | Where the highest catalog version the process has accepted is kept. A catalog older than that is refused even when it is validly signed, so an old file cannot be put back. Only this process may write there, and the process checks that nobody else can ([Prerequisites](#prerequisites)). |
+| `identity` | Either the Workload API socket with the SPIFFE ID expected of this process and `spire_agent_uid`, the user that the process on the other end of the socket must run as, or PEM files named `certificate_chain`, `private_key` and `trust_bundle`. Naming members of both is an error. The agent's account is checked on every connection, before anything is asked of it, and `spire_agent_uid` is required with the socket: a socket with no account named is refused, because any process that can bind the path could otherwise be taken for the agent. `spire_agent_gid` may be added to require the group as well, and does not stand alone. |
+| `receipt_wal.quorum` | Required with more than one replica, and a strict majority. With one replica it is omitted or `1`, and the receipts say that the topology is standalone. |
+| `receipt_wal.node_key`, `node_chain` | The chain must certify the key under the pinned roots, and its subject must be this process's own SPIFFE ID. Otherwise the process does not start. |
+| `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
+| `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
+| `intent_feed` | Optional. Names the Receipt WAL replica to read dispatch intents from and the workloads allowed to write which kinds of statement, as that replica holds them. Without it, no exchange that names an operation can be served. |
+| `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
+
+How fast a caller may ask for mints is set by `admission`, which may be left
+out. Each kind of caller has a `burst`, the requests it may make at once, and a
+rate, `per_minute`. The values below are the defaults:
+
+```json
+"admission": {
+  "edge":    { "burst": 100,  "per_minute": 600 },
+  "agent":   { "burst": 100,  "per_minute": 3000 },
+  "gateway": { "burst": 2000, "per_minute": 60000 }
+}
+```
+
+| Member | Who it limits |
+| --- | --- |
+| `admission.edge` | Each pod of an edge initiator, on the two routes that open a tree. A tree lives at most eight hours, so this is also what bounds the trees one edge pod can hold open: its burst and 480 times its rate. |
+| `admission.agent` | Each pod of a registered agent, on exchange and renewal. |
+| `admission.gateway` | Each pod of a forwarding gateway, on exchange and renewal, for all the agents behind it together. A workload the catalog lists as both a gateway and an agent is limited as a gateway. |
+
+A burst is 1 to 100,000 and a rate 1 to 6,000,000 a minute. There is no way to
+write "no limit", and a kind that is left out has its default. The defaults are
+not measured against a deployment: set them from the mint rates your Receipt WAL
+shows ([TD2](../kernel/known-limits.md#tatarus-tokend)).
+
+## Check the files without the network
+
+```bash
+tatarus-tokend check-config --config /etc/tatarus/tokend.json
+```
+
+Expected output on success:
+
+```text
+ok: entry catalog version 7, receipt WAL node spiffe://prod.tatarus.internal/ns/tatarus-system/sa/token-service
+```
+
+The command loads the configuration, the trust roots (against the pinned
+digest), the catalog (signatures, reviewer floor, and the rollback check
+against `state_dir`), the key store and the node key and chain. It opens no
+socket, writes nothing and takes no lock, so it is safe to run beside a live
+process: it reads the version state as it is, without changing it. Run it as
+the account the process runs as, because the checks on who can change the
+files apply to it too. A failure prints one line that names the file or step
+and exits with a non-zero status. Run it in the deployment's change process
+before every restart, since the same checks run again when the process starts.
+
+## Serve
+
+```bash
+tatarus-tokend serve --config /etc/tatarus/tokend.json
+```
+
+The process repeats the offline checks, takes its identity, binds `bind`, logs
+`token service listening`, starts following the Revocation service and serves
+until it receives `SIGTERM` or `SIGINT`. It then stops accepting, lets the
+connections in flight finish for the transport's graceful-drain period and
+closes what is left. It mints nothing until the first fresh heartbeat has
+arrived.
+
+Logs go to standard error, one line each, at `INFO` and above. `ts` is seconds
+since the Unix epoch:
+
+```text
+ts=1796722200.123 level=INFO target="tatarus_tokend" message="token service listening" addr="0.0.0.0:8443"
+```
+
+Every value on the line is escaped, so a name that a peer controls cannot end
+the line or add a field of its own. Every refusal is logged, with the trace ID
+the caller was given, the reason and stage, the route, the caller's SPIFFE ID
+and, for a refused mint, a `detail` that says which check failed and what was
+taken back. A caller's report can be matched to the line by its trace ID
+without the caller ever seeing the detail.
+
+So that a flood of refusals cannot choose how fast the log grows, callers are
+spread over 64 buckets and each bucket writes at most 10 refusal lines in 10
+seconds. The last line of a window that reached the limit says `limited=true`,
+and the first line after it says how many refusals went unwritten
+(`unlogged=N`). The process exports no counters: alert on the log.
+
+The process replaces its working key every 6 hours, on a timer beside the
+server, and publishes the certificates at `/v1/token/keys`. It cannot be asked
+to rotate sooner. To replace a key you believe is compromised, restart it, and
+read [TD14](../kernel/known-limits.md#tatarus-tokend) first.
+
+## What the endpoints do
+
+All requests are `POST` with a JSON body of at most 2 MiB, except the health
+and keys routes, which are `GET`. The types are in
+[`crates/tatarus-tokend/src/wire.rs`](../../crates/tatarus-tokend/src/wire.rs).
+
+| Route | Who may call it | What it does |
+| --- | --- | --- |
+| `/v1/token/root` | An edge initiator the catalog names | Opens a delegation tree and mints its first token |
+| `/v1/token/root/federated` | An edge initiator | Opens a tree from a federated credential. It refuses every request until a provider is configured ([TD6](../kernel/known-limits.md#tatarus-tokend)). |
+| `/v1/token/exchange` | A registered agent or a forwarding gateway | RFC 8693 token exchange for the next hop |
+| `/v1/token/renew` | A registered agent or a forwarding gateway | Renews a token inside the renewal window |
+| `/v1/token/health` (`GET`) | Any of the above | The catalog version, `revocation_current` and `working_key_valid_secs`, how long the working key's certificate has left. It answers `503` instead when the revocation view cannot clear a mint now (`stale_freshness`) or the key has under an hour left (`dependency_unavailable`), so an orchestrator takes the replica out of rotation while it can still mint. |
+| `/v1/token/keys` (`GET`) | Any of the above, and the backends the catalog lists | The certificates of the working keys that sign the tokens, the active one and the superseded ones still in their grace. A verifier checks each against its own pinned roots and pins the keys of those that verify: what the service says is not what a verifier trusts. |
+
+The caller is whoever the mutual TLS handshake proves. Nothing in a header or
+body names the caller, and any header that claims an identity is dropped. A
+caller the catalog does not list gets `route_forbidden` before its body is read.
+
+A caller the catalog does list has an allowance on the routes that mint
+(`admission`). It is charged one request each time it asks, to the SPIFFE ID
+and pod of its certificate, before its body is read. A request that is then
+refused for another reason stays charged. A request over the allowance gets
+`rate_limited` with the seconds to wait and mints nothing. The health and keys
+routes mint nothing and are not charged, so a verifier is not cut off from the
+keys because it asked for too many tokens.
+
+A forwarding gateway may name the agent it exchanges for in the body (`actor`:
+the SPIFFE ID, the pod and the agent's certificate chain, leaf first). The name
+is a claim to be matched and never the identity: the service checks the chain
+against its own trust bundle for exactly that identity and pod, and holds the
+result as a forwarded actor, which is a different type from the connection's
+peer. Only a registered forwarding gateway may send one. Any other caller that
+names an actor is refused, with `route_forbidden` when the chain is good and
+`unauthenticated` when it is not, and is never served as itself. The chain must
+hold every certificate from the agent's leaf up to a root of the
+bundle, so a deployment whose SPIRE server signs through an intermediate that
+the bundle does not hold has to send the intermediate too
+([TD17](../kernel/known-limits.md#tatarus-tokend)).
+
+## When it refuses
+
+A refusal is a JSON object with a fixed set of members and no free text:
+`reason`, `stage`, `trace_id`, `retry_after_secs` and `operation_id`. The
+reason says where to look.
+
+| Reason | Status | Look at |
+| --- | --- | --- |
+| `route_forbidden` | 403 | The caller's SPIFFE ID against the signed catalog, and the route against its role |
+| `stale_freshness` | 503 | The Revocation service and the stream to it. Nothing is minted until a heartbeat for the verified head has arrived and it is under 5 seconds old. `GET /v1/token/health` answers the same refusal. |
+| `record_unavailable` | 503 | The Receipt WAL quorum, the node key, and the time the log was given. The token is withheld when its record is not acknowledged within the request's deadline. A root's tree and a renewal are withdrawn, so the caller may ask again at once. An exchange has charged its tree and stays charged, and its operation is marked as minted ([TD8](../kernel/known-limits.md#tatarus-tokend)). The `detail` on the log line says which. |
+| `rate_limited` | 429 | The caller has spent its allowance for asking for mints (`admission`). `retry_after_secs`, and the `Retry-After` header, say when it holds a request again, 60 at most. The `detail` on the log line says which allowance. One caller that keeps seeing it is asking faster than the deployment planned for it, or is not the workload it should be. |
+| `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. The same answer is given when the table of callers is full and the caller is not in it, which the `detail` on the log line says ([TD2](../kernel/known-limits.md#tatarus-tokend)). |
+| `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). No mint in this process carries an approval today ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
+| `proof_required` | 401 | Check for a missing, invalid or reused proof, its certificate chain and whether `replay` is `"none"`. |
+| `dependency_unavailable` | 503 | For forwarded proofs check the [nonce writer](token-proof-replay.md) and synchronous replication. |
+| `unauthenticated` | 401 | A forwarded actor's chain does not verify for the identity and pod the gateway named: another certificate, an expired one, another trust domain, or a leaf sent without the intermediate that signed it ([TD17](../kernel/known-limits.md#tatarus-tokend)) |
+| `revoked` | 401 | A subject, tree, workload, pod, backend or tool is on the revocation list |
+| `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. An intent that names an approval is refused here too, because the service binds no approval at the mint and this process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
+| `unsupported_operation` | 403 | A federated root with no provider configured, or an operation-bound token that is renewed |
+
+## Security considerations
+
+- The process holds the issuer key and the node's audit key. Run it as an
+  account that owns nothing else, with the key store and node key readable by
+  that account alone. The loaders refuse a file another account can write, and
+  a node key another account can read ([Prerequisites](#prerequisites)).
+- The listener accepts only TLS 1.3 clients whose certificate carries a SPIFFE
+  ID of the process's own trust domain and a pod UID. Restrict the port with a
+  network policy as well: the allowlist decides who is served, and the policy
+  decides who can open a connection.
+- Treat every restart as a reset of the cumulative limits and of every live
+  tree ([TD1](../kernel/known-limits.md#tatarus-tokend)). Alert on the
+  `token service listening` line.
+- The allowances limit one workload, so that a compromised or faulty caller
+  cannot take the service from the others or open trees without end. They are
+  kept in memory, per pod and by this process alone, and a gateway's is shared
+  by the agents behind it: limit each agent at the gateway as well, and alert
+  on `rate_limited` ([TD2](../kernel/known-limits.md#tatarus-tokend)).
+- Run one replica. The state is not shared, and `"single_replica_memory"`
+  protects against replayed proofs on one replica only.
+- Roll the Revocation service and this process out together: the process reads
+  a kill that names a tool as `<backend>/<tool>`, and a kill it cannot read
+  makes it refuse every mint until it is restarted ([TD10](../kernel/known-limits.md#tatarus-tokend)).
+- The catalog version only moves forward. To roll back, sign the earlier
+  content as a new, higher version.

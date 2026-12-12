@@ -26,6 +26,8 @@
 pub mod approvals;
 pub mod claims;
 pub mod entry_file;
+pub mod intent_feed;
+pub mod oidc;
 pub mod service;
 
 pub use approvals::{ApprovalEvidence, ApprovalRefusal, MAX_TICKETS_HELD};
@@ -36,13 +38,28 @@ pub use claims::{
     VerifiedAccessToken, pin_certified_issuer_keys, verify_token_cryptography_and_profile,
 };
 pub use entry_file::{
-    CatalogError, MIN_ENTRY_REVIEWERS, MinimalAgentEntry, MinimalBackendEntry,
-    MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
+    CatalogError, MAX_LIMIT_ARGUMENT_BYTES, MIN_ENTRY_REVIEWERS, MinimalAgentEntry,
+    MinimalBackendEntry, MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
+};
+pub use intent_feed::{
+    DEFAULT_PAGE_RECORDS, FeedError, FeedReport, FeedUnavailable, IntentFeed, MAX_PAGE_RECORDS,
+    RecordSource,
 };
 pub use service::{
-    ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
-    MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken, RenewalRequest,
-    RevocationSelector, RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE, StoreSize,
-    TokenService, TxnRecord, measure_assurance_cost,
+    ADVISORY_LABEL_MAX, ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller, ExchangeRequest,
+    FederatedMint, FederatedRootMintRequest, ForwardedProof, HighAssuranceCostSample,
+    IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken,
+    OutcomeRegistration, RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest,
+    SUPERSEDED_KEY_GRACE, SessionSweep, StoreSize, TokenService, TxnRecord, Withdrawn,
+    measure_assurance_cost, valid_advisory_label,
 };
+pub use tatarus_federation::{
+    AuthFlow, FederatedIdentity, FederationError, FederationRouter, ProviderKind,
+};
+pub use tatarus_idp_events::IssuerName;
+pub use tatarus_idp_session::{
+    Ceiling, Expectation, IntrospectionReply, Introspector, NoAnswer, Refusal as SessionRefusal,
+    SessionKey, SessionPolicy, Signals, TreeEnding, TreeRevocationSink,
+};
+pub use tatarus_registry::CumulativeLimit;
 pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};

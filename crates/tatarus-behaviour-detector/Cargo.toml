@@ -1,0 +1,22 @@
+[package]
+name = "tatarus-behaviour-detector"
+description = "Fixed-threshold behavioural anomaly detection for Nexus TatarusGate: call-frequency caps, step-budget enforcement, loop detection, and control canary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

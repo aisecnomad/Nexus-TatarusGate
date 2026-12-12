@@ -127,6 +127,118 @@ fn a_private_key_readable_by_group_or_others_is_refused() {
 }
 
 #[test]
+fn a_chain_or_bundle_that_others_can_write_is_refused() {
+    let pki = Pki::new();
+    let issued = pki.issue(&spiffe("agent"), None);
+    let files = Files::with(&issued, pki.ca.bundle_pem());
+
+    // What peers are verified against, and what this workload is taken to be: whoever can
+    // replace either can add an authority the process believes or make it present another
+    // identity, so the key's rule against others reading is not the whole of it.
+    for (path, part) in [
+        (
+            &files.paths.certificate_chain,
+            IdentityPart::CertificateChain,
+        ),
+        (&files.paths.trust_bundle, IdentityPart::TrustBundle),
+    ] {
+        // Whoever may read them: they are published.
+        for ok in [0o644, 0o640, 0o600, 0o444, 0o400] {
+            fs::set_permissions(path, fs::Permissions::from_mode(ok)).unwrap();
+            assert!(
+                WorkloadIdentity::from_files(&files.paths).is_ok(),
+                "{part:?} {ok:o}"
+            );
+        }
+        for bad in [0o664, 0o646, 0o666, 0o620, 0o602, 0o660, 0o622] {
+            fs::set_permissions(path, fs::Permissions::from_mode(bad)).unwrap();
+            let error = load_error(&files);
+            assert!(
+                matches!(&error, IdentityError::FileWritableByOthers { part: found, mode, .. }
+                    if *found == part && *mode == bad),
+                "{part:?} {bad:o}: {error:?}"
+            );
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // The same check guards a reload: a bundle that becomes writable later is not picked up, and
+    // the identity in use stays.
+    let source = files.source(&pki);
+    let before = *source.current().certificate_thumbprint();
+    fs::set_permissions(&files.paths.trust_bundle, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(matches!(
+        source.reload(),
+        Err(IdentityError::FileWritableByOthers {
+            part: IdentityPart::TrustBundle,
+            ..
+        })
+    ));
+    assert_eq!(source.current().certificate_thumbprint(), &before);
+}
+
+#[test]
+fn a_link_is_followed_and_the_file_it_leads_to_is_what_is_checked() {
+    use std::os::unix::fs::symlink;
+
+    // A mounted secret volume is made of links, so a link is not refused. The link itself has
+    // no mode of its own to speak of: the file it leads to is the one that is read, and the one
+    // whose owner and mode are checked.
+    let pki = Pki::new();
+    let issued = pki.issue(&spiffe("agent"), None);
+    let files = Files::with(&issued, pki.ca.bundle_pem());
+    let link = &files.paths.trust_bundle;
+    let target = link.with_file_name("..data-bundle.pem");
+    fs::rename(link, &target).unwrap();
+    symlink(&target, link).unwrap();
+    assert!(WorkloadIdentity::from_files(&files.paths).is_ok());
+
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(matches!(
+        load_error(&files),
+        IdentityError::FileWritableByOthers {
+            part: IdentityPart::TrustBundle,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_file_owned_by_another_account_is_refused() {
+    let pki = Pki::new();
+    let issued = pki.issue(&spiffe("agent"), None);
+    let files = Files::with(&issued, pki.ca.bundle_pem());
+    let other_account = 12_345;
+
+    for (path, part) in [
+        (
+            &files.paths.certificate_chain,
+            IdentityPart::CertificateChain,
+        ),
+        (&files.paths.trust_bundle, IdentityPart::TrustBundle),
+        (&files.paths.private_key, IdentityPart::PrivateKey),
+    ] {
+        // Giving a file away needs the privilege to: where the tests do not run as root, there
+        // is no file of another account to try, and the rule is covered by its own unit test.
+        if std::os::unix::fs::chown(path, Some(other_account), None).is_err() {
+            eprintln!("skipped: giving a file to another account needs root");
+            return;
+        }
+        let error = load_error(&files);
+        assert!(
+            matches!(&error, IdentityError::FileOwner { part: found, .. } if *found == part),
+            "{part:?}: {error:?}"
+        );
+        // Back to the account that runs the tests, and the files are read again.
+        std::os::unix::fs::chown(path, Some(rustix::process::geteuid().as_raw()), None).unwrap();
+        assert!(
+            WorkloadIdentity::from_files(&files.paths).is_ok(),
+            "{part:?}"
+        );
+    }
+}
+
+#[test]
 fn files_that_are_not_usable_identity_material_are_refused() {
     let pki = Pki::new();
     let issued = pki.issue(&spiffe("agent"), None);
