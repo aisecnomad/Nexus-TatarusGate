@@ -269,3 +269,134 @@ fn a_protocol_error_discards_the_proof_at_once() {
     rig.heartbeat();
     assert!(rig.view.current().is_ok());
 }
+
+fn restart(dir: &TempDir) -> ReplicaView {
+    let versions = tatarus_trust::VersionGuard::open(&dir.path().join("versions")).unwrap();
+    ReplicaView::new(
+        Replica::retained(
+            CLUSTER,
+            signing_key_from_seed(&ENTRY_SEED).unwrap().public_key(),
+            signing_key_from_seed(&FRESHNESS_SEED).unwrap().public_key(),
+            std::sync::Arc::new(versions),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn a_signed_shorter_or_rewritten_feed_cannot_clear_mints_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut authority = Rig::new().authority;
+    let mut other = Rig::new().authority;
+    let first = authority
+        .kill(Kill::operator(
+            selector(Kind::User, SCHEDULER),
+            "operator-1",
+            "drill",
+        ))
+        .unwrap();
+    let prefix = authority.heartbeat(TIME).unwrap();
+    let second = authority
+        .kill(Kill::operator(
+            selector(
+                Kind::User,
+                "spiffe://prod.tatarus.internal/ns/finance/sa/another",
+            ),
+            "operator-1",
+            "drill",
+        ))
+        .unwrap();
+    let view = restart(&dir);
+    view.apply_entry(&first).unwrap();
+    view.apply_entry(&second).unwrap();
+    // A crash before the next heartbeat must not forget the second verified entry.
+    drop(view);
+    let recovered = restart(&dir);
+    recovered.apply_entry(&first).unwrap();
+    assert!(
+        recovered
+            .apply_heartbeat(&prefix, TIME, Instant::now())
+            .is_err()
+    );
+    assert!(recovered.current().is_err());
+    other.kill(first.body.payload.clone()).unwrap();
+    let rewritten = other
+        .kill(Kill::operator(
+            selector(
+                Kind::User,
+                "spiffe://prod.tatarus.internal/ns/finance/sa/changed",
+            ),
+            "operator-1",
+            "drill",
+        ))
+        .unwrap();
+    assert_eq!(rewritten.body.previous_hash.as_ref(), Some(&first.hash));
+    assert!(recovered.apply_entry(&rewritten).is_err());
+    assert!(recovered.current().is_err());
+    assert_eq!(recovered.head().sequence, 1);
+    recovered.apply_entry(&second).unwrap();
+    recovered
+        .apply_heartbeat(
+            &authority.heartbeat(TIME + 1).unwrap(),
+            TIME + 1,
+            Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        *recovered.current().unwrap(),
+        expected([
+            RevocationSelector::Subject(Subject::parse(SCHEDULER).unwrap()),
+            RevocationSelector::Subject(
+                Subject::parse("spiffe://prod.tatarus.internal/ns/finance/sa/another").unwrap()
+            ),
+        ])
+    );
+    let file = std::fs::read_to_string(dir.path().join("versions")).unwrap();
+    assert!(!file.contains(SCHEDULER));
+    assert!(!file.contains("spiffe://prod.tatarus.internal/ns/finance/sa/another"));
+}
+
+#[test]
+fn an_unwritable_checkpoint_latches_closed_including_on_a_valid_old_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut authority = Rig::new().authority;
+    let view = restart(&dir);
+    view.apply_heartbeat(&authority.heartbeat(TIME).unwrap(), TIME, Instant::now())
+        .unwrap();
+    let old = authority.heartbeat(TIME + 1).unwrap();
+    assert!(view.is_current());
+    let entry = authority
+        .kill(Kill::operator(
+            selector(Kind::User, SCHEDULER),
+            "operator-1",
+            "drill",
+        ))
+        .unwrap();
+    let temporary = dir.path().join("versions.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    assert!(view.apply_entry(&entry).is_err());
+    assert_eq!(view.head().sequence, 0);
+    assert!(view.current().is_err());
+    std::fs::remove_dir(temporary).unwrap();
+    assert!(
+        view.apply_heartbeat(&old, TIME + 1, Instant::now())
+            .is_err()
+    );
+    assert!(view.current().is_err());
+    drop(view);
+    let recovered = restart(&dir);
+    recovered.apply_entry(&entry).unwrap();
+    recovered
+        .apply_heartbeat(
+            &authority.heartbeat(TIME + 2).unwrap(),
+            TIME + 2,
+            Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        *recovered.current().unwrap(),
+        expected([RevocationSelector::Subject(
+            Subject::parse(SCHEDULER).unwrap()
+        ),])
+    );
+}
