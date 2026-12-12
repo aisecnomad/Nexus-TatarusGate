@@ -81,8 +81,9 @@ see [Run approver drills](run-approver-drills.md)), so that no approver is
 asked to approve a real action. The specification does not say whether drill
 tickets on real queues count toward the throughput limits and the
 approval-pressure alert (`OPS-Q15`), so settle that before relying on them to
-exercise the limits. The drill does not exist yet: no attack loop is built in this repository, and nothing
-applies the rate limits, lanes or alert to the desk's queue. Until it does,
+exercise the limits. The drill does not exist yet: no attack loop is built in
+this repository, and nothing applies the rate limits, lanes or alert to the
+desk's queue. Until it does,
 rehearse steps 1 to 5 by hand on the reference deployment and record the
 missing drill as an outstanding drill gap.
 
