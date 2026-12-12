@@ -19,6 +19,7 @@ use tokio::time::{sleep, timeout};
 use tokio_postgres::{Client, Config, GenericClient, NoTls, Transaction, config::SslMode};
 
 pub mod hosted;
+pub mod model;
 
 /// Apply once with an isolated migration role.
 pub const SCHEMA: &str = include_str!("../sql/live_taint.sql");
