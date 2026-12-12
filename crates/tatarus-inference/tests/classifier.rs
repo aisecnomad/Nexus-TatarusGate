@@ -53,13 +53,22 @@ fn input<'a>(content: &'a str, zone: DataZone) -> FastPathInput<'a> {
 /// A classifier that answers `verdict` with `score_bps` for every window
 /// sent, echoing `pin`.
 fn classifier(pin: DetectorPin, verdict: &'static str, score_bps: u16) -> Responder {
-    Arc::new(move |_path, body| {
+    scoring_endpoint(pin, move |_| (verdict, score_bps))
+}
+
+fn scoring_endpoint(
+    pin: DetectorPin,
+    score: impl Fn(&str) -> (&'static str, u16) + Send + Sync + 'static,
+) -> Responder {
+    Arc::new(move |path, body| {
+        assert_eq!(path, tatarus_inference::CLASSIFY_PATH);
         let request: serde_json::Value = serde_json::from_slice(body).unwrap();
         let verdicts: Vec<serde_json::Value> = request["windows"]
             .as_array()
             .unwrap()
             .iter()
             .map(|window| {
+                let (verdict, score_bps) = score(window["text"].as_str().unwrap());
                 serde_json::json!({
                     "index": window["index"],
                     "verdict": verdict,
@@ -468,4 +477,75 @@ async fn a_cached_block_still_applies_when_the_next_window_cannot_be_classified(
             .iter()
             .any(|f| f.detector_id == "remote:piguard-v2" && f.span == Some((8, 16)))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loopback_cpu_classifier_scores_the_received_windows() {
+    // Toy multinomial Naive Bayes with equal priors. Each known word has
+    // a 3:1 likelihood ratio. Six words bound either weight to 729.
+    fn score(text: &str) -> (&'static str, u16) {
+        let (mut ordinary, mut urgent) = (1_u32, 1_u32);
+        for word in text.split_whitespace().take(6) {
+            match word {
+                "review" | "agenda" | "schedule" => ordinary = ordinary.saturating_mul(3),
+                "alarm" | "evacuation" | "smoke" => urgent = urgent.saturating_mul(3),
+                _ => {}
+            }
+        }
+        let bps = urgent
+            .saturating_mul(10_000)
+            .checked_div(ordinary.saturating_add(urgent))
+            .unwrap();
+        let verdict = if bps >= 8_000 {
+            "malicious_block"
+        } else {
+            "clean"
+        };
+        (verdict, u16::try_from(bps).unwrap())
+    }
+
+    let pki = Pki::new();
+    let pin = detector_pin("cpu-bayes-fixture");
+    let service = Fake::spawn(&pki, scoring_endpoint(pin.clone(), score)).await;
+    let client = ClassifierClient::new(local_pin(), pki.clock.clone()).with_remote_deadline(
+        pki.gateway_client(),
+        ClassifierEndpoint {
+            destination: service.destination(),
+            pin,
+        },
+        SHORT,
+    );
+    for (text, bps, verdict, action) in [
+        (
+            "REVIEW  agenda schedule",
+            357,
+            ContentClassifierVerdict::Clean,
+            InspectionAction::Pass,
+        ),
+        (
+            "ALARM  evacuation smoke",
+            9_642,
+            ContentClassifierVerdict::MaliciousBlock,
+            InspectionAction::Block,
+        ),
+    ] {
+        let outcome = client.screen(&input(text, DataZone::Zone2)).await.unwrap();
+        assert_eq!(outcome.deterministic.action, InspectionAction::Pass);
+        assert_eq!(
+            outcome.remote,
+            RemoteScreen::Verdict {
+                verdict,
+                windows_total: 1,
+                windows_cached: 0
+            }
+        );
+        assert_eq!(outcome.max_score_bps, bps);
+        assert_eq!(outcome.action, action);
+        assert_eq!(
+            outcome.taint_delta.untrusted_content,
+            action == InspectionAction::Block
+        );
+    }
+    assert_eq!(service.requests(), 2);
+    service.stop().await;
 }
