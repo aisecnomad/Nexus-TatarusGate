@@ -66,29 +66,27 @@ Design decisions go in `docs/adr/` as Context → Decision → Consequences. Ope
 
 ## Pull requests
 
-- One concern per PR
+- One concern per PR. Include a regression test with each security fix.
 - Tests green before review
 - State security implications if the change touches a trust boundary
 - No unrelated changes
 
 ### CI gates
 
-Every PR runs `Verified CI`: Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, TypeScript conformance, Python reference, traceability, workflow hygiene, and secret scan. `dependency-review.yml` and CodeQL run on every PR.
+`Verified CI` covers Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, contract fixtures, TypeScript conformance, Python reference, traceability, fork, sidecar, middleware, workflow hygiene, and secret scan. `dependency-review.yml` and CodeQL run on every PR.
 
 `main` requires `Verified CI` (strict up-to-date) and CodeQL. See [`branch-protection.md`](docs/governance/branch-protection.md).
 
 ### Review
 
-- One reviewer for most changes
-- Two for platform floor, trust services, key management, or release pipeline
-- Security review for trust-boundary changes
+The single-maintainer ruleset allows merging without approving reviews once all review threads are resolved and required checks pass. Once a second maintainer joins, the target is one reviewer for most changes and two for the platform floor, trust services, key management, or release pipeline. Trust-boundary changes require security review.
 
 ## Security rules (non-negotiable)
 
-- **Never weaken a check to make a test pass.** Fix the test.
+- **Never weaken or skip a check to make a test pass.** Fix the implementation unless the test itself is wrong.
 - **Never skip release-pipeline controls** (`--no-verify`, unsigned commits, unreviewed deps).
 - **Errors deny.** No fallback-to-permit logic.
-- **Model output is untrusted.** Treat it like user input crossing a trust boundary.
+- **Model output, tool results and agent messages are untrusted.** Treat them like user input crossing a trust boundary.
 - **No secrets in code.** Credentials go through the Token Vault or call handles.
 
 ## Thin fork rule
@@ -97,7 +95,7 @@ The agentgateway fork has a budget of ~**20 upstream files**. It adds only what 
 
 **Upstream first.** Generic hardening is offered upstream before the fork carries it. Keep changes minimal, in separate crates, never editing upstream resource kinds. Run upstream's test suite alongside TatarusGate's.
 
-**Rebase cadence:** weekly with gates; minor releases within 2 days; security fixes within 72 hours.
+Rebase weekly with test and performance gates. Adopt upstream minor releases within 2 working days and ship security fixes within 72 hours.
 
 ## Licensing
 

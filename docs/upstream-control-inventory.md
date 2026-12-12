@@ -1,6 +1,6 @@
 # agentgateway v1.8.1 control inventory
 
-Upstream commit `b22a72a0`, stock Linux amd64 executable (`69ed119d...`). Covers the gateway boundary and TatarusGate controls that interface with it. [Source][source] · [Release][release] · [Architecture](spec/architecture.md)
+Upstream commit `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`, stock Linux amd64 executable (SHA-256 `69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191`). Covers the gateway boundary and TatarusGate controls that interface with it. [Source][source] · [Release][release] · [Architecture](spec/architecture.md)
 
 | Class | Meaning |
 | --- | --- |

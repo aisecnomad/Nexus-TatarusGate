@@ -1,6 +1,6 @@
 # Getting Started
 
-> **Pre-Release 1a.** Steps marked **[future]** are not yet packaged. What runs today: `cargo test --workspace --locked`, `(cd controller && go test -race ./...)`, `python3 examples/local_drill.py`, and `tatarusctl` subcommands (`init-key`, `init-journal`, `serve`, `kill`, `watch`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
+> **Pre-Release 1a.** Steps marked **[future]** describe planned charts and commands. Today you can run `cargo test --workspace --locked`, `(cd controller && go test -race ./...)`, `python3 examples/local_drill.py`, and `tatarusctl` subcommands (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
 
 ## Prerequisites
 
@@ -151,7 +151,7 @@ tatarusctl policy build \
   --signer-uri "awskms:///arn:aws:kms:us-east-1:123456789012:key/example" \
   --output bundle.tar.gz
 
-# Apply (requires a second hardware-backed signature for platform-floor changes) [future]
+# Apply once two distinct policy signers have signed the team or platform bundle [future]
 tatarusctl policy apply bundle.tar.gz --namespace my-team
 ```
 
@@ -233,7 +233,7 @@ A route policy does not set data zones. The zone of each input comes from its so
 
 A route policy does not set state isolation either. Each agent and MCP server declares `stateIsolation` in its Registry entry, which two reviewers sign with the entry's grants, and an entry without it is treated as `shared_mutable`.
 
-A route policy cannot turn the fast path off. The fast path screens every inspected message, and a late or absent fast path gives 503. That handling is not built yet: `tatarus-inspection` implements the fast-path detectors and the deep path's outage handling, not the fast-path miss.
+A route policy cannot turn the fast path off. The specification requires screening for every inspected message. On this model route, a late or absent fast path returns 503. That handling is not built yet. `tatarus-inspection` implements fast-path detectors and handles deep-path outages.
 
 ## Step 6: Verify **[future]** (`tatarusctl receipt-verify` and `examples/local_drill.py` work today)
 
@@ -278,10 +278,10 @@ Regulated data: do not pass Step 1 before Release 2 (MNPI barriers and processin
 | `keyManager.provider` | `values.yaml` | `aws-kms`, `azure-keyvault`, `gcp-kms`, `pkcs11` |
 | `auth.issuer` | `values.yaml` | OIDC issuer URL for user authentication |
 | `spec.inspection.routerMode` (proposed) | `RoutePolicy` CRD | `deep_on_risk` (default), `deep_always`, or `fast_only`. Routes with `code_execution` or `financial_transaction` cannot be set to `fast_only` |
-| `spec.inspection.deepPath` (proposed) | `RoutePolicy` CRD | `inline` or `hold` (default on high-impact routes) |
-| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | Unset (503 on miss) or `pass_tainted`. High-impact, external egress, model routes, memory writes, tier 2–3, and MNPI routes get 503 regardless |
-| `spec.delegation.maxHops` (proposed) | `RoutePolicy` CRD | Hop budget for agent callees. Default 2, ceiling 3 |
-| `stateIsolation` | Registry entry | Not a route setting. Signed by two reviewers: `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` (default if absent) |
+| `spec.inspection.deepPath` (proposed) | `RoutePolicy` CRD | `inline` or `hold`. High-impact calls always use `hold`, even on an `inline` route |
+| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | A miss returns 503 by default. With `pass_tainted`, uninspected content passes on a clean tree and sets `untrusted_content` and `sensitive_data`. High-impact actions, external egress, model routes, memory writes, tier 2–3 destinations and MNPI routes always get 503 on a miss |
+| `spec.delegation.maxHops` (proposed) | `RoutePolicy` CRD | Hop budget for agents and agentic tool servers. Default 2, ceiling 3 |
+| `stateIsolation` | Registry entry | Required for each agent and MCP server. Two reviewers sign the selected mode of `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` (default if absent) |
 
 ---
 

@@ -25,17 +25,17 @@ Read from the API on 7 December 2026. Two rulesets.
 
 ### Ruleset `release tags` (28939859), applied 2026-12-07
 
-Targets `refs/tags/v*`. **Deletion, non-fast-forward, and update of existing tags are blocked** — a release tag is immutable once cut. Applied before the first release. Source: `recommended-tag-ruleset.json` beside this file.
+Targets `refs/tags/v*`. This ruleset permits creating new tags. **Deletion, non-fast-forward, and update of existing tags are blocked** — a release tag is immutable once cut. Applied before the first release. Source: `recommended-tag-ruleset.json` beside this file.
 
 ## The recommended files
 
-`recommended-ruleset.json` is the source for the `main` rules (the applied ruleset adds CodeQL, code-quality, and Copilot rules). `Verified CI` is the aggregate job of `.github/workflows/verified-ci.yml` — no path filter, runs on every PR and push to `main`, pinned to the GitHub Actions app (`integration_id` 15368).
+`recommended-ruleset.json` is the source for the `main` rules (the applied ruleset adds CodeQL, code-quality, and Copilot rules). `Verified CI` is the aggregate job of `.github/workflows/verified-ci.yml` — no path filter, runs on every PR, merge group and push to `main`, pinned to the GitHub Actions app (`integration_id` 15368).
 
 `tools/ci/tests/test_governance.py` keeps this file honest:
 
-- Each lane job runs when `inventory` reports its lane; repository-wide jobs always run
+- `inventory` selects conditional lanes, including `fork` via `fork_mode`. The `middleware` job runs after a successful inventory regardless of lane markers.
 - Gates are pinned as they run (job headers and steps); action SHAs are excluded so Dependabot bumps are not gate changes
-- No job may carry `continue-on-error`; every step uses `shell: bash`
+- No job or step may carry `continue-on-error`. Every `run` step uses `shell: bash`.
 - Only `deny` and `msrv` change `RUSTFLAGS`; no `.cargo/config.toml` tracked
 - Every `pip install` is hash-locked and binary-only, or offline
 - No lock file is sourced
@@ -49,7 +49,7 @@ Targets `refs/tags/v*`. **Deletion, non-fast-forward, and update of existing tag
 Separate owner actions. This repository does not perform them.
 
 - **Secret scanning and push protection:** on. Push protection stops a secret before it is pushed.
-- **Private vulnerability reporting:** on.
+- **Private vulnerability reporting** is recorded as enabled in the coordination ledger. Confirm it in the repository’s Security settings.
 - **CodeQL default setup:** on, covering five languages (`actions`, `go`, `javascript-typescript`, `python`, `rust`). No `.github/workflows/codeql.yml` — advanced setup conflicts with default setup.
 - **Tag immutability:** `recommended-tag-ruleset.json` applied as ruleset `release tags`. A `v*` tag cannot be moved, force-pushed, or deleted. The SLSA provenance workflow binds an attestation to the tag and refuses a tag on a commit `main` does not contain. It cannot stop a tag that is moved after the attestation was made, and only this ruleset can.
 - **Agent sessions:** act as the owner's GitHub login. No ruleset can tell a session's tag from the maintainer's, so creating a `v*` tag is not restricted here; a separate publication identity is what would separate them (see `SECURITY.md`).

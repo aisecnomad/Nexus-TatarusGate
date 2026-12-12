@@ -1,8 +1,10 @@
 # Phase 1 — Identity and Evidence
 
-Workload identity, pod-bound delegation tokens, IdP termination signals, durable dispatch evidence, fenced state stores (`RMP-027` through `RMP-047`).
-
-> All Phase 1 libraries are merged on `main`. Operational exit gates (live 3-AZ, IdP, reference-rig measurements) remain open.
+The ledger records the Phase 1 library work merged by `main@202b2b2`
+(7 December 2026), including identity, delegation, durable receipts and
+fenced storage. The diagram shows the target deployment. Subsequent work
+includes [the Token Service binary](../crates/tatarus-tokend/). Live
+three-zone and IdP drills and the reference-rig measurements remain open.
 
 ---
 
