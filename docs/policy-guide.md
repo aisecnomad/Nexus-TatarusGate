@@ -1,10 +1,8 @@
 # Policy Guide
 
-How to write, verify, and deploy authorization policies in TatarusGate.
+Every tool call, model route, and delegation request is evaluated against [Cedar](https://www.cedarpolicy.com/) policy before it proceeds.
 
-TatarusGate uses [Cedar](https://www.cedarpolicy.com/) as its policy language. Every tool call, model route, and delegation request is evaluated against Cedar policy before it proceeds. This guide covers the policy architecture, practical examples, and the deployment lifecycle.
-
-> **Prerequisite reading:** [Architecture](architecture.md) for the eight-gate lifecycle and the Engine's role in it.
+> **Prerequisite:** [Architecture](architecture.md) for the eight-gate lifecycle.
 
 ---
 
@@ -29,15 +27,15 @@ Authorization in TatarusGate has two layers and one external advisor.
 └──────────────────────────────────────────────┘
 ```
 
-**Platform floor.** Forbid rules only. Requires two signers to publish. Team policy cannot relax it. It encodes the invariants that protect the entire deployment: authentication, delegation verification, default deny, pin checks, revocation, and receipt writing.
+**Platform floor.** Forbid rules only. Two signers to publish. Team policy cannot relax it.
 
-**Team policy.** Permit and forbid rules scoped to a team's namespace. This is where most day-to-day authorization decisions live — which agents can call which tools, under what conditions, with what approvals. A team can raise a route's inspection mode; only the platform signers can lower it.
+**Team policy.** Permit and forbid rules scoped to a namespace. A team can raise inspection mode; only platform signers can lower it.
 
-**External policy advisor (OPA/Rego).** An optional sidecar for complex queries — relationship lookups, legacy policy migration, or checks that benefit from Rego's data model. It can **only restrict**: deny or hold a request. It can never permit. If the advisor is down, routes that consult it return 503; unaffected routes continue.
+**External policy advisor (OPA/Rego).** Optional. Can **only restrict** — deny or hold. If down, consulted routes return 503; others continue.
 
-### How Rules Reach the Engine
+### How rules reach the Engine
 
-You can author policy in Cedar directly, or write rules in JSON/YAML that compile to Cedar. Either way, the Engine evaluates Cedar. The compilation step is a convenience, not a translation layer — the Cedar that runs is what gets verified.
+Author in Cedar directly, or write JSON/YAML that compiles to Cedar. The Engine evaluates Cedar — compilation is convenience, not translation.
 
 ---
 
@@ -50,12 +48,12 @@ Cedar has two policy effects (`permit` and `forbid`) with a **default-deny** eva
 | `permit` | Allow the request if no `forbid` matches |
 | `forbid` | Deny the request — overrides any `permit` |
 
-**Default deny & evaluation rule:** if no `permit` matches, the request is denied. A request is allowed only if at least one `permit` matches and **zero** `forbid` policies match.
+**Default deny:** if no `permit` matches, the request is denied. Allowed only when at least one `permit` matches and **zero** `forbid` policies match.
 
-**Errors.** Stock Cedar *skips* a policy whose condition raises an error, such as reading an attribute that is absent. For a `permit` that is safe: the permit does not apply. For a `forbid` it is not: the rule silently stops forbidding and the request can be allowed. TatarusGate closes this in two independent ways, and a policy author is responsible for the second:
+**Errors.** Stock Cedar *skips* a policy whose condition raises an error. For a `permit`, safe. For a `forbid`, dangerous — the rule silently stops forbidding. TatarusGate closes this two ways:
 
-1. **The Engine treats any error as a deny.** Any failure to build the request, load an entity or evaluate a policy ends in a deny with the reason `policy_error`, in every enforcement mode. The Engine does not rely on Cedar's own handling of a missing value.
-2. **Every `forbid` guards every optional attribute it reads**, so that it never raises the error in the first place. A bundle with an unguarded `forbid` fails strict validation against the schema: lint reports it before signing, and an Engine refuses to load it.
+1. **The Engine treats any error as a deny** — reason `policy_error`, every enforcement mode.
+2. **Every `forbid` guards every optional attribute it reads.** An unguarded `forbid` fails validation at lint and is refused at load.
 
 ### Writing a forbid that cannot be skipped
 
@@ -106,12 +104,12 @@ forbid (
 unless { context.approved_rules.contains("payments::refunds-need-approval") };
 ```
 
-- The `unless` clause names the rule's own qualified ID, `<namespace>::<name>`. The loader refuses an approval rule without that clause, and refuses any other read of `approved_rules`.
-- The annotations say who is asked. `@approvers` is `"self"`, the user the tree acts for, or `"group:<name>"`. A rule that names a group names its rota with `@rota`. `@approver_count("2")` asks for two different approvers, which needs a group. `@code_mode` is `"compare"` or `"entry"`. A rule can ask for entry mode and cannot lower it: a financial transaction, a destructive call and a call that needs two approvers are approved in entry mode whatever the rule states.
-- Approval is given per rule. One rule's approval never lifts another, and a request needs every hold that applies to it, from the floor, team policy and the advisor.
-- Approval facts enter the context only from an assertion the Engine has verified. A team policy cannot set them.
-- Before it opens an approval, the Engine evaluates the request again as if every hold were satisfied. If the answer would still be a deny, it denies at once, so nobody is asked in vain.
-- The reading of the annotation is TatarusGate's own. Every bundle names its `annotationSemantics` version, and an Engine refuses a bundle whose version it does not implement.
+- `unless` names the rule's own qualified ID (`<namespace>::<name>`). The loader rejects a missing clause or any other read of `approved_rules`.
+- `@approvers` accepts `"self"` or `"group:<name>"`. Groups name a `@rota`. `@approver_count("2")` requires a group and two distinct people. `@code_mode` accepts `"compare"` or `"entry"`. Financial, destructive and two-approver calls require entry mode.
+- The request needs every hold from the floor, team policy and advisor. Each approval satisfies only its own rule.
+- Approval facts enter context only from a verified assertion. Team policy cannot set them.
+- Each bundle declares its `annotationSemantics` version. The Engine rejects unsupported versions.
+- Before opening an approval, the Engine re-evaluates as if all holds were satisfied. If the answer is still deny, it denies immediately.
 
 ### The TatarusGate Policy Model
 
@@ -123,9 +121,9 @@ Cedar's `principal`, `action`, `resource` triple maps to TatarusGate as follows:
 | **Action** | The protocol method: `Tatarus::Action::"tools/call"` or `Tatarus::Action::"tools/list"`. The schema declares these two. Model routes, delegation and memory operations are not in it yet |
 | **Resource** | `Tatarus::Tool`, named `<backend>/<tool>`: the tool as the Registry records it |
 
-A call from one namespace to a tool that another namespace owns needs both teams. The caller's team decides what its agents may do, and the owner's team decides who may use its tools.
+Cross-namespace calls need both teams: caller's team decides what its agents may do, owner's team decides who may use its tools.
 
-The schema fixes the attributes a policy may read. All of them are required, except the members of `input` and `arg_zones`:
+All schema attributes are required except `input` and `arg_zones` members:
 
 ```
 principal.namespace             // String, from the SPIFFE ID: decides which team's policy applies
@@ -158,7 +156,7 @@ context.key_custody             // String: hardware | evaluation
 context.approved_rules          // Set<String>: rules with a verified approval; read only in an approval clause
 ```
 
-The base schema declares `input` and `arg_zones` as empty records, so under it no policy can read an argument. A deployment's schema declares the arguments of its approved tools. The examples on this page assume these two declarations:
+The base schema declares `input` and `arg_zones` as empty records. A deployment's schema adds its tools' arguments. Examples on this page assume:
 
 ```
 input: { amount_usd?: decimal, query?: String },
@@ -169,7 +167,7 @@ arg_zones: { amount_usd?: Long, query?: Long },
 
 ## The Platform Floor
 
-The platform floor is the set of `forbid` rules that every deployment ships. They encode invariants that cannot be turned off, have no audit mode, and require two signers to change.
+Forbid-only rules that ship with every deployment. No audit mode. Two signers to change.
 
 ### What the Floor Enforces
 
@@ -184,23 +182,15 @@ The platform floor is the set of `forbid` rules that every deployment ships. The
 | Receipt WAL for high-impact | Forbid dispatching a high-impact action before its intent is durable in the Receipt WAL |
 | Errors deny | Forbid any request whose policy evaluation raised an error |
 
-**These rules have no audit mode.** They enforce from the first request. They are the foundation on which everything else stands.
+### Signing the floor
 
-### Signing the Floor
-
-The platform floor is a signed policy bundle. Publishing it requires:
-
-1. Two signers from the platform security team (hardware token signatures)
-2. Publish-time proofs from the SMT solver (see [Publish-Time Proofs](#publish-time-proofs))
-3. Verification by the controller before distribution
-
-A bundle with one signature, an expired signature, or a failed proof is rejected. There is no override.
+Publishing requires two hardware-token signatures, publish-time proofs, and controller verification. One missing signature, expired signature, or failed proof → rejected. No override.
 
 ---
 
 ## Action Classes
 
-Every tool in the Registry carries an **action class** that determines policy treatment. The class is set by the security reviewers who sign the grant — never by the tool's own metadata.
+Every tool carries an **action class** set by the reviewers who sign the grant — never by the tool's own metadata.
 
 | Action Class | Examples | Default Policy Treatment |
 |-------------|----------|------------------------|
@@ -211,9 +201,7 @@ Every tool in the Registry carries an **action class** that determines policy tr
 
 ### High-Impact Actions
 
-An action is **high-impact** when its Registry action class is one of `code_execution`, `financial_transaction`, `production_filesystem`, `production_database`, or `external_sink`. Reviewers assign the class when they sign the grant. A tool with no class is treated as the most dangerous one, and a tool in more than one class carries the safeguards of each. `internal_record`, ordinary writes to internal business records, is not high-impact.
-
-What each class always applies, and when it needs approval:
+An action is **high-impact** when its class is `code_execution`, `financial_transaction`, `production_filesystem`, `production_database`, or `external_sink`. No class = most dangerous. Multiple classes = safeguards of each. `internal_record` is not high-impact.
 
 | Action class | Always applied | Needs approval when |
 |---|---|---|
@@ -223,13 +211,13 @@ What each class always applies, and when it needs approval:
 | `production_database` | Read-only database roles for reads, parsed statements with row limits and timeouts, preview digest checked at dispatch; schema changes are denied | The call writes (entry mode for destructive calls) |
 | `external_sink` | No extra rule beyond egress origin pinning | The tree holds Zone 3 content and sensitive data |
 
-A high-impact call has a durable dispatch intent in the Receipt WAL before it is sent. Approval is the condition in the table, not an extra requirement on every call in the class. Where a backend cannot enforce `expected-preview-digest`, the approval signing page discloses that gap before the approver signs.
+A high-impact call has a durable dispatch intent in the Receipt WAL before it is sent. The table lists the approval conditions. The signing page discloses when the backend cannot enforce `expected-preview-digest` at commit.
 
 ---
 
 ## Policy Examples
 
-Each example is one bundle. Its first comment line names the team whose namespace it is loaded under, and the loader qualifies every `@id` with that namespace.
+Each example is one bundle. The comment names the namespace; the loader qualifies `@id` with it.
 
 ### Allow a Specific Agent to Call a Read-Only Tool
 
@@ -245,7 +233,7 @@ permit (
 when { resource.effect == "read_only" };
 ```
 
-The effect is the one the Registry records, and a tool with no recorded effect is read as destructive. The loader refuses a team permit that constrains neither principal, action nor resource and has no condition, or only conditions that fold to the constant `true`. It does not see through a tautology such as `context.boundary || !context.boundary`: the check catches a condition that was forgotten, and it is not a boundary.
+An effect missing from the Registry counts as destructive. If the principal, action and resource together cover every request, the loader checks for a missing condition and catches some unconditional permits. It can miss a tautology such as `context.hops_left >= 0`. Review the condition and test a request that must be denied.
 
 ### Require Approval for Every Financial Tool Call
 
@@ -265,11 +253,11 @@ when { resource.classes.contains("financial_transaction") }
 unless { context.approved_rules.contains("finance::financial-needs-approval") };
 ```
 
-A tool that the Registry gives no class is in every high-impact class, so this rule holds it too.
+A tool with no class is in every high-impact class, so this rule holds it too.
 
 ### Deny an External Sink When the Tree Carries Sensitive Data
 
-From Phase 3a the platform floor holds an external-sink call for approval when the tree holds Zone 3 content **and** sensitive data (requirement POL-102). Until then nothing holds such a call unless your team writes a rule, such as the Zone 3 hold below. A team may also deny outright on sensitive data alone:
+From Phase 3a the floor holds external-sink calls when the tree holds Zone 3 content **and** sensitive data. Until then, write your own rule:
 
 ```cedar
 // Team bundle, namespace support.
@@ -314,7 +302,7 @@ when {
 unless { context.approved_rules.contains("finance::large-amount-two-approvers") };
 ```
 
-A per-call threshold in policy is always paired with a cumulative limit. The running total is not an attribute a policy reads. For a high-impact class the Token Service keeps it and reserves it in the same transaction as the mint, so a lost cache cannot reset it. Note that `amount_usd` above illustrates a USD-denominated tool schema: a non-USD deployment must declare its own currency-specific attribute (e.g., `amount_eur`) or pair a numeric amount with an explicit ISO 4217 `currency` attribute, otherwise `context.input has amount_usd` evaluates false and triggers the fail-closed `else true` hold.
+Per-call thresholds are always paired with cumulative limits. The Token Service reserves the running total in the same transaction as the mint — a lost cache cannot reset it. `amount_usd` assumes a USD-denominated schema; non-USD deployments must declare their own currency attribute or pair a numeric amount with an ISO 4217 `currency` field.
 
 ### Require Approval When Zone 3 Content Reaches an External Sink
 
@@ -339,7 +327,7 @@ unless { context.approved_rules.contains("support::zone3-to-external-sink-needs-
 
 ### Stop Partner and Untrusted Agents From Delegating
 
-The hop budget itself is not a policy: it defaults to **2** (platform ceiling **3**), travels in the delegation token as `hops_left`, and drops by one at every delegation to an agent or an agentic tool server (`agentic: true`; non-agentic tools do not spend a hop, and a tool server with missing `agentic` metadata defaults to `agentic: true`). A team can narrow who may delegate at all:
+The hop budget defaults to **2** (ceiling **3**), travels as `hops_left`, and drops by one at every delegation to an agent or an agentic tool server (`agentic: true`; non-agentic tools do not spend a hop; missing `agentic` defaults to `true`). A team can narrow who may delegate:
 
 ```cedar
 // Team bundle, namespace partners.
@@ -362,9 +350,9 @@ An agent with no recorded tier is read as untrusted, which is tier 3.
 
 ## Typed Values and Argument Rules
 
-Policy compares values, so their types must be exact. Gate 4 validates the arguments against the pinned schema, using JSON Schema 2020-12. It then converts money and other fractional numbers to Cedar decimals with four places, or to integer minor units. An amount is never compared without its currency: either the attribute fixes it, as `amount_usd` does, or the rule must also test an ISO 4217 code. A value that cannot be converted is an error, and an error is a deny.
+Gate 4 validates arguments against the pinned JSON Schema 2020-12, then converts money to Cedar decimals (four places) or integer minor units. An amount is never compared without its currency. Unconvertible values are errors; errors are denies.
 
-A policy reads two facts about each argument:
+Two facts per argument:
 
 - **Value**: `context.input.<name>`, typed as the schema declares it
 - **Zone**: `context.arg_zones.<name>`, the data zone the value came from, as the number 1, 2 or 3. An argument that arrives with no recorded zone reads as 3, the zone of content whose origin is not known. A zone that is not 1, 2 or 3, or a zone for an argument the call does not carry, is a deny with the reason `policy_error`.
@@ -406,13 +394,13 @@ when { context.record_in_task_scope };
 
 ### Short and Low-Entropy Values
 
-A value that is short or low-entropy (a boolean, a small integer, a single word) **never inherits trust** from appearing somewhere in a trusted context. This prevents an attacker from getting a Zone 3 value accepted as trusted merely because the same value exists in a Zone 1 source.
+Short or low-entropy values (boolean, small integer, single word) **never inherit trust** from appearing in a trusted context.
 
 ---
 
 ## Publish-Time Proofs
 
-Every policy bundle runs **publish-time proofs** built on the Engine's own evaluation code (`tatarus-pap` over `tatarus-policy::evaluate`; full SMT solver verification is planned per [Deviation D13](kernel/deviations.md)).
+Every bundle runs **publish-time proofs** via `tatarus-pap` over `tatarus-policy::evaluate` (full SMT solver: planned per [D13](kernel/deviations.md)).
 
 ### What Proofs Verify
 
@@ -422,27 +410,23 @@ Every policy bundle runs **publish-time proofs** built on the Engine's own evalu
 | **No unscoped permits or malformed holds** | Every team `permit` constrains principal, action, resource, or condition; every `@effect("require_approval")` `forbid` carries its own `unless { context.approved_rules.contains("<ns>::<id>") }` guard; every optional attribute read in a `forbid` is fail-closed guarded |
 | **Default-deny & advisor restrict-only** | With zero matching `permit` rules the decision is deny, and no external advisor or simulated-approval re-check can turn a deny into a permit |
 
-Note that a `permit` and a `forbid` matching the same request is **valid Cedar** — `forbid` intentionally overrides `permit` (that is how the platform floor and `@effect("require_approval")` holds work).
+A `permit` and `forbid` matching the same request is valid Cedar — `forbid` overrides `permit` by design.
 
-Proofs are computed at bundle compilation time in CI. A bundle with a failed proof cannot be signed and cannot be deployed. This catches policy defects before they reach production, not after.
+Proofs run at bundle compilation in CI. A failed proof blocks signing and deployment.
 
 ### How It Works
 
-Today, `tatarus-pap` executes deterministic publish-time proofs directly against `tatarus-policy::evaluate` (including synthetic boundary cases, missing optional attributes, and simulated-approval re-evaluation). In the full target SMT pipeline, a solver encodes the Cedar policy as constraints and searches for a counterexample — a request that would violate one of the properties. If a counterexample is found, the proof fails and the offending rules are reported.
+`tatarus-pap` runs deterministic proofs against `tatarus-policy::evaluate` (boundary cases, missing attributes, simulated approvals). The target SMT pipeline encodes Cedar as constraints and searches for counterexamples.
 
 ---
 
 ## The External Policy Advisor (OPA)
 
-For teams migrating from OPA/Rego or needing complex data-driven queries, TatarusGate supports an external policy advisor.
+### Integration model
 
-### Integration Model
-
-- The advisor runs as a sidecar or remote service
-- It evaluates **after** Cedar policy, only on routes configured to consult it
-- It can return `deny` or `hold` — never `permit`
-- **Deadlines:** 5 ms for a local sidecar, up to 50 ms for a remote advisor
-- If the advisor misses its deadline or is down, the route returns 503; other routes are unaffected
+- Sidecar or remote service, evaluated **after** Cedar
+- `deny` refuses the request and `require_approval` adds holds. `allow` indicates no objection and cannot grant permission or lift a hold.
+- Deadlines are 5 ms local and up to 50 ms remote. A missed deadline returns 503 on routes that consult the advisor.
 
 ### When to Use It
 
@@ -454,7 +438,7 @@ For teams migrating from OPA/Rego or needing complex data-driven queries, Tataru
 
 ### The Relationship Store
 
-TatarusGate integrates [OpenFGA](https://openfga.dev/) as its relationship store for ownership and team membership checks. Cedar itself cannot call out to external services: the **Engine** evaluates the OpenFGA check (50 ms deadline; cached answers used for read-only tools for up to 5 seconds) in conjunction with the delegation's task scope and passes the boolean result to Cedar as `context.record_in_task_scope`.
+[OpenFGA](https://openfga.dev/) handles ownership and team membership checks. The Engine checks the result against the delegation's task scope and passes `context.record_in_task_scope` to Cedar. On an outage or a missed 50 ms deadline, only read-only tools can use a cached result up to 5 s old.
 
 ---
 
@@ -466,22 +450,22 @@ TatarusGate integrates [OpenFGA](https://openfga.dev/) as its relationship store
 Author ──► Review ──► Compile ──► Prove ──► Sign ──► Shadow ──► Canary ──► Enforce
 ```
 
-1. **Author.** Write Cedar rules or JSON/YAML that compiles to Cedar.
-2. **Review.** Two-person review for any change that widens access. A single reviewer suffices for changes that only restrict.
-3. **Compile.** The CI pipeline compiles JSON/YAML to Cedar and validates syntax.
-4. **Prove.** The publish-time proof suite verifies the properties above. A failed proof blocks the pipeline.
-5. **Sign.** Two signers for the platform floor. One signer for team policy that only restricts; two signers for team policy that permits.
-6. **Shadow.** The new bundle evaluates alongside the live bundle. Disagreements are logged but the live bundle decides.
-7. **Canary.** The new bundle decides on 5% of traffic for 30 minutes.
-8. **Enforce.** The new bundle becomes live. Automatic rollback if the availability budget burns.
+1. **Author** — Cedar directly, or JSON/YAML that compiles to Cedar
+2. **Review** — two-person for widening access; one for restrict-only
+3. **Compile** — CI validates syntax and compiles JSON/YAML
+4. **Prove** — publish-time proofs verify properties; failure blocks the pipeline
+5. **Sign** — both platform and standalone team bundles require two distinct policy signers, even for restrictive changes
+6. **Shadow** — the live bundle decides while the candidate runs alongside it and differences are logged
+7. **Canary** — the candidate decides on canary nodes. Roll back automatically if denial or `policy_error` rates rise beyond configured thresholds
+8. **Enforce** — publish to the fleet after the canary passes
 
 ### Signed Bundles
 
-Policy bundles are signed artifacts. The controller verifies the signature and the signer's identity against pinned roots before distributing a bundle to enforcement points. A bundle with an invalid or missing signature is rejected. **Rollback to an older bundle version is refused** — this prevents an attacker who compromises the administration path from reverting to a weaker policy.
+Before distribution the controller verifies each signature and signer against pinned roots. Invalid or missing signatures cause rejection. **Older versions are refused.** A rollback re-signs the last good policy under a higher version.
 
-### Staged Enforcement
+### Staged enforcement
 
-New **tunable controls** (inspection verdicts, taint rules, team policy, AgentBOM verification) ship off, run in audit mode for two weeks, then enforce. The **foundations** (authentication, token checks, default deny, pins, revocation, receipts, Receipt WAL) have no audit mode and enforce from the first request.
+Tunable controls ship off → audit mode (two weeks) → enforce. Foundations (authentication, tokens, default deny, pins, revocation, receipts, WAL) enforce from the first request.
 
 ---
 
@@ -489,7 +473,7 @@ New **tunable controls** (inspection verdicts, taint rules, team policy, AgentBO
 
 ### How Components Are Registered
 
-Every agent, tool, model, and MCP server has a Registry entry. The entry is created from an [AgentBOM](architecture.md) — a CycloneDX 1.7 JSON document inside a signed DSSE envelope.
+Every agent, tool, model, and MCP server has a Registry entry created from an [AgentBOM](architecture.md) — CycloneDX 1.7 JSON in a signed DSSE envelope.
 
 ### AgentBOM Fields
 
@@ -503,18 +487,18 @@ Every agent, tool, model, and MCP server has a Registry entry. The entry is crea
 | Max delegation hops | Request | Hop budget (default 2, never above platform ceiling of 3) |
 | Max spend per trace | Request | Budget with explicit ISO 4217 currency (never above owning team's budget) |
 
-**An AgentBOM states facts and makes requests. It grants nothing.** The grant comes from two security reviewers who sign the Registry entry. The effective setting is the **more restrictive** of what was requested and what was granted.
+**An AgentBOM states facts and makes requests. It grants nothing.** Two security reviewers sign the grant. Effective setting = the more restrictive of requested and granted.
 
-### Grant Properties
+### Grant properties
 
-- Grants are signed by two security reviewers
-- Grant version numbers **only rise** — the Engine refuses a grant older than what it holds
-- A value with no valid signature is treated as the most dangerous option
-- Grants cover: action class, effect, taint labels, data zone, trust tier, autonomy level, processing domain, state isolation, egress, and sandbox profile
+- Two reviewer signatures required
+- Version numbers only rise — Engine refuses older grants
+- No valid signature = most dangerous reading
+- Covers: action class, effect, taint labels, data zone, trust tier, autonomy level, processing domain, state isolation, egress, sandbox profile
 
 ### State Isolation Modes
 
-Each workload Registry grant declares its `stateIsolation` mode (defaulting to the most conservative unattested reading, `shared_mutable`, when undeclared):
+Each agent and MCP server must declare `stateIsolation` in its Registry entry. A missing declaration counts as `shared_mutable`.
 
 | Mode | Isolation Boundary | Operative Security Rule |
 |------|--------------------|-------------------------|
@@ -534,7 +518,7 @@ Each workload Registry grant declares its `stateIsolation` mode (defaulting to t
 | **2** | Partner | A hosted third-party server is tier 2 or 3. What it returns is Zone 3 and its trees start tainted. A fast-path miss on a call to this tier is 503. A scanner finding holds the action for approval |
 | **3** | Untrusted | Same Zone 3, taint, fast-path, and scanner treatment as tier 2. Review expiry quarantines tier 3 immediately |
 
-Tiers 2 and 3 are the default for the `remote_saas_mcp` admission track (hosted third-party MCP servers). A team can raise a route's inspection mode; only platform signers can lower it.
+Tiers 2–3 are the default for `remote_saas_mcp` (hosted third-party MCP servers). Teams can raise inspection mode; only platform signers can lower it.
 
 ---
 
@@ -548,13 +532,10 @@ Tiers 2 and 3 are the default for the `remote_saas_mcp` admission track (hosted 
 | **L4** | May request destructive actions | Destructive actions always require approval |
 | **L5** | May request destructive actions | Destructive actions always require approval |
 
-The autonomy level is requested in the AgentBOM and granted (or narrowed) by security reviewers. It determines what classes of tool actions an agent is allowed to even request — policy then further constrains within that envelope.
+Requested in the AgentBOM, granted or narrowed by reviewers. Determines what an agent may request; policy further constrains within that envelope.
 
 ---
 
-## Further Reading
+## Further reading
 
-- [Architecture](architecture.md) — the system design and eight-gate lifecycle
-- [Security Model](security-model.md) — threat model and trust boundaries
-- [Deployment Guide](deployment.md) — how policy bundles are distributed across topologies
-- [Compliance](compliance.md) — how policy decisions map to framework controls
+[Architecture](architecture.md) · [Security Model](security-model.md) · [Deployment](deployment.md) · [Compliance](compliance.md)

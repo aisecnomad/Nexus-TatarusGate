@@ -1,11 +1,6 @@
 # Decision conformance
 
-This directory is the language-neutral contract for the decisions Nexus TatarusGate
-must make the same way in every enforcement point. It is Phase 0 evidence: executable
-vectors, not a gateway, not a Cedar implementation, and not a claim that a control
-is supported in a deployment.
-
-The rules are the ones the architecture pins down outside the model.
+Language-neutral contract for the decisions every enforcement point must make the same way. Executable vectors — not a gateway, not a Cedar implementation, not a claim that a control is deployed.
 
 - An exchange narrows. One audience, at most 60 seconds, key binding, hop budget by
   what the callee is, no tenant claim, no caller-chosen actor.
@@ -68,13 +63,6 @@ and decodes its signed `jti`, `txn` and `sub` with the kernel's identifier types
 The reference corpus uses a canonical lowercase UUID for `jti` and a `del-`
 prefix followed by a canonical lowercase UUID for `txn`.
 
-The conformance package follows the repository's MIT licence.
+MIT licence. Scenario IDs belong to this kernel, not to the missing specification Control matrix.
 
-The architecture's Control matrix and Configuration reference were not in the
-document package this work was built from. The scenario ids here belong to this
-kernel. They are not release-gate ids from a missing sheet.
-
-What this does not do: mutual TLS, SPIRE, a Cedar SMT proof, WebAuthn ceremonies,
-the proxy, sandboxes, a full RFC 8785 implementation (fractions are rejected;
-money is integer minor units before it is digested), or a measured latency
-target. Those stay open until the workstream that owns them publishes evidence.
+Not covered: mutual TLS, SPIRE, Cedar SMT proofs, WebAuthn ceremonies, the proxy, sandboxes, full RFC 8785 (fractions rejected; money is integer minor units), or measured latency. Each stays open until its owning workstream publishes evidence.

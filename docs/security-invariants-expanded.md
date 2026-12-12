@@ -1,9 +1,6 @@
-# Security Invariants — Expanded with Test Vectors and Formal Properties
+# Security invariants — test vectors and formal properties
 
-**Status:** Expanded draft  
-**Related:** PR #10  
-
-This document expands the ten core invariants with concrete test vectors (or property statements) that must pass in Verified CI before a control can be claimed as supported.
+Draft for review. Expands the ten core [invariants](security-invariants.md) with concrete test vectors that must pass in Verified CI before a control can be claimed as supported.
 
 ## INV-01: Rules decide, models only advise
 
@@ -94,6 +91,6 @@ A data zone is a provenance trust label on content, set from its source when the
 - Vector 10.2: The tree carries Zone 3 taint (`untrusted_content` is set, `sensitive_data` is clear). A call to an external sink such as a partner webhook is denied by a platform floor rule of this shape (`forbid` when the tree has `untrusted_content` and the resource is an external sink). The scenario installs that rule as a fixture, so the vector shows that Cedar denies when such a rule is installed, not that a deployment's floor contains it. The floor that ships with Release 1a (`crates/tatarus-policy/floor/release-1a.cedar`) holds the narrower exfiltration rule below for approval rather than denying this case; `crates/tatarus-policy/tests/shipped_floor.rs` exercises it. The specification's exfiltration rule is the narrower one (Zone 3 content and sensitive data together, with human approval), and this vector does not exercise it. Executable test: scenario `s5_floor_blocks_untrusted_taint_to_external_sink`, run by `phase2_cedar_scenarios_execute_and_pass_in_ci` in `crates/tatarus-dataplane-diff/tests/phase2_exit_gates.rs`.
 - Vector 10.3: Spotlighting marks Zone 3 content before the model sees it, strips forged markers, and never rewrites Zone 1 content. Executable tests: the `spotlight` unit tests in `crates/tatarus-inspection/src/spotlight.rs` and `spotlighting_strips_deeply_nested_and_cross_syntax_marker_forgeries` in `crates/tatarus-inspection/tests/adversarial_security.rs`.
 
-## CI Requirements
+## CI requirements
 
-Every vector above must have an executable test (or differential replay) that runs in Verified CI. A control may not be marked “supported” until its vectors pass on the current head and are reproduced by an independent lane.
+Every vector must have an executable test or differential replay in Verified CI. A control is not “supported” until its vectors pass on the current head and are reproduced by an independent lane.

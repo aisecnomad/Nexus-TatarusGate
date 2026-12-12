@@ -1,7 +1,6 @@
-# CI Gate Hardening and Measured Latency Requirements
+# CI gates
 
-**Status:** Active target specification — see the **Current Status** column below and [`tools/ci/README.md`](../tools/ci/README.md) for which gates currently block merges in `Verified CI`.
-**Related:** Security invariants (`docs/security-invariants.md`), [Kernel Status](kernel/status.md)
+The **Current Status** column distinguishes blocking checks from targets. See [Verified CI](../.github/workflows/verified-ci.yml) for the jobs required by the aggregate check and [the CI guide](../tools/ci/README.md) for how to change a lane. Related: [security invariants](security-invariants.md), [kernel status](kernel/status.md).
 
 ## Additional CI Gates
 
@@ -17,7 +16,7 @@
 
 ## Measured Latency Requirements
 
-These budgets are release gates once the dedicated 8-vCPU reference rig is available:
+Release gates once the 8-vCPU reference rig is available:
 
 | Measurement | Specification target |
 | --- | --- |

@@ -1,6 +1,8 @@
 # Compliance Posture
 
-TatarusGate is a control and a source of evidence. It is not a certificate, and it holds none. This document states what is claimed, who is responsible for what, which frameworks the evidence serves, and what an auditor can ask for.
+Agents can delegate work and change state before a human reviews their output. To assess whether a written policy governs those actions, trace a request to the decision, the enforcement point and the recorded result.
+
+TatarusGate can supply controls and evidence for that assessment. It holds no compliance certification. This document states what is claimed, who is responsible for what, which frameworks the evidence serves, and what an auditor can ask for.
 
 ## What Is Claimed and What Is Not
 

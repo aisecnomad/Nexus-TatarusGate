@@ -1,27 +1,27 @@
 # Roadmap
 
-Three releases over seven phases. The order follows one rule: **the means to deploy, observe, and kill exist before anything enforces.**
+Three releases span seven phases. Provide deployment, monitoring and a way to stop traffic before enabling tunable controls.
 
-Every new tunable control ships off, runs in audit mode for two weeks, then enforces — with automatic rollback if availability budgets burn. The foundations have no audit mode: authentication, token checks, default deny, pins, revocation, receipts, and the Receipt WAL enforce from the first request.
+Start new tunable controls disabled, run them in audit mode for two weeks and then enforce them. Roll back automatically if availability budgets burn. The foundations have no audit mode. Authentication, token checks, default deny, pins, revocation, receipts and the Receipt WAL apply from the first request.
 
-> Capability numbers follow the specification's [Product capabilities](spec/architecture.md#product-capabilities) table. The README's [Core Capabilities](../README.md#core-capabilities) table groups the same scope differently and numbers its rows on its own.
+> Capability numbers follow the specification’s [product capabilities](spec/architecture.md#product-capabilities). The README groups capabilities separately.
 
 ---
 
-## Current Status (`main@202b2b2`)
+## Current status
 
-> **These figures are not progress toward a release.** They count libraries merged, and a merged library is not a control. Per [ADR 0027](adr/0027-release-1a-is-one-qualified-path.md), progress toward Release 1a is the number of claims in the [release contract](release-contract.md) that have been shown on the deployed path. That number is 0 of 10. The phases below remain the build order.
+> Release 1a requires evidence on the [deployed path](release-contract.md). The contract records **0 of 10** claims shown on that path ([ADR 0027](adr/0027-release-1a-is-one-qualified-path.md)). The [component map](traceability/coverage.md) sets an upper bound on coverage. The [test evidence](traceability/evidence.md) lists each claim and its limits.
 
-> Per Coordination Merge Ledger Rule 5, **code/library delivery** on `main` is tracked separately from **operational exit gates** (live 8-vCPU/3-AZ rigs, clusters, and independent reviews). See [`docs/traceability/coverage.md`](traceability/coverage.md) (`58.8%` component-level upper bound across 3,889 requirements) and [`docs/traceability/evidence.md`](traceability/evidence.md) (`342` requirements with test-backed entries).
+The library figures below are a historical snapshot at `202b2b2`. **These figures are not progress toward a release.** They count merged libraries. Each control still needs evidence on the deployed path.
 
-| Phase | Code / Library Status on `main` | Operational Exit Gate | Detailed Ledger |
-|-------|---------------------------------|-----------------------|-----------------|
-| **Phase 0** | ~85% built (thin fork + V21 `MPL-2.0` replacement, CI gates, revocation service & local/kind drills, spool, fixtures, token conformance) | Open (8-vCPU rig, 30-day drill, upstream hooks, HSM ceremony, re-estimation) | [Phase 0](phase-0.md) |
-| **Phase 1** | **100% of libraries merged (`17/17`)** (`tatarus-token`, `tatarus-token-service`, `tatarus-exchange-proof`, `tatarus-edge-auth`, `tatarus-federation`, `tatarus-idp-*`, `tatarus-wal`, `tatarus-audit-ledger`, `tatarus-state-store`, `tatarus-node-state`) | Open (networked service binaries, live 3-AZ DB/SPIRE, rig costs) | [Phase 1](phase-1.md) |
-| **Phase 2** | **100% of libraries merged (`13/13`)** (`tatarus-engine`, `tatarus-policy`, `tatarus-pap`, `tatarus-registry`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global`, Go `controller/`) | Open (`RMP-066` Cedar CI active; Cedar `<= 600 µs` on the reference rig, live wire diff & 3-region kill open) | [Phase 2](phase-2.md) |
-| **Phase 3a (Release 1a)** | ~25% (`tatarus-approval` WebAuthn/lanes/rotas kernel + static taint merged) | Open (Approval Verifier origin, sandbox/shim, behaviour detector, runbooks, pentest) | Below |
-| **Phase 3b (Release 1b)** | ~55% (`tatarus-inspection` deterministic zones, spotlighting, PII/secrets/injection scanners, risk router, streaming hold-back merged) | Open (GPU fast-path & deep-path auditor inference, live taint watermark, hosted-tool handling) | Below |
-| **Phase 4–5 (Release 2)** | ~0–5% (deterministic MNPI scanner primitive + FIPS-ready `aws-lc-rs` hook) | Open (sidecar/middleware/hooks, memory guard, native vault, AgentBOM compiler, discovery loop, MNPI barriers, FIPS build) | Below |
+| Phase | Libraries | Exit gate | Details |
+|-------|-----------|-----------|---------|
+| **Phase 0** | ~85% | Open | [Phase 0](phase-0.md) |
+| **Phase 1** | 17/17 merged | Open | [Phase 1](phase-1.md) |
+| **Phase 2** | 13/13 merged | Open | [Phase 2](phase-2.md) |
+| **Phase 3a** (Release 1a) | ~25% | Open | Below |
+| **Phase 3b** (Release 1b) | ~55% | Open | Below |
+| **Phase 4–5** (Release 2) | ~0–5% | Open | Below |
 
 ---
 

@@ -1,8 +1,6 @@
 # Verified CI
 
-`.github/workflows/verified-ci.yml` is the single required check for `main`
-(Coordination ledger, item E). It runs on every pull request and every push to
-`main`, and ends in one job, **Verified CI**, that branch protection requires.
+Branch protection for `main` requires the **Verified CI** aggregate job in [`verified-ci.yml`](../../.github/workflows/verified-ci.yml). The workflow runs on every pull request, merge group and push to `main` without path filters.
 
 ## Shape
 
@@ -22,9 +20,9 @@
 | `fork` | when `tools/ci/agentgateway` exists | replays `tools/ci/agentgateway/compatibility.patch` cleanly onto the pinned `agentgateway` base (`rehearse.sh`) and verifies the patched workspace |
 | `verified-ci` | always | the three repository-wide jobs succeeded and no lane failed (a lane may only be skipped because its directory is absent) |
 
-The workflow also runs weekly (Monday 05:23 UTC) so that cargo-deny sees new advisories, and the pinned tools are fetched and checked, without waiting for a push.
+Also runs weekly (Monday 05:23 UTC) for cargo-deny advisories.
 
-`rust-workspace.yml` and `supply-chain.yml`, which PR 20 added with path filters, are retired. Every gate they held runs in Verified CI, the one check meant to be required on `main`, so a path filter cannot skip it:
+`rust-workspace.yml` and `supply-chain.yml` are retired — every gate they held now runs here:
 
 | Gate | Was in | Now in |
 | --- | --- | --- |
@@ -40,24 +38,13 @@ The workflow also runs weekly (Monday 05:23 UTC) so that cargo-deny sees new adv
 | `evidence.py --check` (asks cargo to list each named test) | `rust-workspace.yml` | `rust` lane, after the test build |
 | cargo-deny 0.22.3 from crates.io, `--locked --all-features`, advisories, bans, licences and sources | `supply-chain.yml` | `deny` job; the weekly schedule above keeps the advisory check running on an unchanged lockfile |
 
-The `deny` job replaces `EmbarkStudios/cargo-deny-action`. That action was pinned by SHA, but its Dockerfile downloads cargo-deny 0.22.2 with `curl` and checks no hash, so the pin did not pin the binary it ran. PyYAML for the traceability checks now comes from a hash-locked requirements file instead of the runner's apt.
+The `deny` job replaces `EmbarkStudios/cargo-deny-action` — that action's Dockerfile downloaded cargo-deny with `curl` and checked no hash, so the SHA pin did not pin the binary.
 
 ## Adding or changing a lane
 
-A lane belongs to the workstream that owns its directory. Edit only your own
-lane's steps. Keep every action pinned by a full commit SHA with the release
-tag in a trailing comment; `check_action_pins.py` fails the build otherwise.
-A path-filtered workflow cannot be a required check, because it reports
-nothing when skipped; add a job here instead. The former `reference.yml` and
-`jcs.yml` were such duplicates and were removed once their steps ran here.
+Each lane belongs to the workstream that owns its directory. Pin every action by full commit SHA with a trailing tag comment; `check_action_pins.py` enforces this. Add required jobs here so a workflow path filter cannot leave the check pending. Retire a lane by deleting its `lanes.py` entry in the same PR that removes its directory. Removing only its marker fails `lanes_guard.py`.
 
-Retiring a lane is its own reviewed change: delete its entry from `lanes.py`
-in the same pull request that removes its directory. A pull request that only
-removes the marker (for example `controller/go.mod`) fails `lanes_guard.py`.
-
-Runs on `main` each have their own concurrency group, so a merge's run is
-never cancelled by the next merge; runs on a branch are superseded by the
-next push to it.
+Runs on `main` have their own concurrency group (never cancelled by the next merge). Branch runs are superseded by the next push.
 
 ## Pinned tools
 

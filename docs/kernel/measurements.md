@@ -1,12 +1,10 @@
 # Measurements
 
-Every number on this page was measured with a command on this page, on the machine named beside it. A target that has no section here has not been measured.
-
-No number here comes from the reference rig, which does not exist yet. A shared cloud container is slower and noisier than that rig will be, so read these as the first evidence and not as a release decision.
+Every number on this page was measured with a command on this page, on the machine named beside it. A target that has no section here has not been measured. No number comes from the reference rig (not yet built). Shared cloud containers are slower and noisier — read these as first evidence, not a release decision.
 
 ## Policy evaluation
 
-**Target:** at most 600 µs for one policy decision ([ADR 0028](../adr/0028-policy-evaluation-target.md)). The specification calls it a release gate for the component, and the roadmap lists it in the exit gate of Phase 2. Neither names a percentile or a bundle size. The measurement below gates the 99th percentile. The target was "under 100 µs" until 10 December 2026, and the two dated sections below that date judge their figures against that earlier target.
+**Target:** at most 600 µs for one policy decision ([ADR 0028](../adr/0028-policy-evaluation-target.md)). The specification calls it a release gate for the component, and the roadmap lists it in the exit gate of Phase 2. Neither names a percentile or a bundle size. The measurement below gates the 99th percentile. The 4 and 6 December runs used the earlier target of under 100 µs. On 10 December the first two runs tested a provisional 500 µs budget before the final 600 µs decision.
 
 **Result: met on a shared container on 10 December 2026, by a thin margin on one line. Not measured on the reference rig, so the Phase 2 gate remains open.**
 
@@ -60,7 +58,7 @@ Three runs of the command above, one after another on the same container. The fi
 - **All 16 gated lines are at or under 600 µs in all three runs.** The worst is the typical-bundle refund held for approval: 584.1, 534.2 and 484.1 µs. It is the one line over 500 µs, in two runs of three.
 - **The margin on that line is under 3% in the first run.** A hold is two evaluations. A busier runner or a larger bundle takes it over the figure first.
 - **The large bundle (96 and 384 rules) is far over and is not gated:** its 99th percentiles ran from 1.2 to 2.7 ms across the three runs.
-- **The tail is noisy on this machine.** The 99.9th percentile of the gated lines ran from 0.2 to 1.5 ms and single decisions took up to 11 ms, which is the container and not the evaluator: the same lines differ by up to 100 µs at the 99th percentile between runs.
+- **The tail is noisy on this machine.** The 99.9th percentile of the gated lines ran from 0.2 to 1.5 ms and single decisions took up to 11 ms, with the same lines differing by up to 100 µs at the 99th percentile between runs. These runs do not isolate the cause.
 
 These readings are from a slower processor than the two sections below (2.10 GHz against 2.30 GHz and an AMD EPYC 9V74), so they are not a before-and-after comparison with them.
 
@@ -214,7 +212,7 @@ These are readings of the table, not profiles. Nothing inside the hook was instr
 ### What would change these numbers
 
 - Real dependencies. All seven stand-in answers together take about 0.05 µs here. A real revocation copy, limiter or token verifier adds its own time, and the adapter adds parsing, TLS and serialisation. The hook's share of a call then falls further.
-- The reference rig. This is a shared cloud container, slower and noisier than that rig will be.
+- The reference rig. The shared container cannot establish performance on that rig.
 - A change to the crate. The two guard tests keep the calls of the table honest after a change, but they do not measure anything. Take the numbers again before the Phase 2 exit.
 
 ## Phase 1 high-assurance exchange proof

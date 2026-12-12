@@ -1,12 +1,6 @@
-# Contributing to TatarusGate
+# Contributing
 
-## Code of Conduct
-
-All contributors are expected to follow our Code of Conduct. Be respectful, constructive, and professional.
-
-## Development Setup
-
-TatarusGate follows [ADR 0001 — Language follows the plane](docs/adr/0001-language-follows-the-plane.md). Each plane has its own toolchain:
+[ADR 0001](docs/adr/0001-language-follows-the-plane.md) assigns a language per plane:
 
 | Component | Language | Build / Test |
 |-----------|----------|--------------|
@@ -66,83 +60,45 @@ python3 tools/traceability/coverage.py --check
 python3 tools/traceability/evidence.py --check
 ```
 
-## Architecture Decision Records
+## ADRs
 
-Design decisions are proposed and recorded as ADRs in `docs/adr/`. Each ADR follows the format:
+Design decisions go in `docs/adr/` as Context → Decision → Consequences. Open a PR with a new ADR to propose a change.
 
-1. **Context** — the forces at play
-2. **Decision** — what was decided and why
-3. **Consequences** — what changes, what is traded
+## Pull requests
 
-To propose a design change, open a pull request with a new ADR. Discussion happens on the PR. Accepted ADRs are merged; superseded ones are marked as such and link to their replacement.
+- One concern per PR. Include a regression test with each security fix.
+- Tests green before review
+- State security implications if the change touches a trust boundary
+- No unrelated changes
 
-## Pull Request Process
+### CI gates
 
-### What a good PR looks like
+`Verified CI` covers Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, contract fixtures, TypeScript conformance, Python reference, traceability, fork, sidecar, middleware, workflow hygiene, and secret scan. `dependency-review.yml` and CodeQL run on every PR.
 
-- **One concern per PR.** A security fix is the smallest change that closes the issue, plus a regression test.
-- **Tests pass.** The CI suite must be green before review.
-- **Security implications are stated.** If your change touches a trust boundary, say what it affects.
-- **No unrelated changes.** Propose refactors separately.
+`main` requires `Verified CI` (strict up-to-date) and CodeQL. See [`branch-protection.md`](docs/governance/branch-protection.md).
 
-### CI Gates
+### Review
 
-Every PR runs the `Verified CI` aggregate (`.github/workflows/verified-ci.yml`): the Rust lane (build, tests, `clippy` with warnings denied, `rustfmt`, `cargo doc`), `cargo-deny` advisories/bans/licences/sources against `deny.toml`, the declared-MSRV build (`1.97`), the Go `controller/`, `contracts/`, TypeScript `conformance/`, Python `reference/`, and `tools/traceability/` lanes, plus workflow-hygiene (`check_action_pins.py`, `zizmor`) and full-history secret-scan jobs. `.github/workflows/dependency-review.yml` runs on every pull request, and CodeQL default setup runs SAST.
+The single-maintainer ruleset allows merging without approving reviews once all review threads are resolved and required checks pass. Once a second maintainer joins, the target is one reviewer for most changes and two for the platform floor, trust services, key management, or release pipeline. Trust-boundary changes require security review.
 
-The `main` branch ruleset (`docs/governance/branch-protection.md`) enforces `Verified CI` (strict up-to-date) and CodeQL results as required checks on pull requests. Required approving reviews stay at zero until a second maintainer joins.
+## Security rules (non-negotiable)
 
-### Review requirements
+- **Never weaken or skip a check to make a test pass.** Fix the implementation unless the test itself is wrong.
+- **Never skip release-pipeline controls** (`--no-verify`, unsigned commits, unreviewed deps).
+- **Errors deny.** A policy evaluation that errors out is a deny in every mode. Never fall back to permit.
+- **Model output, tool results and agent messages are untrusted.** Treat them like user input crossing a trust boundary.
+- **No secrets in code.** Credentials go through the Token Vault or call handles.
 
-- One reviewer for most changes — target rule once a second maintainer exists (currently 0 required approving reviews under the single-maintainer ruleset recorded in `docs/governance/branch-protection.md`)
-- Two reviewers for changes to the platform floor, trust services, key management, or the release pipeline once multi-maintainer review is active
-- Security review required for changes that cross a trust boundary
+## Thin fork rule
 
-## Security Considerations
+The agentgateway fork has a budget of ~**20 upstream files**. It adds only what must run inside the proxy, in separate crates behind small hooks (gate 2 token/revocation, gate 3 rate limits, Engine call, receipt spool). Everything else is a separate process.
 
-These are non-negotiable:
+**Upstream first.** Generic hardening is offered upstream before the fork carries it. Keep changes minimal, in separate crates, never editing upstream resource kinds. Run upstream's test suite alongside TatarusGate's.
 
-- **Never weaken, skip, or disable a security check to make a test pass.** If a test is wrong, say so and fix the test.
-- **Never skip the release-pipeline controls** (`--no-verify`, unsigned commits, unreviewed dependencies).
-- **Errors deny.** A policy evaluation that errors out is a deny in every mode. Do not add fallback-to-permit logic.
-- **Model output is untrusted.** Code that handles model output, tool results, or agent messages must treat them as untrusted input. Apply the same scrutiny you would to user-supplied data crossing a trust boundary.
-- **No secrets in code.** Credentials go through the Token Vault or call handles, never in source, configuration files, or environment variables checked into the repository.
-
-## The Thin Fork Rule
-
-The agentgateway fork has a budget of approximately **20 upstream files**. The fork adds only what must run inside the proxy, in separate crates behind small hooks:
-
-- Delegation-token validation and revocation lookup (gate 2)
-- Stream reset, rate limits, identity-keyed budgets (gate 3)
-- The call to the Engine, approval pause signal relay, local receipt spool
-
-**Everything else is a separate process.** The Engine, inspection services, and trust services are not in the fork.
-
-### Upstream first
-
-Generic hardening is offered to agentgateway before the fork carries it. If upstream accepts the hooks TatarusGate needs, the fork moves back onto unmodified upstream. When contributing to the fork:
-
-- Keep changes minimal and in separate crates
-- Never edit upstream resource kinds — new kinds are additive
-- Run the upstream test suite alongside TatarusGate's own
-
-### Rebase cadence
-
-- Weekly rebase with test and performance gates
-- Upstream minor releases adopted within 2 working days
-- Upstream security fixes shipped within 72 hours
+Rebase weekly with test and performance gates. Adopt upstream minor releases within 2 working days and ship security fixes within 72 hours.
 
 ## Licensing
 
-- **TatarusGate's own code:** MIT (see [LICENSE](LICENSE))
-- **Dependencies:** Constrained to a permissive allowlist enforced in CI. Nothing under AGPL, SSPL, RSAL, or BUSL may ship or be the only way to meet a runtime need.
-- **Model weights:** The default bundle holds Apache-2.0 and MIT models. Models under Llama or Gemma terms are opt-in adapters.
+MIT ([LICENSE](LICENSE)). Dependencies: permissive allowlist enforced in CI — no AGPL, SSPL, RSAL, or BUSL. Model weights: Apache-2.0/MIT default; Llama/Gemma terms are opt-in.
 
-When adding a dependency:
-1. Check its license against the allowlist
-2. Pin it by hash or digest
-3. Verify provenance and signatures (SLSA, Sigstore) where available
-4. Confirm the package exists and is the one you intended (typosquatting check)
-
----
-
-Questions? Open a discussion or reach out to the maintainers.
+Adding a dependency: check the allowlist, pin by hash, verify provenance (SLSA/Sigstore), confirm the package is the one you intended.
