@@ -1,27 +1,8 @@
 # Deviations from the architecture specification
 
-This is the reference list of places where the Rust workspace does something
-other than what the architecture specification prescribes, and of what the
-specification asks for that this release does not build. Each deviation
-links to the decision record that argues for it. If something here is wrong,
-the code is what runs. Read the code and fix this page.
+Where the Rust workspace differs from what the specification prescribes, and what the specification asks for that is not built. Each deviation links to its decision record. If this page and the code disagree, the code is right — fix the page.
 
-**What exists on `main@202b2b2`.** The Rust workspace under `crates/` contains
-**38 crates** covering the foundation kernel plus all Phase 0–2 libraries
-(Engine, Policy, PAP, Registry, Token Service, Exchange Proof, Edge Auth,
-Federation, IdP Events/Session, Revocation + Global tier, Receipt WAL, Dispatch
-Record, Audit Ledger, State Store, Node State, Envoy `ext_authz`/`ext_proc`,
-Egress, External Vault port, Relationship Store, Data-plane Diff, and
-`tatarusctl`) alongside early Phase 3a/3b libraries (`tatarus-approval` and
-deterministic `tatarus-inspection`) and the Go stdlib off-path controller under
-`controller/`. Networked production service binaries, Kubernetes Helm/CRD
-packaging, GPU/auditor inference services, and Phases 3a–5 unbuilt components
-remain open (see [Phase 0](../phase-0.md), [Phase 1](../phase-1.md), and
-[Phase 2](../phase-2.md)).
-
-In the table below, historical ADR deviations are retained with their original
-decision records (`D1`–`D16`); see [traceability coverage](../traceability/coverage.md)
-and [evidence](../traceability/evidence.md) for current requirement-level scope.
+**`main@202b2b2`:** 38 Rust crates (Phase 0–2 libraries + early Phase 3a/3b), Go controller. Networked service binaries, Helm packaging, and Phases 3a–5 unbuilt components remain open.
 
 ## Where the implementation differs
 

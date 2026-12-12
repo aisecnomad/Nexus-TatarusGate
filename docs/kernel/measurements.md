@@ -1,8 +1,6 @@
 # Measurements
 
-Every number on this page was measured with a command on this page, on the machine named beside it. A target that has no section here has not been measured.
-
-No number here comes from the reference rig, which does not exist yet. A shared cloud container is slower and noisier than that rig will be, so read these as the first evidence and not as a release decision.
+Every number here was measured with the command shown, on the machine named beside it. No section = not measured. No number comes from the reference rig (not yet built). Shared cloud containers are slower and noisier — read these as first evidence, not a release decision.
 
 ## Policy evaluation
 

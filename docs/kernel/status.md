@@ -1,42 +1,19 @@
 # Status of the Rust kernel workspace
 
-This page says what exists on `main`, what is verified in CI, and how to
-check it yourself. Measured latency numbers (on shared cloud runners, not the
-8-vCPU reference rig) live in [measurements](measurements.md); no run has used
-a hardware key store. If this page and the code disagree, the code is right:
-fix the page.
+What exists on `main`, what CI verifies, and how to reproduce it. Latency numbers: [measurements](measurements.md). If this page and the code disagree, the code is right — fix the page.
 
-**Current workspace snapshot (`main@202b2b2`, pinned Rust `1.100.0` via
-`rust-toolchain.toml`, MSRV `1.97.0`):**
+**Snapshot (`main@202b2b2`, Rust `1.100.0`, MSRV `1.97.0`):**
 
-- **40 Rust crates** under `crates/` (expanded from the original 11 foundation
-  crates across Phases 0–2 and early Phases 3a/3b), passing **`2,549`** tests
-  (`0` failed, `7` ignored) across `170` test and doctest suites via
-  `cargo test --workspace --locked`.
-- **Go off-path controller & JCS oracle** (`controller/` `110` test runs,
-  `contracts/jcs/go` `4` tests — `114` Go `-race` test runs total, Go
-  stdlib-only), **TypeScript decision conformance suite** (`conformance/`, `25`
-  tests), **Python reference gateway** (`reference/`, `123` unit tests), and
-  **CI verification suite** (`tools/ci/tests`, `158` unit tests).
-- **Traceability register:** `python3 tools/traceability/validate.py` accepts
-  all **3,889** normative requirements across 23 files; `coverage.py --check`
-  reports **20 of 36** components with code (`18` `library`, `2` `primitives`,
-  `16` `none` — `2,285` requirements upper-bound, `1,604` naming unbuilt
-  components); `evidence.py --check` verifies **342** requirements with
-  test-backed evidence (`5` `full`, `337` `partial`, `0` `qualified` over
-  `488` named tests); all **29** traceability unit tests pass.
-- **CI gates on `main`:** [`Verified CI`](../../.github/workflows/verified-ci.yml)
-  enforces `cargo fmt --all --check`,
-  `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked`,
-  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`,
-  `cargo-deny` (`deny.toml`), traceability checks, Go `-race` tests, and
-  contract fixture verification (`tests/fixtures/contracts/tatarus-canon/SHA256SUMS`).
-- The large-number rule, the HTTP/2 flood tests of `tatarus-net` and the
-  pinned JWS verifier of `tatarus-crypto` are described in the
-  [security review](security-review.md). For per-phase implementation ledgers
-  and open operational exit gates, see [Phase 0](../phase-0.md),
-  [Phase 1](../phase-1.md), and [Phase 2](../phase-2.md).
+| Lane | Count |
+|------|-------|
+| Rust crates (`crates/`) | 40 crates, 2,549 tests (0 failed, 7 ignored) |
+| Go controller + JCS oracle | 114 `-race` test runs |
+| TypeScript conformance | 25 tests |
+| Python reference gateway | 123 tests |
+| CI verification suite | 158 tests |
+| Traceability register | 3,889 requirements; 342 with test evidence; 58.8% component coverage |
+
+CI gates on `main`: `cargo fmt`, `clippy -D warnings`, `cargo test`, `cargo doc -D warnings`, `cargo-deny`, traceability checks, Go `-race`, contract fixture SHA-256 verification. See [security review](security-review.md) for the large-number rule, HTTP/2 flood tests, and pinned JWS verifier. Per-phase status: [Phase 0](../phase-0.md), [Phase 1](../phase-1.md), [Phase 2](../phase-2.md).
 
 ## Reproduce
 
