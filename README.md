@@ -6,8 +6,8 @@
 
 **Open-source security gateway for AI agents.**
 
-Every tool call carries a scoped, short-lived token. Every high-impact action waits for a human signature.<br/>
-Every decision leaves a signed, chained receipt. The controls sit outside the model, where injection cannot reach.
+**Release 1a is in engineering.** The controls, performance targets and editions below describe the target architecture.
+See the [release contract](docs/release-contract.md) for scope and the [acceptance dashboard](docs/traceability/acceptance.md) for deployment evidence.
 
 <br/>
 
@@ -34,13 +34,13 @@ Prompt injection guardrails are theatre. They filter the phrase _"ignore previou
 
 The security boundary cannot live inside the model.
 
-Meanwhile, every agent inherits risk from its entire supply chain — models, datasets, MCP servers, tool registries, memory files. A single prompt injection in a [GitHub issue became a full supply-chain compromise](docs/security-model.md#real-world-context) in February 2026. AI gateways — the very enforcement points organizations depend on — were [compromised twice through their own supply chains](docs/security-model.md#real-world-context) in 2026.
+Every agent inherits risk from its [supply chain](docs/security-model.md#the-supply-chain-of-agency) — models, datasets, MCP servers, tool registries and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build process as well as the source.
 
-The governance gap between what policy says and what agents actually do at runtime is the real risk. TatarusGate closes it with deterministic controls that run outside the model, where prompt injection cannot reach.
+Written policies leave a governance gap when agents can act without a runtime check. TatarusGate puts authorization outside the model so a model response alone cannot grant access.
 
 ## What TatarusGate does
 
-TatarusGate sits between agents and everything they reach — models, tools, other agents, memory — and enforces deterministic controls on every request.
+The design covers traffic on configured routes through an enforcement point. It depends on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
 
 Three design assumptions shape every control:
 
@@ -48,16 +48,16 @@ Three design assumptions shape every control:
 2. **Any single component can be compromised.** Each is analyzed under [component compromise](docs/security-model.md#if-a-component-is-compromised).
 3. **A hijacked agent alone must not move data or money** without passing deterministic checks, human approval where policy demands it, and a signed audit trail.
 
-### Guarantees
+### Design targets
 
 | Guarantee | Mechanism | Bound |
 |-----------|-----------|-------|
 | Hijacked agent cannot exceed policy | Cedar policy evaluated outside the model; platform floor that team policy cannot weaken | Evaluation error = deny |
-| Authority only narrows | RFC 8693 token exchange at every hop; single audience, key-bound, 60 s max lifetime | Hop budget of 3 |
+| Authority only narrows | RFC 8693 token exchange at each hop, single audience, key-bound, 60 s max lifetime | Agent hop budget of 2 by default, 3 at most |
 | Untrusted content cannot grant authority | Data zones by origin, spotlighting, taint tracking, inspection — can only restrict, never grant | Fast path < 100 ms |
 | Human approves what policy holds | WebAuthn signature over exact request digest | Single use, 5 min challenge |
-| Anything can be stopped | Kill switch pushed to gateways; mint-time check as independent path | < 1 s p99 in-cluster, 5 s cross-cluster |
-| Everything can be proved | Signed, hash-chained receipt per decision; Receipt WAL for high-impact actions | No receipt = no action |
+| A kill stops new authority | Gateway push and a check at token minting | Connected gateways target < 1 s p99 to last dispatch. In-flight calls can still arrive. The kill does not cancel work already accepted. See [RC-6](docs/release-contract.md#rc-6-new-authority-can-be-stopped-and-an-effect-is-bounded-at-the-resource). |
+| High-impact dispatch requires a durable record | Write intent to the Receipt WAL before dispatch and record the outcome afterward | [RC-7](docs/release-contract.md#rc-7-no-record-no-action) covers missing outcomes and reconciliation |
 
 ## Architecture
 
@@ -69,17 +69,17 @@ Three design assumptions shape every control:
   </picture>
 </p>
 
-Every request passes through an **eight-gate lifecycle**: authenticate → verify tokens → admit → validate → authorize → inspect → preview/approve/dispatch → record. A failure at any gate is a deny. An error in policy evaluation is a deny. There is no fallback to permissive.
+The **eight-gate lifecycle** runs from authentication through token verification, admission, validation, authorization, inspection, dispatch and recording. Policy evaluation errors deny the request. A check after dispatch can withhold a response, but it cannot undo a committed action.
 
 ### The control plane
 
-TatarusGate implements a vendor-neutral [Agent Control Plane](docs/spec/architecture.md) — the infrastructure layer that decides whether an agent's action is authorized, outside the model, where prompt injection cannot reach.
+The [Agent Control Plane](docs/architecture.md#why-a-control-plane-not-more-guardrails) places the authorization decision outside the model. The [component map](docs/traceability/coverage.md) tracks implementation scope.
 
 | Layer | What it does | Key components |
 |-------|-------------|----------------|
 | **Identity & delegation** | SPIFFE/SPIRE workload identity; RFC 8693 token exchange at every hop; 60 s tokens, single audience, key-bound | `tatarus-net`, `tatarus-edge-auth`, `tatarus-token-service`, `tatarus-federation` |
 | **Policy engine** | Cedar policy with platform floor (forbid-only, two signers) + team policy; OPA/Rego as external advisor (restrict-only); errors deny | `tatarus-policy`, `tatarus-engine`, `tatarus-pap` |
-| **Data zones & taint** | Every input classified by origin (Zone 1: system/verified, Zone 2: user, Zone 3: tools/web/agents/memory); Zone 3 is spotlighted and tainted; taint never clears | `tatarus-inspection`, `tatarus-core` |
+| **Data zones & taint** | [Origin-based zones](docs/spec/architecture.md#data-zones) distinguish pinned content, authorized task input and untrusted data. Zone 3 taints the delegation tree. | `tatarus-inspection`, `tatarus-core` |
 | **Human approval** | WebAuthn signatures over exact request digest; compare mode and code-entry mode; rate limits, rotas, drills | `tatarus-approval` |
 | **Observability** | Signed hash-chained receipts; Receipt WAL; Merkle-checkpointed Audit Ledger; OpenTelemetry across LLM/MCP/A2A hops | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-dispatch-record` |
 | **Kill switch** | Push path over authenticated streams + mint-time check; revoke a tree, workload, user, tool, or tenant | `tatarus-revocation*`, `tatarusctl` |
@@ -88,7 +88,7 @@ TatarusGate implements a vendor-neutral [Agent Control Plane](docs/spec/architec
 
 ### Enforcement modes
 
-The same Engine runs behind four deployment modes:
+The design uses the same Engine in four deployment modes.
 
 | Mode | Assurance | Use case |
 |------|-----------|----------|
@@ -97,7 +97,7 @@ The same Engine runs behind four deployment modes:
 | **Middleware** | Advisory without gateway | LangGraph, OpenAI Agents SDK integration |
 | **Tool hook** | Advisory without gateway | Claude Code, Codex CLI, Cursor, IDE agents |
 
-High-impact actions always require confirmation from a gateway or boundary sidecar.
+High-impact actions on remote targets must cross a gateway or boundary sidecar.
 
 ### Delegation model
 
@@ -118,23 +118,23 @@ Every agent-to-agent or agent-to-tool call uses [RFC 8693](https://www.rfc-edito
 
 ## Supply-chain controls
 
-An agent's behaviour is shaped by its model, its data, and its tools. Each is an attack vector. TatarusGate enforces supply-chain integrity at build time and at runtime:
+The repository applies these checks to its own dependencies and build pipeline. The [security model](docs/security-model.md#the-supply-chain-of-agency) covers runtime admission.
 
 | Control | Enforcement |
 |---------|-------------|
-| **Exact version pins** | Every dependency uses `=` prefix — no semver ranges; toolchain pinned (`1.100.0`) |
-| **`forbid(unsafe_code)`** | All 39 workspace crates |
+| **Exact version pins** | Direct third-party Rust workspace dependencies use `=` pins. Rust is pinned to `1.100.0`. |
+| **`forbid(unsafe_code)`** | All workspace crates inherit the [workspace lints](Cargo.toml) |
 | **Crypto provider** | Single provider (`aws-lc-rs`); `ring`, `openssl`, `native-tls` banned |
-| **Network** | `reqwest` and ambient trust banned; all HTTP through `tatarus-net` |
+| **Network** | `reqwest` and ambient trust stores are banned. `tatarus-net` supplies shared HTTP and mutual TLS support. |
 | **`deny.toml`** | Advisory audits, license allowlist, source restrictions |
-| **SLSA provenance** | Source attestations verified in CI |
+| **SLSA provenance** | [Source archive verification](.github/workflows/slsa-provenance.yml) on version tags and manual runs |
 | **Dependency review** | New dependencies reviewed on every pull request |
 | **OpenSSF Scorecard** | Automated security health checks |
-| **SBOM** | CycloneDX bill of materials per build |
+| **SBOM** | [CycloneDX inventory of the reference gateway](.github/workflows/sbom.yml) on pull requests and pushes to main |
 
 ## Quick start
 
-> **Status:** Release 1a is in engineering. See the [implementation status](docs/roadmap.md) and [phase details](docs/phase-0.md) for what runs today.
+Use a Unix system with Rust installed via rustup. The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.24 or newer, cgo and a C compiler.
 
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
@@ -153,10 +153,10 @@ cargo run   --locked -p tatarusctl -- --help
 
 ```bash
 (cd controller && go test -race ./...)
-python3 examples/local_drill.py
+python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
 ```
 
-`tatarusctl` subcommands cover revocation authority/journal operations, receipt spool operations, and two-signer policy bundles. See [Getting Started](docs/getting-started.md) for the full onboarding flow.
+`tatarusctl` supports revocation, receipt spool operations and two-signer policy bundles. [Getting Started](docs/getting-started.md) marks planned deployment steps as **[future]**.
 
 ## Editions
 

@@ -4,7 +4,7 @@ Three releases over seven phases. The order follows one rule: **the means to dep
 
 Every new tunable control ships off, runs in audit mode for two weeks, then enforces — with automatic rollback if availability budgets burn. The foundations have no audit mode: authentication, token checks, default deny, pins, revocation, receipts, and the Receipt WAL enforce from the first request.
 
-> Capability numbers follow the specification's [Product capabilities](spec/architecture.md#product-capabilities) table. The README's [Core Capabilities](../README.md#core-capabilities) table groups the same scope differently and numbers its rows on its own.
+> Capability numbers follow the specification's [Product capabilities](spec/architecture.md#product-capabilities) table. The README groups capabilities by [control plane layer](../README.md#the-control-plane).
 
 ---
 
