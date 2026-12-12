@@ -49,8 +49,9 @@ type InventoryJournal interface {
 type inventoryRollout struct {
 	journal InventoryJournal
 	pinned  map[string]InventoryMode
-	// A restart restarts an unfinished audit interval. No caller-provided timestamp
-	// can shorten it. Enforced namespaces instead retain their exact stored budget.
+	// The local clock when this process confirmed the stage. A restart
+	// resets the audit interval or the earliest eligible telemetry instant,
+	// while keeping the exact enforcement budget.
 	started map[string]time.Time
 }
 
@@ -86,7 +87,6 @@ func newStagedReconciler(window time.Duration, reviewers []RegistryReviewerKey,
 			if mode.Budget != (InventoryBudget{}) {
 				return nil, ErrWorkloadReview
 			}
-			live.started[ns] = now
 		case rollout.StageEnforce:
 			if !mode.Budget.valid() {
 				return nil, ErrWorkloadReview
@@ -95,6 +95,7 @@ func newStagedReconciler(window time.Duration, reviewers []RegistryReviewerKey,
 			return nil, ErrWorkloadReview
 		}
 		live.pinned[ns] = mode
+		live.started[ns] = now
 	}
 	r.discovery.reviews.live = live
 	return r, nil
@@ -136,11 +137,9 @@ func (l *inventoryRollout) change(ns string, current, next InventoryMode, clock 
 		return ErrWorkloadReview
 	}
 	l.pinned[ns] = next
-	if next.Stage == rollout.StageAudit {
-		l.started[ns] = clock()
-	} else {
-		delete(l.started, ns)
-	}
+	// The persisted millisecond timestamp predates the journal write.
+	// Start the audit or telemetry window only after confirmation.
+	l.started[ns] = clock()
 	return nil
 }
 
@@ -174,7 +173,8 @@ func (r *ControlPlaneReconciler) ObserveInventory(namespace string, version uint
 		return err
 	}
 	now := r.currentTime()
-	if current.Stage != rollout.StageEnforce ||
+	started := l.started[namespace]
+	if current.Stage != rollout.StageEnforce || started.IsZero() || sample.ObservedAt.Before(started) ||
 		sample.ObservedAt.Before(time.UnixMilli(current.ChangedAtUnixMillis)) ||
 		sample.ObservedAt.After(now) || now.Sub(sample.ObservedAt) > time.Minute ||
 		sample.Errors > sample.TotalRequests || sample.Refusals > sample.TotalRequests-sample.Errors {

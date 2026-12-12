@@ -11,9 +11,10 @@ import (
 
 type stageFixture struct {
 	reviewFixture
-	modes       map[string]InventoryMode
-	lost        bool
-	unavailable bool
+	modes        map[string]InventoryMode
+	lost         bool
+	unavailable  bool
+	beforeCommit func()
 }
 
 func (s *stageFixture) InventoryMode(ns string) (InventoryMode, error) {
@@ -27,11 +28,79 @@ func (s *stageFixture) ChangeInventoryMode(ns string, prev, next InventoryMode) 
 	if s.modes[ns] != prev {
 		return errors.New("conflict")
 	}
+	if s.beforeCommit != nil {
+		s.beforeCommit()
+	}
 	s.modes[ns] = next
 	if s.lost {
 		return errors.New("lost acknowledgement")
 	}
 	return nil
+}
+
+func TestInventoryTelemetryStartsAtConfirmedEnforcement(t *testing.T) {
+	reviewers, _ := discoveryKeys(t)
+	public, _ := deterministicEd25519Key(t, 0x49)
+	pins := map[string]ReviewPin{"billing": {KeyID: "verifier", PublicKey: public, AuditInventory: true}}
+	coverage := map[string]NamespaceCoverage{"billing": {AllBackends: []string{"runtime"}}}
+	read := func(string) (DiscoveryView, error) { return DiscoveryView{}, nil }
+	budget := InventoryBudget{MinimumRequests: 100, ErrorBasisPoints: 100}
+	for _, tc := range []struct {
+		name           string
+		commitDelay    time.Duration
+		recoverLostAck bool
+	}{
+		{name: "earlier in the same millisecond"},
+		{name: "during journal write", commitDelay: 2 * time.Second},
+		{name: "recovery after lost acknowledgement", commitDelay: 2 * time.Second, recoverLostAck: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1_900_000_000, 900_000).UTC()
+			initial := InventoryMode{Version: 1, Stage: rollout.StageAudit, ChangedAtUnixMillis: now.UnixMilli()}
+			store := &stageFixture{modes: map[string]InventoryMode{"billing": initial}}
+			start := func() *ControlPlaneReconciler {
+				r, err := newStagedReconciler(time.Minute, reviewers, coverage, read, nil, pins, store, func() time.Time { return now })
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
+			r := start()
+			now = now.Add(rollout.MinAuditPeriod)
+			store.beforeCommit = func() { now = now.Add(tc.commitDelay) }
+			store.lost = tc.recoverLostAck
+			err := r.PromoteInventory("billing", 1, budget)
+			// Just before the write became authoritative, but after the
+			// persisted millisecond timestamp in every case.
+			stale := now.Add(-500 * time.Microsecond)
+			if tc.recoverLostAck {
+				if !errors.Is(err, ErrWorkloadReview) {
+					t.Fatalf("lost acknowledgement: %v", err)
+				}
+				store.lost = false
+				now = now.Add(time.Second)
+				r = start()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			store.beforeCommit = nil
+			enforced := store.modes["billing"]
+			if enforced.Version != 2 || enforced.Stage != rollout.StageEnforce || enforced.Budget != budget {
+				t.Fatalf("unexpected promotion: %+v", enforced)
+			}
+			sample := rollout.TelemetrySnapshot{ObservedAt: stale, TotalRequests: 100, Errors: 1}
+			if err := r.ObserveInventory("billing", 2, sample); !errors.Is(err, rollout.ErrInvalidTelemetry) || store.modes["billing"] != enforced {
+				t.Fatalf("pre-enforcement sample: %v, mode %+v", err, store.modes["billing"])
+			}
+			sample.ObservedAt = now
+			if err := r.ObserveInventory("billing", 2, sample); err != nil {
+				t.Fatalf("fresh sample: %v", err)
+			}
+			if got := store.modes["billing"]; got.Version != 3 || got.Stage != rollout.StageAudit {
+				t.Fatalf("fresh threshold breach did not roll back: %+v", got)
+			}
+		})
+	}
 }
 
 func TestPerNamespaceInventoryPromotion(t *testing.T) {

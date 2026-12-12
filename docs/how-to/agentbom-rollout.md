@@ -40,11 +40,14 @@ budget. Reconcile and publish again on each change. Existing downstream
 snapshots require normal withdrawal or expiry.
 
 Feed `ObserveInventory` from trusted availability telemetry scoped to the
-current namespace and version. Use disjoint counts of operational errors
-and policy refusals. Supply samples no older than one minute, collected
-after promotion. Once both the request floor and error threshold are met,
-the controller records a new audit version and restarts the minimum
-interval. Policy refusals alone cannot trigger rollback. Alert on missed
+current namespace and version. Start a fresh collection window after
+`PromoteInventory` succeeds or the restarted controller confirms enforcement
+from the journal. Discard buffered samples on either event. The journal
+timestamp precedes the write and cannot prove when enforcement began.
+Use disjoint counts of operational errors and policy refusals. Supply
+samples no older than one minute. Once both the request floor and error
+threshold are met, the controller records a new audit version and restarts
+the minimum interval. Policy refusals alone cannot trigger rollback. Alert on missed
 samples, sustained errors, review refusals and failed journal operations.
 Absent telemetry leaves the current stage in force.
 
