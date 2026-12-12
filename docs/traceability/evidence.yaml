@@ -6918,7 +6918,8 @@ evidence:
 
     A pinned, signed checkpoint detects replica loss or rewritten history. Receipt reconciliation checks writer instance, backend, tool and pin.'
   not_shown: |
-    Independent monotonic checkpoint retention, network Audit Ledger operation and production scheduling.
+    Independent monotonic checkpoint retention, standalone network Audit Ledger operation,
+    PostgreSQL or object-store persistence, and production scheduling.
 - requirement: RMP-037
   covers: partial
   tests:

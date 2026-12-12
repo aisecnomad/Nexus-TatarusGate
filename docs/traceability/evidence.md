@@ -5487,7 +5487,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** Receipts written to `AuditLedger` are verifiable in-chain and covered by node-signed and Key-Manager-countersigned RFC 6962 Merkle checkpoints with verified inclusion and consistency proofs. A pinned, signed checkpoint detects replica loss or rewritten history. Receipt reconciliation checks writer instance, backend, tool and pin.
 
-**Does not show.** Independent monotonic checkpoint retention, network Audit Ledger operation and production scheduling.
+**Does not show.** Independent monotonic checkpoint retention, standalone network Audit Ledger operation, PostgreSQL or object-store persistence, and production scheduling.
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
