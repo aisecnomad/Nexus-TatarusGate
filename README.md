@@ -114,7 +114,7 @@ Every agent-to-agent or agent-to-tool call uses [RFC 8693](https://www.rfc-edito
 - **60-second max lifetime** — a missed revocation is bounded by token expiry
 - **Single audience** — a token works at exactly one destination
 - **Key-bound** (`cnf` claim) — stolen tokens cannot be replayed from another workload
-- **Hop budget** — platform ceiling of 3; `untrusted_content` and `sensitive_data` taint travels with the delegation tree
+- **Hop budget** — platform ceiling of 3 hops. An agent spends one, and so does a tool server the Registry marks `agentic: true`. A tool server and a model do not spend a hop. `untrusted_content` and `sensitive_data` taint travels with the delegation tree
 
 ## Supply-chain controls
 
@@ -168,7 +168,7 @@ python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl
 | Token Service, delegation, SPIFFE identity | &#x2713; | &#x2713; |
 | Fast-path inspection, human approval | &#x2713; | &#x2713; |
 | Multi-cluster revocation (global tier) | — | &#x2713; |
-| Deep-path auditor | Open-weight | Customer-supplied |
+| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |
 | MNPI barriers and processing domains | — | &#x2713; |
 | Native Token Vault, admin console | — | &#x2713; |
 
