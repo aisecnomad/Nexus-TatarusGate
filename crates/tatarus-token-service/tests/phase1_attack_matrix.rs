@@ -2715,3 +2715,59 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
         );
     }
 }
+
+#[test]
+fn idp_subject_map_matches_mint_and_refuses_the_revocation_workload() {
+    use tatarus_crypto::DerivationMaster;
+    use tatarus_idp_events::{
+        IdpSubject, ScimLookup, ScimUserResource, SubjectResolver, Unavailable,
+        directory::{Enrollments, SubjectDirectory},
+    };
+
+    struct Offline;
+    impl Enrollments for Offline {
+        fn lookup(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: &ScimUserResource,
+        ) -> Result<ScimLookup, Unavailable> {
+            Err(Unavailable)
+        }
+    }
+    let world = Phase1World::new();
+    let mint = world.new_service();
+    let issuer = "https://idp.example.com";
+    let tenant = Namespace::parse("finance").unwrap();
+    let subject = IdpSubject::from_enrollment(issuer, "alice").unwrap();
+    let expected = mint
+        .derive_user_handle(&world.km, &tenant, issuer, "alice")
+        .unwrap();
+    // Independent compatibility check against the field order and prefix of
+    // previously minted handles, even if both call sites change together.
+    let original = world
+        .km
+        .derive(
+            DerivationMaster::SubjectMap,
+            &world.token_svc_spiffe,
+            &[b"finance", issuer.as_bytes(), b"alice"],
+        )
+        .unwrap();
+    let prefix: [u8; 8] = original.expose_secret()[..8].try_into().unwrap();
+    assert_eq!(expected, tatarus_core::UserHandle::from_bytes(prefix));
+
+    let manager = Arc::new(world.km);
+    let directory = SubjectDirectory::new(world.token_svc_spiffe, manager.clone(), Offline);
+    assert_eq!(directory.resolve(&tenant, &subject).unwrap(), expected);
+    let other = Namespace::parse("engineering").unwrap();
+    assert_ne!(directory.resolve(&other, &subject).unwrap(), expected);
+    for other in [
+        IdpSubject::from_enrollment("https://other.example.com", "alice").unwrap(),
+        IdpSubject::from_enrollment(issuer, "bob").unwrap(),
+    ] {
+        assert_ne!(directory.resolve(&tenant, &other).unwrap(), expected);
+    }
+    let caller = spiffe("tatarus-system", "revocation");
+    let wrong = SubjectDirectory::new(caller, manager, Offline);
+    assert_eq!(wrong.resolve(&tenant, &subject), Err(Unavailable));
+}

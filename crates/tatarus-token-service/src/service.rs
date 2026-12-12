@@ -32,10 +32,7 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
-use tatarus_crypto::{
-    DerivationMaster, KeyManager, KeyManagerError, RandomError, RootKeyClass, SignatureAlgorithm,
-    SigningKey,
-};
+use tatarus_crypto::{KeyManager, RandomError, RootKeyClass, SignatureAlgorithm, SigningKey};
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ProofError, ReplayStore, verify_and_consume,
 };
@@ -1471,7 +1468,7 @@ impl TokenService {
     }
 
     /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyManager::derive`]
-    /// under [`DerivationMaster::SubjectMap`] (`RMP-020`).
+    /// under [`tatarus_crypto::DerivationMaster::SubjectMap`] (`RMP-020`).
     ///
     /// # Errors
     /// Returns [`MintError::KeyManagement`] if `key_manager` refuses or fails derivation.
@@ -1487,22 +1484,14 @@ impl TokenService {
                 "idp_issuer and idp_subject must be non-empty",
             ));
         }
-        let derived = key_manager
-            .derive(
-                DerivationMaster::SubjectMap,
-                &self.service_spiffe,
-                &[
-                    tenant.as_str().as_bytes(),
-                    idp_issuer.as_bytes(),
-                    idp_subject.as_bytes(),
-                ],
-            )
-            .map_err(|e: KeyManagerError| MintError::KeyManagement(e.to_string()))?;
-        let mut eight = [0u8; 8];
-        for (dst, src) in eight.iter_mut().zip(derived.expose_secret().iter()) {
-            *dst = *src;
-        }
-        Ok(UserHandle::from_bytes(eight))
+        tatarus_crypto::keymanager::derive_user_handle(
+            key_manager,
+            &self.service_spiffe,
+            tenant,
+            idp_issuer,
+            idp_subject,
+        )
+        .map_err(|error| MintError::KeyManagement(error.to_string()))
     }
 
     /// Checks `pod_uid` against the state isolation `agent_spiffe` declares, changing nothing.

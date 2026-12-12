@@ -28,6 +28,7 @@ tatarus-trust.workspace = true
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 
 [dev-dependencies]
+tatarus-idp-events.workspace = true
 tatarus-devpki.workspace = true
 tokio.workspace = true
 proptest.workspace = true

@@ -23,7 +23,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{KeyCustody, KeyId, SpiffeId};
+use tatarus_core::{KeyCustody, KeyId, Namespace, SpiffeId, UserHandle};
 
 use crate::secret::Secret;
 use crate::sig::{PublicKey, SignError, SignatureAlgorithm, Signer};
@@ -270,6 +270,40 @@ pub trait KeyManager: Send + Sync {
         caller: &SpiffeId,
         info: &[&[u8]],
     ) -> Result<Secret<32>, KeyManagerError>;
+}
+
+/// Map a validated provider subject to the tenant's opaque user handle.
+/// Both minting and revocation must use exactly this field order and the
+/// existing eight-byte prefix. The caller is the authenticated Token Service
+/// workload, never a SPIFFE ID supplied by an event or a request header.
+///
+/// # Errors
+/// Refuses empty identifiers and propagates the key manager's access and
+/// availability checks. No fallback handle is produced.
+pub fn derive_user_handle(
+    manager: &dyn KeyManager,
+    caller: &SpiffeId,
+    tenant: &Namespace,
+    issuer: &str,
+    subject: &str,
+) -> Result<UserHandle, KeyManagerError> {
+    if issuer.is_empty() || subject.is_empty() {
+        return Err(KeyManagerError::Failed);
+    }
+    let derived = manager.derive(
+        DerivationMaster::SubjectMap,
+        caller,
+        &[
+            tenant.as_str().as_bytes(),
+            issuer.as_bytes(),
+            subject.as_bytes(),
+        ],
+    )?;
+    let mut prefix = [0u8; 8];
+    for (dst, src) in prefix.iter_mut().zip(derived.expose_secret()) {
+        *dst = *src;
+    }
+    Ok(UserHandle::from_bytes(prefix))
 }
 
 /// A root key of a key manager, used on behalf of one caller, as a
