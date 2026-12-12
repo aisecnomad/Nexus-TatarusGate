@@ -56,7 +56,7 @@ pub struct PostgresLedger {
 pub struct AdmissionState {
     /// An independently attested, unexpired automatic hold is present.
     pub held: bool,
-    /// A complete scan supports promoting a new configuration in this scope.
+    /// A recently accepted complete scan supports promotion in this scope.
     pub promotions_open: bool,
 }
 
@@ -97,6 +97,35 @@ impl PostgresAdmission {
         Ok(Self { client })
     }
 
+    /// Read the live hold for the authenticated caller immediately before
+    /// dispatch. A false result only clears this restriction. The caller still
+    /// requires ordinary policy, grant and credential checks.
+    ///
+    /// # Errors
+    /// Deny dispatch on any error, including identity expiry while awaiting
+    /// the database, a clock rollback, or missing authoritative state.
+    pub async fn hold_for_peer(
+        &self,
+        tenant: &Namespace,
+        scope: &ScopeName,
+        generation: u64,
+        peer: &tatarus_net::PeerIdentity,
+        clock: &impl tatarus_core::Clock,
+    ) -> Result<bool, LedgerError> {
+        let now = clock.now();
+        if now < peer.not_before() || now >= peer.not_after() {
+            return Err(EvidenceError::Scope.into());
+        }
+        let state = self
+            .state(tenant, scope, generation, peer.spiffe_id(), now)
+            .await?;
+        let after = clock.now();
+        if after < now || after >= peer.not_after() {
+            return Err(EvidenceError::Scope.into());
+        }
+        Ok(state.held)
+    }
+
     /// Looks up a hold and the promotion freeze in the same database snapshot.
     /// An incomplete scan freezes Registry promotion and never creates a hold.
     ///
@@ -114,7 +143,7 @@ impl PostgresAdmission {
             return Err(EvidenceError::Scope.into());
         }
         const QUERY: &str = "SELECT state.last_seen, state.frozen, held.issued_at, held.expires_at,
-                state.mode = 'enforce' AND COALESCE(state.complete_generation = state.generation, false)
+                state.mode = 'enforce' AND COALESCE(state.complete_generation = state.generation, false), state.scanner
             FROM tatarus_discovery.scope state LEFT JOIN LATERAL (
                 SELECT h.issued_at, h.expires_at
                 FROM tatarus_discovery.hold h
@@ -146,6 +175,13 @@ impl PostgresAdmission {
         let [row] = rows.as_slice() else {
             return Err(LedgerError::Unavailable);
         };
+        let scanner =
+            SpiffeId::parse(get::<&str>(row, 5)?).map_err(|_| LedgerError::Unavailable)?;
+        if scanner.namespace().as_ref() != Some(tenant)
+            || identity.trust_domain() != scanner.trust_domain()
+        {
+            return Err(EvidenceError::Scope.into());
+        }
         let last_seen = get::<Option<i64>>(row, 0)?.map(UnixMillis);
         let frozen = get::<bool>(row, 1)?;
         if last_seen.is_some_and(|seen| seen > now) {
@@ -166,7 +202,9 @@ impl PostgresAdmission {
         };
         Ok(AdmissionState {
             held,
-            promotions_open: last_seen.is_some() && get::<bool>(row, 4)? && !frozen,
+            promotions_open: last_seen.is_some_and(|seen| fresh(seen, now))
+                && get::<bool>(row, 4)?
+                && !frozen,
         })
     }
 }
