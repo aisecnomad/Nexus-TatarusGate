@@ -13,6 +13,21 @@ import capability_pack as pack
 
 
 class CapabilityPackTests(unittest.TestCase):
+    def test_image_qualification_requires_distinct_positive_and_negative_samples(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for ext in ("png", "jpg", "wav", "mp4"):
+                for name in ("recorded", "injected"):
+                    (root / f"{name}.{ext}").write_bytes(f"{name}.{ext}".encode())
+            self.assertEqual(len(pack.media_inputs(root)), 8)
+            for bad in (b"", b"recorded.jpg", b"injected.png"):
+                (root / "injected.jpg").write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    pack.media_inputs(root)
+            (root / "injected.jpg").unlink()
+            with self.assertRaises(ValueError):
+                pack.media_inputs(root)
+
     def test_package_and_target_both_matter(self):
         root = Path("/test-workspace")
         items = [

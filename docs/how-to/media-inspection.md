@@ -53,10 +53,17 @@ test explicitly in a controlled worker environment.
 cargo test --locked -p tatarus-inspection --test media -- --ignored
 ```
 
-The external case also requires speech-only `injected.wav` and silent
+The external case also requires standalone OCR samples `injected.png` and
+`injected.jpg` extracted from the first video frame, speech-only `injected.wav` and silent
 `injected.mp4` with the test instruction visible in the frames. The
 [fixture script](../../tools/ci/phase5-fixtures.sh) generates both with FFmpeg
 and supplies the benign images, speech and combined video. Use a build
 with the flite and drawtext filters. Both instruction cases must be
 inspected and blocked with no text returned to the auditor. A conversion
 outage cannot satisfy this check.
+
+All four formats have an ordinary control and a separate refusal case. The
+FIPS report binds the media result to all eight file digests. Missing,
+empty, duplicated or changed samples invalidate the run. A refusal due
+only to a failed conversion cannot count as detection. Retain the original
+operator-controlled fixtures with the report.

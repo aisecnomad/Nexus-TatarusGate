@@ -173,11 +173,22 @@ def prerequisites(environment: dict[str, str]) -> None:
     data = Path(environment.get("TATARUS_MEDIA_TESSDATA", ""))
     if not data.is_absolute() or not (data / "eng.traineddata").is_file():
         raise ValueError("require English data in TATARUS_MEDIA_TESSDATA")
-    for name in ("recorded.png", "recorded.jpg", "recorded.wav", "recorded.mp4",
-                 "injected.wav", "injected.mp4"):
-        path = Path(environment["TATARUS_MEDIA_FIXTURES"]) / name
-        if not path.is_file():
-            raise ValueError(f"missing {path.name}")
+    media_inputs(Path(environment["TATARUS_MEDIA_FIXTURES"]))
+
+
+def media_inputs(root: Path) -> dict[str, str]:
+    """Require independent, non-empty control and denial samples for each codec."""
+    checked = {}
+    for extension in ("png", "jpg", "wav", "mp4"):
+        for kind in ("recorded", "injected"):
+            path = root / f"{kind}.{extension}"
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"missing or invalid {path.name}")
+            checksum = digest(path)
+            if checksum in checked.values():
+                raise ValueError(f"duplicate media sample {path.name}")
+            checked[path.name] = checksum
+    return checked
 
 
 def select(messages: list[dict], source: Path, required=REQUIRED) -> dict:
@@ -301,6 +312,8 @@ def inspect_pack(
 ) -> list[dict]:
     if execute:
         prerequisites(environment)
+        fixtures = Path(environment["TATARUS_MEDIA_FIXTURES"])
+        original = media_inputs(fixtures)
     raw = subprocess.check_output(
         [*cargo, "--no-run", "--message-format=json"],
         cwd=source,
@@ -381,6 +394,12 @@ def inspect_pack(
                 "result": "passed" if run else "listed",
             }
         )
+    if execute:
+        if media_inputs(fixtures) != original:
+            raise ValueError("media samples changed during qualification")
+        for result in results:
+            if result["test"] == "inspected_media_uses_the_real_conversion_executable":
+                result["fixture_sha256"] = original
     return results
 
 
