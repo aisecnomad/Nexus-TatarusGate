@@ -15,7 +15,7 @@ use tatarus_exchange_proof::{
     verify_and_consume_async,
 };
 use tatarus_net::IdentitySource;
-use tatarus_postgres_replay::PostgresReplay;
+use tatarus_postgres_replay::{LimitedMint, PostgresReplay};
 use tatarus_token_service::{ExchangeCaller, ExchangeRequest};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -28,6 +28,12 @@ pub(crate) struct Database {
     identity: SpiffeId,
     database: String,
     writer: String,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Requirements {
+    pub(crate) federation: bool,
+    pub(crate) cumulative: bool,
 }
 
 impl Database {
@@ -53,7 +59,7 @@ impl Database {
     async fn connect(
         &self,
         source: &Arc<IdentitySource>,
-        federation: bool,
+        required: Requirements,
     ) -> Result<PostgresReplay, ReplayError> {
         let session = PostgresReplay::connect(
             source.clone(),
@@ -63,8 +69,13 @@ impl Database {
             &self.writer,
         )
         .await?;
-        if federation {
-            session.with_federation().await
+        let session = if required.federation {
+            session.with_federation().await?
+        } else {
+            session
+        };
+        if required.cumulative {
+            session.with_cumulative_limits().await
         } else {
             Ok(session)
         }
@@ -73,12 +84,12 @@ impl Database {
     pub(crate) async fn open(
         self,
         source: Arc<IdentitySource>,
-        federation: bool,
+        required: Requirements,
     ) -> Result<Writer, ReplayError> {
-        let session = self.connect(&source, federation).await?;
+        let session = self.connect(&source, required).await?;
         Ok(Writer {
             config: self,
-            federation,
+            required,
             source,
             slot: AsyncMutex::new(Some(session)),
         })
@@ -87,7 +98,7 @@ impl Database {
 
 pub(crate) struct Writer {
     config: Database,
-    federation: bool,
+    required: Requirements,
     source: Arc<IdentitySource>,
     slot: AsyncMutex<Option<PostgresReplay>>,
 }
@@ -107,9 +118,14 @@ impl AsyncReplayStore for Writer {
 enum Reservation<'a> {
     Proof(&'a SpiffeId, &'a Jti),
     Federated(&'a Sha256Digest),
+    Mint(&'a LimitedMint),
 }
 
 impl Writer {
+    pub(crate) async fn reserve_mint(&self, mint: &LimitedMint) -> Result<(), ReplayError> {
+        self.reserve(Reservation::Mint(mint), mint.expires_at).await
+    }
+
     async fn reserve(
         &self,
         reservation: Reservation<'_>,
@@ -123,12 +139,13 @@ impl Writer {
             let mut slot = self.slot.lock().await;
             let session = match slot.take() {
                 Some(session) => session,
-                None => self.config.connect(&self.source, self.federation).await?,
+                None => self.config.connect(&self.source, self.required).await?,
             };
             if started.elapsed() >= POSTGRES {
                 return Err(ReplayError::Unavailable);
             }
             let result = match reservation {
+                Reservation::Mint(mint) => session.reserve_mint(mint).await,
                 Reservation::Proof(actor, nonce) => session.consume(actor, nonce, expires_at).await,
                 Reservation::Federated(key) => session.consume_federated(key, expires_at).await,
             };
@@ -430,3 +447,6 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod replicated;
+
+#[cfg(all(test, unix))]
+mod limited;

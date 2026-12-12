@@ -99,8 +99,8 @@ produces a new mint record. Use the trace ID to correlate logs.
 Both `none` and `single_replica_memory` retain the provider's local guard
 only for the life of the process. Never mix authorities. If the guard is lost,
 drain the edge and wait out all potentially replayable provider credentials.
-Keep one service instance because live trees, sessions and running totals
-still have separate persistence requirements. To roll back, preserve the
+Keep one service instance because live trees, sessions and call budgets
+remain local. To roll back, preserve the
 writer and its watermark, drain outstanding credentials and sign the
 previous bindings under a higher catalog version before restarting.
 

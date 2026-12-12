@@ -24,6 +24,35 @@ const CONSUME: &str = "SELECT CASE WHEN current_setting('synchronous_standby_nam
     AND current_setting('synchronous_commit') = 'remote_apply'
     THEN tatarus_proof.consume($1::text, $2::text::uuid, $3::bigint) END";
 
+const RESERVE_MINT: &str = "SELECT tatarus_proof.reserve_mint(
+    $1::bytea,$2::bytea,$3::bytea,$4::bytea,$5::text::numeric,$6::text::numeric,$7::bigint,$8::bigint)";
+const MINT_WRITER: &str = "SELECT has_function_privilege(current_user,
+    'tatarus_proof.reserve_mint(bytea,bytea,bytea,bytea,numeric,numeric,bigint,bigint)', 'EXECUTE')
+    AND NOT has_table_privilege(current_user, 'tatarus_proof.limited_mint','DELETE,TRUNCATE,TRIGGER')
+    AND NOT has_any_column_privilege(current_user, 'tatarus_proof.limited_mint','SELECT,INSERT,UPDATE,REFERENCES')
+    AND current_setting('transaction_isolation') = 'read committed'";
+
+/// Authority derived from a verified operation, the catalog and the signed
+/// token. The database sees no credential, principal or request bytes.
+pub struct LimitedMint {
+    /// Domain-separated operation identity.
+    pub operation: Sha256Digest,
+    /// Digest of the exact signed token that would be released.
+    pub mint: Sha256Digest,
+    /// Tenant, tool and verified user.
+    pub user: Sha256Digest,
+    /// Tenant, tool and calling agent entry.
+    pub agent: Sha256Digest,
+    /// Minor units extracted from the bound canonical request.
+    pub amount: u64,
+    /// Signed maximum for each of the two counters.
+    pub ceiling: u64,
+    /// Signed rolling window.
+    pub window: Duration,
+    /// Never accept a commit at or beyond token expiry.
+    pub expires_at: UnixMillis,
+}
+
 const FEDERATED: &str = "SELECT tatarus_proof.consume_federated($1::bytea, $2::bigint)";
 const FEDERATED_WRITER: &str = "SELECT has_function_privilege(
     current_user, 'tatarus_proof.consume_federated(bytea,bigint)', 'EXECUTE')";
@@ -78,6 +107,7 @@ pub struct PostgresReplay {
     session: Mutex<Option<Session>>,
     statement: Statement,
     federated: Option<Statement>,
+    cumulative: Option<Statement>,
     source: Arc<IdentitySource>,
     identity: Arc<WorkloadIdentity>,
     peer: PeerIdentity,
@@ -215,6 +245,7 @@ impl PostgresReplay {
                 session: Mutex::new(Some(session)),
                 statement,
                 federated: None,
+                cumulative: None,
                 source,
                 identity,
                 peer,
@@ -301,6 +332,25 @@ impl PostgresReplay {
     /// # Errors
     /// Fails closed on missing privileges, unavailable storage or timeout.
     pub async fn with_federation(mut self) -> Result<Self, ReplayError> {
+        self.federated = Some(self.prepare_writer(FEDERATED_WRITER, FEDERATED).await?);
+        Ok(self)
+    }
+
+    /// Check the additional migration and least-privilege grant for a
+    /// catalog with high-impact cumulative limits before serving traffic.
+    ///
+    /// # Errors
+    /// Refuses unavailable storage, unsupported isolation, or incorrect grants.
+    pub async fn with_cumulative_limits(mut self) -> Result<Self, ReplayError> {
+        self.cumulative = Some(self.prepare_writer(MINT_WRITER, RESERVE_MINT).await?);
+        Ok(self)
+    }
+
+    async fn prepare_writer(
+        &mut self,
+        privileges: &str,
+        query: &str,
+    ) -> Result<Statement, ReplayError> {
         let prepare = async {
             let session = self
                 .session
@@ -309,7 +359,7 @@ impl PostgresReplay {
                 .ok_or(ReplayError::Unavailable)?;
             let allowed: bool = session
                 .client
-                .query_one(FEDERATED_WRITER, &[])
+                .query_one(privileges, &[])
                 .await
                 .and_then(|row| row.try_get(0))
                 .map_err(|_| ReplayError::Unavailable)?;
@@ -318,17 +368,45 @@ impl PostgresReplay {
             }
             session
                 .client
-                .prepare(FEDERATED)
+                .prepare(query)
                 .await
                 .map_err(|_| ReplayError::Unavailable)
         };
-        self.federated = Some(
-            timeout(POSTGRES, prepare)
-                .await
-                .map_err(|_| ReplayError::Unavailable)??,
-        );
+        let statement = timeout(POSTGRES, prepare)
+            .await
+            .map_err(|_| ReplayError::Unavailable)??;
         self.valid_session()?;
-        Ok(self)
+        Ok(statement)
+    }
+
+    /// Commit one limited mint and both reservations atomically. The database
+    /// timestamps the row under both locks. Decimal parameters preserve u64.
+    ///
+    /// # Errors
+    /// A duplicate or exhausted limit is [`ReplayError::AlreadyUsed`].
+    /// An unconfigured writer, expired token or uncertain commit is unavailable.
+    pub async fn reserve_mint(&self, request: &LimitedMint) -> Result<(), ReplayError> {
+        let statement = self.cumulative.as_ref().ok_or(ReplayError::Unavailable)?;
+        let window =
+            i64::try_from(request.window.as_millis()).map_err(|_| ReplayError::Unavailable)?;
+        if window <= 0 || !request.window.subsec_nanos().is_multiple_of(1_000_000) {
+            return Err(ReplayError::Unavailable);
+        }
+        self.reserve(
+            statement,
+            &[
+                &request.operation.as_bytes().as_slice(),
+                &request.mint.as_bytes().as_slice(),
+                &request.user.as_bytes().as_slice(),
+                &request.agent.as_bytes().as_slice(),
+                &request.amount.to_string(),
+                &request.ceiling.to_string(),
+                &window,
+                &request.expires_at.as_millis(),
+            ],
+            request.expires_at,
+        )
+        .await
     }
 
     /// Spend a verified provider token's replay key through its full expiry.

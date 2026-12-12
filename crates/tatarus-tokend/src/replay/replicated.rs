@@ -226,13 +226,24 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         database: "postgres".into(),
         writer: "proof_writer".into(),
     };
-    assert!(config(&client).open(source.clone(), false).await.is_err());
-    let writer = config(&server).open(source.clone(), false).await.unwrap();
+    assert!(
+        config(&client)
+            .open(source.clone(), Requirements::default())
+            .await
+            .is_err()
+    );
+    let writer = config(&server)
+        .open(source.clone(), Requirements::default())
+        .await
+        .unwrap();
     let expiry = SystemClock.now().plus(Duration::from_secs(60));
     let nonce = Jti::from_random([3; 16]);
     writer.consume(&actor, &nonce, expiry).await.unwrap();
     drop(writer);
-    let restart = config(&server).open(source.clone(), false).await.unwrap();
+    let restart = config(&server)
+        .open(source.clone(), Requirements::default())
+        .await
+        .unwrap();
     assert_eq!(
         restart.consume(&actor, &nonce, expiry).await,
         Err(ReplayError::AlreadyUsed)
@@ -251,19 +262,36 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         .unwrap();
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "2");
     drop(restart);
+    let federation = Requirements {
+        federation: true,
+        cumulative: false,
+    };
     // Proof-only deployments work before the migration. An OIDC service
     // cannot start until both the function and the scoped grant exist.
-    assert!(config(&server).open(source.clone(), true).await.is_err());
+    assert!(
+        config(&server)
+            .open(source.clone(), federation)
+            .await
+            .is_err()
+    );
     db.sql(include_str!(
         "../../../tatarus-exchange-proof/sql/federation.sql"
     ));
-    assert!(config(&server).open(source.clone(), true).await.is_err());
+    assert!(
+        config(&server)
+            .open(source.clone(), federation)
+            .await
+            .is_err()
+    );
     db.sql(
         "GRANT EXECUTE ON FUNCTION tatarus_proof.consume_federated(bytea,bigint) TO proof_writer",
     );
     let open = async || {
         Authority::Postgres(Box::new(
-            config(&server).open(source.clone(), true).await.unwrap(),
+            config(&server)
+                .open(source.clone(), federation)
+                .await
+                .unwrap(),
         ))
     };
     let first = open().await;
@@ -296,4 +324,103 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         Err(ReplayError::AlreadyUsed)
     );
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "3");
+
+    drop(restarted);
+    let both = Requirements {
+        federation: true,
+        cumulative: true,
+    };
+    let connect = async || config(&server).open(source.clone(), both).await;
+    assert!(connect().await.is_err());
+    db.sql(include_str!(
+        "../../../tatarus-exchange-proof/sql/cumulative.sql"
+    ));
+    assert!(connect().await.is_err());
+    db.sql("GRANT EXECUTE ON FUNCTION tatarus_proof.reserve_mint(bytea,bytea,bytea,bytea,numeric,numeric,bigint,bigint) TO proof_writer");
+    db.sql("GRANT SELECT ON tatarus_proof.limited_mint TO proof_writer");
+    assert!(connect().await.is_err());
+    db.sql("REVOKE SELECT ON tatarus_proof.limited_mint FROM proof_writer");
+    let first = connect().await.unwrap();
+    let second = connect().await.unwrap();
+    let charge = |op: u8, user: u8, agent: u8, amount: u64| LimitedMint {
+        operation: sha256(&[0, op]),
+        mint: sha256(&[1, op]),
+        user: sha256(&[2, user]),
+        agent: sha256(&[3, agent]),
+        amount,
+        ceiling: 100,
+        window: Duration::from_secs(3600),
+        expires_at: SystemClock.now().plus(Duration::from_secs(60)),
+    };
+    let deny = Err(ReplayError::AlreadyUsed);
+    // Each pair would fit independently. Exercise both lock dimensions.
+    for (a, b) in [
+        (charge(1, 1, 1, 60), charge(2, 1, 2, 60)),
+        (charge(3, 3, 3, 60), charge(4, 4, 3, 60)),
+    ] {
+        let (one, two) = tokio::join!(first.reserve_mint(&a), second.reserve_mint(&b));
+        assert!(
+            (one == Ok(()) && two == deny) || (one == deny && two == Ok(())),
+            "{one:?} {two:?}"
+        );
+    }
+    assert_eq!(
+        db.sql("SELECT count(*),sum(amount) FROM tatarus_proof.limited_mint"),
+        "2|120"
+    );
+    drop(first);
+    drop(second);
+    let fresh = connect().await.unwrap();
+    assert_eq!(fresh.reserve_mint(&charge(5, 1, 5, 41)).await, deny);
+    assert_eq!(fresh.reserve_mint(&charge(6, 5, 3, 41)).await, deny);
+    let last = charge(7, 1, 3, 40);
+    fresh.reserve_mint(&last).await.unwrap();
+    let mut duplicate = charge(7, 8, 8, 10);
+    duplicate.mint = sha256(b"resigned");
+    assert_eq!(fresh.reserve_mint(&duplicate).await, deny);
+    let mut duplicate_token = charge(8, 8, 8, 10);
+    duplicate_token.mint = last.mint;
+    assert_eq!(fresh.reserve_mint(&duplicate_token).await, deny);
+    assert_eq!(
+        db.sql("SELECT count(*),sum(amount) FROM tatarus_proof.limited_mint"),
+        "3|160"
+    );
+    assert_eq!(db.sql(terminate), "t");
+    assert_eq!(
+        fresh.reserve_mint(&charge(9, 9, 9, 25)).await,
+        Err(ReplayError::Unavailable)
+    );
+    assert_eq!(fresh.reserve_mint(&charge(10, 1, 6, 1)).await, deny);
+    let mut wide = charge(11, 10, 10, u64::MAX);
+    wide.ceiling = u64::MAX;
+    fresh.reserve_mint(&wide).await.unwrap();
+    assert_eq!(fresh.reserve_mint(&charge(12, 10, 10, 1)).await, deny);
+    // Simulate the end of a rolling window without sleeping an hour.
+    db.sql("SET synchronous_commit=remote_apply; UPDATE tatarus_proof.limited_mint SET reserved_ms=reserved_ms-3601000");
+    fresh.reserve_mint(&charge(13, 1, 3, 100)).await.unwrap();
+    assert_eq!(fresh.reserve_mint(&duplicate).await, deny);
+    assert_eq!(
+        db.sql("SELECT count(*) FROM tatarus_proof.limited_mint"),
+        "5"
+    );
+
+    // The same gate must apply through the actual mTLS exchange route.
+    use limited::Path::{Direct, Forwarded, ReceiptOutage, Vouched};
+    let count = "SELECT count(*),sum(amount) FROM tatarus_proof.limited_mint WHERE reserved_ms > (extract(epoch FROM clock_timestamp())*1000)::bigint - 3600000";
+    assert_eq!(db.sql(count), "1|100");
+    limited::exchange(Some(connect().await.unwrap()), 70, 60, Vouched, 401).await;
+    limited::exchange(None, 71, 60, Direct, 503).await;
+    assert_eq!(db.sql(count), "1|100");
+    limited::exchange(Some(connect().await.unwrap()), 72, 60, Direct, 200).await;
+    assert_eq!(db.sql(count), "2|160");
+    limited::exchange(Some(connect().await.unwrap()), 73, 60, Direct, 403).await;
+    limited::exchange(Some(connect().await.unwrap()), 74, 60, Forwarded, 403).await;
+    assert_eq!(db.sql(count), "2|160");
+    limited::exchange(Some(connect().await.unwrap()), 75, 20, Forwarded, 200).await;
+    assert_eq!(db.sql(count), "3|180");
+    // A lost Receipt WAL acknowledgement never refunds an uncertain debit.
+    limited::exchange(Some(connect().await.unwrap()), 76, 20, ReceiptOutage, 503).await;
+    assert_eq!(db.sql(count), "4|200");
+    limited::exchange(Some(connect().await.unwrap()), 77, 1, Forwarded, 403).await;
+    assert_eq!(db.sql(count), "4|200");
 }

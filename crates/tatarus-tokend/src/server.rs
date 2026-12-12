@@ -410,6 +410,13 @@ impl TokenEndpoint {
             Err(failure) => return failure.into_response(trace),
         };
 
+        // Both exchange routes arrive here. The local signature is private
+        // until PostgreSQL commits the mint identity and both reservations,
+        // and the independent Receipt WAL acknowledges the record.
+        if let Err((reason, detail)) = self.reserve_cumulative(&minted, deadline).await {
+            return self.withhold(&minted, reason, detail, trace);
+        }
+
         // The record comes before the token. A token that leaves with no record behind it is
         // one the audit trail cannot account for. The record has until the request's deadline
         // and no longer, whatever the log's own deadline is: a token whose record is not
@@ -443,7 +450,76 @@ impl TokenEndpoint {
                 );
             }
         }
+        if minted.token.cumulative_charge().is_some()
+            && (Instant::now() >= deadline || !self.still_current(&minted))
+        {
+            return self.withhold(
+                &minted,
+                Reason::DependencyUnavailable,
+                "mint authority changed during recording",
+                trace,
+            );
+        }
         ok_response(&token_response(&minted.token, minted.at))
+    }
+
+    async fn reserve_cumulative(
+        &self,
+        minted: &Minted,
+        deadline: Instant,
+    ) -> Result<(), (Reason, &'static str)> {
+        let Some(charge) = minted.token.cumulative_charge() else {
+            return Ok(());
+        };
+        let Some(Authority::Postgres(writer)) = &self.replay else {
+            return Err((Reason::DependencyUnavailable, "missing cumulative writer"));
+        };
+        let expiry = minted
+            .token
+            .claims
+            .exp
+            .checked_mul(1000)
+            .ok_or((Reason::DependencyUnavailable, "invalid mint expiry"))?;
+        if Instant::now() >= deadline || !self.still_current(minted) {
+            return Err((
+                Reason::DependencyUnavailable,
+                "stale mint before cumulative commit",
+            ));
+        }
+        let request = tatarus_postgres_replay::LimitedMint {
+            operation: charge.operation,
+            mint: tatarus_crypto::sha256(minted.token.compact_jws.as_bytes()),
+            user: charge.user,
+            agent: charge.agent,
+            amount: charge.amount,
+            ceiling: charge.ceiling,
+            window: charge.window,
+            expires_at: UnixMillis(expiry),
+        };
+        match tokio::time::timeout_at(deadline, writer.reserve_mint(&request)).await {
+            Ok(Ok(())) if self.still_current(minted) => Ok(()),
+            Ok(Ok(())) => Err((
+                Reason::DependencyUnavailable,
+                "mint authority changed during cumulative commit",
+            )),
+            Ok(Err(ReplayError::AlreadyUsed)) => {
+                Err((Reason::PolicyDenied, "cumulative policy refused the mint"))
+            }
+            Ok(Err(ReplayError::Unavailable)) | Err(_) => Err((
+                Reason::DependencyUnavailable,
+                "cumulative commit unavailable",
+            )),
+        }
+    }
+
+    fn still_current(&self, minted: &Minted) -> bool {
+        let now = self.clock.now();
+        now >= minted.at
+            && now.as_secs() < minted.token.claims.exp
+            && self
+                .revocation
+                .current()
+                .is_ok_and(|current| current == minted.revocations)
     }
 
     /// Refuses a request whose mint has no record behind it, after taking the mint back as far
@@ -783,7 +859,7 @@ impl TokenEndpoint {
         // Authenticate before charging a shared slot. Do not hold the mint
         // lock across a database wait. A retry after an uncertain commit or
         // a later refusal always needs a fresh provider credential.
-        let (pending, _) = self
+        let (pending, _, _) = self
             .with_service(|service| {
                 start_mint(
                     service,
@@ -840,7 +916,11 @@ impl TokenEndpoint {
             )
         })
         .map_err(|ServiceUnavailable| Failure::Unavailable)?
-        .map(|(token, at)| Minted { token, at })
+        .map(|(token, at, revocations)| Minted {
+            token,
+            at,
+            revocations,
+        })
     }
 }
 
@@ -848,6 +928,7 @@ impl TokenEndpoint {
 struct Minted {
     token: MintedToken,
     at: UnixMillis,
+    revocations: Arc<RevocationSet>,
 }
 
 /// What must hold at the moment a mint starts, checked in this order with the service's lock
@@ -868,14 +949,14 @@ fn start_mint<S, T>(
     revocation: &dyn RevocationSource,
     clock: &dyn Clock,
     mint: impl FnOnce(&mut S, &RevocationSet, UnixMillis) -> Result<T, MintError>,
-) -> Result<(T, UnixMillis), Failure> {
+) -> Result<(T, UnixMillis, Arc<RevocationSet>), Failure> {
     if Instant::now() >= deadline {
         return Err(Failure::Late);
     }
     let revocations = revocation.current().map_err(|_| Failure::Stale)?;
     let at = clock.now();
     let token = mint(service, &revocations, at).map_err(Failure::Mint)?;
-    Ok((token, at))
+    Ok((token, at, revocations))
 }
 
 /// The lock on the service is poisoned.
@@ -1263,7 +1344,7 @@ mod tests {
         ));
         let source = Counting::new(true, held.clone());
         let clock = ManualClock::new(NOW);
-        let (seen, at) = start_mint(
+        let (seen, at, snapshot) = start_mint(
             &mut (),
             with_time_left(),
             &source,
@@ -1276,6 +1357,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seen, held);
+        assert_eq!(*snapshot, held);
         assert_eq!(at, NOW);
         assert_eq!(source.asked(), 1);
     }
@@ -1341,7 +1423,7 @@ mod tests {
     fn a_refusal_of_the_mint_is_passed_on_as_it_is() {
         let source = Counting::new(true, RevocationSet::new());
         let clock = ManualClock::new(NOW);
-        let result: Result<((), UnixMillis), Failure> =
+        let result: Result<((), UnixMillis, Arc<RevocationSet>), Failure> =
             start_mint(&mut (), with_time_left(), &source, &clock, |(), _, _| {
                 Err(MintError::HighAssuranceRequiresFreshPop)
             });

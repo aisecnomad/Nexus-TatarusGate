@@ -114,6 +114,7 @@ impl KeyManager for HardwareManager<'_> {
 /// The Receipt WAL's side: the roots its readers pin, and the enrolment key that certifies node
 /// audit keys.
 pub(crate) struct ReceiptWal {
+    start: UnixMillis,
     roots: TrustRoots,
     enrolment_key: SigningKey,
     enrolment_cert: Envelope,
@@ -124,14 +125,18 @@ pub(crate) struct ReceiptWal {
 
 impl ReceiptWal {
     pub(crate) fn new(world: &Phase1World) -> Self {
+        Self::at(world, T0)
+    }
+
+    pub(crate) fn at(world: &Phase1World, start: UnixMillis) -> Self {
         let manager = HardwareManager(&world.km);
         let roots: Vec<TrustRoot> = RootKeyClass::ALL
             .into_iter()
             .map(|class| TrustRoot {
                 class,
                 key: manager.root_public_key(class).unwrap(),
-                not_before: T0,
-                not_after: T0.plus(HOUR.saturating_mul(24)),
+                not_before: start,
+                not_after: start.plus(HOUR.saturating_mul(24)),
             })
             .collect();
         let document = TrustRootsDocument::new(
@@ -155,13 +160,14 @@ impl ReceiptWal {
                 key: enrolment_key.public_key(),
                 subject: enrolment.clone(),
                 pod_uid: None,
-                issued_at: T0,
-                not_before: T0,
-                not_after: T0.plus(HOUR.saturating_mul(10)),
+                issued_at: start,
+                not_before: start,
+                not_after: start.plus(HOUR.saturating_mul(10)),
             },
         )
         .unwrap();
         Self {
+            start,
             roots,
             enrolment_key,
             enrolment_cert,
@@ -183,9 +189,9 @@ impl ReceiptWal {
                         key: key.public_key(),
                         subject: node.clone(),
                         pod_uid: None,
-                        issued_at: T0,
-                        not_before: T0,
-                        not_after: T0.plus(HOUR.saturating_mul(9)),
+                        issued_at: self.start,
+                        not_before: self.start,
+                        not_after: self.start.plus(HOUR.saturating_mul(9)),
                     },
                 )
                 .unwrap();
@@ -234,7 +240,7 @@ impl ReceiptWal {
     /// for `node`, with the chain it was stored with.
     pub(crate) fn wire(&self, node: &SpiffeId, statement: &Statement, position: u64) -> WireRecord {
         let (key, chain) = self.node(node);
-        let at = T0.plus(MINUTE);
+        let at = self.start.plus(MINUTE);
         let signer: Arc<dyn Signer> = key;
         let clock: &dyn Clock = &ManualClock::new(at);
         let record = NodeSigner::new(signer, chain.clone(), &self.roots, at)
@@ -256,7 +262,7 @@ impl ReceiptWal {
         statement: Statement,
     ) -> (VerifiedRecords, Vec<UnverifiedRecord>) {
         let (key, chain) = self.node(node);
-        let at = T0.plus(MINUTE);
+        let at = self.start.plus(MINUTE);
         let signer: Arc<dyn Signer> = key;
         let clock: &dyn Clock = &ManualClock::new(at);
         let record = NodeSigner::new(signer, chain.clone(), &self.roots, at)

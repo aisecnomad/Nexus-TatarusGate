@@ -263,9 +263,9 @@ reason says where to look.
   ID of the process's own trust domain and a pod UID. Restrict the port with a
   network policy as well: the allowlist decides who is served, and the policy
   decides who can open a connection.
-- Treat every restart as a reset of the cumulative limits and of every live
-  tree ([TD1](../kernel/known-limits.md#tatarus-tokend)). Alert on the
-  `token service listening` line.
+- A restart loses live trees and their local budgets. Signed cumulative
+  limits require [shared reservations](#cumulative-limits). Alert on
+  `token service listening` and verify the original writer before resuming.
 - The allowances limit one workload, so that a compromised or faulty caller
   cannot take the service from the others or open trees without end. They are
   kept in memory, per pod and by this process alone, and a gateway's is shared
@@ -278,6 +278,61 @@ reason says where to look.
   makes it refuse every mint until it is restarted ([TD10](../kernel/known-limits.md#tatarus-tokend)).
 - The catalog version only moves forward. To roll back, sign the earlier
   content as a new, higher version.
+
+## Cumulative limits
+
+A signed backend with any `cumulative_limits` requires `replay.postgres`.
+Both configuration checks reject other modes. The listener opens only
+after the writer verifies the additional function and its privileges.
+An embedded endpoint without a writer also refuses limited exchanges.
+
+1. Stop limited routes and drain outstanding calls. Preserve the history
+   when migrating. For a legacy memory-only installation, wait out the
+   longest applicable spending window after the last possible spend.
+   Carry forward outstanding operation identities or let their intents
+   expire before enabling a new writer.
+2. Use one fenced home database per tenant across all callers and clusters.
+   Use the [proof writer setup](token-proof-replay.md) and install
+   [cumulative.sql](../../crates/tatarus-exchange-proof/sql/cumulative.sql)
+   after `replay.sql` as the migration owner. Keep the signed policy uniform.
+   Give the restricted writer just this additional grant.
+
+   ```sql
+   GRANT EXECUTE ON FUNCTION tatarus_proof.reserve_mint(
+       bytea,bytea,bytea,bytea,numeric,numeric,bigint,bigint
+   ) TO proof_writer;
+   ```
+
+3. Verify a limited call and an over-limit refusal using distinct recorded
+   intents. Monitor policy denials, dependency and receipt failures, replica
+   lag, clock health, table growth and writer deadlines. Keep a single
+   service instance while trees, sessions and call budgets remain local.
+
+For both direct and proven forwarded exchanges, the service validates the
+intent and canonical bytes and prepares a signed token locally. It commits
+the operation and token digests with the amount and both counter keys in
+one PostgreSQL row. Each key includes the namespace, backend, tool and
+holder type. The database timestamps the charge after acquiring both
+transaction locks. It checks the user and agent windows separately.
+A charge at the exact ceiling fits. A duplicate or exhausted total returns
+403. The service waits for synchronous commit and then a separate Receipt
+WAL acknowledgement before releasing the token.
+
+An uncertain commit or failed receipt returns 503. A committed charge
+continues to count through its window, including after a restart. The
+database retains operation identities and currently gives no early credit
+for a rejected downstream call. The local tree charge can also survive a
+database denial. Reconcile the operation with the WAL before any retry.
+Never retry an uncertain business action under a new operation ID without
+first resolving its outcome. For rollback, close limited routes and retain
+the table and WAL. An old binary cannot enforce the shared totals.
+
+To reproduce with PostgreSQL 17.12 binaries on the path, as a non-root user,
+run the following disposable primary and physical standby test.
+
+```sh
+cargo test --locked -p tatarus-tokend --lib postgres_nonce -- --ignored
+```
 
 ## Revocation recovery
 
