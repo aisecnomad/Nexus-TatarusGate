@@ -3,10 +3,12 @@
 //! `DEP-074`, `DEP-206`, `DEP-207`, `DEP-233`, `DEP-234`, `DEP-268`,
 //! `OBS-161`, `OPS-026`, `OPS-086`, `OPS-121`).
 
+mod coverage;
 pub mod drill;
 pub mod partition;
 pub mod tier;
 
+pub use coverage::{ClusterDrillError, ClusterDrillReport, ClusterDrills};
 pub use drill::{
     CROSS_CLUSTER_DRILL_INTERVAL, CrossClusterKillDrill, DRILL_STALENESS_LIMIT, KillDrillError,
     KillDrillReport, KillDrillSample, MAX_DRILL_SAMPLES, NOT_APPLIED_LATENCY_MS,
