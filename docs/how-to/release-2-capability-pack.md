@@ -2,20 +2,33 @@
 
 Use a dedicated, clean Linux checkout with full parent history. The parent
 commits in [the manifest](../../tools/ci/capability_pack.py) bind the
-combined matrix, signed findings and admission, and the framework adapters.
+combined matrix, signed findings, admission, controller, framework adapters and FIPS transform.
+The reviewed model and Envoy hashes are checked independently of the runner environment.
 A change to those parents needs review and a fresh run. Keep all receipts
 with the exact commit under test. A merge or rebuild creates a new candidate.
+
+The governance group must include all six controller passes on one binary.
+Row 4 must cover the wrong approval type, single redemption, alternate root
+access and renewal of a token issued before payment protection was enabled.
 
 ## What each run proves
 
 - `python3 -B tools/ci/build_fips.py --regression` checks the FIPS build,
-  runs ordinary workspace tests and requires all five external cases to
-  exist in the compiled test inventory. It emits no capability report.
+  runs ordinary workspace tests and separately executes every exact case
+  under the [thirteen architecture rows](../../tools/ci/capability_matrix.py)
+  and governance. It also compiles the staged Go controller with the
+  race detector and checks six exact admission, discovery and route
+  publication tests. The Go test binary has its own digest and makes
+  no FIPS claim. Install the workflow's Go toolchain and a C compiler.
+  It inventories the 34 external tests and three
+  release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
   failed or skipped case, changed executable or wrong ancestry prevents
   publication. A previous report is never replaced. Record a failed run
-  separately and retry with a fresh output path.
+  separately and retry with a fresh output path. Every ignored functional
+  case in the compiled Rust harnesses must be classified and executed. A new
+  or missing ignored case fails the run.
 
 ## Run the external cases
 
@@ -23,7 +36,13 @@ Use the toolchain and pinned bindgen in the
 [build workflow](../../.github/workflows/fips-candidate.yml). Run as an
 unprivileged user on a worker with loopback and Unix sockets, PostgreSQL
 17+ server and matching client tools including `pg_dump` and `pg_restore`,
-OpenSSL and curl. Configure the checksum-verified binaries in
+OpenSSL, curl and a disposable Docker daemon for the digest-pinned PostgreSQL
+replay tests. Use Go 1.26.11 with `GOTOOLCHAIN=local` and set
+`TATARUS_ENVOY_BIN` to the absolute path of the executable pinned by
+[the stock Envoy 1.40.2 workflow](../../.github/workflows/envoy-wire-server.yml).
+Set `TATARUS_SPIRE_ARCHIVE` to the absolute path of the Linux
+amd64 musl archive pinned by the [SPIRE rehearsal](../../examples/spire-workload-api/rehearse.py).
+Configure the checksum-verified binaries in
 [`TATARUS_KUBE_FIXTURES`](reviewed-workload-admission.md) and all paths
 and the model digest in the [media fixture guide](media-inspection.md).
 Use controlled fixtures with no customer data or production credentials.
@@ -34,13 +53,61 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
   --regression --capability-report "$out/results.json"
 ```
 
-Expect exactly five passed cases. Check memory persistence and erasure,
+The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
+and saves a version 2 report after all checks pass. Inspect the result against
+the manifest. Require every row from 1 through 13, the separate governance
+group and exactly 34 external passes. Each named case must run once in
+the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
+an ordinary library in place of a test binary and changed executable hashes.
+
+Check memory persistence and erasure,
 discovery replay and budget, admission through the API server, watch-store
-authorisation and restore, and real recorded media conversion. Compare
-the commit, parents, OS, kernel, target and executable hashes against the
+authorisation and restore, and real recorded media conversion. Check
+the five durable exchange-proof cases, native PostgreSQL replay, SPIRE
+rotation and withdrawal, and SPIRE outage and recovery. Require all 15 stock
+Envoy wire cases, the external processor read and outage case, grpc-go
+interoperability, three live taint checks and the token service nonce restart
+and session-loss check. Compare the commit, parents, OS, kernel, target and executable hashes against the
 approved candidate. Retain the workflow run and fixture provenance with
 the report. The report is unsigned and cannot certify an environment,
 supply an independent audit or establish a deployment result.
+
+## Release measurements
+
+Hosted CI lists the three release-only measurements in
+`release_measurements_pending`. It cannot establish timing on the reference
+hardware. On a dedicated, quiet reference worker, use the same fixtures
+and commit with a fresh target and report path.
+
+```sh
+out="$(mktemp -d)"
+python3 -B tools/ci/build_fips.py --target-dir "$out/build" --regression \
+  --release-measurements --capability-report "$out/release-results.json"
+```
+
+This uses the release test profile throughout. It requires the signing,
+hook-cost and Cedar latency tests to run, prints their measurements, and
+will only publish a report with an empty pending list after all three pass.
+Keep the raw timings and reference worker configuration with the result.
+
+## Interpreting a candidate
+
+The engineering matrix exercises spotlighting, fast-path detection, auditing,
+Cedar, routing, converted media, MNPI, W3C context and receipts, identity,
+delegation, data planes, mode restrictions and memory. The exact cases are
+regression checks with different scopes. A passing row alone cannot certify
+production latency, a deployed data plane, an enterprise provider or a managed
+workstation. Require the same revision to pass Verified CI, including the native
+framework tests, Node bridge, controller race tests and isolation checks.
+
+For RMP-122 through RMP-125, retain the verified inventory and builder refusal
+results alongside the controller's unchanged snapshot and xDS assertions,
+the scanner budget and interrupted scan results and the API server persistence
+checks. For RMP-126 retain the module startup and binary digest. For RMP-127
+reconcile each row against deployment evidence. The [acceptance register](../traceability/acceptance.md)
+remains authoritative. RMP-120 requires four consecutive weeks of soak evidence,
+game-day records and an independent external red-team report. Never turn a CI
+report into operational sign-off.
 
 ## Promotion and recovery
 

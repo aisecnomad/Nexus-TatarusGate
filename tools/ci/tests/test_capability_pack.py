@@ -18,19 +18,97 @@ class CapabilityPackTests(unittest.TestCase):
         items = [
             {
                 "reason": "compiler-artifact",
-                "target": {"kind": ["test"], "name": target},
+                "target": {
+                    "kind": ["test" if target else "lib"],
+                    "name": target or package.replace("-", "_"),
+                },
+                "profile": {"test": True},
                 "manifest_path": str(root / "crates" / package / "Cargo.toml"),
-                "executable": str(root / package / target),
+                "executable": str(root / package / (target or "lib")),
             }
-            for package, target, _ in pack.REQUIRED
+            for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 5)
+        self.assertEqual(len(pack.select(items, root)), 34)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
         items[0]["manifest_path"] = str(root / "other" / "Cargo.toml")
         with self.assertRaises(ValueError):
             pack.select(items, root)
+
+    def test_governance_cannot_disappear_or_overwrite_a_capability(self):
+        matrix = pack.capability_matrix
+        for gates in ({}, {**matrix.GATES, "1": matrix.GATES["governance"]}):
+            with patch.object(matrix, "GATES", gates), self.assertRaisesRegex(ValueError, "governance"):
+                matrix.manifest()
+
+    def test_controller_fails_on_missing_repeated_or_skipped_checks(self):
+        name = "TestAdmission"
+        good = f"=== RUN   {name}\n--- PASS: {name} (0.01s)\nPASS\n"
+        pack.require_controller(good, name)
+        for output in ("PASS\n", good + good, good.replace(name, "TestOther"),
+                       good.replace("PASS:", "SKIP:"),
+                       f"    --- SKIP: {name}/wrong-tenant (0.00s)\n" + good):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                pack.require_controller(output, name)
+
+    def test_substituting_the_model_and_its_environment_digest_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model"
+            path.write_bytes(b"unreviewed")
+            with self.assertRaisesRegex(ValueError, "MODEL"):
+                pack.check_model({"TATARUS_MEDIA_MODEL": str(path),
+                                  "TATARUS_MEDIA_MODEL_SHA256": pack.digest(path)})
+
+    def test_every_ignored_case_is_classified_and_bound_to_its_binary(self):
+        groups = {}
+        for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
+            groups.setdefault(case[:2], []).append(case[2])
+        self.assertEqual(len(pack.MEASUREMENTS), 3)
+        self.assertEqual(len(pack.SPIRE), 2)
+        for target, names in groups.items():
+            lines = [f"{name}: test" for name in names]
+            pack.check_ignored(target, "\n".join(lines))
+            for invalid in [lines[1:], lines + [lines[0]], lines + ["new_test: test"]]:
+                with self.assertRaises(ValueError):
+                    pack.check_ignored(target, "\n".join(invalid))
+            with self.assertRaises(ValueError):
+                pack.check_ignored(("wrong-crate", target[1]), "\n".join(lines))
+        pack.check_ignored(("other", None), "0 tests, 0 benchmarks")
+
+    def test_ignored_library_cases_cannot_be_counted_against_a_binary(self):
+        root = Path("/test-workspace")
+        package = "tatarus-tokend"
+        library = {
+            "reason": "compiler-artifact", "profile": {"test": True},
+            "target": {"kind": ["lib"], "name": "tatarus_tokend"},
+            "manifest_path": str(root / "crates" / package / "Cargo.toml"),
+            "executable": "lib-tests",
+        }
+        binary = {
+            **library, "target": {"kind": ["bin"], "name": package},
+            "executable": "bin-tests",
+        }
+        case = "replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session: test"
+        with patch.object(pack.subprocess, "check_output", side_effect=[case, ""]):
+            pack.audit_ignored([library, binary], root, {})
+        for outputs in (["", case], [case, case], [case, "new: test"]):
+            with (
+                self.subTest(outputs=outputs),
+                patch.object(pack.subprocess, "check_output", side_effect=outputs),
+                self.assertRaises(ValueError),
+            ):
+                pack.audit_ignored([library, binary], root, {})
+
+    def test_spire_requires_both_lifecycle_checks_and_the_reviewed_archive(self):
+        report = dict(spire="1.16.0", archive_sha256=pack.SPIRE_DIGEST,
+                      identities_checked=2, mtls="passed", rotation="passed",
+                      withdrawal_before_expiry="passed",
+                      outage_expiry_refusal_and_recovery="passed")
+        pack.check_spire(report)
+        for key in report:
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                pack.check_spire({**report, key: None})
 
     def test_zero_ignored_duplicate_and_unrelated_results_fail(self):
         line = "test required ... ok"
@@ -47,6 +125,16 @@ class CapabilityPackTests(unittest.TestCase):
         ):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 pack.require_one(text, "required", execute=True)
+
+    def test_replay_requires_the_container_and_wrapper_results(self):
+        name = "native_postgres_exchange"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out"
+        inner = f"test {name} ... ok\n{summary}"
+        both = f"test {name} ... \nrunning 1 test\n{inner}\n\nok\n{summary}"
+        pack.require_one(both, name, execute=True)
+        for output in (inner, both + "\n" + summary, both.replace(" ... ok", " ... ignored")):
+            with self.assertRaises(ValueError):
+                pack.require_one(output, name, execute=True)
 
     def test_missing_external_fixtures_fail_before_execution(self):
         for environment in ({}, {"TATARUS_KUBE_FIXTURES": "."}):
@@ -68,17 +156,56 @@ class CapabilityPackTests(unittest.TestCase):
                 pack.record(output, root, "1" * 40, "linux", root / "cli", [])
             self.assertFalse(output.exists())
 
-    def test_reports_require_real_ancestry_and_cannot_replace_a_previous_run(self):
-        rows = [
+    def all_results(self):
+        return [
             {
+                "row": row,
                 "package": package,
                 "target": target,
                 "test": name,
                 "result": "passed",
                 "sha256": "0" * 64,
             }
-            for package, target, name in pack.REQUIRED
+            for (package, target, name), row in {
+                **pack.capability_matrix.manifest(), **dict.fromkeys(pack.REQUIRED, "external"),
+                **dict.fromkeys(pack.CONTROLLER, "governance")
+            }.items()
         ]
+
+    def test_all_thirteen_rows_and_external_cases_are_mandatory(self):
+        rows = self.all_results()
+        self.assertEqual(set(pack.capability_matrix.MATRIX), set(range(1, 14)))
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            output = root / "report.json"
+            for i, item in enumerate(rows):
+                for change in ({"result": "listed"}, {"row": "wrong"}, {"sha256": "missing"}):
+                    bad = rows.copy()
+                    bad[i] = {**item, **change}
+                    with self.assertRaisesRegex(ValueError, "incomplete"):
+                        pack.record(output, root, "1" * 40, "linux", root / "cli", bad)
+            for bad in (rows[-5:], rows[:-1], [*rows, rows[0]], [*rows[1:], rows[1]]):
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    pack.record(output, root, "1" * 40, "linux", root / "cli", bad)
+            self.assertFalse(output.exists())
+
+    def test_only_the_test_profile_library_is_eligible(self):
+        case = ("tatarus-middleware", None, "tests::example")
+        root = Path("/fixture")
+        item = {
+            "reason": "compiler-artifact",
+            "target": {"kind": ["lib"], "name": "tatarus_middleware"},
+            "manifest_path": str(root / "crates" / case[0] / "Cargo.toml"),
+            "profile": {"test": False},
+            "executable": None,
+        }
+        with self.assertRaisesRegex(ValueError, "missing"):
+            pack.select([item], root, [case])
+        test = {**item, "profile": {"test": True}, "executable": "/test"}
+        self.assertEqual(pack.select([item, test], root, [case]), {case: Path("/test")})
+
+    def test_reports_require_real_ancestry_and_cannot_replace_a_previous_run(self):
+        rows = self.all_results()
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -108,6 +235,16 @@ class CapabilityPackTests(unittest.TestCase):
                 pack.record(*args)
                 report = json.loads(output.read_text())
                 self.assertEqual(report["parents"], {"source": parent})
+                self.assertEqual(len(report["release_measurements_pending"]), 3)
+                release = root / "release.json"
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    pack.record(release, *args[1:], measurements=True)
+                timings = [
+                    dict(package=p, target=t, test=n, result="passed", row="measurement",
+                         sha256="0" * 64) for p, t, n in pack.MEASUREMENTS
+                ]
+                pack.record(release, *args[1:-1], rows + timings, measurements=True)
+                self.assertEqual(json.loads(release.read_text())["release_measurements_pending"], [])
                 self.assertEqual(report["cli_sha256"], pack.digest(binary))
                 binary.write_bytes(b"other")
                 with self.assertRaises(FileExistsError):

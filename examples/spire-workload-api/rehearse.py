@@ -233,7 +233,7 @@ def rehearse_expiry(server, agent, agent_process, private_socket, workload_socke
         identities.append(identity)
     wait_for_identities(agent, workload_socket, identities)
     args = [test, "live_spire_outage_stops_serving_at_expiry_and_recovers_after_renewal",
-            "--ignored", "--nocapture"]
+            "--exact", "--ignored", "--nocapture", "--color", "never"]
     with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as child:
         try:
@@ -248,7 +248,7 @@ def rehearse_expiry(server, agent, agent_process, private_socket, workload_socke
             finally:
                 agent_process.send_signal(signal.SIGCONT)
             result = child.communicate(timeout=40)[0]
-            if child.returncode:
+            if child.returncode or result.count(b"test result: ok. 1 passed; 0 failed; 0 ignored;") != 1:
                 raise RuntimeError(result.decode(errors="replace"))
         finally:
             if child.poll() is None:
@@ -363,14 +363,14 @@ plugins {{
             wait_for_identities(agent, workload_socket, identities)
             env = {**os.environ, "TATARUS_SPIRE_SOCKET": str(workload_socket)}
             args = [test, "live_spire_socket_rotates_and_withdraws_the_selected_credential",
-                    "--ignored", "--nocapture"]
+                    "--exact", "--ignored", "--nocapture", "--color", "never"]
             with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
                 try:
                     read_until(child, b"SPIRE_ROTATION_VERIFIED", 65)
                     run([server, "entry", "delete", "-socketPath", private_socket,
                          "-entryID", "rehearsal-server"])
                     result = child.communicate(timeout=15)[0]
-                    if child.returncode:
+                    if child.returncode or result.count(b"test result: ok. 1 passed; 0 failed; 0 ignored;") != 1:
                         raise RuntimeError(result.decode(errors="replace"))
                 finally:
                     if child.poll() is None:

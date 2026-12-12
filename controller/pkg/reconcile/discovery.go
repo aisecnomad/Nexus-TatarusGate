@@ -53,6 +53,7 @@ type DiscoveryView struct {
 type DiscoveryReader func(payloadDigestHex string) (DiscoveryView, error)
 
 type discoveryGuard struct {
+	reviews  *reviewGuard
 	active   registryMaterial
 	coverage map[string]NamespaceCoverage
 	read     DiscoveryReader
@@ -154,19 +155,23 @@ func (r *ControlPlaneReconciler) checkPromotionsLocked(digest string, owners map
 		}
 	}
 	var changed []promotionTarget
+	promoted := make(map[string]string)
 	for backend, namespace := range owners {
 		if sameShared && !changedRoutes[backend] && reflect.DeepEqual(active.records[backend], next.records[backend]) {
 			continue
 		}
+		promoted[backend] = namespace
 		changed = append(changed, promotionTarget{namespace, backend})
 		if old, ok := r.registryBackendOwner[backend]; ok && old != namespace {
 			changed = append(changed, promotionTarget{old, backend})
 		}
 	}
-	return r.checkCoverageLocked(digest, changed)
+	return r.checkAuthorityLocked(digest, changed, promoted, nil)
 }
 
-func (r *ControlPlaneReconciler) checkCoverageLocked(digest string, changed []promotionTarget) error {
+// Only a withdrawal publisher can supply an omission set. Promotion and
+// admission always reject the entire request on the first failed check.
+func (r *ControlPlaneReconciler) checkAuthorityLocked(digest string, changed []promotionTarget, owners map[string]string, omitted map[promotionTarget]bool) error {
 	if len(changed) == 0 {
 		return nil
 	}
@@ -181,12 +186,20 @@ func (r *ControlPlaneReconciler) checkCoverageLocked(digest string, changed []pr
 			scopes = rule.PerBackend[target.backend]
 		}
 		if len(scopes) == 0 {
+			if omitted != nil {
+				omitted[target] = true
+				continue
+			}
 			return fmt.Errorf("%w: no pinned coverage", ErrPromotionFrozen)
 		}
 		for _, scope := range scopes {
 			state := view.Scopes[DiscoveryScope{Namespace: target.namespace, Scope: scope}]
 			if state.LastSeen.IsZero() || state.LastSeen.After(view.ObservedAt) || !state.Enforcing ||
 				state.Frozen || state.Generation == 0 || state.CompleteGeneration != state.Generation {
+				if omitted != nil {
+					omitted[target] = true
+					break
+				}
 				return fmt.Errorf("%w: scope not cleared", ErrPromotionFrozen)
 			}
 		}
@@ -194,6 +207,13 @@ func (r *ControlPlaneReconciler) checkCoverageLocked(digest string, changed []pr
 	now := r.currentTime()
 	if view.ObservedAt.IsZero() || view.ObservedAt.After(now) || !now.Before(view.ValidUntil) {
 		return fmt.Errorf("%w: discovery view outside validity interval", ErrPromotionFrozen)
+	}
+	if err := r.checkReviewsLocked(digest, owners, omitted); err != nil {
+		return err
+	}
+	// A bounded read or durable audit append can still outlive the scan.
+	if !r.currentTime().Before(view.ValidUntil) {
+		return ErrPromotionFrozen
 	}
 	return nil
 }
@@ -204,5 +224,5 @@ func (r *ControlPlaneReconciler) checkRouteLocked(backend, namespace string) err
 	if namespace != owner {
 		targets = append(targets, promotionTarget{namespace, backend})
 	}
-	return r.checkCoverageLocked(r.registryDigest, targets)
+	return r.checkAuthorityLocked(r.registryDigest, targets, map[string]string{backend: owner}, nil)
 }
