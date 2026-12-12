@@ -1,0 +1,952 @@
+//! The desk itself: the tickets, their challenges and the verification of the
+//! assertions offered for them.
+//!
+//! This is the part the specification places in the Token Service (`APR-007`,
+//! `APR-009`). It is a library type so that the Token Service can embed it;
+//! [`crate::DeskApi`] serves it behind mutual TLS for a Verifier that runs
+//! elsewhere, and the `serve` command can co-locate it with the page for a
+//! single-process deployment.
+//!
+//! Everything that decides is `tatarus_approval`: [`Ticket::register`] checks
+//! the holds, the eligibility and the rota; [`Ticket::issue_challenge`] mints
+//! the challenge; [`verify_assertion`] checks the signature, the origin, the
+//! relying-party ID, user verification and the sign count; and
+//! [`Ticket::record_assertion`] applies single use, freshness, the entry code,
+//! separation of duties and the two-person rule. This module holds state,
+//! bounds it, and turns each library refusal into a [`DeskError`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http::StatusCode;
+use tatarus_approval::{
+    ApprovalError, ApprovalSubject, ApproverCount, Approvers, ArgumentMetadata, AssertionError,
+    AssertionResponse, AuditorVerdict, CHALLENGE_TTL, Ceremony, ChallengeId, CodeMode,
+    CumulativeSpendSummary, DEFAULT_DISTINCT_PERSON_ACROSS_RULES, DEFAULT_MIN_READ_DURATION,
+    DisplayInput, EntryCodeKey, ExclusionContext, HoldingRule, MAX_WRONG_CODE_ATTEMPTS, NoticeCode,
+    PreviewBanner, PreviewBinding, RelyingParty, SigningPageCode, SigningPageView, Ticket,
+    TicketProgress, TicketSpec, TicketState, VoidReason, render_views, verify_assertion,
+};
+use tatarus_canon::from_serde_json;
+use tatarus_core::{
+    ActionClasses, BackendName, Clock, GroupName, Namespace, PersonId, RuleId, Sha256Digest,
+    TaintFlags, TicketId, ToolName, Txn, UnixMillis, UserHandle,
+};
+use tatarus_crypto::{Secret, b64url_decode_strict, b64url_encode};
+use tatarus_registry::{CredentialId, Registry};
+
+use crate::desk::{BoxFuture, DeskError, TicketDesk};
+use crate::notify::Notice;
+use crate::wire::{
+    ApprovalWire, ApproversWire, ArgumentWire, AssertionOutcome, AssertionSubmission,
+    AuditorVerdictWire, CodeModeWire, CodeWire, Decision, HoldWire, IntakeReceipt, IssuedChallenge,
+    NoticeWire, OutcomeKind, PageModel, PreviewBindingWire, PreviewWire, SpendWire, StateWire,
+    TicketIntake, TicketStatus,
+};
+
+/// The longest base64url field the desk decodes. The library bounds the
+/// decoded `clientDataJSON` and `authenticatorData` at 4 KiB each; this bounds
+/// the text before decoding, so an oversized field is refused without
+/// allocating for it.
+const MAX_FIELD_CHARS: usize = 8 * 1024;
+
+/// What the desk keeps bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeskLimits {
+    /// How many tickets are held at once. A ticket in a terminal state is
+    /// dropped to make room; a pending one is kept, so a caller that registers
+    /// tickets nobody decides fills the desk and intake then refuses.
+    pub max_tickets: usize,
+    /// How many assertions may be refused on one ticket before it is voided.
+    /// A wrong entry code is counted by the ticket itself
+    /// (`max_wrong_code_attempts`); this counts signatures that did not
+    /// verify, so that a ticket cannot be used to try credentials.
+    pub max_refused_assertions: u8,
+}
+
+impl Default for DeskLimits {
+    fn default() -> Self {
+        Self {
+            max_tickets: 65_536,
+            max_refused_assertions: 16,
+        }
+    }
+}
+
+/// Why a ticket was not taken in.
+#[derive(Debug, thiserror::Error)]
+pub enum IntakeError {
+    /// The document could not be turned into a ticket.
+    #[error("the intake is malformed: {0}")]
+    Malformed(String),
+    /// The library refused to register the ticket.
+    #[error("the ticket was refused: {0}")]
+    Refused(ApprovalError),
+    /// A ticket with this identifier is already held.
+    #[error("a ticket with this identifier is already held")]
+    Duplicate,
+    /// The desk holds as many tickets as it keeps.
+    #[error("the desk holds as many tickets as it keeps")]
+    Full,
+    /// Nobody could be sent the notice, so nobody could approve.
+    #[error("no approver could be notified: {0}")]
+    NoRecipient(&'static str),
+}
+
+impl IntakeError {
+    /// The HTTP status this refusal is reported with.
+    #[must_use]
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Malformed(_) => StatusCode::BAD_REQUEST,
+            Self::Refused(_) | Self::NoRecipient(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Duplicate => StatusCode::CONFLICT,
+            Self::Full => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// The short code the caller is given.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Malformed(_) => "malformed",
+            Self::Refused(_) => "ticket_refused",
+            Self::Duplicate => "duplicate_ticket",
+            Self::Full => "desk_full",
+            Self::NoRecipient(_) => "no_recipient",
+        }
+    }
+}
+
+/// One held ticket with what the page and the ceremony need around it.
+struct Held {
+    ticket: Ticket,
+    display: DisplayInput,
+    exclusions: ExclusionContext,
+    recipients: BTreeMap<RuleId, BTreeSet<PersonId>>,
+    min_read_duration: Duration,
+    refused_assertions: u8,
+}
+
+struct Inner {
+    registry: Registry,
+    tickets: BTreeMap<TicketId, Held>,
+    reserved: BTreeSet<TicketId>,
+    // A counter belongs to a credential across every ticket on this desk.
+    sign_counts: BTreeMap<CredentialId, u32>,
+}
+
+struct Reservation<'a> {
+    desk: &'a LocalDesk,
+    id: TicketId,
+    active: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.desk.lock().reserved.remove(&self.id);
+        }
+    }
+}
+
+/// Keep the ticket out of every read and decision path while awaiting delivery.
+/// Cancelling the handler releases its ID and capacity through the reservation.
+pub(crate) struct PendingIntake<'a> {
+    reservation: Reservation<'a>,
+    held: Held,
+    receipt: IntakeReceipt,
+    pub(crate) notices: Vec<Notice>,
+}
+
+impl PendingIntake<'_> {
+    pub(crate) fn publish(mut self) -> Result<(IntakeReceipt, Vec<Notice>), IntakeError> {
+        let desk = self.reservation.desk;
+        let mut inner = desk.lock();
+        let now = desk.clock.now();
+        if now >= self.receipt.expires_at {
+            return Err(IntakeError::Refused(ApprovalError::Expired));
+        }
+        inner.reserved.remove(&self.reservation.id);
+        self.reservation.active = false;
+        inner.tickets.insert(self.reservation.id.clone(), self.held);
+        Ok((self.receipt, self.notices))
+    }
+}
+
+/// The ticket desk: holds tickets, mints challenges and verifies assertions.
+///
+/// The entry-code master secret lives here and nowhere else in the process;
+/// the per-tenant, per-day key is derived when a notice is rendered or an
+/// assertion is checked and dropped at once. No method returns it.
+pub struct LocalDesk {
+    inner: Mutex<Inner>,
+    rp: RelyingParty,
+    clock: Arc<dyn Clock>,
+    code_master: Secret<32>,
+    limits: DeskLimits,
+}
+
+impl std::fmt::Debug for LocalDesk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalDesk")
+            .field("rp_id", &self.rp.rp_id())
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalDesk {
+    /// A desk over `registry`, for the relying party `rp`, with `code_master`
+    /// as the entry-code master secret (`APR-066`).
+    #[must_use]
+    pub fn new(
+        registry: Registry,
+        rp: RelyingParty,
+        code_master: Secret<32>,
+        clock: Arc<dyn Clock>,
+        limits: DeskLimits,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                registry,
+                tickets: BTreeMap::new(),
+                reserved: BTreeSet::new(),
+                sign_counts: BTreeMap::new(),
+            }),
+            rp,
+            clock,
+            code_master,
+            limits,
+        }
+    }
+
+    /// The relying party this desk verifies for.
+    #[must_use]
+    pub fn relying_party(&self) -> &RelyingParty {
+        &self.rp
+    }
+
+    /// Replaces the Registry. Tickets already held are checked against the
+    /// new one from the next assertion on: an approver who lost standing, or a
+    /// credential that was re-enrolled under another person, no longer counts.
+    pub fn replace_registry(&self, registry: Registry) {
+        let mut inner = self.lock();
+        inner
+            .sign_counts
+            .retain(|id, _| registry.approver_by_credential_id(id).is_some());
+        inner.registry = registry;
+    }
+
+    /// How many tickets are held.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.lock().tickets.len()
+    }
+
+    /// Takes a ticket out of the desk, for a Token Service that embeds the
+    /// desk and moves an approved ticket to its redemption desk. The page
+    /// then answers `unknown_ticket` for it.
+    #[must_use]
+    pub fn take(&self, ticket: &TicketId) -> Option<Ticket> {
+        self.lock().tickets.remove(ticket).map(|held| held.ticket)
+    }
+
+    /// Runs `f` on a held ticket.
+    pub fn with_ticket<R>(&self, ticket: &TicketId, f: impl FnOnce(&Ticket) -> R) -> Option<R> {
+        let inner = self.lock();
+        inner.tickets.get(ticket).map(|held| f(&held.ticket))
+    }
+
+    /// A ticket's state for the intake caller.
+    #[must_use]
+    pub fn status(&self, ticket: &TicketId) -> Option<TicketStatus> {
+        let inner = self.lock();
+        let held = inner.tickets.get(ticket)?;
+        let now = self.clock.now();
+        let mut approvals = Vec::new();
+        for (rule, by_person) in held.ticket.approvals_by_rule() {
+            for approval in by_person.values() {
+                approvals.push(ApprovalWire {
+                    rule: rule.as_str().to_owned(),
+                    person: approval.person.as_str().to_owned(),
+                    credential_id: approval.credential_id.as_str().to_owned(),
+                    approved_at: approval.approved_at,
+                    fast_decision: approval.fast_decision,
+                });
+            }
+        }
+        Some(TicketStatus {
+            ticket_id: held.ticket.ticket_id().as_str().to_owned(),
+            state: state_wire(&held.ticket, now),
+            h: held.ticket.h().to_prefixed(),
+            approvals,
+            wrong_code_attempts: held.ticket.wrong_code_attempts(),
+        })
+    }
+
+    /// Registers a ticket and renders the notice for its approvers.
+    ///
+    /// Returns the receipt for the caller and one [`Notice`] per recipient.
+    /// Synchronous use only. The embedding Token Service must keep the desk
+    /// isolated until it delivers all notices and remove the ticket on failure.
+    /// Network services should use [`crate::DeskApi`], which enforces this
+    /// across concurrent requests and cancellation.
+    ///
+    /// # Errors
+    /// [`IntakeError`] when the document is malformed, the library refuses the
+    /// ticket, the identifier is already held, the desk is full, or nobody
+    /// could be notified.
+    pub fn intake(
+        &self,
+        intake: TicketIntake,
+    ) -> Result<(IntakeReceipt, Vec<Notice>), IntakeError> {
+        self.prepare(intake)?.publish()
+    }
+
+    pub(crate) fn prepare(&self, intake: TicketIntake) -> Result<PendingIntake<'_>, IntakeError> {
+        let ticket_id = TicketId::parse(&intake.ticket_id).map_err(malformed("ticket_id"))?;
+        let (spec, display, exclusions) = parse_intake(intake)?;
+
+        let mut inner = self.lock();
+        let now = self.clock.now();
+        if spec.created_at > now || now >= spec.subject.expires_at {
+            return Err(IntakeError::Refused(ApprovalError::Invalid(
+                "ticket outside its lifetime",
+            )));
+        }
+        if self
+            .rp
+            .origin()
+            .strip_prefix("https://")
+            .and_then(|s| s.split(':').next())
+            != Some(self.rp.rp_id())
+        {
+            return Err(IntakeError::Refused(ApprovalError::Invalid(
+                "RP ID must equal the origin host",
+            )));
+        }
+        if inner.tickets.contains_key(&ticket_id) || inner.reserved.contains(&ticket_id) {
+            return Err(IntakeError::Duplicate);
+        }
+        if inner.tickets.len().saturating_add(inner.reserved.len()) >= self.limits.max_tickets {
+            let terminal: Vec<TicketId> = inner
+                .tickets
+                .iter()
+                .filter(|(_, held)| is_terminal(&held.ticket, now))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in terminal {
+                inner.tickets.remove(&id);
+            }
+            if inner.tickets.len().saturating_add(inner.reserved.len()) >= self.limits.max_tickets {
+                return Err(IntakeError::Full);
+            }
+        }
+
+        let min_read_duration = spec.min_read_duration;
+        let ticket =
+            Ticket::register(spec, &inner.registry, &exclusions).map_err(IntakeError::Refused)?;
+        let key = self.code_key(&ticket)?;
+        let (_, notice) =
+            render_views(&ticket, &display, Some(&key)).map_err(IntakeError::Refused)?;
+        let mut by_rule = BTreeMap::new();
+        for (rule, hold) in ticket.holds() {
+            let mut eligible = ticket
+                .eligible_recipients(rule, &inner.registry, &exclusions, now)
+                .map_err(IntakeError::Refused)?;
+            eligible.retain(|person| {
+                inner
+                    .registry
+                    .approver_by_person(person)
+                    .is_some_and(|approver| {
+                        approver.credentials.iter().any(|credential| {
+                            credential.rp_id == self.rp.rp_id() && credential.enrolled_at <= now
+                        })
+                    })
+            });
+            if eligible.len() < usize::from(hold.approver_count.get()) {
+                return Err(IntakeError::NoRecipient(
+                    "not enough eligible approvers with an enrolled authenticator",
+                ));
+            }
+            by_rule.insert(rule.clone(), eligible);
+        }
+        let recipients: BTreeSet<_> = by_rule.values().flatten().cloned().collect();
+        let code_mode = match ticket.code_mode() {
+            CodeMode::Compare => CodeModeWire::Compare,
+            CodeMode::Entry => CodeModeWire::Entry,
+        };
+        let notice_wire = NoticeWire {
+            ticket_id: notice.ticket_id.clone(),
+            h: notice.h_prefixed.clone(),
+            tool: notice.tool.as_str().to_owned(),
+            target: notice.target.as_str().to_owned(),
+            key_arguments: notice
+                .key_arguments
+                .iter()
+                .map(|argument| argument.as_str().to_owned())
+                .collect(),
+            code_mode,
+            code: match &notice.code {
+                NoticeCode::Compare(code) => code.as_str().to_owned(),
+                NoticeCode::Entry(code) => code.expose().to_owned(),
+            },
+        };
+        let receipt = IntakeReceipt {
+            ticket_id: ticket.ticket_id().as_str().to_owned(),
+            h: ticket.h().to_prefixed(),
+            code_mode,
+            expires_at: ticket.subject().expires_at,
+            recipients: recipients
+                .iter()
+                .map(|person| person.as_str().to_owned())
+                .collect(),
+            notice: notice_wire.clone(),
+            notified: false,
+        };
+        let notices = recipients
+            .into_iter()
+            .map(|recipient| Notice {
+                recipient,
+                notice: notice_wire.clone(),
+            })
+            .collect();
+        inner.reserved.insert(ticket_id.clone());
+        Ok(PendingIntake {
+            reservation: Reservation {
+                desk: self,
+                id: ticket_id,
+                active: true,
+            },
+            held: Held {
+                ticket,
+                display,
+                exclusions,
+                recipients: by_rule,
+                min_read_duration,
+                refused_assertions: 0,
+            },
+            receipt,
+            notices,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic while holding the lock would poison it; the state is still
+        // consistent because every mutation is a single library call, so the
+        // desk keeps serving rather than refusing everything.
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// The entry-code key for the tenant and UTC day of `ticket`'s creation,
+    /// which is the key the notice was rendered with.
+    fn code_key(&self, ticket: &Ticket) -> Result<EntryCodeKey, IntakeError> {
+        EntryCodeKey::derive(&self.code_master, ticket.tenant(), ticket.created_utc_day())
+            .map_err(IntakeError::Refused)
+    }
+
+    fn page_now(&self, ticket: &TicketId) -> Result<PageModel, DeskError> {
+        let inner = self.lock();
+        let held = inner.tickets.get(ticket).ok_or(DeskError::UnknownTicket)?;
+        let key = self
+            .code_key(&held.ticket)
+            .map_err(|_| DeskError::Ticket(ApprovalError::Crypto))?;
+        let (view, _) =
+            render_views(&held.ticket, &held.display, Some(&key)).map_err(DeskError::Ticket)?;
+        Ok(page_model(
+            &held.ticket,
+            view,
+            self.rp.rp_id(),
+            self.clock.now(),
+            held.min_read_duration,
+        ))
+    }
+
+    fn challenge_now(
+        &self,
+        ticket: &TicketId,
+        rule: &RuleId,
+    ) -> Result<IssuedChallenge, DeskError> {
+        let mut inner = self.lock();
+        let now = self.clock.now();
+        let held = inner
+            .tickets
+            .get_mut(ticket)
+            .ok_or(DeskError::UnknownTicket)?;
+        let (id, encoded) = held
+            .ticket
+            .issue_challenge(rule, now)
+            .map_err(DeskError::Ticket)?;
+        Ok(IssuedChallenge {
+            challenge_id: b64url_encode(id.as_bytes()),
+            challenge: encoded,
+            rp_id: self.rp.rp_id().to_owned(),
+            rule: rule.as_str().to_owned(),
+            expires_in_ms: millis(CHALLENGE_TTL),
+        })
+    }
+
+    fn submit_now(
+        &self,
+        ticket: &TicketId,
+        submission: AssertionSubmission,
+    ) -> Result<AssertionOutcome, DeskError> {
+        let rule = RuleId::parse(&submission.rule).map_err(|_| DeskError::Malformed("rule"))?;
+        let challenge_id = decode_field(&submission.challenge_id, "challenge_id")?;
+        let challenge_id: [u8; 32] = challenge_id
+            .try_into()
+            .map_err(|_| DeskError::Malformed("challenge_id"))?;
+        let challenge_id = ChallengeId::from_bytes(challenge_id);
+        if submission.credential_id.len() > MAX_FIELD_CHARS {
+            return Err(DeskError::Malformed("credential_id"));
+        }
+        let authenticator_data =
+            decode_field(&submission.authenticator_data, "authenticator_data")?;
+        let client_data_json = decode_field(&submission.client_data_json, "client_data_json")?;
+        let signature = decode_field(&submission.signature, "signature")?;
+        if let Some(code) = &submission.entry_code
+            && code.len() > 32
+        {
+            return Err(DeskError::Malformed("entry_code"));
+        }
+
+        let mut inner = self.lock();
+        let Inner {
+            registry,
+            tickets,
+            sign_counts,
+            ..
+        } = &mut *inner;
+        let held = tickets.get_mut(ticket).ok_or(DeskError::UnknownTicket)?;
+        if held.refused_assertions >= self.limits.max_refused_assertions {
+            return Err(DeskError::Exhausted);
+        }
+
+        // Whose authenticator signed. A credential the Registry does not know
+        // is refused like a bad signature, and counted like one.
+        let resolved = CredentialId::parse(&submission.credential_id)
+            .ok()
+            .and_then(|credential_id| registry.approver_by_credential_id(&credential_id));
+        let Some((approver, credential)) = resolved else {
+            return Err(refuse(
+                held,
+                self.limits.max_refused_assertions,
+                AssertionError::UnknownCredential,
+            ));
+        };
+        let stored_sign_count = sign_counts
+            .get(&credential.credential_id)
+            .copied()
+            .unwrap_or(0);
+        let ceremony = Ceremony {
+            challenge_id,
+            h: held.ticket.h(),
+            rule_id: &rule,
+        };
+        let response = AssertionResponse {
+            credential_id: &submission.credential_id,
+            authenticator_data: &authenticator_data,
+            client_data_json: &client_data_json,
+            signature: &signature,
+        };
+        let verified = match verify_assertion(
+            &self.rp,
+            approver,
+            credential,
+            stored_sign_count,
+            &ceremony,
+            &response,
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                return Err(refuse(held, self.limits.max_refused_assertions, error));
+            }
+        };
+        let now = self.clock.now();
+        let issued = held
+            .ticket
+            .challenge_issued_at(challenge_id, &rule, now)
+            .map_err(DeskError::Ticket)?;
+        // The signing page expires at its exclusive deadline. Both decisions
+        // require the original challenge, a notified approver and a live rota.
+        if now >= issued.plus(CHALLENGE_TTL) || credential.enrolled_at > issued {
+            return Err(DeskError::Ticket(ApprovalError::ChallengeInvalid));
+        }
+        if !held
+            .recipients
+            .get(&rule)
+            .is_some_and(|people| people.contains(verified.person()))
+            || !held
+                .ticket
+                .eligible_recipients(&rule, registry, &held.exclusions, now)
+                .map_err(DeskError::Ticket)?
+                .contains(verified.person())
+        {
+            return Err(DeskError::Ticket(ApprovalError::NotEligible(
+                "no current notice and eligibility for this rule",
+            )));
+        }
+        sign_counts.insert(credential.credential_id.clone(), verified.sign_count());
+
+        match submission.decision {
+            Decision::Approve => {
+                let key = EntryCodeKey::derive(
+                    &self.code_master,
+                    held.ticket.tenant(),
+                    held.ticket.created_utc_day(),
+                )
+                .map_err(DeskError::Ticket)?;
+                let progress = held
+                    .ticket
+                    .record_assertion(
+                        verified,
+                        submission.entry_code.as_deref(),
+                        Some(&key),
+                        registry,
+                        &held.exclusions,
+                        now,
+                    )
+                    .map_err(DeskError::Ticket)?;
+                let (outcome, unsatisfied_rules) = match progress {
+                    TicketProgress::StillPending { unsatisfied_rules } => {
+                        (OutcomeKind::Recorded, unsatisfied_rules)
+                    }
+                    TicketProgress::AllRulesApproved => (OutcomeKind::Approved, 0),
+                };
+                Ok(AssertionOutcome {
+                    outcome,
+                    unsatisfied_rules,
+                    fast_decision: held.ticket.fast_decision_flagged(),
+                })
+            }
+            Decision::Deny => {
+                held.ticket
+                    .deny(verified.person(), &rule, registry, &held.exclusions, now)
+                    .map_err(DeskError::Ticket)?;
+                Ok(AssertionOutcome {
+                    outcome: OutcomeKind::Denied,
+                    unsatisfied_rules: held.ticket.holds().len(),
+                    fast_decision: held.ticket.fast_decision_flagged(),
+                })
+            }
+        }
+    }
+}
+
+impl TicketDesk for LocalDesk {
+    fn page(&self, ticket: &TicketId) -> BoxFuture<'_, Result<PageModel, DeskError>> {
+        let ticket = ticket.clone();
+        Box::pin(async move { self.page_now(&ticket) })
+    }
+
+    fn challenge(
+        &self,
+        ticket: &TicketId,
+        rule: &RuleId,
+    ) -> BoxFuture<'_, Result<IssuedChallenge, DeskError>> {
+        let ticket = ticket.clone();
+        let rule = rule.clone();
+        Box::pin(async move { self.challenge_now(&ticket, &rule) })
+    }
+
+    fn submit(
+        &self,
+        ticket: &TicketId,
+        submission: AssertionSubmission,
+    ) -> BoxFuture<'_, Result<AssertionOutcome, DeskError>> {
+        let ticket = ticket.clone();
+        Box::pin(async move { self.submit_now(&ticket, submission) })
+    }
+}
+
+/// Counts a refused assertion and voids the ticket at the limit.
+fn refuse(held: &mut Held, limit: u8, error: AssertionError) -> DeskError {
+    held.refused_assertions = held.refused_assertions.saturating_add(1);
+    if held.refused_assertions >= limit {
+        // Already terminal is fine: the ticket stays as it was.
+        drop(held.ticket.void_with_reason(VoidReason::ExplicitlyVoided));
+        return DeskError::Exhausted;
+    }
+    DeskError::Assertion(error)
+}
+
+fn decode_field(text: &str, name: &'static str) -> Result<Vec<u8>, DeskError> {
+    if text.is_empty() || text.len() > MAX_FIELD_CHARS {
+        return Err(DeskError::Malformed(name));
+    }
+    b64url_decode_strict(text).map_err(|_| DeskError::Malformed(name))
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn malformed<E: std::fmt::Display>(field: &'static str) -> impl FnOnce(E) -> IntakeError {
+    move |error| IntakeError::Malformed(format!("{field}: {error}"))
+}
+
+fn is_terminal(ticket: &Ticket, now: UnixMillis) -> bool {
+    match ticket.state() {
+        TicketState::Pending | TicketState::Approved => now >= ticket.subject().expires_at,
+        TicketState::Redeemed { .. }
+        | TicketState::Denied { .. }
+        | TicketState::Expired
+        | TicketState::Void(_) => true,
+    }
+}
+
+fn state_wire(ticket: &Ticket, now: UnixMillis) -> StateWire {
+    match ticket.state() {
+        TicketState::Pending | TicketState::Approved if now >= ticket.subject().expires_at => {
+            StateWire::Expired
+        }
+        TicketState::Pending => StateWire::Pending,
+        TicketState::Approved => StateWire::Approved,
+        TicketState::Redeemed { .. } => StateWire::Redeemed,
+        TicketState::Denied { .. } => StateWire::Denied,
+        TicketState::Expired => StateWire::Expired,
+        TicketState::Void(_) => StateWire::Void,
+    }
+}
+
+fn page_model(
+    ticket: &Ticket,
+    view: SigningPageView,
+    rp_id: &str,
+    now: UnixMillis,
+    min_read_duration: Duration,
+) -> PageModel {
+    let holds = ticket
+        .holds()
+        .values()
+        .map(|hold| HoldWire {
+            rule: hold.rule.as_str().to_owned(),
+            approvers: match &hold.approvers {
+                Approvers::SelfUser => "the user who made the request".to_owned(),
+                Approvers::Group { group, rota } => {
+                    format!(
+                        "a member of {} on duty in {}",
+                        group.as_str(),
+                        rota.as_str()
+                    )
+                }
+            },
+            required: hold.approver_count.get(),
+            recorded: ticket
+                .approvals_by_rule()
+                .get(&hold.rule)
+                .map_or(0, BTreeMap::len),
+        })
+        .collect();
+    PageModel {
+        ticket_id: view.ticket_id,
+        h: view.h_prefixed,
+        rp_id: rp_id.to_owned(),
+        state: state_wire(ticket, now),
+        backend: view.backend.as_str().to_owned(),
+        tool: view.tool.as_str().to_owned(),
+        target: view.target.as_str().to_owned(),
+        arguments: view
+            .arguments
+            .into_iter()
+            .map(|argument| ArgumentWire {
+                name: argument.name.as_str().to_owned(),
+                value: argument.canonical_value.as_str().to_owned(),
+                record_name: argument
+                    .referenced_record_name
+                    .map(|name| name.as_str().to_owned()),
+                source: argument.source_label.as_str().to_owned(),
+                zones: argument.zones,
+                pasted_or_unattested: argument.pasted_or_unattested,
+            })
+            .collect(),
+        taint: view.tree_taint,
+        cumulative_spend: view.cumulative_spend.map(|spend| SpendWire {
+            running_total_minor: spend.running_total_minor,
+            call_amount_minor: spend.call_amount_minor,
+            projected_total_minor: spend.projected_total_minor(),
+            ceiling_minor: spend.ceiling_minor,
+        }),
+        preview: match view.preview {
+            PreviewBanner::EnforcedAtCommit { digest, summary } => PreviewWire::EnforcedAtCommit {
+                digest: digest.to_prefixed(),
+                summary: summary.as_str().to_owned(),
+            },
+            PreviewBanner::UnenforcedAfterDispatchWarning {
+                digest,
+                summary,
+                warning,
+            } => PreviewWire::UnenforcedAfterDispatch {
+                digest: digest.to_prefixed(),
+                summary: summary.as_str().to_owned(),
+                warning: warning.to_owned(),
+            },
+            PreviewBanner::NoLivePreviewExists { disclosure } => PreviewWire::NoLivePreview {
+                disclosure: disclosure.to_owned(),
+            },
+            PreviewBanner::NotApplicable => PreviewWire::NotApplicable,
+        },
+        auditor_finding: view.auditor_finding_label.map(str::to_owned),
+        code: match view.code_widget {
+            SigningPageCode::CompareOnly(code) => CodeWire::Compare {
+                code: code.as_str().to_owned(),
+            },
+            SigningPageCode::PromptForEntryCode => CodeWire::Entry,
+        },
+        holds,
+        min_read_ms: millis(min_read_duration),
+        challenge_ttl_ms: millis(CHALLENGE_TTL),
+        sanitized_chars: view.total_sanitized_chars,
+        truncated_fields: view.total_truncated_fields,
+    }
+}
+
+/// Turns the intake document into what the library registers.
+fn parse_intake(
+    intake: TicketIntake,
+) -> Result<(TicketSpec, DisplayInput, ExclusionContext), IntakeError> {
+    let tenant = Namespace::parse(&intake.tenant).map_err(malformed("tenant"))?;
+    let subject = intake.subject;
+    let arguments = from_serde_json(&subject.arguments)
+        .map_err(|error| IntakeError::Malformed(format!("subject.arguments: {error}")))?;
+    if !matches!(arguments, tatarus_canon::Value::Object(_)) {
+        return Err(IntakeError::Malformed(
+            "subject.arguments: must be an object".to_owned(),
+        ));
+    }
+    let ticket_nonce = *Sha256Digest::from_hex(&subject.ticket_nonce)
+        .map_err(malformed("subject.ticket_nonce"))?
+        .as_bytes();
+    let approval_subject = ApprovalSubject {
+        backend: BackendName::parse(&subject.backend).map_err(malformed("subject.backend"))?,
+        tool: ToolName::parse(&subject.tool).map_err(malformed("subject.tool"))?,
+        tool_pin: subject.tool_pin,
+        arguments,
+        idempotency_key: subject.idempotency_key,
+        target: subject.target,
+        sub: subject.sub,
+        actor_chain: subject.actor_chain,
+        txn: Txn::parse(&subject.txn).map_err(malformed("subject.txn"))?,
+        policy_version: subject.policy_version,
+        holding_rules: subject.holding_rules.into_iter().collect(),
+        ticket_nonce,
+        expires_at: subject.expires_at,
+        preview: match subject.preview {
+            PreviewBindingWire::Digest {
+                digest,
+                enforced_at_commit,
+            } => PreviewBinding::Digest {
+                digest,
+                enforced_at_commit,
+            },
+            PreviewBindingWire::NotSupported => PreviewBinding::NotSupported,
+            PreviewBindingWire::NotRequired => PreviewBinding::NotRequired,
+        },
+    };
+    let mut holds = Vec::with_capacity(intake.holds.len());
+    for hold in intake.holds {
+        holds.push(HoldingRule {
+            rule: RuleId::parse(&hold.rule).map_err(malformed("holds.rule"))?,
+            approvers: match hold.approvers {
+                ApproversWire::SelfUser => Approvers::SelfUser,
+                ApproversWire::Group { group, rota } => Approvers::Group {
+                    group: GroupName::parse(&group).map_err(malformed("holds.group"))?,
+                    rota: GroupName::parse(&rota).map_err(malformed("holds.rota"))?,
+                },
+            },
+            approver_count: match hold.approver_count {
+                1 => ApproverCount::One,
+                2 => ApproverCount::Two,
+                _ => {
+                    return Err(IntakeError::Malformed(
+                        "holds.approver_count: must be 1 or 2".to_owned(),
+                    ));
+                }
+            },
+            code_mode: match hold.code_mode {
+                CodeModeWire::Compare => CodeMode::Compare,
+                CodeModeWire::Entry => CodeMode::Entry,
+            },
+        });
+    }
+    let action_classes = ActionClasses::try_from(intake.action_classes)
+        .map_err(|error| IntakeError::Malformed(format!("action_classes: {error}")))?;
+    let spec = TicketSpec {
+        ticket_id: TicketId::parse(&intake.ticket_id).map_err(malformed("ticket_id"))?,
+        tenant,
+        subject: approval_subject,
+        action_classes,
+        effect: intake.effect,
+        holds,
+        created_at: intake.created_at,
+        async_ttl: intake.async_ttl_ms.map(Duration::from_millis),
+        max_wrong_code_attempts: intake
+            .max_wrong_code_attempts
+            .unwrap_or(MAX_WRONG_CODE_ATTEMPTS),
+        min_read_duration: intake
+            .min_read_ms
+            .map_or(DEFAULT_MIN_READ_DURATION, Duration::from_millis),
+        distinct_person_across_rules: intake
+            .distinct_person_across_rules
+            .unwrap_or(DEFAULT_DISTINCT_PERSON_ACROSS_RULES),
+    };
+    let display = DisplayInput {
+        argument_metadata: intake
+            .display
+            .argument_metadata
+            .into_iter()
+            .map(|argument| ArgumentMetadata {
+                name: argument.name,
+                referenced_record_name: argument.referenced_record_name,
+                source_label: argument.source_label,
+                zones: argument.zones,
+                pasted_or_unattested: argument.pasted_or_unattested,
+            })
+            .collect(),
+        tree_taint: intake.display.tree_taint.unwrap_or(TaintFlags::CLEAN),
+        cumulative_spend: intake
+            .display
+            .cumulative_spend
+            .map(|spend| CumulativeSpendSummary {
+                running_total_minor: spend.running_total_minor,
+                call_amount_minor: spend.call_amount_minor,
+                ceiling_minor: spend.ceiling_minor,
+            }),
+        preview_summary: intake.display.preview_summary,
+        auditor_verdict: intake.display.auditor_verdict.map(|verdict| match verdict {
+            AuditorVerdictWire::Aligned => AuditorVerdict::Aligned,
+            AuditorVerdictWire::Unsure => AuditorVerdict::Unsure,
+            AuditorVerdictWire::PolicyConflict => AuditorVerdict::PolicyConflict,
+            AuditorVerdictWire::GoalDrift => AuditorVerdict::GoalDrift,
+            AuditorVerdictWire::PromptInjectionSuspected => {
+                AuditorVerdict::PromptInjectionSuspected
+            }
+            AuditorVerdictWire::DataExfiltrationRisk => AuditorVerdict::DataExfiltrationRisk,
+        }),
+    };
+    let mut exclusions = ExclusionContext {
+        linked_actor_chains: intake.exclusions.linked_actor_chains,
+        ..ExclusionContext::default()
+    };
+    for user in intake.exclusions.linked_subjects {
+        exclusions
+            .linked_subjects
+            .insert(UserHandle::parse(&user).map_err(malformed("exclusions.linked_subjects"))?);
+    }
+    for person in intake.exclusions.extra_excluded_people {
+        exclusions.extra_excluded_people.insert(
+            PersonId::parse(&person).map_err(malformed("exclusions.extra_excluded_people"))?,
+        );
+    }
+    for person in intake.exclusions.live_revoked_people {
+        exclusions
+            .live_revoked_people
+            .insert(PersonId::parse(&person).map_err(malformed("exclusions.live_revoked_people"))?);
+    }
+    Ok((spec, display, exclusions))
+}

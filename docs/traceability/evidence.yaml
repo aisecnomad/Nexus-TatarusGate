@@ -1,6 +1,13 @@
 schema_version: 1
 branch: main
 evidence:
+- requirement: PRIN-031
+  covers: full
+  tests:
+  - tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes
+  shows: 'The desk refuses an assertion over a challenge issued more than five minutes earlier on the injected clock (`CHALLENGE_TTL`), and over a challenge already consumed.
+
+    '
 - requirement: PRIN-079
   covers: partial
   tests:
@@ -3532,6 +3539,18 @@ evidence:
   not_shown: 'Live controller polling of remote Engine endpoints.
 
     '
+- requirement: APR-011
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::origin_http::the_page_is_served_with_a_strict_policy_and_without_the_entry_code
+  - tatarus-approval-verifier::desk_api::the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_through_the_remote_desk
+  - tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice
+  shows: '`OriginApp` serves `GET /t/{ticket}` on the relying-party origin over a server-only TLS 1.3 listener with `default-src ''none''`, hashed script and style sources, `frame-ancestors ''none''` and no form action; the page is rendered from the typed `PageModel`, which has no field for the entry code, and the test asserts the code string is absent from the body. The ceremony runs on that origin: `POST /t/{ticket}/challenge` returns a fresh challenge and `POST /t/{ticket}/assertions` verifies the WebAuthn assertion against the Registry''s approver credential, records the approval and reports the ticket''s progress. The desk API test registers a ticket through the mTLS intake route and runs the whole ceremony through `RemoteDesk`.
+
+    '
+  not_shown: 'The reference deployment co-locates the `LocalDesk` with the page in one process; the specification''s deployment, with tickets held by the Token Service (`APR-007`), is reached only through `RemoteDesk`. Enrolment at the origin and Secure Payment Confirmation are not built. No browser executes the page''s script in CI.
+
+    '
 - requirement: APR-026
   covers: partial
   tests:
@@ -3641,6 +3660,17 @@ evidence:
     from wire requests.
 
     '
+- requirement: APR-063
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::origin_http::state_changing_requests_need_the_pages_own_origin
+  - tatarus-approval-verifier::ceremony::an_assertion_from_another_origin_or_an_unknown_credential_is_refused_and_counted
+  shows: 'A challenge or assertion `POST` whose `Origin` header is not the configured origin, and that does not carry `Sec-Fetch-Site: same-origin`, is refused with 403 `cross_origin` before the ticket is looked up. An assertion whose `clientDataJSON` names another origin, or whose credential id is not in the Registry, is refused by `verify_assertion` and counted against the ticket''s refusal budget; sixteen refusals void the ticket.
+
+    '
+  not_shown: 'The browser side of the guarantee, that `navigator.credentials.get` is only answered for the relying-party id, is the browser''s; the test exercises the server checks only.
+
+    '
 - requirement: APR-064
   covers: partial
   tests:
@@ -3678,6 +3708,21 @@ evidence:
 
     '
   not_shown: 'The HTTP handler and HTML response served by a deployed Approval Verifier process.
+
+    '
+- requirement: APR-071
+  covers: full
+  tests:
+  - tatarus-approval-verifier::ceremony::a_read_only_self_approval_runs_in_compare_mode_and_the_page_shows_the_code
+  shows: 'For a read-only self-approval the effective code mode is compare: the `PageModel` carries `code.mode = compare` with the code derived from H, the independent notice returned to the intake caller carries the same code, and the assertion is accepted with no entry code.
+
+    '
+- requirement: APR-073
+  covers: full
+  tests:
+  - tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice
+  - tatarus-approval-verifier::ceremony::a_wrong_entry_code_is_refused_and_three_of_them_void_the_ticket
+  shows: 'A destructive call is floored to entry mode: the page carries no code, the notice carries the keyed code derived from the tenant''s day key, and the assertion is recorded only when the submission''s `entry_code` matches. A wrong code is refused with 403 `entry_code_invalid` and counted; the third wrong code voids the ticket with `TooManyWrongCodes`, after which a challenge for the ticket is refused as closed.
 
     '
 - requirement: APR-079
@@ -3723,6 +3768,13 @@ evidence:
 
     '
   not_shown: 'HTML rendering of `SigningPageView` in the Approval Verifier service.
+
+    '
+- requirement: APR-088
+  covers: full
+  tests:
+  - tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes
+  shows: 'A challenge issued by the desk is accepted once; a second assertion over the same challenge is refused as `challenge_invalid`. A fresh challenge over which no assertion arrives for five minutes on the injected clock is refused in the same way, so no signature older than `CHALLENGE_TTL` is accepted.
 
     '
 - requirement: APR-089
@@ -5028,6 +5080,32 @@ evidence:
 
     '
   not_shown: 'mTLS peer-identity enforcement at the network socket layer.
+
+    '
+- requirement: OBS-110
+  covers: partial
+  tests:
+  - tatarus-legal-hold::legal_hold::obs_110_hold_suspends_deletion_for_named_subject_and_tree_until_lifted
+  - tatarus-legal-hold::legal_hold::request_logs_expire_after_thirty_days_and_receipts_after_four_hundred
+  - tatarus-legal-hold::legal_hold::the_memory_guard_erasure_path_sees_holds_come_and_go
+  - tatarus-legal-hold::legal_hold::a_placement_never_authorizes_a_lone_release
+  - tatarus-legal-hold::legal_hold::the_register_enforces_tenant_person_case_and_freshness
+  - tatarus-legal-hold::legal_hold::both_people_must_still_be_eligible_when_the_second_vote_arrives
+  shows: '`LegalHoldRegister::place` records a hold naming one subject and one delegation tree. A `retention_filter` run on the injected clock 401 days after the records were written marks every record of that subject and that tree `Keep(Held(hold_id))` while three records of the same age for other subjects and trees are `Delete`; a second sweep changes nothing. One tenant compliance reviewer places the hold. Two distinct reviewers must authorize release for the same active case within five minutes. A stale vote, a revoked reviewer, a workload or a single person cannot release it. Lifting the hold deletes nothing by itself; the next sweep deletes the three held records. Request logs expire after 30 days and receipts, approvals and assertions after 400 on the default policy. `is_held` and `is_tree_held` answer the memory guard''s erasure path while a hold is active and stop answering once it is lifted.
+
+    '
+  not_shown: 'The sweep is a pure function over records the embedding service supplies; wiring it into the audit ledger''s and the Token Service''s retention jobs, and into the memory guard''s erasure orchestrator, is not done here. The embedding service must authenticate the reviewer and supply the live directory.
+
+    '
+- requirement: OBS-111
+  covers: partial
+  tests:
+  - tatarus-legal-hold::legal_hold::obs_111_placing_and_lifting_each_leave_a_receipt
+  - tatarus-legal-hold::legal_hold::receipt_bytes_are_deterministic_across_registers_and_target_order
+  shows: 'Placing a hold returns a `HoldReceipt` of kind `Placed` and lifting it one of kind `Lifted`; the two carry distinct digests, each digest is the SHA-256 of the receipt''s RFC 8785 canonical bytes, and the v2 bytes bind the tenant, action, actor and time, including the independent first reviewer and endorsement time for a lift. The same hold placed in two registers for the same tenant, with its targets given in either order, yields identical bytes.
+
+    '
+  not_shown: 'Appending the receipt to the audit ledger''s receipt chain as an administrative action is documented and not wired; no ledger receipt is written by this crate.
 
     '
 - requirement: OBS-126

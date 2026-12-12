@@ -337,3 +337,207 @@ async fn outages_and_timeouts_apply_the_uninspected_content_policy() {
         assert_eq!(result.decision.action, InspectionAction::Block);
     }
 }
+
+#[cfg(unix)]
+mod vision {
+    use super::*;
+    use tatarus_inspection::media::VisionJudge;
+
+    // A real child exercises the production pipe protocol and bounds.
+    // It makes no assertion about model accuracy.
+    const JUDGE: &str = r#"
+import hashlib, json, sys, time
+mode = sys.argv[1]
+tag, data = sys.stdin.buffer.read(1), sys.stdin.buffer.read()
+assert tag in (b'\x01', b'\x02')
+reply = dict(format='png' if tag == b'\x01' else 'jpeg',
+             source_digest=hashlib.sha256(data).hexdigest(),
+             model_digest=hashlib.sha256(b'fixed vision artifact').hexdigest(),
+             verdict='clean')
+if mode == 'failed': sys.exit(1)
+if mode == 'timeout': time.sleep(30)
+if mode == 'oversized': print('x' * 65536)
+if mode == 'unknown': reply['explanation'] = 'unsupported'
+if mode == 'positional': reply = list(reply.values())
+if mode == 'object-format': reply['format'] = {reply['format']: None}
+if mode == 'object-verdict': reply['verdict'] = {'clean': None}
+if mode == 'wrong-model': reply['model_digest'] = '0' * 64
+if mode == 'wrong-image': reply['source_digest'] = '0' * 64
+if mode == 'wrong-format': reply['format'] = 'wav'
+if mode in ('malicious_block', 'suspicious_raise_taint', 'permit'): reply['verdict'] = mode
+print(json.dumps(reply))
+"#;
+
+    fn worker(domain: &str, mode: &str) -> ProcessWorker {
+        ProcessWorker::new(
+            domain.to_owned(),
+            PathBuf::from("/usr/bin/python3"),
+            vec!["-I".into(), "-c".into(), JUDGE.into(), mode.into()],
+        )
+        .unwrap()
+    }
+
+    fn judge(domain: &str, mode: &str) -> VisionJudge {
+        VisionJudge::new(
+            worker(domain, mode),
+            sha256(b"fixed vision artifact"),
+            "gpt-4o",
+            "qwen-2.5",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn vision_can_only_restrict_the_ocr_result() {
+        let route = Route::new();
+        let clock = ManualClock::new(NOW);
+        let ocr = Worker::new("internal", Reply::Text("Maintenance"));
+        let result = route
+            .inspector()
+            .inspect_with_vision(
+                &clock,
+                input(MediaFormat::Png, PNG, true),
+                &ocr,
+                &judge("internal", "clean"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.zone, DataZone::Zone3);
+        assert!(result.decision.taint_delta.untrusted_content);
+        assert_eq!(result.auditor_text.unwrap().trim(), "Maintenance");
+        for (mode, action) in [
+            ("suspicious_raise_taint", InspectionAction::TaintOnly),
+            ("malicious_block", InspectionAction::Block),
+        ] {
+            let signed = MediaInput {
+                source_zone: DataZone::Zone2,
+                ..input(MediaFormat::Jpeg, b"\xff\xd8\xff", true)
+            };
+            let result = route
+                .inspector()
+                .inspect_with_vision(&clock, signed, &ocr, &judge("internal", mode))
+                .await
+                .unwrap();
+            assert_eq!(result.decision.action, action);
+            assert!(result.decision.taint_delta.untrusted_content);
+            assert_eq!(
+                result.auditor_text.is_none(),
+                action == InspectionAction::Block
+            );
+        }
+        let pii = Worker::new("internal", Reply::Text("Contact alice@research.example"));
+        let blocked = route
+            .inspector()
+            .inspect_with_vision(
+                &clock,
+                input(MediaFormat::Png, PNG, false),
+                &pii,
+                &judge("internal", "failed"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.decision.action, InspectionAction::Block);
+        assert!(blocked.auditor_text.is_none());
+        assert!(blocked.decision.taint_delta.sensitive_data);
+    }
+
+    #[tokio::test]
+    async fn vision_requires_named_string_fields_even_when_both_digests_match() {
+        let route = Route::new();
+        let clock = ManualClock::new(NOW);
+        let ocr = Worker::new("internal", Reply::Text("Maintenance"));
+        for mode in ["positional", "object-format", "object-verdict"] {
+            let result = route
+                .inspector()
+                .inspect_with_vision(
+                    &clock,
+                    input(MediaFormat::Png, PNG, false),
+                    &ocr,
+                    &judge("internal", mode),
+                )
+                .await;
+            assert!(matches!(result, Err(MediaError::Evidence)), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_vision_evidence_never_downgrades_to_ocr_only() {
+        let route = Route::new();
+        let clock = ManualClock::new(NOW);
+        let ocr = Worker::new("internal", Reply::Text("Maintenance"));
+        assert!(
+            VisionJudge::new(
+                worker("internal", "clean"),
+                sha256(b"fixed vision artifact"),
+                "gpt-4o",
+                "openai/o3-mini"
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            route
+                .inspector()
+                .inspect_with_vision(
+                    &clock,
+                    input(MediaFormat::Png, PNG, false),
+                    &ocr,
+                    &judge("outside", "clean")
+                )
+                .await,
+            Err(MediaError::Domain)
+        ));
+        assert!(
+            route
+                .inspector()
+                .inspect_with_vision(
+                    &clock,
+                    input(MediaFormat::Wav, WAV, false),
+                    &ocr,
+                    &judge("internal", "clean")
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(ocr.calls.load(Ordering::Relaxed), 0);
+        for mode in [
+            "wrong-model",
+            "wrong-image",
+            "wrong-format",
+            "unknown",
+            "permit",
+            "failed",
+            "oversized",
+            "timeout",
+        ] {
+            let mut inspector = route.inspector();
+            if mode == "timeout" {
+                inspector.deadline = Duration::from_millis(50);
+            }
+            assert!(
+                inspector
+                    .inspect_with_vision(
+                        &clock,
+                        input(MediaFormat::Png, PNG, false),
+                        &ocr,
+                        &judge("internal", mode)
+                    )
+                    .await
+                    .is_err(),
+                "{mode}"
+            );
+        }
+        let incomplete = Worker::new("internal", Reply::Outage);
+        assert!(matches!(
+            route
+                .inspector()
+                .inspect_with_vision(
+                    &clock,
+                    input(MediaFormat::Png, PNG, false),
+                    &incomplete,
+                    &judge("internal", "clean")
+                )
+                .await,
+            Err(MediaError::Screening)
+        ));
+    }
+}

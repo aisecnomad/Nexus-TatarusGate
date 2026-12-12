@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tatarus_core::{
@@ -58,6 +58,7 @@ struct Gate {
     deny: AtomicBool,
     fail_taint: AtomicBool,
     taint: Mutex<Vec<(Txn, TaintFlags)>>,
+    finish_at: Mutex<Option<(Arc<ManualClock>, UnixMillis)>>,
 }
 
 impl Enforcement for Gate {
@@ -84,6 +85,9 @@ impl Enforcement for Gate {
             return Err(Unavailable);
         }
         self.taint.lock().unwrap().push((tree.clone(), flags));
+        if let Some((clock, now)) = self.finish_at.lock().unwrap().take() {
+            clock.set(now);
+        }
         Ok(())
     }
 }
@@ -96,7 +100,7 @@ struct Rig {
     tree: Txn,
     seed: SpotlightingSeed,
     detector: DetectorPin,
-    clock: ManualClock,
+    clock: Arc<ManualClock>,
     store: TestStore,
     gate: Gate,
 }
@@ -121,7 +125,7 @@ impl Rig {
             tree: Txn::from_random([2; 16]),
             seed: SpotlightingSeed::from_secret(&Secret::new(&[3; 32])),
             detector: DetectorPin::new("local", "1", "norm", 5_000, 8_000).unwrap(),
-            clock: ManualClock::new(UnixMillis::from_secs(1_000)),
+            clock: Arc::new(ManualClock::new(UnixMillis::from_secs(1_000))),
             store: TestStore::default(),
             gate: Gate::default(),
         }
@@ -148,7 +152,7 @@ impl Rig {
         Guard::new(
             &self.store,
             &self.gate,
-            &self.clock,
+            self.clock.as_ref(),
             GuardConfig {
                 detector: &self.detector,
                 policy_digest: sha256(b"test policy"),
@@ -511,4 +515,97 @@ async fn automatic_reads_do_not_reingest_a_trees_own_output() {
         guard.read(&later, &rig.key).await.unwrap().text.as_str(),
         "Generated note"
     );
+}
+
+#[tokio::test]
+async fn scratchpad_accepts_known_untrusted_content_but_never_an_authority_outage() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let scratch = rig.scratch();
+    rig.gate.fail_taint.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        guard
+            .write(&session, scratch.clone(), source(), "Remember this")
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), 0);
+    assert!(rig.store.records.lock().unwrap().is_empty());
+    rig.gate.fail_taint.store(false, Ordering::Relaxed);
+    rig.gate
+        .raise_taint(
+            session.tree,
+            TaintFlags {
+                untrusted_content: true,
+                sensitive_data: false,
+            },
+        )
+        .await
+        .unwrap();
+    let record = guard
+        .write(&session, scratch, source(), "Remember this")
+        .await
+        .unwrap();
+    assert_eq!(record.zone, DataZone::Zone3);
+}
+
+#[tokio::test]
+async fn expired_content_is_withheld_after_the_taint_commit_and_at_search_release() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let scratch = rig.scratch();
+    let curated = guard
+        .write(&session, rig.key.clone(), source(), "Short retention")
+        .await
+        .unwrap();
+    let note = guard
+        .write(&session, scratch.clone(), source(), "Longer retention")
+        .await
+        .unwrap();
+
+    *rig.gate.finish_at.lock().unwrap() = Some((rig.clock.clone(), curated.expires_at));
+    let result = guard
+        .read_search(&session, &[rig.key.clone(), scratch.clone()])
+        .await
+        .unwrap();
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries.first().unwrap().key, scratch);
+    assert_eq!(result.zone, Some(DataZone::Zone3));
+
+    *rig.gate.finish_at.lock().unwrap() = Some((rig.clock.clone(), note.expires_at));
+    assert!(matches!(
+        guard.read(&session, &scratch).await,
+        Err(Error::Hidden)
+    ));
+    assert_eq!(rig.gate.taint.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn live_sensitive_data_needs_an_explicit_scratchpad_opt_in() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let scratch = rig.scratch();
+    rig.gate
+        .raise_taint(session.tree, TaintFlags::ALL)
+        .await
+        .unwrap();
+    assert!(matches!(
+        guard
+            .write(&session, scratch.clone(), source(), "Restricted note")
+            .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), 0);
+    let opted_in = Session {
+        sensitive_memory_enabled: true,
+        ..session
+    };
+    let entry = guard
+        .write(&opted_in, scratch, source(), "Restricted note")
+        .await
+        .unwrap();
+    assert_eq!(entry.zone, DataZone::Zone3);
 }

@@ -10,20 +10,20 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 375 partial, over 784 named tests.
+Branch `main`. 387 of 3,889 requirements have an entry (343 of 2,757 security-critical): 8 full and 379 partial, over 800 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 1 | 3 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 23 |
 | Delegation | DEL | 124 | 3 | 46 |
 | Authorization and policy | POL | 142 | 0 | 48 |
-| Human approval | APR | 129 | 1 | 20 |
+| Human approval | APR | 129 | 4 | 22 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
@@ -33,7 +33,7 @@ Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-cr
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 1 |
-| Observability and audit | OBS | 171 | 0 | 28 |
+| Observability and audit | OBS | 171 | 0 | 30 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
@@ -41,6 +41,15 @@ Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-cr
 | Roadmap | RMP | 171 | 0 | 40 |
 
 ## The entries
+
+### PRIN-031: An approval challenge is fresh for 5 minutes
+
+Full; security-critical; components at level library.
+
+**Shows.** The desk refuses an assertion over a challenge issued more than five minutes earlier on the injected clock (`CHALLENGE_TTL`), and over a challenge already consumed.
+
+Tests:
+- `tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes`
 
 ### PRIN-079: A stale freshness timestamp stops high-impact work
 
@@ -2607,6 +2616,19 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
 
+### APR-011: The Approval Verifier serves the only page on the relying-party origin and runs the ceremony
+
+Partial; security-critical; components at level library.
+
+**Shows.** `OriginApp` serves `GET /t/{ticket}` on the relying-party origin over a server-only TLS 1.3 listener with `default-src 'none'`, hashed script and style sources, `frame-ancestors 'none'` and no form action; the page is rendered from the typed `PageModel`, which has no field for the entry code, and the test asserts the code string is absent from the body. The ceremony runs on that origin: `POST /t/{ticket}/challenge` returns a fresh challenge and `POST /t/{ticket}/assertions` verifies the WebAuthn assertion against the Registry's approver credential, records the approval and reports the ticket's progress. The desk API test registers a ticket through the mTLS intake route and runs the whole ceremony through `RemoteDesk`.
+
+**Does not show.** The reference deployment co-locates the `LocalDesk` with the page in one process; the specification's deployment, with tickets held by the Token Service (`APR-007`), is reached only through `RemoteDesk`. Enrolment at the origin and Secure Payment Confirmation are not built. No browser executes the page's script in CI.
+
+Tests:
+- `tatarus-approval-verifier::origin_http::the_page_is_served_with_a_strict_policy_and_without_the_entry_code`
+- `tatarus-approval-verifier::desk_api::the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_through_the_remote_desk`
+- `tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice`
+
 ### APR-026: The signing page shows tool, target and arguments in a fixed template with real values and sources
 
 Partial; security-critical; components at level library.
@@ -2643,7 +2665,7 @@ Tests:
 
 ### APR-030: A deep-path finding shows only as a fixed label, and only when not aligned or unsure
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `AuditorVerdict` is a closed enum with no free-text carrier; `Aligned` and `Unsure` produce `auditor_finding_label == None`, whereas non-aligned verdicts emit only a static `&'static str` label (`auditor_finding:prompt_injection_suspected`, etc.).
 
@@ -2702,6 +2724,18 @@ Tests:
 - `tatarus-approval::digest_and_codes::argument_member_order_does_not_change_h_or_request_key`
 - `tatarus-approval::digest_and_codes::invalid_subjects_fail_closed`
 
+### APR-063: Only the Approval Verifier's origin can request an assertion
+
+Partial; security-critical; components at level library.
+
+**Shows.** A challenge or assertion `POST` whose `Origin` header is not the configured origin, and that does not carry `Sec-Fetch-Site: same-origin`, is refused with 403 `cross_origin` before the ticket is looked up. An assertion whose `clientDataJSON` names another origin, or whose credential id is not in the Registry, is refused by `verify_assertion` and counted against the ticket's refusal budget; sixteen refusals void the ticket.
+
+**Does not show.** The browser side of the guarantee, that `navigator.credentials.get` is only answered for the relying-party id, is the browser's; the test exercises the server checks only.
+
+Tests:
+- `tatarus-approval-verifier::origin_http::state_changing_requests_need_the_pages_own_origin`
+- `tatarus-approval-verifier::ceremony::an_assertion_from_another_origin_or_an_unknown_credential_is_refused_and_counted`
+
 ### APR-064: The Token Service checks the origin and relying-party ID inside every signed assertion
 
 Partial; security-critical; components at level library.
@@ -2737,6 +2771,25 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels`
 - `tatarus-approval::digest_and_codes::entry_codes_and_compare_codes_are_domain_separated_redacted_and_normalized`
+
+### APR-071: Compare mode shows a code derived from H on the page and in the notice for the approver to match
+
+Full; security-critical; components at level library.
+
+**Shows.** For a read-only self-approval the effective code mode is compare: the `PageModel` carries `code.mode = compare` with the code derived from H, the independent notice returned to the intake caller carries the same code, and the assertion is accepted with no entry code.
+
+Tests:
+- `tatarus-approval-verifier::ceremony::a_read_only_self_approval_runs_in_compare_mode_and_the_page_shows_the_code`
+
+### APR-073: In entry mode the approver types the keyed code
+
+Full; security-critical; components at level library.
+
+**Shows.** A destructive call is floored to entry mode: the page carries no code, the notice carries the keyed code derived from the tenant's day key, and the assertion is recorded only when the submission's `entry_code` matches. A wrong code is refused with 403 `entry_code_invalid` and counted; the third wrong code voids the ticket with `TooManyWrongCodes`, after which a challenge for the ticket is refused as closed.
+
+Tests:
+- `tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice`
+- `tatarus-approval-verifier::ceremony::a_wrong_entry_code_is_refused_and_three_of_them_void_the_ticket`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 
@@ -2776,6 +2829,15 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels`
 - `tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h`
+
+### APR-088: Challenge freshness is 5 minutes from page load, bounding the age of a signature
+
+Full; security-critical; components at level library.
+
+**Shows.** A challenge issued by the desk is accepted once; a second assertion over the same challenge is refused as `challenge_invalid`. A fresh challenge over which no assertion arrives for five minutes on the injected clock is refused in the same way, so no signature older than `CHALLENGE_TTL` is accepted.
+
+Tests:
+- `tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes`
 
 ### APR-089: An assertion is single use and is marked used at the mint
 
@@ -2992,7 +3054,7 @@ Tests:
 
 ### INS-003: An inspection verdict can only restrict a decision
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `InspectionAction::restrict` is verified across generated pairs to be monotonic, commutative and idempotent (`Pass < TaintOnly < RequireApproval < Block`), so combining verdicts never weakens an existing restriction. Applying a favourable cloud-guardrail `Pass` verdict to a locally blocked `FastPathResult` leaves the action at `Block`.
 
@@ -3076,7 +3138,7 @@ Tests:
 
 ### INS-153: The auditor is from a different model family from the agent's
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `verify_distinct_model_family` rejects empty or matching model-family names (case- and whitespace-normalised) with `RouterError::SameModelFamily` and accepts distinct families.
 
@@ -4010,6 +4072,34 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
 - `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
+
+### OBS-110: A legal hold suspends deletion for the subjects or trees it names
+
+Partial; security-critical; components at level library.
+
+**Shows.** `LegalHoldRegister::place` records a hold naming one subject and one delegation tree. A `retention_filter` run on the injected clock 401 days after the records were written marks every record of that subject and that tree `Keep(Held(hold_id))` while three records of the same age for other subjects and trees are `Delete`; a second sweep changes nothing. One tenant compliance reviewer places the hold. Two distinct reviewers must authorize release for the same active case within five minutes. A stale vote, a revoked reviewer, a workload or a single person cannot release it. Lifting the hold deletes nothing by itself; the next sweep deletes the three held records. Request logs expire after 30 days and receipts, approvals and assertions after 400 on the default policy. `is_held` and `is_tree_held` answer the memory guard's erasure path while a hold is active and stop answering once it is lifted.
+
+**Does not show.** The sweep is a pure function over records the embedding service supplies; wiring it into the audit ledger's and the Token Service's retention jobs, and into the memory guard's erasure orchestrator, is not done here. The embedding service must authenticate the reviewer and supply the live directory.
+
+Tests:
+- `tatarus-legal-hold::legal_hold::obs_110_hold_suspends_deletion_for_named_subject_and_tree_until_lifted`
+- `tatarus-legal-hold::legal_hold::request_logs_expire_after_thirty_days_and_receipts_after_four_hundred`
+- `tatarus-legal-hold::legal_hold::the_memory_guard_erasure_path_sees_holds_come_and_go`
+- `tatarus-legal-hold::legal_hold::a_placement_never_authorizes_a_lone_release`
+- `tatarus-legal-hold::legal_hold::the_register_enforces_tenant_person_case_and_freshness`
+- `tatarus-legal-hold::legal_hold::both_people_must_still_be_eligible_when_the_second_vote_arrives`
+
+### OBS-111: Placing or lifting a legal hold is receipted
+
+Partial; security-critical; components at level library.
+
+**Shows.** Placing a hold returns a `HoldReceipt` of kind `Placed` and lifting it one of kind `Lifted`; the two carry distinct digests, each digest is the SHA-256 of the receipt's RFC 8785 canonical bytes, and the v2 bytes bind the tenant, action, actor and time, including the independent first reviewer and endorsement time for a lift. The same hold placed in two registers for the same tenant, with its targets given in either order, yields identical bytes.
+
+**Does not show.** Appending the receipt to the audit ledger's receipt chain as an administrative action is documented and not wired; no ledger receipt is written by this crate.
+
+Tests:
+- `tatarus-legal-hold::legal_hold::obs_111_placing_and_lifting_each_leave_a_receipt`
+- `tatarus-legal-hold::legal_hold::receipt_bytes_are_deterministic_across_registers_and_target_order`
 
 ### OBS-126: Trace baggage is never forwarded to an external destination
 

@@ -171,6 +171,243 @@ fn approve(
     canonical_bytes_of(&dsse::sign(SEARCH_TYPE, &payload, signers).unwrap()).unwrap()
 }
 
+async fn exercise_copy_route(
+    ca: &DevCa,
+    database: &Database,
+    writer: Recorder<TestKeys>,
+    watcher: WatchList,
+    now: UnixMillis,
+    subject: tatarus_core::Sha256Digest,
+) {
+    use tatarus_inspection::{
+        DataClass, DomainMatrix, IsolationTier, ProcessingDomain, ProviderClass, RetentionPolicy,
+    };
+    use tatarus_watch_store::intake::{COPY_TYPE, CopyGrant, CopyRoute, Intake};
+
+    let clock = ManualClock::new(now);
+    let sender = authenticate(ca, &id("collector"), now).await;
+    let receiver = authenticate(ca, &id("room"), now).await;
+    let authority = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let foreign = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let domain = ProcessingDomain {
+        id: "room-gb".into(),
+        jurisdiction: "gb".into(),
+        isolation_tier: IsolationTier::Confidential,
+        provider_class: ProviderClass::SelfHosted,
+        retention_policy: RetentionPolicy::ZeroRetention,
+    };
+    let route = || CopyRoute {
+        tenant: tenant(),
+        sender: id("collector"),
+        receiver: id("room"),
+        domain: domain.clone(),
+        authority: authority.public_key(),
+    };
+    let intake = Intake::new(&id("room"), route(), writer, watcher).unwrap();
+    let mut matrix = DomainMatrix::new();
+    matrix.register_domain(domain.clone());
+    assert!(matrix.allow(DataClass::Internal, &domain.id));
+    let restricted = matrix.clone();
+    assert!(matrix.allow(DataClass::Mnpi, &domain.id));
+    let text = "Case about cedar-account.";
+    let grant = CopyGrant {
+        tenant: tenant(),
+        sender: id("collector"),
+        receiver: id("room"),
+        domain: domain.clone(),
+        classes: BTreeSet::from([DataClass::Internal, DataClass::Mnpi]),
+        copy_id: sha256(b"later copy"),
+        subject,
+        content: sha256(text.as_bytes()),
+        issued_at: now,
+        expires_at: now.plus(Duration::from_secs(20)),
+    };
+    let sign = |g: &CopyGrant, key: &SigningKey| {
+        canonical_bytes_of(&dsse::sign(COPY_TYPE, &canonical_bytes_of(g).unwrap(), &[key]).unwrap())
+            .unwrap()
+    };
+    let valid = sign(&grant, &authority);
+    let mut other = grant.clone();
+    other.tenant = Namespace::parse("another").unwrap();
+    let mut missing = grant.clone();
+    missing.classes.clear();
+    let mut changed = grant.clone();
+    changed.domain.jurisdiction = "other".into();
+    let mut delivered = false;
+    for (policy, signed, content) in [
+        (&restricted, valid.clone(), text),
+        (&matrix, sign(&other, &authority), text),
+        (&matrix, sign(&missing, &authority), text),
+        (&matrix, sign(&changed, &authority), text),
+        (&matrix, sign(&grant, &foreign), text),
+        (&matrix, valid.clone(), "Altered cedar-account."),
+    ] {
+        assert!(matches!(
+            route().forward(
+                &receiver,
+                &clock,
+                (policy, &grant.classes),
+                &signed,
+                content,
+                |_, _| {
+                    delivered = true;
+                    Ok(())
+                }
+            ),
+            Err(WatchError::Denied)
+        ));
+        assert!(matches!(
+            intake
+                .consume(&sender, &clock, policy, &signed, content)
+                .await,
+            Err(WatchError::Denied)
+        ));
+    }
+    assert!(!delivered);
+    assert!(
+        route()
+            .forward(
+                &sender,
+                &clock,
+                (&matrix, &grant.classes),
+                &valid,
+                text,
+                |_, _| Ok(())
+            )
+            .is_err()
+    );
+    let extra = BTreeSet::from([DataClass::Secret]);
+    assert!(
+        route()
+            .forward(
+                &receiver,
+                &clock,
+                (&matrix, &extra),
+                &valid,
+                text,
+                |_, _| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        intake
+            .consume(&receiver, &clock, &matrix, &valid, text)
+            .await
+            .is_err()
+    );
+    let count = || {
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(count(), "1");
+    let mut queued = None;
+    route()
+        .forward(
+            &receiver,
+            &clock,
+            (&matrix, &grant.classes),
+            &valid,
+            text,
+            |proof, copy| {
+                queued = Some((proof.to_vec(), copy.to_owned()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    let (proof, copy) = queued.unwrap();
+    // A policy change after delivery still prevents a match from being stored.
+    assert!(
+        intake
+            .consume(&sender, &clock, &restricted, &proof, &copy)
+            .await
+            .is_err()
+    );
+    assert_eq!(count(), "1");
+    // The fourth clock sample is after the insert, immediately before commit.
+    #[derive(Debug)]
+    struct Expires {
+        samples: std::sync::atomic::AtomicUsize,
+        valid: UnixMillis,
+        expired: UnixMillis,
+    }
+    impl Clock for Expires {
+        fn now(&self) -> UnixMillis {
+            if self
+                .samples
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                < 3
+            {
+                self.valid
+            } else {
+                self.expired
+            }
+        }
+    }
+    let expiring = Expires {
+        samples: 0.into(),
+        valid: now,
+        expired: grant.expires_at,
+    };
+    assert!(matches!(
+        intake
+            .consume(&sender, &expiring, &matrix, &proof, &copy)
+            .await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(count(), "1");
+    // A transient clock rollback between authorization and storage must
+    // not move the copy into a retention period before the grant began.
+    #[derive(Debug)]
+    struct Rollback(std::sync::atomic::AtomicUsize, UnixMillis);
+    impl Clock for Rollback {
+        fn now(&self) -> UnixMillis {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                self.1.minus(Duration::from_secs(2))
+            } else {
+                self.1
+            }
+        }
+    }
+    let rollback = Rollback(0.into(), now);
+    let result = intake
+        .consume(&sender, &rollback, &matrix, &proof, &copy)
+        .await;
+    assert_eq!(
+        count(),
+        "1",
+        "committed a record with a pre-grant timestamp"
+    );
+    assert!(matches!(result, Err(WatchError::Denied)));
+    let (first, retry) = tokio::join!(
+        intake.consume(&sender, &clock, &matrix, &proof, &copy),
+        intake.consume(&sender, &clock, &matrix, &proof, &copy)
+    );
+    first.unwrap();
+    retry.unwrap();
+    assert_eq!(count(), "2");
+    let mut clean = grant.clone();
+    clean.content = sha256(b"routine meeting");
+    clean.copy_id = sha256(b"no-match");
+    intake
+        .consume(
+            &sender,
+            &clock,
+            &matrix,
+            &sign(&clean, &authority),
+            "routine meeting",
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(), "2");
+    clock.set(grant.expires_at);
+    assert!(matches!(
+        intake.consume(&sender, &clock, &matrix, &valid, text).await,
+        Err(WatchError::Denied)
+    ));
+}
+
 // The operator account exists only inside these disposable fixtures. Transfer
 // a logical backup between clusters, never any of the custody material.
 fn postgres_tool(program: &str, database: &Database) -> Command {
@@ -274,6 +511,20 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
             .map(|alert| IndexedAlert { subject, alert })
             .collect::<Vec<_>>()
     };
+    // The certified connection was established at a valid time. If the
+    // recorder clock goes back before notBefore, the peer is not valid.
+    let newer = authenticate(&ca, &id("collector"), now.plus(Duration::from_secs(30))).await;
+    clock.set(newer.not_before().minus(Duration::from_millis(1)));
+    let premature = events(b"premature copy", subject);
+    let result = writer.record(&newer, &clock, &premature).await;
+    assert_eq!(
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
+            .trim(),
+        "0"
+    );
+    assert!(matches!(result, Err(WatchError::Denied)));
+    clock.set(now);
     let early = events(b"early copy", subject);
     assert!(matches!(
         writer.record(&analyst, &clock, &early).await,
@@ -282,6 +533,18 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
     writer.record(&collector, &clock, &early).await.unwrap();
     clock.set(now.plus(Duration::from_secs(2)));
     writer.record(&collector, &clock, &early).await.unwrap();
+    let route_writer = Recorder::attach(
+        connection(db_peer.clone(), &database).await,
+        DATABASE,
+        schedule(),
+        id("collector"),
+        keys.clone(),
+    )
+    .await
+    .unwrap();
+    let mut matching = WatchList::new(now, TTL);
+    assert!(matching.add(rule, "cedar-account"));
+    exercise_copy_route(&ca, &database, route_writer, matching, clock.now(), subject).await;
     writer
         .record(&collector, &clock, &events(b"later copy", subject))
         .await

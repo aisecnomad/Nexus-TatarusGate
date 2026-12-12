@@ -146,6 +146,13 @@ impl DomainMatrix {
         self.domains.insert(domain.id.clone(), domain);
     }
 
+    /// Returns the active catalogue entry so a pinned route can check all
+    /// attributes, including jurisdiction, before releasing a copy.
+    #[must_use]
+    pub fn domain(&self, id: &str) -> Option<&ProcessingDomain> {
+        self.domains.get(id)
+    }
+
     /// Explicitly permits `class` to be processed in `domain_id`.
     ///
     /// Returns `false` if `domain_id` is not registered in the catalogue.

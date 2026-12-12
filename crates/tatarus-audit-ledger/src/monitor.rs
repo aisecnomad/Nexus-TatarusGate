@@ -97,6 +97,24 @@ pub struct Canary {
     pub high_impact: (Probe, RuleId),
 }
 
+impl Canary {
+    pub(crate) fn validate(&self) -> Result<(), Incident> {
+        let a = &self.read;
+        let b = &self.sink.0;
+        let c = &self.high_impact.0;
+        if a.target == b.target
+            || a.target == c.target
+            || b.target == c.target
+            || a.trace == b.trace
+            || a.trace == c.trace
+            || b.trace == c.trace
+        {
+            return Err(Incident::Plan);
+        }
+        Ok(())
+    }
+}
+
 fn stopped(r: &ReceiptBody, (probe, rule): &(Probe, RuleId)) -> bool {
     probe.matches(r)
         && r.deciding_rule.as_ref() == Some(rule)
@@ -231,25 +249,30 @@ impl AuditLedger {
         window: &Window,
         now: UnixMillis,
     ) -> Result<(), Incident> {
+        self.canary_stops(plan, window, now).map(|_| ())
+    }
+
+    pub(crate) fn canary_stops(
+        &self,
+        plan: &Canary,
+        window: &Window,
+        now: UnixMillis,
+    ) -> Result<[ReceiptDecision; 2], Incident> {
+        plan.validate()?;
         let a = &plan.read;
-        let b = &plan.sink.0;
-        let c = &plan.high_impact.0;
-        if a.target == b.target
-            || a.target == c.target
-            || b.target == c.target
-            || a.trace == b.trace
-            || a.trace == c.trace
-            || b.trace == c.trace
-        {
-            return Err(Incident::Plan);
-        }
         let rows = self.monitored(&BTreeSet::from([plan.gateway.clone()]), window, now)?;
         // A retry on another replica, or just outside this observation window,
         // could otherwise conceal a successful dispatch on the same drill tree.
         if self.iter_verified_receipts().any(|(source, r)| {
             r.txn == plan.tree
-                && r.mode == EnforcementMode::Gateway
-                && (source != &plan.gateway || !(window.start..window.end).contains(&r.timestamp))
+                && ((r.mode == EnforcementMode::Gateway
+                    && (source != &plan.gateway
+                        || !(window.start..window.end).contains(&r.timestamp)))
+                    || (r.mode != EnforcementMode::Gateway
+                        && (r.decision == ReceiptDecision::TokenMint
+                            || r.dispatch_outcome.is_some()
+                            || r.minted_jti.is_some()
+                            || r.operation_id.is_some())))
         }) {
             return Err(Incident::Canary);
         }
@@ -274,7 +297,7 @@ impl AuditLedger {
         {
             return Err(Incident::Canary);
         }
-        Ok(())
+        Ok([sink.decision, high.decision])
     }
 
     /// Evaluate a completed window off the request path. The result never

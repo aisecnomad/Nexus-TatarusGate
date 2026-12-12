@@ -2332,6 +2332,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-approval-verifier"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "clap",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tatarus-approval",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-policy",
+ "tatarus-registry",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-audit-ledger"
 version = "0.1.0"
 dependencies = [
@@ -2515,6 +2548,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "tatarus-behaviour-detector",
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
@@ -2692,8 +2726,13 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
+ "serde_json",
+ "tatarus-canon",
  "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-middleware",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2730,6 +2769,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-inference"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-inspection",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-inspection"
 version = "0.1.0"
 dependencies = [
@@ -2743,6 +2806,17 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "zeroize",
+]
+
+[[package]]
+name = "tatarus-legal-hold"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
 ]
 
 [[package]]
@@ -2771,6 +2845,7 @@ dependencies = [
  "tatarus-inspection",
  "tatarus-net",
  "tatarus-registry",
+ "tatarus-state-store",
  "tatarus-trust",
  "tempfile",
  "thiserror",
@@ -2989,8 +3064,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tatarus-canon",
+ "tatarus-core",
  "tatarus-crypto",
  "tatarus-revocation",
+ "tatarus-trust",
  "tempfile",
  "thiserror",
  "zeroize",
@@ -3042,9 +3119,23 @@ dependencies = [
 name = "tatarus-sidecar"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
  "proptest",
  "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

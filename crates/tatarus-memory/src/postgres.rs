@@ -28,7 +28,8 @@ use crate::{
 pub const POSTGRES_SCHEMA: &str = concat!(
     include_str!("../sql/memory.sql"),
     include_str!("../sql/erasure.sql"),
-    include_str!("../sql/promotion.sql")
+    include_str!("../sql/promotion.sql"),
+    include_str!("../sql/holds.sql")
 );
 
 const MAX_SEALED_BYTES: usize = 212_992;
@@ -99,7 +100,12 @@ impl<K: MemoryKeys> PostgresStore<K> {
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE')
-            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,boolean)', 'EXECUTE')
+            AND to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NULL
+            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,uuid,boolean)', 'EXECUTE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.entry', 'UPDATE,REFERENCES')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";
@@ -267,7 +273,11 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
 
     async fn insert(&self, record: &Record) -> Result<Insert, Unavailable> {
         let before = self.session_time()?;
-        if record.provenance.promotion.is_some() {
+        let partition = &record.provenance.key.partition;
+        if record.provenance.promotion.is_some()
+            || (partition.trust == PartitionTrust::Curated
+                && matches!(partition.owner, crate::Owner::Team(_)))
+        {
             return Err(Unavailable);
         }
         let key = &record.provenance.key;
@@ -290,7 +300,7 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         let before = self.session_time()?;
         let source = commit.source();
         let destination = commit.destination();
-        let proof = destination
+        destination
             .provenance
             .promotion
             .as_ref()
@@ -315,11 +325,17 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         let zone = partition_zone(&key.partition);
         let (version, protector) = self.keys.active(&key.partition, zone)?;
         let sealed = seal_record(protector, &version, &address, destination)?;
+        // The subject lock protects the writer's erasure boundary, not
+        // the independent person who reviewed a team entry.
+        let subject = match &key.partition.owner {
+            crate::Owner::Personal(owner) => owner.as_str(),
+            crate::Owner::Team(_) => source.writer.as_str(),
+        };
         let written = database_call(self.client.query_one(
             "SELECT tatarus_memory.promote($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             &[
                 &key.partition.tenant.as_str(),
-                &proof.approver.as_str(),
+                &subject,
                 &source_partition.as_bytes().as_slice(),
                 &source_address.as_bytes().as_slice(),
                 &source_key,

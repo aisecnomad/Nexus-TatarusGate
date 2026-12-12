@@ -8,6 +8,40 @@ Supply a compliance-approved, immutable retention schedule for each tenant and j
 
 Use `Schedule::due_for_destruction` to enumerate keys past their approved cutoff. The control room's quorum workflow must destroy both secrets and attest to removal from replicas, caches and backups. The store stops returning expired events even if the ciphertext persists. A database restore must reuse the current approved schedule and current key custody. Test restoration against a retired period before enabling production reads.
 
+## Authorize a surveillance copy
+
+Run `intake::CopyRoute::forward` on a dedicated, bounded sender queue.
+An independent authority signs a `CopyGrant` under `COPY_TYPE`. Derive the
+subject, copy ID, workload pins, domain, full class set and exact content
+digest from trusted state. Reuse a copy ID only for a retry of the same
+message and subject. The route takes the current matrix and carried classes
+from the trusted sender. Bind the send callback to the same authenticated
+connection that supplied the peer. Never deliver a queued message using
+a previously checked peer after a reconnect.
+
+Install `intake::Intake` inside the control room with its own route,
+workload identity, current matrix, watch list and insert-only recorder.
+Call `consume` with the authenticated sender. The worker rechecks the
+signed grant, jurisdiction, all classes and content before matching.
+The worker uses one trusted matching timestamp for the grant, watch-list
+freshness and retention period. A clock rollback or expiry at the final
+transaction check prevents commit. Only opaque matches
+reach the encrypted event table. Do not expose the lower-level recorder
+as an RPC. Repeated copy and rule pairs preserve the first committed event.
+
+Provision the receiver first. Test a denied class and an expired grant
+before enabling the sender. A stale list, rejected grant or unconfirmed
+commit pages compliance privately. Never propagate matching status,
+delay, queue pressure or errors to the initiating request. Reconcile an
+ambiguous commit using the same identifiers. Stop the sender and isolate
+its queue before reverting a worker. Keep existing custody and audit data.
+
+The PostgreSQL lifecycle test exercises both ends with disposable mTLS
+identities, including concurrent delivery and a policy change in transit.
+It does not qualify the deployment's queue isolation or timing.
+
+## Rehearse recovery
+
 Run `cargo test --locked -p tatarus-watch-store --test postgres -- --ignored` with PostgreSQL binaries on `PATH`. The disposable fixture tests PostgreSQL and transport mTLS, role separation, distinct people and replay denial, subject isolation, audit-before-return, and post-expiration refusal while ciphertext remains in the database. Production copy routing, key custody, key destruction and private ledger access need deployment evidence.
 
 The PostgreSQL integration case uses `pg_dump` and `pg_restore` from the

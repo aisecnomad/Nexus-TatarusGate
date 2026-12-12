@@ -1,0 +1,60 @@
+# Key manager outage
+
+| | |
+|---|---|
+| Trigger | A failed renewal of any working key (`OPS-060`) |
+| Owner | Platform on-call and a key custodian |
+| Target | The second region's replica of the key manager is serving within 15 minutes |
+| What stops while it runs | Confirm the remaining lifetime of each working key. Issuance stops when its certificate expires. Vault and stored-content availability depend on their own keys and providers. |
+
+The 15-minute target is a recovery objective. Do not assume a full
+15-minute grace period on every node. Check key validity, health and
+revocation availability independently.
+
+## Steps
+
+1. Confirm the failure is the key manager and not one caller. Two independent
+   callers must fail against the primary before failing over.
+
+   ```bash
+   kubectl -n tatarus-trust logs "$TOKEN_POD" --since=5m | grep -F 'could not replace the working key'
+   ```
+
+2. Page the key custodian. Failing the key manager over to the second region
+   is a custodian action, because it changes which replica may release root
+   key material.
+3. Use the deployment's approved key manager failover procedure. Confirm
+   each client's pinned identity and restored access. Preserve active
+   working keys during the transition. `tatarus-tokend` uses a configured
+   software key store. Setting an endpoint environment variable cannot
+   switch it to a remote replica.
+4. On each Token Service node, check for a successful rotation and compare
+   `valid_until` with current trusted time. A renewal log alone cannot
+   establish which replica served the request.
+
+   ```bash
+   kubectl -n tatarus-trust logs "$TOKEN_POD" --since=5m | grep -F 'replaced the working key'
+   ```
+
+5. When the primary returns, fail back during a quiet window, the same way.
+
+## Exit check
+
+- A working key renewal has succeeded on every Token Service node against the
+  replica.
+- A vault release and a stored-content read succeed on the reference workload.
+- Elapsed time from the first failed renewal to the first successful renewal
+  is recorded; the target is 15 minutes.
+
+## Drill
+
+On every release the fault-injection drill fails the key manager dependency
+once and proves the row of the dependency table that describes it
+(`OPS-087`). The failover itself is rehearsed with the key ceremony rehearsal
+once a year (`OPS-103`).
+
+## Not yet automated
+
+Remote key manager integration, failover and provider telemetry require
+deployment-specific controls (`RMP-017`). The software store supports
+local evaluation. It cannot exercise a regional failover.

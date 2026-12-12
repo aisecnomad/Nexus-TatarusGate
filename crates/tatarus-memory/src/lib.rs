@@ -7,6 +7,7 @@
 
 pub mod erasure;
 mod guard;
+mod live;
 mod postgres;
 mod promotion;
 
@@ -23,8 +24,12 @@ use tatarus_inspection::SpotlightingSeed;
 use zeroize::Zeroizing;
 
 pub use guard::{Guard, GuardConfig, ReadEntry, ReadResult};
+pub use live::{EntryPolicy, LiveEnforcement};
 pub use postgres::{MemoryKeys, POSTGRES_SCHEMA, PostgresStore};
-pub use promotion::{PersonalPromotion, PromotionBinding, PromotionCommit, PromotionProvenance};
+pub use promotion::{
+    PromotionBinding, PromotionCommit, PromotionProvenance, PromotionRequest as PersonalPromotion,
+    PromotionRequest,
+};
 
 /// Largest text accepted per entry, on either path.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024;
@@ -219,7 +224,7 @@ pub trait Enforcement: Sync {
     /// Re-read the authenticated tree at the write decision, after the exact
     /// candidate is frozen. Return Unknown for any unresolved read, rollback
     /// or uncertain authority. The session snapshot is only a floor.
-    /// Adapters without a live authority cannot create curated data.
+    /// Adapters without a live authority cannot persist data in any partition.
     fn current_taint(
         &self,
         _session: &Session<'_>,
@@ -234,6 +239,23 @@ pub trait Enforcement: Sync {
         key: &EntryKey,
         action: Action,
     ) -> Result<bool, Unavailable>;
+
+    /// Mediate the complete storage read. The future is unpolled until
+    /// authorization succeeds. Live adapters reserve a lease before polling.
+    fn mediate_read<T: Send>(
+        &self,
+        session: &Session<'_>,
+        _key: &EntryKey,
+        read: impl Future<Output = Result<(T, TaintFlags), Error>> + Send,
+    ) -> impl Future<Output = Result<T, Error>> + Send {
+        async {
+            let (entry, flags) = read.await?;
+            if flags.is_tainted() {
+                self.raise_taint(session.tree, flags).await?;
+            }
+            Ok(entry)
+        }
+    }
 
     /// Commits a monotonic taint update to the live tree before releasing read content.
     fn raise_taint(

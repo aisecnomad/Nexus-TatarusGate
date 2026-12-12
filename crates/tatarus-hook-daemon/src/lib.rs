@@ -23,6 +23,8 @@
 //!    accordingly.
 
 mod bundle;
+#[cfg(target_os = "linux")]
+pub mod managed;
 mod peer;
 mod session;
 mod verdict;

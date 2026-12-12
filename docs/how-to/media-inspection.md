@@ -27,6 +27,32 @@ with audio. Its absolute binary and data paths are CLI configuration. Supply
 the model digest and writes content only to private temporary files and the
 response pipe. Rate-limit jobs at the route or its supervisor.
 
+## Enable image review
+
+Keep the default OCR path unless the route explicitly requires visual
+classification. For that route, construct `media::VisionJudge` from a
+separate isolated `ProcessWorker`, an approved model digest and the
+agent and classifier families from the Registry. Use
+`MediaInspector::inspect_with_vision` for each PNG or JPEG. Require
+the sandbox launcher to verify the actual model, runtime and image
+against deployment pins. The reply alone cannot establish provenance.
+
+The judge receives the same image tag and bytes as the converter.
+Its one JSON object has four required fields, `format`, `source_digest`,
+`model_digest` and `verdict`. Use lowercase SHA-256 hex digests. The
+verdict is `clean`, `suspicious_raise_taint` or `malicious_block`. Keep
+stdout within 1,024 bytes. OCR and judgment share one deadline. A held
+or blocked OCR result never goes to the judge. Domain mismatch, an
+incomplete screen, a late reply or invalid evidence prevents release.
+
+Check process failures and deadline exhaustion without logging content.
+Disable affected routes during rollback until the required classifier
+is available. Run the process contract with
+`cargo test --locked -p tatarus-inspection --test media vision::`.
+It uses controlled process replies and does not measure model quality.
+
+## Conversion protocol
+
 The launcher accepts a one-byte format tag followed by the original bytes and
 EOF. Tags 1–4 select PNG, JPEG, WAV and MP4 respectively. Exit status zero
 returns one bounded JSON object with the source SHA-256, format and extracted

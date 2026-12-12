@@ -1,0 +1,853 @@
+//! The desk end to end: intake, page, challenge, assertion, with every way
+//! the ceremony refuses.
+
+#![cfg(test)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{RP_ID, T0, TICKET_ID, TestWorld, group_hold_wire, self_hold_wire, sign_challenge};
+use tatarus_approval::{ApprovalError, AssertionError, CHALLENGE_TTL, RelyingParty};
+use tatarus_approval_verifier::wire::{AssertionSubmission, CodeModeWire, CodeWire, Decision};
+use tatarus_approval_verifier::{
+    DeskError, DeskLimits, LocalDesk, OutcomeKind, StateWire, TicketDesk,
+};
+use tatarus_core::{ManualClock, RuleId, TicketId};
+use tatarus_crypto::Secret;
+
+const RULE: &str = "finance::transfer_approval";
+
+fn desk(world: &TestWorld, clock: &Arc<ManualClock>, limits: DeskLimits) -> LocalDesk {
+    let registry = world.registry_with(|_| {});
+    LocalDesk::new(
+        registry,
+        RelyingParty::new(common::ORIGIN, RP_ID).unwrap(),
+        Secret::new(&[7; 32]),
+        clock.clone(),
+        limits,
+    )
+}
+
+fn ticket() -> TicketId {
+    TicketId::parse(TICKET_ID).unwrap()
+}
+
+fn rule() -> RuleId {
+    RuleId::parse(RULE).unwrap()
+}
+
+/// Signs the freshly issued challenge for `person` and submits it.
+async fn decide(
+    desk: &LocalDesk,
+    clock: &ManualClock,
+    world: &TestWorld,
+    person: &str,
+    decision: Decision,
+    entry_code: Option<&str>,
+    sign_count: u32,
+) -> Result<tatarus_approval_verifier::AssertionOutcome, DeskError> {
+    let page = desk.page(&ticket()).await.unwrap();
+    let challenge = desk.challenge(&ticket(), &rule()).await?;
+    // The approver reads the page before deciding.
+    clock.advance(Duration::from_secs(4));
+    let built = sign_challenge(
+        desk.relying_party(),
+        world.key_of(person),
+        &challenge.challenge_id,
+        &page.h,
+        sign_count,
+    );
+    desk.submit(
+        &ticket(),
+        AssertionSubmission {
+            rule: RULE.to_owned(),
+            decision,
+            challenge_id: challenge.challenge_id,
+            credential_id: world.credential_of(person),
+            authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+            client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+            signature: tatarus_crypto::b64url_encode(&built.signature_der),
+            entry_code: entry_code.map(str::to_owned),
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let (receipt, notices) = desk
+        .intake(world.intake(
+            TICKET_ID,
+            vec![group_hold_wire(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                1,
+            )],
+            true,
+        ))
+        .unwrap();
+    assert_eq!(receipt.code_mode, CodeModeWire::Entry);
+    assert_eq!(receipt.notice.code.len(), 8);
+    // Everyone on duty in the group, minus the requester, gets the notice.
+    let recipients: Vec<&str> = notices
+        .iter()
+        .map(|notice| notice.recipient.as_str())
+        .collect();
+    assert!(recipients.contains(&"person:alice"));
+    assert!(recipients.contains(&"person:bob"));
+    assert!(!recipients.contains(&"person:requester"));
+    assert!(!recipients.contains(&"person:carol"), "not in the group");
+
+    // The page shows the request and an input box, never the code.
+    let page = desk.page(&ticket()).await.unwrap();
+    assert_eq!(page.state, StateWire::Pending);
+    assert_eq!(page.tool, "transfer_funds");
+    assert_eq!(page.code, CodeWire::Entry);
+    let rendered = tatarus_approval_verifier::page::render_page(&page);
+    assert!(!rendered.contains(&receipt.notice.code));
+    assert!(rendered.contains("transfer_funds"));
+    assert!(rendered.contains("acct_991"));
+    assert_eq!(page.holds.len(), 1);
+    assert_eq!(page.holds[0].required, 1);
+
+    clock.advance(Duration::from_secs(5));
+    let outcome = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:alice",
+        Decision::Approve,
+        Some(&receipt.notice.code),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+    assert_eq!(
+        desk.page(&ticket()).await.unwrap().state,
+        StateWire::Approved
+    );
+    let status = desk.status(&ticket()).unwrap();
+    assert_eq!(status.approvals.len(), 1);
+    assert_eq!(status.approvals[0].person, "person:alice");
+    assert!(!status.approvals[0].fast_decision);
+    // The approved ticket can be handed to the Token Service.
+    assert!(desk.take(&ticket()).is_some());
+    assert!(matches!(
+        desk.page(&ticket()).await,
+        Err(DeskError::UnknownTicket)
+    ));
+}
+
+#[tokio::test]
+async fn a_wrong_entry_code_is_refused_and_three_of_them_void_the_ticket() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    desk.intake(world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    ))
+    .unwrap();
+    for attempt in 1..=3_u32 {
+        let refused = decide(
+            &desk,
+            &clock,
+            &world,
+            "person:alice",
+            Decision::Approve,
+            Some("00000000"),
+            attempt,
+        )
+        .await
+        .unwrap_err();
+        if attempt < 3 {
+            assert!(matches!(
+                refused,
+                DeskError::Ticket(ApprovalError::EntryCodeInvalid)
+            ));
+        } else {
+            assert!(matches!(refused, DeskError::Ticket(ApprovalError::Void(_))));
+        }
+    }
+    assert_eq!(desk.page(&ticket()).await.unwrap().state, StateWire::Void);
+    assert!(matches!(
+        desk.challenge(&ticket(), &rule()).await,
+        Err(DeskError::Ticket(ApprovalError::Void(_)))
+    ));
+}
+
+#[tokio::test]
+async fn a_read_only_self_approval_runs_in_compare_mode_and_the_page_shows_the_code() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let (receipt, notices) = desk
+        .intake(world.intake(
+            TICKET_ID,
+            vec![self_hold_wire(RULE, CodeModeWire::Compare)],
+            false,
+        ))
+        .unwrap();
+    assert_eq!(receipt.code_mode, CodeModeWire::Compare);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].recipient.as_str(), "person:requester");
+    let page = desk.page(&ticket()).await.unwrap();
+    assert_eq!(
+        page.code,
+        CodeWire::Compare {
+            code: receipt.notice.code.clone()
+        }
+    );
+    clock.advance(Duration::from_secs(5));
+    let outcome = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:requester",
+        Decision::Approve,
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+}
+
+#[tokio::test]
+async fn a_challenge_is_single_use_and_dies_after_five_minutes() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let (receipt, _) = desk
+        .intake(world.intake(
+            TICKET_ID,
+            vec![group_hold_wire(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                2,
+            )],
+            true,
+        ))
+        .unwrap();
+    let page = desk.page(&ticket()).await.unwrap();
+
+    // A challenge older than its TTL is refused, and so is a reuse.
+    let stale = desk.challenge(&ticket(), &rule()).await.unwrap();
+    clock.advance(CHALLENGE_TTL + Duration::from_secs(1));
+    let submit = |challenge_id: String, person: &str, count: u32| {
+        let built = sign_challenge(
+            desk.relying_party(),
+            world.key_of(person),
+            &challenge_id,
+            &page.h,
+            count,
+        );
+        AssertionSubmission {
+            rule: RULE.to_owned(),
+            decision: Decision::Approve,
+            challenge_id,
+            credential_id: world.credential_of(person),
+            authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+            client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+            signature: tatarus_crypto::b64url_encode(&built.signature_der),
+            entry_code: Some(receipt.notice.code.clone()),
+        }
+    };
+    let refused = desk
+        .submit(&ticket(), submit(stale.challenge_id, "person:alice", 1))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        DeskError::Ticket(ApprovalError::ChallengeInvalid)
+    ));
+
+    let fresh = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let first = desk
+        .submit(
+            &ticket(),
+            submit(fresh.challenge_id.clone(), "person:alice", 2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.outcome, OutcomeKind::Recorded);
+    assert_eq!(first.unsatisfied_rules, 1);
+    // Bob reusing Alice's spent challenge is refused.
+    let reused = desk
+        .submit(&ticket(), submit(fresh.challenge_id, "person:bob", 1))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        reused,
+        DeskError::Ticket(ApprovalError::ChallengeInvalid)
+    ));
+    // Alice again on a fresh challenge does not count twice.
+    let again = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let duplicate = desk
+        .submit(&ticket(), submit(again.challenge_id, "person:alice", 3))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        duplicate,
+        DeskError::Ticket(ApprovalError::DuplicateApproverForRule)
+    ));
+    // Bob on his own challenge completes the two-person rule.
+    let bobs = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let done = desk
+        .submit(&ticket(), submit(bobs.challenge_id, "person:bob", 2))
+        .await
+        .unwrap();
+    assert_eq!(done.outcome, OutcomeKind::Approved);
+}
+
+#[tokio::test]
+async fn an_assertion_from_another_origin_or_an_unknown_credential_is_refused_and_counted() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(
+        &world,
+        &clock,
+        DeskLimits {
+            max_refused_assertions: 3,
+            ..DeskLimits::default()
+        },
+    );
+    let (receipt, _) = desk
+        .intake(world.intake(
+            TICKET_ID,
+            vec![group_hold_wire(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                1,
+            )],
+            true,
+        ))
+        .unwrap();
+    let page = desk.page(&ticket()).await.unwrap();
+
+    // Signed at a phishing origin.
+    let phishing =
+        RelyingParty::new("https://approve.evil.example", "approve.evil.example").unwrap();
+    let challenge = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let built = sign_challenge(
+        &phishing,
+        world.key_of("person:alice"),
+        &challenge.challenge_id,
+        &page.h,
+        1,
+    );
+    let submission = AssertionSubmission {
+        rule: RULE.to_owned(),
+        decision: Decision::Approve,
+        challenge_id: challenge.challenge_id.clone(),
+        credential_id: world.credential_of("person:alice"),
+        authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+        client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+        signature: tatarus_crypto::b64url_encode(&built.signature_der),
+        entry_code: Some(receipt.notice.code.clone()),
+    };
+    let refused = desk
+        .submit(&ticket(), submission.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, DeskError::Assertion(_)));
+
+    // A credential the Registry does not know.
+    let unknown = AssertionSubmission {
+        credential_id: tatarus_crypto::b64url_encode(&[0xee; 16]),
+        ..submission.clone()
+    };
+    let refused = desk.submit(&ticket(), unknown).await.unwrap_err();
+    assert!(matches!(
+        refused,
+        DeskError::Assertion(AssertionError::UnknownCredential)
+    ));
+
+    // A revoked approver's valid signature is refused too.
+    let built = sign_challenge(
+        desk.relying_party(),
+        world.key_of("person:revoked-dave"),
+        &challenge.challenge_id,
+        &page.h,
+        1,
+    );
+    let revoked = AssertionSubmission {
+        credential_id: world.credential_of("person:revoked-dave"),
+        authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+        client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+        signature: tatarus_crypto::b64url_encode(&built.signature_der),
+        ..submission.clone()
+    };
+    // The third refusal reaches the limit: the ticket is void.
+    let refused = desk.submit(&ticket(), revoked).await.unwrap_err();
+    assert!(matches!(refused, DeskError::Exhausted));
+    assert_eq!(desk.page(&ticket()).await.unwrap().state, StateWire::Void);
+    assert_eq!(refused.status(), http::StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_cloned_authenticator_whose_counter_does_not_advance_is_refused() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let (receipt, _) = desk
+        .intake(world.intake(
+            TICKET_ID,
+            vec![group_hold_wire(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                2,
+            )],
+            true,
+        ))
+        .unwrap();
+    let first = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:alice",
+        Decision::Approve,
+        Some(&receipt.notice.code),
+        7,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.outcome, OutcomeKind::Recorded);
+    // Alice's key again, with a counter that did not move: refused as cloned
+    // before the ticket even looks at who she is.
+    let cloned = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:alice",
+        Decision::Approve,
+        Some(&receipt.notice.code),
+        7,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        cloned,
+        DeskError::Assertion(AssertionError::ClonedAuthenticator)
+    ));
+}
+
+#[tokio::test]
+async fn an_eligible_approver_can_deny_and_the_ticket_ends() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    desk.intake(world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    ))
+    .unwrap();
+    // The requester is not eligible to deny their own request's group rule.
+    let not_eligible = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:requester",
+        Decision::Deny,
+        None,
+        1,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        not_eligible,
+        DeskError::Ticket(ApprovalError::NotEligible(_))
+    ));
+    let denied = decide(&desk, &clock, &world, "person:bob", Decision::Deny, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(denied.outcome, OutcomeKind::Denied);
+    assert_eq!(desk.page(&ticket()).await.unwrap().state, StateWire::Denied);
+    assert!(matches!(
+        desk.challenge(&ticket(), &rule()).await,
+        Err(DeskError::Ticket(ApprovalError::Denied))
+    ));
+}
+
+#[tokio::test]
+async fn intake_refuses_duplicates_malformed_documents_and_a_full_desk() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(
+        &world,
+        &clock,
+        DeskLimits {
+            max_tickets: 1,
+            ..DeskLimits::default()
+        },
+    );
+    let intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    desk.intake(intake.clone()).unwrap();
+    assert!(matches!(
+        desk.intake(intake.clone()),
+        Err(tatarus_approval_verifier::IntakeError::Duplicate)
+    ));
+    let other = "apr-43434343-4343-4343-8343-434343434343";
+    let mut second = intake.clone();
+    second.ticket_id = other.to_owned();
+    assert!(matches!(
+        desk.intake(second.clone()),
+        Err(tatarus_approval_verifier::IntakeError::Full)
+    ));
+    // Once the first ticket ends, the desk makes room.
+    assert!(desk.take(&ticket()).is_some());
+    desk.intake(second).unwrap();
+
+    let mut bad = intake.clone();
+    bad.ticket_id = "apr-44444444-4444-4444-8444-444444444444".to_owned();
+    bad.holds[0].approver_count = 3;
+    assert!(matches!(
+        desk.intake(bad),
+        Err(tatarus_approval_verifier::IntakeError::Malformed(_))
+    ));
+    let mut no_object = intake.clone();
+    no_object.ticket_id = "apr-44444444-4444-4444-8444-444444444444".to_owned();
+    no_object.subject.arguments = serde_json::json!([1, 2]);
+    assert!(matches!(
+        desk.intake(no_object),
+        Err(tatarus_approval_verifier::IntakeError::Malformed(_))
+    ));
+    // A workload sub cannot self-approve: the library refuses.
+    assert!(desk.take(&TicketId::parse(other).unwrap()).is_some());
+    let mut workload = world.intake(
+        "apr-44444444-4444-4444-8444-444444444444",
+        vec![self_hold_wire(RULE, CodeModeWire::Compare)],
+        false,
+    );
+    workload.subject.sub = tatarus_core::Subject::Service(
+        tatarus_core::SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap(),
+    );
+    // Either the library refuses it or nobody can be notified; both are
+    // refusals, and no ticket is held.
+    assert!(matches!(
+        desk.intake(workload),
+        Err(tatarus_approval_verifier::IntakeError::Refused(_)
+            | tatarus_approval_verifier::IntakeError::NoRecipient(_))
+    ));
+    assert_eq!(desk.held(), 0);
+}
+
+#[tokio::test]
+async fn an_expired_ticket_is_shown_as_expired_and_signs_nothing() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    desk.intake(world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    ))
+    .unwrap();
+    clock.advance(tatarus_approval::SINGLE_APPROVER_TTL + Duration::from_secs(1));
+    assert_eq!(
+        desk.page(&ticket()).await.unwrap().state,
+        StateWire::Expired
+    );
+    assert!(matches!(
+        desk.challenge(&ticket(), &rule()).await,
+        Err(DeskError::Ticket(ApprovalError::Expired))
+    ));
+    let rendered =
+        tatarus_approval_verifier::page::render_page(&desk.page(&ticket()).await.unwrap());
+    assert!(!rendered.contains("data-decision=\"approve\""));
+}
+
+#[tokio::test]
+async fn malformed_submissions_are_refused_before_anything_is_looked_up() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    desk.intake(world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    ))
+    .unwrap();
+    let base = AssertionSubmission {
+        rule: RULE.to_owned(),
+        decision: Decision::Approve,
+        challenge_id: tatarus_crypto::b64url_encode(&[1; 32]),
+        credential_id: world.credential_of("person:alice"),
+        authenticator_data: tatarus_crypto::b64url_encode(&[0; 37]),
+        client_data_json: tatarus_crypto::b64url_encode(b"{}"),
+        signature: tatarus_crypto::b64url_encode(&[0; 64]),
+        entry_code: None,
+    };
+    let cases = [
+        AssertionSubmission {
+            rule: "not a rule!".to_owned(),
+            ..base.clone()
+        },
+        AssertionSubmission {
+            challenge_id: "***".to_owned(),
+            ..base.clone()
+        },
+        AssertionSubmission {
+            challenge_id: tatarus_crypto::b64url_encode(&[1; 16]),
+            ..base.clone()
+        },
+        AssertionSubmission {
+            authenticator_data: "A".repeat(9_000),
+            ..base.clone()
+        },
+        AssertionSubmission {
+            entry_code: Some("x".repeat(40)),
+            ..base.clone()
+        },
+    ];
+    for case in cases {
+        let refused = desk.submit(&ticket(), case).await.unwrap_err();
+        assert!(matches!(refused, DeskError::Malformed(_)), "{refused}");
+    }
+    // Nothing above counted as a refused assertion.
+    let page = desk.page(&ticket()).await.unwrap();
+    assert_eq!(page.state, StateWire::Pending);
+}
+
+fn finance_ticket(world: &TestWorld) -> tatarus_approval_verifier::TicketIntake {
+    world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    )
+}
+
+#[tokio::test]
+async fn notices_exclude_actor_owners_and_linked_subjects() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let mut intake = finance_ticket(&world);
+    intake
+        .exclusions
+        .linked_subjects
+        .push(world.linked_user_handle.as_str().to_owned());
+    intake.exclusions.linked_actor_chains.push(
+        tatarus_core::SpiffeId::parse("spiffe://eval.example/ns/finance/sa/linked-worker").unwrap(),
+    );
+    intake.min_read_ms = Some(5_000);
+    let (_, notices) = desk.intake(intake).unwrap();
+    let recipients: Vec<_> = notices.iter().map(|n| n.recipient.as_str()).collect();
+    assert_eq!(recipients, ["person:alice", "person:bob"]);
+    assert_eq!(desk.page(&ticket()).await.unwrap().min_read_ms, 5_000);
+}
+
+#[tokio::test]
+async fn denial_requires_a_live_unused_challenge_for_the_same_rule() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let mut intake = finance_ticket(&world);
+    intake.holds[0].approver_count = 2;
+    intake.subject.expires_at = T0.plus(tatarus_approval::TWO_APPROVER_TTL);
+    let (receipt, _) = desk.intake(intake).unwrap();
+    let submit = |challenge_id: String, decision, count| {
+        let built = sign_challenge(
+            desk.relying_party(),
+            world.key_of("person:alice"),
+            &challenge_id,
+            &receipt.h,
+            count,
+        );
+        AssertionSubmission {
+            rule: RULE.to_owned(),
+            decision,
+            challenge_id,
+            credential_id: world.credential_of("person:alice"),
+            authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+            client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+            signature: tatarus_crypto::b64url_encode(&built.signature_der),
+            entry_code: Some(receipt.notice.code.clone()),
+        }
+    };
+    let stale = desk.challenge(&ticket(), &rule()).await.unwrap();
+    clock.advance(CHALLENGE_TTL);
+    for id in [stale.challenge_id, tatarus_crypto::b64url_encode(&[7; 32])] {
+        assert!(matches!(
+            desk.submit(&ticket(), submit(id, Decision::Deny, 1)).await,
+            Err(DeskError::Ticket(ApprovalError::ChallengeInvalid))
+        ));
+        assert_eq!(desk.status(&ticket()).unwrap().state, StateWire::Pending);
+    }
+    let fresh = desk
+        .challenge(&ticket(), &rule())
+        .await
+        .unwrap()
+        .challenge_id;
+    let outcome = desk
+        .submit(&ticket(), submit(fresh.clone(), Decision::Approve, 1))
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Recorded);
+    assert!(matches!(
+        desk.submit(&ticket(), submit(fresh, Decision::Deny, 2))
+            .await,
+        Err(DeskError::Ticket(ApprovalError::ChallengeInvalid))
+    ));
+    assert_eq!(desk.status(&ticket()).unwrap().state, StateWire::Pending);
+}
+
+#[tokio::test]
+async fn the_authenticator_counter_survives_ticket_removal_and_registry_refresh() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let mut intake = finance_ticket(&world);
+    desk.intake(intake.clone()).unwrap();
+    decide(
+        &desk,
+        &clock,
+        &world,
+        "person:alice",
+        Decision::Deny,
+        None,
+        8,
+    )
+    .await
+    .unwrap();
+    assert!(desk.take(&ticket()).is_some());
+    desk.replace_registry(world.registry_with(|_| {}));
+    intake.subject.ticket_nonce = "a7".repeat(32);
+    let (receipt, _) = desk.intake(intake).unwrap();
+    let approve = |count| {
+        decide(
+            &desk,
+            &clock,
+            &world,
+            "person:alice",
+            Decision::Approve,
+            Some(&receipt.notice.code),
+            count,
+        )
+    };
+    assert!(matches!(
+        approve(8).await,
+        Err(DeskError::Assertion(AssertionError::ClonedAuthenticator))
+    ));
+    assert!(desk.status(&ticket()).unwrap().approvals.is_empty());
+    assert_eq!(approve(9).await.unwrap().outcome, OutcomeKind::Approved);
+}
+
+#[tokio::test]
+async fn approved_tickets_expire_and_release_capacity() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(
+        &world,
+        &clock,
+        DeskLimits {
+            max_tickets: 1,
+            ..DeskLimits::default()
+        },
+    );
+    let mut intake = finance_ticket(&world);
+    let (receipt, _) = desk.intake(intake.clone()).unwrap();
+    let outcome = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:alice",
+        Decision::Approve,
+        Some(&receipt.notice.code),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+    clock.advance(tatarus_approval::SINGLE_APPROVER_TTL);
+    assert_eq!(desk.status(&ticket()).unwrap().state, StateWire::Expired);
+    assert_eq!(
+        desk.page(&ticket()).await.unwrap().state,
+        StateWire::Expired
+    );
+    intake.ticket_id = "apr-43434343-4343-4343-8343-434343434343".to_owned();
+    intake.created_at = tatarus_core::Clock::now(clock.as_ref());
+    intake.subject.expires_at = intake
+        .created_at
+        .plus(tatarus_approval::SINGLE_APPROVER_TTL);
+    desk.intake(intake).unwrap();
+    assert!(desk.status(&ticket()).is_none());
+}
+
+#[test]
+fn intake_requires_a_dedicated_relying_party_and_a_live_ticket() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let shared = LocalDesk::new(
+        world.registry_with(|_| {}),
+        RelyingParty::new(common::ORIGIN, "eval.example").unwrap(),
+        Secret::new(&[7; 32]),
+        clock.clone(),
+        DeskLimits::default(),
+    );
+    assert!(shared.intake(finance_ticket(&world)).is_err());
+    assert_eq!(shared.held(), 0);
+
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let mut future = finance_ticket(&world);
+    future.created_at = T0.plus(Duration::from_secs(1));
+    future.subject.expires_at = future
+        .created_at
+        .plus(tatarus_approval::SINGLE_APPROVER_TTL);
+    assert!(desk.intake(future).is_err());
+    clock.advance(tatarus_approval::SINGLE_APPROVER_TTL);
+    assert!(desk.intake(finance_ticket(&world)).is_err());
+    assert_eq!(desk.held(), 0);
+}

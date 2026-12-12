@@ -1,0 +1,542 @@
+//! The Approval Verifier as a service.
+//!
+//! `serve` runs the signing page on the relying-party origin, with the desk
+//! either in another process (`--desk-address`, the deployment the
+//! specification describes) or in this one (`--registry`, a single-process
+//! deployment that co-locates the desk with the page; see the crate docs for
+//! what that deviates from). `desk` runs the desk alone behind its mutual-TLS
+//! API, for a Token Service host.
+//!
+//! The workload identity is re-read every [`IDENTITY_RELOAD_INTERVAL`] and on
+//! `SIGHUP`, which also reloads the Registry in a local desk. A reload that
+//! fails keeps what is in use and says so on stderr.
+
+#![expect(
+    clippy::print_stderr,
+    reason = "the service writes operator diagnostics to stderr"
+)]
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use tatarus_approval::RelyingParty;
+use tatarus_approval_verifier::{
+    DeskApi, DeskLimits, LocalDesk, Notifier, OriginApp, OriginLimits, OriginTls,
+    RedactedLogNotifier, RemoteDesk, TicketDesk, WebhookNotifier, serve_origin,
+};
+use tatarus_core::{Clock, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
+use tatarus_crypto::Secret;
+use tatarus_net::{
+    Address, Client, Destination, ExpectedServer, IdentityPaths, IdentitySource, ServerLimits,
+    ServerTlsPolicy, serve, server_config,
+};
+use tatarus_registry::Registry;
+use tatarus_trust::{TrustRoots, VersionGuard};
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use zeroize::Zeroizing;
+
+/// The largest file this service reads.
+const MAX_FILE_BYTES: u64 = 4 << 20;
+/// How often the identity files are checked for a renewed certificate.
+const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a call to a remote desk or a notice channel may take.
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Parser)]
+#[command(about, version)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the signing page on the relying-party origin.
+    Serve(Box<ServeArgs>),
+    /// Run the ticket desk alone behind its mutual-TLS API.
+    Desk(Box<DeskArgs>),
+}
+
+#[derive(clap::Args)]
+struct IdentityArgs {
+    /// This workload's certificate chain, leaf first.
+    #[arg(long)]
+    certificate_chain: PathBuf,
+    /// This workload's private key. Group and others must have no access.
+    #[arg(long)]
+    private_key: PathBuf,
+    /// The trust bundle peers are verified against.
+    #[arg(long)]
+    trust_bundle: PathBuf,
+    /// The trust domain callers must be in.
+    #[arg(long)]
+    trust_domain: String,
+}
+
+#[derive(clap::Args)]
+struct LocalDeskArgs {
+    /// The signed Registry envelope. Starts a desk in this process.
+    #[arg(long)]
+    registry: Option<PathBuf>,
+    /// The signed trust-roots document the Registry is verified against.
+    #[arg(long, requires = "registry")]
+    trust_roots: Option<PathBuf>,
+    /// The expected SHA-256 of the trust-roots document, 64 hex characters.
+    #[arg(long, requires = "registry")]
+    trust_roots_sha256: Option<String>,
+    /// The version-guard file that refuses a Registry rollback.
+    #[arg(long, requires = "registry")]
+    versions: Option<PathBuf>,
+    /// The entry-code master secret: a file of 32 bytes or 64 hex characters,
+    /// readable by this user alone.
+    #[arg(long, requires = "registry")]
+    code_master_secret: Option<PathBuf>,
+    /// The address to serve the desk API on, for intake and ceremony callers.
+    #[arg(long, requires = "registry")]
+    desk_listen: Option<SocketAddr>,
+    /// A SPIFFE ID that may register tickets. Repeatable.
+    #[arg(long)]
+    intake_caller: Vec<String>,
+    /// A SPIFFE ID that may run the ceremony through the desk API. Repeatable.
+    #[arg(long)]
+    ceremony_caller: Vec<String>,
+    /// The notice channel: `host:port` of a service that delivers notices.
+    #[arg(long, requires = "notifier_spiffe_id")]
+    notifier_address: Option<String>,
+    /// The notice channel's SPIFFE ID.
+    #[arg(long)]
+    notifier_spiffe_id: Option<String>,
+    /// The path notices are posted to on the notice channel.
+    #[arg(long, default_value = "/v1/approval-notices")]
+    notifier_path: String,
+    /// How many tickets the desk holds at once.
+    #[arg(long, default_value_t = 65_536)]
+    max_tickets: usize,
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// The address browsers reach the signing page on.
+    #[arg(long, default_value = "0.0.0.0:8443")]
+    listen: SocketAddr,
+    /// The relying-party origin, `https://host[:port]`.
+    #[arg(long)]
+    origin: String,
+    /// The relying-party ID. Must equal the origin's host, which is the default.
+    #[arg(long)]
+    rp_id: Option<String>,
+    /// The origin's certificate chain, as browsers verify it.
+    #[arg(long)]
+    origin_certificate_chain: PathBuf,
+    /// The origin's private key. Group and others must have no access.
+    #[arg(long)]
+    origin_private_key: PathBuf,
+    #[command(flatten)]
+    identity: IdentityArgs,
+    /// The desk's `host:port`, when the Token Service hosts it.
+    #[arg(long, requires = "desk_spiffe_id", conflicts_with = "registry")]
+    desk_address: Option<String>,
+    /// The desk's SPIFFE ID.
+    #[arg(long)]
+    desk_spiffe_id: Option<String>,
+    #[command(flatten)]
+    local: LocalDeskArgs,
+    /// How many browser connections are served at once.
+    #[arg(long, default_value_t = 1024)]
+    max_connections: usize,
+    /// How many connections one remote address may hold.
+    #[arg(long, default_value_t = 32)]
+    max_connections_per_address: usize,
+}
+
+#[derive(clap::Args)]
+struct DeskArgs {
+    /// The relying-party origin the assertions must name, `https://host[:port]`.
+    #[arg(long)]
+    origin: String,
+    /// The relying-party ID. Must equal the origin's host, which is the default.
+    #[arg(long)]
+    rp_id: Option<String>,
+    #[command(flatten)]
+    identity: IdentityArgs,
+    #[command(flatten)]
+    local: LocalDeskArgs,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Args::parse().command {
+        Command::Serve(args) => run_serve(*args).await,
+        Command::Desk(args) => run_desk(*args).await,
+    }
+}
+
+fn rp_for(origin: &str, rp_id: Option<&str>) -> Result<RelyingParty> {
+    let host = origin
+        .strip_prefix("https://")
+        .context("--origin must start with https://")?;
+    let host = host.split(':').next().unwrap_or(host);
+    ensure!(!host.is_empty(), "--origin has no host");
+    ensure!(
+        rp_id.is_none_or(|id| id == host),
+        "--rp-id must equal the --origin host"
+    );
+    RelyingParty::new(origin, rp_id.unwrap_or(host)).context("--origin / --rp-id")
+}
+
+fn identity_for(args: &IdentityArgs, clock: &Arc<dyn Clock>) -> Result<Arc<IdentitySource>> {
+    IdentitySource::from_files(
+        IdentityPaths {
+            certificate_chain: args.certificate_chain.clone(),
+            private_key: args.private_key.clone(),
+            trust_bundle: args.trust_bundle.clone(),
+        },
+        clock.clone(),
+    )
+    .context("workload identity")
+}
+
+fn spiffe_set(ids: &[String], flag: &str) -> Result<BTreeSet<SpiffeId>> {
+    ids.iter()
+        .map(|id| SpiffeId::parse(id).with_context(|| format!("{flag} {id}")))
+        .collect()
+}
+
+fn destination_for(address: &str, spiffe_id: &str, flag: &str) -> Result<Destination> {
+    let (host, port) = address
+        .rsplit_once(':')
+        .with_context(|| format!("{flag}: expected host:port"))?;
+    let port: u16 = port.parse().with_context(|| format!("{flag}: port"))?;
+    Ok(Destination {
+        address: Address::new(host, port).with_context(|| format!("{flag}: host"))?,
+        expected: ExpectedServer::Exact(SpiffeId::parse(spiffe_id).context("SPIFFE ID")?),
+    })
+}
+
+/// The files a local desk reloads on `SIGHUP`.
+struct RegistryFiles {
+    registry: PathBuf,
+    trust_roots: PathBuf,
+    trust_roots_sha256: Sha256Digest,
+    versions: PathBuf,
+}
+
+impl RegistryFiles {
+    fn load(&self, now: tatarus_core::UnixMillis) -> Result<Registry> {
+        let roots_bytes = read_bounded(&self.trust_roots)?;
+        let roots =
+            TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
+        let guard = VersionGuard::open(&self.versions).context("version guard")?;
+        let envelope = read_bounded(&self.registry)?;
+        Registry::load(&envelope, &roots, &guard, now).context("registry")
+    }
+}
+
+struct LocalDeskParts {
+    desk: Arc<LocalDesk>,
+    api: Arc<DeskApi>,
+    files: RegistryFiles,
+}
+
+fn local_desk(
+    args: &LocalDeskArgs,
+    rp: RelyingParty,
+    identity: &Arc<IdentitySource>,
+    clock: &Arc<dyn Clock>,
+) -> Result<LocalDeskParts> {
+    let intake_callers = spiffe_set(&args.intake_caller, "--intake-caller")?;
+    let ceremony_callers = spiffe_set(&args.ceremony_caller, "--ceremony-caller")?;
+    ensure!(
+        intake_callers.is_disjoint(&ceremony_callers),
+        "intake and ceremony identities must be disjoint"
+    );
+    let files = RegistryFiles {
+        registry: args.registry.clone().context("--registry")?,
+        trust_roots: args.trust_roots.clone().context("--trust-roots")?,
+        trust_roots_sha256: Sha256Digest::from_hex(
+            args.trust_roots_sha256
+                .as_deref()
+                .context("--trust-roots-sha256")?,
+        )
+        .context("--trust-roots-sha256")?,
+        versions: args.versions.clone().context("--versions")?,
+    };
+    let registry = files.load(clock.now())?;
+    let secret = read_secret(
+        args.code_master_secret
+            .as_deref()
+            .context("--code-master-secret")?,
+    )?;
+    let desk = Arc::new(LocalDesk::new(
+        registry,
+        rp,
+        secret,
+        clock.clone(),
+        DeskLimits {
+            max_tickets: args.max_tickets,
+            ..DeskLimits::default()
+        },
+    ));
+    let notifier: Arc<dyn Notifier> = match (&args.notifier_address, &args.notifier_spiffe_id) {
+        (Some(address), Some(spiffe_id)) => Arc::new(WebhookNotifier::new(
+            Client::new(identity.clone()),
+            destination_for(address, spiffe_id, "--notifier-address")?,
+            args.notifier_path.clone(),
+            REMOTE_TIMEOUT,
+        )),
+        _ => {
+            eprintln!(
+                "tatarus-approval-verifier: no notice channel configured, all ticket intake will be refused"
+            );
+            Arc::new(RedactedLogNotifier)
+        }
+    };
+    let api = Arc::new(DeskApi::new(
+        desk.clone(),
+        notifier,
+        intake_callers,
+        ceremony_callers,
+    ));
+    Ok(LocalDeskParts { desk, api, files })
+}
+
+async fn serve_desk_api(
+    listen: SocketAddr,
+    identity: Arc<IdentitySource>,
+    trust_domain: TrustDomain,
+    api: Arc<DeskApi>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let tls = server_config(
+        identity,
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([trust_domain]),
+            require_pod_uid: false,
+        },
+    )
+    .context("desk API TLS")?;
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("listen on {listen}"))?;
+    eprintln!("tatarus-approval-verifier: desk API on {listen}");
+    let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
+        let api = api.clone();
+        async move { api.handle(request, &peer).await }
+    };
+    let report = serve(listener, tls, ServerLimits::default(), handler, shutdown).await;
+    eprintln!(
+        "tatarus-approval-verifier: desk API stopped, {} connections cut off",
+        report.connections_cut_off
+    );
+    Ok(())
+}
+
+async fn run_serve(args: ServeArgs) -> Result<()> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let trust_domain = TrustDomain::parse(&args.identity.trust_domain).context("--trust-domain")?;
+    let rp = rp_for(&args.origin, args.rp_id.as_deref())?;
+    let identity = identity_for(&args.identity, &clock)?;
+    let identity_reloader = identity.spawn_reloader(IDENTITY_RELOAD_INTERVAL);
+
+    let origin_tls = OriginTls::from_pem(
+        &read_bounded(&args.origin_certificate_chain)?,
+        &read_private(&args.origin_private_key)?,
+    )
+    .context("origin TLS")?;
+    let limits = OriginLimits {
+        max_connections: args.max_connections,
+        max_connections_per_address: args.max_connections_per_address,
+        ..OriginLimits::default()
+    };
+
+    let mut local = None;
+    let desk: Arc<dyn TicketDesk> = match (&args.desk_address, &args.desk_spiffe_id) {
+        (Some(address), Some(spiffe_id)) => Arc::new(RemoteDesk::new(
+            Client::new(identity.clone()),
+            destination_for(address, spiffe_id, "--desk-address")?,
+            REMOTE_TIMEOUT,
+        )),
+        _ => {
+            ensure!(
+                args.local.registry.is_some(),
+                "give --desk-address and --desk-spiffe-id, or --registry with its files"
+            );
+            eprintln!(
+                "tatarus-approval-verifier: the desk runs in this process; this deviates from APR-007 and APR-009, see the crate documentation"
+            );
+            let parts = local_desk(&args.local, rp, &identity, &clock)?;
+            let desk = parts.desk.clone();
+            local = Some(parts);
+            desk
+        }
+    };
+    let app = Arc::new(OriginApp::new(desk, &args.origin, &limits).map_err(anyhow::Error::msg)?);
+
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("listen on {}", args.listen))?;
+    eprintln!(
+        "tatarus-approval-verifier: signing page for {} on {}",
+        args.origin, args.listen
+    );
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let desk_api = match (&local, args.local.desk_listen) {
+        (Some(parts), Some(listen)) => {
+            let mut stop = stop_rx.clone();
+            Some(tokio::spawn(serve_desk_api(
+                listen,
+                identity.clone(),
+                trust_domain,
+                parts.api.clone(),
+                async move {
+                    drop(stop.wait_for(|stopped| *stopped).await);
+                },
+            )))
+        }
+        _ => None,
+    };
+    let reloads = reload_task(
+        identity.clone(),
+        local
+            .as_ref()
+            .map(|parts| (parts.desk.clone(), &parts.files)),
+        clock.clone(),
+    );
+    let mut stop = stop_rx.clone();
+    let report = tokio::select! {
+        report = serve_origin(listener, origin_tls, limits, app, async move {
+            tokio::select! {
+                () = terminate() => {}
+                _ = stop.wait_for(|stopped| *stopped) => {}
+            }
+        }) => report,
+        () = reloads => bail!("the reload task ended"),
+    };
+    stop_tx.send(true).ok();
+    if let Some(desk_api) = desk_api {
+        drop(desk_api.await);
+    }
+    identity_reloader.abort();
+    eprintln!(
+        "tatarus-approval-verifier: stopped; {} accepted, {} refused, {} cut off",
+        report.connections_accepted, report.connections_refused, report.connections_cut_off
+    );
+    Ok(())
+}
+
+async fn run_desk(args: DeskArgs) -> Result<()> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let trust_domain = TrustDomain::parse(&args.identity.trust_domain).context("--trust-domain")?;
+    let rp = rp_for(&args.origin, args.rp_id.as_deref())?;
+    let identity = identity_for(&args.identity, &clock)?;
+    let identity_reloader = identity.spawn_reloader(IDENTITY_RELOAD_INTERVAL);
+    let listen = args.local.desk_listen.context("--desk-listen")?;
+    let parts = local_desk(&args.local, rp, &identity, &clock)?;
+    let reloads = reload_task(
+        identity.clone(),
+        Some((parts.desk.clone(), &parts.files)),
+        clock.clone(),
+    );
+    tokio::select! {
+        served = serve_desk_api(listen, identity.clone(), trust_domain, parts.api.clone(), terminate()) => served?,
+        () = reloads => bail!("the reload task ended"),
+    }
+    identity_reloader.abort();
+    Ok(())
+}
+
+/// Reloads the identity, and the Registry of a local desk, on `SIGHUP`.
+async fn reload_task(
+    identity: Arc<IdentitySource>,
+    local: Option<(Arc<LocalDesk>, &RegistryFiles)>,
+    clock: Arc<dyn Clock>,
+) {
+    let mut hangup = match signal(SignalKind::hangup()) {
+        Ok(hangup) => hangup,
+        Err(error) => {
+            eprintln!("tatarus-approval-verifier: SIGHUP is not available: {error}");
+            std::future::pending::<()>().await;
+            return;
+        }
+    };
+    while hangup.recv().await.is_some() {
+        match identity.reload() {
+            Ok(()) => eprintln!("tatarus-approval-verifier: identity reloaded"),
+            Err(error) => eprintln!(
+                "tatarus-approval-verifier: identity not reloaded, the loaded identity stays in use: {error}"
+            ),
+        }
+        if let Some((desk, files)) = &local {
+            match files.load(clock.now()) {
+                Ok(registry) => {
+                    desk.replace_registry(registry);
+                    eprintln!("tatarus-approval-verifier: registry reloaded");
+                }
+                Err(error) => eprintln!(
+                    "tatarus-approval-verifier: registry not reloaded, the loaded registry stays in use: {error:#}"
+                ),
+            }
+        }
+    }
+}
+
+async fn terminate() {
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(_) => {
+            drop(tokio::signal::ctrl_c().await);
+            return;
+        }
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let size = file.metadata()?.len();
+    ensure!(
+        size <= MAX_FILE_BYTES,
+        "{} is {size} bytes, over the limit of {MAX_FILE_BYTES}",
+        path.display()
+    );
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(bytes)
+}
+
+/// Reads a file that holds private material: it must be readable by its
+/// owner alone.
+fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let metadata = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    ensure!(
+        metadata.mode() & 0o077 == 0,
+        "{} is readable by group or others; make it mode 0600",
+        path.display()
+    );
+    Ok(Zeroizing::new(read_bounded(path)?))
+}
+
+fn read_secret(path: &Path) -> Result<Secret<32>> {
+    let bytes = read_private(path)?;
+    if bytes.len() == 32 {
+        return Secret::from_slice(&bytes).context("secret");
+    }
+    let text = std::str::from_utf8(&bytes).context("the secret is neither 32 bytes nor hex")?;
+    let digest = Sha256Digest::from_hex(text.trim())
+        .context("the secret is neither 32 bytes nor 64 hex characters")?;
+    Ok(Secret::new(digest.as_bytes()))
+}
