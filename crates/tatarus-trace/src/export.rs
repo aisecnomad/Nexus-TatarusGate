@@ -1,0 +1,330 @@
+//! The exporter: spans go into a bounded queue and are sent to a collector
+//! in batches, and nothing about that can block or fail a request.
+//!
+//! # The request path
+//!
+//! [`SpanSink::record`] puts a span in the queue or, if the queue is full,
+//! drops it and counts it. It does not wait, does not allocate beyond the
+//! span, and has no error to return. The queue is the only memory the
+//! exporter holds beyond one batch in flight.
+//!
+//! # The export
+//!
+//! [`ExportTask::run`] takes spans off the queue and sends a batch when it
+//! is full or when the interval has passed since its first span. One batch
+//! is one `POST /v1/traces` over mutual TLS to the collector that proved the
+//! configured SPIFFE ID, inside the export deadline. A batch that is not
+//! accepted is counted and dropped. It is not sent again: a collector that
+//! is down costs the spans of the outage and nothing else.
+//!
+//! A trace is not evidence. What a call was and what was decided is in the
+//! signed receipt, which is written before the answer and does not depend
+//! on this.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::CONTENT_TYPE;
+use http::{HeaderValue, Method, Request, StatusCode};
+use http_body_util::Full;
+use tatarus_net::{Client, Destination};
+use tokio::sync::mpsc::{self, error::TryRecvError};
+use tokio::time::Instant;
+
+use crate::otlp::{MAX_ANSWER_BYTES, ServiceName, TRACES_PATH, export_request, rejected_spans};
+use crate::span::Span;
+
+/// The most spans a queue can be configured to hold.
+pub const MAX_QUEUE_SPANS: usize = 65_536;
+/// The most spans in one batch.
+pub const MAX_BATCH_SPANS: usize = 1024;
+
+/// Where spans go and how.
+#[derive(Debug, Clone)]
+pub struct ExporterConfig {
+    /// The address of the collector's OTLP/HTTP listener, and the SPIFFE ID
+    /// it must prove.
+    pub collector: Destination,
+    /// The service the spans are exported as.
+    pub service: ServiceName,
+    /// How many spans may wait to be sent: 1 to [`MAX_QUEUE_SPANS`].
+    pub queue_spans: usize,
+    /// How many spans go in one request: 1 to [`MAX_BATCH_SPANS`].
+    pub batch_spans: usize,
+    /// How long a span may wait for its batch to fill: 10 ms to 60 s.
+    pub batch_interval: Duration,
+    /// How long one export may take: 100 ms to 30 s.
+    pub export_deadline: Duration,
+}
+
+impl ExporterConfig {
+    /// A configuration with a queue of 2048 spans, batches of 256, an
+    /// interval of one second and an export deadline of five.
+    #[must_use]
+    pub const fn new(collector: Destination, service: ServiceName) -> Self {
+        Self {
+            collector,
+            service,
+            queue_spans: 2048,
+            batch_spans: 256,
+            batch_interval: Duration::from_secs(1),
+            export_deadline: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Why an exporter could not be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ExporterError {
+    /// The queue size is zero or over [`MAX_QUEUE_SPANS`].
+    #[error("the queue holds 1 to 65536 spans")]
+    Queue,
+    /// The batch size is zero or over [`MAX_BATCH_SPANS`].
+    #[error("a batch holds 1 to 1024 spans")]
+    Batch,
+    /// The batch interval is under 10 ms or over 60 s.
+    #[error("the batch interval is 10 ms to 60 s")]
+    Interval,
+    /// The export deadline is under 100 ms or over 30 s.
+    #[error("the export deadline is 100 ms to 30 s")]
+    Deadline,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    queued: AtomicU64,
+    dropped: AtomicU64,
+    exported: AtomicU64,
+    rejected: AtomicU64,
+    failed: AtomicU64,
+}
+
+/// What became of the spans handed to a [`SpanSink`], since it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExportStats {
+    /// Spans that were put in the queue.
+    pub queued: u64,
+    /// Spans that were dropped because the queue was full, or because the
+    /// export task had ended.
+    pub dropped: u64,
+    /// Spans a collector accepted.
+    pub exported: u64,
+    /// Spans a collector answered `200` for and said it rejected.
+    pub rejected: u64,
+    /// Spans in a batch that no collector accepted: no answer inside the
+    /// deadline, no connection, a server that is not the collector, or a
+    /// status other than `200`.
+    pub failed: u64,
+}
+
+/// The request path's end of the exporter. Cloning it is cheap, and every
+/// clone feeds the same queue.
+#[derive(Debug, Clone)]
+pub struct SpanSink {
+    queue: mpsc::Sender<Span>,
+    counters: Arc<Counters>,
+}
+
+impl SpanSink {
+    /// Hands a finished span to the exporter. Returns at once: a span that
+    /// does not fit in the queue is dropped and counted.
+    pub fn record(&self, span: Span) {
+        let counter = match self.queue.try_send(span) {
+            Ok(()) => &self.counters.queued,
+            Err(_) => &self.counters.dropped,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counts so far.
+    #[must_use]
+    pub fn stats(&self) -> ExportStats {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        ExportStats {
+            queued: read(&self.counters.queued),
+            dropped: read(&self.counters.dropped),
+            exported: read(&self.counters.exported),
+            rejected: read(&self.counters.rejected),
+            failed: read(&self.counters.failed),
+        }
+    }
+}
+
+/// The exporting end: a future to run beside the service.
+#[derive(Debug)]
+pub struct ExportTask {
+    queue: mpsc::Receiver<Span>,
+    counters: Arc<Counters>,
+    client: Client,
+    collector: Destination,
+    service: ServiceName,
+    batch_spans: usize,
+    batch_interval: Duration,
+    export_deadline: Duration,
+}
+
+/// Makes an exporter: the sink the request path records into, and the task
+/// that sends what it holds.
+///
+/// `client` presents the workload's identity and verifies the collector
+/// against its trust bundle. Nothing is sent until the task runs.
+///
+/// # Errors
+/// Returns [`ExporterError`] for a configuration outside its limits.
+pub fn exporter(
+    config: ExporterConfig,
+    client: Client,
+) -> Result<(SpanSink, ExportTask), ExporterError> {
+    if config.queue_spans == 0 || config.queue_spans > MAX_QUEUE_SPANS {
+        return Err(ExporterError::Queue);
+    }
+    if config.batch_spans == 0 || config.batch_spans > MAX_BATCH_SPANS {
+        return Err(ExporterError::Batch);
+    }
+    if config.batch_interval < Duration::from_millis(10)
+        || config.batch_interval > Duration::from_secs(60)
+    {
+        return Err(ExporterError::Interval);
+    }
+    if config.export_deadline < Duration::from_millis(100)
+        || config.export_deadline > Duration::from_secs(30)
+    {
+        return Err(ExporterError::Deadline);
+    }
+    let (sender, receiver) = mpsc::channel(config.queue_spans);
+    let counters = Arc::new(Counters::default());
+    Ok((
+        SpanSink {
+            queue: sender,
+            counters: counters.clone(),
+        },
+        ExportTask {
+            queue: receiver,
+            counters,
+            client,
+            collector: config.collector,
+            service: config.service,
+            batch_spans: config.batch_spans,
+            batch_interval: config.batch_interval,
+            export_deadline: config.export_deadline,
+        },
+    ))
+}
+
+impl ExportTask {
+    /// Sends batches until `shutdown` completes or every [`SpanSink`] is
+    /// dropped, then sends what is still queued, inside one more export
+    /// deadline, and returns.
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
+        tokio::pin!(shutdown);
+        'serve: loop {
+            let first = tokio::select! {
+                biased;
+                () = &mut shutdown => break 'serve,
+                span = self.queue.recv() => span,
+            };
+            let Some(first) = first else {
+                // Every sink is gone, and the queue is empty.
+                return;
+            };
+            let mut batch = vec![first];
+            let Some(full_at) = Instant::now().checked_add(self.batch_interval) else {
+                self.export(batch).await;
+                continue;
+            };
+            while batch.len() < self.batch_spans {
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => {
+                        self.export(batch).await;
+                        break 'serve;
+                    }
+                    () = tokio::time::sleep_until(full_at) => break,
+                    span = self.queue.recv() => match span {
+                        Some(span) => batch.push(span),
+                        None => break,
+                    },
+                }
+            }
+            self.export(batch).await;
+        }
+        self.drain().await;
+    }
+
+    /// Sends what is queued now, and stops at one export deadline from the
+    /// start. What is still queued then is counted as dropped.
+    async fn drain(&mut self) {
+        // Spans recorded from here on are refused by the queue and counted
+        // by the sink.
+        self.queue.close();
+        let give_up = Instant::now().checked_add(self.export_deadline);
+        loop {
+            let mut batch = Vec::new();
+            while batch.len() < self.batch_spans {
+                match self.queue.try_recv() {
+                    Ok(span) => batch.push(span),
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            }
+            if batch.is_empty() {
+                return;
+            }
+            if give_up.is_none_or(|at| Instant::now() >= at) {
+                let spans = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+                self.counters.dropped.fetch_add(spans, Ordering::Relaxed);
+                continue;
+            }
+            self.export(batch).await;
+        }
+    }
+
+    async fn export(&self, batch: Vec<Span>) {
+        let spans = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+        let rejected = self.send(&batch).await;
+        match rejected {
+            Some(rejected) => {
+                let rejected = rejected.min(spans);
+                self.counters
+                    .rejected
+                    .fetch_add(rejected, Ordering::Relaxed);
+                self.counters
+                    .exported
+                    .fetch_add(spans.saturating_sub(rejected), Ordering::Relaxed);
+            }
+            None => {
+                self.counters.failed.fetch_add(spans, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Sends one batch. Returns how many of its spans the collector said it
+    /// rejected, or `None` when the collector did not accept the batch.
+    async fn send(&self, batch: &[Span]) -> Option<u64> {
+        let body = export_request(&self.service, batch)?;
+        let deadline = Instant::now().checked_add(self.export_deadline)?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(TRACES_PATH)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Full::new(Bytes::from(body)))
+            .ok()?;
+        let response = self
+            .client
+            .send_until(&self.collector, request, deadline)
+            .await
+            .ok()?;
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        // The collector took the batch. Its answer only says how many spans
+        // it rejected, and one that cannot be read says nothing.
+        Some(
+            tatarus_net::read_limited_within(response.into_body(), MAX_ANSWER_BYTES, deadline)
+                .await
+                .map_or(0, |body| rejected_spans(&body)),
+        )
+    }
+}
