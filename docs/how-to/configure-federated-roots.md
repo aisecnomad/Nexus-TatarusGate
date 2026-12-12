@@ -90,6 +90,12 @@ Confirm actual claim issuance and mapping before considering any deployment.
 | Entra | Also sign `workload.entra_object_id` with the service principal’s object GUID. Require matching `tid`, `oid` and `azp`, `idtyp=app`, permissions in `roles` and no delegated `scp` |
 | Okta | Matching `sub`, `cid` and signed client ID, no `uid`, and scopes in the `scp` array |
 
+Before upgrading, check the Entra directory GUID in each issuer URL and
+the workload object GUID against the provider. Both must use lowercase
+hexadecimal digits and the standard hyphen positions. Correct and re-sign
+any affected catalog before rollout. Configuration validation rejects
+mixed-case and uppercase GUIDs.
+
 For both Keycloak flows, if the issuer supplies both `gty` and `grant_type`,
 their values must agree.
 
