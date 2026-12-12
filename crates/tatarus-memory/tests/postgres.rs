@@ -1087,6 +1087,22 @@ async fn check_personal_promotion(
         fresh.current_taint(&fresh_session).await.unwrap(),
         TaintView::Unknown
     );
+    let blocked = EntryKey {
+        id: OperationId::from_random([57; 16]),
+        ..source.clone()
+    };
+    assert!(matches!(
+        reader
+            .write(
+                &fresh_session,
+                blocked.clone(),
+                stored.provenance.source.clone(),
+                text
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(writer.get(&blocked).await.unwrap().is_none());
     let retry = guard
         .promote_personal(
             &tainted,

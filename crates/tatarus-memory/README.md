@@ -14,17 +14,21 @@ open trees. The memory service needs the scoped step privilege on the
 taint database and separate credentials on the memory database.
 
 Every direct or search read reserves a lease before accessing the store.
-The guard withholds all text until the lease closes. An interrupted read
+The guard withholds all text until the lease closes and checks expiry at
+release, including for earlier chunks in a search. An interrupted read
 leaves its lease in force until expiry. Monitor failed completions and
 unknown write decisions. Persist `checkpoint()` in the trusted handoff
 before another worker resumes the same tree. This adapter has no authority
-to clear data classes or compartments, so either blocks curated changes.
-If the authority fails, withhold reads and curated writes until it recovers.
+to clear data classes or compartments, so either blocks writes to both
+partitions. The scratchpad still accepts known untrusted content. A live
+sensitive-data flag requires the route's explicit memory opt-in, including
+for promotions. If the authority fails, withhold reads, writes and
+promotions until it recovers.
 
 For a custom adapter, implement `Enforcement::current_taint` against the
 live tenant and tree at the write decision and `mediate_read` for leases. Bind the lookup to the verified session and treat an
 unresolved read lease, rollback or unavailable authority as unknown. An
-adapter without this method refuses curated writes and promotions. A clean
+adapter without this method refuses all writes and promotions. A clean
 snapshot taken before a scratchpad read cannot authorize a subsequent write.
 The guard fixes the candidate bytes before this check. The authority and
 the memory database are separate services, so a storage retry must repeat

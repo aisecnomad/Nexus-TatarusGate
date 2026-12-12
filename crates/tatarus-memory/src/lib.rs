@@ -221,7 +221,7 @@ pub trait Enforcement: Sync {
     /// Re-read the authenticated tree at the write decision, after the exact
     /// candidate is frozen. Return Unknown for any unresolved read, rollback
     /// or uncertain authority. The session snapshot is only a floor.
-    /// Adapters without a live authority cannot create curated data.
+    /// Adapters without a live authority cannot persist data in any partition.
     fn current_taint(
         &self,
         _session: &Session<'_>,
@@ -239,15 +239,15 @@ pub trait Enforcement: Sync {
 
     /// Mediate the complete storage read. The future is unpolled until
     /// authorization succeeds. Live adapters reserve a lease before polling.
-    fn mediate_read(
+    fn mediate_read<T: Send>(
         &self,
         session: &Session<'_>,
         _key: &EntryKey,
-        read: impl Future<Output = Result<(ReadEntry, TaintFlags), Error>> + Send,
-    ) -> impl Future<Output = Result<ReadEntry, Error>> + Send {
+        read: impl Future<Output = Result<(T, TaintFlags), Error>> + Send,
+    ) -> impl Future<Output = Result<T, Error>> + Send {
         async {
             let (entry, flags) = read.await?;
-            if entry.zone == DataZone::Zone3 {
+            if flags.is_tainted() {
                 self.raise_taint(session.tree, flags).await?;
             }
             Ok(entry)

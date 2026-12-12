@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use tatarus_core::{TaintFlags, TaintView, Txn};
 use tatarus_state_store::live_taint::{Authority, CALL_DEADLINE, Exposure, Scope};
 
-use crate::{
-    Action, Enforcement, EntryKey, Error, PartitionTrust, ReadEntry, Session, Unavailable,
-};
+use crate::{Action, Enforcement, EntryKey, Error, PartitionTrust, Session, Unavailable};
 
 /// Trusted policy decision on the exact resource, including the registered
 /// store, verified principal, route, group membership and action.
@@ -102,12 +100,12 @@ impl Enforcement for LiveEnforcement<'_> {
         self.observe(&snapshot.scope)
     }
 
-    async fn mediate_read(
+    async fn mediate_read<T: Send>(
         &self,
         session: &Session<'_>,
         key: &EntryKey,
-        read: impl Future<Output = Result<(ReadEntry, TaintFlags), Error>> + Send,
-    ) -> Result<ReadEntry, Error> {
+        read: impl Future<Output = Result<(T, TaintFlags), Error>> + Send,
+    ) -> Result<T, Error> {
         if !self.bound(session) || key.partition.tenant != self.scope.tenant {
             return Err(Error::Hidden);
         }
