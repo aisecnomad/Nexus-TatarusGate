@@ -174,6 +174,8 @@ def rehearse_revocation(server, agent, private_socket, workload_socket, parent, 
             pins = latency.stage_programs(directory, binary, fixture)
             if not pins:
                 raise RuntimeError("missing revocation executable")
+            started_ms = time.time_ns() // 1_000_000
+            earliest_commit_ns = time.monotonic_ns()
             output = run([
                 sys.executable, "-B", Path(latency.__file__), directory / "tatarusctl",
                 "--gateways", str(readers), "--rounds", str(rounds), "--interval", "0",
@@ -181,14 +183,15 @@ def rehearse_revocation(server, agent, private_socket, workload_socket, parent, 
                 "--binary-sha256", pins["tatarusctl"], "--fixture-sha256", pins["revocation_fixture"],
                 "--fixture-workload-api", workload_socket, DOMAIN, "--evidence", evidence,
             ], timeout=45)
+            finished_ns = time.monotonic_ns()
+            finished_ms = time.time_ns() // 1_000_000
             with latency.evidence_file(evidence, readonly=True) as history:
                 if os.fstat(history.fileno()).st_size > rounds * latency.MAX_EVIDENCE_LINE:
                     raise ValueError("oversized rehearsal history")
                 if sum(1 for _ in history) != rounds:
                     raise ValueError("unexpected rehearsal record count")
                 history.seek(0)
-                rows = latency.load_evidence(history, time.time_ns() // 1_000_000,
-                                             latency.MTLS_SCHEMA, readers)
+                rows = latency.load_evidence(history, finished_ms, latency.MTLS_SCHEMA, readers)
             if len(rows) != rounds or any(row.get("binaries") != pins for row in rows):
                 raise ValueError("wrong number of rounds or different executable")
             summary = latency.summarize(rows)
@@ -196,7 +199,15 @@ def rehearse_revocation(server, agent, private_socket, workload_socket, parent, 
             if (len(printed) != rounds or not summary["meets_local_target"]
                     or summary["outcomes"]["denied"] != readers * rounds):
                 raise ValueError("incomplete or slow rehearsal")
+            # The generic replay accepts a 30-day history. Here all rounds run
+            # sequentially on this host within one collector invocation.
             for i, line in enumerate(printed):
+                row = rows[i]
+                last_denial_ns = max(g["denied_monotonic_ns"] for g in row["gateways"])
+                if (row["unix_ms"] < started_ms or row["committed_monotonic_ns"] < earliest_commit_ns
+                        or last_denial_ns > finished_ns):
+                    raise ValueError("observation outside live rehearsal or overlapping rounds")
+                earliest_commit_ns = last_denial_ns
                 result = json.loads(line, object_pairs_hook=latency.unique_members)
                 observed = [result["sample"], result["rolling"]]
                 replayed = [rows[i], latency.summarize(rows[:i + 1])]

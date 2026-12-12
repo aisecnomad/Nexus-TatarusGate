@@ -27,7 +27,9 @@ The hosted workflow also passes `--revocation-cli` and `--revocation-fixture` wi
 
 The runner snapshots both executables, supplies their SHA-256 digests to the collector
 and reopens the closed history read-only. Each printed sample and rolling summary
-must match the replay. In `native_revocation_cli`, compare `binaries` with the two
+must match the replay. The runner also checks that every round falls within this
+collector invocation and finishes before the next commit.
+In `native_revocation_cli`, compare `binaries` with the two
 reviewed builds and `latencies_ns` with `p99_ns`. Each row contains watcher 1 and
 watcher 2 in that order. For six observations p99 is the maximum. A mismatch,
 missed denial or p99 at or above one second fails the job. Check the build and

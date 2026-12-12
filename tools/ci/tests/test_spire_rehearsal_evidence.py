@@ -38,7 +38,7 @@ class DrillEvidence(unittest.TestCase):
             now = time.time_ns() // 1_000_000
             observations = []
             for i in range(3):
-                start = 100 + i * 10
+                start = time.monotonic_ns()
                 watchers = [{"gateway": f"watcher-{n}", "outcome": "denied",
                              "denied_monotonic_ns": start + n, "latency_ns": n} for n in (1, 2)]
                 observations.append({
@@ -88,6 +88,23 @@ class DrillEvidence(unittest.TestCase):
             lambda rows: rows[-1].update(error="failed"),
         ):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
+                self.collect(change)
+
+    def test_observations_must_belong_to_this_sequential_rehearsal(self):
+        def move(row, start):
+            row["committed_monotonic_ns"] = start
+            for gateway in row["gateways"]:
+                gateway["denied_monotonic_ns"] = start + gateway["latency_ns"]
+            row["slowest"] = dict(row["gateways"][-1])
+
+        # Each file is internally consistent and agrees with every printed row.
+        for name, change in (
+            ("old history", lambda rows: rows[0].update(unix_ms=rows[0]["unix_ms"] - 86_400_000)),
+            ("old commit", lambda rows: move(rows[0], 1)),
+            ("overlap", lambda rows: move(rows[1], rows[0]["committed_monotonic_ns"])),
+            ("future denial", lambda rows: move(rows[-1], time.monotonic_ns() + 60_000_000_000)),
+        ):
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
                 self.collect(change)
 
     def test_publish_only_verified_measurements(self):
