@@ -139,21 +139,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_complete_unique_correlated_result_is_an_inventory() {
-        assert_eq!(
-            definitions(br#"{"jsonrpc":"2.0","id":"9","result":{"tools":[]}}"#, "9"),
-            Some(vec![])
-        );
+    fn only_a_complete_unique_correlated_result_is_an_inventory()
+    -> Result<(), tatarus_crypto::random::RandomError> {
+        // Keep the digits in range for both the text ID and its JSON number lookalike.
+        let id = u32::from_be_bytes(random_array()?).to_string();
+        let valid = r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[]}}"#.replace("$id", &id);
+        assert_eq!(definitions(valid.as_bytes(), &id), Some(vec![]));
         for invalid in [
-            r#"{"jsonrpc":"2.0","id":"8","result":{"tools":[]}}"#,
-            r#"{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}"#,
-            r#"{"jsonrpc":"1.0","id":"9","result":{"tools":[]}}"#,
-            r#"{"jsonrpc":"2.0","id":"9","error":{},"result":{"tools":[]}}"#,
-            r#"{"jsonrpc":"2.0","id":"9","result":{"tools":[],"tools":[]}}"#,
-            r#"{"jsonrpc":"2.0","id":"9","result":{"tools":[],"nextCursor":"more"}}"#,
-            r#"{"jsonrpc":"2.0","id":"9","result":{"tools":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":"different","result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":$id,"result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"1.0","id":"$id","result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","error":{},"result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"nextCursor":"more"}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":{}}}"#,
         ] {
-            assert!(definitions(invalid.as_bytes(), "9").is_none());
+            assert!(definitions(invalid.replace("$id", &id).as_bytes(), &id).is_none());
         }
+        Ok(())
     }
 }
