@@ -155,6 +155,104 @@ async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destination) {
     )
 }
 
+const ANNOTATION: &[u8] = br#"{"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"idempotency_key":"note-2026-001","note":"Checked","record_id":"inv-2026-001"},"name":"annotate_record"}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn annotation_requires_current_reversal_evidence_before_mint() {
+    let mut world = World::new();
+    world.annotation = true;
+    let ca = world.take_ca();
+    let source = identity_of(&ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock);
+    let (service, working, minted) = service_and_credential(&world);
+    let grant = task(
+        &minted,
+        ANNOTATION,
+        *source.current().certificate_thumbprint(),
+    );
+    let tokens = TokenServiceProcess::start(service, &world, &ca).await;
+    let exchange = TokenServiceExchange::new(
+        source.clone(),
+        tokens.address.clone(),
+        token_service_id(),
+        Handle::current(),
+        GENEROUS,
+        world.clock.clone(),
+    )
+    .with_annotation(grant);
+    let deployment = world.deployment_with(Some(600), exchange, working);
+    let harness =
+        Harness::start_gateway_as(deployment, ca, world.clock.clone(), source, |s| s).await;
+    let mut envoy = harness.envoy().await;
+    let route = tatarus_core::RouteId::parse(ROUTE).unwrap();
+    let tool = tatarus_core::ToolName::parse("annotate_record").unwrap();
+
+    // A highest route with current commit assurances can pass ordinary
+    // preflight even when the signed reversal report is absent or outdated.
+    for version in 2..=4 {
+        let mut file = world.registry_file(Some(600));
+        file.version = version;
+        let backend = &mut file.backends[0];
+        let annotation = backend.tools.iter_mut().find(|t| t.name == tool).unwrap();
+        match version {
+            2 => annotation.undo_evidence = None,
+            3 => annotation.undo_evidence.as_mut().unwrap().review_due_at = NOW,
+            _ => {
+                annotation.undo_evidence.as_mut().unwrap().image_digest =
+                    tatarus_crypto::sha256(b"previous release")
+            }
+        }
+        world.reload_registry(&harness.gateway, &file);
+        let trust = harness.gateway.trust();
+        assert!(trust.registry.assure_tool_call(&route, &tool, NOW).is_ok());
+        let (stream, reply) =
+            submit_body(&mut envoy, &world, &minted.compact_jws, ANNOTATION).await;
+        let Some(EnvoyResponse::ImmediateResponse(denied)) = reply.response else {
+            panic!("annotation forwarded without current reversal evidence at version {version}")
+        };
+        assert_eq!(denied.status.map(|s| s.code), Some(403));
+        assert_eq!(stream.finish().await, 0);
+        assert!(tokens.records().is_empty());
+    }
+    let refused = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(refused.intents.len(), 3);
+    assert_eq!(refused.outcomes.len(), 3);
+    assert!(
+        refused
+            .outcomes
+            .iter()
+            .all(|o| o.statement().outcome == Outcome::NotSent)
+    );
+    assert!(refused.mints.is_empty());
+
+    // Re-sign with the correct evidence and keep the same task and request.
+    let mut file = world.registry_file(Some(600));
+    file.version = 5;
+    world.reload_registry(&harness.gateway, &file);
+    let trust = harness.gateway.trust();
+    let backend = &trust.registry.backends()[0];
+    let annotation = trust.registry.tool(&backend.name, &tool).unwrap();
+    assert!(!annotation.is_irreversible_at(backend, NOW));
+    let undo = trust
+        .registry
+        .tool(&backend.name, annotation.undo_tool.as_ref().unwrap())
+        .unwrap();
+    assert!(
+        trust
+            .registry
+            .agents()
+            .iter()
+            .flat_map(|a| &a.grants)
+            .all(|grant| !grant.scopes.contains(&undo.scope))
+    );
+    assert!(tatarus_connector::tools::Tool::by_name(&undo.name).is_none());
+    let (stream, reply) = submit_body(&mut envoy, &world, &minted.compact_jws, ANNOTATION).await;
+    let (body, _) = forwarded(reply);
+    assert_eq!(body, ANNOTATION);
+    answer_with(stream, &backend_result(2, false)).await;
+    assert_eq!(tokens.records().len(), 1);
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
 async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange() {
@@ -200,7 +298,7 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
     )
     .unwrap();
     let (service, working, minted) = service_and_credential(&world);
-    let write = br#"{"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"idempotency_key":"note-2026-001","note":"Checked","record_id":"inv-2026-001"},"name":"annotate_record"}}"#;
+    let write = ANNOTATION;
     let grant = task(&minted, write, *egress.current().certificate_thumbprint());
     let tokens = TokenServiceProcess::start(service, &world, &ca).await;
     let data = MemoryBackend::new();
@@ -323,7 +421,7 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
     assert_eq!(denied.status(), http::StatusCode::FORBIDDEN);
     assert_eq!(tokens.records().len(), 1);
     assert!(observed.data.journal().is_empty());
-    world.replicas.set_all(common::Mode::Refuse);
+    let before = world.replicas.begin_disk_outage().await;
     let unavailable = client
         .send(&destination, request(write, &minted.compact_jws), GENEROUS)
         .await
@@ -331,7 +429,10 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
     assert_eq!(unavailable.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(tokens.records().len(), 1);
     assert!(observed.data.journal().is_empty());
-    world.replicas.set_all(common::Mode::Ack);
+    world
+        .replicas
+        .end_disk_outage_after_one_request(before)
+        .await;
     mismatch.store(true, Ordering::SeqCst);
     let wrong = client
         .send(&destination, request(write, &minted.compact_jws), GENEROUS)
@@ -402,7 +503,7 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
             .notes
             .is_empty()
     );
-    world.replicas.set_all(common::Mode::Refuse);
+    let before = world.replicas.begin_disk_outage().await;
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(tokens.records().len(), 4);
@@ -420,7 +521,10 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
         );
     }
     assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
-    world.replicas.set_all(common::Mode::Ack);
+    world
+        .replicas
+        .end_disk_outage_after_one_request(before)
+        .await;
     drop(tokens);
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
@@ -447,7 +551,7 @@ async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchang
     harness.stop().await;
     stop.send(()).unwrap();
     task.await.unwrap();
-    world.replicas.verify_recovery(dir.path(), 2);
+    world.replicas.verify_recovery(dir.path(), 2).await;
 }
 
 fn task(

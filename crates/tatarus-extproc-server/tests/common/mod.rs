@@ -350,9 +350,39 @@ impl Replicas {
         *self.disk.lock().unwrap() = Some(DurableReplicas { roots, stores });
     }
 
+    // The client returns at quorum and detaches the remaining replica calls.
+    // Wait for every healthy disk to acknowledge before changing the fixture's
+    // failure mode or releasing the stores for a restart.
+    async fn wait_for_disk_acks(&self) {
+        assert!(
+            envoy::eventually(|| {
+                let held = self.held.lock().unwrap();
+                held.first().is_some_and(|first| {
+                    !first.is_empty() && held.iter().all(|slot| slot.keys().eq(first.keys()))
+                })
+            })
+            .await,
+            "a healthy disk replica did not finish its append"
+        );
+    }
+
+    pub async fn begin_disk_outage(&self) -> usize {
+        self.wait_for_disk_acks().await;
+        self.set_all(Mode::Refuse);
+        self.appends_attempted()
+    }
+
+    pub async fn end_disk_outage_after_one_request(&self, before: usize) {
+        // Every replica must have sampled Refuse before a late task can see Ack.
+        let expected = before.saturating_add(self.identities.len());
+        assert!(envoy::eventually(|| self.appends_attempted() == expected).await);
+        self.set_all(Mode::Ack);
+    }
+
     /// Reopen all independent stores after shutting down the service and check
     /// every digest against both its original acknowledgments and a quorum.
-    pub fn verify_recovery(&self, dir: &std::path::Path, quorum: usize) {
+    pub async fn verify_recovery(&self, dir: &std::path::Path, quorum: usize) {
+        self.wait_for_disk_acks().await;
         drop(self.disk.lock().unwrap().take().unwrap());
         let stores: Vec<_> = (0..self.identities.len())
             .map(|slot| {
@@ -487,16 +517,16 @@ impl Transport for Replicas {
         _deadline: Instant,
     ) -> BoxFuture<'a, Result<ReplicaAck, TransportError>> {
         Box::pin(async move {
-            {
-                let mut sent = self.sent.lock().unwrap();
-                *sent = sent.saturating_add(1);
-            }
             let slot = self
                 .identities
                 .iter()
                 .position(|id| *id == replica.identity)
                 .unwrap();
             let mode = self.modes.lock().unwrap()[slot];
+            {
+                let mut sent = self.sent.lock().unwrap();
+                *sent = sent.saturating_add(1);
+            }
             if let Mode::Slow(delay) = mode {
                 tokio::time::sleep(delay).await;
             }

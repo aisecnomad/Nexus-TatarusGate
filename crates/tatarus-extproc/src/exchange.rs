@@ -129,6 +129,9 @@ impl ExchangeRoutes for RegistryRoutes {
                 .as_ref()
                 == Some(&task.tenant)
             && registered.effect() == tatarus_core::Effect::Additive
+            // A highest route can admit an irreversible operation on backend
+            // assurances alone. The annotation pilot requires reviewed undo.
+            && !registered.is_irreversible_at(entry, now)
             && registered
                 .action_classes()
                 .iter()

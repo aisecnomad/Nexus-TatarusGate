@@ -46,8 +46,9 @@
 //!
 //! Release 1a limits, stated:
 //!
-//! - Only a low-impact read on a plain backend is exchanged. All writes
-//!   are refused. Calls to agents and high-impact calls need the
+//! - Exchange serves low-impact reads on plain backends by default. With
+//!   `--annotation-task` the only write is the exact signed annotation with
+//!   current Registry evidence of reversal. Calls to agents and high-impact calls need the
 //!   agent's own request-bound proof, which no header of the call brings
 //!   to this server; it is refused at gate 7 with its intent closed as not
 //!   sent.

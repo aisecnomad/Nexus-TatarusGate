@@ -37,7 +37,8 @@ use tatarus_policy::{
 use tatarus_registry::pin::pin_tool_definition;
 use tatarus_registry::{
     AgentEntry, BackendEntry, CommitAuthorization, EdgeEntry, Grant, ImageRepository, Registry,
-    RegistryFile, ReviewPolicy, RouteEntry, SourceLabels, StateIsolation, ToolEntry, sign_registry,
+    RegistryFile, ReviewPolicy, RouteEntry, SourceLabels, StateIsolation, ToolEntry, UndoEvidence,
+    sign_registry,
 };
 use tatarus_revocation_state::revocation::{Authority, Replica};
 use tatarus_revocation_state::signing_key_from_seed;
@@ -91,7 +92,8 @@ when {
     resource.namespace == "finance" &&
     context.scope.contains("a2a:invoke") &&
     resource.classes.contains("internal_record") &&
-    resource.name != "delete_record"
+    resource.name != "delete_record" &&
+    resource.name != "retract_annotation"
 };
 "#;
 
@@ -601,11 +603,49 @@ impl World {
                 ActionClass::FinancialTransaction,
             ),
         ];
-        // The real connector has exactly one read and one additive scope.
+        // The operator retracts through the backend. This scope is absent from
+        // the agent's grants, the Token Service catalog and the MCP connector.
         if self.annotation {
             backend
                 .tools
                 .retain(|tool| tool.name.as_str() != REFUND_TOOL);
+            let definition = tatarus_canon::from_serde_json(&serde_json::json!({
+                "name": "retract_annotation",
+                "description": "Operator retraction of a specific note on a record.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "record_id": {"type": "string"},
+                        "note_id": {"type": "integer"}
+                    },
+                    "required": ["record_id", "note_id"],
+                    "additionalProperties": false
+                }
+            }))
+            .unwrap();
+            let pin = pin_tool_definition(&definition).unwrap();
+            let undo = ToolEntry::new(
+                tatarus_core::ToolName::parse("retract_annotation").unwrap(),
+                definition,
+                pin,
+                scope("records:retract"),
+            )
+            .with_effect(Effect::Destructive)
+            .with_action_classes(vec![ActionClass::InternalRecord]);
+            let annotation = backend
+                .tools
+                .iter_mut()
+                .find(|tool| tool.name.as_str() == "annotate_record")
+                .unwrap();
+            annotation.undo_tool = Some(undo.name.clone());
+            annotation.undo_evidence = Some(UndoEvidence {
+                conformance_report: sha256(b"fixture: records annotation and operator retraction"),
+                forward_pin: annotation.pin.clone(),
+                undo_pin: undo.pin.clone(),
+                image_digest,
+                review_due_at,
+            });
+            backend.tools.push(undo);
         }
         let mut agent_entry = AgentEntry::new(
             BackendName::parse(AGENT_NAME).unwrap(),
