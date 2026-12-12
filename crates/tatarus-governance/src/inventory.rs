@@ -61,7 +61,7 @@ pub struct VerifiedInventory {
     #[serde(skip)]
     valid_from: UnixMillis,
     #[serde(skip)]
-    valid_until: UnixMillis,
+    pub(crate) valid_until: UnixMillis,
     components: BTreeMap<String, ComponentFact>,
     #[serde(skip)]
     workloads: BTreeMap<SpiffeId, Sha256Digest>,

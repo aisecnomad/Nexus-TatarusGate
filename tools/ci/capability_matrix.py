@@ -37,7 +37,9 @@ MATRIX = {
         (*INSPECTION, "processing_domain_failover_cloud_guardrail_and_information_barrier_enforce_boundaries"),
         ("tatarus-inspection", None, "fast_path::tests::personal_data_is_recognized_in_folded_text_and_query_values"),
     ]),
-    8: ("Receipt reconciliation", [
+    8: ("Trace propagation and receipt reconciliation", [
+        ("tatarus-mcp", None, "trace::tests::malformed_traceparents_are_refused"),
+        ("tatarus-mcp", None, "forward::tests::external_upstream_strips_w3c_baggage_from_outbound_meta"),
         ("tatarus-audit-ledger", "reconciliation", "three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records"),
     ]),
     9: ("Workload identity and federation", [

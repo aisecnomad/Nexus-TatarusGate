@@ -188,7 +188,7 @@ fn compiled_workloads_bind_the_exact_identity_and_image() {
             .contains("trust_tier")
     );
 
-    verify_provenance(&compiled, &agent, image);
+    verify_provenance(&compiled, &agent, image, &trust, &bytes, &signature);
     assert_eq!(
         compiled.check_workload(&agent, image, NOW.plus(trust.max_age)),
         Err(EvidenceError::Scope)
@@ -262,10 +262,59 @@ fn compiled_workloads_bind_the_exact_identity_and_image() {
     );
 }
 
+fn check_controller_review(
+    binding: &tatarus_governance::review::Binding<'_>,
+    native: &[u8],
+    signature: &[u8],
+    good: &[u8],
+    unpinned: &[u8],
+) {
+    let reviewer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut altered = native.to_vec();
+    *altered.last_mut().unwrap() = b' ';
+    for (document, proof, build, result) in [
+        (native, signature, good, "verified"),
+        (native, &[][..], good, "inventory_refused"),
+        (&altered[..], signature, good, "inventory_refused"),
+        (native, signature, unpinned, "builder_refused"),
+        (native, &[][..], unpinned, "builder_refused"),
+    ] {
+        let bytes = binding
+            .review(document, proof, build, NOW, &reviewer)
+            .unwrap();
+        let envelope: dsse::Envelope = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            envelope.payload_type,
+            tatarus_governance::review::REVIEW_TYPE
+        );
+        let verified = dsse::verify(
+            &envelope,
+            &|kid| (kid == &reviewer.key_id()).then(|| reviewer.public_key()),
+            4096,
+        )
+        .unwrap();
+        let payload: Value = serde_json::from_slice(verified.payload()).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "registry":binding.registry.to_hex(),
+                "backend":"books",
+                "namespace":namespace().as_str(),
+                "issued_at":NOW.to_rfc3339(),
+                "expires_at":NOW.plus(Duration::from_secs(60)).to_rfc3339(),
+                "result":result,
+            })
+        );
+    }
+}
+
 fn verify_provenance(
     compiled: &inventory::VerifiedInventory,
     agent: &SpiffeId,
     image: tatarus_core::Sha256Digest,
+    trust: &inventory::InventoryPin,
+    native: &[u8],
+    inventory_signature: &[u8],
 ) {
     let builder = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let builder_pin = provenance::BuilderPin {
@@ -298,6 +347,24 @@ fn verify_provenance(
     assert_eq!(allowed.identity(), agent);
     assert_eq!(allowed.image_digest(), image);
     assert_eq!(allowed.inventory_digest(), compiled.digest());
+
+    let mut unpinned = statement.clone();
+    *unpinned.pointer_mut("/predicate/builder/id").unwrap() = json!("other-builder");
+    let unpinned = envelope(inventory::PAYLOAD_TYPE, &unpinned, &builder);
+    check_controller_review(
+        &tatarus_governance::review::Binding {
+            registry: sha256(b"reviewed snapshot"),
+            backend: &tatarus_core::BackendName::parse("books").unwrap(),
+            candidate: &candidate,
+            builder: &builder_pin,
+            filename: "inventory.json",
+            inventory: trust,
+        },
+        native,
+        inventory_signature,
+        &signed,
+        &unpinned,
+    );
 
     let require_hardened = provenance::Candidate {
         minimum_level: provenance::BuildLevel::Three,

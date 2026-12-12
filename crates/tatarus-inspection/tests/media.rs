@@ -206,6 +206,22 @@ async fn inspected_media_uses_the_real_conversion_executable() {
         let text = inspection.auditor_text.unwrap();
         assert!(expected.iter().all(|item| text.contains(item)));
     }
+    // The WAV is speech only. The silent MP4 carries the instruction only
+    // in its frames. A successful conversion alone cannot satisfy this case.
+    for (format, file) in [
+        (MediaFormat::Wav, "injected.wav"),
+        (MediaFormat::Mp4, "injected.mp4"),
+    ] {
+        let bytes = std::fs::read(fixtures.join(file)).unwrap();
+        let inspection = inspector
+            .inspect(&clock, input(format, &bytes, true), &worker)
+            .await
+            .unwrap();
+        assert_eq!(inspection.zone, DataZone::Zone3);
+        assert_eq!(inspection.decision.action, InspectionAction::Block);
+        assert!(!inspection.decision.label_uninspected);
+        assert!(inspection.auditor_text.is_none());
+    }
 }
 
 #[tokio::test]

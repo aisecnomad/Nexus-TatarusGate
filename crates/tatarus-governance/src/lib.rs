@@ -8,6 +8,7 @@ pub mod admission;
 pub mod discovery;
 pub mod inventory;
 pub mod provenance;
+pub mod review;
 
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::{KeyId, UnixMillis};

@@ -53,6 +53,7 @@ type DiscoveryView struct {
 type DiscoveryReader func(payloadDigestHex string) (DiscoveryView, error)
 
 type discoveryGuard struct {
+	reviews  *reviewGuard
 	active   registryMaterial
 	coverage map[string]NamespaceCoverage
 	read     DiscoveryReader
@@ -163,7 +164,10 @@ func (r *ControlPlaneReconciler) checkPromotionsLocked(digest string, owners map
 			changed = append(changed, promotionTarget{old, backend})
 		}
 	}
-	return r.checkCoverageLocked(digest, changed)
+	if err := r.checkCoverageLocked(digest, changed); err != nil {
+		return err
+	}
+	return r.checkReviewsLocked(digest, owners)
 }
 
 func (r *ControlPlaneReconciler) checkCoverageLocked(digest string, changed []promotionTarget) error {
@@ -204,5 +208,8 @@ func (r *ControlPlaneReconciler) checkRouteLocked(backend, namespace string) err
 	if namespace != owner {
 		targets = append(targets, promotionTarget{namespace, backend})
 	}
-	return r.checkCoverageLocked(r.registryDigest, targets)
+	if err := r.checkCoverageLocked(r.registryDigest, targets); err != nil {
+		return err
+	}
+	return r.checkReviewsLocked(r.registryDigest, map[string]string{backend: owner})
 }

@@ -94,3 +94,34 @@ The Kubernetes 1.37 loopback fixture sets `--endpoint-reconciler-type=none`.
 This avoids publishing a loopback address for the Kubernetes Service. The
 test continues to require authentication, RBAC and the validating webhook.
 Keep the production endpoint reconciler enabled.
+
+## Gate the signed Registry and xDS publisher
+
+Use the [workload reviewer](../../crates/tatarus-governance/src/review.rs)
+inside the trusted publisher. Resolve the backend, image, SPIFFE identity,
+namespace, pins and Registry payload digest from the same authenticated
+snapshot. Keep the review signing key independent of the builder and submitter.
+The reviewer authenticates the source, builder and subject independently of
+inventory rollout. It signs the result for one namespace, backend and exact
+snapshot digest with a lifetime of at most one minute. Refresh the projection
+before expiry and discard cached results on revocation or trust changes.
+
+Construct the controller with `NewGovernedReconciler`. Supply the signed
+Registry reviewers, discovery coverage, a review key pin per namespace and
+a trusted `WorkloadReviews` implementation. The store must supply a bounded
+local read, invalidate stale evidence on feed loss, and durably append
+`RecordFailure` before acknowledging it. Store no BOM or build payloads in
+the refusal journal. Test a lost acknowledgement and check the journal
+before retrying. Use an authenticated checkpoint only for recovery.
+Existing discovery-only constructors do not enforce the inventory check.
+
+Start with `AuditInventory` only in namespaces approved for migration.
+Only a correctly authenticated inventory refusal can continue under the
+independently signed Registry and discovery checks. Missing or malformed
+reviews, wrong builders, stale evidence and an unavailable refusal journal
+stop publication. Set `AuditInventory` to false for enforcement and replay
+the same candidate. Confirm a refusal record and unchanged Registry, route
+state and revision. Every route emission, including an exact retry, rechecks
+the live view. If checks fail, freeze publication, retain the current signed
+snapshot and reconcile the evidence feed before retry. Existing traffic
+still requires independent revocation at dispatch.

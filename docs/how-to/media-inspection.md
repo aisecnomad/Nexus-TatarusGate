@@ -52,3 +52,11 @@ test explicitly in a controlled worker environment.
 ```sh
 cargo test --locked -p tatarus-inspection --test media -- --ignored
 ```
+
+The external case also requires speech-only `injected.wav` and silent
+`injected.mp4` with the test instruction visible in the frames. The
+[fixture script](../../tools/ci/phase5-fixtures.sh) generates both with FFmpeg
+and supplies the benign images, speech and combined video. Use a build
+with the flite and drawtext filters. Both instruction cases must be
+inspected and blocked with no text returned to the auditor. A conversion
+outage cannot satisfy this check.

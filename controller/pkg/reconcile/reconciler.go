@@ -602,6 +602,9 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 	}
 
 	if r.discovery != nil {
+		if r.discovery.reviews != nil && len(nextBackendOwner) != len(nextBackends) {
+			return ErrWorkloadReview
+		}
 		if err := r.checkPromotionsLocked(snap.PayloadDigestHex, nextBackendOwner, material); err != nil {
 			return err
 		}
@@ -750,11 +753,21 @@ func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute,
 	}
 
 	if r.discovery != nil {
-		if old, ok := r.routes[key]; ok && reflect.DeepEqual(old, *emitted) {
-			return emitted, nil
+		old, ok := r.routes[key]
+		unchanged := ok && reflect.DeepEqual(old, *emitted)
+		// An idempotent retry still emits configuration. In the governed
+		// profile, recheck live authority without advancing the revision.
+		if !unchanged || r.discovery.reviews != nil {
+			if err := r.checkRouteLocked(spec.BackendName, emitted.Namespace); err != nil {
+				requirement := "SUP-089"
+				if errors.Is(err, ErrWorkloadReview) {
+					requirement = "RMP-113"
+				}
+				return nil, []AdmissionViolation{{Requirement: requirement, Field: "backend_name", Message: err.Error()}}
+			}
 		}
-		if err := r.checkRouteLocked(spec.BackendName, emitted.Namespace); err != nil {
-			return nil, []AdmissionViolation{{Requirement: "SUP-089", Field: "backend_name", Message: err.Error()}}
+		if unchanged {
+			return emitted, nil
 		}
 	}
 	stored := cloneEnvoyXdsRoute(*emitted)

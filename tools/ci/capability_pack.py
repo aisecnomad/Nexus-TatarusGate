@@ -84,8 +84,9 @@ def prerequisites(environment: dict[str, str]) -> None:
     data = Path(environment.get("TATARUS_MEDIA_TESSDATA", ""))
     if not data.is_absolute() or not (data / "eng.traineddata").is_file():
         raise ValueError("require English data in TATARUS_MEDIA_TESSDATA")
-    for suffix in ("png", "jpg", "wav", "mp4"):
-        path = Path(environment["TATARUS_MEDIA_FIXTURES"]) / f"recorded.{suffix}"
+    for name in ("recorded.png", "recorded.jpg", "recorded.wav", "recorded.mp4",
+                 "injected.wav", "injected.mp4"):
+        path = Path(environment["TATARUS_MEDIA_FIXTURES"]) / name
         if not path.is_file():
             raise ValueError(f"missing {path.name}")
 

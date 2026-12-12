@@ -2,15 +2,16 @@
 
 Use a dedicated, clean Linux checkout with full parent history. The parent
 commits in [the manifest](../../tools/ci/capability_pack.py) bind the
-combined matrix, signed findings and admission, and the framework adapters.
+combined matrix, signed findings, admission, controller, framework adapters and FIPS transform.
 A change to those parents needs review and a fresh run. Keep all receipts
 with the exact commit under test. A merge or rebuild creates a new candidate.
 
 ## What each run proves
 
 - `python3 -B tools/ci/build_fips.py --regression` checks the FIPS build,
-  runs ordinary workspace tests and requires all five external cases to
-  exist in the compiled test inventory. It emits no capability report.
+  runs ordinary workspace tests and separately executes every exact case
+  under the [thirteen architecture rows](../../tools/ci/capability_matrix.py)
+  and governance. It inventories the five external tests and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
   failed or skipped case, changed executable or wrong ancestry prevents
@@ -34,13 +35,39 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
   --regression --capability-report "$out/results.json"
 ```
 
-Expect exactly five passed cases. Check memory persistence and erasure,
+The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
+and saves a version 2 report after all checks pass. Inspect the result against
+the manifest. Require every row from 1 through 13, the separate governance
+group and exactly five external passes. Each named case must run once in
+the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
+an ordinary library in place of a test binary and changed executable hashes.
+
+Check memory persistence and erasure,
 discovery replay and budget, admission through the API server, watch-store
 authorisation and restore, and real recorded media conversion. Compare
 the commit, parents, OS, kernel, target and executable hashes against the
 approved candidate. Retain the workflow run and fixture provenance with
 the report. The report is unsigned and cannot certify an environment,
 supply an independent audit or establish a deployment result.
+
+## Interpreting a candidate
+
+The engineering matrix exercises spotlighting, fast-path detection, auditing,
+Cedar, routing, converted media, MNPI, W3C context and receipts, identity,
+delegation, data planes, mode restrictions and memory. The exact cases are
+regression checks with different scopes. A passing row alone cannot certify
+production latency, a deployed data plane, an enterprise provider or a managed
+workstation. Require the same revision to pass Verified CI, including the native
+framework tests, Node bridge, controller race tests and isolation checks.
+
+For RMP-122 through RMP-125, retain the verified inventory and builder refusal
+results alongside the controller's unchanged snapshot and xDS assertions,
+the scanner budget and interrupted scan results and the API server persistence
+checks. For RMP-126 retain the module startup and binary digest. For RMP-127
+reconcile each row against deployment evidence. The [acceptance register](../traceability/acceptance.md)
+remains authoritative. RMP-120 requires four consecutive weeks of soak evidence,
+game-day records and an independent external red-team report. Never turn a CI
+report into operational sign-off.
 
 ## Promotion and recovery
 
