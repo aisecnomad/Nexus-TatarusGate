@@ -1,0 +1,99 @@
+name: Independent upstream hook drafts
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/hook-drafts.yml'
+      - 'tools/ci/agentgateway/**'
+      - 'tools/ci/agentgateway.lock'
+      - 'tools/ci/read_lock.sh'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/hook-drafts.yml'
+      - 'tools/ci/agentgateway/**'
+      - 'tools/ci/agentgateway.lock'
+      - 'tools/ci/read_lock.sh'
+permissions:
+  contents: read
+concurrency:
+  group: hook-drafts-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  draft:
+    name: Test ${{ matrix.topic }} on pinned upstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        topic: [01-outbound, 02-messages]
+    env:
+      TOPIC: ${{ matrix.topic }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTFLAGS: --cfg tokio_unstable -C force-frame-pointers -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Export and verify a single draft in a fresh worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          source tools/ci/read_lock.sh
+          read_lock tools/ci/agentgateway.lock AGENTGATEWAY_
+          read_lock tools/ci/agentgateway/hooks.lock HOOK_
+          case "$TOPIC" in
+            01-outbound) expected=$HOOK_OUTBOUND_TREE ;;
+            02-messages) expected=$HOOK_MESSAGES_TREE ;;
+            *) exit 2 ;;
+          esac
+          source_dir="$RUNNER_TEMP/rehearsal"
+          drafts="$RUNNER_TEMP/drafts"
+          work="$RUNNER_TEMP/draft-under-test"
+          bash tools/ci/agentgateway/rehearse.sh "$source_dir" pinned
+          bash tools/ci/agentgateway/prepare-hooks.sh "$source_dir" "$drafts"
+          (cd "$drafts" && sha256sum --check SHA256SUMS)
+          git -C "$source_dir" worktree add --detach "$work" "$AGENTGATEWAY_UPSTREAM_COMMIT"
+          git -C "$work" apply --index --whitespace=error-all "$drafts/$TOPIC.patch"
+          git -C "$work" diff --cached --check
+          test "$(git -C "$work" write-tree)" = "$expected"
+          echo "$TOPIC tree $expected"
+      - name: Install the reviewed Rust compiler
+        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+      - name: Require every draft regression to run and pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NETWORK RUST_LOG LOG_FORMAT
+          cd "$RUNNER_TEMP/draft-under-test"
+          case "$TOPIC" in
+            01-outbound)
+              tests=(
+                mcp::guardrails::tests::mutation_digest_passes_when_round_trip_is_faithful
+                mcp::guardrails::tests::mutation_digest_rejects_when_bytes_differ
+                mcp::guardrails::tests::no_digest_check_when_no_remote_mutation
+                mcp::guardrails::tests::cel_mutation_clears_authorized_digest
+                proxy::httpproxy::tests::classify_llm_router_backend_as_ai
+                proxy::httpproxy::tests::classify_ai_protocol_is_not_http
+              ) ;;
+            02-messages)
+              tests=(
+                mcp::handler::tests::guarded_stream_passes_ping_and_blocks_elicitation
+                mcp::session::tests::service_errors_distinguish_completed_requests_from_lost_transports
+                mcp::upstream::stdio::tests::local_policy_response_reaches_its_caller_without_closing_the_stream
+                proxy::tests::mcp_unavailable_is_503_with_retry_after
+                proxy::tests::mcp_send_error_is_500_without_retry_after
+                proxy::tests::mcp_authorization_is_400_not_403
+                proxy::tests::mcp_guardrails_rejection_is_200_with_jsonrpc_error
+              ) ;;
+            *) exit 2 ;;
+          esac
+          log="$RUNNER_TEMP/$TOPIC.log"
+          cargo +1.100.0 test --locked -p agentgateway --lib -- --exact --color never --test-threads=1 "${tests[@]}" | tee "$log"
+          for name in "${tests[@]}"; do
+            grep -Fxq "test $name ... ok" "$log"
+          done
+          grep -Fq "test result: ok. ${#tests[@]} passed; 0 failed; 0 ignored;" "$log"
