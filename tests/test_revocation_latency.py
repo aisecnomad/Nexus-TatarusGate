@@ -227,10 +227,24 @@ class SustainedDrillTests(unittest.TestCase):
             rows[1]["slowest"] = dict(rows[1]["slowest"], latency_ns=0)
             self.assertEqual(verify(), 1)
 
-    def test_bool_sequence_is_not_a_matching_signed_head(self):
-        denial = observation("revoked", COMMIT + 1, dict(HEAD, sequence=True))
-        events = [observation("clear", COMMIT - 1), denial]
-        self.assertEqual(drill.classify(events, COMMIT, HEAD), {"outcome": "invalid"})
+    def test_only_integer_sequences_match_the_signed_head(self):
+        for sequence in (True, 1.0):
+            malformed = dict(HEAD, sequence=sequence)
+            for signed, observed in ((HEAD, malformed), (malformed, HEAD)):
+                with self.subTest(signed=signed, observed=observed):
+                    events = [observation("clear", COMMIT - 1),
+                              observation("revoked", COMMIT + 1, observed)]
+                    self.assertEqual(drill.classify(events, COMMIT, signed), {"outcome": "invalid"})
+
+    def test_snapshot_cannot_grant_execute_permission(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            program = directory / "input"
+            program.write_bytes(b"not an executable")
+            program.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "executable"):
+                drill.stage_programs(directory, program, None)
+            self.assertFalse((directory / "tatarusctl").exists())
 
     def test_wrong_program_never_runs_or_appends_and_snapshot_survives_rebuild(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -238,6 +252,8 @@ class SustainedDrillTests(unittest.TestCase):
             cli, tls = base / "cli", base / "tls"
             cli.write_bytes(b"cli")
             tls.write_bytes(b"tls")
+            cli.chmod(0o700)
+            tls.chmod(0o700)
             staged = base / "private"
             staged.mkdir()
             pins = drill.stage_programs(staged, cli, tls)

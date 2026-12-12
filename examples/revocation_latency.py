@@ -73,7 +73,7 @@ def classify(events, commit_ns, head):
             before = status
             last_clear = stamp if status == "clear" else None
         elif status == "revoked":
-            if stamp < commit_ns or not valid_head(event.get("head")) or event["head"] != head:
+            if stamp < commit_ns or not matches_head(head, event):
                 return {"outcome": "invalid"}
             if before == "clear" and commit_ns - last_clear < FRESHNESS_NS:
                 latency = stamp - commit_ns
@@ -90,6 +90,12 @@ def classify(events, commit_ns, head):
 def valid_head(head):
     return (isinstance(head, dict) and type(head.get("sequence")) is int and head["sequence"] == 1
             and isinstance(head.get("hash"), str) and re.fullmatch("[0-9a-f]{64}", head["hash"]) is not None)
+
+
+def matches_head(head, event):
+    # Python equality alone treats True and 1.0 as the integer sequence 1.
+    return (valid_head(head) and isinstance(event, dict)
+            and valid_head(event.get("head")) and event["head"] == head)
 
 
 def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
@@ -148,8 +154,7 @@ def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
             reply_ns = time.monotonic_ns()
             head = {"sequence": record["body"]["sequence"], "hash": record["hash"]}
             _, marker = commits.get(timeout=3)
-            if (not valid_head(head) or not isinstance(marker, dict)
-                    or not valid_head(marker.get("head")) or marker["head"] != head):
+            if not matches_head(head, marker):
                 raise RuntimeError("durable commit timing does not match the signed acknowledgment")
             commit_ns = marker.get("monotonic_ns")
             if type(commit_ns) is not int or not submit_ns <= commit_ns <= reply_ns:
@@ -255,9 +260,15 @@ def stage_programs(directory, binary, fixture):
             continue
         dest = directory / name
         try:
-            if not stat.S_ISREG(os.stat(source).st_mode):
+            metadata = os.stat(source, follow_symlinks=False)
+            if not stat.S_ISREG(metadata.st_mode) or not os.access(source, os.X_OK):
                 raise ValueError("expected a regular drill executable")
-            shutil.copyfile(source, dest)
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as original:
+                if not os.path.samestat(metadata, os.fstat(fd)):
+                    raise ValueError("drill executable changed before it could be copied")
+                with dest.open("xb") as snapshot:
+                    shutil.copyfileobj(original, snapshot)
         except FileNotFoundError:
             # The absent private path yields a recorded failed round, never a fallback.
             return None

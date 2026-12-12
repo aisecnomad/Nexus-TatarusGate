@@ -38,9 +38,10 @@ python3 -B examples/revocation_latency.py --gateways 4 --evidence ./candidate.js
 ```
 
 With mTLS, include both `--tls-fixture PATH` and `--fixture-sha256 DIGEST` alongside the
-CLI pin. Collection hashes and executes private snapshots. Replay reads the recorded
-digests without opening either program. A mismatch, mixed versions or an inconsistent
-slowest watcher stops the check. After a binary change, retain the old history and start
+CLI pin. Collection requires regular files with execute permission. It hashes and
+executes private snapshots. Replay reads the recorded digests without opening either
+program. A mismatch, mixed versions or an inconsistent slowest watcher stops the
+check. After a binary change, retain the old history and start
 a fresh file. Legacy files remain readable without pins for diagnostics. Digests describe
 a local run. They cannot authenticate the collector, clock or exported history.
 
