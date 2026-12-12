@@ -836,6 +836,48 @@ fn signed_federation_is_validated_before_the_catalog_version_advances() {
         assert!(config.check().is_err(), "{field}");
         assert!(config.verify().is_err(), "{field}");
     }
+    let mut service = binding.clone();
+    service["workload"] = json!({
+        "subject": "batch-service",
+        "spiffe_id": spiffe("finance", "specialist-agent"),
+        "owner": "usr_7c1f3a9e5b2d4f08"
+    });
+    write(json!([service]));
+    assert_eq!(config.check().unwrap().catalog_version(), 2);
+    for (field, value) in [
+        ("spiffe_id", json!(spiffe("finance", "different-agent"))),
+        ("spiffe_id", json!(spiffe("other", "specialist-agent"))),
+        ("subject", json!("")),
+        ("subject", json!("ambiguous:name")),
+        ("subject", json!("white space")),
+        ("owner", json!("unassigned")),
+        (
+            "entra_object_id",
+            json!("8637734b-b23e-4150-9af8-e966be9ef30b"),
+        ),
+    ] {
+        let mut bad = service.clone();
+        bad["workload"][field] = value;
+        write(json!([bad]));
+        assert!(config.verify().is_err(), "{field}");
+    }
+    let mut missing_owner = service.clone();
+    missing_owner["workload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner");
+    let mut missing_oid = service.clone();
+    missing_oid["provider"] = json!("entra");
+    missing_oid["issuer"] =
+        json!("https://login.microsoftonline.com/65571180-fa4b-4c3d-a940-f61dcfa814fa/v2.0");
+    let mut mismatched_client = service.clone();
+    mismatched_client["provider"] = json!("okta");
+    let mut null_route = service;
+    null_route["workload"] = Value::Null;
+    for bad in [missing_owner, missing_oid, mismatched_client, null_route] {
+        write(json!([bad]));
+        assert!(config.verify().is_err());
+    }
     let mut private = binding.clone();
     private["keys"]["current"]["d"] = json!("invalid");
     write(json!([private]));
