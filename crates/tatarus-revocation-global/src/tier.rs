@@ -4,19 +4,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::fs;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{KeyId, SpiffeId, Subject, Txn, UnixMillis};
-use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields};
+use tatarus_core::{KeyId, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis};
+use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields, sha256};
 use tatarus_revocation::{Freshness, Operation};
 use thiserror::Error;
 
 use crate::partition::PartitionModeController;
+
+mod storage;
 
 /// Minimum number of distinct regions required for the global revocation tier (`DEP-206`).
 pub const MIN_GLOBAL_REGIONS: usize = 3;
@@ -187,9 +187,12 @@ pub enum GlobalTierError {
     /// [`ClusterRevocationNode::reconcile_with_global`] (`CCA-052`).
     #[error("cluster revocation outbox is full")]
     OutboxFull,
-    /// The durable outbox file could not be read back into the queue.
-    #[error("durable revocation outbox is unreadable")]
+    /// The queue and its signed history prefix could not be recovered or committed.
+    #[error("durable revocation checkpoint unavailable")]
     OutboxUnreadable,
+    /// A previously observed signed history is shorter or differs at the same sequence.
+    #[error("global revocation history does not extend the observed prefix")]
+    HistoryMismatch,
 }
 
 /// Operational health of a global-tier region (`DEP-074`, `DEP-207`).
@@ -221,6 +224,9 @@ pub enum KillPropagationStatus {
     /// enforced locally and held apart, and `reconcile_with_global` pushes it
     /// after the outbox. The operator is told the outbox is saturated.
     LocalOnlyOutboxFull,
+    /// Local denial is in force but the durable checkpoint failed. A global
+    /// write may have committed. Isolate this node and reconcile before retry.
+    StorageFailure,
 }
 
 /// Receipt returned to an operator when issuing a kill in a cluster (`DEP-233`, `DEP-234`).
@@ -248,7 +254,10 @@ struct RegionReplica {
 pub struct GlobalRevocationTier {
     regions: BTreeMap<String, RegionReplica>,
     trusted_key: PublicKey,
-    next_sequence: u64,
+    // Prefix digests index committed records only. They never substitute
+    // for the quorum and signature checks of an authoritative read.
+    head_sequence: u64,
+    prefixes: BTreeMap<u64, Sha256Digest>,
 }
 
 impl GlobalRevocationTier {
@@ -283,7 +292,8 @@ impl GlobalRevocationTier {
         Ok(Self {
             regions,
             trusted_key,
-            next_sequence: 1,
+            head_sequence: 0,
+            prefixes: BTreeMap::new(),
         })
     }
 
@@ -346,7 +356,10 @@ impl GlobalRevocationTier {
         if healthy < self.quorum_size() {
             return Err(GlobalTierError::QuorumUnavailable);
         }
-        let seq = self.next_sequence;
+        let seq = self
+            .head_sequence()
+            .checked_add(1)
+            .ok_or(GlobalTierError::HistoryMismatch)?;
         let entry = SignedGlobalRevocation::sign(signer, seq, origin_cluster, target, issued_at)?;
         entry.verify(&self.trusted_key)?;
 
@@ -357,7 +370,19 @@ impl GlobalRevocationTier {
                 committed = committed.saturating_add(1);
             }
         }
-        self.next_sequence = self.next_sequence.saturating_add(1);
+        let prior = self
+            .prefixes
+            .last_key_value()
+            .map_or(&[][..], |(_, hash)| hash.as_bytes().as_slice());
+        let prefix = sha256(&frame_fields(&[
+            b"tatarus.revocation.global.prefix.v1",
+            prior,
+            self.trusted_key.as_bytes(),
+            &SignedGlobalRevocation::transcript(seq, origin_cluster, &entry.target, issued_at),
+            &entry.signature,
+        ]));
+        self.prefixes.insert(seq, prefix);
+        self.head_sequence = seq;
         Ok((entry, committed))
     }
 
@@ -366,7 +391,32 @@ impl GlobalRevocationTier {
     /// reached quorum.
     #[must_use]
     pub const fn head_sequence(&self) -> u64 {
-        self.next_sequence.saturating_sub(1)
+        self.head_sequence
+    }
+
+    pub(crate) fn prefix(&self, sequence: u64) -> Option<Sha256Digest> {
+        self.prefixes.get(&sequence).copied()
+    }
+
+    // A healthy read quorum intersects the committing quorum. The
+    // monitor needs one particular signed record, not a full replay of
+    // the 30-day history for every observation. Never refresh a node from
+    // this lookup. Only authoritative_read checks completeness.
+    pub(crate) fn drill_entry(&self, sequence: u64) -> Option<&SignedGlobalRevocation> {
+        if self.healthy_region_count() < self.quorum_size() {
+            return None;
+        }
+        let entry = self
+            .regions
+            .values()
+            .filter(|region| region.health == RegionHealth::Healthy)
+            .find_map(|region| region.entries.get(&sequence))?;
+        entry.verify(&self.trusted_key).ok()?;
+        (entry.sequence == sequence).then_some(entry)
+    }
+
+    pub(crate) fn authority_id(&self) -> KeyId {
+        self.trusted_key.key_id()
     }
 
     /// Reads the authoritative union of verified entries from all healthy regions
@@ -512,7 +562,11 @@ pub struct ClusterRevocationNode {
     cluster_id: String,
     connected_to_global: bool,
     local_revocations: BTreeSet<RevocationTarget>,
+    /// Denials seen only on conflicting histories. Retain the first signed
+    /// issue time for storage, never as an application time or delivery request.
+    conflict_denials: BTreeMap<RevocationTarget, UnixMillis>,
     applied_sequences: BTreeMap<u64, UnixMillis>,
+    prefix: Option<(u64, Sha256Digest)>,
     pending_outbox: VecDeque<(RevocationTarget, UnixMillis)>,
     /// Kills issued while the outbox was full, held for reconcile (`CCA-052`).
     /// Not bounded, by design: a kill is never dropped. Kills are issued by
@@ -523,9 +577,8 @@ pub struct ClusterRevocationNode {
     last_global_sync_monotonic: Option<Duration>,
     monotonic: MonotonicClock,
     global_head: u64,
-    /// When set, the outbox and overflow are rewritten here before a queued
-    /// kill is reported, and reloaded by [`Self::with_durable_outbox`].
-    outbox_path: Option<PathBuf>,
+    storage: Option<storage::Checkpoint>,
+    storage_failed: bool,
 }
 
 /// A monotonic clock a [`ClusterRevocationNode`] reads at each full sync and
@@ -604,42 +657,53 @@ impl ClusterRevocationNode {
             cluster_id: cluster_id.into(),
             connected_to_global: true,
             local_revocations: BTreeSet::new(),
+            conflict_denials: BTreeMap::new(),
             applied_sequences: BTreeMap::new(),
+            prefix: None,
             pending_outbox: VecDeque::new(),
             overflow: BTreeMap::new(),
             last_global_sync: None,
             last_global_sync_monotonic: None,
             monotonic: MonotonicClock::system(),
             global_head: 0,
-            outbox_path: None,
+            storage: None,
+            storage_failed: false,
         }
     }
 
-    /// Loads a durable outbox from `path` and rewrites it after every queue change.
-    ///
-    /// Without this, the outbox lives in the process and a restart drops kills
-    /// that had not reached the global tier (`TG-AUD-024`).
+    /// Attaches single-writer storage before the first read or write.
+    /// Restores queued and conflict-only denials and the signed history
+    /// prefix, never freshness.
+    /// Reserve the path, its `.next` staging file and `.checkpoint` guard
+    /// (including guard sidecars) in a private persistent directory.
+    /// Without this, restart loses the queue and the history witness.
     ///
     /// # Errors
-    /// Returns [`GlobalTierError::OutboxUnreadable`] when `path` exists and is
-    /// not a queue this node wrote.
+    /// Returns [`GlobalTierError::OutboxUnreadable`] on late attachment,
+    /// unsafe or unavailable storage, or a mismatched checkpoint.
     pub fn with_durable_outbox(
         mut self,
         path: impl Into<PathBuf>,
     ) -> Result<Self, GlobalTierError> {
-        let path = path.into();
-        if path.exists() {
-            self.load_outbox(&path)?;
+        if self.storage.is_some()
+            || self.prefix.is_some()
+            || !self.local_revocations.is_empty()
+            || self.last_global_sync.is_some()
+        {
+            return Err(GlobalTierError::OutboxUnreadable);
         }
-        self.outbox_path = Some(path);
+        let (storage, text) = storage::Checkpoint::open(path.into(), &self.cluster_id)
+            .map_err(|_| GlobalTierError::OutboxUnreadable)?;
+        self.load_outbox(&text)?;
+        self.storage = Some(storage);
         self.persist_outbox()?;
         Ok(self)
     }
 
-    /// Whether a kill is still waiting to reach the global tier.
+    /// Whether a kill is awaiting delivery or the checkpoint needs repair.
     #[must_use]
     pub fn outbox_needs_alert(&self) -> bool {
-        !self.pending_outbox.is_empty() || !self.overflow.is_empty()
+        self.storage_failed || !self.pending_outbox.is_empty() || !self.overflow.is_empty()
     }
 
     /// Replaces the monotonic clock the node ages its last full sync by.
@@ -694,54 +758,43 @@ impl ClusterRevocationNode {
         }
         if self.pending_outbox.len() < MAX_PENDING_OUTBOX {
             self.pending_outbox.push_back((target, issued_at));
-            let _saved = self.persist_outbox().is_ok();
             return KillPropagationStatus::LocalOnlyNotYetGlobal;
         }
         self.overflow.insert(target, issued_at);
-        let _saved = self.persist_outbox().is_ok();
         KillPropagationStatus::LocalOnlyOutboxFull
     }
 
-    fn persist_outbox(&self) -> Result<(), GlobalTierError> {
-        let Some(path) = &self.outbox_path else {
-            return Ok(());
-        };
-        let mut body = String::new();
-        for (target, issued_at) in &self.pending_outbox {
-            body.push_str(&outbox_line("pending", target, *issued_at));
-        }
-        for (target, issued_at) in &self.overflow {
-            body.push_str(&outbox_line("overflow", target, *issued_at));
-        }
-        let tmp = path.with_extension("tmp");
-        let mut file = fs::File::create(&tmp).map_err(|_| GlobalTierError::OutboxUnreadable)?;
-        file.write_all(body.as_bytes())
-            .map_err(|_| GlobalTierError::OutboxUnreadable)?;
-        file.sync_all()
-            .map_err(|_| GlobalTierError::OutboxUnreadable)?;
-        fs::rename(&tmp, path).map_err(|_| GlobalTierError::OutboxUnreadable)?;
-        Ok(())
+    // A repeated sequence alone does not identify the revocation. A
+    // node may have committed locally since its last full read, so its
+    // witness must advance on the write and outbox paths as well.
+    pub(crate) fn matches_history(&self, tier: &GlobalRevocationTier) -> bool {
+        !self.storage_failed
+            && self
+                .prefix
+                .is_none_or(|(seq, digest)| tier.prefixes.get(&seq) == Some(&digest))
     }
 
-    fn load_outbox(&mut self, path: &Path) -> Result<(), GlobalTierError> {
-        let text = fs::read_to_string(path).map_err(|_| GlobalTierError::OutboxUnreadable)?;
-        self.pending_outbox.clear();
-        self.overflow.clear();
-        for line in text.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let (bucket, target, issued_at) =
-                parse_outbox_line(line).ok_or(GlobalTierError::OutboxUnreadable)?;
-            match bucket {
-                "pending" => self.pending_outbox.push_back((target, issued_at)),
-                "overflow" => {
-                    self.overflow.insert(target, issued_at);
-                }
-                _ => return Err(GlobalTierError::OutboxUnreadable),
+    fn check_history(&mut self, tier: &GlobalRevocationTier) -> Result<(), GlobalTierError> {
+        if self.storage_failed {
+            return Err(GlobalTierError::OutboxUnreadable);
+        }
+        if self.matches_history(tier) {
+            return Ok(());
+        }
+        self.last_global_sync = None;
+        self.last_global_sync_monotonic = None;
+        Err(GlobalTierError::HistoryMismatch)
+    }
+
+    fn remember(&mut self, tier: &GlobalRevocationTier, sequence: u64, now: UnixMillis) {
+        self.applied_sequences.entry(sequence).or_insert(now);
+        if self.prefix.is_none_or(|(seen, _)| sequence > seen) {
+            // Only private commit and verified read paths call this
+            // method. Do not discard a prior witness on an absent index.
+            if let Some(digest) = tier.prefix(sequence) {
+                self.prefix = Some((sequence, digest));
             }
         }
-        Ok(())
     }
 
     fn dispatch_kill(
@@ -753,11 +806,13 @@ impl ClusterRevocationNode {
     ) -> KillDispatchReceipt {
         // Always enforce locally immediately.
         self.local_revocations.insert(target.clone());
+        // This explicit request will either commit or enter the outbox.
+        self.conflict_denials.remove(&target);
 
-        let status = if self.connected_to_global {
+        let status = if self.connected_to_global && self.check_history(tier).is_ok() {
             match tier.commit_global_kill(signer, &self.cluster_id, target.clone(), issued_at) {
                 Ok((entry, committed_regions)) => {
-                    self.applied_sequences.insert(entry.sequence, issued_at);
+                    self.remember(tier, entry.sequence, issued_at);
                     KillPropagationStatus::GlobalCommitted {
                         sequence: entry.sequence,
                         committed_regions,
@@ -773,7 +828,11 @@ impl ClusterRevocationNode {
             target,
             origin_cluster: self.cluster_id.clone(),
             issued_at,
-            status,
+            status: if self.persist_outbox().is_ok() {
+                status
+            } else {
+                KillPropagationStatus::StorageFailure
+            },
         }
     }
 
@@ -787,7 +846,8 @@ impl ClusterRevocationNode {
     ///
     /// # Errors
     /// Returns [`GlobalTierError::OutboxFull`] when global propagation fails and `pending_outbox`
-    /// is at [`MAX_PENDING_OUTBOX`].
+    /// is at [`MAX_PENDING_OUTBOX`]. A failed checkpoint returns
+    /// [`GlobalTierError::OutboxUnreadable`] even if the global write committed.
     pub fn try_issue_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -797,6 +857,7 @@ impl ClusterRevocationNode {
     ) -> Result<KillDispatchReceipt, GlobalTierError> {
         let receipt = self.dispatch_kill(tier, signer, target, issued_at);
         match receipt.status {
+            KillPropagationStatus::StorageFailure => Err(GlobalTierError::OutboxUnreadable),
             KillPropagationStatus::LocalOnlyOutboxFull => Err(GlobalTierError::OutboxFull),
             KillPropagationStatus::GlobalCommitted { .. }
             | KillPropagationStatus::LocalOnlyNotYetGlobal => Ok(receipt),
@@ -811,6 +872,8 @@ impl ClusterRevocationNode {
     /// [`KillPropagationStatus::LocalOnlyOutboxFull`], never the status of a
     /// queued kill, and the kill is still pushed by
     /// [`Self::reconcile_with_global`] (`CCA-052`).
+    /// A failed checkpoint supersedes these statuses with
+    /// [`KillPropagationStatus::StorageFailure`].
     pub fn issue_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -827,7 +890,7 @@ impl ClusterRevocationNode {
     ///
     /// # Errors
     /// Returns [`GlobalTierError`] if disconnected or if global commit fails (leaving unpushed
-    /// entries in the outbox).
+    /// entries in the outbox), or if a checkpoint fails after a commit.
     pub fn reconcile_with_global(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -837,28 +900,57 @@ impl ClusterRevocationNode {
         if !self.connected_to_global {
             return Err(GlobalTierError::QuorumUnavailable);
         }
-        let mut pushed = 0_usize;
-        while let Some((target, issued_at)) = self.pending_outbox.front().cloned() {
-            let (entry, _) =
-                tier.commit_global_kill(signer, &self.cluster_id, target, issued_at)?;
-            self.applied_sequences.insert(entry.sequence, now);
-            let _ = self.pending_outbox.pop_front();
-            pushed = pushed.saturating_add(1);
-        }
-        while let Some((target, issued_at)) = self
-            .overflow
-            .first_key_value()
-            .map(|(target, issued_at)| (target.clone(), *issued_at))
-        {
-            let (entry, _) =
-                tier.commit_global_kill(signer, &self.cluster_id, target.clone(), issued_at)?;
-            self.applied_sequences.insert(entry.sequence, now);
-            let _ = self.overflow.remove(&target);
-            pushed = pushed.saturating_add(1);
-        }
+        self.check_history(tier)?;
+        let delivered = self.drain_outbox(tier, signer, now);
+        // Save the successful part even if the signer failed halfway. After
+        // a crash, retry against the signed quorum log before appending.
+        self.persist_outbox()?;
+        let pushed = delivered?;
         let synced = self.sync_from_global(tier, now)?;
-        let _saved = self.persist_outbox().is_ok();
         Ok(pushed.saturating_add(synced))
+    }
+
+    fn drain_outbox(
+        &mut self,
+        tier: &mut GlobalRevocationTier,
+        signer: &dyn Signer,
+        now: UnixMillis,
+    ) -> Result<usize, GlobalTierError> {
+        if !self.outbox_needs_alert() {
+            return Ok(0);
+        }
+        let mut delivered = BTreeMap::new();
+        if self.storage.is_some() {
+            let read = tier.authoritative_read()?;
+            if !read.is_complete() {
+                return Err(GlobalTierError::QuorumUnavailable);
+            }
+            for entry in read.entries {
+                if entry.origin_cluster == self.cluster_id {
+                    delivered.insert((entry.target, entry.issued_at), entry.sequence);
+                }
+            }
+        }
+        let mut pushed = 0_usize;
+        while let Some((target, issued_at)) = self.pending_outbox.front().cloned().or_else(|| {
+            self.overflow
+                .first_key_value()
+                .map(|(target, issued_at)| (target.clone(), *issued_at))
+        }) {
+            let sequence = if let Some(sequence) = delivered.get(&(target.clone(), issued_at)) {
+                *sequence
+            } else {
+                let (entry, _) =
+                    tier.commit_global_kill(signer, &self.cluster_id, target.clone(), issued_at)?;
+                pushed = pushed.saturating_add(1);
+                entry.sequence
+            };
+            self.remember(tier, sequence, now);
+            if self.pending_outbox.pop_front().is_none() {
+                let _ = self.overflow.remove(&target);
+            }
+        }
+        Ok(pushed)
     }
 
     /// Synchronizes all authoritative global revocations into this cluster (`DEP-268`, `RMP-065`),
@@ -874,6 +966,10 @@ impl ClusterRevocationNode {
     /// corrected clock ends that, as it does after a clock stepped back.
     ///
     /// # Errors
+    /// Returns [`GlobalTierError::HistoryMismatch`] on rollback or a conflicting
+    /// signed prefix. Storage failure returns [`GlobalTierError::OutboxUnreadable`].
+    /// The node needs the original prefix after a mismatch. A storage
+    /// failure requires recovery and a new node before a full sync.
     /// Returns [`GlobalTierError::QuorumUnavailable`] if this cluster is partitioned
     /// or the global tier has no healthy regions.
     pub fn sync_from_global(
@@ -886,19 +982,32 @@ impl ClusterRevocationNode {
         }
         // Read before the tier answers, so the age counts the read itself.
         let contact = self.monotonic.now();
+        let history = self.check_history(tier);
         let read = tier.authoritative_read()?;
+        if let Err(reason) = history {
+            // Keep both sets of denials. Never credit a conflicting
+            // history with freshness, applied times or outbox delivery.
+            for entry in read.entries {
+                if self.local_revocations.insert(entry.target.clone()) {
+                    self.conflict_denials.insert(entry.target, entry.issued_at);
+                }
+            }
+            self.persist_outbox()?;
+            return Err(reason);
+        }
         let complete = read.is_complete();
         let mut newly_applied = 0_usize;
         for entry in read.entries {
             self.global_head = self.global_head.max(entry.sequence);
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                self.applied_sequences.entry(entry.sequence)
-            {
-                slot.insert(now);
+            if !self.applied_sequences.contains_key(&entry.sequence) {
+                self.remember(tier, entry.sequence, now);
+                // The accepted signed prefix now covers this denial.
+                self.conflict_denials.remove(&entry.target);
                 self.local_revocations.insert(entry.target);
                 newly_applied = newly_applied.saturating_add(1);
             }
         }
+        self.persist_outbox()?;
         // Every entry read is applied: an extra revocation never widens access.
         // But only a read that is the whole list makes the cluster current
         // (`F109-3`), and only such a full sync counts as contact with the

@@ -12,13 +12,45 @@ pub struct EgressRule {
     domain: String,
     /// The allowed port, or `None` for any port.
     port: Option<u16>,
+    /// Whether the destination is known to resolve to an internal address
+    /// (loopback, private or link-local). Without this mark the proxy
+    /// refuses to connect to such an address even when the name is allowed,
+    /// so a name whose records an attacker controls cannot point the
+    /// sidecar at the pod network. Absent in a serialised rule means
+    /// `false`.
+    #[serde(default)]
+    internal: bool,
 }
 
 impl EgressRule {
     /// Creates a new egress rule.
     #[must_use]
     pub fn new(domain: String, port: Option<u16>) -> Self {
-        Self { domain, port }
+        Self {
+            domain,
+            port,
+            internal: false,
+        }
+    }
+
+    /// Marks the destination as one that is expected to resolve to an
+    /// internal address. See [`EgressRule::internal`].
+    #[must_use]
+    pub fn with_internal(mut self, internal: bool) -> Self {
+        self.internal = internal;
+        self
+    }
+
+    /// Whether the proxy may connect to a non-public address for this rule.
+    #[must_use]
+    pub fn internal(&self) -> bool {
+        self.internal
+    }
+
+    /// The first rule in `rules` that matches the destination, if any.
+    #[must_use]
+    pub fn find<'a>(rules: &'a [Self], target_domain: &str, target_port: u16) -> Option<&'a Self> {
+        rules.iter().find(|r| r.matches(target_domain, target_port))
     }
 
     /// The allowed domain.

@@ -9,6 +9,7 @@ use tatarus_core::{Namespace, ScopeName, SpiffeId, TrustTier, UnixMillis};
 
 use crate::{EvidenceError, SigningPin, verify_envelope};
 
+pub mod mesh;
 mod postgres;
 pub mod webhook;
 pub use postgres::{

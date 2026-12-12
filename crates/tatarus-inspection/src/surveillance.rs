@@ -119,7 +119,20 @@ impl WatchList {
         copy_id: Sha256Digest,
         copied_text: &str,
     ) -> Result<Vec<SurveillanceAlert>, SurveillanceError> {
-        let observed_at = clock.now();
+        self.match_copy_at(clock.now(), copy_id, copied_text)
+    }
+
+    /// Use the same trusted instant for copy authorization, list freshness
+    /// and the event's retention period. Never take it from the message.
+    ///
+    /// # Errors
+    /// Refuses a stale or future watch-list snapshot or an oversized copy.
+    pub fn match_copy_at(
+        &self,
+        observed_at: UnixMillis,
+        copy_id: Sha256Digest,
+        copied_text: &str,
+    ) -> Result<Vec<SurveillanceAlert>, SurveillanceError> {
         self.freshness.check_at(observed_at)?;
         if copied_text.len() > MAX_NORMALIZE_BYTES {
             return Err(SurveillanceError::CopyTooLarge);

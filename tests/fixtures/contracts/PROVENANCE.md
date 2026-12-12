@@ -14,7 +14,7 @@ The original captures contain timestamps and synthetic paths. A fresh capture wi
 
 Verified CI installs the ShadowScan capture commit with its hash-locked build and runtime dependencies. Its replay runs the local file connector on disposable copies of these inputs. It requires exit 0 for the clean tree, exit 1 and the captured diagnostic for malformed inventory, exit 2 for the complete unmatched finding, and exit 3 for the incomplete triage result. It regenerates the card and ingests it in a second scan that must match the same finding to `mcp-json`.
 
-The checker validates scan intervals, the form of the per-run collection fingerprint, and the path-derived v2 finding IDs. It compares the remaining report fields and the generated card against the captures after translating the temporary fixture paths. The exact bytes of the committed samples are also checked against `SHA256SUMS`. The public `v0.1.4` tag resolves to `94fda063307c2c0c402a0610f378544b6189f809`. Reproduce the capture with the commit in the table. [Live replay](../../replay_shadowscan.py)
+The checker validates scan intervals, the form of the per-run collection fingerprint, and the path-derived v2 finding IDs. It replays in the capture directory, `/tmp/tatarus-shadowscan`, because ShadowScan derives the reason for an incomplete scan from warning text that names the absolute scan root. It compares the remaining report fields and the generated card against the captures. The exact bytes of the committed samples are also checked against `SHA256SUMS`. The public `v0.1.4` tag resolves to `94fda063307c2c0c402a0610f378544b6189f809`. Reproduce the capture with the commit in the table. [Live replay](../../replay_shadowscan.py)
 
 ## Coverage check
 

@@ -1,0 +1,41 @@
+[package]
+name = "tatarus-inspectd"
+description = "The inspection service of Nexus TatarusGate: the fast-path content classifier and the deep-path auditor endpoints that the clients in tatarus-inference call, served over mutual TLS with deterministic scanners, bounded per-tenant admission and a pinned upstream auditor model, failing closed on every refusal, timeout and outage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tatarus-inspectd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-inference = { path = "../tatarus-inference", version = "0.1.0" }
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
+tatarus-net.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

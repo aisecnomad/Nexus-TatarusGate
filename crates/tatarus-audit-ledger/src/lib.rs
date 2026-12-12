@@ -43,8 +43,10 @@
 //! - **Atomic fail-closed state transitions.** Rejected receipts, equivocated checkpoints, and
 //!   tampered spool recoveries leave the ledger's stored chain and gap state untouched.
 
+pub mod archive;
 pub mod chain;
 pub mod coverage;
+pub mod drill;
 pub mod enrolment;
 pub mod integrity;
 pub mod merkle;

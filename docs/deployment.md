@@ -239,7 +239,7 @@ Where **lambda** is the call rate:
 
 ## Runbooks
 
-Each runbook will be a versioned document in the repository with its trigger, owner, steps as commands, and exit check. None has been written yet. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing.
+Each runbook is a versioned document in `docs/how-to` (the index is [`runbooks.md`](how-to/runbooks.md)) with its trigger, owner, steps as commands, and exit check. None has been run on a reference deployment yet. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing.
 
 | Runbook | Trigger | Owner | Target | What Stops |
 |---------|---------|-------|--------|-----------|

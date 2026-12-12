@@ -105,7 +105,7 @@ The members that carry a security decision:
 | `receipt_wal.quorum` | Required with more than one replica, and a strict majority. With one replica it is omitted or `1`, and the receipts say that the topology is standalone. |
 | `receipt_wal.node_key`, `node_chain` | The chain must certify the key under the pinned roots, and its subject must be this process's own SPIFFE ID. Otherwise the process does not start. |
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
-| `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
+| `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection of proofs and [signed federated roots](configure-federated-roots.md#retain-replay-decisions-across-restarts) ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
 | `intent_feed` | Optional. Names the Receipt WAL replica to read dispatch intents from and the workloads allowed to write which kinds of statement, as that replica holds them. Without it, no exchange that names an operation can be served. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
@@ -247,7 +247,7 @@ reason says where to look.
 | `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. The same answer is given when the table of callers is full and the caller is not in it, which the `detail` on the log line says ([TD2](../kernel/known-limits.md#tatarus-tokend)). |
 | `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). No mint in this process carries an approval today ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
 | `proof_required` | 401 | Check for a missing, invalid or reused proof, its certificate chain and whether `replay` is `"none"`. |
-| `dependency_unavailable` | 503 | For forwarded proofs check the [nonce writer](token-proof-replay.md) and synchronous replication. |
+| `dependency_unavailable` | 503 | For federated roots or forwarded proofs check the [nonce writer](token-proof-replay.md) and synchronous replication. |
 | `unauthenticated` | 401 | A forwarded actor's chain does not verify for the identity and pod the gateway named: another certificate, an expired one, another trust domain, or a leaf sent without the intermediate that signed it ([TD17](../kernel/known-limits.md#tatarus-tokend)) |
 | `revoked` | 401 | A subject, tree, workload, pod, backend or tool is on the revocation list |
 | `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. An intent that names an approval is refused here too, because the service binds no approval at the mint and this process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
@@ -263,9 +263,9 @@ reason says where to look.
   ID of the process's own trust domain and a pod UID. Restrict the port with a
   network policy as well: the allowlist decides who is served, and the policy
   decides who can open a connection.
-- Treat every restart as a reset of the cumulative limits and of every live
-  tree ([TD1](../kernel/known-limits.md#tatarus-tokend)). Alert on the
-  `token service listening` line.
+- A restart loses live trees and their local budgets. Signed cumulative
+  limits require [shared reservations](#cumulative-limits). Alert on
+  `token service listening` and verify the original writer before resuming.
 - The allowances limit one workload, so that a compromised or faulty caller
   cannot take the service from the others or open trees without end. They are
   kept in memory, per pod and by this process alone, and a gateway's is shared
@@ -278,6 +278,66 @@ reason says where to look.
   makes it refuse every mint until it is restarted ([TD10](../kernel/known-limits.md#tatarus-tokend)).
 - The catalog version only moves forward. To roll back, sign the earlier
   content as a new, higher version.
+
+## Cumulative limits
+
+A signed backend with any `cumulative_limits` requires `replay.postgres`.
+Both configuration checks reject other modes. The listener opens only
+after the writer verifies the additional function and its privileges.
+An embedded endpoint without a writer also refuses limited exchanges.
+
+1. Stop limited routes and drain outstanding calls. Preserve the history
+   when migrating. For a legacy memory-only installation, wait out the
+   longest applicable spending window after the last possible spend.
+   Carry forward outstanding operation identities or let their intents
+   expire before enabling a new writer.
+2. Use one fenced home database per tenant across all callers and clusters.
+   Use the [proof writer setup](token-proof-replay.md) and install
+   [cumulative.sql](../../crates/tatarus-exchange-proof/sql/cumulative.sql)
+   after `replay.sql` as the migration owner. Keep the signed policy uniform.
+   Give the restricted writer just this additional grant.
+
+   ```sql
+   GRANT EXECUTE ON FUNCTION tatarus_proof.reserve_mint(
+       bytea,bytea,bytea,bytea,numeric,numeric,bigint,bigint
+   ) TO proof_writer;
+   ```
+
+3. Verify a limited call and an over-limit refusal using distinct recorded
+   intents. Monitor policy denials, dependency and receipt failures, replica
+   lag, clock health, table growth and writer deadlines. Keep a single
+   service instance while trees, sessions and call budgets remain local.
+
+For both direct and proven forwarded exchanges, the service validates the
+intent and canonical bytes and prepares a signed token locally. It commits
+the operation and token digests with the amount and both counter keys in
+one PostgreSQL row. Each key includes the namespace, backend, tool and
+holder type. The database timestamps the charge after acquiring both
+transaction locks. It checks the user and agent windows separately.
+A charge at the exact ceiling fits. Exceeding either total returns 429
+(`budget_exhausted`). A duplicate operation within budget returns 403
+(`policy_denied`). A definite database refusal releases only this mint's
+provisional local totals. Its one-use operation and tree debit stay spent.
+The service waits for synchronous commit and then a separate Receipt WAL
+acknowledgement before releasing the token. If an intent conflict arrives
+during either wait, the service withholds the token and keeps any committed
+charge.
+
+An uncertain commit or failed receipt returns 503. A committed charge
+continues to count through its window, including after a restart. The
+database retains operation identities and currently gives no early credit
+for a rejected downstream call. The local tree charge can also survive a
+database denial. Reconcile the operation with the WAL before any retry.
+Never retry an uncertain business action under a new operation ID without
+first resolving its outcome. For rollback, close limited routes and retain
+the table and WAL. An old binary cannot enforce the shared totals.
+
+To reproduce with PostgreSQL 17.12 binaries on the path, as a non-root user,
+run the following disposable primary and physical standby test.
+
+```sh
+cargo test --locked -p tatarus-tokend --lib postgres_nonce -- --ignored
+```
 
 ## Revocation recovery
 

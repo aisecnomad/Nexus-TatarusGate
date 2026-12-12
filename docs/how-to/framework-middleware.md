@@ -1,26 +1,25 @@
 # Cooperative framework middleware
 
-The Python SDK checks local function tools in these tested framework versions:
+The Python SDK supports these integrations in the tested framework versions.
 
 | Framework | Version | Native integration |
 | --- | --- | --- |
-| LangGraph | 1.3.1 | Async `ToolNode` wrapper |
-| OpenAI Agents | 0.27.0 | Copied local `FunctionTool` |
+| LangGraph | 1.3.1 | Async `ToolNode`, buffered chat node and single-key store operations |
+| OpenAI Agents | 0.27.0 | Copied local `FunctionTool`, buffered model and conversation history |
 | Pydantic AI | 2.80.0 | Wrapped async `FunctionToolset` |
 | AWS Strands | 1.69.0 | Configured native `Agent` with inspected async tools |
 | Google ADK | 2.16.0 | Non-live `LlmAgent` with inspected async JSON functions |
 | CrewAI | 1.15.51 | Configured `Crew.akickoff` with async ReAct executor nodes |
 
-Checks run before execution and before returning a tool result. The SDK
+Checks run before execution and before returning a result. The SDK
 contains no policy evaluator, token minter or receipt signing key. A separate,
 administrator-controlled Engine daemon must supply those decisions.
 
-This increment is the client and native tool adapters. A production daemon for
-the protocol below, authenticated session registration at the gateway, native
-model-call interception, native memory integration and the Vercel adapter
-are still required. The test daemon is a protocol fixture, not an
-Engine or a deployment example. These tests do not close MODE-100..104 or
-MODE-106 in full.
+Model and memory checks require the explicit adapters described below.
+Other frameworks still need those integrations. A production daemon for
+the protocol below, authenticated session registration at the gateway and
+the Vercel adapter are still required. The test daemon is a protocol fixture.
+These tests do not close MODE-100..104 or MODE-106 in full.
 
 ## Use the adapters
 
@@ -210,9 +209,10 @@ not relax revocation, freshness or policy checks on any call.
 `decision` is exactly `allow`, `deny`, `require_approval` or `outage`. `reason`
 is a lowercase identifier matching `[a-z][a-z0-9_]{0,63}`; neither tool content
 nor secret-bearing diagnostic strings belong in it. `kind` is `tool`, `model`
-or `memory`; the native adapters here use `tool`. The generic `session.invoke`
-method is available to hosts with JSON model or memory operations, but does not
-automatically intercept a framework's model or memory APIs.
+or `memory`. The buffered adapters below opt into model and memory checks
+for LangGraph and OpenAI Agents. Every other invocation still needs explicit
+integration. The generic `session.invoke` method alone cannot intercept
+framework calls.
 
 Recognised registration framework names are `langgraph`, `openai_agents`,
 `pydantic_ai` and `strands`. The daemon must explicitly admit the corresponding
@@ -224,6 +224,87 @@ apply the current taint watermark, record cooperative assurance, and maintain
 the before/after correlation. It must record an unfinished call conservatively
 when the adapter crashes or is cancelled. A completion check cannot undo an
 action which already executed.
+
+## Buffered model and memory operations
+
+Use one registered session for tools, model calls and memory operations on a
+single tree. The operator provisions each route and authenticates both the
+storage identity and the gateway-bound model. Keep administration, credentials,
+provider selection and namespace ownership outside the graph. The daemon must
+check read and write scope, enforce partition rules, and commit read taint
+before allowing output. Route names, history IDs and labels sent by the client
+are lookup hints. A cooperative check cannot substitute for storage access
+control or authorize bypassing the gateway.
+
+In LangGraph, add the following explicit steps to a `MessagesState` graph
+alongside the governed tool node. Use async `ainvoke` with no streaming
+callbacks, persistence of unchecked messages or alternate model routes.
+
+```python
+from tatarusgate_middleware.langgraph import GovernedStore, governed_model_node
+
+notes = GovernedStore(store, session, route="notes", namespace=bound_namespace)
+graph.add_node("chat", governed_model_node(model, session, route="chat"))
+# Inside the host's async graph nodes
+previous = await notes.read("note")
+await notes.write("note", {"text": approved_text})
+```
+
+The store wrapper supports single-key JSON object reads and writes. It
+disables implicit embedding and refresh-on-read. Keep the raw store out of
+the graph. The model node accepts ordinary human, system, AI and tool
+messages and only returns a checked AI message. Its private copy of the
+native `BaseChatModel` disables callbacks, caching and streaming. It invokes
+the model in a fresh async context with LangSmith tracing off, so bind
+credentials and routing directly to the model. Inherited context variables
+are unavailable there. Global LangChain debug mode prevents dispatch.
+Graph observers can still see inputs and approved state. Keep provider
+instrumentation, implicit checkpointing and streams outside this profile.
+
+For OpenAI Agents, use the named model and history wrappers together with
+`governed_function_tool`. Bind the underlying session to one owner and one
+history ID for its lifetime.
+
+```python
+from agents import Agent, Runner, RunConfig
+from tatarusgate_middleware.openai_agents import GovernedHistory, governed_model
+
+history = GovernedHistory(owner_store, session, route="notes")
+agent = Agent(name="worker", tools=[checked],
+              model=governed_model(model, session, route="chat"))
+result = await Runner.run(agent, user_input, session=history,
+                          run_config=RunConfig(tracing_disabled=True))
+```
+
+The model wrapper checks the buffered request, including local function
+schemas, and checks text and function-call outputs. It refuses provider
+history references, uninspected request overrides, hosted tools, handoffs
+and streaming. Only the Runner should invoke tools. The history wrapper
+checks reads and appends and refuses destructive operations. Both wrappers
+accept local text messages, function calls and string function results.
+A message can carry its own ID alongside its role and content. Provider
+references, hosted-tool definitions, configuration updates, reasoning,
+compaction, file and image items are refused, including on history replay.
+The daemon must still authorize each untrusted item and its contents.
+If a stored conversation contains unsupported items, stop and reconcile
+the store before resuming. The wrappers never silently drop a turn.
+OpenAI Agents 0.27.0 can append an independently approved user message
+**before** its model request. A later model refusal leaves that message in
+history.
+
+If an after decision fails or the history ID changes during a storage
+operation, withhold the result. Reconcile the operation against the backing
+store before any retry. Neither wrapper retries a call
+or rolls back an already committed write. Monitor incomplete checks, refusal
+rates and first-party gateway receipts. Disable the affected route before
+rolling back an adapter. Keep unchecked stores and raw providers inaccessible.
+
+`sdk/python/framework_tests/test_model_memory.py` and the adjacent
+`test_buffered_langgraph.py` exercise the compiled
+LangGraph and OpenAI Agents Runner, including denied reads, writes and model
+requests, blocked output, changed history bindings and provider errors. Its
+daemon returns test decisions over kernel socket pairs. Production daemon,
+gateway and storage qualification remain separate.
 
 ## Coverage limits
 
@@ -241,10 +322,11 @@ adapter's visible JSON arguments.
 OpenAI Agents accepts local `FunctionTool` instances only. Hosted tools, extra
 tool guardrails that can skip execution or replace output, and opaque output
 objects are unsupported. The copied tool preserves the native approval flag and
-disables timeout/cancellation error-as-result fallbacks. SDK tracing and other
-callbacks may observe content before an output check; configure telemetry with
-the required data-processing-domain controls. No model-stream safety or hosted
-tool coverage is claimed.
+disables timeout/cancellation error-as-result fallbacks. The buffered
+model requests disabled tracing from the delegate even when the Runner
+enables it. Keep Runner tracing disabled and restrict other callbacks and
+provider instrumentation to the approved data-processing domain. No
+model-stream safety or hosted tool coverage is claimed.
 
 Pydantic AI accepts an ordinary `FunctionToolset` containing async JSON tools.
 Synchronous tools are refused before execution so a worker thread cannot outlive

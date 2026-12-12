@@ -1,0 +1,133 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "generateName": "mcp-",
+    "namespace": "tatarus-sandbox-pilot",
+    "labels": {
+      "app.kubernetes.io/name": "tatarus-sandbox-server"
+    }
+  },
+  "spec": {
+    "os": {
+      "name": "linux"
+    },
+    "runtimeClassName": "kata",
+    "restartPolicy": "Never",
+    "enableServiceLinks": false,
+    "serviceAccountName": "tatarus-sandbox-server",
+    "automountServiceAccountToken": false,
+    "hostIPC": false,
+    "hostPID": false,
+    "hostNetwork": false,
+    "shareProcessNamespace": false,
+    "dnsPolicy": "None",
+    "dnsConfig": {
+      "nameservers": [
+        "10.0.0.2"
+      ]
+    },
+    "securityContext": {
+      "runAsNonRoot": true,
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      }
+    },
+    "volumes": [
+      {
+        "name": "identity",
+        "csi": {
+          "driver": "csi.spiffe.io",
+          "readOnly": true
+        }
+      }
+    ],
+    "containers": [
+      {
+        "name": "tool",
+        "image": "images.fixture.test/apps/worker@sha256:7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d",
+        "imagePullPolicy": "Always",
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 21001,
+          "runAsGroup": 21001,
+          "allowPrivilegeEscalation": false,
+          "readOnlyRootFilesystem": true,
+          "privileged": false,
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "resources": {
+          "requests": {
+            "cpu": "250m",
+            "memory": "128Mi"
+          },
+          "limits": {
+            "cpu": "250m",
+            "memory": "128Mi"
+          }
+        }
+      },
+      {
+        "name": "shim",
+        "image": "images.fixture.test/apps/worker@sha256:04e666aa09809daf691a99cc7bf2d57ba09bac171966a71812ffd049d7c96bb1",
+        "imagePullPolicy": "Always",
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 21002,
+          "runAsGroup": 21002,
+          "allowPrivilegeEscalation": false,
+          "readOnlyRootFilesystem": true,
+          "privileged": false,
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "resources": {
+          "requests": {
+            "cpu": "250m",
+            "memory": "128Mi"
+          },
+          "limits": {
+            "cpu": "250m",
+            "memory": "128Mi"
+          }
+        },
+        "ports": [
+          {
+            "name": "inbound",
+            "containerPort": 8443
+          }
+        ],
+        "env": [
+          {
+            "name": "SPIFFE_ENDPOINT_SOCKET",
+            "value": "unix:///run/spire/sockets/agent.sock"
+          },
+          {
+            "name": "TATARUS_EGRESS",
+            "value": "10.0.0.2:8443"
+          }
+        ],
+        "volumeMounts": [
+          {
+            "name": "identity",
+            "mountPath": "/run/spire/sockets",
+            "readOnly": true
+          }
+        ]
+      }
+    ]
+  }
+}

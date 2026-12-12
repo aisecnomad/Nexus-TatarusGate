@@ -229,3 +229,51 @@ fn derived_records_are_hidden_without_deleting_an_unrelated_team_entry() {
         Err(Error::Scope)
     ));
 }
+
+#[test]
+fn key_inventory_is_total_bounded_and_contains_only_approved_partitions() {
+    use std::collections::BTreeMap;
+
+    use tatarus_core::KeyId;
+    use tatarus_memory::erasure::CustodyPlan;
+
+    let a = target("provider-a", Selector::PersonalPartition).partition;
+    let b = target("provider-b", Selector::PersonalPartition).partition;
+    let c = target("provider-c", Selector::PersonalPartition).partition;
+    let version = BTreeSet::from([KeyId::parse("key-v1").unwrap()]);
+    let mut entries = BTreeMap::from([(a, version.clone())]);
+    assert!(matches!(
+        CustodyPlan::new(plan(), entries.clone()),
+        Err(Error::Scope)
+    ));
+    entries.insert(c.clone(), version.clone());
+    assert!(matches!(
+        CustodyPlan::new(plan(), entries.clone()),
+        Err(Error::Scope)
+    ));
+    entries.remove(&c);
+    entries.insert(b.clone(), BTreeSet::new());
+    assert!(matches!(
+        CustodyPlan::new(plan(), entries.clone()),
+        Err(Error::Scope)
+    ));
+    entries.insert(
+        b.clone(),
+        (0..65)
+            .map(|n| KeyId::parse(&format!("version-{n}")).unwrap())
+            .collect(),
+    );
+    assert!(matches!(
+        CustodyPlan::new(plan(), entries.clone()),
+        Err(Error::Scope)
+    ));
+    entries.insert(b, version);
+    // Every target has a valid inventory. Only the extra partition is wrong.
+    let mut surplus = entries.clone();
+    surplus.insert(c, BTreeSet::from([KeyId::parse("other-key").unwrap()]));
+    assert!(matches!(
+        CustodyPlan::new(plan(), surplus),
+        Err(Error::Scope)
+    ));
+    assert!(CustodyPlan::new(plan(), entries).is_ok());
+}

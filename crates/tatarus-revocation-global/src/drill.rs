@@ -144,7 +144,9 @@ impl CrossClusterKillDrill {
         }
     }
 
-    /// Records a drill sample and evicts entries older than 30 days (`OPS-086`).
+    /// Records a caller-supplied maximum and evicts entries older than 30 days.
+    /// For evidence covering every drill and destination use [`crate::ClusterDrills`].
+    /// An aggregate cannot establish which clusters contributed.
     ///
     /// # Errors
     /// Returns [`KillDrillError::FutureSample`] if the sample was issued after
@@ -230,7 +232,7 @@ impl CrossClusterKillDrill {
     }
 }
 
-fn percentile(sorted: &[u64], pct: usize) -> u64 {
+pub(crate) fn percentile(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }

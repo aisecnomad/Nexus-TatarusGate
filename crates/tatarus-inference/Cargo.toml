@@ -1,0 +1,36 @@
+[package]
+name = "tatarus-inference"
+description = "Inference clients of Nexus TatarusGate: the fast-path content classifier and the deep-path auditor, each a client of a deployment-provided model endpoint over pinned TLS, holding tatarus-inspection's contracts and failing closed on every error, timeout and outage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

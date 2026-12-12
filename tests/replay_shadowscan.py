@@ -8,12 +8,15 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "contracts"
+# The captures were made in this directory and the replay runs in it again. ShadowScan
+# derives an incomplete scan's reason from warning text that names the absolute scan
+# root, so a random temporary name such as tatarus-shadow-replay-wbnzk401 turns the
+# triage case's "subset-scan" into "access-denied".
 CAPTURE_ROOT = Path("/tmp/tatarus-shadowscan")
 SOURCE_COMMIT = "cecf6775edf99b39a03ad60da7eb59be4fe35889"
 
@@ -114,6 +117,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.source_commit != SOURCE_COMMIT or version("NexusShadowScan") != "0.1.4":
         parser.error("install ShadowScan at the captured source revision and version")
-    with tempfile.TemporaryDirectory(prefix="tatarus-shadow-replay-") as directory:
-        replay(Path(directory))
+    try:
+        CAPTURE_ROOT.mkdir(mode=0o700)
+    except FileExistsError:
+        parser.error(f"{CAPTURE_ROOT} exists; remove it, or wait for the replay that is using it")
+    try:
+        replay(CAPTURE_ROOT)
+    finally:
+        shutil.rmtree(CAPTURE_ROOT)
     print("ShadowScan replay passed exits 0, 1, 2 and 3, card generation and inventory matching.")

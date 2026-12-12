@@ -1,3 +1,5 @@
+pub(super) mod custody;
+
 use std::time::Duration;
 
 use tatarus_core::{BackendName, Sha256Digest};
@@ -12,7 +14,7 @@ use crate::{EntryKey, Unavailable};
 const DEADLINE: Duration = Duration::from_millis(250);
 
 /// Durable erasure journal and provider for one configured native memory store.
-/// A separate legal-hold role uses `tatarus_memory.set_legal_hold`, which takes
+/// Individually enrolled compliance reviewers use `tatarus_memory.set_legal_hold`, which takes
 /// the same subject lock as provider deletion and journal completion.
 pub struct PostgresErasure {
     db: Mutex<Client>,
@@ -42,7 +44,12 @@ impl PostgresErasure {
             AND NOT has_schema_privilege(current_user, 'tatarus_memory', 'CREATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE')
-            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,boolean)', 'EXECUTE')
+            AND to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NULL
+            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,uuid,boolean)', 'EXECUTE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'UPDATE,DELETE,TRUNCATE')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";
@@ -88,7 +95,8 @@ impl Journal for PostgresErasure {
         digest: Sha256Digest,
     ) -> Result<Preparation, Unavailable> {
         let work = async {
-            if !plan.targets().contains(target) {
+            if !plan.targets().contains(target) || plan.digest().map_err(|_| Unavailable)? != digest
+            {
                 return Err(Unavailable);
             }
             let mut db = self.db.lock().await;
@@ -103,6 +111,9 @@ impl Journal for PostgresErasure {
 
     async fn complete(&self, plan: &Plan, digest: Sha256Digest) -> Result<(), Unavailable> {
         let work = async {
+            if plan.digest().map_err(|_| Unavailable)? != digest {
+                return Err(Unavailable);
+            }
             let mut db = self.db.lock().await;
             let tx = db.transaction().await.map_err(|_| Unavailable)?;
             subject_lock(&tx, plan).await?;
@@ -141,13 +152,7 @@ impl Provider for PostgresErasure {
             subject_lock(&tx, attempt.plan()).await?;
             match status(&tx, attempt.plan(), attempt.digest()).await? {
                 Some(Preparation::Ready) => {
-                    let selection = Selection::new(attempt.target())?;
-                    tx.execute("UPDATE tatarus_memory.entry SET ciphertext = NULL
-                        WHERE ciphertext IS NOT NULL AND (
-                            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
-                            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[]))))",
-                        &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
-                        .await.map_err(|_| Unavailable)?;
+                    delete_records(&tx, &Selection::new(attempt.target())?).await?;
                 }
                 Some(Preparation::Complete) => {}
                 Some(Preparation::LegalHold) | None => return Err(Unavailable),
@@ -309,4 +314,14 @@ impl Selection {
             addresses,
         })
     }
+}
+
+async fn delete_records(tx: &Transaction<'_>, selection: &Selection) -> Result<(), Unavailable> {
+    tx.execute("UPDATE tatarus_memory.entry SET ciphertext = NULL
+                        WHERE ciphertext IS NOT NULL AND (
+                            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
+                            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[]))))",
+                        &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
+                        .await.map_err(|_| Unavailable)?;
+    Ok(())
 }

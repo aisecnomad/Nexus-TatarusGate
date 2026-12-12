@@ -124,6 +124,20 @@ pub trait OfflineAuthority {
     fn authorize_and_record(&self, context: &OfflineContext<'_>, request: &ToolRequest) -> bool;
 }
 
+pub(crate) fn managed_session(context: &OfflineContext<'_>) -> Result<(), HookDenyReason> {
+    let session = context.session;
+    if verify_peer(&context.peer, session.config().allowed_uids()).is_err() {
+        return Err(HookDenyReason::PeerNotVerified);
+    }
+    if !session.is_active()
+        || context.now < session.created_at()
+        || session.skill_digest().is_none()
+    {
+        return Err(HookDenyReason::NoTransaction);
+    }
+    Ok(())
+}
+
 /// Check daemon-owned prerequisites before asking the signed offline
 /// authority to commit an exact operation. The caller records early denials.
 #[must_use]
@@ -132,15 +146,8 @@ pub fn resolve_managed_offline(
     request: &ToolRequest,
     authority: &impl OfflineAuthority,
 ) -> HookVerdict {
-    let session = context.session;
-    if verify_peer(&context.peer, session.config().allowed_uids()).is_err() {
-        return HookVerdict::Deny(HookDenyReason::PeerNotVerified);
-    }
-    if !session.is_active()
-        || context.now < session.created_at()
-        || session.skill_digest().is_none()
-    {
-        return HookVerdict::Deny(HookDenyReason::NoTransaction);
+    if let Err(reason) = managed_session(context) {
+        return HookVerdict::Deny(reason);
     }
     if request.is_networked || !context.bundle.offline_window(context.now) {
         return resolve_offline(request);

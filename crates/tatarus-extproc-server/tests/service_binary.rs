@@ -523,6 +523,23 @@ fn the_binary_refuses_an_audit_key_certified_for_another_workload() {
 }
 
 #[test]
+fn inventory_has_a_nonzero_budget_inside_the_message_timeout() {
+    let files = Files::new();
+    for (wait, diagnostic) in [
+        ("0", "--inventory-deadline-ms must be above zero"),
+        // 650 + 1000 (intent) + 250 (exchange) + 100 (grace) = 2000.
+        ("650", "--message-timeout-ms must be longer"),
+    ] {
+        let mut command = files.serve(NOWHERE);
+        command.args(["--inventory-deadline-ms", wait]);
+        let (succeeded, said) = Running::start(command).exit();
+        assert!(!succeeded, "{said}");
+        assert!(said.contains(diagnostic), "{said}");
+        assert!(!said.contains("serving on"), "{said}");
+    }
+}
+
+#[test]
 fn the_binary_refuses_a_message_timeout_that_leaves_no_room_for_the_exchange() {
     let files = Files::new();
     // The intent may take 1000 ms and the exchange 1000 ms more, with the

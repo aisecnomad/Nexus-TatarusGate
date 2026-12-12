@@ -17,6 +17,10 @@ use crate::{EntryKey, Owner, Partition, Unavailable};
 
 mod postgres;
 pub use postgres::PostgresErasure;
+pub use postgres::custody::{
+    AuthorizeCustody, CUSTODY_SCHEMA, CustodyCoordinator, CustodyPlan, KeyCustody, ProviderRoute,
+    Retirement,
+};
 
 const MAX_PARTITIONS: usize = 64;
 const MAX_WRITES: usize = 1_024;

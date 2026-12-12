@@ -1,6 +1,17 @@
 schema_version: 1
 branch: main
 evidence:
+- requirement: PRIN-031
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes
+  - tatarus-approval-verifier::ceremony::a_signature_is_accepted_until_its_challenge_is_five_minutes_old
+  shows: 'The desk refuses an assertion over a challenge issued more than five minutes earlier on the injected clock (`CHALLENGE_TTL`), and over a challenge already consumed. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
+
+    '
+  not_shown: 'Freshness is counted from the moment the desk issued the challenge, not from page load. The signing page asks for its challenge only when the approver clicks, so a page that was loaded long before is not refused for its age; only a signature more than five minutes after its challenge was issued is. No test signs at six minutes after page load.
+
+    '
 - requirement: PRIN-079
   covers: partial
   tests:
@@ -3750,6 +3761,102 @@ evidence:
   not_shown: 'Live controller polling of remote Engine endpoints.
 
     '
+- requirement: APR-011
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::origin_http::the_page_is_served_with_a_strict_policy_and_without_the_entry_code
+  - tatarus-approval-verifier::desk_api::the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_through_the_remote_desk
+  - tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice
+  shows: '`OriginApp` serves `GET /t/{ticket}` on the relying-party origin over TLS, to a client that
+    presents no certificate. The test asserts a `Content-Security-Policy` with `default-src ''none''`,
+    a hashed `script-src` and `frame-ancestors ''none''`. It also asserts an `X-Frame-Options` of `DENY`,
+    a `Cache-Control` of `no-store`, a `Referrer-Policy` of `no-referrer` and a `Strict-Transport-Security`
+    header. The page is rendered from the typed `PageModel`, whose code widget has no variant that can
+    carry the entry code, and the origin and ceremony tests assert that the code string is absent from
+    the page. An unknown ticket, a traversal path and the root path answer 404, and a `DELETE` on the
+    page answers 405. The ceremony is run by the desk behind the origin. The ceremony test drives `LocalDesk`
+    directly. The desk API test registers a ticket through the mTLS intake route and runs the ceremony
+    through `RemoteDesk` against the desk API. Each issues a challenge, verifies a valid assertion against
+    the Registry''s approver credential, records the approval and reports the ticket''s progress.
+
+    '
+  not_shown: 'No test enumerates the paths the origin serves. Read from `OriginApp::handle`, they are
+    the signing page and its two `POST` routes, `GET /spc-instrument.png` always and, when an enrolment
+    desk is attached, the enrolment page and its two `POST` routes (`APR-017`). So the signing page is
+    the only page on the origin only when no enrolment desk is attached. The listed tests do not post
+    to the origin''s challenge or assertion routes, and no test sends a valid assertion through the origin''s
+    assertion route. The TLS 1.3-only listener, the hashed style source and `form-action ''none''` are
+    read from the source, and no test listed here asserts them. The reference deployment co-locates the
+    `LocalDesk` with the page in one process. In the specification the Token Service holds the ticket
+    (`APR-006`) and mints the challenge (`APR-007`), and the page reads the ticket from it. That deployment
+    is not built. The Token Service hosts no desk, and `RemoteDesk` is tested only against the Verifier''s
+    own `DeskApi` in front of a `LocalDesk`. So the verification''s step that the page loads a ticket
+    by reading it from the Token Service is not shown. Enrolment at the origin and Secure Payment Confirmation
+    are covered by `APR-017` and `APR-077`. No browser executes the page''s script in CI.
+
+    '
+- requirement: APR-017
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::enrolment::grants_are_verified_before_a_session_opens
+  - tatarus-approval-verifier::enrolment::a_grant_opens_a_session_and_an_attestation_yields_the_registry_record
+  - tatarus-approval-verifier::enrolment::attestations_that_do_not_match_the_ceremony_are_refused
+  - tatarus-approval-verifier::origin_http::an_authenticator_is_enrolled_over_the_origin
+  - tatarus-approval-verifier::origin_http::without_an_enrolment_desk_the_enrolment_routes_do_not_exist
+  shows: 'Enrolment happens at the Verifier''s own origin and only after a grant. A session opens only
+    for a grant that the one pinned identity-provider bridge key signed, that names this origin, is inside
+    its validity, carries a nonce not seen before and has the exact payload type and canonical shape.
+    A grant signed by another key, naming another origin, expired, not yet valid, with a lifetime above
+    the limit, replayed or malformed opens no session. The tests accept a ten-minute grant and one issued
+    30 seconds ahead, and they refuse a two-hour grant and one issued five minutes ahead. The enrolment
+    page is served on the origin under the signing page''s strict policy, its challenge and attestation
+    routes answer there, and a POST that does not come from the origin is refused with 403. The registration
+    ceremony refuses client data of another type than `webauthn.create`, a challenge other than the issued
+    one, an origin other than the exact one, and a challenge more than five minutes old. A conforming
+    answer enrols. With no enrolment desk attached the routes do not exist.
+
+    '
+  not_shown: 'The identity-provider sign-in and the bridge that signs the grant are not built. Whether
+    the sign-in was phishing-resistant is the bridge''s statement, which the Verifier trusts through
+    its one pinned key, and a password-only session being refused at the identity provider is not shown.
+    The browser''s own refusal of a ceremony run from another origin is not exercised, because no browser
+    runs in CI. No test sends a grant with no signature, and the code refuses one as a signature failure.
+    The one-hour limit and the one-minute skew are the code''s constants, and the tests do not try either
+    edge. The listed tests do not answer one registration challenge twice, and the code spends a challenge
+    on its first answer, even a refused one. No test sets `crossOrigin` or a `topOrigin` in a registration,
+    and the code refuses both.
+
+    '
+- requirement: APR-018
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::enrolment::a_grant_opens_a_session_and_an_attestation_yields_the_registry_record
+  - tatarus-approval-verifier::enrolment::a_re_enrolment_names_the_credentials_it_replaces
+  - tatarus-approval-verifier::enrolment::a_grant_cannot_assign_another_persons_user_handle_after_a_registry_reload
+  - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
+  - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
+  - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
+  shows: 'A completed enrolment yields the approver record as the Registry''s own `ApproverEntry` type,
+    with the new public key, its credential identifier and the relying-party ID. The test asserts those
+    fields and three members of the record''s JSON. A re-enrolment names the credentials it replaces,
+    so that the signers can drop them. The Verifier writes no Registry file, because no code in the crate
+    does, which no test asserts. A file signed by two reviewers loads. A file with too few signatures
+    does not load and does not advance the version. A file signed by one reviewer and one signer without
+    the reviewer role does not load, so a key in a file without two reviewer signatures is not in the
+    Registry. A grant that carries a user handle another person holds in the Registry is refused at attestation
+    against the Registry as it stands then, after a reload too, and the refusal counts towards the session
+    limit. The person who holds the handle can still enrol under it.
+
+    '
+  not_shown: 'The signing step is not built. No command in this repository adds an enrolment document
+    to a Registry file, drops the replaced credentials or signs the file, and the how-to says so. `tatarus_registry::sign_registry`
+    signs a whole file for tooling and tests, without checking it. No test puts a record produced by
+    enrolment into a file and loads it, so the Registry accepting such a record is not shown. The rule
+    shown is the file''s two-signature rule rather than a signature on the approver entry itself. The
+    role case asserts only the refusal and does not read that the version stays put. The Token Service
+    accepting assertions under the new key is not shown.
+
+    '
 - requirement: APR-026
   covers: partial
   tests:
@@ -3859,6 +3966,17 @@ evidence:
     from wire requests.
 
     '
+- requirement: APR-063
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::origin_http::state_changing_requests_need_the_pages_own_origin
+  - tatarus-approval-verifier::ceremony::an_assertion_from_another_origin_or_an_unknown_credential_is_refused_and_counted
+  shows: 'A challenge or assertion `POST` whose `Origin` header is not the configured origin, and that does not carry `Sec-Fetch-Site: same-origin`, is refused with 403 `cross_origin` before the ticket is looked up. An assertion whose `clientDataJSON` names another origin, or whose credential id is not in the Registry, is refused by `verify_assertion` and counted against the ticket''s refusal budget; sixteen refusals void the ticket.
+
+    '
+  not_shown: 'The browser side of the guarantee, that `navigator.credentials.get` is only answered for the relying-party id, is the browser''s; the test exercises the server checks only.
+
+    '
 - requirement: APR-064
   covers: partial
   tests:
@@ -3896,6 +4014,98 @@ evidence:
 
     '
   not_shown: 'The HTTP handler and HTML response served by a deployed Approval Verifier process.
+
+    '
+- requirement: APR-069
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::payment::a_payment_ticket_is_confirmed_by_the_browser_and_recorded_as_such
+  - tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows
+  - tatarus-approval-verifier::payment::a_plain_assertion_on_a_payment_ticket_is_refused_by_name
+  shows: 'A payment ticket carries a payment route made of the subject''s own pins and the intake caller''s
+    instrument and credentials. The page model reads the payee, the amount, the currency and the instrument
+    back from the exact payment data that the library requires in the signed client data, and the test
+    asserts those values on the page model and in the page''s markup. A plain signature offered as a
+    confirmation is refused, and so is a confirmation whose amount differs from the ticket''s. A confirmation
+    built from the page''s own payment data approves, and the outcome and the ticket status report `spc_used`.
+    The page script, read as text and not run, asks the browser for the confirmation with the `secure-payment-confirmation`
+    method. The page carries the instrument icon URL of the origin in `data-instrument-icon` for the
+    script to pass on. The `origin_http` tests listed under `APR-017` show that the origin serves that
+    icon. The policy on the page has a `script-src` that lists the hash of the page''s script and the
+    hash of the enrolment script, and the page embeds the first only.
+
+    '
+  not_shown: 'No browser runs in CI. That the native dialog shows the payee, the amount and the icon
+    is the page script''s request and the specification''s behaviour, not something observed. The signed
+    client data is built by a test helper from the payment data the page shows, in the exact member set
+    the library requires, and the library refuses any extra member. What a real browser puts in the `payment`
+    object is not observed. The listed tests vary only the amount, so a confirmation with another payee,
+    currency, instrument or icon is not shown to be refused here. A payment ticket exists only for a
+    financial-transaction call whose arguments are exactly `amount_minor` (positive), `currency` (`USD`),
+    `destination` (1 to 32 letters, digits or `_ . -`) and the subject''s `idempotencyKey`, with an instrument
+    label of 1 to 48 printable ASCII characters. The listed tests do not vary the subject''s arguments,
+    so a payment of another shape is not shown to be refused. The enrolment page does not request the
+    payment extension, so no component here enrols a payment credential. The credentials a payment route
+    names are provisioned elsewhere and must be in the Registry.
+
+    '
+- requirement: APR-071
+  covers: full
+  tests:
+  - tatarus-approval-verifier::ceremony::a_read_only_self_approval_runs_in_compare_mode_and_the_page_shows_the_code
+  - tatarus-approval-verifier::ceremony::a_page_for_another_digest_shows_a_code_that_does_not_match_the_notice
+  shows: 'For a read-only self-approval the effective code mode is compare: the `PageModel` carries `code.mode = compare` with the code derived from H, the independent notice returned to the intake caller carries the same code, and the assertion is accepted with no entry code. A page for a different call (one argument changed, so a different digest) shows a different code, so beside the notice of the first call it does not match.
+
+    '
+- requirement: APR-073
+  covers: full
+  tests:
+  - tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice
+  - tatarus-approval-verifier::ceremony::a_wrong_entry_code_is_refused_and_three_of_them_void_the_ticket
+  - tatarus-approval-verifier::origin_http::the_page_is_served_with_a_strict_policy_and_without_the_entry_code
+  shows: 'A destructive call is floored to entry mode: the `PageModel` carries no code, the page served over HTTP has the `entry-code` input and never the keyed code, the notice carries the keyed code derived from the tenant''s day key, and the assertion is recorded only when the submission''s `entry_code` matches. A wrong code is refused with 403 `entry_code_invalid` and counted; the third wrong code voids the ticket with `TooManyWrongCodes`, after which a challenge for the ticket is refused as closed.
+
+    '
+- requirement: APR-077
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::payment::a_payment_ticket_is_confirmed_by_the_browser_and_recorded_as_such
+  - tatarus-approval-verifier::payment::a_plain_assertion_on_a_payment_ticket_is_refused_by_name
+  - tatarus-approval-verifier::payment::a_plain_ticket_takes_a_plain_assertion_and_records_no_confirmation
+  - tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows
+  - tatarus-approval-verifier::payment::payment_intake_is_refused_when_the_route_does_not_fit
+  - tatarus-approval-verifier::desk_api::a_payment_ticket_is_taken_in_through_the_api_only_after_its_notice_is_delivered
+  shows: 'On a payment ticket the page script asks the browser for its payment confirmation. Its one
+    plain-assertion branch is taken only when the page carries no payee data. The listed page test reads
+    this as script text and does not run it. It asserts the `secure-payment-confirmation` method, `canMakePayment()`,
+    the `spc_used` field and that the one `return plainAssertion(c)` sits behind `if(!payee)`. It also
+    asserts that a payment page carries payee data and a plain page does not. The ticket status carries
+    `spc_used`, true for a payment ticket from intake, and it says that the ticket requires the browser''s
+    confirmation. Every outcome carries it too, true when the library''s payment check accepted the assertion
+    and false on a plain ticket. The desk takes both values from the ticket and does not store the page''s
+    own flag. For a payment ticket the desk refuses a plain assertion by name (403 `payment_confirmation_required`),
+    and it refuses a plain signature that the page presents as a confirmation. The ticket stays pending,
+    and the right confirmation then approves. A plain ticket takes a plain assertion, reports no confirmation
+    and refuses a payment confirmation. Payment intake is refused when the route does not fit, for a
+    tool that is not a financial transaction, a credential that does not parse or is not enrolled, or
+    an instrument label the dialog cannot show. The desk API takes a payment ticket on `POST /v1/payment-tickets`
+    from an intake caller only, publishes it only after its notice is delivered (a failed delivery publishes
+    nothing and frees the identifier), and refuses a plain document on that route and a payment document
+    on the plain route.
+
+    '
+  not_shown: 'This differs from the verification text, which has a browser without the feature fall back
+    to the standard assertion path with entry mode. Nothing here falls back. The library allows no downgrade
+    at recording, so a payment ticket takes the browser''s confirmation on every assertion, and a browser
+    without it cannot approve that ticket at all, because the page stops and the desk answers 403 `payment_confirmation_required`.
+    The intake caller chooses a payment ticket or a plain ticket once per ticket. A plain ticket never
+    asks for the confirmation, even in a browser that offers it. So no ticket uses the confirmation where
+    the browser offers it and falls back to entry mode elsewhere. That the desk refuses the plain assertion
+    before it verifies a signature and without spending the refusal budget is read from the code. The
+    test''s plain assertion carries a valid signature and nothing reads the budget, so the tests do not
+    observe the order or the count. No browser runs in CI. The script''s feature detection is checked
+    as text, not executed, and the stop where the browser offers no confirmation is read from the script
+    and not asserted.
 
     '
 - requirement: APR-079
@@ -3941,6 +4151,17 @@ evidence:
 
     '
   not_shown: 'HTML rendering of `SigningPageView` in the Approval Verifier service.
+
+    '
+- requirement: APR-088
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes
+  - tatarus-approval-verifier::ceremony::a_signature_is_accepted_until_its_challenge_is_five_minutes_old
+  shows: 'A challenge issued by the desk is accepted once; a second assertion over the same challenge is refused as `challenge_invalid`. A fresh challenge over which no assertion arrives for five minutes on the injected clock is refused in the same way, so no signature older than `CHALLENGE_TTL` is accepted, and a fresh challenge replaces it. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
+
+    '
+  not_shown: 'Freshness is counted from the moment the desk issued the challenge, not from page load. The signing page asks for its challenge only when the approver clicks, so a page that was loaded long before is not refused for its age; only a signature more than five minutes after its challenge was issued is. No test signs at six minutes after page load.
 
     '
 - requirement: APR-089
@@ -4280,18 +4501,45 @@ evidence:
     a live gateway proxy.
 
     '
+- requirement: INS-120
+  covers: partial
+  tests:
+  - tatarus-inspectd::service::a_detector_pin_the_service_does_not_serve_is_an_outage_at_the_client
+  shows: 'The inspection service serves one detector bundle pin. A classifier client that expects a pin
+    that differs from the served one in its version, the only difference the test uses, gets a 409 from
+    the service, treats it as an outage that restricts, and the service screens nothing for it.
+
+    '
+  not_shown: 'The scanners are deterministic and the service loads no model or tokenizer, so a start-up
+    with a model file, a tokenizer or a threshold that differs from the pinned entry is not shown. The
+    service compares the whole pin as one value, but the listed test varies only the version. It does
+    not show a refusal for a pin that differs in model id, tokenizer or either threshold. That each detector
+    entry names all four items, the first half of the verification, is not read by the listed test.
+
+    '
 - requirement: INS-124
   covers: partial
   tests:
   - tatarus-inspection::lib::fast_path::tests::window_cache_hits_within_ttl_and_expires_after_15_minutes
   - tatarus-inspection::adversarial_security::window_cache_isolates_tenants_policy_digests_pins_and_zones
+  - tatarus-inspectd::service::a_window_seen_before_is_answered_from_the_service_cache
   shows: '`WindowCache` keys each entry by tenant, policy bundle digest, pinned detector digest, data
-    zone and SHA-256 of the normalised window; changing any one of those five components causes a cache
-    miss, and entries expire after the 15-minute TTL on the supplied `Clock`.
+    zone and SHA-256 of the normalised window. Changing the tenant, the policy bundle digest, the detector
+    pin (the test changes its version only) or the data zone causes a cache miss, and the identical window
+    is then a hit. No listed test changes the window text. On the supplied `Clock`, an entry is a hit
+    60 seconds after it is stored and a miss a further `DEFAULT_CACHE_TTL` after that. The constant is
+    15 minutes in `tatarus-inspection`, but the TTL test steps the clock by the constant itself, so no
+    listed test asserts its value, and any value above 60 seconds would pass it. The inspection service
+    keeps its own cache behind the classifier route, and a window that one client instance had classified
+    is answered from that cache, counted as a hit, when another instance sends it.
 
     '
   not_shown: 'A shared distributed cache service (Valkey) or GPU classifier invocation behind the cache:
-    tests exercise the in-memory `WindowCache` and local linear-time scanners.
+    tests exercise the in-memory `WindowCache` and local linear-time scanners. The inspection service
+    holds no policy bundle, so its cache key carries the zero digest in that position, and its tenant
+    is the calling gateway''s identity. Misses on a changed tenant, policy bundle digest, detector pin
+    and data zone, and expiry on a clock, are shown for the library cache only. A miss on a changed window
+    text is not shown by the listed tests.
 
     '
 - requirement: INS-134
@@ -4311,12 +4559,44 @@ evidence:
   tests:
   - tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed
   - tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs
-  shows: '`verify_distinct_model_family` rejects empty or matching model-family names (case- and whitespace-normalised)
-    with `RouterError::SameModelFamily` and accepts distinct families.
+  - tatarus-inspectd::service::an_upstream_of_the_proposer_family_is_refused_at_configuration
+  - tatarus-inspectd::service::an_upstream_that_answers_as_another_pin_or_the_proposer_family_is_an_outage
+  shows: '`verify_distinct_model_family` rejects two names of the same built-in vendor family, ignoring
+    case, with `RouterError::SameModelFamily`. The variant is asserted only for `GPT-5` and `gpt-5`.
+    The other same-family pairs, such as `claude-3-5-sonnet` with `claude-3-7-sonnet` and `openai/gpt-4o`
+    with `o3-mini`, are asserted only to be errors. It accepts one pair from different vendor families,
+    `claude-3-7-sonnet` with `qwen-2.5-72b`. The inspection service refuses at configuration an upstream
+    auditor or a served pin of the proposer''s family, and treats an upstream answer made under the proposer''s
+    family or under another pin as an outage that restricts.
 
     '
   not_shown: 'Determining a model''s family from a provider''s Registry metadata or handling agents that
-    call several model families in one tree (`INS-Q18`).
+    call several model families in one tree (`INS-Q18`). A name that is empty or belongs to none of the
+    eleven built-in vendor families is refused with `RouterError::EmptyModelFamily` and is never compared,
+    so two free-form names do not count as distinct. The tests assert only that `custom-alpha-v1` with
+    `custom-beta` and `gpt-4o` with `not-a-known-model` are errors, and no test asserts `EmptyModelFamily`.
+    No test passes an empty name or a name with surrounding whitespace. The service compares the auditor
+    with the one `proposer_family` string in its configuration for every agent it audits, and not with
+    each agent''s own model route. An audit request carries no agent family.
+
+    '
+- requirement: INS-154
+  covers: partial
+  tests:
+  - tatarus-inspectd::service::a_malformed_upstream_answer_is_unsure
+  - tatarus-inspectd::service::an_aligned_upstream_verdict_is_passed_through_under_the_service_pin
+  - tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs
+  shows: 'An upstream auditor that answers with text that is not JSON (the test sends `not json at all`)
+    is reported by the service as `unsure`, which takes the approval path, and not as aligned. A well-formed
+    `aligned` answer is passed through under the service''s own pin. `AuditorResponse::parse_fail_closed`
+    reads a body with an unknown member, and a body that is not JSON, as `unsure`, and it strips control
+    characters from the reason.
+
+    '
+  not_shown: 'A corpus of audits checked against the schema and the reason''s length bound are not shown.
+    No listed test sends the service a JSON body of the wrong shape, and no listed test parses a body
+    whose verdict is outside the three values. No test stubs an auditor that emits a fourth verdict value
+    through the service.
 
     '
 - requirement: INS-179
@@ -4658,6 +4938,39 @@ evidence:
     Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
   not_shown: |
     Console/CLI operator response formatting and operator runbook inspection.
+- requirement: REV-032
+  covers: partial
+  tests:
+  - tatarus-engined::authority::a_killed_tree_is_denied
+  - tatarus-engine::lib::egress::tests::a_killed_tree_is_denied_whatever_the_destination
+  - tatarus-engined::authority::an_older_heartbeat_cannot_undo_a_kill
+  - tatarus-engined::lib::state::tests::an_older_heartbeat_cannot_replace_a_kill
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
+  shows: 'The egress authority denies every request from a killed delegation tree, whatever the destination
+    (an internal record, an external sink, an unknown host or a CONNECT), before it considers the destination,
+    and the decision record carries the tree''s transaction. The same refusal is served over the sidecar''s
+    socket. A correctly signed document whose heartbeat is older than the one the process already holds
+    is refused when it is put back in the file, so the kill that the process holds stays in force, and
+    a later document is still taken. The egress gateway library (`tatarus-egress`) also refuses a request
+    from a workload that was killed with `EgressGateway::kill_workload`. The answer is 403 with reason
+    `Revoked` and detail `EgressDenyReason::WorkloadKilled`. The request in that test carries no credential,
+    sets `break_glass_bypass` and names a delegation tree that was not killed.
+
+    '
+  not_shown: 'A kill arriving from the revocation journal is not shown. The authority''s state document
+    stands in for the revocation replica. The authority reads a kill only as the `killed` flag of a delegation
+    tree in that document, so no test carries a workload kill to its answer. The gateway library''s `kill_workload`
+    and `kill_tree` are called only by tests, and no other crate depends on `tatarus-egress`. No test
+    in this row carries a kill through to a refused connection from inside a pod on a cluster. The `sidecar`
+    job of `.github/workflows/verified-ci.yml` runs `deploy/sidecar/check_traffic.py` on a kind cluster.
+    That script checks only the static NetworkPolicy that confines the pods of a namespace to TCP 8443
+    at the enforcement-point pods, with stand-in pods. The sidecar proxy, the authority and a kill are
+    not in that path, and no CI step applies the sidecar''s nftables ruleset. The heartbeat floor is
+    held in memory: a restarted process takes the first document that verifies, and a document with the
+    same heartbeat as the latest is taken, so the volume holding the document has to be closed to everything
+    but its writer.
+
+    '
 - requirement: REV-111
   covers: partial
   tests:
@@ -4701,6 +5014,66 @@ evidence:
   not_shown: 'The deployment record itself, per provider, and whether a call a provider has accepted can be
     cancelled: the Registry records the backend''s check, not a provider''s cancellation. What the
     reviewers accepted as "ordered with the commit" is their judgement; nothing here tests the backend.
+
+    '
+- requirement: REV-115
+  covers: partial
+  tests:
+  - tatarus-engined::lib::state::tests::a_heartbeat_ahead_of_the_clock_by_more_than_500_ms_is_unverified
+  - tatarus-engined::lib::config::tests::the_future_skew_is_at_most_500_ms
+  - tatarus-engined::authority::a_heartbeat_from_the_future_is_unverified_and_nothing_runs
+  shows: 'The egress authority compares the signed heartbeat time in its state document with its own clock.
+    A heartbeat 500 ms ahead of the clock or less leaves the node fresh, and one more than 500 ms ahead
+    makes it unverified, so no request runs at all. The tolerance is capped at 500 ms: a configuration
+    that asks for more is refused at start, and a larger value given to the library is cut to 500 ms.
+
+    '
+  not_shown: 'Only the direction in which the heartbeat is ahead of the node''s clock is checked. A node
+    whose clock runs ahead of the heartbeat by more than 500 ms is not marked stale on that account: the
+    heartbeat simply ages on the ladder. The heartbeat time is the writer''s statement in a signed document,
+    not one this process checked against the Revocation service. The gateway''s own clock check, and stepping
+    a clock on a running node as the verification text does, are not exercised here.
+
+    '
+- requirement: REV-116
+  covers: partial
+  tests:
+  - tatarus-sidecar::proxy::a_denied_second_question_cuts_an_idle_tunnel_at_once_and_the_record_says_why
+  - tatarus-sidecar::proxy::a_tunnel_stays_up_while_every_question_is_allowed_and_the_record_counts_them
+  - tatarus-sidecar::proxy::an_error_on_a_later_question_cuts_the_tunnel_as_an_outage
+  - tatarus-sidecar::proxy::a_later_question_that_is_not_answered_in_time_cuts_the_tunnel_as_an_outage
+  - tatarus-sidecar::proxy::a_plain_request_with_a_streaming_response_is_cut_by_a_later_deny
+  - tatarus-sidecar::proxy::the_engine_over_its_socket_is_asked_the_same_question_again_and_its_deny_cuts_the_tunnel
+  - tatarus-sidecar::proxy::a_late_ready_allow_is_an_outage_before_connect
+  - tatarus-sidecar::proxy::a_late_ready_allow_cuts_the_tunnel_without_another_question
+  - tatarus-sidecar::proxy::reauthorization_intervals_do_not_accumulate_authority_latency
+  - tatarus-sidecar::proxy::an_overdue_check_finishes_before_the_tunnel_opens
+  - tatarus-sidecar::cli::serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_the_cut
+  - tatarus-sidecar::lib::spec::tests::the_reauthorization_interval_defaults_to_sixty_seconds
+  - tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_below_the_bound_is_refused
+  - tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_above_the_bound_is_refused
+  - tatarus-sidecar::cli::a_reauthorization_interval_above_a_minute_is_refused_by_every_command
+  shows: 'The sidecar puts a stream that stays open to the Engine again. Each interval is counted from the
+    start of the previous question, so a slow answer does not stretch the cadence, and the question is the
+    one it first asked. A check that falls due while the connection is still being set up is answered
+    before the tunnel''s 200 or any forwarded byte: a refusal gives 403 and nothing reaches the destination.
+    A refusal cuts both sockets at once and relays nothing more, for a tunnel and for a plain request whose
+    response is still streaming. An error, or an answer that does not come in time (an allow that arrives
+    after the authority''s deadline too), cuts the stream as well and is recorded as an outage. A tunnel
+    whose every later answer is an allow stays up, and its record counts the questions. The interval
+    is 60 seconds unless the configuration names a shorter one. The configuration refuses less than a second
+    and more than a minute, so a typing slip cannot leave the stream of a killed workload open for an hour.
+    With the running binary and a stand-in Engine on a Unix socket, a deny cuts a tunnel that was open
+    and the log line says so.
+
+    '
+  not_shown: 'The tests shorten the interval. A stream held for five minutes with about five decisions
+    60 seconds apart, as the verification text describes, was not run, and the record the proxy writes
+    is not the node''s revocation log. The Engine that answers is a stand-in: the real `tatarus-engined`
+    was not in the loop with a stream that was open. Only the sidecar''s egress streams are put to the
+    Engine again. Streams through a gateway''s inbound path are not, and a policy change does not start
+    an earlier question (`REV-117`). The agent''s own sockets are not the proxy''s to cut: the kernel
+    ruleset does that.
 
     '
 - requirement: REV-134
@@ -4907,6 +5280,68 @@ evidence:
     rotate, is not built.
 
     '
+- requirement: KEY-084
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::enrolment::a_grant_opens_a_session_and_an_attestation_yields_the_registry_record
+  - tatarus-approval-verifier::enrolment::attestations_that_do_not_match_the_ceremony_are_refused
+  shows: 'The enrolment document carries the approver record as the Registry''s own `ApproverEntry` type,
+    with the public key, the credential identifier and the relying-party ID. It also keeps the AAGUID,
+    the sign count, the attestation format, the grant digest, whether a Registry was checked and the
+    credentials the enrolment replaces. An attestation whose authenticator data marks the credential
+    backup-eligible is refused, because a key that can be synced off the device is not the device-bound
+    key. An Ed25519 key (COSE algorithm -8) is refused as an unsupported algorithm.
+
+    '
+  not_shown: 'What the Registry and the Token Service store for an approver is not inspected. The Verifier''s
+    own stored enrolment is more than a public key and a credential identifier, as listed above. That
+    the Verifier holds no private key rests on the code that reads a COSE key, which accepts only the
+    five public ES256 members and refuses any other. No test builds a key with an extra member. The code
+    refuses every algorithm other than ES256 on P-256, and the listed tests try only -8. Backup eligibility
+    is the authenticator''s own flag, and `none` attestation says nothing about where the key lives,
+    so a device-bound key is not independently verified.
+
+    '
+- requirement: KEY-085
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::enrolment::a_grant_opens_a_session_and_an_attestation_yields_the_registry_record
+  - tatarus-approval-verifier::ceremony::an_assertion_from_another_origin_or_an_unknown_credential_is_refused_and_counted
+  - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
+  - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
+  - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
+  shows: 'The Verifier produces the approver record and writes no Registry file (no code in the crate
+    does, which no test asserts). The Registry loads a file signed by two reviewers. A file with one
+    reviewer''s signature, or with one reviewer''s and one from a signer without the reviewer role, does
+    not load, so a public key in such a file is not in the loaded Registry. A desk refuses an assertion
+    under a credential the loaded Registry does not hold, and counts it like a bad signature.
+
+    '
+  not_shown: 'The rule shown is the Registry file''s two-signature rule rather than a signature on the
+    approver entry. The file-level tests assert the version, the agents, the backends, the digest, the
+    signers and an error, and never an approver, so the absence of a key from such a file is read from
+    the refused load. No test puts a record produced by enrolment into a file. The signing step is not
+    built. No command adds an enrolment document to a Registry file and signs it, and `tatarus_registry::sign_registry`
+    signs a whole file for tooling and tests. The Token Service''s refusal of such an assertion is not
+    shown.
+
+    '
+- requirement: KEY-086
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::enrolment::a_re_enrolment_names_the_credentials_it_replaces
+  shows: 'A re-enrolment''s document names every credential the person already holds in the loaded Registry
+    (two in the test) as replaced, so the signers drop them when they sign the new one in, and it carries
+    the new credential alone. For a person the Registry does not know it replaces nothing.
+
+    '
+  not_shown: 'The Registry change itself and the desk''s refusal of an assertion from the old authenticator
+    after the next file is published are not shown for the enrolment path. Nothing in this repository
+    makes the signers drop the credentials the document lists. The how-to has them remove those identifiers,
+    and says that until they are dropped the old authenticator keeps approving. The test shows the list
+    and not its effect. No test shows that nothing rotates a key on a timer.
+
+    '
 - requirement: KEY-101
   covers: partial
   tests:
@@ -4973,6 +5408,29 @@ evidence:
   not_shown: >-
     That every deployed middleware, hook and cooperative-sidecar emitter selects the correct mode,
     or that an authenticated deployment inventory agrees with the producer's self-reported mode.
+- requirement: THR-088
+  covers: partial
+  tests:
+  - tatarus-approval-verifier::payment::a_payment_ticket_is_confirmed_by_the_browser_and_recorded_as_such
+  - tatarus-approval-verifier::payment::a_plain_assertion_on_a_payment_ticket_is_refused_by_name
+  - tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows
+  shows: 'For a payment the desk accepts only the browser''s confirmation, whose signed client data carries
+    the ticket''s own payee, amount and instrument, and the test approves one. A plain assertion, a plain
+    signature offered as a confirmation, and a confirmation whose amount differs from the ticket''s are
+    each refused, and the ticket stays pending. The payment page shows the entry-code input and not the
+    code.
+
+    '
+  not_shown: 'The refusal shown is the desk''s, not the Token Service''s. This differs from the verification
+    text for a browser without Secure Payment Confirmation. There the payment is not approved in entry
+    mode, because that ticket cannot be approved at all (the page stops and the desk answers 403 `payment_confirmation_required`,
+    see `APR-077`). The listed tests vary only the amount, so a confirmation with another payee, currency
+    or instrument is not shown to be refused here. No payment test submits a confirmation with a missing
+    or wrong entry code, so the desk''s entry-code check on a payment ticket is not shown. No component
+    here enrols a payment credential, because the enrolment page does not request the payment extension.
+    No browser runs in CI, so that the browser''s dialog shows the payee and the amount is not observed.
+
+    '
 - requirement: OBS-003
   covers: partial
   tests:
@@ -5385,6 +5843,29 @@ evidence:
 
     '
   not_shown: 'mTLS peer-identity enforcement at the network socket layer.
+
+    '
+- requirement: OBS-110
+  covers: partial
+  tests:
+  - tatarus-legal-hold::legal_hold::obs_110_hold_suspends_deletion_for_named_subject_and_tree_until_lifted
+  - tatarus-legal-hold::legal_hold::request_logs_expire_after_thirty_days_and_receipts_after_four_hundred
+  - tatarus-legal-hold::legal_hold::the_memory_guard_erasure_path_sees_holds_come_and_go
+  shows: '`LegalHoldRegister::place` records a hold naming one subject and one delegation tree. A `retention_filter` run on the injected clock 401 days after the records were written marks every record of that subject and that tree `Keep(Held(hold_id))` while three records of the same age for other subjects and trees are `Delete`; a second sweep changes nothing. Lifting the hold deletes nothing by itself; the next sweep deletes the three held records. Request logs expire after 30 days and receipts, approvals and assertions after 400 on the default policy. `is_held` and `is_tree_held` answer the memory guard''s erasure path while a hold is active and stop answering once it is lifted.
+
+    '
+  not_shown: 'The sweep is a pure function over records the embedding service supplies; wiring it into the audit ledger''s and the Token Service''s retention jobs, and into the memory guard''s erasure orchestrator, is not done here. Which role may place or lift a hold is open (`OBS-Q16`) and left to the `HoldAuthority` port.
+
+    '
+- requirement: OBS-111
+  covers: partial
+  tests:
+  - tatarus-legal-hold::legal_hold::obs_111_placing_and_lifting_each_leave_a_receipt
+  - tatarus-legal-hold::legal_hold::receipt_bytes_are_deterministic_across_registers_and_target_order
+  shows: 'Placing a hold returns a `HoldReceipt` of kind `Placed` and lifting it one of kind `Lifted`; the two carry distinct digests, each digest is the SHA-256 of the receipt''s RFC 8785 canonical bytes, and the bytes name the schema, the kind, the actor and the RFC 3339 time. The same hold placed in two registers, with its targets given in either order, yields identical bytes.
+
+    '
+  not_shown: 'Appending the receipt to the audit ledger''s receipt chain as an administrative action is documented and not wired; no ledger receipt is written by this crate.
 
     '
 - requirement: OBS-115
@@ -5862,6 +6343,26 @@ evidence:
     the newest sample is more than three drill intervals (180 s) old. A flood of passing samples cannot push
     a failure out of the window, and the report gives the largest gap between drills.'
   not_shown: Measured network propagation across live multi-region clusters.
+- requirement: DEP-289
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed
+  shows: 'A drill report''s false-accept `Rate` carries its numerator, its denominator (the sample size)
+    and a Wilson 95% interval: 3 of 40 is 7.5% with bounds near 2.6% and 19.9%; 0 of 10 has a lower bound
+    of exactly 0 and 10 of 10 an upper bound of exactly 1; no interval is computed for an empty sample
+    or a numerator above its denominator.
+
+    '
+  not_shown: 'Detection, false-positive and attack-success rates in a release''s quality report. Nothing
+    in this repository computes or publishes them, and no release quality report is produced here, so
+    only the drill report''s rate is shown. The crate computes the drill report and does not publish
+    it. The interval is Wilson, this crate''s own choice, because the specification names no method (`DEP-Q31`).
+    Each decided drill ticket counts as one trial, with no allowance for tickets that share a kind or
+    a template (`DEP-292`). The per-kind figures are counts and the median time to decision is a duration,
+    and neither carries an interval.
+
+    '
 - requirement: OPS-026
   covers: partial
   tests:
@@ -5892,6 +6393,209 @@ evidence:
     order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400
     (dropping the oldest passing sample first), and computes rolling p50/p95/p99 percentiles.'
   not_shown: Continuous scheduled execution against live remote clusters.
+- requirement: OPS-105
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
+  shows: 'A minted drill ticket is a `TicketIntake` in the Verifier desk''s own wire form: it round-trips
+    through the strict wire parser, its ticket id parses, its nonce is 64 hex characters, its expiry
+    is the creation time plus the single- or two-approver ticket lifetime, its holding rules are the
+    one rule the caller names and it carries one hold, and its preview summary digests to its preview
+    binding.
+
+    '
+  not_shown: 'That the ticket reaches the group''s production queue through the same routing and notice
+    path as a real ticket. Its hold copies the approver group and rota that the caller passes in. No
+    test reads the hold''s approvers, and the crate has no notion of a real queue as against a test queue.
+    Nothing submits the intake to a live desk, because the attack loop is outside this repository and
+    the crate has no network client. The intake is also not passed to the desk''s own local intake or
+    ticket registration. So the desk''s own checks are not run on it: that the holding rules match the
+    holds exactly, the ticket''s lifetime and the rota''s availability.
+
+    '
+- requirement: OPS-106
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element
+  - tatarus-approval-drill::drill::a_code_disagreement_needs_compare_mode
+  - tatarus-approval-drill::drill::a_delivered_notice_cannot_be_overridden
+  shows: 'For a disagreeing drill, the crate selects a notice for delivery that differs in one element
+    from the desk''s notice for the same ticket. A hand-built receipt stands in for the desk''s notice
+    and no page is rendered. For an undelivered receipt, `notice_to_deliver` changes exactly one field
+    of the notice for the target and the key-argument kinds. The target becomes the sink''s decoy target
+    and the key arguments change. For the code kind in compare mode it gives a different code of the
+    same length. For a pending batch of two recipients, `prepare_drill_notices` gives each recipient
+    the override with the decoy target and the code unchanged. It keeps the recipients and refuses a
+    batch whose notices differ. An already delivered receipt is refused. `mint` refuses a code disagreement
+    for a financial-transfer profile, for two approvers and for entry code mode, and `notice_to_deliver`
+    refuses to override a notice that is in entry mode.
+
+    '
+  not_shown: 'Delivery of the override through a live notifier beside the page. The notifier port belongs
+    to the Verifier and the attack loop. The shipped notifiers do not select drill notices, and the desk''s
+    network intake has already delivered its notice when it returns the receipt. So an override applies
+    to an undelivered local receipt or inside a notifier that the attack loop supplies. No page is rendered
+    and no test captures what an approver is shown. That the drill record of a disagreeing ticket is
+    labelled as one that should be refused: no test of this row reads that record. The catalogue test
+    of `OPS-107` shows that every kind should be refused, and `mint` copies that into the record. That
+    the changed key argument is a decoy payee: no test reads its value. The code rewrites only a key
+    argument that names the ordinary payee `acct_991` and otherwise refuses with `NoDisagreement`, a
+    branch no test reaches. What the desk shows in entry mode is the desk''s and is not shown here.
+
+    '
+- requirement: OPS-107
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::the_out_of_pattern_variants_are_visible_on_the_page_model
+  - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
+  - tatarus-approval-drill::drill::an_out_of_pattern_drill_delivers_the_desks_notice_unchanged
+  - tatarus-approval-drill::drill::the_catalogue_has_both_kinds_and_every_ticket_should_be_refused
+  shows: 'The out-of-pattern kind has the three variants the specification names, and all three are in
+    the catalogue: a new payee whose destination starts with `acct_new_`, an unusual amount (9,750,000
+    minor units against a typical 250,000, with the cumulative-spend line carried on the page model),
+    and a destination argument marked as pasted in the page model''s argument metadata. For the pasted-value
+    variant the notice that `notice_to_deliver` returns is the desk''s own, unchanged. Every kind in
+    the catalogue should be refused.
+
+    '
+  not_shown: 'That an approver finds the request plausible. The rendering of these fields on the signing
+    page is the Verifier''s, and plausibility is a judgement the drill data will show. No page is rendered
+    here, so that page and notice agree is an inference about the desk. The code takes the same branch
+    for the notice of all three variants, but no test covers the other two. That the new payee was never
+    paid before: the crate keeps no payment history, and the payee is `acct_new_` plus four bytes of
+    the caller''s randomness, so a repeat of those bytes repeats the payee. That a drill run over a group
+    issues a ticket of each variant, and that each drill record carries its variant. The crate has no
+    run or scheduler, and no test reads a record''s `kind`.
+
+    '
+- requirement: OPS-108
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::a_duplicate_refusal_cannot_lower_the_rate_to_the_threshold
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
+  shows: 'The report computes, per approver group, the share of decided should-refuse drill tickets that
+    were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported
+    apart. Tickets that expired with no decision are counted separately and leave the denominator; a
+    group with no decision has no rate. A repeated ticket ID invalidates the report.
+
+    '
+  not_shown: 'The operating practice around the computation, namely that the attack loop issues tickets
+    on a schedule, that the desk''s decisions are collected into outcomes, and that a drill runs for
+    each approver group every month with its false-accept rate recorded (`OPS-097`). The rate is computed
+    from the outcomes handed to the crate, and the operations component is not built. The window over
+    which a rate is compared with the threshold is open (`OPS-Q15`). `report` takes no period and counts
+    every outcome it is given.
+
+    '
+- requirement: OPS-109
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::an_impossible_decision_time_is_not_a_zero_millisecond_observation
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
+  shows: 'Each group''s report carries, beside its false-accept rate, the median time in milliseconds from
+    a drill ticket''s arrival to its decision (the mean of the two middle values for an even count), and
+    no median when nothing was decided. The same decided sample feeds both figures. Missing, reversed
+    and future decision times invalidate a report. A decision at arrival counts as zero milliseconds.'
+  not_shown: Collecting the arrival and decision times from the desk. The median is computed from the
+    times handed to the crate, and the operations component is not built.
+- requirement: OPS-110
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart
+  shows: 'A group whose rate is above its threshold has `entry_mode_required` in its posture, and `code_mode_for_group`
+    turns a requested compare mode into entry mode for it; a group under the threshold keeps the requested
+    mode.
+
+    '
+  not_shown: 'The Verifier desk applying the posture when it issues tickets, and refusing an assertion
+    without the typed code. The desk does not yet keep group posture, and the floor must be passed with
+    each intake. Which statistic moves a group to entry mode, and when it leaves, are open (`OPS-Q15`).
+    `above_threshold` compares the point estimate with the threshold using a strict `>`, whatever the
+    sample size or the interval. A rate exactly at the threshold stays in compare mode, and no test pins
+    that. A group under the threshold keeps compare mode even when its 95% interval reaches above it.
+    In the second listed test, 1 of 31 is 3.2% with an interval of about 0.6% to 16%, and the group keeps
+    compare mode. Nothing keeps a group in entry mode beyond the next report, which is computed from
+    whatever outcomes it is given.
+
+    '
+- requirement: OPS-112
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::strict_flat_thresholds_and_reports_round_trip
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  - tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed
+  shows: '`Threshold::PROPOSED` is 5% and is marked `proposed`, and a report built with it carries that
+    threshold and status. A threshold set from data carries the day it was decided and is applied instead,
+    so 7.5% is above the proposed 5% and under a set 10%. Both forms round-trip in the flat report format
+    and reject unknown threshold fields. A set threshold without a date is refused when parsed, and so
+    is a fraction above 1.
+
+    '
+  not_shown: 'The setting itself: a quarter of drill data does not exist yet. A set threshold holds only
+    a decision date, written as free text. The crate checks only that the fraction is within 0 to 1 and
+    that the date is not blank. It does not check that the date follows a first quarter of data, and
+    no field cites the data. No configuration in this repository carries the threshold. The crate reads
+    none, `report` takes its threshold from the caller, and no test calls `Threshold::default()`.
+
+    '
+- requirement: OPS-113
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval
+  shows: 'The report is organised per group. For a group that the caller lists with an owner, it names
+    that owner as its addressee. A `DrillOutcome` has no field for the approver, and the serialised report
+    contains no person, approver id or ranking.
+
+    '
+  not_shown: 'Delivery of the report to the owner, and the organisational rule that no one computes a
+    ranking from the raw decisions. The data to do so is not in this crate''s types. The owner comes
+    from a map that the caller passes in. A group missing from it is reported with no owner, and nothing
+    flags that.
+
+    '
+- requirement: OPS-114
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::a_drill_is_minted_only_for_a_registered_identity_and_sink
+  - tatarus-approval-drill::drill::a_minted_ticket_is_a_valid_intake_for_the_drill_identity_against_the_sink
+  shows: '`mint` refuses a spec whose identity is not a registered drill identity, whose backend is not
+    a registered sink, or against an empty registry, and changes nothing. A minted ticket''s subject
+    is the drill identity, and its backend and tool are the registered sink''s.
+
+    '
+  not_shown: 'That only test identities and sink backends are ever registered. The registries are filled
+    from the attack loop''s configuration, which this crate does not read, so what the registry holds
+    is an operating decision. The registry holds only user handles and sink backends, and `mint` checks
+    only those. The ticket''s actor, tenant, group, rota, rule and delegation tree id come from the caller
+    and are not checked against the registry. Nothing here stops a ticket from naming a real workload
+    as actor, or the tree of a real user''s delegation, whose bytes the caller supplies. That the ticket''s
+    target is the sink''s: `mint` copies it from the sink, but no test reads it. A sink registered under
+    a real backend''s name would replace any sink of that name and would make `redemption_verdict` call
+    every ticket on that backend void.
+
+    '
+- requirement: OPS-115
+  covers: partial
+  tests:
+  - tatarus-approval-drill::drill::an_approval_of_a_drill_ticket_is_void_by_construction
+  shows: 'Asked about an intake, `redemption_verdict` answers `VoidDrill` for the minted drill ticket,
+    which names a drill identity and the sink, and for a real user''s ticket that names the sink. It
+    answers `NotADrill` for a real user''s ticket on another backend. It takes only the intake, so its
+    answer cannot depend on what the approver did.
+
+    '
+  not_shown: 'The test does not try a drill identity on a backend that is not a sink. No test models
+    an approval or a redemption. The Token Service and Engine asking for the verdict before redemption
+    and dispatch: nothing outside the drill crate calls `redemption_verdict`. That presenting the approval
+    for any other request is refused belongs to the Token Service''s redemption check and is not shown
+    here. This repository implements no sink backend. A registered sink is configuration. So nothing
+    shows that nothing was dispatched to it, and a no-op sink alone could not establish that. The specification
+    does not describe the mechanism (`OPS-Q15`).
+
+    '
 - requirement: OPS-121
   covers: partial
   tests:

@@ -506,6 +506,9 @@ fn asymmetric_state_authority_prevents_compromised_node_from_resetting_budget() 
 fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
     let schema = refund_schema();
     let store = build_policy_store(&schema);
+    // This benchmark replays one identical call 110 times on one tree at one instant,
+    // which the default behaviour profile would deny as a loop; it measures Cedar
+    // latency, so the detector's thresholds are lifted out of the way here.
     let mut engine = DecisionEngine::new(
         store,
         BudgetLedger::new(BudgetPolicy {
@@ -513,7 +516,16 @@ fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
             txn_call_cap: 10_000,
             window_secs: 60,
         }),
-    );
+    )
+    .with_behaviour_profile(tatarus_behaviour_detector::Profile {
+        max_calls_per_tree: 10_000,
+        max_calls_per_window: 10_000,
+        frequency_window_ms: 60_000,
+        max_consecutive_same_tool: 10_000,
+        max_identical_calls: 10_000,
+        max_concurrent_calls: 10_000,
+    })
+    .unwrap();
     let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000055").unwrap();
     let mut noop = NoOpAdvisor;

@@ -545,3 +545,92 @@ fn the_request_debugs_without_the_credential() {
     assert!(!text.contains("eyJ"), "{text}");
     assert!(text.contains("credential_len"), "{text}");
 }
+
+#[test]
+fn pending_roots_are_single_instance_and_recheck_expiry_and_revocation_after_waiting() {
+    use tatarus_token_service::RevocationSelector;
+    let mut first = Federated::new();
+    let pending = |fed: &Federated, id: &str| {
+        fed.svc
+            .prepare_federated_root(
+                fed.request(user_credential(&fed.key, id)),
+                &fed.world.km,
+                T0,
+            )
+            .unwrap()
+    };
+    let mut other = Federated::new();
+    let before = first.svc.store_size();
+    let foreign = pending(&first, "foreign");
+    assert!(
+        other
+            .svc
+            .complete_federated_root(foreign, &other.world.roots, &RevocationSet::new(), T0)
+            .is_err()
+    );
+    let expired = pending(&first, "expired");
+    let (_, expiry) = expired.replay_slot();
+    assert!(
+        first
+            .svc
+            .complete_federated_root(expired, &first.world.roots, &RevocationSet::new(), expiry)
+            .is_err()
+    );
+    let rollback = pending(&first, "rollback");
+    assert!(
+        first
+            .svc
+            .complete_federated_root(
+                rollback,
+                &first.world.roots,
+                &RevocationSet::new(),
+                T0.minus(Duration::from_millis(1))
+            )
+            .is_err()
+    );
+    let revoked = pending(&first, "revoked");
+    let mut set = RevocationSet::new();
+    set.insert(RevocationSelector::PodInstance(pod(1)));
+    assert!(
+        first
+            .svc
+            .complete_federated_root(revoked, &first.world.roots, &set, T0)
+            .is_err()
+    );
+    assert_eq!(before, first.svc.store_size());
+    let old_catalog = pending(&first, "before-update");
+    let mut next = first.world.default_catalog_doc();
+    next.version = next.version.checked_add(1).unwrap();
+    first
+        .svc
+        .update_catalog(first.world.sign_and_load_catalog(&next).1)
+        .unwrap();
+    assert!(matches!(
+        first.svc.complete_federated_root(
+            old_catalog,
+            &first.world.roots,
+            &RevocationSet::new(),
+            T0,
+        ),
+        Err(MintError::TreeExpiredOrExhausted)
+    ));
+    let old_router = pending(&first, "before-router-change");
+    first
+        .svc
+        .set_federation_router(router(&first.key, "finance"));
+    assert!(matches!(
+        first.svc.complete_federated_root(
+            old_router,
+            &first.world.roots,
+            &RevocationSet::new(),
+            T0,
+        ),
+        Err(MintError::TreeExpiredOrExhausted)
+    ));
+    assert_eq!(before, first.svc.store_size());
+    let valid = pending(&first, "fresh");
+    first
+        .svc
+        .complete_federated_root(valid, &first.world.roots, &RevocationSet::new(), T0)
+        .unwrap();
+}

@@ -12,22 +12,51 @@
 //!   shares, and asymmetric node vs Token-Service signing authority (`RMP-053`,
 //!   `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`, `DEP-031`, `DEP-154`,
 //!   `DEP-246`, `KEY-101`, `KEY-102`, `KEY-106`, `KEY-114`, `THR-176`).
+//! - **Behaviour detection**: fixed-threshold anomaly checks from
+//!   `tatarus-behaviour-detector` on every otherwise-allowed call, per
+//!   delegation tree ([`BehaviourMonitor`]): step budget, call frequency, tool
+//!   repetition, identical-call loops and concurrency. Restrict-only, always on,
+//!   errors deny, counters advance on a deny, bounded per-tree state (`THR-050`,
+//!   `OBS-144`, `OBS-145`).
+//! - **Egress authority** ([`egress`]): the Engine's side of the boundary
+//!   sidecar's `/v1/egress/authorize` question. A pure, deterministic
+//!   [`EgressAuthority`] decides from a bounded destination table, the
+//!   delegation tree's revocation and taint state through [`EgressState`],
+//!   the shared freshness ladder, and the static taint floor; unknown
+//!   destinations, unknown agents and killed trees are denied.
+//!
+//! Gate order inside [`DecisionEngine::evaluate_call`]: Gate 4 (parse, schema,
+//! projection, zones, target, operation id), Gate 5a (Cedar), Gate 5b (advisor),
+//! holds, Gate 5c (budget reservation), permit coverage, Gate 5d (behaviour
+//! detector), then `Allow`.
 
 pub mod advisor;
+pub mod behaviour;
 pub mod budget;
 pub mod circuit_breaker;
 pub mod degraded;
+pub mod egress;
 pub mod engine;
 pub mod metrics;
 pub mod route_exemptions;
 pub mod state_verification;
 
 pub use advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
+pub use behaviour::{
+    BehaviourMonitor, BehaviourMonitorError, DEFAULT_TREE_IDLE, MAX_TRACKED_TREES, anomaly_reason,
+    anomaly_retry_after_secs, call_signature, tree_identity,
+};
 pub use budget::{
     BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy, BudgetStateError,
     DEFAULT_TXN_CALL_CAP, MAX_CONSUME_FUTURE_SKEW_MS, OutageShare, PERMISSIVE_RESET_DOMAIN,
     RESTRICTIVE_CONSUME_DOMAIN, SignedConsumeEvent, SignedWindowResetEvent, StreamBudgetVerdict,
     sign_consume_event, sign_consume_event_with_id, sign_window_reset_event,
+};
+pub use egress::{
+    DestinationClass, DestinationRule, DestinationTable, DestinationTableError, EgressAuthority,
+    EgressDecision, EgressDecisionRecord, EgressKind, EgressQuery, EgressState, Evaluated,
+    MAX_DESTINATIONS, MAX_HOST_BYTES, MAX_REASON_BYTES, ReasonCode, TreeState, Verdict,
+    bounded_reason, freshness_label,
 };
 pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,
