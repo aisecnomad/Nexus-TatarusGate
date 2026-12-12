@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -20,6 +20,7 @@ use tatarus_net::WorkloadIdentity;
 struct Cluster {
     root: tempfile::TempDir,
     address: SocketAddr,
+    standby: SocketAddr,
 }
 
 fn run(cmd: &mut Command) -> String {
@@ -42,19 +43,16 @@ fn private(path: &Path, value: &str) {
     file.write_all(value.as_bytes()).unwrap();
 }
 
-fn address() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 impl Cluster {
     fn start(server: &IssuedIdentity, ca: &DevCa, client_ca: &DevCa) -> Self {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
         let cluster = Cluster {
             root: tempfile::tempdir().unwrap(),
-            address: address(),
+            address: first.local_addr().unwrap(),
+            standby: second.local_addr().unwrap(),
         };
+        drop((first, second));
         let path = cluster.root.path();
         let data = path.join("primary");
         let password =
@@ -76,8 +74,9 @@ impl Cluster {
         private(
             &path.join("pgpass"),
             &Zeroizing::new(format!(
-                "{}:*:postgres:{}\n",
+                "{}:*:postgres:{2}\n{}:*:postgres:{2}\n",
                 cluster.address,
+                cluster.standby,
                 password.as_str()
             )),
         );
@@ -120,25 +119,31 @@ ssl_ca_file='writer-ca.crt'"
             GRANT USAGE ON SCHEMA tatarus_proof TO proof_writer;
             GRANT EXECUTE ON FUNCTION tatarus_proof.consume(text,uuid,bigint) TO proof_writer",
         );
-        run(cluster
-            .client("pg_basebackup")
+        cluster.sql("CREATE TABLE fixture_ready (id int)");
+        cluster.replicate("standby");
+        cluster
+    }
+
+    fn replicate(&self, name: &str) {
+        run(self
+            .client("pg_basebackup", self.address)
             .args(["--checkpoint=fast", "-R", "-D"])
-            .arg(path.join("standby")));
-        cluster.launch("standby", address().port());
-        cluster.sql("ALTER SYSTEM SET synchronous_standby_names='*'");
-        cluster.sql("SELECT pg_reload_conf()");
+            .arg(self.root.path().join(name)));
+        self.launch(name, self.standby.port());
+        self.sql("ALTER SYSTEM SET synchronous_standby_names='*'");
+        self.sql("SELECT pg_reload_conf()");
         let until = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
-        while cluster.sql("SELECT count(*) FROM pg_stat_replication WHERE state='streaming' AND sync_state='sync'") != "1" {
+        while self.sql("SELECT count(*) FROM pg_stat_replication WHERE state='streaming' AND sync_state='sync'") != "1" {
             assert!(Instant::now() < until, "standby did not synchronise");
             std::thread::sleep(Duration::from_millis(50));
         }
         // A streaming standby may still be replaying the base backup. Require
         // it to apply a real commit before exercising the 50ms request budget.
-        cluster.sql("SET synchronous_commit=remote_apply; CREATE TABLE fixture_ready (id int)");
-        cluster
+        self.sql("SET synchronous_commit=remote_apply; INSERT INTO fixture_ready VALUES (1)");
+        assert_eq!(self.sql_at(self.standby, "SELECT pg_is_in_recovery()"), "t");
     }
 
-    fn client(&self, program: &str) -> Command {
+    fn client(&self, program: &str, address: SocketAddr) -> Command {
         let mut cmd = Command::new(program);
         cmd.env("PGSSLMODE", "verify-ca")
             .env("PGSSLROOTCERT", self.root.path().join("ca.pem"))
@@ -149,7 +154,7 @@ ssl_ca_file='writer-ca.crt'"
                 "-h",
                 "127.0.0.1",
                 "-p",
-                &self.address.port().to_string(),
+                &address.port().to_string(),
                 "-U",
                 "postgres",
             ]);
@@ -157,7 +162,11 @@ ssl_ca_file='writer-ca.crt'"
     }
 
     fn sql(&self, sql: &str) -> String {
-        run(self.client("psql").args([
+        self.sql_at(self.address, sql)
+    }
+
+    fn sql_at(&self, address: SocketAddr, sql: &str) -> String {
+        run(self.client("psql", address).args([
             "-XqAt",
             "-v",
             "ON_ERROR_STOP=1",
@@ -166,6 +175,58 @@ ssl_ca_file='writer-ca.crt'"
             "-c",
             sql,
         ]))
+    }
+
+    // Compare the complete state without printing any of the retained identifiers.
+    fn state(&self, address: SocketAddr) -> String {
+        self.sql_at(
+            address,
+            "SELECT 'n' || row_to_json(n)::text FROM tatarus_proof.nonce n
+             UNION ALL SELECT 'w' || row_to_json(w)::text FROM tatarus_proof.collection w
+             UNION ALL SELECT 'm' || row_to_json(m)::text FROM tatarus_proof.limited_mint m
+             ORDER BY 1",
+        )
+    }
+
+    fn fence_and_promote(&mut self) {
+        // Explicit apply barrier before stopping the only writer. No old
+        // data directory may be started on the previous timeline afterward.
+        self.sql("SET synchronous_commit=remote_apply; INSERT INTO fixture_ready VALUES (2)");
+        let before = self.state(self.address);
+        assert!(!before.is_empty() && self.state(self.standby) == before);
+        let path = self.root.path();
+        let data = path.join("primary");
+        run(Command::new("pg_ctl").arg("-D").arg(&data).args([
+            "-m",
+            "immediate",
+            "-w",
+            "-t",
+            "10",
+            "stop",
+        ]));
+        fs::rename(&data, path.join("fenced-primary")).unwrap();
+        assert!(TcpStream::connect(self.address).is_err());
+        assert!(
+            !Command::new("pg_ctl")
+                .arg("-D")
+                .arg(&data)
+                .args(["-w", "-t", "2", "start"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        run(Command::new("pg_ctl")
+            .arg("-D")
+            .arg(path.join("standby"))
+            .args(["-w", "-t", "10", "promote"]));
+        std::mem::swap(&mut self.address, &mut self.standby);
+        assert!(TcpStream::connect(self.standby).is_err());
+        assert_eq!(self.sql("SELECT pg_is_in_recovery()"), "f");
+        assert!(
+            self.state(self.address) == before,
+            "promotion lost durable state"
+        );
     }
 
     fn launch(&self, name: &str, port: u16) {
@@ -184,7 +245,7 @@ ssl_ca_file='writer-ca.crt'"
 
 impl Drop for Cluster {
     fn drop(&mut self) {
-        for name in ["standby", "primary"] {
+        for name in ["replacement", "standby", "primary"] {
             let _stopped = Command::new("pg_ctl")
                 .arg("-D")
                 .arg(self.root.path().join(name))
@@ -219,9 +280,10 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         .unwrap(),
         Arc::new(SystemClock),
     );
-    let db = Cluster::start(&cert, &ca, &writer_ca);
+    let mut db = Cluster::start(&cert, &ca, &writer_ca);
+    let original = db.address;
     let config = |identity: &SpiffeId| Database {
-        address: db.address,
+        address: original,
         identity: identity.clone(),
         database: "postgres".into(),
         writer: "proof_writer".into(),
@@ -418,20 +480,81 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     // Duplicate operation with an amount that fits must have its own verdict.
     limited::exchange(Some(connect().await.unwrap()), 72, 10, Direct, 403).await;
     limited::exchange(Some(connect().await.unwrap()), 73, 60, Direct, 429).await;
-    // PostgreSQL remembers 60 while the restarted service has empty local totals.
-    // A definite refusal of 90 must leave the next 20 usable on this same tree.
+    // Withhold both responses. The late-conflict receipt exists and the lost
+    // WAL acknowledgement is ambiguous. Neither reservation may be refunded.
+    limited::exchange(Some(connect().await.unwrap()), 78, 10, LateConflict, 503).await;
+    assert_eq!(db.sql(count), "3|170");
+    limited::exchange(Some(connect().await.unwrap()), 76, 10, ReceiptOutage, 503).await;
+    assert_eq!(db.sql(count), "4|180");
+    let provider =
+        tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Es256).unwrap();
+    limited::federated_root(connect().await.unwrap(), &provider, false).await;
+    let stale = connect().await.unwrap();
+    db.fence_and_promote();
+    // A pre-cutover connection cannot mint through the old authority.
+    limited::exchange(Some(stale), 75, 20, Direct, 503).await;
+    let promoted = async || {
+        Database {
+            address: db.address,
+            ..config(&server)
+        }
+        .open(source.clone(), both)
+        .await
+    };
+    // The initial backup predates quorum configuration. A writable server
+    // alone is insufficient, and the old endpoint must never accept writes.
+    assert!(promoted().await.is_err());
+    db.replicate("replacement");
+    assert!(connect().await.is_err());
+    assert_eq!(db.sql(count), "4|180");
+    let recovered = promoted().await.unwrap();
+    assert_eq!(
+        recovered.consume(&actor, &nonce, expiry).await,
+        Err(ReplayError::AlreadyUsed)
+    );
+    let federation = Authority::Postgres(Box::new(recovered));
+    assert_eq!(
+        federation.admit_federated(key, until).await,
+        Err(ReplayError::AlreadyUsed)
+    );
+    limited::federated_root(promoted().await.unwrap(), &provider, true).await;
+    // A fresh service has no local totals. Duplicate and over-limit attempts
+    // must reach distinct decisions without a new receipt or another debit.
+    for operation in [72, 76, 78] {
+        limited::exchange(Some(promoted().await.unwrap()), operation, 10, Direct, 403).await;
+    }
+    limited::exchange(Some(promoted().await.unwrap()), 79, 21, Direct, 429).await;
+    assert_eq!(db.sql(count), "4|180");
+    // A definite refusal leaves the last 20 usable on this same tree.
     let mut restarted =
-        limited::exchange(Some(connect().await.unwrap()), 74, 90, Forwarded, 429).await;
-    assert_eq!(db.sql(count), "2|160");
+        limited::exchange(Some(promoted().await.unwrap()), 74, 90, Forwarded, 429).await;
     limited::exchange_again(&mut restarted, 75, 20, Forwarded, 200).await;
     drop(restarted);
-    assert_eq!(db.sql(count), "3|180");
-    // A late intent conflict withholds the token even when the WAL acknowledges it.
-    limited::exchange(Some(connect().await.unwrap()), 78, 10, LateConflict, 503).await;
-    assert_eq!(db.sql(count), "4|190");
-    // A lost Receipt WAL acknowledgement never refunds an uncertain debit.
-    limited::exchange(Some(connect().await.unwrap()), 76, 10, ReceiptOutage, 503).await;
     assert_eq!(db.sql(count), "5|200");
-    limited::exchange(Some(connect().await.unwrap()), 77, 1, Forwarded, 429).await;
+    limited::exchange(Some(promoted().await.unwrap()), 77, 1, Forwarded, 429).await;
     assert_eq!(db.sql(count), "5|200");
+    assert_eq!(db.sql_at(db.standby, count), "5|200");
+
+    // Delay remote_apply past the client's deadline on the replacement.
+    // The old connection cannot return a successful mint. Resolve the
+    // unknown outcome from both servers before trying the same operation.
+    let delayed = promoted().await.unwrap();
+    let uncertain = charge(81, 81, 81, 45);
+    db.sql_at(db.standby, "SELECT pg_wal_replay_pause()");
+    let result = delayed.reserve_mint(&uncertain).await;
+    db.sql_at(db.standby, "SELECT pg_wal_replay_resume()");
+    assert_eq!(result, Err(MintReservationError::Unavailable));
+    db.sql("SET synchronous_commit=remote_apply; INSERT INTO fixture_ready VALUES (3)");
+    assert_eq!(db.sql(count), "6|245");
+    assert_eq!(db.sql_at(db.standby, count), "6|245");
+    let resolved = promoted().await.unwrap();
+    assert_eq!(resolved.reserve_mint(&uncertain).await, reused);
+    for request in [charge(82, 81, 82, 56), charge(83, 83, 81, 56)] {
+        assert_eq!(resolved.reserve_mint(&request).await, exhausted);
+    }
+    assert_eq!(db.sql(count), "6|245");
+    assert!(
+        db.state(db.address) == db.state(db.standby),
+        "replacement state differs"
+    );
 }

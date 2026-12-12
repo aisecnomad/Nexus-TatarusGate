@@ -2,7 +2,7 @@
 
 Run the matcher, recorder, search service and custody client inside the compliance control room's allowed processing domain. Keep them off the request path. An independently authorized copy route must enforce the destination's data-class rules before handing content to `WatchList`. The store accepts only opaque copy, watch-entry and data-subject identifiers from that trusted intake. Matching text and copies are excluded from the store and ledger.
 
-Use a dedicated PostgreSQL database and require client certificates for two separate, non-owner roles. Apply `sql/watch.sql` as the migration owner. Give both service roles schema `USAGE`. Give the collector `INSERT` on `tatarus_watch.event`. Give the reader `SELECT` on that table and `INSERT` on `tatarus_watch.access_ledger`. Use a third role for private ledger review. Remove inherited grants, require TLS 1.3, and use a primary with `fsync` and synchronous commits. Bind the collector to its exact SPIFFE workload identity.
+Use a dedicated PostgreSQL database and require client certificates for two separate, non-owner roles. Apply `sql/watch.sql` as the migration owner. Give both service roles schema `USAGE`. Give the collector `INSERT` on `tatarus_watch.event`. Give the reader `SELECT` on that table and `INSERT` on `tatarus_watch.access_ledger`. For private ledger review, use a separate role. After the [quarterly access review migration](../../docs/how-to/watch-access-review.md), row security denies ledger reads by default. A grant alone is insufficient. Provision an independently approved read policy before relying on that role. Remove inherited grants, require TLS 1.3, and use a primary with `fsync` and synchronous commits. Bind the collector to its exact SPIFFE workload identity.
 
 Supply a compliance-approved, immutable retention schedule for each tenant and jurisdiction. Each period has a distinct authenticated-encryption key and a distinct secret for subject indexing. Both live under control-room custody alongside an independent access-ledger key with its own retention policy. Search requires two enrolled individuals to sign the exact subject, scope, caller and operation. The reader commits an encrypted access-ledger entry before returning results. Consume a new approval for a retry after an ambiguous response. For large results use separately approved searches scoped to individual periods. An oversized single period fails instead of returning a partial answer.
 
@@ -56,3 +56,22 @@ test key is gone, and a new dual-approved search returning only retained
 events. The fixture simulates removal from custody. Production recovery
 also needs proof of key destruction and reconciliation of the access
 ledger since the backup before allowing searches.
+
+## Key retirement
+
+Keep retirement credentials separate from collection and search. Enrol the
+operator SPIFFE identity and retirement quorum in `retirement::Worker`.
+Have two distinct people sign the `RETIRE_TYPE` grant over the operation,
+operator, tenant, jurisdiction, complete period and lifetime after the cutoff.
+The worker checks the authenticated peer, both signers and the immutable
+schedule before calling `RetirementCustody`. It checks the receipt against
+the exact request and re-reads the period before returning success.
+
+The custody implementation must independently check holds and grant expiry
+at commit, retire the encryption and index secrets everywhere, retain the
+attestation in the private ledger and deduplicate by operation and request.
+An ambiguous acknowledgement, partial deletion or a still-resolvable key
+needs reconciliation against custody. Retry the identical request only while
+it remains valid. Never restore a retired secret to resolve a failed read.
+The PostgreSQL fixture uses disposable in-process custody. A deployment must
+supply and independently qualify its actual custody provider.

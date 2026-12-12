@@ -42,6 +42,9 @@
 //! caller's own deadline cannot lengthen it. A token is never released after the deadline, so a
 //! caller that gave up and a service that answered agree that the call failed (ADR 0015).
 
+mod session_worker;
+pub use session_worker::SessionChecks;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -150,6 +153,7 @@ impl Route {
 /// The service and everything an endpoint needs besides it.
 pub struct TokenEndpoint {
     service: Mutex<TokenService>,
+    checks: Option<Arc<SessionChecks>>,
     roots: Arc<TrustRoots>,
     revocation: Arc<dyn RevocationSource>,
     log: Arc<dyn MintLog>,
@@ -201,6 +205,7 @@ impl TokenEndpoint {
     pub fn new(parts: EndpointParts) -> Self {
         Self {
             service: Mutex::new(parts.service),
+            checks: None,
             roots: parts.roots,
             revocation: parts.revocation,
             log: parts.log,
@@ -212,6 +217,17 @@ impl TokenEndpoint {
             refusals: RefusalLimiter::new(),
             admission: Admission::new(parts.admission),
         }
+    }
+
+    /// Runs the supplied provider policies when [`serve`] starts. Every user
+    /// root must name a verified session, including federated user roots.
+    /// The supplied policies replace the signed catalog's expiry-only defaults.
+    #[must_use]
+    pub fn new_with_session_checks(mut parts: EndpointParts, checks: SessionChecks) -> Self {
+        parts.service.configure_hosted_sessions(&checks.policies);
+        let mut endpoint = Self::new(parts);
+        endpoint.checks = Some(Arc::new(checks));
+        endpoint
     }
 
     pub(crate) fn with_writer(mut self, writer: Writer) -> Self {
@@ -461,6 +477,31 @@ impl TokenEndpoint {
                 trace,
             );
         }
+        // A provider result can close the tree while the mint is committing.
+        // Charged mints check both conditions in one lock in still_current.
+        if minted.token.cumulative_charge().is_none()
+            && self.checks.is_some()
+            && matches!(minted.token.claims.sub, tatarus_core::Subject::User(_))
+        {
+            let allowed = self
+                .with_service(|svc| svc.session_allows_release(&minted.token, self.clock.now()));
+            if !matches!(allowed, Ok(true)) {
+                return self.withhold(
+                    &minted,
+                    Reason::TreeExpired,
+                    "session authority lost while awaiting mint acknowledgement",
+                    trace,
+                );
+            }
+            if Instant::now() >= deadline {
+                return self.withhold(
+                    &minted,
+                    Reason::Overloaded,
+                    "deadline passed while rechecking session authority",
+                    trace,
+                );
+            }
+        }
         ok_response(&token_response(&minted.token, minted.at))
     }
 
@@ -527,6 +568,9 @@ impl TokenEndpoint {
             now >= minted.at
                 && now.as_secs() < minted.token.claims.exp
                 && service.cumulative_intent_current(&minted.token, now)
+                && (self.checks.is_none()
+                    || !matches!(minted.token.claims.sub, tatarus_core::Subject::User(_))
+                    || service.session_allows_release(&minted.token, now))
                 && self
                     .revocation
                     .current()
@@ -535,15 +579,14 @@ impl TokenEndpoint {
         .unwrap_or(false)
     }
 
-    /// Refuses a request whose mint has no record behind it, after taking the mint back as far
+    /// Refuses a request whose token cannot be released, after taking the mint back as far
     /// as it can be taken back ([`TokenService::withdraw`]).
     ///
     /// The token is dropped here and nobody holds it. What the mint committed to the service is
     /// the part that would stay: a root's tree and the pod bound to it would refuse that pod's
     /// next root for as long as the process runs, and a renewal would refuse the renewal of the
     /// token it replaced. An exchange is charged to its tree and stays so. What was done is in
-    /// the detail on the log line, with `why`, and not in the answer: the caller is told only
-    /// that the record is unavailable, and that it may ask again.
+    /// the detail on the log line, with `why`. The caller gets only the public refusal.
     fn withhold(
         &self,
         minted: &Minted,
@@ -1254,11 +1297,22 @@ pub async fn serve<S>(
 where
     S: std::future::Future<Output = ()>,
 {
+    let monitor = endpoint.clone();
+    let supervised = async move {
+        if let Some(ports) = monitor.checks.clone() {
+            tokio::select! {
+                () = shutdown => {}
+                () = session_worker::run(monitor, ports) => {}
+            }
+        } else {
+            shutdown.await;
+        }
+    };
     let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
         let endpoint = endpoint.clone();
         async move { endpoint.handle(request, &peer).await }
     };
-    tatarus_net::serve(listener, tls, limits, handler, shutdown).await
+    tatarus_net::serve(listener, tls, limits, handler, supervised).await
 }
 
 #[cfg(test)]

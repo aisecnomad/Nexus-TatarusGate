@@ -1466,3 +1466,101 @@ async fn replica_union_requires_every_replica_and_retries_after_recovery() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn replica_union_rejects_lost_or_rewritten_prefixes_even_when_the_quorum_is_unchanged() {
+    use tatarus_crypto::{RootKeyClass, RootSigner, sha256};
+    use tatarus_wal::{ReplicaCheckpoint, UnionError};
+
+    let mut cluster = Cluster::new(3).await;
+    let reader = cluster.transport(&auditor(), None);
+    let writer = cluster.transport(&engine(), None);
+    let grants = default_access();
+    let first = cluster.intent(7);
+    for spec in cluster.specs() {
+        writer.append(&spec, &first, soon()).await.unwrap();
+    }
+    let store = cluster.pki.checkpoint_store();
+    let policy = crate::common::access_policy();
+    let signer = RootSigner::new(
+        &store,
+        RootKeyClass::LedgerCheckpoint,
+        &policy.ledger_checkpoint,
+    )
+    .unwrap();
+    let scan = union_reader(&cluster, &grants)
+        .read(&reader, NOW, soon())
+        .await
+        .unwrap();
+    let issued = scan.sign_checkpoint(&signer).unwrap();
+    let pin = sha256(&issued.payload);
+    let bytes = canonical_bytes_of(&issued).unwrap();
+    let envelope = parse_as(&bytes, &Limits::new(65536, 8, 128)).unwrap();
+    let checkpoint = ReplicaCheckpoint::verify(&envelope, pin, &cluster.pki.roots, NOW).unwrap();
+    let wrong_key = RootSigner::new(&store, RootKeyClass::Issuer, &policy.issuer).unwrap();
+    assert!(scan.sign_checkpoint(&wrong_key).is_err());
+    let bad = dsse::sign(&issued.payload_type, &issued.payload, &[&wrong_key]).unwrap();
+    assert!(ReplicaCheckpoint::verify(&bad, pin, &cluster.pki.roots, NOW).is_err());
+    let rejected = union_reader(&cluster, &WalAccess::new())
+        .read(&reader, NOW, soon())
+        .await
+        .unwrap();
+    assert!(!rejected.unverified().is_empty());
+    assert!(rejected.sign_checkpoint(&signer).is_err());
+
+    // A different reader roster cannot turn a missing replica into a clean scan.
+    let reduced = tatarus_wal::UnionReader::new(
+        Replication::quorum(cluster.specs()[..2].to_vec(), 2).unwrap(),
+        &cluster.pki.roots,
+        &grants,
+        100,
+    );
+    assert!(matches!(
+        reduced.read_after(&reader, NOW, soon(), &checkpoint).await,
+        Err(UnionError::Checkpoint)
+    ));
+
+    // An independently appended record under the old head is valid even
+    // when it is present only on one replica. A stale checkpoint is refused.
+    let second = cluster.intent(8);
+    let replica = cluster.replicas[2].spec();
+    writer.append(&replica, &second, soon()).await.unwrap();
+    let next = union_reader(&cluster, &grants)
+        .read_after(&reader, NOW, soon(), &checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(next.records().intents.len(), 2);
+    let new_checkpoint = next.sign_checkpoint(&signer).unwrap();
+    let new_pin = sha256(&new_checkpoint.payload);
+    assert!(ReplicaCheckpoint::verify(&envelope, new_pin, &cluster.pki.roots, NOW).is_err());
+    let latest =
+        ReplicaCheckpoint::verify(&new_checkpoint, new_pin, &cluster.pki.roots, NOW).unwrap();
+
+    cluster.replicas[2].stop().await;
+    let retained = std::mem::replace(&mut cluster.replicas[2].dir, TempDir::new().unwrap());
+    cluster.replicas[2].restart().await;
+    assert!(matches!(
+        union_reader(&cluster, &grants).read_after(&reader, NOW, soon(), &latest).await,
+        Err(UnionError::History(id)) if id == replica.identity
+    ));
+    // The same signed operations in the opposite order deduplicate to the
+    // same union and the same head position, but change this replica's past.
+    writer.append(&replica, &second, soon()).await.unwrap();
+    writer.append(&replica, &first, soon()).await.unwrap();
+    assert!(matches!(
+        union_reader(&cluster, &grants).read_after(&reader, NOW, soon(), &latest).await,
+        Err(UnionError::History(id)) if id == replica.identity
+    ));
+    cluster.replicas[2].stop().await;
+    cluster.replicas[2].dir = retained;
+    cluster.replicas[2].restart().await;
+    let retry = union_reader(&cluster, &grants)
+        .read_after(&reader, NOW, soon(), &latest)
+        .await
+        .unwrap();
+    assert_eq!(retry.records(), next.records());
+    assert_eq!(
+        retry.sign_checkpoint(&signer).unwrap().payload,
+        new_checkpoint.payload
+    );
+}

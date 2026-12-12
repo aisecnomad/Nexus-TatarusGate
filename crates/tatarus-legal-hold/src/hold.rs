@@ -66,12 +66,9 @@ pub enum HoldTarget {
 
 /// Who placed or lifted a hold.
 ///
-/// The specification does not say which role may do so (OBS-Q16). The
-/// register therefore records whoever the embedding service presents, a
-/// person by opaque [`PersonId`] or a workload by [`SpiffeId`], and leaves the
-/// decision to the [`HoldAuthority`](crate::HoldAuthority) port. Serialised as
-/// `{"type":"person","id":"person:..."}` or
-/// `{"type":"workload","id":"spiffe://..."}`.
+/// The embedding service derives this identity from the authenticated session.
+/// Only people enrolled as tenant compliance reviewers may administer holds.
+/// Workloads remain representable for explicit refusals and historical evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum Actor {
@@ -192,9 +189,20 @@ impl HoldSpec {
     }
 }
 
-/// The lifting of a hold: who lifted it and when.
+/// The first independent approval for one active hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Endorsement {
+    /// Authenticated first reviewer.
+    pub by: Actor,
+    /// Trusted time of the first review.
+    pub at: UnixMillis,
+}
+
+/// Both decisions that lifted the hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lift {
+    /// Independent approval rechecked at release.
+    pub endorsement: Endorsement,
     /// Who lifted the hold.
     pub by: Actor,
     /// When it was lifted.
@@ -204,8 +212,8 @@ pub struct Lift {
 /// A hold as the register keeps it.
 ///
 /// A hold is active from the moment it is placed until it is lifted. It has
-/// no expiry of its own: time never ends a hold, only an actor the port
-/// authorises does. Once lifted it stays in the register as a record, with
+/// no expiry of its own: time never ends a hold, only two distinct authorized
+/// compliance reviewers can lift it. Once lifted it stays in the register as a record, with
 /// `lifted` set, and names nothing for the purposes of retention or erasure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {

@@ -1,0 +1,651 @@
+//! The spool's directory and segment files: opening, recovery after a crash,
+//! appending and reading frames.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use tatarus_audit_ledger::merkle::hash_leaf;
+use tatarus_audit_ledger::{
+    CheckpointPayload, NodeInstanceId, ReceiptEnvelopePayload, SignedCheckpoint, SignedReceipt,
+};
+use tatarus_canon::{Limits, parse_as};
+use tatarus_core::{KeyId, Sha256Digest};
+use tatarus_crypto::aead::SealingKey;
+use tatarus_crypto::sha256;
+
+use crate::SpoolError;
+use crate::format::{
+    ChainState, Entry, FrameError, LENGTH_PREFIX, LENGTH_PREFIX_BYTES, MAX_SEALED_BYTES,
+    SEGMENT_FORMAT, SegmentHeader, open_frame, parse_segment_name, seal_frame, segment_name,
+};
+
+/// The mode of the spool directory.
+const DIRECTORY_MODE: u32 = 0o700;
+/// The mode of a segment file.
+const FILE_MODE: u32 = 0o600;
+/// The permission bits of the group and of others.
+const OTHERS_MASK: u32 = 0o077;
+/// Limits for parsing a payload inside an entry the spool wrote itself.
+const PAYLOAD_LIMITS: Limits = Limits::new(MAX_SEALED_BYTES, 16, 4096);
+
+pub(crate) fn io_error(during: &'static str) -> impl FnOnce(io::Error) -> SpoolError {
+    move |source| SpoolError::Io { during, source }
+}
+
+/// The spool directory, locked against a second opener for as long as this
+/// value lives. The lock belongs to the open file description, so the
+/// operating system releases it when the process ends, however it ends.
+#[derive(Debug)]
+pub(crate) struct Directory {
+    pub(crate) path: PathBuf,
+    _lock: File,
+}
+
+impl Directory {
+    /// Checks that `path` is a plain directory that only its owner can use,
+    /// creating it with mode 0700 first if `create` is set and it does not
+    /// exist, and locks it.
+    pub(crate) fn open(path: &Path, create: bool) -> Result<Self, SpoolError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                check_plain(path, true)?;
+            }
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                DirBuilder::new()
+                    .mode(DIRECTORY_MODE)
+                    .create(path)
+                    .map_err(io_error("creating the spool directory"))?;
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    sync_directory(parent).map_err(io_error("syncing the parent directory"))?;
+                }
+                check_plain(path, true)?;
+            }
+            Err(source) => {
+                return Err(SpoolError::Io {
+                    during: "inspecting the spool directory",
+                    source,
+                });
+            }
+        }
+        let lock = File::open(path).map_err(io_error("opening the spool directory"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(SpoolError::InUse),
+            Err(fs::TryLockError::Error(source)) => {
+                return Err(SpoolError::Io {
+                    during: "locking the spool directory",
+                    source,
+                });
+            }
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            _lock: lock,
+        })
+    }
+
+    /// Makes the directory's entries durable: a created or removed file.
+    pub(crate) fn sync(&self) -> Result<(), SpoolError> {
+        sync_directory(&self.path).map_err(io_error("syncing the spool directory"))
+    }
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Checks that `path` is a plain directory or file, not a link, that only its
+/// owner can use.
+fn check_plain(path: &Path, directory: bool) -> Result<(), SpoolError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(io_error("inspecting an entry of the spool"))?;
+    let kind = if directory {
+        metadata.file_type().is_dir()
+    } else {
+        metadata.file_type().is_file()
+    };
+    if !kind {
+        return Err(SpoolError::NotPlain);
+    }
+    if metadata.mode() & OTHERS_MASK != 0 {
+        return Err(SpoolError::InsecurePermissions);
+    }
+    Ok(())
+}
+
+/// What is known about one segment file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Segment {
+    /// The index of its header, which names it.
+    pub(crate) first_index: u64,
+    /// The audit key that signs its entries.
+    pub(crate) signer: KeyId,
+    /// Where it is.
+    pub(crate) path: PathBuf,
+    /// Its durable length in bytes.
+    pub(crate) len: u64,
+    /// The index of its last durable entry.
+    pub(crate) last_index: u64,
+}
+
+impl Segment {
+    /// The receipts and checkpoints in it: every entry but the header.
+    pub(crate) const fn entries(&self) -> u64 {
+        self.last_index.saturating_sub(self.first_index)
+    }
+}
+
+/// Whether recovery may change the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode<'a> {
+    /// Cut what a crash left partly written, and start a new spool, written
+    /// by this audit key, in an empty directory.
+    Repair(&'a KeyId),
+    /// Change nothing: ignore a partly written end.
+    ReadOnly,
+}
+
+/// What recovery found in the directory.
+#[derive(Debug)]
+pub(crate) struct Recovered {
+    /// The segments, oldest first. Empty only for an empty directory read
+    /// without repair.
+    pub(crate) segments: Vec<Segment>,
+    /// The chain after the last entry.
+    pub(crate) chain: ChainState,
+}
+
+/// Reads every segment, checks that the entries form one unbroken chain of
+/// this stream and, when repairing, cuts a partly written frame from the end
+/// of the last segment.
+///
+/// With [`Mode::Repair`] an empty directory gets the first segment of a new
+/// spool.
+pub(crate) fn recover(
+    dir: &Directory,
+    stream: &NodeInstanceId,
+    key: &SealingKey,
+    mode: Mode<'_>,
+) -> Result<Recovered, SpoolError> {
+    let repair = matches!(mode, Mode::Repair(_));
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&dir.path).map_err(io_error("listing the spool directory"))? {
+        let entry = entry.map_err(io_error("listing the spool directory"))?;
+        let name = entry.file_name();
+        let Some(first_index) = name.to_str().and_then(parse_segment_name) else {
+            continue;
+        };
+        check_plain(&entry.path(), false)?;
+        found.push((first_index, entry.path()));
+    }
+    found.sort_by_key(|(first_index, _)| *first_index);
+
+    let last_position = found.len().checked_sub(1);
+    let mut segments: Vec<Segment> = Vec::with_capacity(found.len());
+    let mut chain: Option<ChainState> = None;
+    for (position, (first_index, path)) in found.into_iter().enumerate() {
+        let is_last = Some(position) == last_position;
+        if let Some(previous) = segments.last()
+            && previous.last_index.checked_add(1) != Some(first_index)
+        {
+            return Err(SpoolError::Gap);
+        }
+        let scanned = scan_segment(&path, first_index, stream, key, chain.as_ref(), is_last)
+            .map_err(|error| {
+                // Nothing of the spool opens: the key, or the stream, is not
+                // the one it was written for.
+                if segments.is_empty() && matches!(error, SpoolError::Damaged { offset: 0, .. }) {
+                    SpoolError::WrongKey
+                } else {
+                    error
+                }
+            })?;
+        match scanned {
+            Scanned::Complete {
+                segment,
+                chain: end,
+                cut,
+            } => {
+                if cut > 0 && repair {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .map_err(io_error("opening a segment to cut its tail"))?;
+                    file.set_len(segment.len)
+                        .map_err(io_error("cutting a partly written frame"))?;
+                    file.sync_all()
+                        .map_err(io_error("syncing a segment after cutting it"))?;
+                }
+                segments.push(segment);
+                chain = Some(end);
+            }
+            Scanned::NoHeader => {
+                // Only the last segment can lack its header: the writer was
+                // creating it when the process ended, and the segment before
+                // it, which the writer had not finished with, holds the chain.
+                // A segment alone always has its header, since the header of
+                // a segment is durable before an older one is deleted. The
+                // first segment of a new spool is the one exception: it
+                // holds nothing, and starts the chain from nothing. So a
+                // spool that holds nothing opens under any key.
+                if segments.is_empty() && first_index != 1 {
+                    return Err(SpoolError::WrongKey);
+                }
+                if repair {
+                    fs::remove_file(&path)
+                        .map_err(io_error("removing a segment with no header"))?;
+                    dir.sync()?;
+                }
+            }
+        }
+    }
+
+    match chain {
+        Some(chain) => Ok(Recovered { segments, chain }),
+        None => {
+            let chain = ChainState::genesis();
+            let Mode::Repair(signer) = mode else {
+                return Ok(Recovered {
+                    segments: Vec::new(),
+                    chain,
+                });
+            };
+            let (_, segment) = create_segment(dir, stream, key, signer, 1, &chain)?;
+            Ok(Recovered {
+                segments: vec![segment],
+                chain,
+            })
+        }
+    }
+}
+
+enum Scanned {
+    Complete {
+        segment: Segment,
+        chain: ChainState,
+        /// Bytes after the last whole frame, to be cut.
+        cut: u64,
+    },
+    /// The file has no complete header frame. Allowed only for the last.
+    NoHeader,
+}
+
+/// Reads one segment and replays its entries over `before`, the chain at the
+/// end of the segment before it.
+///
+/// Only the end of the last segment may be cut, and only what a crash can
+/// leave there: a frame that runs past the end of the file, or a frame that
+/// does not open with nothing but zero bytes after it (a file system may show
+/// zeros where an unsynchronised write did not land). Anything else that does
+/// not open, or that opens and does not continue the chain, is damage.
+fn scan_segment(
+    path: &Path,
+    first_index: u64,
+    stream: &NodeInstanceId,
+    key: &SealingKey,
+    before: Option<&ChainState>,
+    is_last: bool,
+) -> Result<Scanned, SpoolError> {
+    let mut file = File::open(path).map_err(io_error("opening a segment"))?;
+    let metadata = file.metadata().map_err(io_error("inspecting a segment"))?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(SpoolError::NotPlain);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(io_error("reading a segment"))?;
+
+    let damaged = |offset: usize| SpoolError::Damaged {
+        first_index,
+        offset: u64::try_from(offset).unwrap_or(u64::MAX),
+    };
+    let only_zeros_from = |from: usize| {
+        bytes
+            .get(from..)
+            .is_none_or(|rest| rest.iter().all(|b| *b == 0))
+    };
+    let mut offset = 0usize;
+    let mut index = first_index;
+    let mut state: Option<(KeyId, ChainState)> = None;
+    while offset < bytes.len() {
+        let rest = bytes.get(offset..).unwrap_or_default();
+        let (frame, frame_end) = match split_frame(rest) {
+            Split::Whole(frame) => {
+                let end = offset
+                    .checked_add(LENGTH_PREFIX)
+                    .and_then(|o| o.checked_add(frame.len()))
+                    .ok_or_else(|| damaged(offset))?;
+                (frame, end)
+            }
+            Split::Incomplete if is_last => break,
+            Split::Incomplete | Split::TooLong => return Err(damaged(offset)),
+        };
+        let entry = match open_frame(key, stream, first_index, index, frame) {
+            Ok(entry) => entry,
+            Err(FrameError::Damaged) if is_last && only_zeros_from(frame_end) => break,
+            Err(FrameError::Damaged | FrameError::Encode | FrameError::Seal(_)) => {
+                return Err(damaged(offset));
+            }
+        };
+        state = Some(match state.take() {
+            None => {
+                let Entry::Segment(header) = entry else {
+                    return Err(damaged(offset));
+                };
+                let chain = check_header(&header, stream, first_index, before)
+                    .ok_or_else(|| damaged(offset))?;
+                (header.signer, chain)
+            }
+            Some((signer, mut chain)) => {
+                replay(&mut chain, &entry, stream).ok_or_else(|| damaged(offset))?;
+                (signer, chain)
+            }
+        });
+        offset = frame_end;
+        index = index.checked_add(1).ok_or_else(|| damaged(offset))?;
+    }
+
+    let total = u64::try_from(bytes.len()).map_err(|_| damaged(0))?;
+    let len = u64::try_from(offset).map_err(|_| damaged(offset))?;
+    let Some((signer, chain)) = state else {
+        return if is_last {
+            Ok(Scanned::NoHeader)
+        } else {
+            Err(damaged(0))
+        };
+    };
+    Ok(Scanned::Complete {
+        segment: Segment {
+            first_index,
+            signer,
+            path: path.to_path_buf(),
+            len,
+            last_index: index.checked_sub(1).ok_or_else(|| damaged(offset))?,
+        },
+        chain,
+        cut: total.saturating_sub(len),
+    })
+}
+
+/// How the bytes at the start of a frame read.
+enum Split<'a> {
+    /// The whole frame: its sealed bytes.
+    Whole(&'a [u8]),
+    /// The length, or the bytes it announces, run past the end.
+    Incomplete,
+    /// The length is over the limit. The writer never writes one.
+    TooLong,
+}
+
+/// Splits the frame at the start of `bytes`.
+fn split_frame(bytes: &[u8]) -> Split<'_> {
+    let Some((prefix, rest)) = bytes.split_at_checked(LENGTH_PREFIX) else {
+        return Split::Incomplete;
+    };
+    let mut length = [0u8; LENGTH_PREFIX];
+    length.copy_from_slice(prefix);
+    let Ok(length) = usize::try_from(u32::from_be_bytes(length)) else {
+        return Split::TooLong;
+    };
+    if length > MAX_SEALED_BYTES {
+        return Split::TooLong;
+    }
+    rest.get(..length).map_or(Split::Incomplete, Split::Whole)
+}
+
+/// The chain a header starts, if the header belongs here.
+fn check_header(
+    header: &SegmentHeader,
+    stream: &NodeInstanceId,
+    first_index: u64,
+    before: Option<&ChainState>,
+) -> Option<ChainState> {
+    let fits = header.format == SEGMENT_FORMAT
+        && &header.stream == stream
+        && header.first_index == first_index
+        && header.chain.is_consistent()
+        // The chain as the segments before it left it, or that chain with
+        // its checkpoints resumed: what a compaction writes, found next to
+        // the segments it was to replace when a crash came between.
+        && before.is_none_or(|before| before == &header.chain || header.chain.resumes(before))
+        && (before.is_some() || first_index != 1 || header.chain == ChainState::genesis());
+    fits.then(|| header.chain.clone())
+}
+
+/// Applies one receipt or checkpoint to `chain`, if it continues it.
+pub(crate) fn replay(chain: &mut ChainState, entry: &Entry, stream: &NodeInstanceId) -> Option<()> {
+    match entry {
+        Entry::Segment(_) => None,
+        Entry::Receipt(receipt) => {
+            let link = receipt_link(receipt, chain, stream)?;
+            chain.tree.push(link.leaf)?;
+            chain.prev_link = Some(link.hash);
+            chain.next_seq = chain.next_seq.checked_add(1)?;
+            Some(())
+        }
+        Entry::Checkpoint(checkpoint) => {
+            let payload = checkpoint_payload(checkpoint)?;
+            let continues = &payload.instance_id() == stream
+                && payload.checkpoint_seq == chain.next_checkpoint_seq
+                && payload.tree_size == chain.tree.size
+                && payload.merkle_root == chain.tree.root()
+                && payload.last_receipt_link_hash == chain.prev_link
+                && chain
+                    .last_checkpoint_at
+                    .is_none_or(|last| payload.signed_at >= last);
+            if !continues {
+                return None;
+            }
+            chain.next_checkpoint_seq = chain.next_checkpoint_seq.checked_add(1)?;
+            chain.last_checkpoint_at = Some(payload.signed_at);
+            chain.last_checkpoint_size = Some(payload.tree_size);
+            Some(())
+        }
+    }
+}
+
+/// The two hashes a receipt adds to the chain.
+pub(crate) struct Link {
+    /// What the next receipt records as `prev_receipt_hash`.
+    pub(crate) hash: Sha256Digest,
+    /// The RFC 6962 leaf hash of the receipt in the Merkle tree.
+    pub(crate) leaf: Sha256Digest,
+}
+
+/// The links of `receipt`, if it is the next receipt of `stream`'s chain.
+fn receipt_link(
+    receipt: &SignedReceipt,
+    chain: &ChainState,
+    stream: &NodeInstanceId,
+) -> Option<Link> {
+    let payload: ReceiptEnvelopePayload =
+        parse_as(&receipt.envelope.payload, &PAYLOAD_LIMITS).ok()?;
+    let continues = &payload.body.instance_id() == stream
+        && payload.body.seq == chain.next_seq
+        && payload.prev_receipt_hash == chain.prev_link;
+    continues.then(|| Link {
+        hash: sha256(&receipt.envelope.payload),
+        leaf: hash_leaf(&receipt.envelope.payload),
+    })
+}
+
+/// The payload a checkpoint envelope carries.
+pub(crate) fn checkpoint_payload(checkpoint: &SignedCheckpoint) -> Option<CheckpointPayload> {
+    parse_as(&checkpoint.envelope.payload, &PAYLOAD_LIMITS).ok()
+}
+
+/// The sequence number of a receipt the spool wrote.
+pub(crate) fn receipt_seq(receipt: &SignedReceipt) -> Option<u64> {
+    let payload: ReceiptEnvelopePayload =
+        parse_as(&receipt.envelope.payload, &PAYLOAD_LIMITS).ok()?;
+    Some(payload.body.seq)
+}
+
+/// Creates the segment that starts at `first_index`, writes its header with
+/// `chain`, and makes both the file and its name durable.
+pub(crate) fn create_segment(
+    dir: &Directory,
+    stream: &NodeInstanceId,
+    key: &SealingKey,
+    signer: &KeyId,
+    first_index: u64,
+    chain: &ChainState,
+) -> Result<(File, Segment), SpoolError> {
+    let header = Entry::Segment(SegmentHeader {
+        format: SEGMENT_FORMAT.to_owned(),
+        stream: stream.clone(),
+        first_index,
+        signer: signer.clone(),
+        chain: chain.clone(),
+    });
+    let frame =
+        seal_frame(key, stream, first_index, first_index, &header).map_err(|_| SpoolError::Key)?;
+    let path = dir.path.join(segment_name(first_index));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .mode(FILE_MODE)
+        .open(&path)
+        .map_err(io_error("creating a segment"))?;
+    file.write_all(&frame)
+        .map_err(io_error("writing a segment header"))?;
+    file.sync_data()
+        .map_err(io_error("syncing a segment header"))?;
+    dir.sync()?;
+    let len = u64::try_from(frame.len()).map_err(|_| SpoolError::Key)?;
+    Ok((
+        file,
+        Segment {
+            first_index,
+            signer: signer.clone(),
+            path,
+            len,
+            last_index: first_index,
+        },
+    ))
+}
+
+/// Replaces `segments` by one segment that holds only `end`, the chain after
+/// their last entry, signed from then on by `signer`. Only once the ledger
+/// holds every entry in them: what they hold is not kept.
+pub(crate) fn compact(
+    dir: &Directory,
+    stream: &NodeInstanceId,
+    key: &SealingKey,
+    signer: &KeyId,
+    segments: &[Segment],
+    end: &ChainState,
+) -> Result<Option<Segment>, SpoolError> {
+    let Some(last) = segments.last() else {
+        return Ok(None);
+    };
+    if segments.len() == 1 && last.entries() == 0 && &last.signer == signer {
+        return Ok(None);
+    }
+    let first_index = last.last_index.checked_add(1).ok_or(SpoolError::Gap)?;
+    let (_file, segment) = create_segment(dir, stream, key, signer, first_index, end)?;
+    for old in segments {
+        remove_segment(dir, old)?;
+    }
+    Ok(Some(segment))
+}
+
+/// Opens the last segment to append to it.
+pub(crate) fn reopen_for_append(segment: &Segment) -> Result<File, SpoolError> {
+    OpenOptions::new()
+        .append(true)
+        .open(&segment.path)
+        .map_err(io_error("opening the last segment"))
+}
+
+/// Removes a segment the ledger holds, and makes the removal durable before
+/// the next one, so that a crash leaves the remaining segments contiguous.
+pub(crate) fn remove_segment(dir: &Directory, segment: &Segment) -> Result<(), SpoolError> {
+    fs::remove_file(&segment.path).map_err(io_error("removing a delivered segment"))?;
+    dir.sync()
+}
+
+/// Reads entries of one segment in order, from a given place.
+#[derive(Debug)]
+pub(crate) struct SegmentReader {
+    file: File,
+    first_index: u64,
+    /// The byte where the next frame starts.
+    offset: u64,
+    /// The index of the next frame.
+    next_index: u64,
+}
+
+impl SegmentReader {
+    /// A reader at the start of `segment`.
+    pub(crate) fn open(segment: &Segment) -> Result<Self, SpoolError> {
+        let file = File::open(&segment.path).map_err(io_error("opening a segment to read"))?;
+        Ok(Self {
+            file,
+            first_index: segment.first_index,
+            offset: 0,
+            next_index: segment.first_index,
+        })
+    }
+
+    /// The segment this reader reads.
+    pub(crate) const fn first_index(&self) -> u64 {
+        self.first_index
+    }
+
+    /// The next entry, if one is durable within `durable_len` bytes.
+    pub(crate) fn next(
+        &mut self,
+        durable_len: u64,
+        stream: &NodeInstanceId,
+        key: &SealingKey,
+    ) -> Result<Option<(u64, Entry)>, SpoolError> {
+        let damaged = SpoolError::Damaged {
+            first_index: self.first_index,
+            offset: self.offset,
+        };
+        let Some(header_end) = self.offset.checked_add(LENGTH_PREFIX_BYTES) else {
+            return Err(damaged);
+        };
+        if header_end > durable_len {
+            return Ok(None);
+        }
+        self.file
+            .seek(SeekFrom::Start(self.offset))
+            .map_err(io_error("seeking in a segment"))?;
+        let mut prefix = [0u8; LENGTH_PREFIX];
+        self.file
+            .read_exact(&mut prefix)
+            .map_err(io_error("reading a frame length"))?;
+        let length = u32::from_be_bytes(prefix);
+        let (Ok(size), Some(frame_end)) = (
+            usize::try_from(length),
+            header_end.checked_add(u64::from(length)),
+        ) else {
+            return Err(damaged);
+        };
+        if size > MAX_SEALED_BYTES || frame_end > durable_len {
+            // Durable bytes are whole frames: the writer publishes a length
+            // only after the frames in it are synchronised.
+            return Err(damaged);
+        }
+        let mut sealed = vec![0u8; size];
+        self.file
+            .read_exact(&mut sealed)
+            .map_err(io_error("reading a frame"))?;
+        let index = self.next_index;
+        let entry =
+            open_frame(key, stream, self.first_index, index, &sealed).map_err(|_| damaged)?;
+        let Some(next_index) = index.checked_add(1) else {
+            return Err(SpoolError::Damaged {
+                first_index: self.first_index,
+                offset: self.offset,
+            });
+        };
+        self.offset = frame_end;
+        self.next_index = next_index;
+        Ok(Some((index, entry)))
+    }
+}

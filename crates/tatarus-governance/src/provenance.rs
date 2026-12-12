@@ -105,6 +105,25 @@ pub fn authorize_image(
         return Err(EvidenceError::Scope);
     }
     inventory.check_workload(candidate.identity, candidate.image_digest, now)?;
+    check_builder(candidate, provenance, pin, now)?;
+    Ok(VerifiedImage {
+        image: candidate.image_digest,
+        identity: candidate.identity.clone(),
+        inventory: inventory.digest(),
+    })
+}
+
+pub(crate) fn check_builder(
+    candidate: &Candidate<'_>,
+    provenance: &[u8],
+    pin: &BuilderPin,
+    now: UnixMillis,
+) -> Result<(), EvidenceError> {
+    if candidate.identity.namespace().as_ref() != Some(&pin.tenant)
+        || pin.certified_level < candidate.minimum_level
+    {
+        return Err(EvidenceError::Scope);
+    }
     if pin.builder_id.is_empty()
         || pin.build_type.is_empty()
         || pin.source.is_empty()
@@ -148,11 +167,7 @@ pub fn authorize_image(
     if material.digest.get("sha1") != Some(&pin.revision) || materials.next().is_some() {
         return Err(EvidenceError::Subject);
     }
-    Ok(VerifiedImage {
-        image: candidate.image_digest,
-        identity: candidate.identity.clone(),
-        inventory: inventory.digest(),
-    })
+    Ok(())
 }
 
 fn revision_is_sha1(revision: &str) -> bool {

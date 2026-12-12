@@ -34,7 +34,7 @@ pub const MODEL_ROUTE_OUTAGE_LEASE: Duration = Duration::from_secs(60);
 /// is unreachable or misses its 250 ms deadline (`DEP-121`, `DEP-122`).
 pub const DEFAULT_VAULT_RETRY_AFTER_SECS: u32 = 5;
 
-/// Maximum number of model-route leases held in memory (bounded-memory guard).
+/// Maximum number of model-route leases held in memory across all caller roles.
 pub const MAX_MODEL_LEASES: usize = 4_096;
 
 /// Maximum number of redeemed single-use proofs (call handles and approval-bound
@@ -73,7 +73,7 @@ pub enum RouteKind {
 /// Request sent by the egress boundary to [`VaultBroker::release_for_egress`].
 #[derive(Debug, Clone)]
 pub struct CredentialReleaseRequest<'a> {
-    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    /// Derive from the authenticated peer via [`CallerRole::from_authenticated_egress`].
     pub caller_role: CallerRole,
     /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
     pub route_kind: RouteKind,
@@ -107,7 +107,7 @@ pub struct CredentialReleaseRequest<'a> {
 /// using a sealed [`VerifiedReleaseProof`] (`F101-3`, `TG-AUD-019`).
 #[derive(Debug, Clone)]
 pub struct VerifiedCredentialReleaseRequest<'a> {
-    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    /// Derive from the authenticated peer via [`CallerRole::from_authenticated_egress`].
     pub caller_role: CallerRole,
     /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
     pub route_kind: RouteKind,
@@ -340,20 +340,22 @@ struct ModelLeaseEntry {
     lease_expires_at: UnixMillis,
 }
 
-/// A model-route outage lease is for one backend. A lease taken for `echo-tool`
-/// must not be served to `stripe-api`, even when both name the same secret
-/// (`TG-AUD-017`).
+/// Each boundary role holds its own lease for a backend and grant. A successful
+/// gateway refresh must not replace a sidecar's credential or extend its lease.
+/// Different backends stay separate even when they name the same secret (`TG-AUD-017`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ModelLeaseKey {
     backend: BackendName,
     secret: VaultSecretRef,
+    caller_role: CallerRole,
 }
 
 impl ModelLeaseKey {
-    fn new(backend: &BackendName, secret: &VaultSecretRef) -> Self {
+    fn new(request: &CredentialReleaseRequest<'_>, secret: &VaultSecretRef) -> Self {
         Self {
-            backend: backend.clone(),
+            backend: request.target_backend.clone(),
             secret: secret.clone(),
+            caller_role: request.caller_role,
         }
     }
 }
@@ -565,7 +567,7 @@ impl VaultBroker {
         allow_model_lease: bool,
     ) -> ReleaseOutcome {
         // 1. Direct agent read is ALWAYS forbidden (`PRIN-133`, `ARCH-072`).
-        if request.caller_role != CallerRole::EgressGateway {
+        if !request.caller_role.may_release() {
             return ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
@@ -809,7 +811,7 @@ impl VaultBroker {
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
                     let lease_cred = cred.clone_for_model_lease(cred.expires_at());
                     self.store_model_lease(
-                        ModelLeaseKey::new(request.target_backend, secret_ref),
+                        ModelLeaseKey::new(request, secret_ref),
                         ModelLeaseEntry {
                             issued_at: now,
                             credential: lease_cred,
@@ -831,38 +833,33 @@ impl VaultBroker {
                     err,
                     VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)
                 ) {
-                    self.model_leases
-                        .remove(&ModelLeaseKey::new(request.target_backend, secret_ref));
+                    // A missing or invalid grant invalidates every role's lease.
+                    self.model_leases.retain(|key, _| {
+                        &key.backend != request.target_backend || &key.secret != secret_ref
+                    });
                 }
                 if allow_model_lease
                     && request.route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                 {
-                    let lease_key = ModelLeaseKey::new(request.target_backend, secret_ref);
-                    let lease_hit = self.model_leases.get(&lease_key).and_then(|entry| {
-                        if entry.issued_at <= now
-                            && now <= entry.lease_expires_at
-                            && now < entry.credential.expires_at()
+                    let lease_key = ModelLeaseKey::new(request, secret_ref);
+                    if let Some(entry) = self.model_leases.get(&lease_key) {
+                        if now < entry.issued_at
+                            || now > entry.lease_expires_at
+                            || now >= entry.credential.expires_at()
                         {
-                            Some(
-                                entry
-                                    .credential
-                                    .clone_for_model_lease(entry.lease_expires_at),
-                            )
+                            self.model_leases.remove(&lease_key);
                         } else {
-                            None
+                            let credential = entry
+                                .credential
+                                .clone_for_model_lease(entry.lease_expires_at);
+                            self.record_consumed_proof(single_use, tracker_now);
+                            return ReleaseOutcome::Released {
+                                credential,
+                                served_from_model_lease: true,
+                            };
                         }
-                    });
-                    if let Some(cred) = lease_hit {
-                        self.record_consumed_proof(single_use, tracker_now);
-                        return ReleaseOutcome::Released {
-                            credential: cred,
-                            served_from_model_lease: true,
-                        };
                     }
-                    // Discard the lease after a rollback or expiration.
-                    self.model_leases
-                        .remove(&ModelLeaseKey::new(request.target_backend, secret_ref));
                 }
 
                 ReleaseOutcome::Outage(VaultOutage {

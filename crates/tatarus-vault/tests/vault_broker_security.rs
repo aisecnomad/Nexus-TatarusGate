@@ -771,6 +771,23 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
     ] {
         let mut broker = VaultBroker::default().with_strict_backend_binding(false);
         vault.forced_error = None;
+        let sidecar = CredentialReleaseRequest {
+            caller_role: CallerRole::EgressBoundarySidecar,
+            ..request.clone()
+        };
+        let invalidates_grant = matches!(
+            error,
+            VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)
+        );
+        if invalidates_grant {
+            assert!(matches!(
+                broker.release_for_egress(&sidecar, &mut vault, T0),
+                ReleaseOutcome::Released {
+                    served_from_model_lease: false,
+                    ..
+                }
+            ));
+        }
         assert!(matches!(
             broker.release_for_egress(&request, &mut vault, T0),
             ReleaseOutcome::Released {
@@ -788,6 +805,12 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
             broker.release_for_egress(&request, &mut vault, T0),
             ReleaseOutcome::Outage(_)
         ));
+        if invalidates_grant {
+            assert!(matches!(
+                broker.release_for_egress(&sidecar, &mut vault, T0),
+                ReleaseOutcome::Outage(_)
+            ));
+        }
     }
 }
 
@@ -1336,6 +1359,167 @@ fn the_default_broker_refuses_an_unbound_secret_and_a_lease_stays_on_its_backend
             &mut vault,
             T0.plus(Duration::from_secs(1)),
         ),
+        ReleaseOutcome::Released {
+            served_from_model_lease: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_live_model_lease_stays_at_its_issuing_boundary_on_demotion_or_outage() {
+    use tatarus_core::EnforcementMode::{
+        BoundarySidecar, CooperativeSidecar, Gateway, Middleware, ToolHook,
+    };
+    let target = backend("model");
+    let token = valid_token("tenant-a", "model", T0.plus(Duration::from_secs(60)));
+    let reference = secret_ref(ExternalVaultKind::HashiCorpVault, "tenant-a", "model/test")
+        .with_bound_backend(target.clone());
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        reference.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "synthetic.model-token".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(120)),
+        },
+    );
+    let mut broker = VaultBroker::default();
+    let mut request = CredentialReleaseRequest {
+        caller_role: CallerRole::from_authenticated_egress(Some(BoundarySidecar)),
+        route_kind: RouteKind::ModelProvider,
+        target_backend: &target,
+        requires_brokered_credential: true,
+        secret_ref: Some(&reference),
+        proof: Some(&token),
+        required_approval_digest: None,
+        action_digest: None,
+    };
+    assert!(matches!(
+        broker.release_for_egress(&request, &mut vault, T0),
+        ReleaseOutcome::Released {
+            served_from_model_lease: false,
+            ..
+        }
+    ));
+    vault.forced_error = Some(VaultError::Unavailable);
+    let later = T0.plus(Duration::from_secs(1));
+    for mode in [
+        Some(Middleware),
+        Some(ToolHook),
+        Some(CooperativeSidecar),
+        None,
+    ] {
+        request.caller_role = CallerRole::from_authenticated_egress(mode);
+        assert!(matches!(
+            broker.release_for_egress(&request, &mut vault, later),
+            ReleaseOutcome::Denied {
+                http_status: 403,
+                detail: VaultDenyReason::DirectAgentReadForbidden,
+                ..
+            }
+        ));
+        assert_eq!(vault.fetch_count, 1);
+    }
+    request.caller_role = CallerRole::from_authenticated_egress(Some(Gateway));
+    assert!(matches!(
+        broker.release_for_egress(&request, &mut vault, later),
+        ReleaseOutcome::Outage(_)
+    ));
+    request.caller_role = CallerRole::from_authenticated_egress(Some(BoundarySidecar));
+    assert!(matches!(
+        broker.release_for_egress(&request, &mut vault, later),
+        ReleaseOutcome::Released {
+            served_from_model_lease: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn model_boundaries_keep_independent_lease_deadlines_but_share_consumed_proofs() {
+    let at = |seconds| T0.plus(Duration::from_secs(seconds));
+    let target = backend("model");
+    let reference = secret_ref(ExternalVaultKind::HashiCorpVault, "tenant-a", "model/test")
+        .with_bound_backend(target.clone());
+    let token = valid_token("tenant-a", "model", at(120));
+    let sidecar = CredentialReleaseRequest {
+        caller_role: CallerRole::EgressBoundarySidecar,
+        route_kind: RouteKind::ModelProvider,
+        target_backend: &target,
+        requires_brokered_credential: true,
+        secret_ref: Some(&reference),
+        proof: Some(&token),
+        required_approval_digest: None,
+        action_digest: None,
+    };
+    let gateway = CredentialReleaseRequest {
+        caller_role: CallerRole::EgressGateway,
+        ..sidecar.clone()
+    };
+    let mut vault = InMemoryExternalVault::new();
+    let mut broker = VaultBroker::default();
+    for (request, now, value) in [
+        (&sidecar, at(0), "synthetic.sidecar"),
+        (&gateway, at(10), "synthetic.gateway"),
+    ] {
+        vault.insert(
+            reference.clone(),
+            StoredVaultSecret {
+                header_name: "x-key".to_owned(),
+                header_prefix: String::new(),
+                secret: value.to_owned(),
+                kind: CredentialKind::ShortLivedAccessToken,
+                expires_at: at(120),
+            },
+        );
+        assert!(matches!(
+            broker.release_for_egress(request, &mut vault, now),
+            ReleaseOutcome::Released {
+                served_from_model_lease: false,
+                ..
+            }
+        ));
+    }
+    vault.forced_error = Some(VaultError::Unavailable);
+    for (request, end, value) in [
+        (&sidecar, at(60), "synthetic.sidecar"),
+        (&gateway, at(70), "synthetic.gateway"),
+    ] {
+        assert!(matches!(
+            broker.release_for_egress(request, &mut vault, at(11)),
+            ReleaseOutcome::Released { credential, served_from_model_lease: true }
+                if credential.expires_at() == end && credential.format_egress_header_value() == value
+        ));
+    }
+    let handle = valid_handle("tenant-a", "model", at(40));
+    let mut once = CredentialReleaseRequest {
+        proof: Some(&handle),
+        ..sidecar.clone()
+    };
+    assert!(matches!(
+        broker.release_for_egress(&once, &mut vault, at(12)),
+        ReleaseOutcome::Released {
+            served_from_model_lease: true,
+            ..
+        }
+    ));
+    once.caller_role = gateway.caller_role;
+    assert!(matches!(
+        broker.release_for_egress(&once, &mut vault, at(13)),
+        ReleaseOutcome::Denied {
+            detail: VaultDenyReason::ConsumedCallHandle,
+            ..
+        }
+    ));
+    assert!(matches!(
+        broker.release_for_egress(&sidecar, &mut vault, at(61)),
+        ReleaseOutcome::Outage(_)
+    ));
+    assert!(matches!(
+        broker.release_for_egress(&gateway, &mut vault, at(61)),
         ReleaseOutcome::Released {
             served_from_model_lease: true,
             ..

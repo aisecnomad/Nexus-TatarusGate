@@ -1,5 +1,6 @@
 [package]
 name = "tatarus-extproc-server"
+default-run = "tatarus-extproc-server"
 description = "The processing server of Release 1a: Envoy's ext_authz and ext_proc services over gRPC on mutual TLS, running the tatarus-extproc request path for each call behind the ports a deployment supplies."
 version.workspace = true
 edition.workspace = true

@@ -699,3 +699,54 @@ fn concurrent_replacement_preserves_complete_records() {
     assert_eq!(stored.ciphertext, second.ciphertext);
     assert_eq!(records(dir.path()).len(), 1);
 }
+
+#[test]
+fn only_boundary_egress_can_unwrap_and_spend_a_single_use_proof() {
+    use tatarus_core::EnforcementMode::{
+        BoundarySidecar, CooperativeSidecar, Gateway, Middleware, ToolHook,
+    };
+    for boundary in [Gateway, BoundarySidecar] {
+        let (_dir, keys, mut vault) = setup();
+        let grant = grant("tenant-a");
+        enroll(&mut vault, &grant);
+        let auth = Authorization(Some(grant.clone()));
+        let mut broker = VaultBroker::default();
+        let proof = proof(&grant, Some(sha256(b"one approved release")));
+        let mut call = request(&grant, &proof);
+        for lower in [
+            Some(Middleware),
+            Some(ToolHook),
+            Some(CooperativeSidecar),
+            None,
+        ] {
+            call.caller_role = CallerRole::from_authenticated_egress(lower);
+            assert!(matches!(
+                vault.release(&mut broker, &auth, &call, NOW),
+                Err(Error::Consent)
+            ));
+            assert_eq!(keys.unwrap_count.get(), 0);
+        }
+        call.caller_role = CallerRole::from_authenticated_egress(Some(boundary));
+        assert!(matches!(
+            vault.release(&mut broker, &auth, &call, NOW),
+            Ok(ReleaseOutcome::Released {
+                served_from_model_lease: false,
+                ..
+            })
+        ));
+        assert_eq!(keys.unwrap_count.get(), 1);
+        call.caller_role = CallerRole::from_authenticated_egress(Some(if boundary == Gateway {
+            BoundarySidecar
+        } else {
+            Gateway
+        }));
+        assert!(matches!(
+            vault.release(&mut broker, &auth, &call, NOW),
+            Ok(ReleaseOutcome::Denied {
+                detail: VaultDenyReason::ConsumedDelegationToken,
+                ..
+            })
+        ));
+        assert_eq!(keys.unwrap_count.get(), 1);
+    }
+}

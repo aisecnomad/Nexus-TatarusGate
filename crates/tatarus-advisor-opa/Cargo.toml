@@ -1,0 +1,35 @@
+[package]
+name = "tatarus-advisor-opa"
+description = "The external policy advisor port over a local Open Policy Agent: the Engine's decision input sent on a Unix socket under a deadline, and an answer that can only restrict"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-engine = { path = "../tatarus-engine", version = "0.1.0" }
+tatarus-net.workspace = true
+tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
+
+[dev-dependencies]
+rustix.workspace = true
+serde_json.workspace = true
+tatarus-crypto.workspace = true
+tatarus-pep.workspace = true
+tatarus-schema = { path = "../tatarus-schema", version = "0.1.0" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

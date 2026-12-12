@@ -29,8 +29,11 @@ class FipsCandidateTests(unittest.TestCase):
         events = WORKFLOW.split("\non:\n", 1)[1].split("\n\n", 1)[0]
         self.assertRegex(events + "\n", r"(?m)^  pull_request:\n(?=  \S|\Z)")
         self.assertRegex(events + "\n", r"(?m)^  push:\n    branches: \[main\]\n(?=  \S|\Z)")
-        regression = '        run: python3 -B tools/ci/build_fips.py --target-dir "$RUNNER_TEMP/tatarus-fips" --regression\n'
+        regression = '        run: python3 -B tools/ci/build_fips.py --target-dir "$RUNNER_TEMP/tatarus-fips" --regression --capability-report "$RUNNER_TEMP/capability-report.json"\n'
         self.assertIn(regression + STEP, WORKFLOW)
+        self.assertIn("fetch-depth: 0", WORKFLOW)
+        self.assertIn("bash tools/ci/phase5-fixtures.sh", WORKFLOW)
+        self.assertIn("if-no-files-found: error", WORKFLOW)
         self.assertNotIn("continue-on-error:", WORKFLOW)
 
     def test_evidence_binds_the_checkout_and_fails_before_writing_on_error(self):

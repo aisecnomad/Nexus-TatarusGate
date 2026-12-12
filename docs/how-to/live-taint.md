@@ -10,10 +10,35 @@ operator may change the binding table. For example, for a pre-provisioned
 service login and tenant use the following grants.
 
 ```sql
-INSERT INTO tatarus_taint.binding VALUES ('shop_service'::regrole, 'shop');
+INSERT INTO tatarus_taint.binding
+    VALUES ((SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'shop_service'), 'shop');
 GRANT USAGE ON SCHEMA tatarus_taint TO shop_service;
 GRANT EXECUTE ON FUNCTION tatarus_taint.step(text,text,bigint,text,bytea,bigint,boolean,boolean,text[]) TO shop_service;
 ```
+
+Look the login up by its exact name, as above. If no role has that name, the
+insert fails. A `'shop_service'::regrole` cast parses the name as an SQL
+identifier instead: it folds unquoted letters to lower case, treats double
+quotes as identifier quoting, strips surrounding spaces, and reads a name made
+of digits as an OID, so it can bind the wrong role or one that does not exist.
+The functions match the session login by its exact name in the same way, so
+the schema owner, and `PUBLIC` for the client's connection check, need the
+default `SELECT` on `pg_catalog.pg_roles`. The `GRANT` statements take an SQL
+identifier too: double-quote a login whose name has upper-case letters, starts
+with a digit or has other special characters, for example `"Shop_Service"`.
+
+For existing installations, pause clients for exclusive locks on `binding`,
+`tree` and `lease`. Run the [complete migration](../../crates/tatarus-state-store/sql/live_taint.sql)
+as the original isolated owner. In one transaction it backfills
+`tree.classification_incomplete` and installs both functions. The new `step`
+requires this column. On failure keep clients paused, check object ownership
+and retry the complete script after correcting the cause.
+
+Before resuming, run
+`SELECT principal::oid, principal::text, tenant FROM tatarus_taint.binding`
+and verify every mapping against the intended login. Historical sensitive
+trees remain ineligible for [recording release](protected-recordings.md).
+On client rollback retain the upgraded schema and disable the recording route.
 
 Grant `EXECUTE` on `tatarus_taint.open_tree(text,text,bigint)` **only** to
 the root issuer. Bind that role to the same namespace and allow its
@@ -35,7 +60,12 @@ PostgreSQL startup packet. Rotate sessions with workload identities.
    No external effects belong inside this callback. Unknown state or an unresolved
    read blocks privileged commits. A non-mint decision can use `sink_view` for
    the two flags only. A missing or rolled-back record counts as fully tainted.
-   Never substitute a cached clean value.
+   Never substitute a cached clean value. Each poll advances the minimum
+   revision for the next poll, even when reads remain pending. For a retryable
+   sink, use `sink_snapshot_tracked` with one revision counter per verified
+   tenant and tree. Keep that counter across timeouts. Persist the highest
+   confirmed revision in trusted state before handing the tree to another
+   process. An in-memory counter cannot detect rollback across a restart.
 4. For registered hosted reads, `begin_hosted` requires the reviewed route
    catalogue and the Engine's policy decision on the original model state and
    combined tool exposure. Reject unsupported requests or strip them before

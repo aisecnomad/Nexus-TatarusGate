@@ -1,8 +1,6 @@
 # Go differential verification
 
-The [architecture decision](../docs/adr/0001-language-follows-the-plane.md) assigns
-the Kubernetes control plane to Go. This module supplies Go verification for
-shared contracts. The controller and Registry arrive in Phase 2.
+Go handles the Kubernetes control plane ([ADR 0001](../docs/adr/0001-language-follows-the-plane.md)). This module supplies Go verification for shared contracts.
 
 ## Rules for code in this module
 
@@ -22,7 +20,7 @@ shared contracts. The controller and Registry arrive in Phase 2.
 | `internal/receipt` | Single-key streaming interface for the shared verifier, with an optional trusted final head to detect suffix truncation. |
 | `pkg/reconcile` | Phase 2 off-path Go control-plane reconciler (stdlib-only, verify/reconcile-only, never signs): fail-closed Gateway API / Envoy route admission and xDS emission (`MODE-079..083`, `MODE-087`), monotonic two-reviewer Registry admission and drift quarantine (`RMP-051`), and staged policy canary rollback and Engine convergence tracking (`POL-135`, `POL-141`, `POL-142`). |
 
-For differential replay, `InventoryFingerprint` preserves the upstream digest of an explicit null description. Existing registration and drift checks call `HashToolDefinition`, which requires a string when a description is present. Both functions refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
+`InventoryFingerprint` preserves the upstream digest of an explicit null description. `HashToolDefinition` requires a string when a description is present. Both refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 
 ## Discovery and signed backend promotion
 
@@ -33,29 +31,35 @@ for deployments without discovery. Configure every connector scope in
 every scope covering each workload. Unmapped targets fail closed. This uses
 the broader SUP-089 response table while SUP-Q6 remains open.
 
-The embedding controller supplies one immutable, authenticated ledger view
-per candidate digest under the reconciliation lock. Read it from a local,
-rollback-protected feed. Invalidate the view on disconnection or a newer
-report and bound its validity by the source's freshness policy. The feed
-must project the active inventory generation, latest complete generation,
-enforcement mode, last observation and latched freeze per tenant and scope.
-Keep this feed independent of both submitters and Registry reviewers. This
-module supplies no database transport or authority to clear a freeze.
+The embedding controller supplies one immutable, authenticated ledger view per candidate digest under the reconciliation lock. Use a local, rollback-protected feed independent of submitters and Registry reviewers. Set `ValidUntil` according to the source’s freshness policy. Invalidate the view on disconnection or a newer report. The feed projects active inventory generation, latest complete generation, enforcement mode, last observation and latched freeze per tenant and scope. This module supplies no database transport or authority to clear a freeze.
 
-After DSSE quorum and parent checks, a new or changed backend, signed route,
-xDS route or quarantine lift needs current coverage. Changes to shared
-Registry authority recheck all retained backends. Cross-namespace grants
-require both sides to pass. Removing a backend or route alone can proceed.
-A refusal preserves the previous Registry and xDS state, with no new hold or
-revocation. Retry after evidence recovers. Watch for `ErrPromotionFrozen`
-and route admission violation `SUP-089`.
+After DSSE quorum and parent checks, a new or changed backend, signed route, xDS route or quarantine lift needs current coverage. Changes to shared Registry authority recheck all retained backends. Cross-namespace grants require both sides to pass. Removing a backend or route alone needs no fresh scan. A refusal preserves the previous Registry and xDS state. Watch for `ErrPromotionFrozen` and `SUP-089`.
 
-On restart supply the last approved checkpoint from authenticated durable
-storage at construction. The checkpoint omits signed records, so the next
-Registry version rechecks all retained backends. Keep promotions paused
-during rollback to a controller without this guard. This gate covers
-backend publication and routing. Workload admission, scanner authentication
-and operational qualification require separate integration evidence.
+On restart, supply the last approved checkpoint from authenticated durable storage. The checkpoint omits signed records, so the next Registry version rechecks all retained backends. Keep promotions paused during rollback to a controller without this guard.
+
+Workload admission, scanner authentication and operational qualification require separate integration evidence.
+
+## Governed publication
+
+Use [the Phase 5 admission profile](../docs/how-to/reviewed-workload-admission.md)
+and `NewGovernedReconciler` for static signed workload reviews. For
+[staged AgentBOM enforcement](../docs/how-to/agentbom-rollout.md), use
+`NewStagedReconciler` on every publisher. A signed removal
+alone requires no reviews of unchanged backends. A new or changed backend
+needs a review at the new digest. Shared authority changes and the first
+version after checkpoint recovery require reviews of all retained backends.
+
+Distribute routes through `SnapshotForPublication`. On error, retain the
+last accepted configuration. The compatibility method `Snapshot` returns
+no routes and no digest on refusal. Never distribute that zero value.
+
+When quarantine, a grant change or a Registry update evicts a route, publish
+the withdrawal promptly. The reconciler omits any remaining routes that
+cannot pass current checks. Loss of the discovery view during withdrawal
+produces a valid empty snapshot with a digest. Retry with fresh evidence
+to recover omitted routes. Evicted routes require fresh admission.
+Quarantine release for a registered backend checks current authority again.
+Use independent dispatch controls to contain traffic already in flight.
 
 ## Differential receipt replay
 
@@ -70,5 +74,4 @@ go test -race -count=1 ./...
 go test -run '^$' -fuzz '^FuzzCanonicalizeIsStableAndNeverPanics$' -fuzztime 30s ./internal/jcs
 ```
 
-The previous Go reference implementation of the whole specification is kept at
-commit `32a9aa5` on this PR's history.
+The previous Go reference implementation is at commit `32a9aa5` in the PR history.

@@ -11,6 +11,48 @@ exist: its live tree state is in memory and its keys are in the software key
 store. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
 (`TD1` to `TD16`) before you give it a task that matters.
 
+## Periodic identity checks in an embedded service
+
+For an embedded deployment with a trusted credential store, construct
+`tatarus_tokend::SessionChecks` and call
+`Config::start_with_session_checks(checks)`, then `Running::run`. This uses
+the same catalog, workload identity, admission limits and receipt requirements.
+Hosts that already construct `EndpointParts` can instead call
+`TokenEndpoint::new_with_session_checks(parts, checks)` and `serve`. The
+standalone CLI supplies no provider adapters and keeps its existing behaviour.
+
+- Pin each issuer's `SessionPolicy` in the host. Include each signed OIDC
+  binding by its catalog name. Hosted mode replaces the standalone defaults,
+  so choose `Signals::Neither` explicitly for an expiry-only route. Require the
+  authenticated edge to give every user root its verified session. A missing
+  session or unknown issuer refuses the root before minting. Scheduled service
+  roots stay separate.
+- Supply an `Introspector` that resolves the exact opaque key and generation to
+  the verified credential. Use unique keys across tenants, users and issuers.
+  Keep tokens out of logs. Enforce the timeout inside the adapter and use the
+  client authentication required by [ADR 0024](../adr/0024-session-check-and-expiry-rule.md).
+- Supply a bounded `TreeRevocationSink` that acknowledges only after every
+  transaction entry is durable. Repeating the same set must be idempotent.
+
+The worker scans every second and runs at most eight concurrent jobs. Default
+polling is every 60 seconds for live sessions. A failed or overdue check leaves
+the edge token expiry in force. An inactive answer ends all current trees before
+contacting the sink. If the session ends while a mint awaits acknowledgement,
+the record remains in the audit log and the caller receives a refusal. Monitor
+`session tree revocation pending` and repair the sink while the worker retries.
+A failed worker stops the listener.
+
+Drain user traffic and confirm the revocation backlog has cleared before a
+restart or rollback. Sessions and pending writes are held in memory. After an
+interruption, reconcile outstanding trees with the authority and require fresh
+edge authentication before reopening user traffic. Do not revert a protected
+route to a host that accepts sessionless user roots.
+
+Run `cargo test --locked -p tatarus-tokend --test session_worker` for the
+loopback endpoint and `cargo test --locked -p tatarus-token-service --test session_ceiling`
+for the timeout and expiry rules. Live provider transport and durable restart
+qualification require separate evidence.
+
 ## Prerequisites
 
 You need six things, each produced by a step this page does not repeat.
@@ -332,12 +374,40 @@ Never retry an uncertain business action under a new operation ID without
 first resolving its outcome. For rollback, close limited routes and retain
 the table and WAL. An old binary cannot enforce the shared totals.
 
-To reproduce with PostgreSQL 17.12 binaries on the path, as a non-root user,
-run the following disposable primary and physical standby test.
+### Recover a limited writer
+
+Drain affected routes. Establish that the candidate has replayed the last
+acknowledged commit and fence the old primary before promotion. Preserve
+the proof nonces, federation keys, collection watermark and every
+`limited_mint` row together. If any of those histories is uncertain, keep
+the routes closed and reconcile the database and Receipt WAL. Restoring a
+prior snapshot alone could reopen a spent operation.
+
+Restore synchronous replication from the promoted timeline. Check the
+pinned writer address and workload identity. A stale endpoint pointing at
+a physical standby must refuse writer connections. Validate a prior refusal
+and a new authorized canary before resuming traffic. Monitor replication lag,
+dependency refusals, duplicate operations and receipt failures. Rebuild
+former primaries from the verified timeline before rejoining them.
+
+Run this disposable loopback test as a non-root user with PostgreSQL 17.12
+server and client binaries on PATH.
 
 ```sh
-cargo test --locked -p tatarus-tokend --lib postgres_nonce -- --ignored
+cargo test --locked -p tatarus-tokend --lib -- --ignored --exact replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session
 ```
+
+Expect one passing case. It stops and fences the original primary, promotes
+its physical standby and starts a replacement standby at the former writer
+address. A signed federated credential ID cannot open another root after
+promotion. The mTLS exchange route still counts 80 of 100 units, including
+two withheld responses. A 21-unit exchange fails and a fresh 20-unit exchange
+succeeds. The fixture then pauses standby replay for a separate reservation.
+The client gets an unavailable result. After replay resumes, both servers
+show one debit, a retry is refused and both spending limits reflect it.
+The fixture compares the full reservation and nonce state on both servers.
+It uses local signing keys and a test mint log. It does not exercise
+a live provider, replicated Receipt WAL or the three-zone deployment gate.
 
 ## Revocation recovery
 
@@ -367,5 +437,7 @@ If an upgrade fails, drain the node and recover forward with a checkpoint-aware
 binary. An older binary cannot enforce or advance this record. Deleting the entire
 volume, restoring it together with a stale authority, or a writer able to replace
 trusted files is outside this local guard. Quarantine those instances until an
-independent current head can be verified. Live trees and spending totals remain
-in memory. This checkpoint does not establish database failover or a deployment gate.
+independent current head can be verified. Live trees and their call budgets
+remain in memory. [Cumulative limits](#cumulative-limits) use separate
+PostgreSQL reservations. This checkpoint does not establish database failover
+or a deployment gate.

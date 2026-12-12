@@ -315,9 +315,76 @@ pub struct Replicas {
     held: Mutex<Vec<BTreeMap<Sha256Digest, WalRecord>>>,
     pub timeline: Arc<Mutex<Vec<Event>>>,
     sent: Mutex<usize>,
+    disk: std::sync::OnceLock<DiskReplicas>,
+    refuse_mints: std::sync::atomic::AtomicBool,
+}
+
+// The exchange pilot uses the real store and its sync-before-acknowledge
+// rule. Transport failure injection stays outside the persistence boundary.
+struct DiskReplicas {
+    roots: Arc<TrustRoots>,
+    stores: Vec<tokio::sync::Mutex<Option<WalStore>>>,
+    dir: TempDir,
+}
+
+impl DiskReplicas {
+    fn open(dir: &TempDir, slot: usize) -> WalStore {
+        let (store, report) =
+            WalStore::open(&dir.path().join(slot.to_string()), default_log_options()).unwrap();
+        assert_eq!(report.repeated_entries, 0);
+        assert_eq!(report.conflicting_entries, 0);
+        store
+    }
+    fn verify(&self, record: &WalRecord) -> VerifiedRecord {
+        let verified = record
+            .verify_with_chain(record.chain().unwrap(), &self.roots, NOW)
+            .unwrap();
+        assert!(writers().may_write(verified.subject(), verified.statement()));
+        verified
+    }
 }
 
 impl Replicas {
+    pub fn persist(&self, roots: &Arc<TrustRoots>) {
+        self.disk.get_or_init(|| {
+            assert_eq!(self.appends_attempted(), 0);
+            let dir = TempDir::new().unwrap();
+            let stores = (0..self.identities.len())
+                .map(|i| tokio::sync::Mutex::new(Some(DiskReplicas::open(&dir, i))))
+                .collect();
+            DiskReplicas {
+                roots: roots.clone(),
+                stores,
+                dir,
+            }
+        });
+    }
+
+    pub fn refuse_mints(&self) {
+        self.refuse_mints
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Close each writer before reconstructing its index. Read from the
+    /// reopened logs only, without consulting the transport's in-memory map.
+    pub async fn recovered(&self) -> Vec<VerifiedRecords> {
+        let disk = self.disk.get().unwrap();
+        let mut recovered = Vec::new();
+        for (slot, mutex) in disk.stores.iter().enumerate() {
+            let mut guard = mutex.lock().await;
+            drop(guard.take());
+            let store = DiskReplicas::open(&disk.dir, slot);
+            let mut records = Vec::new();
+            for position in 1..=store.last_position() {
+                let stored = store.get(position).await.unwrap().unwrap();
+                records.push(disk.verify(&stored.record));
+            }
+            recovered.push(sort(records));
+            *guard = Some(store);
+        }
+        recovered
+    }
+
     pub fn new(modes: Vec<Mode>) -> Arc<Self> {
         let count = modes.len();
         Arc::new(Self {
@@ -326,7 +393,65 @@ impl Replicas {
             held: Mutex::new(vec![BTreeMap::new(); count]),
             timeline: Arc::new(Mutex::new(Vec::new())),
             sent: Mutex::new(0),
+            disk: std::sync::OnceLock::new(),
+            refuse_mints: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    // The client returns at quorum and detaches the remaining replica calls.
+    // Wait for every healthy disk to acknowledge before changing the fixture's
+    // failure mode or releasing the stores for a restart.
+    async fn wait_for_disk_acks(&self) {
+        assert!(
+            envoy::eventually(|| {
+                let held = self.held.lock().unwrap();
+                held.first().is_some_and(|first| {
+                    !first.is_empty() && held.iter().all(|slot| slot.keys().eq(first.keys()))
+                })
+            })
+            .await,
+            "a healthy disk replica did not finish its append"
+        );
+    }
+
+    pub async fn begin_disk_outage(&self) -> usize {
+        self.wait_for_disk_acks().await;
+        self.set_all(Mode::Refuse);
+        self.appends_attempted()
+    }
+
+    pub async fn end_disk_outage_after_one_request(&self, before: usize) {
+        // Every replica must have sampled Refuse before a late task can see Ack.
+        let expected = before.saturating_add(self.identities.len());
+        assert!(envoy::eventually(|| self.appends_attempted() == expected).await);
+        self.set_all(Mode::Ack);
+    }
+
+    /// Check each acknowledged digest on its own replica and on a quorum
+    /// after reopening the signed logs. Stop all writers before this call.
+    pub async fn verify_recovery(&self, quorum: usize) {
+        self.wait_for_disk_acks().await;
+        let recovered = self.recovered().await;
+        let indexes: Vec<_> = recovered
+            .iter()
+            .map(|records| {
+                records
+                    .intents
+                    .iter()
+                    .map(|r| r.digest())
+                    .chain(records.mints.iter().map(|r| r.digest()))
+                    .chain(records.outcomes.iter().map(|r| r.digest()))
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .collect();
+        let held = self.held.lock().unwrap();
+        assert_eq!(indexes.len(), held.len());
+        for (slot, records) in held.iter().enumerate() {
+            for digest in records.keys() {
+                assert!(indexes[slot].contains(digest));
+                assert!(indexes.iter().filter(|s| s.contains(digest)).count() >= quorum);
+            }
+        }
     }
 
     pub fn set_all(&self, mode: Mode) {
@@ -440,21 +565,41 @@ impl Transport for Replicas {
         _deadline: Instant,
     ) -> BoxFuture<'a, Result<ReplicaAck, TransportError>> {
         Box::pin(async move {
-            {
-                let mut sent = self.sent.lock().unwrap();
-                *sent = sent.saturating_add(1);
-            }
             let slot = self
                 .identities
                 .iter()
                 .position(|id| *id == replica.identity)
                 .unwrap();
             let mode = self.modes.lock().unwrap()[slot];
+            {
+                let mut sent = self.sent.lock().unwrap();
+                *sent = sent.saturating_add(1);
+            }
             if let Mode::Slow(delay) = mode {
                 tokio::time::sleep(delay).await;
             }
             match mode {
                 Mode::Ack | Mode::Slow(_) => {
+                    if record.kind() == StatementKind::MintRecord
+                        && self.refuse_mints.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(TransportError::Refused(
+                            tatarus_core::Reason::RecordUnavailable,
+                        ));
+                    }
+                    let position = if let Some(disk) = self.disk.get() {
+                        let verified = disk.verify(record);
+                        let guard = disk.stores[slot].lock().await;
+                        guard
+                            .as_ref()
+                            .unwrap()
+                            .append(&verified)
+                            .await
+                            .unwrap()
+                            .position
+                    } else {
+                        1
+                    };
                     let digest = record.digest();
                     self.held.lock().unwrap()[slot].insert(digest, record.clone());
                     self.timeline.lock().unwrap().push(Event::Acked {
@@ -464,7 +609,7 @@ impl Transport for Replicas {
                     Ok(ReplicaAck {
                         replica: replica_id(slot),
                         digest,
-                        position: 1,
+                        position,
                     })
                 }
                 Mode::Refuse => Err(TransportError::Refused(

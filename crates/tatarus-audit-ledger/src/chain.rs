@@ -33,6 +33,9 @@ use crate::merkle::{
     ConsistencyProof, InclusionProof, MerkleError, MerkleTree, verify_consistency_proof,
 };
 
+#[cfg(unix)]
+pub mod journal;
+
 /// Schema identifier compatible with `nexus-symbiote/runtime-receipt/v1` (`OBS-040`).
 pub const RUNTIME_RECEIPT_SCHEMA: &str = "nexus-symbiote/runtime-receipt/v1";
 
@@ -1227,6 +1230,7 @@ impl EnrolledKeyEntry {
 
 #[derive(Debug, Clone)]
 struct VerifiedStoredReceipt {
+    writer: tatarus_wal::Writer,
     payload: ReceiptEnvelopePayload,
     canonical_payload_bytes: Vec<u8>,
     link_hash: Sha256Digest,
@@ -1611,6 +1615,7 @@ impl AuditLedger {
 
         let link_hash = sha256(&reencoded);
         Ok(VerifiedStoredReceipt {
+            writer: tatarus_wal::Writer::of_certified(&certified),
             payload: untrusted_payload,
             canonical_payload_bytes: reencoded,
             link_hash,
@@ -1631,6 +1636,19 @@ impl AuditLedger {
         roots: &TrustRoots,
         key_manager: &dyn KeyManager,
         received_at: UnixMillis,
+    ) -> Result<CountersignedCheckpoint, LedgerError> {
+        self.submit_with(checkpoint, roots, received_at, |id, input| {
+            try_countersign(id, key_manager, input)
+        })
+    }
+
+    // The journal replays the recorded countersignature without calling the Key Manager.
+    fn submit_with(
+        &mut self,
+        checkpoint: &SignedCheckpoint,
+        roots: &TrustRoots,
+        received_at: UnixMillis,
+        sign: impl FnOnce(&SpiffeId, &CountersignInput<'_>) -> Result<CheckpointStatus, LedgerError>,
     ) -> Result<CountersignedCheckpoint, LedgerError> {
         if checkpoint.envelope.payload_type != payload_type::CHECKPOINT {
             return Err(LedgerError::WrongPayloadType);
@@ -1760,9 +1778,8 @@ impl AuditLedger {
                 receipt_link_at(parsed.tree_size, &state.receipts, &[]),
                 state.checkpoints.last().map(|cp| &cp.payload),
             )?;
-            try_countersign(
+            sign(
                 &self.ledger_identity,
-                key_manager,
                 &CountersignInput {
                     canonical_payload: &canonical,
                     node_signature: only_sig,
@@ -1876,11 +1893,37 @@ impl AuditLedger {
         key_manager: &dyn KeyManager,
         as_of: UnixMillis,
     ) -> Result<usize, LedgerError> {
+        self.retry_with(as_of, None, |id, _, input| {
+            try_countersign(id, key_manager, input)
+        })
+    }
+
+    fn retry_with(
+        &mut self,
+        as_of: UnixMillis,
+        batch: Option<(&NodeInstanceId, std::ops::Range<usize>)>,
+        mut sign: impl FnMut(
+            &SpiffeId,
+            &CheckpointPayload,
+            &CountersignInput<'_>,
+        ) -> Result<CheckpointStatus, LedgerError>,
+    ) -> Result<usize, LedgerError> {
         let mut count: usize = 0;
         let mut first_error: Option<LedgerError> = None;
-        for state in self.nodes.values_mut() {
-            let mut previous = None;
-            for cp in &mut state.checkpoints {
+        let (nodes, bounds) = match batch {
+            Some((id, range)) => (self.nodes.range_mut::<NodeInstanceId, _>(id..=id), range),
+            None => (self.nodes.range_mut::<NodeInstanceId, _>(..), 0..usize::MAX),
+        };
+        for (_, state) in nodes {
+            // A resumed batch still checks the first prefix against its predecessor.
+            // Active checkpoints stay sorted but can have holes after quarantine.
+            let mut remaining = state.checkpoints.iter_mut();
+            let mut previous = bounds
+                .start
+                .checked_sub(1)
+                .and_then(|index| remaining.nth(index))
+                .map(|cp| &cp.payload);
+            for cp in remaining.take(bounds.len()) {
                 if cp.status == CheckpointStatus::PendingReceiptVerification {
                     if cp.payload.tree_size > state.merkle.len() {
                         // Checkpoint sizes are nondecreasing on each replica.
@@ -1927,9 +1970,9 @@ impl AuditLedger {
                             break;
                         }
                     };
-                    let new_status = match try_countersign(
+                    let new_status = match sign(
                         &self.ledger_identity,
-                        key_manager,
+                        &cp.payload,
                         &CountersignInput {
                             canonical_payload: &canonical,
                             node_signature,
@@ -2472,8 +2515,15 @@ impl AuditLedger {
         })
     }
 
-    pub(crate) fn verified_receipts_with_instance(&self) -> Vec<(&NodeInstanceId, &ReceiptBody)> {
-        self.iter_verified_receipts().collect()
+    pub(crate) fn verified_receipts_with_writer(
+        &self,
+    ) -> impl Iterator<Item = (&tatarus_wal::Writer, &ReceiptBody)> {
+        self.nodes.values().flat_map(|state| {
+            state
+                .receipts
+                .iter()
+                .map(|receipt| (&receipt.writer, &receipt.payload.body))
+        })
     }
 
     pub(crate) fn enrolled_audit_keys(
@@ -2555,6 +2605,23 @@ impl AuditLedger {
         key_manager: &dyn KeyManager,
         quarantined_at: UnixMillis,
     ) -> Result<Vec<QuarantinedCheckpoint>, LedgerError> {
+        self.quarantine_with(
+            instance,
+            checkpoint_seqs,
+            operator,
+            quarantined_at,
+            |id, input| sign_quarantine_statement(id, key_manager, input),
+        )
+    }
+
+    fn quarantine_with(
+        &mut self,
+        instance: &NodeInstanceId,
+        checkpoint_seqs: &[u64],
+        operator: &SpiffeId,
+        quarantined_at: UnixMillis,
+        mut sign: impl FnMut(&SpiffeId, &QuarantineInput<'_>) -> Result<Envelope, LedgerError>,
+    ) -> Result<Vec<QuarantinedCheckpoint>, LedgerError> {
         if checkpoint_seqs.is_empty() {
             return Err(LedgerError::EmptyQuarantineOrder);
         }
@@ -2605,9 +2672,8 @@ impl AuditLedger {
 
         let mut set_aside = Vec::with_capacity(named.len());
         for checkpoint in named {
-            let ledger_statement = sign_quarantine_statement(
+            let ledger_statement = sign(
                 &self.ledger_identity,
-                key_manager,
                 &QuarantineInput {
                     checkpoint,
                     chain_len_at_quarantine,

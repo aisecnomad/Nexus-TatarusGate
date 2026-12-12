@@ -44,6 +44,6 @@ pub use refusals::{REFUSAL_LINES_PER_WINDOW, REFUSAL_WINDOW_SECS};
 pub use replay::MemoryReplayStore;
 pub use revocation::{ReplicaView, RevocationSource, StaleRevocation};
 pub use server::{
-    EndpointParts, MIN_KEY_LIFE_FOR_HEALTH, ROTATE_AFTER, Rotation, RotationError, TokenEndpoint,
-    rotate_working_keys, serve,
+    EndpointParts, MIN_KEY_LIFE_FOR_HEALTH, ROTATE_AFTER, Rotation, RotationError, SessionChecks,
+    TokenEndpoint, rotate_working_keys, serve,
 };

@@ -78,6 +78,7 @@ pub trait ExchangeSource: Send + Sync + 'static {
 
 /// The Token Service's exchange endpoint, for each call.
 pub struct TokenServiceExchange {
+    annotation: Option<Arc<tatarus_token_service::annotation::AnnotationGrant>>,
     client: TokenServiceClient,
     identity: Arc<IdentitySource>,
     runtime: Handle,
@@ -94,6 +95,16 @@ impl fmt::Debug for TokenServiceExchange {
 }
 
 impl TokenServiceExchange {
+    /// Require the independent, signed first-party task before asking for a write credential.
+    #[must_use]
+    pub fn with_annotation(
+        mut self,
+        grant: Arc<tatarus_token_service::annotation::AnnotationGrant>,
+    ) -> Self {
+        self.annotation = Some(grant);
+        self
+    }
+
     /// The Token Service at `address`, which must prove `service`, asked as
     /// `identity` with `deadline` for each call.
     ///
@@ -112,6 +123,7 @@ impl TokenServiceExchange {
     ) -> Self {
         let client = TokenServiceClient::new(Client::new(identity.clone()), address, service);
         Self {
+            annotation: None,
             client,
             identity,
             runtime,
@@ -140,9 +152,13 @@ impl ExchangeSource for TokenServiceExchange {
         else {
             return ServicePort::NoActor;
         };
+        let mut routes = RegistryRoutes::new(call.trust.registry.clone(), self.clock.clone());
+        if let Some(grant) = &self.annotation {
+            routes = routes.with_annotation(grant.clone());
+        }
         ServicePort::Ask(Box::new(TokenServicePort::new(
             self.client.clone(),
-            RegistryRoutes::new(call.trust.registry.clone(), self.clock.clone()),
+            routes,
             self.runtime.clone(),
             self.deadline,
             call.facts.clone(),

@@ -215,6 +215,83 @@ async fn strict_frame_and_phase_errors_leave_authority_untouched() {
 }
 
 #[tokio::test]
+async fn canonical_hook_results_match_the_managed_dialect() {
+    let server = fixture();
+    let post = |agent: &str, result: Value| {
+        json!({
+            "v":1, "op":"hook", "request_id":CHECK_ID,
+            "event":{"agent":agent, "session":"registered", "call":"call_1",
+                     "cwd":"/workspace", "tool":"Read", "input":{}, "stage":{"after":result}}
+        })
+    };
+
+    // Valid events reach the default authority, which answers deny.
+    for (agent, output) in [
+        ("claude_code", Value::Null),
+        ("codex_cli", json!({"result":"ok"})),
+        ("grok_build", Value::Null),
+        ("grok_build", json!(["ok"])),
+        ("cursor", json!("")),
+        (
+            "claude_code",
+            json!({"output_available":false,"failed":false}),
+        ),
+    ] {
+        let reply = json_exchange(&server, &post(agent, output)).await;
+        assert_eq!(reply.get("decision"), Some(&json!("deny")));
+    }
+
+    let completed = |agent: &str, status: Value| {
+        let mut frame = post(agent, Value::Null);
+        frame["event"]["stage"] = json!({"completed":status});
+        frame
+    };
+    for failed in [true, false] {
+        let frame = completed("antigravity", json!({"failed":failed}));
+        let reply = json_exchange(&server, &frame).await;
+        assert_eq!(reply.get("decision"), Some(&json!("deny")));
+    }
+
+    // Invalid canonical shapes are transport errors, before any decision.
+    for frame in [
+        completed("claude_code", json!({"failed":false})),
+        completed("cursor", json!({"failed":true})),
+        completed("grok_build", json!({"failed":false})),
+        completed("codex_cli", json!({"failed":true})),
+        completed("antigravity", json!({"failed":false,"output":"extra"})),
+        completed("antigravity", json!({"failed":1})),
+        completed("antigravity", json!({})),
+        post(
+            "antigravity",
+            json!({"output_available":false,"failed":false}),
+        ),
+    ] {
+        let (bytes, outcome) = request(&server, &frame.to_string()).await;
+        assert!(matches!(outcome, Err(ServerError::Request)));
+        assert!(bytes.is_empty());
+    }
+    for (agent, output) in [
+        ("cursor", Value::Null),
+        ("cursor", json!({"redacted":true})),
+        ("antigravity", json!("output")),
+        ("antigravity", json!({"failed":false})),
+        (
+            "antigravity",
+            json!({"output_available":true,"failed":false}),
+        ),
+        ("antigravity", json!({"output_available":false,"failed":0})),
+        (
+            "antigravity",
+            json!({"output_available":false,"failed":false,"error":"extra"}),
+        ),
+    ] {
+        let (bytes, outcome) = request(&server, &post(agent, output).to_string()).await;
+        assert!(matches!(outcome, Err(ServerError::Request)), "{agent}");
+        assert!(bytes.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn approval_outage_and_expiry_never_create_a_post_check_permission() {
     let server = fixture();
     let handle = registration(&server).await;
@@ -243,4 +320,33 @@ async fn approval_outage_and_expiry_never_create_a_post_check_permission() {
     let reply = json_exchange(&server, &after).await;
     assert_eq!(reply.get("decision"), Some(&json!("deny")));
     assert_eq!(server.authority.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn binds_each_supported_wire_name_to_the_registration_and_rejects_unknowns() {
+    let server = fixture();
+    let txn = Txn::from_random([1; 16]);
+    for name in [
+        "langgraph",
+        "openai_agents",
+        "google_adk",
+        "crewai",
+        "pydantic_ai",
+        "strands",
+        "vercel_ai",
+        "claude_code",
+        "codex_cli",
+        "gemini_cli",
+    ] {
+        let mut frame = register(Txn::from_random([1; 16]));
+        frame["framework"] = json!(name);
+        let (reply, outcome) = request(&server, &frame.to_string()).await;
+        assert!(outcome.is_ok(), "registration failed for {name}");
+        assert!(!reply.is_empty());
+    }
+    let mut frame = register(txn);
+    frame["framework"] = json!("unregistered");
+    let (reply, outcome) = request(&server, &frame.to_string()).await;
+    assert!(reply.is_empty());
+    assert!(outcome.is_err());
 }

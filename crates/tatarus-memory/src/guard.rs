@@ -38,6 +38,20 @@ pub struct ReadEntry {
     pub text: Zeroizing<String>,
 }
 
+// The authority and later search hits may take time. Keep validity bounds
+// inside the guard until the last await before releasing any text.
+struct PendingEntry {
+    entry: ReadEntry,
+    checked_at: UnixMillis,
+    expires_at: UnixMillis,
+}
+
+impl PendingEntry {
+    fn release(self, now: UnixMillis) -> Option<ReadEntry> {
+        (self.checked_at <= now && now < self.expires_at).then_some(self.entry)
+    }
+}
+
 /// Verified subset of a bounded search result.
 pub struct ReadResult {
     /// Entries eligible to be released to this caller.
@@ -128,10 +142,10 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             },
             text: Zeroizing::new(text.to_owned()),
         };
-        // No more input is read after this decision. A clean session from
-        // before a scratchpad read cannot authorize a later curated write.
-        if zone == DataZone::Zone2
-            && self.enforcement.current_taint(session).await? != TaintView::Known(TaintFlags::CLEAN)
+        // Freeze the exact bytes before checking the authoritative tree.
+        let flags = self.write_taint(session).await?;
+        if (zone == DataZone::Zone2 && flags.is_tainted())
+            || !current(&record.provenance, self.clock.now())
         {
             return Err(Error::Denied);
         }
@@ -148,11 +162,37 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
     pub async fn promote_personal(
         &self,
         session: &Session<'_>,
-        mut request: PersonalPromotion<'_>,
+        request: PersonalPromotion<'_>,
     ) -> Result<Provenance, Error> {
-        let Owner::Personal(owner) = &request.source.partition.owner else {
+        if !matches!(request.source.partition.owner, Owner::Personal(_)) {
             return Err(Error::Denied);
-        };
+        }
+        self.promote(session, request).await
+    }
+
+    /// Promote a proposed team entry after an independent member of its
+    /// owning group approved the exact revision through a group hold.
+    /// The encrypted approval record is committed with the curated bytes.
+    ///
+    /// # Errors
+    /// Refuses a different group, missing membership, self review, wrong
+    /// hold, stale authorization, unsafe content or an unconfirmed commit.
+    pub async fn promote_team(
+        &self,
+        session: &Session<'_>,
+        request: crate::PromotionRequest<'_>,
+    ) -> Result<Provenance, Error> {
+        if !matches!(request.source.partition.owner, Owner::Team(_)) {
+            return Err(Error::Denied);
+        }
+        self.promote(session, request).await
+    }
+
+    async fn promote(
+        &self,
+        session: &Session<'_>,
+        mut request: crate::PromotionRequest<'_>,
+    ) -> Result<Provenance, Error> {
         if request.source.partition.trust != PartitionTrust::Scratchpad
             || request.destination.partition.trust != PartitionTrust::Curated
             || request.destination.partition.owner != request.source.partition.owner
@@ -184,7 +224,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         if !current(&source.provenance, now) {
             return Err(Error::Hidden);
         }
-        let promotion = request.verify(session, &source, owner, now)?;
+        let promotion = request.verify(session, &source, now)?;
         let expires_at = now.plus(self.config.curated_lifetime);
         if expires_at <= now {
             return Err(Error::Denied);
@@ -207,14 +247,9 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             },
             text: source.text,
         };
-        // Only an exact owner-approved promotion can move known tainted
+        // Only an exact reviewed promotion can move known tainted
         // scratchpad text to Zone 2. Unknown authority still denies.
-        if !matches!(
-            self.enforcement.current_taint(session).await?,
-            TaintView::Known(_)
-        ) {
-            return Err(Error::Denied);
-        }
+        self.write_taint(session).await?;
         let valid_until = request.subject.expires_at.min(source.provenance.expires_at);
         let inserted = self
             .store
@@ -225,6 +260,22 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             })
             .await?;
         self.finish_insert(inserted, destination.provenance)
+    }
+
+    // Every partition must respect live barriers and the sensitive-data
+    // opt-in, even if the session snapshot predates a sensitive read.
+    async fn write_taint(&self, session: &Session<'_>) -> Result<TaintFlags, Error> {
+        let TaintView::Known(live) = self.enforcement.current_taint(session).await? else {
+            return Err(Error::Denied);
+        };
+        let flags = match session.taint {
+            TaintView::Known(floor) => live.join(floor),
+            TaintView::Unknown | TaintView::Assumed => live,
+        };
+        if flags.sensitive_data && !session.sensitive_memory_enabled {
+            return Err(Error::Denied);
+        }
+        Ok(flags)
     }
 
     fn finish_insert(&self, inserted: Insert, provenance: Provenance) -> Result<Provenance, Error> {
@@ -245,13 +296,35 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
     /// Refuses unavailable, inaccessible, expired, altered or unsafe
     /// records. An unavailable taint sink prevents any Zone 3 response.
     pub async fn read(&self, session: &Session<'_>, key: &EntryKey) -> Result<ReadEntry, Error> {
+        self.pending_read(session, key)
+            .await?
+            .release(self.clock.now())
+            .ok_or(Error::Hidden)
+    }
+
+    async fn pending_read(
+        &self,
+        session: &Session<'_>,
+        key: &EntryKey,
+    ) -> Result<PendingEntry, Error> {
         if !in_scope(session, key) || !self.enforcement.permits(session, key, Action::Read)? {
             return Err(Error::Hidden);
         }
+        self.enforcement
+            .mediate_read(session, key, self.screen_read(session, key))
+            .await
+    }
+
+    async fn screen_read(
+        &self,
+        session: &Session<'_>,
+        key: &EntryKey,
+    ) -> Result<(PendingEntry, TaintFlags), Error> {
         let record = self.store.get(key).await?.ok_or(Error::Hidden)?;
         let provenance = &record.provenance;
+        let checked_at = self.clock.now();
         if &provenance.key != key
-            || !current(provenance, self.clock.now())
+            || !current(provenance, checked_at)
             || record.text.len() > MAX_ENTRY_BYTES
             || sha256(record.text.as_bytes()) != provenance.digest
             || (session.automatic_read
@@ -264,6 +337,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             PartitionTrust::Scratchpad => DataZone::Zone3,
             PartitionTrust::Curated => match &key.partition.owner {
                 Owner::Personal(_) if &provenance.writer != session.subject => DataZone::Zone3,
+                Owner::Team(_) if provenance.promotion.is_none() => return Err(Error::Hidden),
                 Owner::Personal(_) | Owner::Team(_) => DataZone::Zone2,
             },
         };
@@ -278,7 +352,6 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         };
         let text = if zone == DataZone::Zone3 {
             delta.untrusted_content = true;
-            self.enforcement.raise_taint(session.tree, delta).await?;
             Zeroizing::new(
                 spotlight_block(
                     session.spotlight,
@@ -297,11 +370,18 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         } else {
             record.text
         };
-        Ok(ReadEntry {
-            key: key.clone(),
-            zone,
-            text,
-        })
+        Ok((
+            PendingEntry {
+                entry: ReadEntry {
+                    key: key.clone(),
+                    zone,
+                    text,
+                },
+                checked_at,
+                expires_at: provenance.expires_at,
+            },
+            delta,
+        ))
     }
 
     /// Applies the same check to each distinct candidate in a search result.
@@ -319,16 +399,21 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             return Err(Error::Limit);
         }
         let mut seen = BTreeSet::new();
-        let mut entries = Vec::new();
+        let mut pending = Vec::new();
         for key in keys.iter().filter(|key| seen.insert(*key)) {
-            match self.read(session, key).await {
-                Ok(entry) => entries.push(entry),
+            match self.pending_read(session, key).await {
+                Ok(entry) => pending.push(entry),
                 Err(Error::Hidden | Error::Screened | Error::Limit) => {}
                 Err(error @ (Error::Denied | Error::Conflict | Error::Unavailable(_))) => {
                     return Err(error);
                 }
             }
         }
+        let now = self.clock.now();
+        let entries: Vec<_> = pending
+            .into_iter()
+            .filter_map(|entry| entry.release(now))
+            .collect();
         let zone = entries.iter().map(|entry| entry.zone).max();
         Ok(ReadResult { entries, zone })
     }
@@ -368,7 +453,8 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
 }
 
 fn in_scope(session: &Session<'_>, key: &EntryKey) -> bool {
-    &key.partition.tenant == session.tenant
+    session.route.covers(&key.partition.store)
+        && &key.partition.tenant == session.tenant
         && &key.partition.domain == session.domain
         && match &key.partition.owner {
             Owner::Personal(owner) => session.subject.as_user() == Some(owner),

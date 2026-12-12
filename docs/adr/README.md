@@ -1,13 +1,8 @@
 # Architecture decision records
 
-Each record states one decision, why it was made, what it costs, and where it
-departs from the architecture specification. A record marked **Deviation**
-describes a place where this implementation does something other than what
-the specification prescribes. Deviations are also collected in
-[`docs/kernel/deviations.md`](../kernel/deviations.md).
+One decision per record: context, decision, consequences, and where it departs from the [specification](../spec/architecture.md). Records marked **Deviation** are also listed in [`deviations.md`](../kernel/deviations.md).
 
-A record is immutable once accepted. To change a decision, add a new record
-that supersedes the old one and link the two.
+Immutable once accepted. To change a decision, add a new record that supersedes it.
 
 | No. | Title | Status |
 | --- | --- | --- |
@@ -31,14 +26,14 @@ that supersedes the old one and link the two.
 | [0018](0018-the-decision-path-is-a-library.md) | The decision path is a library, and proxies call it | Accepted, deviation |
 | [0019](0019-unsupported-tool-members.md) | A tool definition with a member the pin does not cover is refused | Accepted |
 | [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
-| [0023](0023-identity-provider-events.md) | Identity-provider events are signed security event tokens, checked against pinned issuers | Accepted (merged in PR #143 at `953f604`; 0021 and 0022 reserved from pre-merge branch history) |
-| [0024](0024-session-check-and-expiry-rule.md) | The session check and the expiry rule | Accepted (merged in PR #143 at `953f604`) |
-| [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP | Accepted, pending confirmation of decision 5 (merged in PR #143 at `953f604`; IDN-Q13 open) |
-| [0026](0026-phase2-fork-retention.md) | Phase 2 decision on thin fork retention vs unmodified upstream (`RMP-060`) | Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 PR #150 at `0fdda1d`) |
-| [0027](0027-release-1a-is-one-qualified-path.md) | Release 1a is one qualified path on stock Envoy; its contract is the short list of falsifiable claims in `docs/release-contract.md`; two guarantees are reworded | Accepted (maintainer decision on issues #242, #243, #246, #247 and #248; amends 0026 in one respect) |
-| [0028](0028-policy-evaluation-target.md) | The policy-evaluation release gate is at most 600 µs | Accepted (maintainer decision, 2026-12-10; revises one performance target and the Phase 2 exit gate) |
-| [0029](0029-irreversible-effects-need-backend-authorization.md) | Under the highest-assurance profile, an irreversible effect is dispatched only to a backend that verifies the approval, checks the approved version, orders revocation with commit and atomically records the operation and approval | Proposed (vote V12 on issue #240; the maintainer accepts or rejects) |
-| [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A task is authorized by a signed `TaskGrant` from a trusted workflow or a human approval, recorded in the Receipt WAL; the platform floor holds any argument outside it for approval | Proposed (vote V13 on issue #238; the maintainer accepts or rejects) |
+| [0023](0023-identity-provider-events.md) | IdP events are signed security event tokens, checked against pinned issuers | Accepted |
+| [0024](0024-session-check-and-expiry-rule.md) | The session check and the expiry rule | Accepted |
+| [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server with pinned RFC 9068 tokens and DPoP when offered, key-bound thereafter | Accepted, decision 5 pending and IDN-Q13 open |
+| [0026](0026-phase2-fork-retention.md) | Phase 2: thin fork retention vs unmodified upstream | Accepted |
+| [0027](0027-release-1a-is-one-qualified-path.md) | Release 1a is one qualified path on stock Envoy | Accepted; amends 0026 |
+| [0028](0028-policy-evaluation-target.md) | The policy-evaluation release gate is at most 600 µs | Accepted |
+| [0029](0029-irreversible-effects-need-backend-authorization.md) | Highest-assurance irreversible effects need backend authorization | Proposed (V12, issue #240) |
+| [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A signed TaskGrant authorizes work within its recorded scope | Proposed (V13, issue #238) |
 | [0031](0031-payment-confirmation.md) | Require the native payment ceremony at ticket recording and mint | Proposed |
 
 ## ADR-M001 — Language follows the plane
@@ -47,10 +42,6 @@ that supersedes the old one and link the two.
 
 The record is the rows both texts share, plus the items the session ballot approved when it closed at 00:45 UTC on 4 December 2026. It is not a commit signed with the maintainer's key. Every comment on the ledger was posted by the same GitHub account, so the text of a comment cannot prove who composed it. The ballot is a public tally of those comments, recounted in the ledger, and this file copies that tally.
 
-## Scope of these records
+## Scope
 
-These records cover the Rust workspace under `crates/` and repository-wide plane and release decisions (`0001`, `0026`, `0027`). Other implementations
-in this repository (the Python reference gateway under `reference/`, the TypeScript conformance suite under `conformance/`, and the
-Go packages under `controller/` and `contracts/`) make their own package-level decisions
-and are coordinated through the
-[Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+These records cover the Rust workspace (`crates/`) and repository-wide decisions (`0001`, `0026`, `0027`). The Python reference gateway, TypeScript conformance suite, and Go packages under `controller/` and `contracts/` make package-level decisions coordinated through the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).

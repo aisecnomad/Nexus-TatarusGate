@@ -1,6 +1,6 @@
 # Cooperative framework middleware
 
-The Python SDK supports these integrations in the tested framework versions.
+The Linux adapters support these integrations in the tested framework versions.
 
 | Framework | Version | Native integration |
 | --- | --- | --- |
@@ -10,16 +10,51 @@ The Python SDK supports these integrations in the tested framework versions.
 | AWS Strands | 1.69.0 | Configured native `Agent` with inspected async tools |
 | Google ADK | 2.16.0 | Non-live `LlmAgent` with inspected async JSON functions |
 | CrewAI | 1.15.51 | Configured `Crew.akickoff` with async ReAct executor nodes |
+| Vercel AI SDK | 6.0.346 | Node 24 local JSON tools with an isolated Python peer check |
 
 Checks run before execution and before returning a result. The SDK
 contains no policy evaluator, token minter or receipt signing key. A separate,
 administrator-controlled Engine daemon must supply those decisions.
 
-Model and memory checks require the explicit adapters described below.
-Other frameworks still need those integrations. A production daemon for
-the protocol below, authenticated session registration at the gateway and
-the Vercel adapter are still required. The test daemon is a protocol fixture.
-These tests do not close MODE-100..104 or MODE-106 in full.
+The [Linux daemon transport](../../crates/tatarus-middleware/README.md)
+validates the peer, registration, invocation ID, route and phase. Supply its
+administrator-owned Authority implementation with gateway registration,
+live policy, revocation, taint and durable receipts. The fixtures exercise
+the protocol. Model and memory checks require the explicit adapters described
+below. Native model and memory paths and deployed coverage still need
+independent evidence for MODE-100 through MODE-104 and MODE-106.
+
+## Vercel AI SDK and managed hook hosts
+
+Install both SDK directories read-only under an administrator-owned parent.
+Provide an absolute trusted Python 3.12 interpreter, socket path and daemon UID.
+Use `registerVercel` from [vercel.mjs](../../sdk/javascript/vercel.mjs) once
+per gateway transaction. Pass the returned tool map directly to `generateText`.
+Keep the tool names unchanged. Only ordinary local JSON tools using a description,
+input schema and execute callback are supported. The callback receives the
+checked arguments and optional abort signal. The isolated bridge checks the
+daemon UID before sending any frame. Registration and each decision have
+bounded lifetimes. A denied input never reaches execute. A denied output
+is withheld. Suppression cannot undo an effect that already occurred.
+
+```js
+const bind = await registerVercel({ python, socketPath, daemonUid, txn });
+const tools = bind({ notes: { description, inputSchema, execute } });
+await generateText({ model, prompt, tools });
+```
+
+For a managed coding session, call `CodingHooks.register` from
+[tatarusgate_middleware.hooks](../../sdk/python/tatarusgate_middleware/hooks.py)
+with the configured dialect, session ID and gateway transaction. Keep this
+object for the lifetime of the session. Pass original JSON bytes to
+`await hooks.handle(payload)` before and after each local tool. Claude Code
+and Codex CLI use `PreToolUse` and `PostToolUse` with the native tool ID.
+Gemini CLI uses `BeforeTool` and `AfterTool` and permits one outstanding call.
+The host must stop on any exception or lost session, withhold rejected output
+and treat approval requests as denials in unattended runs. No prompt grants
+signed approval. Only an empty success object permits normal handling.
+Use the gateway and managed sandbox independently. These are translators
+for an embedding host. Installing the SDK alone does not install native hooks.
 
 ## Use the adapters
 
