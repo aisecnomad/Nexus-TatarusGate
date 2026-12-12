@@ -2,41 +2,26 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
+#[path = "common/provider.rs"]
+mod provider;
 
 use std::time::Duration;
 
 use common::{
-    Harness, T0, Workload, assert_fixed_refusal, catalog_doc, name, pod, refusal, root_body,
-    scopes, spiffe,
+    Harness, T0, Workload, assert_fixed_refusal, catalog_doc, name, pod, refusal, root_body, spiffe,
 };
 use http::StatusCode;
+use provider::{REALM, binding, request};
 use serde_json::{Value, json};
 use tatarus_core::{Namespace, Reason, Subject};
-use tatarus_crypto::{SignatureAlgorithm, SigningKey, jws::sign_compact, sha256};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_token_service::oidc::Binding;
 use tatarus_tokend::AdmissionLimits;
 use tatarus_tokend::wire::{
-    ConfirmationBody, FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, ProviderBody, ROOT_PATH,
-    TokenResponse,
+    FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, ProviderBody, ROOT_PATH, TokenResponse,
 };
 
-const EDGE: &str = "https://edge.example/finance";
-const REALM: &str = "https://idp.example/realms/finance";
 const DIRECTORY: &str = "65571180-fa4b-4c3d-a940-f61dcfa814fa";
-
-fn binding(provider: ProviderBody, issuer: &str, key: &SigningKey) -> Binding {
-    serde_json::from_value(json!({
-        "name": "finance-idp",
-        "provider": provider,
-        "edge": spiffe("tatarus-system", "gateway-edge"),
-        "entry_agent": "planner-agent",
-        "issuer": issuer,
-        "audience": EDGE,
-        "client_id": "edge-web",
-        "keys": {"current": key.public_key()},
-    }))
-    .unwrap()
-}
 
 async fn start(route: Binding) -> (Harness, Workload) {
     let mut catalog = catalog_doc();
@@ -53,40 +38,7 @@ async fn start(route: Binding) -> (Harness, Workload) {
 }
 
 fn claims(issuer: &str) -> Value {
-    json!({
-        "iss": issuer, "aud": EDGE, "sub": "person",
-        "client_id": "edge-web", "azp": "edge-web",
-        "sid": "session", "jti": "first", "scope": "a2a:invoke",
-        "iat": T0.minus(Duration::from_secs(15)).as_secs(), "exp": T0.plus(Duration::from_secs(30)).as_secs(),
-    })
-}
-
-fn request(
-    provider: ProviderBody,
-    key: &SigningKey,
-    claims: &Value,
-    typ: &str,
-) -> FederatedRootBody {
-    let header = serde_json::to_vec(&json!({"alg": "ES256", "kid": "current", "typ":typ})).unwrap();
-    FederatedRootBody {
-        client_id: "edge-web".to_owned(),
-        provider,
-        flow: FlowBody::ThreeLegged,
-        tenant: Namespace::parse("finance").unwrap(),
-        credential: sign_compact(&header, &serde_json::to_vec(claims).unwrap(), key).unwrap(),
-        session_started_at: None,
-        session_issuer: None,
-        entry_agent: name("planner-agent"),
-        agent_pod_uid: pod(1),
-        agent_cnf: ConfirmationBody::X5tS256(sha256(b"planner")),
-        audience: name("specialist-agent"),
-        tool: None,
-        scope: scopes(&["a2a:invoke"]),
-        requested_hops: Some(2),
-        requested_tree_ttl_secs: None,
-        high_assurance: false,
-        advisory_label: None,
-    }
+    provider::claims(issuer, T0)
 }
 
 async fn denied(h: &Harness, who: &Workload, req: &FederatedRootBody, expected: Reason) {
@@ -97,6 +49,81 @@ async fn denied(h: &Harness, who: &Workload, req: &FederatedRootBody, expected: 
     assert_eq!(refusal(&answer).reason, expected);
     assert!(!String::from_utf8_lossy(&answer).contains(&req.credential));
     assert_eq!(h.records(), before);
+}
+
+async fn with_replay(
+    key: &SigningKey,
+    store: std::sync::Arc<tatarus_tokend::MemoryReplayStore>,
+) -> (Harness, Workload) {
+    let mut catalog = catalog_doc();
+    catalog
+        .federation
+        .push(binding(ProviderBody::Keycloak, REALM, key));
+    let h = Harness::start_configured(
+        Duration::from_secs(5),
+        AdmissionLimits::default(),
+        catalog,
+        false,
+        Some(store),
+    )
+    .await;
+    let edge = h.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
+    (h, edge)
+}
+
+#[tokio::test]
+async fn one_provider_jti_can_open_only_one_tree_across_independent_endpoints() {
+    use std::sync::Arc;
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let store = Arc::new(tatarus_tokend::MemoryReplayStore::new(Arc::new(
+        tatarus_core::ManualClock::new(T0),
+    )));
+    let (a, first) = with_replay(&key, store.clone()).await;
+    let (b, other) = with_replay(&key, store.clone()).await;
+    let mut jwt = claims(REALM);
+    let req = request(ProviderBody::Keycloak, &key, &jwt, "at+jwt");
+    let (left, right) = tokio::join!(
+        a.post(&first, FEDERATED_ROOT_PATH, &req),
+        b.post(&other, FEDERATED_ROOT_PATH, &req)
+    );
+    let (winner, loser, refused) = match (left.0, right.0) {
+        (StatusCode::OK, StatusCode::UNAUTHORIZED) => (&a, &b, right.1),
+        (StatusCode::UNAUTHORIZED, StatusCode::OK) => (&b, &a, left.1),
+        pair => panic!("unexpected statuses {pair:?}"),
+    };
+    assert_eq!(winner.records().len(), 1);
+    assert!(loser.records().is_empty());
+    assert_eq!(refusal(&refused).reason, Reason::Unauthenticated);
+    drop((a, b));
+    let (c, client) = with_replay(&key, store).await;
+    // A new signature and changed claims do not change the replay identity.
+    jwt["sid"] = json!("another-session");
+    let again = request(ProviderBody::Keycloak, &key, &jwt, "at+jwt");
+    assert_ne!(req.credential, again.credential);
+    denied(&c, &client, &again, Reason::Unauthenticated).await;
+    jwt["jti"] = json!("fresh");
+    let fresh = request(ProviderBody::Keycloak, &key, &jwt, "at+jwt");
+    assert_eq!(
+        c.post(&client, FEDERATED_ROOT_PATH, &fresh).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(c.records().len(), 1);
+}
+
+#[tokio::test]
+async fn a_full_shared_replay_authority_cannot_fall_back_to_a_new_local_cache() {
+    use std::sync::Arc;
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let store = Arc::new(tatarus_tokend::MemoryReplayStore::with_capacity(
+        Arc::new(tatarus_core::ManualClock::new(T0)),
+        0,
+    ));
+    let (h, edge) = with_replay(&key, store).await;
+    let req = request(ProviderBody::Keycloak, &key, &claims(REALM), "at+jwt");
+    let (status, answer) = h.post(&edge, FEDERATED_ROOT_PATH, &req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal(&answer).reason, Reason::DependencyUnavailable);
+    assert!(h.records().is_empty());
 }
 
 #[tokio::test]

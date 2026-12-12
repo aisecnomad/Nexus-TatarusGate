@@ -90,7 +90,7 @@ class CapabilityPackTests(unittest.TestCase):
             }
             for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 34)
+        self.assertEqual(len(pack.select(items, root)), 37)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
@@ -103,6 +103,15 @@ class CapabilityPackTests(unittest.TestCase):
         for gates in ({}, {**matrix.GATES, "1": matrix.GATES["governance"]}):
             with patch.object(matrix, "GATES", gates), self.assertRaisesRegex(ValueError, "governance"):
                 matrix.manifest()
+
+    def test_rollout_and_boundary_cases_are_mandatory(self):
+        self.assertEqual(len(set(pack.CONTROLLER)), 10)
+        self.assertIn(("controller", "pkg/reconcile", "TestPerNamespaceInventoryPromotion"), pack.CONTROLLER)
+        rows = pack.capability_matrix.manifest()
+        self.assertEqual(rows["tatarus-governance", "admission",
+                              "sandbox::paired_admission_and_replacement_over_authenticated_http"], "governance")
+        self.assertEqual(rows["tatarus-memory", "guard",
+                              "only_the_enforcement_point_for_this_memory_path_can_reach_storage"], "13")
 
     def test_controller_fails_on_missing_repeated_or_skipped_checks(self):
         name = "TestAdmission"
@@ -128,6 +137,9 @@ class CapabilityPackTests(unittest.TestCase):
             groups.setdefault(case[:2], []).append(case[2])
         self.assertEqual(len(pack.MEASUREMENTS), 3)
         self.assertEqual(len(pack.SPIRE), 2)
+        live_taint = groups["tatarus-state-store", "live_taint"]
+        self.assertEqual(len(live_taint), 6)
+        self.assertEqual(sum(name.startswith("media::") for name in live_taint), 3)
         for target, names in groups.items():
             lines = [f"{name}: test" for name in names]
             pack.check_ignored(target, "\n".join(lines))

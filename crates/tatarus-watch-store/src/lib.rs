@@ -46,6 +46,8 @@ pub enum WatchError {
     Unavailable,
 }
 
+pub mod intake;
+
 /// One approved, nonoverlapping key period from the control room's retention plan.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +69,7 @@ pub struct Schedule {
     tenant: Namespace,
     jurisdiction: Namespace,
     periods: Vec<Period>,
+    review: Option<review::Verified>,
 }
 
 impl Schedule {
@@ -106,6 +109,7 @@ impl Schedule {
             tenant,
             jurisdiction,
             periods,
+            review: None,
         })
     }
 
@@ -151,6 +155,8 @@ pub trait Custody: Send + Sync {
     /// Separate key for the encrypted append-only access ledger.
     fn audit(&self) -> impl Future<Output = Result<(KeyId, Arc<SealingKey>), WatchError>> + Send;
 }
+
+pub mod review;
 
 /// A match with its previously authorized opaque subject association.
 /// The control-room intake supplies the subject; copied content is excluded.
@@ -376,6 +382,7 @@ impl<K: Custody> Recorder<K> {
         keys: K,
     ) -> Result<Self, WatchError> {
         check_connection(&client, database, true).await?;
+        schedule.check_review(&client, true).await?;
         Ok(Self {
             client: Mutex::new(client),
             schedule,
@@ -386,6 +393,7 @@ impl<K: Custody> Recorder<K> {
 
     /// Commits an entire minimized match batch atomically. The first committed
     /// association for an opaque copy/entry pair is preserved across retries.
+    /// Reviewed deployments accept only [authorized copies](intake::Intake::consume).
     ///
     /// # Errors
     /// Refuses unauthorized collectors, invalid event periods, missing keys
@@ -396,12 +404,26 @@ impl<K: Custody> Recorder<K> {
         clock: &dyn Clock,
         alerts: &[IndexedAlert],
     ) -> Result<(), WatchError> {
-        let now = clock.now();
-        if peer.spiffe_id() != &self.collector || peer.is_expired_at(now) {
+        if self.schedule.review.is_some() {
             return Err(WatchError::Denied);
         }
-        if alerts.len() > MAX_BATCH {
-            return Err(WatchError::Evidence);
+        self.record_before(peer, clock, |_| Ok(alerts), clock.now(), peer.not_after())
+            .await
+    }
+
+    async fn record_before<B: AsRef<[IndexedAlert]>>(
+        &self,
+        peer: &PeerIdentity,
+        clock: &dyn Clock,
+        collect: impl FnOnce(UnixMillis) -> Result<B, WatchError>,
+        started: UnixMillis,
+        expires: UnixMillis,
+    ) -> Result<(), WatchError> {
+        if peer.spiffe_id() != &self.collector
+            || started < peer.not_before()
+            || peer.is_expired_at(started)
+        {
+            return Err(WatchError::Denied);
         }
         let work = async {
             let mut client = self.client.lock().await;
@@ -409,7 +431,18 @@ impl<K: Custody> Recorder<K> {
                 .transaction()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
-            let mut deadline = peer.not_after();
+            self.schedule.check_review(&transaction, true).await?;
+            let mut deadline = peer.not_after().min(expires);
+            let now = clock.now();
+            if now < started || now >= deadline {
+                return Err(WatchError::Denied);
+            }
+            // Hold the reviewed scope through matching, key use and commit.
+            let batch = collect(now)?;
+            let alerts = batch.as_ref();
+            if alerts.len() > MAX_BATCH {
+                return Err(WatchError::Evidence);
+            }
             for event in alerts {
                 let period = self.schedule.period(event.alert.observed_at, now)?;
                 deadline = deadline.min(period.destroy_at);
@@ -439,6 +472,7 @@ impl<K: Custody> Recorder<K> {
                       &subject.as_bytes().as_slice(), &sealed],
                 ).await.map_err(|_| WatchError::Unavailable)?;
             }
+            self.schedule.check_review(&transaction, true).await?;
             let completed = clock.now();
             if completed < now || completed >= deadline {
                 return Err(WatchError::Denied);
@@ -475,8 +509,14 @@ impl<K: Custody> Reader<K> {
         approvers: Vec<Approver>,
         keys: K,
     ) -> Result<Self, WatchError> {
+        if let Some(approved) = &schedule.review
+            && approved.review.search_roster != review::roster_commitment(&approvers)?
+        {
+            return Err(WatchError::Denied);
+        }
         let roster = enrollment(approvers)?;
         check_connection(&client, database, false).await?;
+        schedule.check_review(&client, false).await?;
         Ok(Self {
             client: Mutex::new(client),
             schedule,
@@ -508,6 +548,7 @@ impl<K: Custody> Reader<K> {
                 .transaction()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
+            self.schedule.check_review(&transaction, false).await?;
             let (key_id, audit_key) = self.keys.audit().await?;
             let audit = Zeroizing::new(
                 canonical_bytes_of(&(&grant, now)).map_err(|_| WatchError::Evidence)?,
@@ -588,6 +629,7 @@ impl<K: Custody> Reader<K> {
                 .commit()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
+            self.schedule.check_review(&*client, false).await?;
             let completed = clock.now();
             if completed < now || completed >= deadline || peer.is_expired_at(completed) {
                 return Err(WatchError::Denied);

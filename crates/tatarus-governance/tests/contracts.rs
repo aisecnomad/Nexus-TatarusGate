@@ -479,6 +479,49 @@ fn finding(index: usize) -> Finding {
 }
 
 #[test]
+fn governance_rounds_the_hourly_hold_budget_down() {
+    let (pin, key) = scanner();
+    let report = Report {
+        tenant: namespace(),
+        scope: pin.scope.clone(),
+        inventory_generation: 2,
+        sequence: 1,
+        issued_at: NOW,
+        exit_code: 2,
+        findings: vec![finding(1), finding(2)],
+    };
+    let signed = envelope(discovery::PAYLOAD_TYPE, &report, &key);
+    let mesh = BTreeSet::from([workload("candidate-1"), workload("candidate-2")]);
+    for (backend_count, expected) in [(19, 0), (20, 1), (21, 1), (40, 2)] {
+        let snapshot = Snapshot {
+            tenant: &report.tenant,
+            scope: &pin.scope,
+            generation: report.inventory_generation,
+            mesh_sampled_at: NOW,
+            approved: &BTreeMap::new(),
+            platform: &BTreeSet::new(),
+            mesh: &mesh,
+            backend_count,
+        };
+        let verified = discovery::verify(&signed, &pin.identity, &pin, NOW).unwrap();
+        let result = Discovery::new(&pin)
+            .apply(verified, &snapshot, Mode::Enforce, NOW)
+            .unwrap();
+        assert_eq!(result.holds.len(), expected, "{backend_count} backends");
+        assert_eq!(
+            result.review.len(),
+            report.findings.len().saturating_sub(expected)
+        );
+        assert!(
+            result
+                .review
+                .values()
+                .all(|why| *why == ReviewReason::Budget)
+        );
+    }
+}
+
+#[test]
 fn dry_run_and_replay_never_create_or_extend_holds() {
     let (pin, key) = scanner();
     let candidate = workload("candidate-1");

@@ -405,6 +405,13 @@ RUST_GATES = [
         "          run_case tatarus-governance postgres scope_budget_and_replay_state_survive_new_sessions",
         "          run_case tatarus-governance admission signed_discovery_changes_admission_over_mtls_without_holding_incomplete_findings",
         "          run_case tatarus-watch-store postgres watch_store_requires_two_people_audits_reads_and_fences_expiry",
+        "          case_name=replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session",
+        "          executable=\"$(cargo test --locked -p tatarus-tokend --lib --no-run --message-format=json |",
+        "            jq -ers '[.[] | select(.reason == \"compiler-artifact\" and .target.kind == [\"lib\"] and .target.name == \"tatarus_tokend\" and .profile.test) | .executable]",
+        "                     | select(length == 1) | .[0]')\"",
+        "          \"${runtime[@]}\" --mount \"type=bind,source=$executable,target=/usr/local/bin/acceptance,readonly\" \\",
+        "            --entrypoint /usr/local/bin/acceptance \"$image\" --exact --ignored \"$case_name\" | tee \"$RUNNER_TEMP/tokend-replicated.log\"",
+        "          grep -Fx \"test $case_name ... ok\" \"$RUNNER_TEMP/tokend-replicated.log\"",
     ],
 ]
 

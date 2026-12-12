@@ -1,3 +1,5 @@
+pub(super) mod custody;
+
 use std::time::Duration;
 
 use tatarus_core::{BackendName, Sha256Digest};
@@ -88,7 +90,8 @@ impl Journal for PostgresErasure {
         digest: Sha256Digest,
     ) -> Result<Preparation, Unavailable> {
         let work = async {
-            if !plan.targets().contains(target) {
+            if !plan.targets().contains(target) || plan.digest().map_err(|_| Unavailable)? != digest
+            {
                 return Err(Unavailable);
             }
             let mut db = self.db.lock().await;
@@ -103,6 +106,9 @@ impl Journal for PostgresErasure {
 
     async fn complete(&self, plan: &Plan, digest: Sha256Digest) -> Result<(), Unavailable> {
         let work = async {
+            if plan.digest().map_err(|_| Unavailable)? != digest {
+                return Err(Unavailable);
+            }
             let mut db = self.db.lock().await;
             let tx = db.transaction().await.map_err(|_| Unavailable)?;
             subject_lock(&tx, plan).await?;
@@ -141,13 +147,7 @@ impl Provider for PostgresErasure {
             subject_lock(&tx, attempt.plan()).await?;
             match status(&tx, attempt.plan(), attempt.digest()).await? {
                 Some(Preparation::Ready) => {
-                    let selection = Selection::new(attempt.target())?;
-                    tx.execute("UPDATE tatarus_memory.entry SET ciphertext = NULL
-                        WHERE ciphertext IS NOT NULL AND (
-                            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
-                            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[]))))",
-                        &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
-                        .await.map_err(|_| Unavailable)?;
+                    delete_records(&tx, &Selection::new(attempt.target())?).await?;
                 }
                 Some(Preparation::Complete) => {}
                 Some(Preparation::LegalHold) | None => return Err(Unavailable),
@@ -309,4 +309,14 @@ impl Selection {
             addresses,
         })
     }
+}
+
+async fn delete_records(tx: &Transaction<'_>, selection: &Selection) -> Result<(), Unavailable> {
+    tx.execute("UPDATE tatarus_memory.entry SET ciphertext = NULL
+                        WHERE ciphertext IS NOT NULL AND (
+                            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
+                            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[]))))",
+                        &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
+                        .await.map_err(|_| Unavailable)?;
+    Ok(())
 }

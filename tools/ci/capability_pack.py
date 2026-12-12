@@ -33,6 +33,10 @@ CONTROLLER = tuple(
     ("controller", "pkg/reconcile", name)
     for name in (
         "TestWorkloadReviewBeforeSnapshotAndRoute",
+        "TestPerNamespaceInventoryPromotion",
+        "TestInventoryTelemetryStartsAtConfirmedEnforcement",
+        "TestInventoryHistoryIsDurableAndScoped",
+        "TestInventoryBudgetHandlesLargeCounters",
         "TestDiscoveryPromotionCoverage",
         "TestDiscoveryRejectsInvalidEvidenceAndPreservesRecovery",
         "TestDiscoverySignedMaterialAndConcurrentRetry",
@@ -125,6 +129,21 @@ REQUIRED = (
         "hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text",
     ),
     ("tatarus-state-store", "live_taint", "unresolved_or_abandoned_reads_never_clear_the_tree"),
+    (
+        "tatarus-state-store",
+        "live_taint",
+        "media::conversion_and_release_each_require_policy_and_durable_taint",
+    ),
+    (
+        "tatarus-state-store",
+        "live_taint",
+        "media::restricted_and_ambiguous_recordings_persist_mnpi_even_when_withheld",
+    ),
+    (
+        "tatarus-state-store",
+        "live_taint",
+        "media::mismatched_late_and_unacknowledged_recordings_never_release",
+    ),
     (
         "tatarus-tokend",
         None,

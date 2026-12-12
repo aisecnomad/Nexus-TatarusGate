@@ -17,6 +17,7 @@ tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
 tatarus-net.workspace = true
+tatarus-state-store = { path = "../tatarus-state-store", version = "0.1.0" }
 tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true

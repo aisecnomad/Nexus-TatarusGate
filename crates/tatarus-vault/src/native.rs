@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::credential::DEFAULT_MAX_CREDENTIAL_TTL;
 use crate::{
-    CallerRole, CredentialError, CredentialKind, ExternalVaultKind, ExternalVaultPort,
-    MIN_SECRET_LEN, RawVaultReply, ReleaseOutcome, VaultBroker, VaultError, VaultSecretRef,
+    CredentialError, CredentialKind, ExternalVaultKind, ExternalVaultPort, MIN_SECRET_LEN,
+    RawVaultReply, ReleaseOutcome, VaultBroker, VaultError, VaultSecretRef,
     VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
 };
 
@@ -93,6 +93,10 @@ pub trait ConsentAuthority {
     /// Confirms user consent and an authenticated provider response for the
     /// exact grant, SHA-256 token digest and provider-advertised expiry. The
     /// authority derives its expectation independently of the enrollment call.
+    /// This must be a repeatable, read-only check of the *current* provider
+    /// binding. It runs at enrollment and again after decryption on every
+    /// release. Reject superseded credentials, including after a restore.
+    /// Do not log or return the digest to the caller.
     fn enrollment_allowed(
         &self,
         grant: &Grant,
@@ -267,7 +271,7 @@ impl<S: GrantStore, K: KeyCustody> NativeVault<S, K> {
         now: UnixMillis,
     ) -> Result<ReleaseOutcome, Error> {
         let started = Instant::now();
-        if request.caller_role != CallerRole::EgressGateway || request.secret_ref.is_some() {
+        if !request.caller_role.may_release() || request.secret_ref.is_some() {
             return Err(Error::Consent);
         }
         if !request.requires_brokered_credential {
@@ -292,30 +296,36 @@ impl<S: GrantStore, K: KeyCustody> NativeVault<S, K> {
         }
         let address = grant.address()?;
         let secret_ref = grant.reference_at(address)?;
+        // Storage and key custody can overlap withdrawal or rotation. Recheck
+        // the decrypted record before the broker can spend a single-use proof.
+        let confirm = |digest, expiry| {
+            let checked = now.plus(started.elapsed());
+            checked < facts.expires_at()
+                && authority
+                    .select_grant(proof, request.target_backend, checked)
+                    .as_ref()
+                    == Some(&grant)
+                && authority.enrollment_allowed(&grant, digest, expiry, now.plus(started.elapsed()))
+        };
         let mut adapter = NativeAdapter {
             store: &mut self.store,
             custody: &self.custody,
             expected: &secret_ref,
             address,
             tenant: &grant.tenant,
+            started,
+            confirm: &confirm,
+            consent_denied: false,
         };
         let request = VerifiedCredentialReleaseRequest {
             secret_ref: Some(&secret_ref),
             ..request.clone()
         };
         let result = broker.release_verified_with_model_lease(&request, &mut adapter, now, false);
-        // Key custody and durable storage can overlap revocation. Never hand
-        // the credential to egress on the strength of the first lookup alone.
+        if adapter.consent_denied {
+            return Err(Error::Consent);
+        }
         if let ReleaseOutcome::Released { credential, .. } = &result {
-            let checked = now.plus(started.elapsed());
-            if checked >= facts.expires_at()
-                || authority
-                    .select_grant(proof, request.target_backend, checked)
-                    .as_ref()
-                    != Some(&grant)
-            {
-                return Err(Error::Consent);
-            }
             let elapsed = started.elapsed();
             let completed = now.plus(elapsed);
             if elapsed > crate::VAULT_DEADLINE || completed >= credential.expires_at() {
@@ -340,6 +350,9 @@ struct NativeAdapter<'a, S, K> {
     expected: &'a VaultSecretRef,
     address: Sha256Digest,
     tenant: &'a Namespace,
+    started: Instant,
+    confirm: &'a dyn Fn(Sha256Digest, UnixMillis) -> bool,
+    consent_denied: bool,
 }
 
 impl<S: GrantStore, K: KeyCustody> ExternalVaultPort for NativeAdapter<'_, S, K> {
@@ -351,7 +364,6 @@ impl<S: GrantStore, K: KeyCustody> ExternalVaultPort for NativeAdapter<'_, S, K>
         if reference != self.expected {
             return Err(VaultError::SecretNotFound);
         }
-        let start = Instant::now();
         let stored = self
             .store
             .load(self.address)?
@@ -377,20 +389,27 @@ impl<S: GrantStore, K: KeyCustody> ExternalVaultPort for NativeAdapter<'_, S, K>
             .split_first_chunk()
             .ok_or_else(|| invalid.clone())?;
         let secret = std::str::from_utf8(secret).map_err(|_| invalid.clone())?;
-        let elapsed = start.elapsed();
-        if elapsed > deadline {
+        if self.started.elapsed() > deadline {
             return Err(VaultError::Timeout);
         }
         if !valid_bearer_token(secret) {
             return Err(invalid);
+        }
+        let expires_at = UnixMillis(i64::from_be_bytes(*expiry));
+        // Use the original provider expiry before the broker clamps it.
+        // The external port has no consent error. Preserve the native reason
+        // separately and never return unapproved bytes to the broker.
+        if !(self.confirm)(sha256(secret.as_bytes()), expires_at) {
+            self.consent_denied = true;
+            return Err(VaultError::Unavailable);
         }
         Ok(RawVaultReply {
             header_name: "authorization".to_owned(),
             header_prefix: "Bearer".to_owned(),
             secret: secret.to_owned(),
             kind: CredentialKind::ShortLivedAccessToken,
-            expires_at: UnixMillis(i64::from_be_bytes(*expiry)),
-            elapsed,
+            expires_at,
+            elapsed: self.started.elapsed(),
         })
     }
 }

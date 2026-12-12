@@ -1,4 +1,4 @@
-//! Nonce admission for gateway-forwarded proofs. Production deployments can
+//! Replay admission for gateway-forwarded proofs and federated credentials. Production deployments can
 //! select the shared PostgreSQL writer. The in-memory store is local to one
 //! process and forgets all proofs on restart.
 
@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use tatarus_core::limits::deadline::POSTGRES;
-use tatarus_core::{Clock, Jti, ResourceUri, SpiffeId, UnixMillis};
+use tatarus_core::{Clock, Jti, ResourceUri, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_exchange_proof::{
     AsyncReplayStore, ExchangeRequest as ProofRequest, ProofError, ReplayError, ReplayStore,
     verify_and_consume_async,
 };
 use tatarus_net::IdentitySource;
-use tatarus_postgres_replay::PostgresReplay;
+use tatarus_postgres_replay::{LimitedMint, MintReservationError, PostgresReplay};
 use tatarus_token_service::{ExchangeCaller, ExchangeRequest};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -28,6 +28,12 @@ pub(crate) struct Database {
     identity: SpiffeId,
     database: String,
     writer: String,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Requirements {
+    pub(crate) federation: bool,
+    pub(crate) cumulative: bool,
 }
 
 impl Database {
@@ -50,21 +56,40 @@ impl Database {
         Ok(())
     }
 
-    async fn connect(&self, source: &Arc<IdentitySource>) -> Result<PostgresReplay, ReplayError> {
-        PostgresReplay::connect(
+    async fn connect(
+        &self,
+        source: &Arc<IdentitySource>,
+        required: Requirements,
+    ) -> Result<PostgresReplay, ReplayError> {
+        let session = PostgresReplay::connect(
             source.clone(),
             self.identity.clone(),
             self.address,
             &self.database,
             &self.writer,
         )
-        .await
+        .await?;
+        let session = if required.federation {
+            session.with_federation().await?
+        } else {
+            session
+        };
+        if required.cumulative {
+            session.with_cumulative_limits().await
+        } else {
+            Ok(session)
+        }
     }
 
-    pub(crate) async fn open(self, source: Arc<IdentitySource>) -> Result<Writer, ReplayError> {
-        let session = self.connect(&source).await?;
+    pub(crate) async fn open(
+        self,
+        source: Arc<IdentitySource>,
+        required: Requirements,
+    ) -> Result<Writer, ReplayError> {
+        let session = self.connect(&source, required).await?;
         Ok(Writer {
             config: self,
+            required,
             source,
             slot: AsyncMutex::new(Some(session)),
         })
@@ -73,6 +98,7 @@ impl Database {
 
 pub(crate) struct Writer {
     config: Database,
+    required: Requirements,
     source: Arc<IdentitySource>,
     slot: AsyncMutex<Option<PostgresReplay>>,
 }
@@ -84,6 +110,40 @@ impl AsyncReplayStore for Writer {
         nonce: &Jti,
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
+        self.reserve(Reservation::Proof(actor, nonce), expires_at)
+            .await
+            .map_err(replay_error)
+    }
+}
+
+enum Reservation<'a> {
+    Proof(&'a SpiffeId, &'a Jti),
+    Federated(&'a Sha256Digest),
+    Mint(&'a LimitedMint),
+}
+
+fn replay_error(error: MintReservationError) -> ReplayError {
+    match error {
+        MintReservationError::Duplicate => ReplayError::AlreadyUsed,
+        MintReservationError::OverLimit | MintReservationError::Unavailable => {
+            ReplayError::Unavailable
+        }
+    }
+}
+
+impl Writer {
+    pub(crate) async fn reserve_mint(
+        &self,
+        mint: &LimitedMint,
+    ) -> Result<(), MintReservationError> {
+        self.reserve(Reservation::Mint(mint), mint.expires_at).await
+    }
+
+    async fn reserve(
+        &self,
+        reservation: Reservation<'_>,
+        expires_at: UnixMillis,
+    ) -> Result<(), MintReservationError> {
         // One physical session per instance. Waiting and reconnecting both
         // spend the same database deadline. Cancellation leaves the slot
         // empty. Never retry an uncertain transaction or switch to memory.
@@ -92,23 +152,33 @@ impl AsyncReplayStore for Writer {
             let mut slot = self.slot.lock().await;
             let session = match slot.take() {
                 Some(session) => session,
-                None => self.config.connect(&self.source).await?,
+                None => self.config.connect(&self.source, self.required).await?,
             };
             if started.elapsed() >= POSTGRES {
-                return Err(ReplayError::Unavailable);
+                return Err(MintReservationError::Unavailable);
             }
-            let result = session.consume(actor, nonce, expires_at).await;
+            let result = match reservation {
+                Reservation::Mint(mint) => session.reserve_mint(mint).await,
+                Reservation::Proof(actor, nonce) => session
+                    .consume(actor, nonce, expires_at)
+                    .await
+                    .map_err(Into::into),
+                Reservation::Federated(key) => session
+                    .consume_federated(key, expires_at)
+                    .await
+                    .map_err(Into::into),
+            };
             // A ready future can win the timeout poll after a scheduler stall.
             if started.elapsed() >= POSTGRES {
-                return Err(ReplayError::Unavailable);
+                return Err(MintReservationError::Unavailable);
             }
-            if result != Err(ReplayError::Unavailable) {
+            if result != Err(MintReservationError::Unavailable) {
                 *slot = Some(session);
             }
             result
         })
         .await
-        .map_err(|_| ReplayError::Unavailable)?
+        .map_err(|_| MintReservationError::Unavailable)?
     }
 }
 
@@ -165,6 +235,39 @@ impl ReplayStore for Receipt {
 }
 
 impl Authority {
+    pub(crate) async fn admit_federated(
+        &self,
+        key: Sha256Digest,
+        expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        match self {
+            Self::Postgres(writer) => writer
+                .reserve(Reservation::Federated(&key), expires_at)
+                .await
+                .map_err(replay_error),
+            Self::Memory(store) => {
+                let mut ledger = store
+                    .federation
+                    .lock()
+                    .map_err(|_| ReplayError::Unavailable)?;
+                let now = store.clock.now();
+                if now < ledger.latest || now >= expires_at {
+                    return Err(ReplayError::Unavailable);
+                }
+                ledger.latest = now;
+                ledger.live.retain(|_, expiry| *expiry > now);
+                if ledger.live.contains_key(&key) {
+                    return Err(ReplayError::AlreadyUsed);
+                }
+                if ledger.live.len() >= store.capacity {
+                    return Err(ReplayError::Unavailable);
+                }
+                ledger.live.insert(key, expires_at);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn admit(
         &self,
         source: &IdentitySource,
@@ -202,8 +305,15 @@ impl Authority {
 /// each high-impact exchange, so this is far above any rate the service admits.
 pub const MEMORY_REPLAY_CAPACITY: usize = 100_000;
 
-/// A single-replica nonce store.
+struct ProviderLedger {
+    latest: UnixMillis,
+    live: BTreeMap<Sha256Digest, UnixMillis>,
+}
+
+/// A single-replica nonce store. Provider credentials and proof nonces have
+/// independent capacity limits, so one cannot crowd out the other.
 pub struct MemoryReplayStore {
+    federation: Mutex<ProviderLedger>,
     live: Mutex<BTreeMap<(SpiffeId, Jti), UnixMillis>>,
     clock: Arc<dyn Clock>,
     capacity: usize,
@@ -228,6 +338,10 @@ impl MemoryReplayStore {
     #[must_use]
     pub fn with_capacity(clock: Arc<dyn Clock>, capacity: usize) -> Self {
         Self {
+            federation: Mutex::new(ProviderLedger {
+                latest: clock.now(),
+                live: BTreeMap::new(),
+            }),
             live: Mutex::new(BTreeMap::new()),
             clock,
             capacity,
@@ -351,3 +465,6 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod replicated;
+
+#[cfg(all(test, unix))]
+mod limited;

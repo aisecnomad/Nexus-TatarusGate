@@ -315,11 +315,39 @@ impl MediaInspector<'_> {
         input: MediaInput<'_>,
         worker: &impl ConversionWorker,
     ) -> Result<MediaInspection, MediaError> {
+        self.inspect_labeled(clock, input, worker)
+            .await
+            .map(|(inspection, _)| inspection)
+    }
+
+    /// Return the exact scan evidence used for the media decision, even
+    /// when a block withholds the transcript. Commit its classes and the
+    /// decision's taint together. Missing evidence means no completed scan.
+    ///
+    /// # Errors
+    /// Same as [`Self::inspect`]. A caller must never release media on error.
+    pub async fn inspect_labeled(
+        &self,
+        clock: &dyn Clock,
+        input: MediaInput<'_>,
+        worker: &impl ConversionWorker,
+    ) -> Result<(MediaInspection, Option<crate::FastPathResult>), MediaError> {
         let zone = zone_for_derived_media(input.source_zone);
-        let unavailable = |modality| MediaInspection {
-            decision: evaluate_modality_policy(modality, true, &[], input.high_impact, input.taint),
-            zone,
-            auditor_text: None,
+        let unavailable = |modality| {
+            (
+                MediaInspection {
+                    decision: evaluate_modality_policy(
+                        modality,
+                        true,
+                        &[],
+                        input.high_impact,
+                        input.taint,
+                    ),
+                    zone,
+                    auditor_text: None,
+                },
+                None,
+            )
         };
         let (format, bytes) = match input.payload {
             MediaPayload::Realtime => {
@@ -382,11 +410,14 @@ impl MediaInspector<'_> {
         decision.action = decision.action.restrict(scanned.action);
         decision.taint_delta = decision.taint_delta.join(scanned.taint_delta);
         let auditor_text = (decision.action != InspectionAction::Block).then_some(text);
-        Ok(MediaInspection {
-            decision,
-            zone,
-            auditor_text,
-        })
+        Ok((
+            MediaInspection {
+                decision,
+                zone,
+                auditor_text,
+            },
+            Some(scanned),
+        ))
     }
 }
 

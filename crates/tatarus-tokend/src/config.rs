@@ -523,6 +523,13 @@ impl Config {
             now,
         )
         .context("verify the signed entry catalog")?;
+        ensure!(
+            matches!(self.replay, ReplayMode::Postgres(_))
+                || !catalog
+                    .backends()
+                    .any(|backend| !backend.cumulative_limits.is_empty()),
+            "signed cumulative limits require replay.postgres"
+        );
         Ok((roots, catalog))
     }
 
@@ -698,9 +705,18 @@ impl Config {
             ReplayMode::Postgres(db) => (
                 None,
                 Some(
-                    db.open(identity.clone())
-                        .await
-                        .context("connect to PostgreSQL proof writer")?,
+                    db.open(
+                        identity.clone(),
+                        crate::replay::Requirements {
+                            federation: service.has_federation_routes(),
+                            cumulative: service
+                                .catalog()
+                                .backends()
+                                .any(|backend| !backend.cumulative_limits.is_empty()),
+                        },
+                    )
+                    .await
+                    .context("connect to PostgreSQL proof writer")?,
                 ),
             ),
         };

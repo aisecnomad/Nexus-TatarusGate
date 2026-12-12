@@ -7,7 +7,7 @@ The reviewed model and Envoy hashes are checked independently of the runner envi
 A change to those parents needs review and a fresh run. Keep all receipts
 with the exact commit under test. A merge or rebuild creates a new candidate.
 
-The governance group must include all six controller passes on one binary.
+The governance group must include all ten controller passes on one binary.
 Row 4 must cover the wrong approval type, single redemption, alternate root
 access and renewal of a token issued before payment protection was enabled.
 
@@ -17,10 +17,10 @@ access and renewal of a token issued before payment protection was enabled.
   runs ordinary workspace tests and separately executes every exact case
   under the [thirteen architecture rows](../../tools/ci/capability_matrix.py)
   and governance. It also compiles the staged Go controller with the
-  race detector and checks six exact admission, discovery and route
+  race detector and checks ten exact rollout, admission, discovery and route
   publication tests. The Go test binary has its own digest and makes
   no FIPS claim. Install the workflow's Go toolchain and a C compiler.
-  It inventories the 34 external tests and three
+  It inventories the 37 external tests and three
   release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
@@ -56,7 +56,7 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
 The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
 and saves a version 2 report after all checks pass. Inspect the result against
 the manifest. Require every row from 1 through 13, the separate governance
-group and exactly 34 external passes. Each named case must run once in
+group and exactly 37 external passes. Each named case must run once in
 the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
 an ordinary library in place of a test binary and changed executable hashes.
 
@@ -65,9 +65,12 @@ discovery replay and budget, admission through the API server, watch-store
 authorisation and restore, and real recorded media conversion. Check
 the five durable exchange-proof cases, native PostgreSQL replay, SPIRE
 rotation and withdrawal, and SPIRE outage and recovery. Require all 15 stock
-Envoy wire cases, the external processor read and outage case, grpc-go
-interoperability, three live taint checks and the token service nonce restart
-and session-loss check. Compare the commit, parents, OS, kernel, target and executable hashes against the
+Envoy wire cases, the signed read, annotation and outage case, grpc-go
+interoperability, six live taint checks and the token service nonce restart
+and session-loss check. Three of the live taint checks cover [protected recordings](protected-recordings.md).
+They exercise separate conversion and release decisions, durable MNPI taint
+on withheld results, and refusal of late, mismatched or unacknowledged results.
+Compare the commit, parents, OS, kernel, target and executable hashes against the
 approved candidate. Retain the workflow run and fixture provenance with
 the report. The report is unsigned and cannot certify an environment,
 supply an independent audit or establish a deployment result.

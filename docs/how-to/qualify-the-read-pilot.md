@@ -1,4 +1,4 @@
-# Rehearse the first-party read
+# Rehearse a first-party read and one reversible annotation
 
 This draft integrates the real Token Service exchange. References to the
 older `NoExchange` adapter in the base release and evidence documents
@@ -27,6 +27,11 @@ Require one passing live case. Check each observation separately.
 | Request | Required observation |
 | --- | --- |
 | Authorised read | HTTP 200 with the requested record. One backend read. The signed intent matches the canonical request digest, transaction and audience. Its operation has one committed outcome. |
+| Changed note using the original task | HTTP 403 before mint. No backend mutation. |
+| Authorized annotation without intent quorum | HTTP 503. No additional mint or mutation. |
+| Connector provisioned with a different signed task | HTTP 403 after exchange. No mutation. |
+| Authorized annotation followed by an identical retry | Two HTTP 200 responses. Only the second reports replay. The independent backend journal has one note for the exact record and key. |
+| Operator retraction | The journal retains a retraction. The record has no active note. |
 | Same read without intent quorum | HTTP 503. No further mint or backend invocation. |
 | Quorum restored, exchange unavailable | HTTP 503. A new intent closes as `NotSent`. The backend read count stays at one. |
 | Team-permitted write with current signed commitments in the gRPC suite | No mint. Exactly one matching intent and `NotSent` outcome. |
@@ -37,9 +42,8 @@ The processor checks the authenticated route and exact tool against the
 signed Registry before policy and again before intent. A missing profile
 means `highest`. A `standard` route cannot carry irreversible effects.
 Investigate `tool_unavailable` at gate 4 against the signed route, review
-deadline and per-tool version enforcement. The pilot keeps writes disabled
-even with current evidence. A signed commitment alone cannot prove backend
-authorization at commit.
+deadline and per-tool version enforcement. The only write exception is the signed task described below. A signed
+commitment alone never enables a write.
 
 The processor derives policy arguments from the prepared message and
 compares them to the authenticated call. Only a quorum acknowledgement
@@ -47,13 +51,45 @@ makes the matching exchange available. A second consumer, a changed
 subject or digest, or an attempt before that acknowledgement must leave
 the mint count unchanged.
 
+## Enroll the optional annotation task
+
+For this disposable pilot, limit the caller and connector to a single
+tenant and a single reviewed first-party backend. Keep the connector
+behind its authenticated forwarding gateway. Use a dedicated
+`records:write` scope containing only the idempotent `annotate_record`
+operation, classified as additive and internal record. Require an
+`idempotency_key` argument. Never map an irreversible action to this tool.
+
+Provide `--annotation-task DIR` separately to the processor and connector
+at startup. The CLI defaults to a read-only pilot. Applications embedding
+the connector must explicitly select `with_annotation_task` to use this
+policy. Protect each directory from changes by workloads, service accounts
+and task submitters. Commission three independent public SPKI DER keys
+as `workflow.der`, `entitlement.der` and `sender.der`. Require a canonical
+DSSE envelope `task.dsse` signed by all three over the canonical
+`tatarus_token_service::annotation::AnnotationTask` with payload type
+`application/vnd.tatarus.annotation-task.v1+json`. Never store private keys
+or bearer values alongside the inputs.
+
+The issuers must independently verify the business request, entitlement
+and sender consent. The task pins tenant, audience, tool definition,
+subject, transaction, actor, pod, parent token hash, gateway certificate
+digest and canonical request hash including the RPC ID. Its maximum
+lifetime is 60 seconds. The gateway checks these fields after the normal
+gates. The connector independently checks the transaction, subject, actor,
+audience, peer certificate and bytes against its own task before mutation.
+Expiry, rotation or changing a single argument requires a fresh review.
+A mismatched connector may consume a minted credential without writing.
+The exchange uses ordinary delegated tokens, so never expose this scope
+to an endpoint without the task check.
+
 ## Upgrade and recovery
 
 1. Drain pilot traffic. Pin the new tool definitions from the connector.
    Their input schemas use the gateway's supported subset. The connector
    still parses typed identifiers before calling the backend. Re-sign the
    Registry and bundles at higher versions with the exact shipped floor.
-   Limit the pilot identity to the read scope. Keep writes inaccessible.
+   Start with read scope alone. Enable the task only after checking both verifiers.
 2. Preserve the per-instance Registry version file and follow the [revocation recovery procedure](run-the-token-service.md#revocation-recovery). Start the signed inputs, revocation and WAL services, then the Token
    Service, connector, processor and proxy. Require fresh revocation state,
    a healthy exchange and WAL quorum before admitting a canary read.
@@ -61,14 +97,17 @@ the mint count unchanged.
    read mint by transaction and audience. Alert on missing outcomes,
    increased `NotSent`, refusal rates or unexpected service restarts.
    After an ambiguous result, reconcile before retry. A retry is a new
-   request and may spend another call. Leave writes off.
+   request and may spend another call. Retry an annotation only with its
+   identical key and body, against the original backend with intact state.
+   Remove both task options and withdraw write scope to disable annotations.
 4. On mismatch, stop traffic, drain the services and restore a compatible
    build with newly signed, higher-version inputs. Preserve replay data,
    guards and journals. Recheck the canary before reopening.
 
-The test uses a memory backend, a test mint log and simulated WAL replicas.
-It exercises real service handlers, not their independent production
-processes. The file loader's floor check runs separately. A plain read
-credential does not commit to the body before first use. This rehearsal
-cannot qualify task grants, writes, durable budget recovery, independent
-receipt reconciliation, bypass prevention or any deployed release claim.
+The stock Envoy test signs mint, intent and outcome records and requires
+disk append before acknowledgement. It closes then reopens the local WAL
+stores and checks every acknowledged digest against a quorum. Replica
+transport and failure injection are in process. The backend journal is in
+memory. Keep traffic stopped if its state is lost. The rehearsal does not
+establish cross-restart business idempotency, live task issuance, budget
+recovery, a multi-zone quorum or independent deployment qualification.

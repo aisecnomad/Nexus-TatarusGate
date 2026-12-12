@@ -42,6 +42,7 @@ MATRIX = {
         ("tatarus-inspection", None, "fast_path::tests::personal_data_is_recognized_in_folded_text_and_query_values"),
     ]),
     8: ("Trace propagation and receipt reconciliation", [
+        ("tatarus-audit-ledger", "reconciliation", "journal_mtls::mtls_union_survives_audit_restart_and_rejects_stale_or_replaced_wal_history"),
         ("tatarus-mcp", None, "trace::tests::malformed_traceparents_are_refused"),
         ("tatarus-mcp", None, "forward::tests::external_upstream_strips_w3c_baggage_from_outbound_meta"),
         ("tatarus-audit-ledger", "reconciliation", "three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records"),
@@ -51,14 +52,19 @@ MATRIX = {
         ("tatarus-federation", "federation_matrix", "federation_router_isolates_multiple_tenants_and_rejects_silent_overwrite"),
     ]),
     10: ("Delegated token exchange", [
+        ("tatarus-extproc-server", "token_exchange", "live::exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body"),
         ("tatarus-token-service", "phase1_attack_matrix", "audience_replay"),
         ("tatarus-token-service", "phase1_attack_matrix", "hop_budget"),
     ]),
     11: ("Data planes", [
+        ("tatarus-shim", "approved_egress", "tests::only_the_decided_bytes_and_origin_reach_the_credential_adapter"),
+        ("tatarus-shim", "approved_egress", "tests::ambiguous_effect_and_restart_never_refund_the_operation_or_handle"),
         ("tatarus-dataplane-diff", "phase2_exit_gates", "differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence"),
         ("tatarus-envoy", "differential_replay", "misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service"),
     ]),
     12: ("Enforcement modes", [
+        ("tatarus-vault", "native_vault", "only_boundary_egress_can_unwrap_and_spend_a_single_use_proof"),
+        ("tatarus-middleware", "managed_hooks", "native_deny_responses_are_explicit_even_for_invalid_input"),
         ("tatarus-policy", "shipped_floor", "a_call_outside_gateway_mode_is_forbidden_before_anything_else"),
         ("tatarus-sidecar", None, "boundary::tests::exhaustive_boundary_combinations"),
         ("tatarus-hook-daemon", None, "verdict::tests::headless_promotes_ask_to_deny"),
@@ -67,6 +73,8 @@ MATRIX = {
         ("tatarus-middleware", None, "tests::approval_outage_and_expiry_never_create_a_post_check_permission"),
     ]),
     13: ("Persistent memory", [
+        ("tatarus-memory", "guard", "session_cannot_select_another_store_even_with_the_same_tenant_domain_and_owner"),
+        ("tatarus-memory", "guard", "only_the_enforcement_point_for_this_memory_path_can_reach_storage"),
         ("tatarus-memory-guard", None, "guard::tests::tombstone_by_digest_blocks_read"),
         ("tatarus-memory", "guard", "tenant_domain_and_personal_scope_are_checked_before_storage"),
         ("tatarus-memory", "erasure", "erasure_waits_for_a_direct_read_from_every_provider"),
@@ -77,6 +85,7 @@ MATRIX = {
 # Supplier and discovery checks are additional obligations, not a 14th capability.
 GATES = {
     "governance": [
+        ("tatarus-governance", "admission", "sandbox::paired_admission_and_replacement_over_authenticated_http"),
         ("tatarus-agentbom", None, "manifest::tests::all_requests_no_grants_yields_safe_defaults"),
         ("tatarus-agentbom", None, "manifest::tests::request_wider_than_grant_is_capped"),
         ("tatarus-discovery", None, "response::tests::inside_mesh_classified_gets_auto_hold"),
