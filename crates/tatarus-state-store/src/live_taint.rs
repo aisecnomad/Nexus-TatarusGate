@@ -28,6 +28,8 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
 pub const SINK_WAIT: Duration = Duration::from_secs(2);
 const IO_BUDGET: Duration = Duration::from_millis(500);
 
+pub mod media;
+
 /// A current tree and the minimum revision from trusted durable state.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Scope {
