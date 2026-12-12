@@ -248,6 +248,16 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         if !in_scope(session, key) || !self.enforcement.permits(session, key, Action::Read)? {
             return Err(Error::Hidden);
         }
+        self.enforcement
+            .mediate_read(session, key, self.screen_read(session, key))
+            .await
+    }
+
+    async fn screen_read(
+        &self,
+        session: &Session<'_>,
+        key: &EntryKey,
+    ) -> Result<(ReadEntry, TaintFlags), Error> {
         let record = self.store.get(key).await?.ok_or(Error::Hidden)?;
         let provenance = &record.provenance;
         if &provenance.key != key
@@ -278,7 +288,6 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         };
         let text = if zone == DataZone::Zone3 {
             delta.untrusted_content = true;
-            self.enforcement.raise_taint(session.tree, delta).await?;
             Zeroizing::new(
                 spotlight_block(
                     session.spotlight,
@@ -297,11 +306,14 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         } else {
             record.text
         };
-        Ok(ReadEntry {
-            key: key.clone(),
-            zone,
-            text,
-        })
+        Ok((
+            ReadEntry {
+                key: key.clone(),
+                zone,
+                text,
+            },
+            delta,
+        ))
     }
 
     /// Applies the same check to each distinct candidate in a search result.

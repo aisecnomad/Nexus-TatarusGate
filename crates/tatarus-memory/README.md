@@ -6,8 +6,23 @@ domain and live taint. It resolves the exact store partition from the Registry.
 Every read checks scope and policy before accessing storage. Every scratchpad read
 commits taint before returning the spotlighted text.
 
-Implement `Enforcement::current_taint` against the live tenant and tree at
-the write decision. Bind the lookup to the verified session and treat an
+Use `LiveEnforcement::new` with an authenticated [live taint authority](../../docs/how-to/live-taint.md),
+the issuer's scope and a policy callback that authorizes the subject, actor,
+store and verb on the exact key. Pass the adapter to `Guard::new`. Never
+take the scope, callback or session from model input. Only the issuer may
+open trees. The memory service needs the scoped step privilege on the
+taint database and separate credentials on the memory database.
+
+Every direct or search read reserves a lease before accessing the store.
+The guard withholds all text until the lease closes. An interrupted read
+leaves its lease in force until expiry. Monitor failed completions and
+unknown write decisions. Persist `checkpoint()` in the trusted handoff
+before another worker resumes the same tree. This adapter has no authority
+to clear data classes or compartments, so either blocks curated changes.
+If the authority fails, withhold reads and curated writes until it recovers.
+
+For a custom adapter, implement `Enforcement::current_taint` against the
+live tenant and tree at the write decision and `mediate_read` for leases. Bind the lookup to the verified session and treat an
 unresolved read lease, rollback or unavailable authority as unknown. An
 adapter without this method refuses curated writes and promotions. A clean
 snapshot taken before a scratchpad read cannot authorize a subsequent write.

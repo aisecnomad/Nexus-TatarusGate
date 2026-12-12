@@ -292,21 +292,29 @@ impl Authority {
     /// A sink that cannot obtain a trusted reading in time uses both flags.
     /// This is a read-only decision aid. Use `decide` for a privileged commit.
     pub async fn sink_view(&self, scope: &Scope) -> TaintView {
+        self.sink_snapshot(scope)
+            .await
+            .map_or(TaintView::Unknown, |state| state.view())
+    }
+
+    /// Obtain the flags, labels and confirmed revision for a non-mint sink
+    /// after all pending reads resolve. A snapshot is never a mint permit.
+    ///
+    /// # Errors
+    /// Fails on timeout, rollback, an invalid scope or uncertain storage.
+    pub async fn sink_snapshot(&self, scope: &Scope) -> Result<Snapshot, Unavailable> {
         let read = async {
             loop {
-                let Ok(state) = self
+                let state = self
                     .change(scope, "observe", None, 0, &Exposure::default())
-                    .await
-                else {
-                    return TaintView::Unknown;
-                };
+                    .await?;
                 if !state.pending {
-                    return state.view();
+                    return Ok(state);
                 }
                 sleep(Duration::from_millis(20)).await;
             }
         };
-        timeout(SINK_WAIT, read).await.unwrap_or(TaintView::Unknown)
+        timeout(SINK_WAIT, read).await.map_err(|_| Unavailable)?
     }
 
     /// Run a trusted, database-only policy and commit callback under the tree

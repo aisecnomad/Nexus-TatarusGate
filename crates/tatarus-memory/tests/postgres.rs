@@ -465,7 +465,20 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         .trim(),
         "f"
     );
-    Box::pin(check_personal_promotion(&writer, &eraser, &db)).await;
+    // Separate connection and schema. Only the fixture issuer opens a tree.
+    db.sql(DATABASE, tatarus_state_store::live_taint::SCHEMA);
+    db.sql(
+        DATABASE,
+        "INSERT INTO tatarus_taint.binding VALUES ('tatarus_writer','finance');
+        GRANT USAGE ON SCHEMA tatarus_taint TO tatarus_writer;
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA tatarus_taint TO tatarus_writer",
+    );
+    let authority = tatarus_state_store::live_taint::Authority::connect(
+        source, server, db.address, DATABASE, WRITER,
+    )
+    .await
+    .unwrap();
+    Box::pin(check_personal_promotion(&writer, &eraser, &db, &authority)).await;
 }
 
 fn promotion_assertion(
@@ -541,11 +554,39 @@ fn promotion_request<'a>(
     }
 }
 
+// Simulate the loss of the database lease while the memory store is
+// responding, after successful decryption but before the guard releases text.
+struct LostLease<'a>(&'a PostgresStore<Keys>, &'a Database);
+
+impl Store for LostLease<'_> {
+    async fn get(&self, key: &EntryKey) -> Result<Option<Record>, Unavailable> {
+        let record = self.0.get(key).await?;
+        assert!(record.is_some());
+        assert_eq!(
+            self.1
+                .sql(
+                    DATABASE,
+                    "WITH lost AS (DELETE FROM tatarus_taint.lease RETURNING 1)
+            SELECT count(*) FROM lost"
+                )
+                .trim(),
+            "1"
+        );
+        Ok(record)
+    }
+
+    async fn insert(&self, _: &Record) -> Result<Insert, Unavailable> {
+        Err(Unavailable)
+    }
+}
+
 async fn check_personal_promotion(
     writer: &PostgresStore<Keys>,
     eraser: &PostgresErasure,
     db: &Database,
+    authority: &tatarus_state_store::live_taint::Authority,
 ) {
+    use tatarus_state_store::live_taint::{CALL_DEADLINE, Exposure};
     let world = TestWorld::new();
     let tenant = Namespace::parse("finance").unwrap();
     let domain = BackendName::parse("internal").unwrap();
@@ -606,7 +647,12 @@ async fn check_personal_promotion(
         ..clean
     };
     let detector = DetectorPin::new("detectors", "1", "norm-v1", 5_000, 8_000).unwrap();
-    let policy = TestPolicy::default();
+    let scope = authority
+        .open(tenant.clone(), tree.clone(), now.plus(ttl))
+        .await
+        .unwrap();
+    let allow_notes = |_: &Session<'_>, key: &EntryKey, _: Action| Ok(key.partition.store == store);
+    let policy = tatarus_memory::LiveEnforcement::new(authority, scope.clone(), &allow_notes);
     let guard = Guard::new(
         writer,
         &policy,
@@ -642,15 +688,84 @@ async fn check_personal_promotion(
             .await,
         Err(Error::Denied)
     ));
+    let other_tree = Txn::from_random([48; 16]);
+    let displaced = Session {
+        tree: &other_tree,
+        ..clean
+    };
+    assert!(matches!(
+        guard.read(&displaced, &source).await,
+        Err(Error::Hidden)
+    ));
+    assert!(matches!(
+        guard
+            .write(&displaced, unrelated.clone(), direct.clone(), text)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(writer.get(&unrelated).await.unwrap().is_none());
+    let pending = authority
+        .begin_read(&scope, CALL_DEADLINE, &Exposure::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        guard
+            .write(&clean, unrelated.clone(), direct.clone(), text)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(writer.get(&unrelated).await.unwrap().is_none());
+    authority
+        .finish(pending, &Exposure::default())
+        .await
+        .unwrap();
     guard
-        .write(&clean, unrelated.clone(), direct, text)
+        .write(&clean, unrelated.clone(), direct.clone(), text)
         .await
         .unwrap();
     assert_eq!(
         guard.read(&clean, &source).await.unwrap().zone,
         DataZone::Zone3
     );
-    assert_eq!(policy.0.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        authority.sink_view(&scope).await,
+        TaintView::Known(TaintFlags {
+            untrusted_content: true,
+            ..
+        })
+    ));
+    assert!(policy.checkpoint().minimum > scope.minimum);
+    assert!(matches!(
+        guard.write(&clean, destination.clone(), direct, text).await,
+        Err(Error::Denied)
+    ));
+    assert!(writer.get(&destination).await.unwrap().is_none());
+    let stale_scope = tatarus_state_store::live_taint::Scope {
+        minimum: i64::MAX,
+        ..scope.clone()
+    };
+    let stale = tatarus_memory::LiveEnforcement::new(authority, stale_scope, &allow_notes);
+    let fenced = Guard::new(
+        writer,
+        &stale,
+        &SystemClock,
+        GuardConfig {
+            detector: &detector,
+            policy_digest: sha256(b"promotion policy"),
+            curated_lifetime: ttl,
+            compliance_list: None,
+        },
+    );
+    assert!(matches!(
+        fenced.read(&clean, &unrelated).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        fenced
+            .read_search(&clean, std::slice::from_ref(&source))
+            .await,
+        Err(Error::Unavailable(_))
+    ));
 
     let source_record = writer.get(&source).await.unwrap().unwrap();
     let binding = PromotionBinding::for_record(&source_record, &destination).unwrap();
@@ -662,7 +777,7 @@ async fn check_personal_promotion(
     spec.created_at = now.minus(Duration::from_secs(5));
     spec.effect = Effect::Additive;
     spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
-    spec.subject.backend = store;
+    spec.subject.backend = store.clone();
     spec.subject.tool = ToolName::parse("memory.promote").unwrap();
     spec.subject.arguments = binding.arguments;
     spec.subject.preview = binding.preview;
@@ -899,7 +1014,79 @@ async fn check_personal_promotion(
     let read = guard.read(&clean, &destination).await.unwrap();
     assert_eq!(read.zone, DataZone::Zone2);
     assert_eq!(read.text.as_str(), text);
-    assert_eq!(policy.0.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        authority.sink_view(&scope).await,
+        TaintView::Known(TaintFlags {
+            untrusted_content: true,
+            ..
+        })
+    ));
+    assert!(policy.checkpoint().minimum > scope.minimum);
+    let pristine = authority
+        .open(tenant.clone(), other_tree, now.plus(ttl))
+        .await
+        .unwrap();
+    let fresh = tatarus_memory::LiveEnforcement::new(authority, pristine.clone(), &allow_notes);
+    let reader = Guard::new(
+        writer,
+        &fresh,
+        &SystemClock,
+        GuardConfig {
+            detector: &detector,
+            policy_digest: sha256(b"promotion policy"),
+            curated_lifetime: ttl,
+            compliance_list: None,
+        },
+    );
+    assert_eq!(
+        reader
+            .read(
+                &Session {
+                    tree: &pristine.tree,
+                    ..clean
+                },
+                &destination
+            )
+            .await
+            .unwrap()
+            .zone,
+        DataZone::Zone2
+    );
+    assert_eq!(
+        authority.sink_view(&pristine).await,
+        TaintView::Known(TaintFlags::CLEAN)
+    );
+    let interrupted_store = LostLease(writer, db);
+    let interrupted = Guard::new(
+        &interrupted_store,
+        &fresh,
+        &SystemClock,
+        GuardConfig {
+            detector: &detector,
+            policy_digest: sha256(b"promotion policy"),
+            curated_lifetime: ttl,
+            compliance_list: None,
+        },
+    );
+    let fresh_session = Session {
+        tree: &pristine.tree,
+        ..clean
+    };
+    assert!(matches!(
+        interrupted.read(&fresh_session, &destination).await,
+        Err(Error::Unavailable(_))
+    ));
+    let mut restricted = Exposure::default();
+    restricted
+        .labels
+        .insert(tatarus_state_store::live_taint::Label::Compartment(
+            domain.clone(),
+        ));
+    authority.raise(&pristine, &restricted).await.unwrap();
+    assert_eq!(
+        fresh.current_taint(&fresh_session).await.unwrap(),
+        TaintView::Unknown
+    );
     let retry = guard
         .promote_personal(
             &tainted,

@@ -2771,6 +2771,7 @@ dependencies = [
  "tatarus-inspection",
  "tatarus-net",
  "tatarus-registry",
+ "tatarus-state-store",
  "tatarus-trust",
  "tempfile",
  "thiserror",
