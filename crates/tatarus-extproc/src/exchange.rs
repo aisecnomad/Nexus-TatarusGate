@@ -43,6 +43,16 @@ pub trait ExchangeRoutes {
     /// not know.
     fn backend_of(&self, audience: &ResourceUri) -> Option<BackendName>;
 
+    /// No generic write route. A signed, exact annotation may be configured separately.
+    fn annotation_scope(
+        &self,
+        _backend: &BackendName,
+        _tool: &ToolName,
+        _request: &TokenExchangeRequest<'_>,
+    ) -> Option<ScopeName> {
+        None
+    }
+
     /// The one scope that covers `tool` at `backend` now, or `None` when the tool is not
     /// registered, is not in force (its backend is quarantined), or is in no scope.
     fn scope_of(&self, backend: &BackendName, tool: &ToolName) -> Option<ScopeName>;
@@ -53,13 +63,28 @@ pub trait ExchangeRoutes {
 pub struct RegistryRoutes {
     registry: Arc<Registry>,
     clock: Arc<dyn Clock>,
+    annotation: Option<Arc<tatarus_token_service::annotation::AnnotationGrant>>,
 }
 
 impl RegistryRoutes {
     /// Routes over `registry`, with a tool's quarantine judged at `clock`'s time.
     #[must_use]
     pub fn new(registry: Arc<Registry>, clock: Arc<dyn Clock>) -> Self {
-        Self { registry, clock }
+        Self {
+            registry,
+            clock,
+            annotation: None,
+        }
+    }
+
+    /// Install an operator-verified task for a single idempotent write.
+    #[must_use]
+    pub fn with_annotation(
+        mut self,
+        grant: Arc<tatarus_token_service::annotation::AnnotationGrant>,
+    ) -> Self {
+        self.annotation = Some(grant);
+        self
     }
 }
 
@@ -72,6 +97,61 @@ impl fmt::Debug for RegistryRoutes {
 }
 
 impl ExchangeRoutes for RegistryRoutes {
+    fn annotation_scope(
+        &self,
+        backend: &BackendName,
+        tool: &ToolName,
+        request: &TokenExchangeRequest<'_>,
+    ) -> Option<ScopeName> {
+        let grant = self.annotation.as_ref()?;
+        let task = grant.task();
+        let registered = self.registry.tool(backend, tool)?;
+        let entry = self.registry.backend_by_name(backend)?;
+        let token = request.token?;
+        let Caller::Workload {
+            id,
+            instance: Some(pod),
+        } = request.caller?
+        else {
+            return None;
+        };
+        let now = self.clock.now();
+        let scope = self.registry.scope_of_at(backend, tool, now)?;
+        (tool.as_str() == "annotate_record"
+            && scope.as_str() == "records:write"
+            && self.registry.tools_in_scope(backend, scope).len() == 1
+            && entry.namespace == task.tenant
+            && self
+                .registry
+                .agent_by_spiffe_id(id)?
+                .spiffe_id
+                .namespace()
+                .as_ref()
+                == Some(&task.tenant)
+            && registered.effect() == tatarus_core::Effect::Additive
+            && registered
+                .action_classes()
+                .iter()
+                .eq([tatarus_core::ActionClass::InternalRecord])
+            && registered.idempotent()
+            && registered.idempotency_key_argument.as_deref() == Some("idempotency_key")
+            && task.pin == registered.pin.digest
+            && &task.pod == pod
+            && task.parent == tatarus_crypto::sha256(request.subject_token?.expose().as_bytes())
+            && grant.covers(
+                &tatarus_token_service::annotation::AnnotationUse {
+                    subject: &token.subject,
+                    txn: &token.txn,
+                    actor: id,
+                    audience: request.audience,
+                    gateway: request.sender_cnf_thumbprint,
+                    request: request.request_digest,
+                },
+                now,
+            ))
+        .then(|| scope.clone())
+    }
+
     fn backend_of(&self, audience: &ResourceUri) -> Option<BackendName> {
         match self.registry.entry_by_resource(audience)? {
             Audience::Backend(entry) if !entry.agentic() => Some(entry.name.clone()),
@@ -252,7 +332,8 @@ pub enum ExchangeFailure {
 ///
 /// # What it does not serve
 ///
-/// - A write, or a call to an agent that needs the agent's own proof. Refused as
+/// - Writes outside the exact, separately signed annotation pilot, and
+///   calls to agents needing their own proofs. Refused as
 ///   [`ExchangeFailure::NotExchangeable`].
 /// - A high-impact call, whose exchange names its operation and, under a cumulative limit, carries
 ///   the canonical request. `TokenExchangeRequest` holds only the request's digest, so the port
@@ -355,10 +436,8 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
         if facts.target != *request.audience {
             return Err(ExchangeFailure::FactsMismatch);
         }
-        // Release 1a pilot. Never mint a credential for a write until
-        // task grants, proof of possession and recovery are wired end to end.
         if request.target.kind != TargetKind::Tool
-            || request.target.effect != tatarus_core::Effect::ReadOnly
+            || request.target.effect == tatarus_core::Effect::Destructive
         {
             return Err(ExchangeFailure::NotExchangeable);
         }
@@ -380,10 +459,19 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
         if backend != facts.backend {
             return Err(ExchangeFailure::FactsMismatch);
         }
-        let scope = self
-            .routes
-            .scope_of(&backend, &facts.tool)
-            .ok_or(ExchangeFailure::NotExchangeable)?;
+        let scope = match request.target.effect {
+            tatarus_core::Effect::ReadOnly => {
+                self.routes.scope_of(&backend, &facts.tool).filter(|scope| {
+                    facts.tool.as_str() != "annotate_record" && scope.as_str() != "records:write"
+                })
+            }
+            tatarus_core::Effect::Additive if facts.tool.as_str() == "annotate_record" => self
+                .routes
+                .annotation_scope(&backend, &facts.tool, request)
+                .filter(|scope| scope.as_str() == "records:write"),
+            tatarus_core::Effect::Additive | tatarus_core::Effect::Destructive => None,
+        }
+        .ok_or(ExchangeFailure::NotExchangeable)?;
         Ok(ExchangeBody {
             grant_type: TOKEN_EXCHANGE_GRANT.to_owned(),
             subject_token: subject_token.expose().to_owned(),

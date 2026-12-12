@@ -308,7 +308,13 @@ pub enum Event {
     PayloadSent(Vec<u8>),
 }
 
+pub struct DurableReplicas {
+    roots: Arc<TrustRoots>,
+    stores: Vec<Arc<WalStore>>,
+}
+
 pub struct Replicas {
+    disk: Mutex<Option<DurableReplicas>>,
     identities: Vec<SpiffeId>,
     modes: Mutex<Vec<Mode>>,
     /// Records each replica holds, by digest: a replica holds a digest once.
@@ -321,12 +327,53 @@ impl Replicas {
     pub fn new(modes: Vec<Mode>) -> Arc<Self> {
         let count = modes.len();
         Arc::new(Self {
+            disk: Mutex::new(None),
             identities: (0..count).map(replica_id).collect(),
             modes: Mutex::new(modes),
             held: Mutex::new(vec![BTreeMap::new(); count]),
             timeline: Arc::new(Mutex::new(Vec::new())),
             sent: Mutex::new(0),
         })
+    }
+
+    /// Require real durable appends before the simulated transports can acknowledge.
+    pub fn enable_disk(&self, dir: &std::path::Path, roots: Arc<TrustRoots>) {
+        let stores = (0..self.identities.len())
+            .map(|slot| {
+                Arc::new(
+                    WalStore::open(&dir.join(format!("wal-{slot}")), default_log_options())
+                        .unwrap()
+                        .0,
+                )
+            })
+            .collect();
+        *self.disk.lock().unwrap() = Some(DurableReplicas { roots, stores });
+    }
+
+    /// Reopen all independent stores after shutting down the service and check
+    /// every digest against both its original acknowledgments and a quorum.
+    pub fn verify_recovery(&self, dir: &std::path::Path, quorum: usize) {
+        drop(self.disk.lock().unwrap().take().unwrap());
+        let stores: Vec<_> = (0..self.identities.len())
+            .map(|slot| {
+                WalStore::open(&dir.join(format!("wal-{slot}")), default_log_options())
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        let held = self.held.lock().unwrap();
+        for (slot, records) in held.iter().enumerate() {
+            for digest in records.keys() {
+                assert!(stores[slot].position_of(digest).is_some());
+                assert!(
+                    stores
+                        .iter()
+                        .filter(|s| s.position_of(digest).is_some())
+                        .count()
+                        >= quorum
+                );
+            }
+        }
     }
 
     pub fn set_all(&self, mode: Mode) {
@@ -456,6 +503,22 @@ impl Transport for Replicas {
             match mode {
                 Mode::Ack | Mode::Slow(_) => {
                     let digest = record.digest();
+                    let disk = self
+                        .disk
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|d| (d.roots.clone(), d.stores[slot].clone()));
+                    let position = if let Some((roots, store)) = disk {
+                        let chain = record.chain().unwrap().clone();
+                        let verified = record
+                            .clone()
+                            .verify_with_chain(&chain, &roots, NOW)
+                            .unwrap();
+                        store.append(&verified).await.unwrap().position
+                    } else {
+                        1
+                    };
                     self.held.lock().unwrap()[slot].insert(digest, record.clone());
                     self.timeline.lock().unwrap().push(Event::Acked {
                         replica: slot,
@@ -464,7 +527,7 @@ impl Transport for Replicas {
                     Ok(ReplicaAck {
                         replica: replica_id(slot),
                         digest,
-                        position: 1,
+                        position,
                     })
                 }
                 Mode::Refuse => Err(TransportError::Refused(

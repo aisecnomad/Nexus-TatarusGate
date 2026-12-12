@@ -75,6 +75,10 @@ enum Command {
 
 #[derive(clap::Args)]
 struct ServeArgs {
+    /// Trusted directory with one independently authorized annotation and three public pins.
+    /// Without it this pilot serves reads only.
+    #[arg(long)]
+    annotation_task: Option<PathBuf>,
     /// The address to accept the gateway on.
     #[arg(long, default_value = "0.0.0.0:8443")]
     listen: SocketAddr,
@@ -265,7 +269,17 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     )
     .with_replay_capacity(args.replay_capacity);
     let connector = Arc::new(
-        Connector::new(authorizer, Arc::new(backend), clock.clone()).context("connector")?,
+        Connector::new(authorizer, Arc::new(backend), clock.clone())
+            .context("connector")?
+            .with_annotation_task(
+                args.annotation_task
+                    .as_deref()
+                    .map(|dir| {
+                        tatarus_token_service::annotation::AnnotationGrant::load(dir, clock.now())
+                    })
+                    .transpose()?
+                    .map(Arc::new),
+            ),
     );
 
     let listener = TcpListener::bind(args.listen)
