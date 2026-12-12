@@ -235,6 +235,14 @@ impl AuditQueue {
         ticket: PendingAuditTicket,
     ) -> Result<Admission, Unavailable> {
         let now = self.advance(clock)?;
+        if ticket.state() != PendingTicketState::AuditPending
+            || self.retained.contains_key(ticket.ticket_id())
+            || ticket.created_at() > now
+            || ticket.expires_at() <= now
+            || ticket.expires_at().since(ticket.created_at()) > DEFAULT_PENDING_TICKET_TTL
+        {
+            return Err(Unavailable);
+        }
         let RoutingDecision::EscalateToDeepPath { triggers, mode } =
             route_inspection(config, input)
         else {
@@ -250,14 +258,6 @@ impl AuditQueue {
         let workers = self.pools.get_mut(&pool).ok_or(Unavailable)?;
         let lane = workers.lanes.get_mut(tenant).ok_or(Unavailable)?;
         let outstanding = lane.running.saturating_add(lane.queued.len());
-        if ticket.state() != PendingTicketState::AuditPending
-            || self.retained.contains_key(ticket.ticket_id())
-            || ticket.created_at() > now
-            || ticket.expires_at() <= now
-            || ticket.expires_at().since(ticket.created_at()) > DEFAULT_PENDING_TICKET_TTL
-        {
-            return Err(Unavailable);
-        }
         let deadline = ticket.created_at().plus(match mode {
             DeepPathMode::Inline => config.inline_deadline,
             DeepPathMode::Hold => config.hold_deadline,

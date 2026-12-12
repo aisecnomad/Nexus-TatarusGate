@@ -728,6 +728,8 @@ async fn check_personal_promotion(
         Err(Error::Denied)
     ));
     assert!(writer.get(&unrelated).await.unwrap().is_none());
+    // A timeout withholds the write but must retain confirmed pending revisions.
+    assert!(policy.checkpoint().minimum >= pending.scope().minimum);
     authority
         .finish(pending, &Exposure::default())
         .await
