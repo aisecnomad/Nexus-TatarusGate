@@ -321,7 +321,16 @@ fn recovery_requires_a_complete_authenticated_inventory_and_current_holds() {
     let archive = bind(&cp).unwrap();
     let (a, b) = (key(), key());
     let sealing = custody();
-    let mut journal = Journal::replay(tenant(), roster(&a, &b), &sealing, None, T0, []).unwrap();
+    let alias = key();
+    let mut reviewers = roster(&a, &b);
+    reviewers.push(Reviewer {
+        tenant: tenant(),
+        person: PersonId::parse("person:Alice").unwrap(),
+        key: alias.public_key(),
+        from: T0,
+        until: after(500),
+    });
+    let mut journal = Journal::replay(tenant(), reviewers, &sealing, None, T0, []).unwrap();
     let expected = BTreeSet::from([1, 2, 3]);
     let files = tempfile::tempdir().unwrap();
     let current = journal.current(None, signed_at).unwrap();
@@ -623,6 +632,15 @@ fn recovery_requires_a_complete_authenticated_inventory_and_current_holds() {
             .is_err()
     );
     assert_eq!(seen.len(), 1);
+
+    // A second key for the same person cannot release the case.
+    let refused = journal.apply(&sign(&close, &[&a, &alias]), after(401), |_, _, _| {
+        called = true;
+        Ok(())
+    });
+    assert!(!called);
+    assert!(refused.is_err());
+    assert!(journal.current(Some(head), after(401)).is_ok());
 
     let head = journal
         .apply(&sign(&close, &[&a, &b]), after(401), &mut persist)

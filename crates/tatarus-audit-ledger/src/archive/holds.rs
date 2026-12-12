@@ -185,7 +185,8 @@ impl<'a> Journal<'a> {
             .iter()
             .filter_map(|id| self.keys.get(id))
             .filter(|r| r.from <= order.issued_at && at < r.until)
-            .map(|r| &r.person)
+            // Match the trust statement quorum rule (TG-AUD-098).
+            .map(|r| r.person.as_str().to_ascii_lowercase())
             .collect();
         // Two keys belonging to a single person never authorize release.
         let required = match order.action {

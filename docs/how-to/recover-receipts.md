@@ -10,7 +10,8 @@ for decision receipts. Keep the live WAL and its recovery procedure separate.
 Configure the tenant compliance directory with stable person IDs, key
 validity intervals and historical verification keys. No console role grants
 hold authority. One enrolled reviewer can place a hold. Two distinct enrolled
-reviewers must sign the same lift. A second key for one person counts once.
+reviewers must sign the same lift. Multiple keys for one person count once,
+including when the enrolled person IDs differ only in ASCII letter case.
 An absent or inconsistent roster stops processing.
 
 1. Keep the current journal head, clock high-water mark, expected object
