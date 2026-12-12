@@ -226,13 +226,13 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         database: "postgres".into(),
         writer: "proof_writer".into(),
     };
-    assert!(config(&client).open(source.clone()).await.is_err());
-    let writer = config(&server).open(source.clone()).await.unwrap();
+    assert!(config(&client).open(source.clone(), false).await.is_err());
+    let writer = config(&server).open(source.clone(), false).await.unwrap();
     let expiry = SystemClock.now().plus(Duration::from_secs(60));
     let nonce = Jti::from_random([3; 16]);
     writer.consume(&actor, &nonce, expiry).await.unwrap();
     drop(writer);
-    let restart = config(&server).open(source).await.unwrap();
+    let restart = config(&server).open(source.clone(), false).await.unwrap();
     assert_eq!(
         restart.consume(&actor, &nonce, expiry).await,
         Err(ReplayError::AlreadyUsed)
@@ -250,4 +250,50 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         .await
         .unwrap();
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "2");
+    drop(restart);
+    // Proof-only deployments work before the migration. An OIDC service
+    // cannot start until both the function and the scoped grant exist.
+    assert!(config(&server).open(source.clone(), true).await.is_err());
+    db.sql(include_str!(
+        "../../../tatarus-exchange-proof/sql/federation.sql"
+    ));
+    assert!(config(&server).open(source.clone(), true).await.is_err());
+    db.sql(
+        "GRANT EXECUTE ON FUNCTION tatarus_proof.consume_federated(bytea,bigint) TO proof_writer",
+    );
+    let open = async || {
+        Authority::Postgres(Box::new(
+            config(&server).open(source.clone(), true).await.unwrap(),
+        ))
+    };
+    let first = open().await;
+    let second = open().await;
+    let key = sha256(b"test federation admission");
+    let until = SystemClock.now().plus(Duration::from_secs(3500));
+    let (a, b) = tokio::join!(
+        first.admit_federated(key, until),
+        second.admit_federated(key, until)
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(()), Err(ReplayError::AlreadyUsed)) | (Err(ReplayError::AlreadyUsed), Ok(()))
+    ));
+    drop((first, second));
+    let restarted = open().await;
+    assert_eq!(
+        restarted.admit_federated(key, until).await,
+        Err(ReplayError::AlreadyUsed)
+    );
+    assert_eq!(db.sql(terminate), "t");
+    assert_eq!(
+        restarted
+            .admit_federated(sha256(b"after disconnect"), until)
+            .await,
+        Err(ReplayError::Unavailable)
+    );
+    assert_eq!(
+        restarted.admit_federated(key, until).await,
+        Err(ReplayError::AlreadyUsed)
+    );
+    assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "3");
 }

@@ -13,11 +13,21 @@ It does not replicate tree state, budgets, or approval tickets.
    Restrict the client CA and subject mapping so no other workload can become
    that writer. Provision synchronous replicas, primary fencing, encryption
    and a separate collector before enabling the service.
+   When the catalog has federation routes, apply
+   [federation.sql](../../crates/tatarus-exchange-proof/sql/federation.sql)
+   as the same owner, then grant the dedicated writer
+   `EXECUTE ON FUNCTION tatarus_proof.consume_federated(bytea,bigint)`.
+   Keep table access and collection with separate roles. The original
+   proof lifetime limit still applies to forwarded proofs.
 2. Drain proof traffic if changing nonce authorities. Stop the old writer
    clients and wait beyond the last possible proof expiry, accounting for the
    60-second lifetime, permitted clock skew and observed clock uncertainty.
    Do not run mixed stores. Retain the nonce rows and collection watermark
-   across upgrades and recovery.
+   across upgrades and recovery. Drain federated roots too. Before moving
+   from a local guard, changing writers or reverting to an earlier reader,
+   let all accepted OIDC credentials expire (up to one hour plus clock
+   uncertainty). Never truncate the shared table or lower the watermark to
+   clear a refusal. All consumers must use the same history.
 3. Set the following member in the operator-owned configuration. Supply the
    literal IP address and port of the primary and its pinned SPIFFE ID.
    Database and writer names accept 1 to 63 ASCII letters, digits, hyphens or
@@ -54,8 +64,9 @@ waiting on synchronous replication and the collection watermark. The health
 route does not probe PostgreSQL. Connection loss or an uncertain commit
 refuses that exchange. The next proof may establish a new authenticated
 session. The service never switches to memory on failure. For rollback,
-disable proof admission with `"replay": "none"` until the trusted writer
-is available again.
+keep affected routes drained while repairing the writer or reverting to
+a compatible reader. Selecting `none` also removes shared federation replay
+protection. Retain the additive SQL function and the database history.
 
 ## Reproduce
 

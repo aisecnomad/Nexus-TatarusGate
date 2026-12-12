@@ -15,6 +15,7 @@
 //!   selector (`target_tool`) and forwarder binding, and enforces the 15-minute [`RENEWAL_WINDOW`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use http::Method;
@@ -580,6 +581,25 @@ pub struct FederatedMint {
     /// pinned key that verified the credential and the credential's digest, never the
     /// credential.
     pub identity: FederatedIdentity,
+}
+
+/// A verified, single-use request waiting for replay admission. No token has
+/// been signed. Only the issuing service with the same catalog may finish it.
+/// It carries no compact provider credential and cannot be cloned or decoded.
+pub struct PendingFederatedRoot {
+    service: Arc<()>,
+    catalog: Sha256Digest,
+    checked_at: UnixMillis,
+    root: RootMintRequest,
+    identity: FederatedIdentity,
+}
+
+impl PendingFederatedRoot {
+    /// Use the provider expiry, even when the tree has a shorter life.
+    #[must_use]
+    pub const fn replay_slot(&self) -> (Sha256Digest, UnixMillis) {
+        (self.identity.replay_key, self.identity.expires_at)
+    }
 }
 
 /// Request-bound SVID proof bundle verified via [`tatarus_exchange_proof::verify_and_consume`] (`ADR 0006`).
@@ -1653,6 +1673,7 @@ pub struct TokenService {
     federation: Option<FederationRouter>,
     /// The signed catalog takes precedence over any programmatic router.
     signed_routes: Option<crate::oidc::Routes>,
+    federation_instance: Arc<()>,
     /// The approval tickets held for redemption at the mint, and the Registry their approvers
     /// are checked against.
     approvals: ApprovalDesk,
@@ -1707,6 +1728,7 @@ impl TokenService {
             .unwrap_or_default();
         Ok(Self {
             signed_routes,
+            federation_instance: Arc::new(()),
             service_spiffe,
             issuer_uri,
             working_key,
@@ -2934,10 +2956,18 @@ impl TokenService {
         })
     }
 
+    /// Whether this process has authenticated issuer routes which need
+    /// provider replay admission in addition to forwarded proof admission.
+    #[must_use]
+    pub const fn has_federation_routes(&self) -> bool {
+        self.signed_routes.is_some()
+    }
+
     /// Gives the service the adapters that verify federated credentials
     /// ([`TokenService::mint_root_federated`]). Returns the router replaced, if any.
     /// This fallback is never consulted for a catalog with signed federation routes.
     pub fn set_federation_router(&mut self, router: FederationRouter) -> Option<FederationRouter> {
+        self.federation_instance = Arc::new(());
         self.federation.replace(router)
     }
 
@@ -2962,12 +2992,28 @@ impl TokenService {
     /// errors of [`TokenService::mint_root`].
     pub fn mint_root_federated(
         &mut self,
-        mut req: FederatedRootMintRequest,
+        req: FederatedRootMintRequest,
         key_manager: &dyn KeyManager,
         roots: &TrustRoots,
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<FederatedMint, MintError> {
+        let pending = self.prepare_federated_root(req, key_manager, now)?;
+        self.complete_federated_root(pending, roots, revocations, now)
+    }
+
+    /// Verify the edge, signed route and provider claims before spending a
+    /// shared replay slot. The local adapter also spends its single use. An
+    /// interrupted admission requires a fresh credential.
+    ///
+    /// # Errors
+    /// Returns the authentication and request errors of [`Self::mint_root_federated`].
+    pub fn prepare_federated_root(
+        &self,
+        mut req: FederatedRootMintRequest,
+        key_manager: &dyn KeyManager,
+        now: UnixMillis,
+    ) -> Result<PendingFederatedRoot, MintError> {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
@@ -3087,8 +3133,12 @@ impl TokenService {
             .map_or(identity.issued_at, |started| {
                 started.min(identity.issued_at)
             });
-        let token = self.open_root(
-            RootMintRequest {
+        Ok(PendingFederatedRoot {
+            service: Arc::clone(&self.federation_instance),
+            catalog: *self.catalog.digest(),
+            checked_at: now,
+            identity,
+            root: RootMintRequest {
                 edge_caller: req.edge_caller,
                 client_id: req.client_id,
                 sub,
@@ -3107,11 +3157,34 @@ impl TokenService {
                 operation_binding: None,
                 session,
             },
-            roots,
-            revocations,
-            now,
-        )?;
-        Ok(FederatedMint { token, identity })
+        })
+    }
+
+    /// After admission, authorize again against the current revocations,
+    /// session state, grants and working certificate under the mint lock.
+    ///
+    /// # Errors
+    /// Refuses an expired request, clock rollback, replacement service,
+    /// changed catalog or any error of [`Self::mint_root`].
+    pub fn complete_federated_root(
+        &mut self,
+        pending: PendingFederatedRoot,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<FederatedMint, MintError> {
+        if !Arc::ptr_eq(&pending.service, &self.federation_instance)
+            || pending.catalog != *self.catalog.digest()
+            || now < pending.checked_at
+            || now >= pending.identity.expires_at
+        {
+            return Err(MintError::TreeExpiredOrExhausted);
+        }
+        let token = self.open_root(pending.root, roots, revocations, now)?;
+        Ok(FederatedMint {
+            token,
+            identity: pending.identity,
+        })
     }
 
     /// Performs an RFC 8693 on-behalf-of Token Exchange by delegating directly to

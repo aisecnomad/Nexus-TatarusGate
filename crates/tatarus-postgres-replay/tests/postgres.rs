@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use http::Method;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
 use tatarus_core::{
-    Clock, Jti, ManualClock, PodUid, ResourceUri, SpiffeId, SystemClock, TrustDomain, UnixMillis,
+    Clock, Jti, ManualClock, PodUid, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain,
+    UnixMillis,
 };
 use tatarus_crypto::sig::{SignatureAlgorithm, SigningKey};
 use tatarus_devpki::{DevCa, IssuedIdentity};
@@ -75,6 +76,9 @@ impl Database {
         writeln!(config, "listen_addresses = '127.0.0.1'\nport = {PORT}\nunix_socket_directories = '{}'\nssl = on\nssl_min_protocol_version = 'TLSv1.3'\nssl_ca_file = 'writer-ca.crt'", db.0.path().display()).unwrap();
         db.control("start");
         db.sql(SCHEMA);
+        db.sql(include_str!(
+            "../../tatarus-exchange-proof/sql/federation.sql"
+        ));
         db.sql(
             "CREATE ROLE proof_writer LOGIN; CREATE ROLE elevated LOGIN SUPERUSER;
                GRANT USAGE ON SCHEMA tatarus_proof TO proof_writer;
@@ -350,6 +354,77 @@ async fn answered<T>(
     }
 }
 
+async fn federation_writer(
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    addr: SocketAddr,
+) -> PostgresReplay {
+    let until = Instant::now().checked_add(SETTLE).unwrap();
+    loop {
+        if let Ok(db) = writer(source, server, addr).await.with_federation().await {
+            return db;
+        }
+        assert!(Instant::now() < until, "federated replay writer not ready");
+    }
+}
+
+async fn race_federated(
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    addr: SocketAddr,
+    expiry: UnixMillis,
+) -> Sha256Digest {
+    let until = Instant::now().checked_add(SETTLE).unwrap();
+    let mut round = 0_u64;
+    loop {
+        round = round.saturating_add(1);
+        let key = tatarus_crypto::sha256(&round.to_be_bytes());
+        let left = federation_writer(source, server, addr).await;
+        let right = federation_writer(source, server, addr).await;
+        let (a, b) = tokio::join!(
+            left.consume_federated(&key, expiry),
+            right.consume_federated(&key, expiry)
+        );
+        assert!(
+            !(a.is_ok() && b.is_ok()),
+            "double admission for one provider token"
+        );
+        if a == Err(ReplayError::Unavailable) || b == Err(ReplayError::Unavailable) {
+            // Never resubmit a key whose commit status is unknown.
+            assert!(
+                Instant::now() < until,
+                "federated replay race did not settle"
+            );
+            continue;
+        }
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(ReplayError::AlreadyUsed)) | (Err(ReplayError::AlreadyUsed), Ok(()))
+        ));
+        return key;
+    }
+}
+
+async fn assert_federated_replay(
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    addr: SocketAddr,
+    key: &Sha256Digest,
+    expiry: UnixMillis,
+) {
+    let until = Instant::now().checked_add(SETTLE).unwrap();
+    loop {
+        let db = federation_writer(source, server, addr).await;
+        match db.consume_federated(key, expiry).await {
+            Err(ReplayError::AlreadyUsed) => return,
+            Err(ReplayError::Unavailable) => {
+                assert!(Instant::now() < until, "replay check did not settle")
+            }
+            Ok(()) => panic!("reopened a committed federated credential"),
+        }
+    }
+}
+
 async fn exercise() {
     let now = SystemClock.now();
     let clock = Arc::new(ManualClock::new(now));
@@ -469,6 +544,32 @@ async fn exercise() {
             "{stored} nonce rows after {rounds} opening rounds"
         );
     }
+    // The writer cannot use the new function until the owner grants it.
+    assert!(
+        writer(&source, &server, addr)
+            .await
+            .with_federation()
+            .await
+            .is_err()
+    );
+    db.sql(
+        "GRANT EXECUTE ON FUNCTION tatarus_proof.consume_federated(bytea,bigint) TO proof_writer",
+    );
+    let provider_expiry = now.plus(Duration::from_secs(3500));
+    let provider_key = race_federated(&source, &server, addr, provider_expiry).await;
+    for (_, port) in REPLICAS {
+        let rows = db.query(port, &format!("SELECT count(*) FROM tatarus_proof.nonce WHERE actor_hash = sha256(convert_to('tatarusgate/federation/replay/v1/', 'UTF8') || decode('{}','hex')) AND expires_ms = {}", provider_key.to_hex(), provider_expiry.as_millis()));
+        assert_eq!(rows, "1");
+    }
+    let bad = federation_writer(&source, &server, addr).await;
+    assert_eq!(
+        bad.consume_federated(
+            &tatarus_crypto::sha256(b"late"),
+            now.plus(Duration::from_secs(7200))
+        )
+        .await,
+        Err(ReplayError::Unavailable)
+    );
     if !cfg!(debug_assertions) {
         let body = [0x41; 2_048];
         let parent = "p".repeat(798);
@@ -579,6 +680,7 @@ async fn exercise() {
     db.control("start");
     db.wait_replicas(PORT, "r1,r2");
     db.apply_barrier(PORT);
+    assert_federated_replay(&source, &server, addr, &provider_key, provider_expiry).await;
     let mut reopened = Session::open(&source, &server, addr).await;
     let duplicate = answered(
         "committed proof after restart",
@@ -642,6 +744,7 @@ async fn exercise() {
     .await
     .unwrap();
     let recovered = cutover.elapsed();
+    assert_federated_replay(&source, &server, candidate, &provider_key, provider_expiry).await;
     promotion::assert_same_rows(&db);
     assert!(
         recovered < Duration::from_secs(60),

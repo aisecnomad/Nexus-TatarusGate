@@ -119,12 +119,33 @@ checks apply. Keep AWS and Google STS outside this profile.
    `POST /v1/token/root` each produce a refusal without another mint record.
    Monitor the refusal reason and trace ID. Never log the credential.
 
-A credential can be consumed before a later check or WAL write fails. Retry
-with a fresh credential. The provider's replay guard is process-local. To
-rotate keys or roll back, drain the edge, let all previously accepted credentials
-expire, sign the reviewed policy under a higher catalog version and restart.
-A crash loses the replay guard. Keep traffic stopped until potentially replayable
-credentials have expired. Never run concurrent replicas with independent guards.
+## Retain replay decisions across restarts
+
+With signed routes and `replay.postgres`, the process also requires the
+[federation migration](../../crates/tatarus-exchange-proof/sql/federation.sql).
+Follow the [writer rollout](token-proof-replay.md) before starting it.
+The process checks the additional function and writer grant before binding.
+A proof-only catalog can still use the earlier proof migration alone.
+
+The local adapter authenticates the provider and claims before the shared
+check. A committed slot is keyed by a digest of the verified tenant, issuer
+and token ID. It lasts through credential expiry even when the requested tree
+is shorter. A new signature over the same ID cannot open a second tree.
+After a database wait the mint path checks the current catalog, expiry,
+session and revocations again. An interrupted commit or a later refusal
+can leave the credential spent. Obtain a fresh credential for any retry.
+An unavailable shared replay writer returns 503. A duplicate or a full
+provider-local guard returns 401. The local guard runs before the shared
+writer, so check both when investigating refusals. Neither failure
+produces a new mint record. Use the trace ID to correlate logs.
+
+Both `none` and `single_replica_memory` retain the provider's local guard
+only for the life of the process. Never mix authorities. If the guard is lost,
+drain the edge and wait out all potentially replayable provider credentials.
+Keep one service instance because live trees, sessions and running totals
+still have separate persistence requirements. To roll back, preserve the
+writer and its watermark, drain outstanding credentials and sign the
+previous bindings under a higher catalog version before restarting.
 
 Run the local issuer-profile and refusal tests with
 `cargo test --locked -p tatarus-tokend --test oidc --test config_verify`. The

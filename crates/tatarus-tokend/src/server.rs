@@ -397,7 +397,7 @@ impl TokenEndpoint {
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
             Route::FederatedRoot => match parse::<FederatedRootBody>(&body) {
-                Some(parsed) => self.federated_root(peer, parsed, deadline),
+                Some(parsed) => self.federated_root(peer, parsed, deadline).await,
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
             Route::Health | Route::Keys => {
@@ -748,7 +748,7 @@ impl TokenEndpoint {
         })
     }
 
-    fn federated_root(
+    async fn federated_root(
         &self,
         peer: &PeerIdentity,
         body: FederatedRootBody,
@@ -780,15 +780,35 @@ impl TokenEndpoint {
             high_assurance: body.high_assurance,
             advisory_label: body.advisory_label,
         };
+        // Authenticate before charging a shared slot. Do not hold the mint
+        // lock across a database wait. A retry after an uncertain commit or
+        // a later refusal always needs a fresh provider credential.
+        let (pending, _) = self
+            .with_service(|service| {
+                start_mint(
+                    service,
+                    deadline,
+                    self.revocation.as_ref(),
+                    self.clock.as_ref(),
+                    |svc, _, now| {
+                        svc.prepare_federated_root(request, self.key_manager.as_ref(), now)
+                    },
+                )
+            })
+            .map_err(|ServiceUnavailable| Failure::Unavailable)??;
+        if let Some(authority) = &self.replay {
+            let (key, expires_at) = pending.replay_slot();
+            tokio::time::timeout_at(deadline, authority.admit_federated(key, expires_at))
+                .await
+                .map_err(|_| Failure::Late)?
+                .map_err(|error| match error {
+                    ReplayError::Unavailable => Failure::Unavailable,
+                    ReplayError::AlreadyUsed => Failure::BadActor,
+                })?;
+        }
         self.mint(deadline, |service, revocations, now| {
             service
-                .mint_root_federated(
-                    request,
-                    self.key_manager.as_ref(),
-                    &self.roots,
-                    revocations,
-                    now,
-                )
+                .complete_federated_root(pending, &self.roots, revocations, now)
                 .map(|federated| federated.token)
         })
     }
