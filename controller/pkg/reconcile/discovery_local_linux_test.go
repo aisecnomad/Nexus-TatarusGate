@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -156,6 +157,11 @@ func TestLocalDiscoveryPublisherRecovery(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
+	newerTime := floor
+	newerTime.ObservedAt = latest.ObservedAt.Add(time.Nanosecond)
+	if _, err := open(newerTime, &checkpoint); !errors.Is(err, ErrPromotionFrozen) {
+		t.Fatal("accepted local cursor older than the trusted observation floor")
+	}
 	p, err = open(floor, &checkpoint)
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +261,112 @@ func TestLocalDiscoveryPublisherRechecksCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	removal := buildSignedRegistrySnapshot(t, 2, snap.PayloadDigestHex, nil, nil, signers)
-	if err := p.ApplyRegistrySnapshot(removal); err != nil || len(p.r.Snapshot().Routes) != 0 {
+	if err := p.ApplyRegistrySnapshot(removal); err != nil || len(p.RouteKeys()) != 0 {
 		t.Fatalf("removal blocked after cursor loss: %v", err)
+	}
+	if route, v := p.PublishRoute(spec); route != nil || len(v) != 1 || v[0].Requirement != "RMP-051" {
+		t.Fatalf("removed backend reported as a temporary freeze: %v", v)
+	}
+}
+
+func TestLocalDiscoveryPublisherWithdrawals(t *testing.T) {
+	now := time.Now().UTC().Add(-time.Second)
+	feed, key := feedFixture(t, &now, new(cursorFixture))
+	reviewers, signers := discoveryKeys(t)
+	coverage := map[string]NamespaceCoverage{"billing": {AllBackends: []string{"runtime"}}}
+	path := filepath.Join(t.TempDir(), "stream")
+	if err := ProvisionDiscoveryStream(path, feed.pin.Stream); err != nil {
+		t.Fatal(err)
+	}
+	p, err := OpenLocalDiscoveryPublisher(path, DiscoveryCursor{}, feed.pin, time.Minute, reviewers, coverage, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	snap := buildSignedRegistrySnapshot(t, 1, "", []string{"books", "payments"}, map[string]string{"books": "billing", "payments": "billing"}, signers)
+	if err := p.Accept(signedProjection(t, key, now, snap.PayloadDigestHex, 1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ApplyRegistrySnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	books, payments := validBufferedRoute("books"), validBufferedRoute("payments")
+	payments.Name, payments.PathPrefix = "payments", "/v1/payments"
+	for _, spec := range []RouteSpec{books, payments} {
+		if route, v := p.PublishRoute(spec); route == nil || len(v) > 0 {
+			t.Fatal(v)
+		}
+	}
+	keys := p.RouteKeys()
+	if !slices.Equal(keys, []string{"billing/payments", "billing/refunds-mcp"}) {
+		t.Fatalf("unexpected routes: %v", keys)
+	}
+	clear(keys)
+	p.Disconnect()
+	refuse := func(spec RouteSpec, requirement string) {
+		t.Helper()
+		if route, v := p.PublishRoute(spec); route != nil || len(v) != 1 || v[0].Requirement != requirement {
+			t.Fatalf("expected %s refusal, got %v", requirement, v)
+		}
+	}
+	other := books
+	other.Namespace = "other"
+	refuse(other, "RMP-051")
+	refuse(books, "SUP-089")
+	if err := p.QuarantineBackend("!"); err == nil || len(p.RouteKeys()) != 2 {
+		t.Fatal("invalid quarantine or failed delivery changed the route set")
+	}
+	if err := p.QuarantineBackend("books"); err != nil {
+		t.Fatal(err)
+	}
+	_, checkpoint := p.Checkpoints()
+	if !slices.Equal(checkpoint.Quarantined, []string{"books"}) || !slices.Equal(p.RouteKeys(), []string{"billing/payments"}) {
+		t.Fatal("quarantine did not withdraw exactly the affected route")
+	}
+	refuse(books, "RMP-051")
+	refuse(payments, "SUP-089")
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.QuarantineBackend("payments"); !errors.Is(err, ErrPromotionFrozen) {
+		t.Fatal("closed publisher changed quarantine")
+	}
+}
+
+func TestLocalDiscoveryPublisherCursorCAS(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "stream")
+	if err := ProvisionDiscoveryStream(dir, "east"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := lockStream(dir, "east")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.dir.Close()
+	now := time.Unix(1800000000, 0).UTC()
+	first := DiscoveryCursor{Sequence: 1, ObservedAt: now}
+	if err := store.CompareAndSwap("east", DiscoveryCursor{}, first); err != nil {
+		t.Fatal(err)
+	}
+	wrong := first
+	wrong.Digest[0] = 1
+	second := DiscoveryCursor{Sequence: 2, ObservedAt: now}
+	for _, tc := range []struct{ old, next DiscoveryCursor }{
+		{wrong, second},
+		{first, first},
+		{first, DiscoveryCursor{Sequence: 2, ObservedAt: now.Add(-time.Nanosecond)}},
+	} {
+		if !errors.Is(store.CompareAndSwap("east", tc.old, tc.next), ErrPromotionFrozen) {
+			t.Fatal("invalid cursor swap accepted")
+		}
+		if got, err := store.Load("east"); err != nil || !got.samePosition(first) {
+			t.Fatal("rejected swap changed storage")
+		}
+	}
+	if err := os.Link(filepath.Join(dir, "cursor"), filepath.Join(dir, "duplicate")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load("east"); !errors.Is(err, ErrPromotionFrozen) {
+		t.Fatal("accepted hard-linked cursor")
 	}
 }

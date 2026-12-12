@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -147,11 +150,6 @@ type LocalDiscoveryPublisher struct {
 // bound separately from the local file when recovery could restore older data.
 func OpenLocalDiscoveryPublisher(path string, floor DiscoveryCursor, pin DiscoveryPin, window time.Duration,
 	reviewers []RegistryReviewerKey, coverage map[string]NamespaceCoverage, checkpoint *RegistryCheckpoint) (*LocalDiscoveryPublisher, error) {
-	for _, reviewer := range reviewers {
-		if bytes.Equal(pin.PublicKey, reviewer.PublicKey) {
-			return nil, ErrPromotionFrozen
-		}
-	}
 	s, err := lockStream(path, pin.Stream)
 	if err != nil {
 		return nil, err
@@ -171,7 +169,7 @@ func OpenLocalDiscoveryPublisher(path string, floor DiscoveryCursor, pin Discove
 		return nil, ErrPromotionFrozen
 	}
 	feed.cursor = c
-	r, err := NewDiscoveryReconciler(window, reviewers, coverage, feed.Read, checkpoint)
+	r, err := feed.NewReconciler(window, reviewers, coverage, checkpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +214,32 @@ func (p *LocalDiscoveryPublisher) ApplyRegistrySnapshot(snapshot RegistrySnapsho
 	return p.r.ApplyRegistrySnapshot(snapshot)
 }
 
+// RouteKeys returns the sorted namespace/name keys retained by this publisher.
+// Withdraw delivered keys absent from the result. Presence never authorizes
+// delivery. Only PublishRoute can return a route for distribution.
+func (p *LocalDiscoveryPublisher) RouteKeys() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.r.mu.RLock()
+	defer p.r.mu.RUnlock()
+	return slices.Sorted(maps.Keys(p.r.routes))
+}
+
+// QuarantineBackend withdraws routes even while discovery is disconnected.
+// Persist the updated Registry checkpoint and reconcile delivered route keys.
+func (p *LocalDiscoveryPublisher) QuarantineBackend(backend string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.store == nil {
+		return ErrPromotionFrozen
+	}
+	if !isSafeLabel(backend) {
+		return fmt.Errorf("reconcile: invalid backend name %q", backend)
+	}
+	p.r.QuarantineBackend(backend)
+	return nil
+}
+
 // Checkpoints returns the last acknowledged positions for independent durable
 // anchoring. After an ambiguous write the cursor on disk may be newer.
 func (p *LocalDiscoveryPublisher) Checkpoints() (DiscoveryCursor, RegistryCheckpoint) {
@@ -231,11 +255,18 @@ func (p *LocalDiscoveryPublisher) PublishRoute(spec RouteSpec) (*EnvoyXdsRoute, 
 	defer p.mu.Unlock()
 	p.checkCursorLocked()
 	p.r.mu.RLock()
-	err := p.r.checkRouteLocked(spec.BackendName, spec.Namespace)
+	// A removed or quarantined backend loses authority even during a freeze.
+	granted := p.r.backends[spec.BackendName] == BackendActive &&
+		p.r.namespaceAllowedForBackendLocked(spec.Namespace, spec.BackendName)
+	var err error
+	if granted {
+		err = p.r.checkRouteLocked(spec.BackendName, spec.Namespace)
+	}
 	p.r.mu.RUnlock()
 	if p.store == nil || err != nil {
 		return nil, []AdmissionViolation{{Requirement: "SUP-089", Field: "backend_name", Message: ErrPromotionFrozen.Error()}}
 	}
+	// The reconciler reports inactive backends and lost grants as RMP-051.
 	return p.r.ReconcileRoute(spec)
 }
 

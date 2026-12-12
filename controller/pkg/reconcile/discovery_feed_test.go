@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -79,7 +80,12 @@ func TestDiscoveryFeedPromotionAndRoute(t *testing.T) {
 	feed, key := feedFixture(t, &now, store)
 	reviewers, signers := discoveryKeys(t)
 	coverage := map[string]NamespaceCoverage{"billing": {AllBackends: []string{"runtime"}}}
-	r, err := NewDiscoveryReconciler(time.Minute, reviewers, coverage, feed.Read, nil)
+	shared := append([]RegistryReviewerKey(nil), reviewers...)
+	shared[0].PublicKey = feed.pin.PublicKey
+	if _, err := feed.NewReconciler(time.Minute, shared, coverage, nil); !errors.Is(err, ErrPromotionFrozen) {
+		t.Fatal("ledger key accepted as Registry reviewer")
+	}
+	r, err := feed.NewReconciler(time.Minute, reviewers, coverage, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,6 +143,9 @@ func TestDiscoveryFeedRefusesInvalidEvidence(t *testing.T) {
 		{"wrong scope", func(_, r map[string]any) { r["scope"] = "other" }},
 		{"wrong stream", func(o, _ map[string]any) { o["stream"] = "elsewhere" }},
 		{"wrong generation", func(_, r map[string]any) { r["generation"] = 8; r["complete_generation"] = 8 }},
+		{"completion ahead", func(_, r map[string]any) { r["complete_generation"] = 8 }},
+		{"future scan", func(_, r map[string]any) { r["last_seen"] = now.Add(time.Nanosecond) }},
+		{"extra row field", func(_, r map[string]any) { r["unknown"] = true }},
 		{"duplicate scope", func(o, r map[string]any) { o["scopes"] = []any{r, r} }},
 		{"missing freeze", func(_, r map[string]any) { delete(r, "frozen") }},
 		{"wrong type", func(_, r map[string]any) { r["enforcing"] = "true" }},
@@ -157,6 +166,86 @@ func TestDiscoveryFeedRefusesInvalidEvidence(t *testing.T) {
 			}
 			if _, err := f.Read(digest); err == nil || store.current.Sequence != 1 {
 				t.Fatal("failed update retained authority or advanced cursor")
+			}
+		})
+	}
+}
+
+func TestDiscoveryFeedKeyLimits(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	digest := strings.Repeat("a", 64)
+	for _, name := range []string{"before key validity", "after key expiry", "wrong key ID"} {
+		t.Run(name, func(t *testing.T) {
+			store := new(cursorFixture)
+			f, key := feedFixture(t, &now, store)
+			f.pin.ValidFrom, f.pin.ValidUntil = now, now.Add(time.Minute)
+			raw := signedProjection(t, key, now, digest, 1, func(o, r map[string]any) {
+				switch name {
+				case "before key validity":
+					o["observed_at"] = now.Add(-time.Nanosecond)
+					r["last_seen"] = o["observed_at"]
+				case "after key expiry":
+					o["valid_until"] = f.pin.ValidUntil.Add(time.Nanosecond)
+				}
+			})
+			if name == "wrong key ID" {
+				raw = bytes.Replace(raw, []byte(`"ledger"`), []byte(`"other"`), 1)
+			}
+			if !errors.Is(f.Accept(raw), ErrPromotionFrozen) || store.current.Sequence != 0 {
+				t.Fatal("invalid key binding advanced cursor")
+			}
+			if err := f.Accept(signedProjection(t, key, now, digest, 1, nil)); err != nil {
+				t.Fatalf("exact key boundaries refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestDiscoveryFeedCursorContinuity(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	digest := strings.Repeat("a", 64)
+	for _, name := range []string{"rollback and replay", "changed position", "older observation", "store advanced", "disconnected retry"} {
+		t.Run(name, func(t *testing.T) {
+			store := new(cursorFixture)
+			f, key := feedFixture(t, &now, store)
+			projection := func(seq uint64, observed time.Time) []byte {
+				return signedProjection(t, key, observed, digest, seq, nil)
+			}
+			if err := f.Accept(projection(1, now)); err != nil {
+				t.Fatal(err)
+			}
+			first := store.current
+			second := projection(2, now)
+			if err := f.Accept(second); err != nil {
+				t.Fatal(err)
+			}
+			next := projection(3, now)
+			switch name {
+			case "rollback and replay":
+				if err := f.Accept(next); err != nil {
+					t.Fatal(err)
+				}
+				store.current, next = first, second
+			case "changed position":
+				store.current.Digest[0] ^= 1
+			case "older observation":
+				next = projection(3, now.Add(-time.Nanosecond))
+			case "store advanced":
+				// A different writer already committed this exact projection.
+				other, _ := feedFixture(t, &now, store)
+				if err := other.Accept(next); err != nil {
+					t.Fatal(err)
+				}
+			case "disconnected retry":
+				f.Disconnect()
+				next = second
+			}
+			stored, acknowledged := store.current, f.cursor
+			if !errors.Is(f.Accept(next), ErrPromotionFrozen) || stored != store.current || acknowledged != f.cursor {
+				t.Fatal("invalid transition accepted or changed cursor")
+			}
+			if _, err := f.Read(digest); !errors.Is(err, ErrPromotionFrozen) {
+				t.Fatal("refused transition retained authority")
 			}
 		})
 	}
@@ -244,6 +333,11 @@ func TestDiscoveryFeedClockRegressionWithdrawsAuthority(t *testing.T) {
 	if err := f.Accept(view); err != nil {
 		t.Fatal(err)
 	}
+	f.now = nil
+	if _, err := f.Read(digest); !errors.Is(err, ErrPromotionFrozen) {
+		t.Fatal("read without a clock")
+	}
+	f.now = func() time.Time { return now }
 	now = now.Add(30 * time.Second)
 	if _, err := f.Read(digest); err != nil {
 		t.Fatal(err)
