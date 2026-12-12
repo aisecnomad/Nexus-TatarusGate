@@ -98,11 +98,22 @@ If a route requires a relation the record's type does not define, or a call
 names a record of a type the model does not have, OpenFGA reports the question
 as invalid. The adapter does not read that as "no relationship": the call is
 refused with `503`, so that a wrong model or a wrong route is not hidden as a
-deny.
+deny. OpenFGA also refuses a relation name longer than 50 characters, which
+`Relation` allows, with the same result.
 
-The adapter does not read the model. A model that lets anyone hold `record`
-on a task, or that grants a relation to every user, is answered as it is
-written ([RS6](../kernel/known-limits.md#tatarus-relationship-openfga)).
+**A caller can cause that `503` on purpose**: the record comes from the call,
+so naming a record of a type the model lacks (`order:o-1` where the model has
+no `order`) is refused as an outage with `Retry-After`, every time. Alerts on
+runs of relationship outages will fire on such a caller as well as on a store
+that is down. Restrict the record types a route accepts before Gate 5 asks
+([RS8](../kernel/known-limits.md#tatarus-relationship-openfga)).
+
+The adapter reads only the id of the model, at `probe`, and checks it against
+the one configured; it does not interpret the rules. A model that lets anyone
+hold `record` on a task, or that grants a relation to every user, is answered
+as it is written ([RS6](../kernel/known-limits.md#tatarus-relationship-openfga)).
+`probe` reads at most 1 MiB of model, 64 levels deep and 200,000 values; a
+larger model is refused at start.
 
 ## Start OpenFGA
 
@@ -115,18 +126,34 @@ openfga run \
   --datastore-engine postgres --datastore-uri "$OPENFGA_DATASTORE_URI" \
   --http-addr 127.0.0.1:8443 \
   --http-tls-enabled --http-tls-cert /run/identity/svid.pem --http-tls-key /run/identity/key.pem \
+  --grpc-addr 127.0.0.1:8081 \
+  --metrics-enabled=false \
   --playground-enabled=false
 ```
 
-The tests start it this way with the in-memory datastore.
+OpenFGA serves the same API twice: on the HTTP listener and on a gRPC
+listener, which its HTTP listener itself calls. The gRPC listener is
+plaintext and unauthenticated, and by default it listens on `0.0.0.0:8081`;
+the metrics listener, by default on `0.0.0.0:2112`, is open as well. Without
+`--grpc-addr` on loopback, **anyone who reaches port 8081 can write tuples
+and so decide both answers**, whatever is in front of the HTTP listener.
+Check with `ss -ltn` that nothing of OpenFGA's listens beyond loopback.
+
+The tests start it with the in-memory datastore, the gRPC listener on a
+loopback port of its own and metrics off, and with OpenFGA's check caches
+on, to show that a removed tuple is seen through them.
+
+OpenFGA's TLS listener speaks HTTP/1.1 only (it negotiates no ALPN). Each
+check that is abandoned at its deadline closes its connection, so the next
+check pays for a new TCP connection and TLS handshake inside its 50 ms.
 
 OpenFGA does not ask the client for a certificate, and the adapter sends no
 token. **OpenFGA started like this does not know who is asking**, and anyone
-who reaches its listener can read and write relationships, including a
+who reaches either listener can read and write relationships, including a
 task's record set. Put a listener that verifies the caller's SPIFFE ID in
-front of it (a mesh sidecar), keep OpenFGA's own listener on loopback, and
-allow writes only to the service that owns the relationships
-([RS2](../kernel/known-limits.md#tatarus-relationship-openfga)).
+front of the HTTP listener (a mesh sidecar), keep both of OpenFGA's own
+listeners on loopback, and allow writes only to the service that owns the
+relationships ([RS2](../kernel/known-limits.md#tatarus-relationship-openfga)).
 
 ## Hand the adapter to Gate 5
 

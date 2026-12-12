@@ -4,14 +4,17 @@
 //!
 //! The stand-in answers batch checks from a set of tuples in the shape a
 //! real OpenFGA 1.23.0 answers in (read from one by hand), and a test can
-//! queue an answer of its own for the next request.
+//! queue an answer of its own for the next request. Like OpenFGA's TLS
+//! listener, it speaks HTTP/1.1 and negotiates no ALPN, unless a test asks
+//! for HTTP/2.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeSet, VecDeque};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
@@ -32,6 +35,7 @@ use tatarus_relationship_openfga::{Mapping, ModelId, OpenFgaConfig, OpenFgaStore
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 pub(crate) const DOMAIN: &str = "dev.example";
 pub(crate) const STORE: &str = "01M9MSQ4B71XJGJ63AEMMV57YH";
@@ -230,15 +234,34 @@ pub(crate) struct FakeOpenFga {
     stop: Option<oneshot::Sender<()>>,
 }
 
+/// The HTTP version a stand-in speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wire {
+    /// What OpenFGA's TLS listener speaks: HTTP/1.1, with no ALPN.
+    Http11,
+    /// HTTP/2, which a proxy in front of OpenFGA may speak.
+    H2,
+}
+
 impl FakeOpenFga {
-    /// Starts a stand-in that proves the store's identity.
+    /// Starts a stand-in that proves the store's identity and speaks
+    /// HTTP/1.1, as OpenFGA does.
     pub(crate) fn start(world: &World) -> Self {
-        Self::start_as(world, &world.ca, &store_id())
+        Self::start_on(world, Wire::Http11)
+    }
+
+    /// Starts a stand-in that proves the store's identity and speaks `wire`.
+    pub(crate) fn start_on(world: &World, wire: Wire) -> Self {
+        Self::start_as_on(world, &world.ca, &store_id(), wire)
     }
 
     /// Starts a stand-in that proves `id` with a certificate from `ca`, and
     /// accepts clients of `world`.
     pub(crate) fn start_as(world: &World, ca: &DevCa, id: &SpiffeId) -> Self {
+        Self::start_as_on(world, ca, id, Wire::Http11)
+    }
+
+    fn start_as_on(world: &World, ca: &DevCa, id: &SpiffeId, wire: Wire) -> Self {
         let tls = server_tls(world, ca, id);
         let state = Arc::new(State::default());
         let (stop, stopped) = oneshot::channel::<()>();
@@ -246,18 +269,25 @@ impl FakeOpenFga {
         let address = world.runtime.block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
-                answer(handler_state.clone(), request, peer)
-            };
-            tokio::spawn(serve(
-                listener,
-                tls,
-                ServerLimits::default(),
-                handler,
-                async move {
-                    drop(stopped.await);
-                },
-            ));
+            match wire {
+                Wire::H2 => {
+                    let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
+                        answer(handler_state.clone(), request, peer.spiffe_id().clone())
+                    };
+                    tokio::spawn(serve(
+                        listener,
+                        tls,
+                        ServerLimits::default(),
+                        handler,
+                        async move {
+                            drop(stopped.await);
+                        },
+                    ));
+                }
+                Wire::Http11 => {
+                    tokio::spawn(serve_http11(listener, tls, handler_state, stopped));
+                }
+            }
             address
         });
         Self {
@@ -388,6 +418,144 @@ pub(crate) fn raw_server(
     })
 }
 
+/// Serves the stand-in over HTTP/1.1 behind TLS that offers no ALPN, as
+/// OpenFGA's TLS listener does, until `stopped`; then every connection is
+/// closed. The handshake requires a client certificate of `world`'s trust
+/// domain, as `tls` does.
+async fn serve_http11(
+    listener: TcpListener,
+    tls: ServerTls,
+    state: Arc<State>,
+    stopped: oneshot::Receiver<()>,
+) {
+    let mut config = (*tls.rustls_config()).clone();
+    config.alpn_protocols = Vec::new();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let mut connections = JoinSet::new();
+    tokio::pin!(stopped);
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            accepted = listener.accept() => {
+                let Ok((socket, _)) = accepted else {
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let state = state.clone();
+                connections.spawn(async move {
+                    let Ok(stream) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    assert_eq!(stream.get_ref().1.alpn_protocol(), None);
+                    let caller = caller_of(&stream);
+                    let service = hyper::service::service_fn(move |request| {
+                        let state = state.clone();
+                        let caller = caller.clone();
+                        async move { Ok::<_, Infallible>(answer(state, request, caller).await) }
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await
+                        .ok();
+                });
+            }
+        }
+    }
+    connections.abort_all();
+}
+
+/// The SPIFFE ID in the client's certificate: the URI subject alternative
+/// name, which DER writes as the tag `0x86`, a one-byte length and the text.
+fn caller_of<IO>(stream: &tokio_rustls::server::TlsStream<IO>) -> SpiffeId {
+    let certificates = stream.get_ref().1.peer_certificates().unwrap();
+    let der = certificates.first().unwrap().as_ref();
+    let at = der
+        .windows(b"spiffe://".len())
+        .position(|window| window == b"spiffe://")
+        .unwrap();
+    assert_eq!(der.get(at.checked_sub(2).unwrap()), Some(&0x86));
+    let length = usize::from(*der.get(at.checked_sub(1).unwrap()).unwrap());
+    let uri = der.get(at..at.checked_add(length).unwrap()).unwrap();
+    SpiffeId::parse(std::str::from_utf8(uri).unwrap()).unwrap()
+}
+
+/// Waits until the stand-in has received no request for 200 ms, and returns
+/// how many it has received. A question that was given up on may still be
+/// on its way when its caller returns.
+pub(crate) fn quiet(fake: &FakeOpenFga) -> usize {
+    let give_up = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+    let mut count = fake.seen().len();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = fake.seen().len();
+        if now == count {
+            return count;
+        }
+        assert!(Instant::now() < give_up, "requests kept arriving");
+        count = now;
+    }
+}
+
+/// How long the store may take for its answer to count as the store's
+/// answer in a test about what the store said: under the 50 ms deadline by
+/// a margin, because the Gate 5 adapter measures from a moment before the
+/// store is asked to a moment after.
+pub(crate) const IN_TIME: Duration = Duration::from_millis(40);
+
+/// The store as the Gate 5 adapter sees it, noting whether the store itself
+/// was too slow: a timeout, or an answer that took longer than [`IN_TIME`].
+pub(crate) struct Watched<'a> {
+    store: &'a mut OpenFgaStore,
+    slow: bool,
+}
+
+impl RelationshipStorePort for Watched<'_> {
+    fn check(
+        &mut self,
+        subject: &Subject,
+        relation: &Relation,
+        record: &RecordRef,
+        task_id: &TaskId,
+        deadline: Duration,
+    ) -> Result<StoreCheckReply, StoreError> {
+        let started = Instant::now();
+        let reply = self
+            .store
+            .check(subject, relation, record, task_id, deadline);
+        self.slow = match &reply {
+            Ok(reply) => reply.elapsed.max(started.elapsed()) > IN_TIME,
+            Err(error) => *error == StoreError::Timeout,
+        };
+        reply
+    }
+}
+
+/// Makes `call` with the store watched, again while the store itself was
+/// too slow, eight times at most.
+///
+/// Whether the store was slow is seen at the store and not read from the
+/// outcome. So an outcome that ignores what the store said in time, such as
+/// an answer served from the Gate 5 adapter's cache after the store said
+/// "no", is returned to the test and fails it rather than being asked again.
+pub(crate) fn until_answered<T: std::fmt::Debug>(
+    store: &mut OpenFgaStore,
+    mut call: impl FnMut(&mut dyn RelationshipStorePort) -> T,
+) -> T {
+    let mut last = None;
+    for _ in 0..8 {
+        let mut watched = Watched {
+            store: &mut *store,
+            slow: false,
+        };
+        let outcome = call(&mut watched);
+        if !watched.slow {
+            return outcome;
+        }
+        last = Some(outcome);
+    }
+    panic!("the store was too slow eight times; the last outcome was {last:?}");
+}
+
 fn with_models(mut response: Response<Full<Bytes>>, models: &[&str]) -> Response<Full<Bytes>> {
     for model in models {
         response.headers_mut().append(
@@ -401,7 +569,7 @@ fn with_models(mut response: Response<Full<Bytes>>, models: &[&str]) -> Response
 async fn answer(
     state: Arc<State>,
     request: Request<Incoming>,
-    peer: Arc<PeerIdentity>,
+    caller: SpiffeId,
 ) -> Response<Full<Bytes>> {
     let (head, body) = request.into_parts();
     let body = read_limited(body, 1 << 16).await.unwrap().to_vec();
@@ -413,7 +581,7 @@ async fn answer(
             .get(http::header::CONTENT_TYPE)
             .map(|value| value.to_str().unwrap().to_owned()),
         body: body.clone(),
-        caller: peer.spiffe_id().clone(),
+        caller,
     });
     let queued = state.scripts.lock().unwrap().pop_front();
     let script = queued.or_else(|| state.held.lock().unwrap().clone());

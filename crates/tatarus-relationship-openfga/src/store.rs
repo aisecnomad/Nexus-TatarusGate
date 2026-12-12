@@ -204,20 +204,38 @@ impl OpenFgaStore {
             .checked_add(timeout)
             .ok_or(StoreError::Unavailable)?;
         let (reply, answer) = mpsc::sync_channel(1);
-        self.hand_over(Job::Probe { deadline, reply })?;
+        self.hand_over(Job::Probe { deadline, reply }, deadline)?;
         wait_for(&answer, deadline)?
     }
 
-    fn hand_over(&self, job: Job) -> Result<(), StoreError> {
-        self.jobs.try_send(job).map_err(|error| match error {
-            // The worker is still on an earlier question and another already
-            // waits. Each ends by its own deadline, so this one could not
-            // start before its own had passed.
-            TrySendError::Full(_) => StoreError::Timeout,
-            TrySendError::Closed(_) => StoreError::Unavailable,
-        })
+    /// Hands `job` to the worker, waiting for a place in its queue until
+    /// `deadline`.
+    ///
+    /// The worker may still be on an earlier question, with another already
+    /// waiting: one that a caller gave up on, which the worker drops as soon
+    /// as it sees that its deadline has passed. A question is therefore only
+    /// refused as a timeout once its own deadline has passed, and never
+    /// unasked with time left.
+    fn hand_over(&self, mut job: Job, deadline: Instant) -> Result<(), StoreError> {
+        loop {
+            match self.jobs.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Closed(_)) => return Err(StoreError::Unavailable),
+                Err(TrySendError::Full(returned)) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(StoreError::Timeout);
+                    }
+                    job = returned;
+                    std::thread::sleep(left.min(HAND_OVER_POLL));
+                }
+            }
+        }
     }
 }
+
+/// How often a question that found the worker's queue full looks again.
+const HAND_OVER_POLL: Duration = Duration::from_micros(200);
 
 /// Waits for the worker's answer until `deadline`, which was set before the
 /// request was written: what that took is not added to the wait.
@@ -249,11 +267,14 @@ impl RelationshipStorePort for OpenFgaStore {
             .ok_or(StoreError::Unavailable)?;
         let body = self.contract.request(subject, relation, record, task_id)?;
         let (reply, answer) = mpsc::sync_channel(1);
-        self.hand_over(Job::Check {
-            body: Bytes::from(body),
-            deadline: until,
-            reply,
-        })?;
+        self.hand_over(
+            Job::Check {
+                body: Bytes::from(body),
+                deadline: until,
+                reply,
+            },
+            until,
+        )?;
         let (user_has_relationship, record_in_task_scope) = wait_for(&answer, until)??;
         Ok(StoreCheckReply {
             user_has_relationship,

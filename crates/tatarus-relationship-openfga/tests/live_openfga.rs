@@ -1,9 +1,10 @@
 //! The contract against a real OpenFGA.
 //!
 //! These tests start the `openfga` binary named by `TATARUS_OPENFGA_BIN`
-//! with an in-memory datastore and a TLS listener that proves a workload
-//! identity, write the example model in `openfga/model.json` and a few
-//! tuples, and ask through the adapter. They are ignored without that
+//! with an in-memory datastore, a TLS listener that proves a workload
+//! identity, its gRPC listener on loopback, no metrics listener and its
+//! check caches on, write the example model in `openfga/model.json` and a
+//! few tuples, and ask through the adapter. They are ignored without that
 //! variable: the workspace does not ship OpenFGA. They were written against
 //! OpenFGA 1.23.0.
 //!
@@ -26,7 +27,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use common::{World, ask, customer, person, service, spiffe, store_id, task, viewer};
+use common::{
+    World, ask, customer, person, service, spiffe, store_id, task, until_answered, viewer,
+};
 use http::{Method, Request, StatusCode};
 use http_body_util::Full;
 use tatarus_core::{Clock, Effect, Namespace, SystemClock, UnixMillis};
@@ -103,6 +106,11 @@ impl OpenFga {
                 "memory",
                 "--playground-enabled=false",
                 "--metrics-enabled=false",
+                // The caches a deployment turns on for speed. A check at
+                // OpenFGA's default consistency reads them, and the
+                // adapter's must not.
+                "--check-query-cache-enabled=true",
+                "--check-iterator-cache-enabled=true",
                 "--log-level",
                 "error",
                 "--http-tls-enabled",
@@ -214,6 +222,20 @@ impl OpenFga {
         self.write(model, "deletes", user, relation, object);
     }
 
+    /// One check at OpenFGA's default consistency, as a client that does not
+    /// ask for more would make it: whether `user` has `relation` to `object`.
+    fn default_check(&self, model: &ModelId, user: &str, relation: &str, object: &str) -> bool {
+        let answer = self.http(
+            Method::POST,
+            &format!("/stores/{}/check", self.store),
+            &format!(
+                r#"{{"authorization_model_id":"{}","tuple_key":{{"user":"{user}","relation":"{relation}","object":"{object}"}}}}"#,
+                model.as_str()
+            ),
+        );
+        answer["allowed"].as_bool().unwrap()
+    }
+
     fn config(&self, model: &ModelId) -> OpenFgaConfig {
         OpenFgaConfig {
             server: self.destination(),
@@ -320,14 +342,16 @@ fn a_real_openfga_answers_both_questions_and_a_removed_tuple_denies_the_next_cal
 
     // Through the Gate 5 adapter: allowed, and after the tuple is deleted
     // the next call is denied, a read as much as a write, although the
-    // adapter holds the answer of a moment ago.
+    // adapter holds the answer of a moment ago and OpenFGA's own cache
+    // still says yes to a check that does not ask for more.
     let mut gate = RelationshipAdapter::default();
     let tenant = Namespace::parse("finance").unwrap();
     let store_id = StoreId::parse(&openfga.store).unwrap();
+    // Made again only while the store itself was too slow: a read served
+    // from the Gate 5 adapter's cache after a timely answer fails the test.
     let mut call = |store: &mut OpenFgaStore, effect: Effect| {
-        let mut last = None;
-        for _ in 0..8 {
-            let outcome = gate.evaluate(
+        until_answered(store, |store| {
+            gate.evaluate(
                 &RelationshipQuery {
                     tenant: &tenant,
                     store_id: &store_id,
@@ -341,21 +365,10 @@ fn a_real_openfga_answers_both_questions_and_a_removed_tuple_denies_the_next_cal
                 },
                 store,
                 UnixMillis(1_795_478_400_000),
-            );
-            let slow = match &outcome {
-                RelationshipOutcome::Outage(outage) => outage.detail == StoreError::Timeout,
-                RelationshipOutcome::Allowed {
-                    served_from_cache, ..
-                } => *served_from_cache,
-                RelationshipOutcome::Skipped { .. } | RelationshipOutcome::Denied { .. } => false,
-            };
-            last = Some(outcome);
-            if !slow {
-                break;
-            }
-        }
-        last.unwrap()
+            )
+        })
     };
+    assert!(openfga.default_check(&model, PERSON, "viewer", "customer:cust_42"));
     for effect in [Effect::ReadOnly, Effect::Additive] {
         assert!(
             matches!(
@@ -369,6 +382,13 @@ fn a_real_openfga_answers_both_questions_and_a_removed_tuple_denies_the_next_cal
         );
     }
     openfga.remove(&model, PERSON, "viewer", "customer:cust_42");
+    // OpenFGA's check cache still holds the answer from before the delete,
+    // for up to its time to live: what a check that does not ask for higher
+    // consistency would let through.
+    assert!(
+        openfga.default_check(&model, PERSON, "viewer", "customer:cust_42"),
+        "the cache answered from the datastore: this test no longer shows why the adapter asks for higher consistency"
+    );
     for effect in [Effect::ReadOnly, Effect::Additive] {
         assert!(
             matches!(

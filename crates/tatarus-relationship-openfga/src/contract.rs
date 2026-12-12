@@ -229,6 +229,14 @@ impl Contract {
         })
     }
 
+    /// The store every check is asked of, whatever a query names. Choose the
+    /// adapter by it, and bind the Gate 5 adapter to it with
+    /// `RelationshipAdapter::bind_scope`.
+    #[must_use]
+    pub const fn store_id(&self) -> &StoreId {
+        &self.store_id
+    }
+
     /// The pinned model.
     #[must_use]
     pub const fn model_id(&self) -> &ModelId {

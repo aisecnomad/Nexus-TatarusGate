@@ -9,11 +9,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{FakeOpenFga, STORE, Script, World, customer, person, task, viewer};
+use common::{FakeOpenFga, STORE, Script, World, customer, person, task, until_answered, viewer};
 use tatarus_core::{Effect, Namespace, Reason, UnixMillis};
 use tatarus_relationship::{
     RelationshipAdapter, RelationshipDenyReason, RelationshipOutcome, RelationshipQuery,
-    StoreError, StoreId, TaskId,
+    RelationshipStorePort, StoreError, StoreId, TaskId,
 };
 use tatarus_relationship_openfga::OpenFgaStore;
 
@@ -31,7 +31,7 @@ fn call(
 
 fn call_for_task(
     adapter: &mut RelationshipAdapter,
-    store: &mut OpenFgaStore,
+    store: &mut dyn RelationshipStorePort,
     effect: Effect,
     now: UnixMillis,
     task_id: &TaskId,
@@ -55,11 +55,14 @@ fn call_for_task(
     )
 }
 
-/// [`call`], made again, a few times, when the store was too slow for it.
+/// [`call`], made again, a few times, while the store itself was too slow.
 ///
 /// The check has 50 ms, which a busy machine can miss, and the adapter then
 /// answers a read from its cache or refuses the call with a timeout. A test
 /// that is about what the store said, and not about a slow store, uses this.
+/// Slowness is seen at the store, and not guessed from the outcome: a read
+/// served from the cache after the store answered in time is returned, and
+/// fails the test that did not expect it.
 fn settled(
     adapter: &mut RelationshipAdapter,
     store: &mut OpenFgaStore,
@@ -76,21 +79,9 @@ fn settled_for_task(
     now: UnixMillis,
     task_id: &TaskId,
 ) -> RelationshipOutcome {
-    let mut last = call_for_task(adapter, store, effect, now, task_id);
-    for _ in 0..7 {
-        let slow = match &last {
-            RelationshipOutcome::Outage(outage) => outage.detail == StoreError::Timeout,
-            RelationshipOutcome::Allowed {
-                served_from_cache, ..
-            } => *served_from_cache,
-            RelationshipOutcome::Skipped { .. } | RelationshipOutcome::Denied { .. } => false,
-        };
-        if !slow {
-            break;
-        }
-        last = call_for_task(adapter, store, effect, now, task_id);
-    }
-    last
+    until_answered(store, |store| {
+        call_for_task(adapter, store, effect, now, task_id)
+    })
 }
 
 fn connected(world: &World, fake: &FakeOpenFga) -> OpenFgaStore {

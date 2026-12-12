@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 854 named tests.
+Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 856 named tests.
 
 ## By section
 
@@ -4378,7 +4378,7 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms) as `StoreError::Timeout` (HTTP 503). On the wall clock, a check through the OpenFGA client of a server that stays silent for 400 ms returns `Timeout` after at least 50 ms and well before the answer, a caller that asks for 30 s still gets 50 ms, and the late answer is not returned for the next question.
+**Shows.** `RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms) as `StoreError::Timeout` (HTTP 503). On the wall clock, a check through the OpenFGA client of a server that stays silent for 400 ms returns `Timeout` after at least 50 ms and well before the answer, a caller that asks for 30 s still gets 50 ms, and the late answer is not returned for the next question. A check that finds the worker busy with checks given up on is a timeout only once its own 50 ms have passed.
 
 **Does not show.** A server delayed by 45 ms and by 55 ms on the wall clock: the boundary is shown with reported times only. A delayed real OpenFGA, and the deadline on the reference rig (RS4).
 
@@ -4386,6 +4386,7 @@ Tests:
 - `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
 - `tatarus-relationship::property_invariants::deadline_is_strictly_50_ms`
 - `tatarus-relationship-openfga::store::a_store_that_does_not_answer_is_a_timeout_at_the_deadline`
+- `tatarus-relationship-openfga::store::a_question_is_never_refused_with_time_left`
 
 ### DEP-127: Calls that need a relationship check get 503 when the store is down or late
 
@@ -5116,7 +5117,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `tatarus-relationship-openfga` is the relationship store port over the HTTP API of OpenFGA: one batch check of both questions under a pinned authorization model, over mutual TLS to a server that proved a configured SPIFFE ID, inside 50 ms. Through the Gate 5 adapter, a relationship that is removed denies the next call although an earlier answer is cached, a store that is stopped refuses a call to a tool that is not read-only with 503, and a store that does not answer is a timeout at the deadline. An answer under another model, an answer that is not two booleans, a question the store calls invalid and a status other than 200 are refused and are not covered by a cached answer. A server with another SPIFFE ID, or with a certificate from another authority, is sent nothing. The server in these tests is a scripted one that answers in the shape OpenFGA 1.23.0 answers in.
+**Shows.** `tatarus-relationship-openfga` is the relationship store port over the HTTP API of OpenFGA: one batch check of both questions under a pinned authorization model, over mutual TLS to a server that proved a configured SPIFFE ID, inside 50 ms. Through the Gate 5 adapter, a relationship that is removed denies the next call although an earlier answer is cached, a store that is stopped refuses a call to a tool that is not read-only with 503, and a store that does not answer is a timeout at the deadline. An answer under another model, an answer that is not two booleans, a question the store calls invalid and a status other than 200 are refused and are not covered by a cached answer. A server with another SPIFFE ID, or with a certificate from another authority, is sent nothing. The server in these tests is a scripted one that answers in the shape OpenFGA 1.23.0 answers in and, like the TLS listener of OpenFGA, speaks HTTP/1.1 without ALPN; one test repeats the main outcomes over HTTP/2. A question asked while the worker still holds questions that were given up on waits for its turn inside its own deadline and is never refused with time left (the test fails five runs of five against the earlier code, which refused at once).
 
 **Does not show.** Gate 5 in an Engine or a binary: nothing outside `tatarus-relationship` calls the adapter, so no shipped path asks a relationship store (RS1). A real OpenFGA in CI: the four tests in `tests/live_openfga.rs` are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0. Authentication of the adapter to OpenFGA (RS2). The deadline on the reference rig or against a production datastore (RS4).
 
@@ -5128,6 +5129,8 @@ Tests:
 - `tatarus-relationship-openfga::store::an_answer_that_is_not_two_booleans_is_never_a_relationship`
 - `tatarus-relationship-openfga::store::a_server_that_cannot_prove_the_stores_identity_is_asked_nothing`
 - `tatarus-relationship-openfga::store::a_store_that_does_not_answer_is_a_timeout_at_the_deadline`
+- `tatarus-relationship-openfga::store::a_question_is_never_refused_with_time_left`
+- `tatarus-relationship-openfga::store::the_same_answers_over_http2`
 
 ### RMP-058: Phase 2 delivers external vault adapters
 

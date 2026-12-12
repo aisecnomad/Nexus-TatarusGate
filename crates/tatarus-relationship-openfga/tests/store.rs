@@ -14,8 +14,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    FakeOpenFga, MODEL, OTHER_MODEL, STORE, Script, World, answer_to, ask, ask_within, config,
-    customer, raw_server, service, spiffe, task, viewer,
+    FakeOpenFga, MODEL, OTHER_MODEL, STORE, Script, Wire, World, answer_to, ask, ask_within,
+    config, customer, person, quiet, raw_server, service, spiffe, task, viewer,
 };
 use http::Method;
 use tatarus_devpki::DevCa;
@@ -254,24 +254,23 @@ fn an_answer_that_is_not_two_booleans_is_never_a_relationship() {
         );
     }
 
-    // Too large, and too deep, to be an answer.
-    let large = format!(
-        r#"{{"result":{{"relationship":{{"error":{{"input_error":"{}"}}}},"task-scope":{{"allowed":true}}}}}}"#,
-        "x".repeat(9000)
+    // An answer is read up to 8 KiB, and a byte more is refused for its size
+    // alone: the same answer, padded with spaces that JSON allows.
+    let padded = |length: usize| format!("{BOTH:<length$}");
+    assert_eq!(padded(8192).len(), 8192);
+    assert_eq!(
+        answer_to(&fake, &mut store, Script::ok(&padded(8192))),
+        Ok((true, true))
     );
     assert_eq!(
-        answer_to(&fake, &mut store, Script::ok(&large)),
+        answer_to(&fake, &mut store, Script::ok(&padded(8193))),
         Err(StoreError::MalformedReply)
     );
-    let deep = format!(
-        r#"{{"result":{{"relationship":{{"allowed":true}},"task-scope":{{"allowed":{}true{}}}}}}}"#,
-        "[".repeat(40),
-        "]".repeat(40)
-    );
-    assert_eq!(
-        answer_to(&fake, &mut store, Script::ok(&deep)),
-        Err(StoreError::MalformedReply)
-    );
+    // No answer of the contract is deeper than an error object, which the
+    // reader's depth bound admits (the deepest bodies above and below are
+    // read for what they say). Anything deeper is refused for its shape
+    // whatever that bound is, so the bound only limits the cost of reading
+    // 8 KiB, and `tatarus-canon` tests it.
 
     // The adapter still works after all of them.
     assert_eq!(ask(&mut store), Ok((true, true)));
@@ -466,7 +465,9 @@ fn a_store_that_does_not_answer_is_a_timeout_at_the_deadline() {
         "{:?}",
         started.elapsed()
     );
-    let before = fake.seen().len();
+    // The question given up on may still be on its way: count once the
+    // stand-in has stopped receiving.
+    let before = quiet(&fake);
     assert_eq!(
         ask_within(&mut store, Duration::ZERO),
         Err(StoreError::Timeout)
@@ -476,6 +477,90 @@ fn a_store_that_does_not_answer_is_a_timeout_at_the_deadline() {
     // question: the relationship is removed, and the next check says so.
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(fake.seen().len(), before);
+    fake.remove("user:usr_3f9a1c2b7d4e5f60", "viewer", "customer:cust_42");
+    assert_eq!(ask(&mut store), Ok((false, true)));
+}
+
+#[test]
+fn a_question_is_never_refused_with_time_left() {
+    let world = World::new();
+    let fake = FakeOpenFga::start(&world);
+    fake.grant_both();
+    let mut store = connected(&world, &fake);
+
+    // Two questions given up on almost at once can leave the worker on one
+    // and the other in its queue. A question after them waits for its turn
+    // inside its own deadline, and is not refused while time is left. The
+    // store takes 5 ms to answer, so that the worker is still on the first
+    // when the third is asked.
+    fake.hold(Script::Silence(Duration::from_millis(5)));
+    let mut answered = 0_u32;
+    for _ in 0..20 {
+        for _ in 0..2 {
+            // Answered or not: what matters is the question after them.
+            let _given_up = store.check(
+                &person(),
+                &viewer(),
+                &customer(),
+                &task(),
+                Duration::from_micros(300),
+            );
+        }
+        let started = Instant::now();
+        match store.check(
+            &person(),
+            &viewer(),
+            &customer(),
+            &task(),
+            RELATIONSHIP_DEADLINE,
+        ) {
+            Ok(reply) => {
+                assert!(reply.user_has_relationship && reply.record_in_task_scope);
+                answered = answered.checked_add(1).unwrap();
+            }
+            Err(StoreError::Timeout) => {
+                let waited = started.elapsed();
+                assert!(waited >= RELATIONSHIP_DEADLINE, "refused after {waited:?}");
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    // And the questions after the ones given up on were asked.
+    assert!(answered > 0);
+}
+
+#[test]
+fn the_same_answers_over_http2() {
+    // OpenFGA's own listener speaks HTTP/1.1. A proxy in front of it may
+    // speak HTTP/2, where a question given up on resets its stream and keeps
+    // the connection: the outcomes are the same.
+    let world = World::new();
+    let fake = FakeOpenFga::start_on(&world, Wire::H2);
+    fake.grant_both();
+    let mut store = connected(&world, &fake);
+
+    assert_eq!(ask(&mut store), Ok((true, true)));
+    for body in [UNUSABLE[0], UNUSABLE[UNUSABLE.len() - 1]] {
+        assert_eq!(
+            answer_to(&fake, &mut store, Script::ok(body)),
+            Err(StoreError::MalformedReply),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        answer_to(&fake, &mut store, Script::status(503, BOTH)),
+        Err(StoreError::Unavailable)
+    );
+
+    // A silence is a timeout at the deadline, and the late answer is not
+    // the answer to the next question.
+    fake.next(Script::Silence(Duration::from_millis(400)));
+    let started = Instant::now();
+    assert_eq!(
+        ask_within(&mut store, RELATIONSHIP_DEADLINE),
+        Err(StoreError::Timeout)
+    );
+    assert!(started.elapsed() < Duration::from_millis(350));
     fake.remove("user:usr_3f9a1c2b7d4e5f60", "viewer", "customer:cust_42");
     assert_eq!(ask(&mut store), Ok((false, true)));
 }
