@@ -305,14 +305,45 @@ pub(super) async fn exercise(
     // Verify that the prior operation survived the failed retry. Await its
     // rollback on this session before the synchronous fixture takes the lock.
     assert!(service.blocks(&key, &[]).await.unwrap());
+    // The custody migration and the reviewer migration can land in either
+    // order. Require exactly one coherent fixture schema, with no fallback
+    // after a rejected decision. Each db.sql call opens a separate session.
+    let schema = db.sql(
+        DATABASE,
+        "SELECT to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NOT NULL,
+                to_regprocedure('tatarus_memory.set_legal_hold(text,text,uuid,boolean)') IS NOT NULL,
+                to_regclass('tatarus_memory.hold_reviewer') IS NOT NULL",
+    );
+    assert!(matches!(schema.trim(), "t|f|f" | "f|t|t"));
+    let quorum = schema.trim() == "f|t|t";
+    let subject = owner.as_str();
     let hold = |active: bool| {
-        db.sql(
-            DATABASE,
-            &format!(
-                "SET lock_timeout = '1s'; SELECT tatarus_memory.set_legal_hold('finance','{}',{active})",
-                owner.as_str()
-            ),
-        );
+        if quorum {
+            let decide = |reviewer: &str, place: bool| {
+                db.sql(
+                    DATABASE,
+                    &format!(
+                        "SET lock_timeout = '1s'; SET SESSION AUTHORIZATION {reviewer};
+                     SELECT tatarus_memory.set_legal_hold('finance','{subject}',
+                         '00000000-0000-0000-0000-000000000044',{place})"
+                    ),
+                )
+            };
+            if active {
+                assert_eq!(decide("reviewer_a", true).trim(), "placed");
+                assert_eq!(decide("reviewer_a", false).trim(), "pending");
+            } else {
+                assert_eq!(decide("reviewer_b", false).trim(), "lifted");
+            }
+        } else {
+            db.sql(
+                DATABASE,
+                &format!(
+                    "SET lock_timeout = '1s';
+                 SELECT tatarus_memory.set_legal_hold('finance','{subject}',{active})"
+                ),
+            );
+        }
     };
     hold(true);
     provider.lagging.store(false, Ordering::SeqCst);
