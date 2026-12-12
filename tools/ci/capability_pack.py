@@ -300,6 +300,16 @@ def select(messages: list[dict], source: Path, required=REQUIRED) -> dict:
     return selected
 
 
+def panic_location(output: str, package: str) -> str:
+    """Only report a crate-relative Rust location. Captured fixture output stays private."""
+    match = re.search(
+        rf"panicked at (crates/{re.escape(package)}/(?:src|tests)/(?:[A-Za-z0-9_-]+/)*"
+        r"[A-Za-z0-9_-]+[.]rs:[0-9]+:[0-9]+):$",
+        output, re.MULTILINE,
+    )
+    return f" at {match[1]}" if match else ""
+
+
 def require_one(output: str, name: str, *, execute: bool) -> None:
     expected = f"test {name} ... ok" if execute else f"{name}: test"
     if output.splitlines().count(expected) != 1:
@@ -475,7 +485,8 @@ def inspect_pack(
             )
         if completed.returncode:
             raise RuntimeError(
-                f"{package}/{target} {name} exited {completed.returncode}"
+                f"{package}/{target or 'lib'} {name} exited {completed.returncode}"
+                f"{panic_location(completed.stdout, package)}"
             )
         require_one(completed.stdout, name, execute=run and case not in SPIRE)
         if run and case in SPIRE:
