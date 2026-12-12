@@ -93,6 +93,10 @@ pub trait ConsentAuthority {
     /// Confirms user consent and an authenticated provider response for the
     /// exact grant, SHA-256 token digest and provider-advertised expiry. The
     /// authority derives its expectation independently of the enrollment call.
+    /// This must be a repeatable, read-only check of the *current* provider
+    /// binding. It runs at enrollment and again after decryption on every
+    /// release. Reject superseded credentials, including after a restore.
+    /// Do not log or return the digest to the caller.
     fn enrollment_allowed(
         &self,
         grant: &Grant,
@@ -298,6 +302,7 @@ impl<S: GrantStore, K: KeyCustody> NativeVault<S, K> {
             expected: &secret_ref,
             address,
             tenant: &grant.tenant,
+            provider_binding: None,
         };
         let request = VerifiedCredentialReleaseRequest {
             secret_ref: Some(&secret_ref),
@@ -307,12 +312,22 @@ impl<S: GrantStore, K: KeyCustody> NativeVault<S, K> {
         // Key custody and durable storage can overlap revocation. Never hand
         // the credential to egress on the strength of the first lookup alone.
         if let ReleaseOutcome::Released { credential, .. } = &result {
+            // An authenticated record can still be an old version of this
+            // same grant. Use the original provider expiry, before the
+            // broker clamps its copy to the lifetime of the release proof.
+            let (digest, expiry) = adapter.provider_binding.ok_or(Error::Consent)?;
             let checked = now.plus(started.elapsed());
             if checked >= facts.expires_at()
                 || authority
                     .select_grant(proof, request.target_backend, checked)
                     .as_ref()
                     != Some(&grant)
+                || !authority.enrollment_allowed(
+                    &grant,
+                    digest,
+                    expiry,
+                    now.plus(started.elapsed()),
+                )
             {
                 return Err(Error::Consent);
             }
@@ -340,6 +355,7 @@ struct NativeAdapter<'a, S, K> {
     expected: &'a VaultSecretRef,
     address: Sha256Digest,
     tenant: &'a Namespace,
+    provider_binding: Option<(Sha256Digest, UnixMillis)>,
 }
 
 impl<S: GrantStore, K: KeyCustody> ExternalVaultPort for NativeAdapter<'_, S, K> {
@@ -384,12 +400,14 @@ impl<S: GrantStore, K: KeyCustody> ExternalVaultPort for NativeAdapter<'_, S, K>
         if !valid_bearer_token(secret) {
             return Err(invalid);
         }
+        let expires_at = UnixMillis(i64::from_be_bytes(*expiry));
+        self.provider_binding = Some((sha256(secret.as_bytes()), expires_at));
         Ok(RawVaultReply {
             header_name: "authorization".to_owned(),
             header_prefix: "Bearer".to_owned(),
             secret: secret.to_owned(),
             kind: CredentialKind::ShortLivedAccessToken,
-            expires_at: UnixMillis(i64::from_be_bytes(*expiry)),
+            expires_at,
             elapsed,
         })
     }

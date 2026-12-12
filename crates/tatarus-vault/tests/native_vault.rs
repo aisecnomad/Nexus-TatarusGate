@@ -322,6 +322,66 @@ fn distinct_consent_fields_and_untrusted_callers_cannot_release_existing_token()
 }
 
 #[test]
+fn replacing_a_grant_then_restoring_the_previous_ciphertext_never_releases_it() {
+    struct Rotated(Grant, Sha256Digest, UnixMillis);
+    impl ConsentAuthority for Rotated {
+        fn enrollment_allowed(
+            &self,
+            grant: &Grant,
+            digest: Sha256Digest,
+            expiry: UnixMillis,
+            _: UnixMillis,
+        ) -> bool {
+            grant == &self.0 && digest == self.1 && expiry == self.2
+        }
+        fn select_grant(
+            &self,
+            _: &VerifiedReleaseProof,
+            _: &BackendName,
+            _: UnixMillis,
+        ) -> Option<Grant> {
+            Some(self.0.clone())
+        }
+    }
+    let (dir, keys, mut vault) = setup();
+    let grant = grant("tenant-a");
+    enroll(&mut vault, &grant);
+    let file = records(dir.path()).pop().unwrap();
+    let previous = fs::read(&file).unwrap();
+    let mut replacement = token(CredentialKind::ShortLivedAccessToken);
+    replacement.secret = FIXTURE_TOKEN.replace("_A", "_B");
+    let mut authority = Rotated(
+        grant.clone(),
+        sha256(replacement.secret.as_bytes()),
+        replacement.expires_at,
+    );
+    vault.enroll(&authority, &grant, replacement, NOW).unwrap();
+    let proof = proof(&grant, None);
+    let mut broker = VaultBroker::default();
+    let request = request(&grant, &proof);
+    assert!(matches!(
+        vault.release(&mut broker, &authority, &request, NOW),
+        Ok(ReleaseOutcome::Released { .. })
+    ));
+    drop(vault);
+    // Restore intact authenticated bytes for the same principal, route and grant.
+    fs::write(file, previous).unwrap();
+    let mut vault = NativeVault::new(FileGrantStore::open(dir.path()).unwrap(), keys);
+    let restored = vault.release(&mut broker, &authority, &request, NOW);
+    assert!(
+        !matches!(restored, Ok(ReleaseOutcome::Released { .. })),
+        "released superseded token"
+    );
+    assert!(matches!(restored, Err(Error::Consent)));
+    authority.1 = sha256(FIXTURE_TOKEN.as_bytes());
+    authority.2 = authority.2.plus(Duration::from_secs(1));
+    assert!(matches!(
+        vault.release(&mut broker, &authority, &request, NOW),
+        Err(Error::Consent)
+    ));
+}
+
+#[test]
 fn consent_is_still_required_after_key_custody_returns() {
     struct ChangingConsent<'a> {
         grant: Grant,
@@ -335,7 +395,9 @@ fn consent_is_still_required_after_key_custody_returns() {
             _: UnixMillis,
             _: UnixMillis,
         ) -> bool {
-            false
+            // Token binding is still current. The independent grant lookup
+            // must catch withdrawal while the key was being unwrapped.
+            true
         }
         fn select_grant(
             &self,
