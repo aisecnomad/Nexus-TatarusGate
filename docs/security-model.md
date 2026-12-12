@@ -159,6 +159,30 @@ The specification's control matrix is not yet published in this repository. [Com
 
 ---
 
+## The Supply Chain of Agency
+
+An agent's behaviour is shaped by three supply chains. Any of them can be compromised independently.
+
+| Layer | Attack surface | What TatarusGate enforces |
+|-------|---------------|---------------------------|
+| **Data** — training, fine-tuning, RAG corpora, memory files | Poisoned documents implant backdoors or steer agent behaviour. A small number of poisoned RAG documents is sufficient (see [research references](spec/architecture.md#data-protection)). | Data zones classify every input by origin. Zone 3 (untrusted) content is spotlighted and tainted. Taint propagates through the delegation tree and never clears. Memory reads and writes pass a memory guard with provenance, scope, and expiry enforcement. |
+| **Models** — weights, serialization, metadata | Unsafe formats like `pickle` execute code on load. Model metadata exploits (e.g., GGUF header injection) can compromise the host. | AgentBOM-based admission with signed provenance. Model digests are pinned. The [specification](spec/architecture.md#build-and-release-integrity) requires SafeTensors for local models. |
+| **Tools & registries** — MCP servers, A2A agents, plugins, package registries | "Rug pull" updates change tool behaviour after approval. Slopsquatting registers packages that LLMs hallucinate. Tool descriptions carry hidden instructions that agents trust implicitly. | Tool definitions pinned by digest (RFC 8785 JCS). Two-reviewer grants. Schema validation at admission. Version-pinned with hash verification. Runtime monitoring detects definition drift. Server instructions are pinned — the gateway serves the approved text, not the server's current text. |
+
+Real-world incidents that informed this design:
+
+| Incident | What happened | What it shows |
+|----------|--------------|---------------|
+| **Clinejection (Feb 2026)** | A prompt injection in a GitHub issue caused an AI triage bot to leak release credentials, leading to a compromised npm package — with the payload being another AI agent. | A prompt injection can cascade into a full supply-chain compromise. Triage agents must be isolated from publish credentials. |
+| **LiteLLM (Mar 2026)** | A compromised CI scanner leaked the project's PyPI publishing token. Malicious versions carried a credential stealer. | A scanner is part of the supply chain. Long-lived publishing credentials are a single point of failure. |
+| **LiteLLM (Oct 2026)** | A credential stealer was published to PyPI and container registries for two hours. The source tag was clean. | A release can be malicious while the source is clean. Admission must check *where* an artifact was built from, not just who signed it. |
+| **Amazon Q extension compromise (Jul 2025)** | A compromised VS Code extension for Amazon Q exposed user credentials and session tokens. | IDE agent extensions are part of the agent supply chain and require the same admission controls as server-side tools. |
+| **mcp-remote RCE (CVE-2025-6514)** | A remote code execution vulnerability in a widely-used MCP transport library. | MCP servers inherit the full attack surface of their dependencies. Schema pinning alone is insufficient without dependency governance. |
+
+> An organization that cannot answer "how would we detect and limit the impact of a compromised component in this agent's supply chain?" should mandate a signed [AgentBOM](https://github.com/aisecnomad/Nexus-Symbiote) for every production agent. The [EU AI Act](compliance.md), [NIST AI RMF](compliance.md), and [OWASP Agentic Top 10](compliance.md) are converging on this requirement.
+
+---
+
 ## What TatarusGate Does Not Solve
 
 | Gap | Why |

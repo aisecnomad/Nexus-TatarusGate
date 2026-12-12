@@ -1180,7 +1180,9 @@ The window bounds exposure. It does not remove it. A finding that spans more tha
 
 ## Data protection
 
-Sensitive data is controlled by where it may go, not only by what it looks like. Detection supplies labels. Processing domains and taint rules decide the flow.
+Prompt injection guardrails that filter hostile input are necessary but insufficient. They are probabilistic defences against an adaptive attacker — and they fail in production, because the model cannot reliably distinguish data from instructions when both share the same context window.
+
+TatarusGate's data protection starts from the other direction: classify every input by *where it came from*, not *what it says*, and enforce what it may do based on that classification. Detection supplies labels. Processing domains and taint rules decide the flow. Sensitive data is controlled by where it may go.
 
 
 ### Personal data
@@ -1439,6 +1441,10 @@ Sandboxes start as plain Kubernetes runtime classes with a reference profile. An
 
 ## Supply chain and closed-loop governance
 
+An agent's behaviour depends on three supply chains — its data, its model, and its tools — any of which can be compromised independently. The February 2026 Clinejection incident demonstrated this: a prompt injection in a GitHub issue caused an AI triage bot to leak release credentials, and the payload was another AI agent. A single text field became a full software supply-chain compromise.
+
+AI gateways are prime targets because they hold provider keys, cloud credentials, and a view of every prompt. In 2026, LiteLLM — a shared AI gateway — was compromised twice through its own supply chain: once through a malicious CI scanner that leaked a PyPI publishing token, and once through artifacts built from an attacker-controlled repository while the source tag remained clean.
+
 Nothing can be called until its signed evidence has been verified, and anything running outside the approved inventory is found and contained. Admission is the first half of the loop. Discovery and response are the second.
 
 *Figure. The governance loop, from a signed bill of materials to discovery and response. The source drawing is not embedded.*
@@ -1488,6 +1494,8 @@ Two tracks. A component the organisation can build is admitted on evidence about
 
 
 ### What an AgentBOM configures
+
+The EU AI Act (Articles 9, 11, 17), NIST AI RMF, and the OWASP Top 10 for Agentic Applications are converging on mandatory AI supply-chain transparency. An AgentBOM is TatarusGate's implementation of that requirement: a machine-readable, signed inventory that answers — for every production agent — what models, datasets, tools, and registries it depends on, where each came from, and what it is allowed to do.
 
 CycloneDX 1.7 JSON is the format, referenced by digest. SPDX 3.0 import is deferred. The reference projection lists the repository's agent as the main component, remote MCP servers and A2A endpoints as application components, models as machine-learning models, prompts, memory and retrieval sources as data, and tools, skills and guardrails as libraries. Each tool carries its definition hash and the hash scheme, rfc8785-jcs-v2.
 
