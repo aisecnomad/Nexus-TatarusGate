@@ -396,13 +396,14 @@ impl Binding {
     }
 }
 
+/// Lower case only: Entra emits it and both IDs are compared exactly, so upper case never matches.
 fn guid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(index, octet)| {
             if matches!(index, 8 | 13 | 18 | 23) {
                 octet == b'-'
             } else {
-                octet.is_ascii_hexdigit()
+                matches!(octet, b'0'..=b'9' | b'a'..=b'f')
             }
         })
 }
