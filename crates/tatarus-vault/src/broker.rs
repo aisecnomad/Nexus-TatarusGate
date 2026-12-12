@@ -73,7 +73,7 @@ pub enum RouteKind {
 /// Request sent by the egress boundary to [`VaultBroker::release_for_egress`].
 #[derive(Debug, Clone)]
 pub struct CredentialReleaseRequest<'a> {
-    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    /// Derive from the authenticated peer via [`CallerRole::from_authenticated_egress`].
     pub caller_role: CallerRole,
     /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
     pub route_kind: RouteKind,
@@ -107,7 +107,7 @@ pub struct CredentialReleaseRequest<'a> {
 /// using a sealed [`VerifiedReleaseProof`] (`F101-3`, `TG-AUD-019`).
 #[derive(Debug, Clone)]
 pub struct VerifiedCredentialReleaseRequest<'a> {
-    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    /// Derive from the authenticated peer via [`CallerRole::from_authenticated_egress`].
     pub caller_role: CallerRole,
     /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
     pub route_kind: RouteKind,
@@ -335,6 +335,7 @@ fn release_tenant_entry(per_tenant: &mut BTreeMap<String, usize>, tenant: &str) 
 }
 
 struct ModelLeaseEntry {
+    caller_role: CallerRole,
     issued_at: UnixMillis,
     credential: EgressCredential,
     lease_expires_at: UnixMillis,
@@ -565,7 +566,7 @@ impl VaultBroker {
         allow_model_lease: bool,
     ) -> ReleaseOutcome {
         // 1. Direct agent read is ALWAYS forbidden (`PRIN-133`, `ARCH-072`).
-        if request.caller_role != CallerRole::EgressGateway {
+        if !request.caller_role.may_release() {
             return ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
@@ -811,6 +812,7 @@ impl VaultBroker {
                     self.store_model_lease(
                         ModelLeaseKey::new(request.target_backend, secret_ref),
                         ModelLeaseEntry {
+                            caller_role: request.caller_role,
                             issued_at: now,
                             credential: lease_cred,
                             lease_expires_at,
@@ -839,30 +841,25 @@ impl VaultBroker {
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                 {
                     let lease_key = ModelLeaseKey::new(request.target_backend, secret_ref);
-                    let lease_hit = self.model_leases.get(&lease_key).and_then(|entry| {
-                        if entry.issued_at <= now
-                            && now <= entry.lease_expires_at
-                            && now < entry.credential.expires_at()
+                    if let Some(entry) = self.model_leases.get(&lease_key) {
+                        if now < entry.issued_at
+                            || now > entry.lease_expires_at
+                            || now >= entry.credential.expires_at()
                         {
-                            Some(
-                                entry
-                                    .credential
-                                    .clone_for_model_lease(entry.lease_expires_at),
-                            )
-                        } else {
-                            None
+                            self.model_leases.remove(&lease_key);
+                        } else if entry.caller_role == request.caller_role {
+                            // A different boundary may neither use this lease
+                            // nor evict it on an otherwise valid outage retry.
+                            let credential = entry
+                                .credential
+                                .clone_for_model_lease(entry.lease_expires_at);
+                            self.record_consumed_proof(single_use, tracker_now);
+                            return ReleaseOutcome::Released {
+                                credential,
+                                served_from_model_lease: true,
+                            };
                         }
-                    });
-                    if let Some(cred) = lease_hit {
-                        self.record_consumed_proof(single_use, tracker_now);
-                        return ReleaseOutcome::Released {
-                            credential: cred,
-                            served_from_model_lease: true,
-                        };
                     }
-                    // Discard the lease after a rollback or expiration.
-                    self.model_leases
-                        .remove(&ModelLeaseKey::new(request.target_backend, secret_ref));
                 }
 
                 ReleaseOutcome::Outage(VaultOutage {
