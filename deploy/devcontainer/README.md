@@ -54,7 +54,7 @@ complete Docker-to-stock-Envoy deployment.
    | File | Expected value |
    | --- | --- |
    | `agent.pem`, `agent.key`, `ca.pem` | Pod-bound workload certificate chain, private key and trust bundle |
-   | `token`, `session` | Certificate-bound bearer token and MCP session ID as separate files, without trailing newlines |
+   | `token`, `session` | Certificate-bound bearer token and MCP session ID as separate files, without trailing newlines. The session ID is 1–1,024 visible ASCII bytes (0x21–0x7E) |
    | `record` | One authorised record ID of 1–64 ASCII letters, digits, dots, underscores or hyphens, without a trailing newline |
    | `audit.key`, `arguments.key` | Independent raw 32-byte local signing seed and argument HMAC key |
 
@@ -85,10 +85,18 @@ integer RPC ID and the authorised record.
 
 ## Diagnose and recover
 
-A 403 is a local request refusal or gateway denial. A 503 withholds the
-response on transport, receipt or dependency failure. Check the journal
-for `request_refused`, `gateway_refused` or `gateway_unavailable`. A
-`gateway_pending` receipt without a terminal entry for the same local
+The read pilot returns empty errors. It discards upstream error bodies
+and headers except for a single `Retry-After` delay in unsigned 32-bit
+decimal seconds on a gateway 429 or 503. It never retries a read itself.
+
+| Status | Observation and action |
+| --- | --- |
+| 403 | Check `request_refused` for a local refusal or `gateway_refused` for a gateway 4xx other than 429. Correct the request or permissions before retrying. |
+| 429 | `gateway_throttled` means the read was refused at a limit. Respect the delay and check capacity or budget. |
+| 503 | Check transport and dependencies for `gateway_unavailable`. Receipt failure also withholds the answer and can leave no terminal event. |
+| 504 | `gateway_outcome_unknown` means the gateway reported an unknown result. Reconcile the call before another attempt. |
+
+A `gateway_pending` receipt without a terminal entry for the same local
 trace requires reconciliation against gateway records before a retry.
 The relay never automatically replays a pending read after restart.
 A local trace is independent of the Token Service transaction.

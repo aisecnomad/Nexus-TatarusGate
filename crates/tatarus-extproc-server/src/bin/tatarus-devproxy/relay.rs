@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use clap::Parser;
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header::RETRY_AFTER};
 use http_body_util::Full;
 use hyper::body::Body;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Clock, SpiffeId, SystemClock};
 use tatarus_crypto::random::random_array;
 use tatarus_extproc_server::files::read_seed;
+use tatarus_mcp::limits::MAX_SESSION_ID_BYTES;
 use tatarus_net::{
     Address, Client, Destination, ExpectedServer, IdentityPaths, IdentitySource, WorkloadIdentity,
     empty_response, json_response, read_limited_within,
@@ -78,6 +79,17 @@ fn private_value(path: &Path, limit: usize) -> Result<Zeroizing<String>> {
     Ok(text)
 }
 
+// The gateway emits a single delay in seconds. Reconstruct it from the
+// number so no upstream text, dates or duplicate values reach the workspace.
+fn retry_seconds(headers: &HeaderMap) -> Option<u32> {
+    let mut values = headers.get_all(RETRY_AFTER).iter();
+    let text = values.next()?.to_str().ok()?;
+    if values.next().is_some() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 impl Relay {
     pub(super) fn open(options: &Options) -> Result<Self> {
         ensure!(options.envoy.ip().is_loopback(), "Envoy must be local");
@@ -95,7 +107,10 @@ impl Relay {
         let bearer = Zeroizing::new(format!("Bearer {}", token.as_str()));
         let mut authorization = HeaderValue::from_str(&bearer)?;
         authorization.set_sensitive(true);
-        let mut session = HeaderValue::from_str(&private_value(&inputs.join("session"), 256)?)?;
+        let mut session = HeaderValue::from_str(&private_value(
+            &inputs.join("session"),
+            MAX_SESSION_ID_BYTES,
+        )?)?;
         session.set_sensitive(true);
         let record = private_value(&inputs.join("record"), 64)?;
         ensure!(
@@ -219,6 +234,23 @@ impl Relay {
             .client
             .send_until(&self.destination, request, deadline)
             .await?;
+        // Return an empty local response for every error. Keep a throttle
+        // distinct from a final refusal, and never invite a retry on 504.
+        if matches!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS | UNAVAILABLE
+        ) {
+            let mut reply = empty_response(response.status());
+            if let Some(seconds) = retry_seconds(response.headers()) {
+                reply
+                    .headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from(seconds));
+            }
+            return Ok(reply);
+        }
+        if response.status() == StatusCode::GATEWAY_TIMEOUT {
+            return Ok(empty_response(StatusCode::GATEWAY_TIMEOUT));
+        }
         if response.status().is_client_error() {
             return Ok(empty_response(StatusCode::FORBIDDEN));
         }
@@ -260,6 +292,8 @@ impl Relay {
         let (decision, reason) = match response.status() {
             StatusCode::OK => (Decision::Allow, "read_returned"),
             StatusCode::FORBIDDEN => (Decision::Deny, "gateway_refused"),
+            StatusCode::TOO_MANY_REQUESTS => (Decision::Deny, "gateway_throttled"),
+            StatusCode::GATEWAY_TIMEOUT => (Decision::Unavailable, "gateway_outcome_unknown"),
             _ => (Decision::Unavailable, "gateway_unavailable"),
         };
         self.record(&trace, decision, reason, true).await?;

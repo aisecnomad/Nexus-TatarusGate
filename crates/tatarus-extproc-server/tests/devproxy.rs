@@ -35,6 +35,7 @@ use tatarus_core::{Clock, Outcome, Sha256Digest, SystemClock};
 use tatarus_crypto::random::random_array;
 use tatarus_devpki::DevCa;
 use tatarus_extproc_server::proto::{Mutation, Response as FilterResponse};
+use tatarus_mcp::limits::MAX_SESSION_ID_BYTES;
 use tatarus_net::{
     IdentitySource, PeerCredPolicy, PeerIdentity, ServerLimits, ServerTls, ServerTlsPolicy,
     UdsClient, WorkloadIdentity, empty_response, json_response, read_limited, server_config,
@@ -115,6 +116,13 @@ impl Workspace {
         }
     }
 
+    fn options(&self, address: SocketAddr) -> Options {
+        let cmd = self.relay(address);
+        Options::parse_from(
+            std::iter::once(cmd.as_std().get_program()).chain(cmd.as_std().get_args()),
+        )
+    }
+
     fn relay(&self, address: SocketAddr) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tatarus-devproxy"));
         let root = self.dir.path();
@@ -138,6 +146,7 @@ struct Gateway {
     certificate: String,
     thumbprint: Sha256Digest,
     connections: AtomicUsize,
+    expected_session: String,
 }
 
 impl Gateway {
@@ -147,6 +156,10 @@ impl Gateway {
         assert_eq!(peer.certificate_thumbprint(), &self.thumbprint);
         assert_eq!(request.uri(), CONNECTOR_RESOURCE);
         let headers = request.headers();
+        assert_eq!(
+            headers.get("mcp-session-id").unwrap(),
+            self.expected_session.as_str()
+        );
         let fields = [
             (":authority", "gateway"),
             (":scheme", "https"),
@@ -257,6 +270,112 @@ async fn isolated_workbench_read_reaches_the_engine() {
     exercise(Transport::Container).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_honours_the_mcp_session_limit() {
+    exercise_with_session(Transport::Handler, &"s".repeat(MAX_SESSION_ID_BYTES)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_distinguishes_throttling_and_unknown_outcomes() {
+    use http::header::RETRY_AFTER;
+    use tatarus_revocation_state::receipt::{DecisionReceipt, Record};
+
+    let mut world = World::new();
+    let workspace = Workspace::new(&world.take_ca());
+    let token = world.credential_for(&pod(AGENT_POD), workspace.thumbprint);
+    let root = workspace.dir.path();
+    private_file(&root.join("token"), token.compact_jws.as_bytes());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = Relay::open(&workspace.options(listener.local_addr().unwrap())).unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let (send, receive) = tokio::sync::mpsc::channel::<Response<Full<Bytes>>>(1);
+    let replies = Arc::new(Mutex::new(receive));
+    let task = tokio::spawn(tatarus_net::serve(
+        listener,
+        workspace.tls.clone(),
+        ServerLimits::default(),
+        move |request, _| {
+            let replies = replies.clone();
+            async move {
+                let body = read_limited(request.into_body(), 4096).await.unwrap();
+                assert_eq!(body, canonical_tools_call(READ_TOOL, RECORD, 1));
+                replies.lock().await.recv().await.unwrap()
+            }
+        },
+        async {
+            let _stopped = rx.await;
+        },
+    ));
+    // Upstream status and delays, then the local status, delay and signed reason.
+    type Case<'a> = (u16, &'a [&'a str], u16, Option<&'a str>, &'a str);
+    let cases: &[Case<'_>] = &[
+        (429, &["7"], 429, Some("7"), "gateway_throttled"),
+        (504, &["3"], 504, None, "gateway_outcome_unknown"),
+        (503, &["4"], 503, Some("4"), "gateway_unavailable"),
+        (429, &["1", "2"], 429, None, "gateway_throttled"),
+        (429, &["never"], 429, None, "gateway_throttled"),
+        (401, &["1"], 403, None, "gateway_refused"),
+    ];
+    for &(code, delays, expected, retry, _) in cases {
+        let mut response = Response::builder()
+            .status(code)
+            .header("x-detail", "internal");
+        for &value in delays {
+            response = response.header(RETRY_AFTER, value);
+        }
+        send.try_send(
+            response
+                .body(Full::new(Bytes::from_static(b"internal")))
+                .unwrap(),
+        )
+        .unwrap();
+        let returned = relay
+            .handle(call(tools_call(READ_TOOL, RECORD, 1)))
+            .await
+            .unwrap();
+        assert_eq!(returned.status(), expected);
+        assert_eq!(
+            returned
+                .headers()
+                .get(RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            retry
+        );
+        assert!(!returned.headers().contains_key("x-detail"));
+        assert!(
+            read_limited(returned.into_body(), 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(relay);
+    tx.send(()).unwrap();
+    task.await.unwrap();
+    let key = signing_key_from_seed(&workspace.audit_key)
+        .unwrap()
+        .public_key();
+    let journal = root.join("receipts");
+    assert_eq!(
+        verify(&journal, "devproxy", &key, None).unwrap().sequence,
+        12
+    );
+    let log = fs::read_to_string(&journal).unwrap();
+    let mut entries = log.lines().map(|line| {
+        serde_json::from_str::<Record<DecisionReceipt>>(line)
+            .unwrap()
+            .body
+            .payload
+    });
+    for &(_, _, _, _, reason) in cases {
+        let pending = entries.next().unwrap();
+        let terminal = entries.next().unwrap();
+        assert_eq!(pending.reason_code, "gateway_pending");
+        assert_eq!(terminal.trace_id, pending.trace_id);
+        assert_eq!(terminal.reason_code, reason);
+    }
+}
+
 enum Transport {
     Handler,
     Socket,
@@ -312,6 +431,10 @@ impl Ingress {
 }
 
 async fn exercise(transport: Transport) {
+    exercise_with_session(transport, SESSION).await;
+}
+
+async fn exercise_with_session(transport: Transport, session: &str) {
     let mut world = World::new();
     let ca = world.take_ca();
     let workspace = Workspace::new(&ca);
@@ -330,6 +453,7 @@ async fn exercise(transport: Transport) {
         certificate: tatarus_extproc_server::peer::percent_encode(&workspace.certificate),
         thumbprint: workspace.thumbprint,
         connections: AtomicUsize::new(0),
+        expected_session: session.to_owned(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -369,10 +493,13 @@ async fn exercise(transport: Transport) {
             PeerCredPolicy::current_process().unwrap(),
         ))
     } else {
-        let cmd = workspace.relay(address);
-        let opts = Options::parse_from(
-            std::iter::once(cmd.as_std().get_program()).chain(cmd.as_std().get_args()),
-        );
+        let opts = workspace.options(address);
+        let path = root.join("session");
+        private_file(&path, &vec![b's'; MAX_SESSION_ID_BYTES.saturating_add(1)]);
+        assert!(Relay::open(&opts).is_err());
+        private_file(&path, b"space here");
+        assert!(Relay::open(&opts).is_err());
+        private_file(&path, session.as_bytes());
         Ingress::Handler(Box::new(Relay::open(&opts).unwrap()))
     };
     let read = || call(tools_call(READ_TOOL, RECORD, 1));
@@ -434,10 +561,7 @@ async fn exercise(transport: Transport) {
     assert!(log.contains("read_returned") && log.contains("gateway_unavailable"));
     assert_eq!(log.matches("request_refused").count(), 5);
     assert!(!log.contains(RECORD) && !log.contains(&token.compact_jws));
-    let cmd = workspace.relay(address);
-    let opts = Options::parse_from(
-        std::iter::once(cmd.as_std().get_program()).chain(cmd.as_std().get_args()),
-    );
+    let opts = workspace.options(address);
     drop(Relay::open(&opts).unwrap());
     fs::write(&journal, "corrupt\n").unwrap();
     assert!(Relay::open(&opts).is_err());
