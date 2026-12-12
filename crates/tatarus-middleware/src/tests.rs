@@ -233,19 +233,43 @@ async fn canonical_hook_results_match_the_managed_dialect() {
         ("grok_build", json!(["ok"])),
         ("cursor", json!("")),
         (
-            "antigravity",
+            "claude_code",
             json!({"output_available":false,"failed":false}),
-        ),
-        (
-            "antigravity",
-            json!({"output_available":false,"failed":true}),
         ),
     ] {
         let reply = json_exchange(&server, &post(agent, output)).await;
         assert_eq!(reply.get("decision"), Some(&json!("deny")));
     }
 
+    let completed = |agent: &str, status: Value| {
+        let mut frame = post(agent, Value::Null);
+        frame["event"]["stage"] = json!({"completed":status});
+        frame
+    };
+    for failed in [true, false] {
+        let frame = completed("antigravity", json!({"failed":failed}));
+        let reply = json_exchange(&server, &frame).await;
+        assert_eq!(reply.get("decision"), Some(&json!("deny")));
+    }
+
     // Invalid canonical shapes are transport errors, before any decision.
+    for frame in [
+        completed("claude_code", json!({"failed":false})),
+        completed("cursor", json!({"failed":true})),
+        completed("grok_build", json!({"failed":false})),
+        completed("codex_cli", json!({"failed":true})),
+        completed("antigravity", json!({"failed":false,"output":"extra"})),
+        completed("antigravity", json!({"failed":1})),
+        completed("antigravity", json!({})),
+        post(
+            "antigravity",
+            json!({"output_available":false,"failed":false}),
+        ),
+    ] {
+        let (bytes, outcome) = request(&server, &frame.to_string()).await;
+        assert!(matches!(outcome, Err(ServerError::Request)));
+        assert!(bytes.is_empty());
+    }
     for (agent, output) in [
         ("cursor", Value::Null),
         ("cursor", json!({"redacted":true})),

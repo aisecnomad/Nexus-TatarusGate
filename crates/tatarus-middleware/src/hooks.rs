@@ -131,18 +131,23 @@ pub struct Event {
     pub tool: String,
     /// Unmodified input at both stages.
     pub input: Value,
-    /// Post-tool result or an explicit status-only marker for Antigravity.
+    /// Tool phase, with output and status-only completion kept distinct.
     pub stage: Stage,
 }
 
 /// Pre-execution and post-execution are distinct checks.
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Stage {
     /// No effect has been authorized yet.
     Before,
-    /// The action already ran. A status-only marker cannot authorize output release.
+    /// The action already ran. Inspect this tool result before release.
     After(Value),
+    /// No output was supplied. Record uninspected taint even on success.
+    Completed {
+        /// The host reported a tool error. Never forward the error text.
+        failed: bool,
+    },
 }
 
 fn identifier(s: &str) -> bool {
@@ -164,11 +169,8 @@ impl Event {
             && match (&self.stage, self.agent) {
                 (Stage::Before, _) => true,
                 (Stage::After(output), Agent::Cursor) => output.is_string(),
-                (Stage::After(output), Agent::Antigravity) => output.as_object().is_some_and(|status| {
-                    status.len() == 2
-                        && status.get("output_available") == Some(&Value::Bool(false))
-                        && status.get("failed").is_some_and(Value::is_boolean)
-                }),
+                (Stage::Completed { .. }, Agent::Antigravity) => true,
+                (Stage::Completed { .. }, _) | (Stage::After(_), Agent::Antigravity) => false,
                 (Stage::After(_), Agent::ClaudeCode | Agent::CodexCli | Agent::GrokBuild) => true,
             }
     }
@@ -207,7 +209,7 @@ impl Event {
                         None => false,
                         _ => return None,
                     };
-                    Stage::After(json!({"output_available":false, "failed":failed}))
+                    Stage::Completed { failed }
                 }
                 Agent::ClaudeCode | Agent::CodexCli | Agent::Cursor | Agent::GrokBuild => {
                     Stage::After(result?)
@@ -434,13 +436,8 @@ mod dialect_tests {
             }
             match &event.stage {
                 Stage::Before => Decision::Allow,
-                Stage::After(value) if self.0 == Agent::Antigravity => {
-                    if *value == json!({"output_available":false,"failed":false}) {
-                        Decision::Allow
-                    } else {
-                        Decision::Deny
-                    }
-                }
+                Stage::Completed { failed: false } => Decision::Allow,
+                Stage::Completed { failed: true } => Decision::Deny,
                 Stage::After(value) if value == "public" => Decision::Allow,
                 Stage::After(_) => Decision::Deny,
             }
@@ -549,6 +546,7 @@ mod dialect_tests {
         assert!(!allowed(agent, "PostToolUse", &value).await);
         let event =
             Event::parse(agent, "PostToolUse", &serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(event.stage, Stage::Completed { failed: true }));
         assert!(!serde_json::to_string(&event).unwrap().contains("private"));
     }
 }

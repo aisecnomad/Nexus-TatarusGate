@@ -56,18 +56,25 @@ fn translate() -> Option<()> {
     };
     let stage = stage.to_str()?;
     let allowed = permitted(agent, stage, config).is_some();
-    // Some hosts ignore non-zero exits. Give those pre-tool hooks an
-    // explicit denial on every error, including malformed stdin or outage.
+    // The managed launcher fixes the dialect, even when stdin is invalid.
+    // Grok's terminal gate takes an empty success. The other two require
+    // a response field. Never request automatic approval or edit the input.
     let reply = match (agent, stage, allowed) {
         (Agent::Cursor, "preToolUse", true) => r#"{"permission":"allow"}"#,
         (Agent::Cursor, "preToolUse", false) => r#"{"permission":"deny"}"#,
-        (Agent::GrokBuild | Agent::Antigravity, "PreToolUse", true) => r#"{"decision":"allow"}"#,
+        (Agent::GrokBuild, "PreToolUse", true) => return Some(()),
+        (Agent::Antigravity, "PreToolUse", true) => r#"{"decision":"allow"}"#,
         (Agent::GrokBuild | Agent::Antigravity, "PreToolUse", false) => r#"{"decision":"deny"}"#,
         (Agent::Cursor | Agent::GrokBuild | Agent::Antigravity, _, true) => "{}",
         (Agent::ClaudeCode | Agent::CodexCli, _, true) => return Some(()),
         (_, _, false) => return None,
     };
-    std::io::stdout().write_all(reply.as_bytes()).ok()
+    let mut out = std::io::stdout().lock();
+    out.write_all(reply.as_bytes()).ok()?;
+    out.flush().ok()?;
+    // Cursor and Grok also enforce exit 2. Antigravity consumes a JSON
+    // decision on successful execution, including a hard denial.
+    (allowed || agent == Agent::Antigravity).then_some(())
 }
 
 fn main() -> ExitCode {

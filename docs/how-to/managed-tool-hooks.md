@@ -72,15 +72,37 @@ daemon outage and receipt reconciliation have been exercised on that build.
 |---|---|---|---|
 | [Cursor / Agents Window](https://docs.grok.com/build/agents-window/hooks) | `cursor preToolUse` | `cursor postToolUse` | Conversation ID, tool-use ID and string output. Redacted object results are refused. |
 | [Grok Build Terminal UI](https://docs.grok.com/build/features/hooks) | `grok-build PreToolUse` | `grok-build PostToolUse` | Require the [native event envelope](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-hooks/src/event.rs) with explicit false truncation flags. Conflicting aliases are refused. |
-| [Google Antigravity](https://antigravity.google/docs/hooks/) | `antigravity PreToolUse` | `antigravity PostToolUse` | Conversation ID and nested tool call. The post hook reports only `output_available=false` and `failed`. No output inspection is possible here. |
+| [Google Antigravity](https://antigravity.google/docs/hooks/) | `antigravity PreToolUse` | `antigravity PostToolUse` | Conversation ID and nested tool call. The post hook reports only `Stage::Completed { failed }`. No output inspection is possible here. |
 
-For these three profiles **read the pre-tool JSON verdict even on exit 0**.
-A Cursor pre-hook returns `permission`. Grok Terminal and Antigravity return
-`decision`. Only `allow` continues normal host checks. The translator emits
-`deny` for every other result, including invalid stdin, unavailable authority
-and required approval. Require `failClosed: true` on Cursor and Grok command
-hooks to cover process failures. Keep the gateway and OS isolation mandatory
-for every host, including when a post hook cannot suppress output. Successful
-post hooks return `{}`. A rejected post hook exits 2. Never authorize a
-model request from a completion status. On rollback, disable affected tools
-before removing their profiles or downgrading the daemon.
+### Verify the installed command contract
+
+These are the command contracts reviewed on 2026-12-12. Record the host build,
+managed configuration, redacted native events and observed outcomes before
+enabling it. A translator test alone cannot establish the host behavior.
+
+| Profile and upstream contract | Successful pre-tool response | Pre-tool refusal and process failure | Can a rejected post hook withhold output? |
+|---|---|---|---|
+| [Cursor](https://cursor.com/docs/hooks) / [Agents Window](https://docs.grok.com/build/agents-window/hooks#pretooluse) | Exit 0 with the required `permission: allow`. Keep disabled unless a native prompt still fires. | `permission: deny` and exit 2. Require command-level `failClosed: true` for timeouts, malformed output and crashes. | No general guarantee. This adapter never requests MCP output replacement. |
+| [Grok Build Terminal](https://docs.grok.com/build/features/hooks) | Exit 0 with [empty stdout](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-hooks/src/runner/command.rs#L685-L805). | `decision: deny` and exit 2. Require `failClosed: true` on the pre-tool command. | No. Treat post-tool delivery as passive. |
+| [Antigravity](https://antigravity.google/docs/hooks/) | Exit 0 with `decision: allow`, delegating to later hooks and default policy. Never request automatic approval. | Exit 0 with `decision: deny`. A failed process or invalid response has no dependable denial here. Require the managed devcontainer boundary sidecar. | No. Completion conveys no tool output. |
+
+The translator flushes each JSON response before reporting success. Invalid
+stdin, an unavailable authority and an approval request all follow the refusal
+path. Successful post hooks emit `{}`. A rejected post hook exits 2. Pin the
+model endpoint to the gateway and enforce OS isolation independently. If a
+host can execute on hook failure, require the boundary sidecar or keep local
+tools disabled. Do not infer inspection from post-hook status.
+
+Upgrade the daemon first. Its authority must handle `Stage::Completed`
+explicitly, record uninspected taint even for a successful completion and
+refuse output release without independent inspection. The daemon rejects
+legacy Antigravity results in `Stage::After`. During rollback disable tools
+before downgrading either binary, then requalify the pair.
+
+For each installed build, check an ordinary permit and a host-native prompt
+with a harmless tool. The latter must still prompt after a daemon permit.
+Check an explicit denial, approval request, stopped daemon, failed launch,
+malformed verdict and timeout. Verify zero prohibited executions at the tool,
+check containment independently, then reconcile receipts. Repeat after any
+host update. A missing prompt, uncontained call or missing receipt blocks
+enablement.

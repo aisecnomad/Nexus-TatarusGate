@@ -49,11 +49,7 @@ impl Authority for Engine {
             (_, Stage::Before, "Ask") => Decision::RequireApproval,
             (_, Stage::Before, "Outage") => Decision::Outage,
             (_, Stage::Before, "Slow") => std::future::pending().await,
-            (Agent::Antigravity, Stage::After(v), "Bash")
-                if *v == json!({"output_available":false,"failed":false}) =>
-            {
-                Decision::Allow
-            }
+            (Agent::Antigravity, Stage::Completed { failed: false }, "Bash") => Decision::Allow,
             (_, Stage::After(v), "Bash") if v == "safe" => Decision::Allow,
             _ => Decision::Deny,
         }
@@ -214,23 +210,53 @@ async fn forged_allow_for_a_different_request_never_permits() {
     fake.await.unwrap();
 }
 
-#[tokio::test]
-async fn native_deny_responses_are_explicit_even_for_invalid_input() {
-    for (host, event, denied) in [
-        ("antigravity", "PreToolUse", json!({"decision":"deny"})),
-        ("cursor", "preToolUse", json!({"permission":"deny"})),
-        ("grok-build", "PreToolUse", json!({"decision":"deny"})),
-    ] {
-        let out = invoke(Path::new("/no-engine"), 0, host, event, "test-input").await;
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "missing native denial for {host}"
-        );
+fn assert_pre(out: &std::process::Output, host: &str, field: &str, decision: &str) {
+    let blocked = decision == "deny" && host != "antigravity";
+    assert_eq!(
+        out.status.code(),
+        Some(if blocked { 2 } else { 0 }),
+        "{host}"
+    );
+    if host == "grok-build" && decision == "allow" {
+        assert!(out.stdout.is_empty());
+    } else {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-            denied
+            json!({(field):decision}),
+            "{host}"
         );
+    }
+    assert_eq!(out.stderr.is_empty(), !blocked);
+}
+
+#[test]
+fn a_failed_verdict_write_never_reports_success() {
+    // Antigravity normally needs exit 0 for a JSON denial. A broken
+    // output stream must instead report that the hook itself failed.
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tatarus-hook"))
+        .args(["antigravity", "PreToolUse", "/no-engine", "0"])
+        .stdin(Stdio::null())
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!out.stderr.is_empty());
+}
+
+#[tokio::test]
+async fn native_deny_responses_are_explicit_even_for_invalid_input() {
+    for (host, event, field) in [
+        ("antigravity", "PreToolUse", "decision"),
+        ("cursor", "preToolUse", "permission"),
+        ("grok-build", "PreToolUse", "decision"),
+    ] {
+        let out = invoke(Path::new("/no-engine"), 0, host, event, "test-input").await;
+        assert_pre(&out, host, field, "deny");
     }
 }
 
@@ -281,11 +307,7 @@ async fn cli_routes_native_events_to_the_peer_and_blocks_without_a_fresh_allow()
         // A valid event, unlike malformed stdin, must try to reach the daemon.
         let missing = socket.0.with_extension("absent");
         let out = invoke(&missing, uid, host, event, &value.to_string()).await;
-        assert_eq!(out.status.code(), Some(0));
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-            json!({(field):"deny"})
-        );
+        assert_pre(&out, host, field, "deny");
         for (index, (directory, peer, decision)) in [
             ("/workspace", uid, "allow"),
             ("/other", uid, "deny"),
@@ -299,11 +321,7 @@ async fn cli_routes_native_events_to_the_peer_and_blocks_without_a_fresh_allow()
                 .unwrap()
                 .insert("cwd".into(), json!(directory));
             let out = invoke(&socket.0, peer, host, event, &value.to_string()).await;
-            assert_eq!(out.status.code(), Some(0));
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-                json!({(field):decision})
-            );
+            assert_pre(&out, host, field, decision);
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 before.saturating_add(index.saturating_add(1).min(2))
@@ -314,11 +332,7 @@ async fn cli_routes_native_events_to_the_peer_and_blocks_without_a_fresh_allow()
             let count = calls.load(Ordering::SeqCst);
             *value.pointer_mut(tool_path).unwrap() = json!(tool);
             let out = invoke(&socket.0, uid, host, event, &value.to_string()).await;
-            assert_eq!(out.status.code(), Some(0), "{host} {tool}");
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-                json!({(field):"deny"})
-            );
+            assert_pre(&out, host, field, "deny");
             assert_eq!(calls.load(Ordering::SeqCst), count.saturating_add(1));
         }
     }
