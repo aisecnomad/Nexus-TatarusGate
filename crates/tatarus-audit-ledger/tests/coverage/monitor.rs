@@ -96,6 +96,34 @@ fn only_the_expected_stops_count() {
 }
 
 #[test]
+fn a_mint_on_the_drill_tree_is_evidence_even_if_its_token_id_is_missing() {
+    for same_tree in [false, true] {
+        let (mut f, plan, calls) = prepared();
+        let mut mint = calls[1].clone();
+        mint.decision = ReceiptDecision::TokenMint;
+        mint.deciding_rule = None;
+        mint.refusal_reason = None;
+        if !same_tree {
+            mint.txn = Txn::from_random([6; 16]);
+        }
+        f.observer.append(&f.world, &mut f.ledger, mint);
+        for call in calls {
+            f.gateway.append(&f.world, &mut f.ledger, call);
+        }
+        f.finish();
+        let expected = if same_tree {
+            Err(Incident::Canary)
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            f.ledger.check_canary(&plan, &window(), window().end),
+            expected
+        );
+    }
+}
+
+#[test]
 fn verified_receipts_and_correlated_spans_raise_proposals_only() {
     let mut f = Fixture::new(EnforcementMode::Middleware);
     let read = f.call();

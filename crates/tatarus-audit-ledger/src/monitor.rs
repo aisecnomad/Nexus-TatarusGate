@@ -269,7 +269,8 @@ impl AuditLedger {
                     && (source != &plan.gateway
                         || !(window.start..window.end).contains(&r.timestamp)))
                     || (r.mode != EnforcementMode::Gateway
-                        && (r.dispatch_outcome.is_some()
+                        && (r.decision == ReceiptDecision::TokenMint
+                            || r.dispatch_outcome.is_some()
                             || r.minted_jti.is_some()
                             || r.operation_id.is_some())))
         }) {
