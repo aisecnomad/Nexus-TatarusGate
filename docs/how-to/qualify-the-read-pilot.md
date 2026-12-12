@@ -27,6 +27,8 @@ Require one passing live case. Check each observation separately.
 | Request | Required observation |
 | --- | --- |
 | Authorised read | HTTP 200 with the requested record. One backend read. The signed intent matches the canonical request digest, transaction and audience. Its operation has one committed outcome. |
+| Same read, changed description, missing tool or duplicate name | HTTP 403. No new intent, mint or record lookup. |
+| Partial list, wrong response ID or inventory outage | HTTP 503. No new intent, mint or record lookup. |
 | Same read without intent quorum | HTTP 503. No further mint or backend invocation. |
 | Quorum restored, exchange unavailable | HTTP 503. A new intent closes as `NotSent`. The backend read count stays at one. |
 | Team-permitted write with current signed commitments in the gRPC suite | No mint. Exactly one matching intent and `NotSent` outcome. |
@@ -46,6 +48,28 @@ compares them to the authenticated call. Only a quorum acknowledgement
 makes the matching exchange available. A second consumer, a changed
 subject or digest, or an attempt before that acknowledgement must leave
 the mint count unchanged.
+
+## Connector inventory
+
+The processor makes one additional mutual TLS POST to `/mcp` per admitted
+tool call. Permit this from the gateway identity to the signed backend
+address only. The backend must present the signed SPIFFE ID and serve
+a sessionless `2026-07-28` `tools/list` request without a delegated token.
+The pilot accepts a single complete JSON result containing only `tools`.
+It never forwards caller credentials, a session or tool arguments on this
+probe. Client discovery remains disabled. Keep the connector and Envoy
+upstream on the same reviewed release and identity. An inventory probe
+cannot establish which process will serve the later call or constrain a
+backend that misrepresents its implementation.
+
+Reserve time for the new hop. With defaults, `--message-timeout-ms` must
+exceed 1,600 ms (250 inventory, 1,000 intent, 250 exchange and 100 grace).
+Keep the proxy and processor timeouts aligned. Before upgrading, check
+the list endpoint with the gateway identity. Review latency, refusal rates
+and the `MCP inventory unavailable` warning. For a missing, changed or
+quarantined tool, compare the signed pin with the served release.
+Restore the reviewed connector or obtain a new approval. Never fall back
+to a stale list. A retry obtains a new list and checks current trust.
 
 ## Upgrade and recovery
 

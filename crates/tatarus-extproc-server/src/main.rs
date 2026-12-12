@@ -71,7 +71,9 @@ use clap::{Parser, Subcommand};
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
 use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
-use tatarus_extproc_server::deployment::{Deployment, DeploymentConfig, TokenServiceExchange};
+use tatarus_extproc_server::deployment::{
+    Deployment, DeploymentConfig, MtlsInventory, TokenServiceExchange,
+};
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
     InputPaths, Inputs, check_node_identity, load_node_signer, read_public_key,
@@ -148,6 +150,9 @@ struct ServeArgs {
     /// refused with 503.
     #[arg(long, default_value_t = 250)]
     exchange_deadline_ms: u64,
+    /// Maximum time to obtain a complete authenticated MCP tool list, in milliseconds.
+    #[arg(long, default_value_t = 250)]
+    inventory_deadline_ms: u64,
     /// The signed trust-roots document.
     #[arg(long)]
     trust_roots: PathBuf,
@@ -267,18 +272,24 @@ async fn run(args: ServeArgs) -> Result<()> {
         !exchange_deadline.is_zero(),
         "--exchange-deadline-ms must be above zero"
     );
-    // The request body's message waits on its intent and then on its
+    let inventory_deadline = Duration::from_millis(args.inventory_deadline_ms);
+    ensure!(
+        !inventory_deadline.is_zero(),
+        "--inventory-deadline-ms must be above zero"
+    );
+    // The request body's message waits on inventory, intent and then on its
     // exchange. Envoy ends a stream whose message is not answered within
-    // its timeout, so a timeout shorter than both waits would end calls the
+    // its timeout, so a timeout shorter than the waits would end calls the
     // server is still answering. With the bound on the message timeout
-    // above, this also bounds both waits.
+    // above, this also bounds the waits.
     let waits = intent_wait
-        .checked_add(exchange_deadline)
+        .checked_add(inventory_deadline)
+        .and_then(|waits| waits.checked_add(exchange_deadline))
         .and_then(|waits| waits.checked_add(EXCHANGE_GRACE))
-        .context("--intent-wait-ms and --exchange-deadline-ms")?;
+        .context("--inventory-deadline-ms, --intent-wait-ms and --exchange-deadline-ms")?;
     ensure!(
         message_timeout > waits,
-        "--message-timeout-ms must be longer than --intent-wait-ms and --exchange-deadline-ms \
+        "--message-timeout-ms must be longer than --inventory-deadline-ms, --intent-wait-ms and --exchange-deadline-ms \
          together, plus {} ms",
         EXCHANGE_GRACE.as_millis()
     );
@@ -363,6 +374,11 @@ async fn run(args: ServeArgs) -> Result<()> {
         })
     };
 
+    let inventory = MtlsInventory::new(
+        client.clone(),
+        tokio::runtime::Handle::current(),
+        inventory_deadline,
+    );
     let wal = WalClient::with_deadline(
         replication,
         Arc::new(MtlsTransport::new(client)),
@@ -389,6 +405,7 @@ async fn run(args: ServeArgs) -> Result<()> {
             replica,
             recorder.clone(),
             exchange,
+            Arc::new(inventory),
             clock.clone(),
             tokio::runtime::Handle::current(),
         )
