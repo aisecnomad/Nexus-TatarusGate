@@ -93,10 +93,20 @@ fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
 }
 
 fn release_for_image(name: &str, now: UnixMillis, wrong_source: bool, image: Sha256Digest) -> Rule {
+    release_for_repository(name, now, wrong_source, IMAGE, image)
+}
+
+fn release_for_repository(
+    name: &str,
+    now: UnixMillis,
+    wrong_source: bool,
+    repository: &str,
+    image: Sha256Digest,
+) -> Rule {
     let reviewer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let builder = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let actor = identity(name);
-    let review = review_image(name, image);
+    let review = review_repository(name, repository, image);
     let pod = review.pointer("/request/object").unwrap();
     let document = canonical_bytes_of(&json!({
         "metadata":{"spec_version":"1.1.0"},
@@ -130,7 +140,7 @@ fn release_for_image(name: &str, now: UnixMillis, wrong_source: bool, image: Sha
     let provenance = json!({
         "_type":"https://in-toto.io/Statement/v0.1",
         "predicateType":"https://slsa.dev/provenance/v0.2",
-        "subject":[{"name":IMAGE,"digest":{"sha256":image.to_hex()}}],
+        "subject":[{"name":repository,"digest":{"sha256":image.to_hex()}}],
         "predicate":{"builder":{"id":"fixture-builder"},"buildType":"fixture-build",
             "invocation":{"configSource":{"uri":if wrong_source {"https://fixture.test/unreviewed"} else {source},"digest":{"sha1":REVISION}}},
             "materials":[{"uri":materials,"digest":{"sha1":REVISION}}]}
@@ -141,7 +151,7 @@ fn release_for_image(name: &str, now: UnixMillis, wrong_source: bool, image: Sha
         service_account: name.into(),
         publisher: PUBLISHER.into(),
         identity: actor,
-        image_name: IMAGE.into(),
+        image_name: repository.into(),
         image_digest: image,
         template_digest: tatarus_governance::admission::pod_template_digest(
             &canonical_bytes_of(pod).unwrap(),
@@ -196,6 +206,10 @@ fn review(name: &str) -> Value {
 }
 
 fn review_image(name: &str, image: Sha256Digest) -> Value {
+    review_repository(name, IMAGE, image)
+}
+
+fn review_repository(name: &str, repository: &str, image: Sha256Digest) -> Value {
     json!({
         "apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{
             "uid":"evidence-1","operation":"CREATE","namespace":"finance",
@@ -205,7 +219,7 @@ fn review_image(name: &str, image: Sha256Digest) -> Value {
             "object":{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"finance",
                       "labels":{"profile":"approved"},"annotations":{"revision":"reviewed"}},
                       "spec":{"serviceAccountName":name,"terminationGracePeriodSeconds":30,"containers":[
-                         {"name":"worker","image":format!("{IMAGE}@sha256:{}",image.to_hex())}
+                         {"name":"worker","image":format!("{repository}@sha256:{}",image.to_hex())}
                       ]}}
         }
     })

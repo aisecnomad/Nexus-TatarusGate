@@ -99,6 +99,49 @@ fn enrollment_checks_both_attestations_and_the_shared_scope() {
 }
 
 #[tokio::test]
+async fn changed_role_image_requires_a_new_paired_template() {
+    let now = SystemClock.now();
+    let (mut pair, _) = fixture("alpha", now);
+    let installed = pair.tool.template_digest;
+    let webhook = Webhook::with_sandboxes(
+        identity("api-server"),
+        vec![],
+        vec![pair.clone()],
+        Holds::default(),
+        SystemClock,
+    )
+    .unwrap();
+
+    // Each replacement has valid evidence but reuses the previous Pod pin.
+    let mut updated = pair.clone();
+    updated.tool = release_for_image("alpha", now, false, sha256(b"new tool"));
+    updated.tool.template_digest = installed;
+    let mut moved = pair.clone();
+    moved.shim = release_for_repository(
+        "alpha",
+        now,
+        false,
+        "images.fixture.test/apps/proxy",
+        pair.shim.image_digest,
+    );
+    moved.shim.template_digest = installed;
+    for mut stale in [updated, moved] {
+        stale.tool.registry_version = 2;
+        stale.shim.registry_version = 2;
+        assert!(webhook.promote_sandbox(1, installed, stale).await.is_err());
+    }
+
+    // Both refusals leave v1 in place. A version-only update and retry work.
+    pair.tool.registry_version = 2;
+    pair.shim.registry_version = 2;
+    webhook
+        .promote_sandbox(1, installed, pair.clone())
+        .await
+        .unwrap();
+    webhook.promote_sandbox(1, installed, pair).await.unwrap();
+}
+
+#[tokio::test]
 async fn paired_admission_and_replacement_over_authenticated_http() {
     let ca = DevCa::generate(&trust_domain()).unwrap();
     let now = SystemClock.now();

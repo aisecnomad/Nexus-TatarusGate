@@ -39,8 +39,15 @@ and that the network and node enforce the intended isolation.
 
 ## Promote and recover
 
+Before restoring or promoting a pair, the trusted publisher must check the
+reviewed, defaulted Pod against both roles and the isolation requirements
+above. Recompute the shared pin from that Pod. The catalog receives only
+the digest, so the webhook can check the full Pod only at admission.
+
 Call `Webhook::promote_sandbox(version, template_digest, next_pair)` with
 the installed version and pin. Supply both roles even when just one changes.
+Changing either image repository or digest requires a new template pin.
+A Registry version change alone can reuse the existing pin.
 Each promotion requires a higher Registry version, current evidence and
 permission from one live discovery snapshot. An identical retry rechecks
 authority. A failed update retains both prior roles. The single-image

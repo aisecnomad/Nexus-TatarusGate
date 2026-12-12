@@ -64,7 +64,12 @@ impl Release {
     pub(super) fn preserves_profile(&self, next: &Self) -> bool {
         match (&self.shim, &next.shim) {
             (None, None) => true,
-            (Some(old), Some(new)) => new.minimum_level >= old.minimum_level,
+            (Some(old), Some(new)) => {
+                // The shared template covers both exact image references.
+                new.minimum_level >= old.minimum_level
+                    && (self.primary.template_digest != next.primary.template_digest
+                        || (same_image(&self.primary, &next.primary) && same_image(old, new)))
+            }
             _ => false,
         }
     }
@@ -82,6 +87,10 @@ impl Release {
             _ => false,
         }
     }
+}
+
+fn same_image(current: &Rule, next: &Rule) -> bool {
+    current.image_name == next.image_name && current.image_digest == next.image_digest
 }
 
 fn pinned(container: &Container, rule: &Rule) -> bool {
