@@ -1,10 +1,8 @@
-# Phase 0: Agentgateway Thin-Fork Hook Inventory
+# Phase 0: agentgateway hook inventory
 
-**Status:** Active Phase 0–2 reference (aligned with [ADR 0018](adr/0018-the-decision-path-is-a-library.md) and [ADR 0026](adr/0026-phase2-fork-retention.md))
-**Upstream pin:** `agentgateway` pinned commit & `v1.8.1` release (`tools/ci/agentgateway.lock`)
-**Target:** Fail-closed, byte-exact canonical mediation within the `<= 20` upstream file budget
+**Status:** Active | **Upstream:** `agentgateway` v1.8.1 (`tools/ci/agentgateway.lock`) | **Budget:** ≤ 20 upstream files
 
-This document inventories the hooks required for a thin fork of `agentgateway` to invoke TatarusGate's shared decision-path library (`tatarus-pep` / `tatarus-engine`, per [ADR 0018](adr/0018-the-decision-path-is-a-library.md)) across Gates 1–8 while preserving the weekly-rebase model (`<= 20` upstream files touched, rehearsed in CI via `tools/ci/agentgateway/rehearse.sh`).
+Hooks required for the thin fork to invoke `tatarus-pep` / `tatarus-engine` ([ADR 0018](adr/0018-the-decision-path-is-a-library.md)) across Gates 1–8 while preserving the weekly-rebase model.
 
 ## Required Hooks (Gates 1–8 Data-Plane Boundary)
 

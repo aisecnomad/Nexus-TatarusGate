@@ -1,8 +1,6 @@
 # Getting Started
 
-> TatarusGate is in active pre-Release 1a development. This guide describes the target onboarding experience as of Release 1a. Steps marked **[future]** are not yet available as packaged Helm charts or `tatarusctl` cluster subcommands.
->
-> **What runs today on `main`:** Build and test all 40 Rust crates (`cargo test --workspace --locked`), test the Go off-path controller (`(cd controller && go test -race ./...)`), run the local revocation authority/watcher drills (`python3 examples/local_drill.py` — see [Phase 0 Foundations](phase-0.md#run-the-local-drill)), and run existing `tatarusctl` subcommands (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
+> **Pre-Release 1a.** Steps marked **[future]** are not yet packaged. What runs today: `cargo test --workspace --locked`, `(cd controller && go test -race ./...)`, `python3 examples/local_drill.py`, and `tatarusctl` subcommands (`init-key`, `init-journal`, `serve`, `kill`, `watch`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
 
 ## Prerequisites
 
@@ -19,17 +17,13 @@
 
 For evaluation only, a software key store can replace the HSM. It is labelled non-production, and the platform refuses high-impact routes on it.
 
-## Step 1: Deploy the Foundation **[future]**
-
-Install the enforcement point and Engine. The Helm chart deploys both in a single release.
+## Step 1: Deploy the foundation **[future]**
 
 ```bash
-# No Helm chart has been published yet. When one is, its repository URL will be
-# announced in this repository's releases. Do not add a chart repository from any other source.
-helm repo add tatarusgate <chart-repository-url>  # [future]
-helm repo update  # [future]
+# [future] — chart URL will be announced in this repository's releases
+helm repo add tatarusgate <chart-repository-url>
+helm repo update
 
-# Install with a minimal values file [future]
 helm install tatarusgate tatarusgate/tatarusgate \
   --namespace tatarusgate-system \
   --create-namespace \
@@ -61,19 +55,18 @@ tokenService:
     name: tatarusgate
 ```
 
-Verify the deployment **[future — `tatarusctl health` not yet implemented]**:
+Verify **[future]**:
 
 ```bash
 kubectl get pods -n tatarusgate-system
 tatarusctl health --namespace tatarusgate-system
 ```
 
-## Step 2: Configure Identity **[future]**
+## Step 2: Configure identity **[future]**
 
 ### Register the enforcement point with SPIRE
 
 ```bash
-# Create a SPIRE registration for the gateway [future]
 spire-server entry create \
   -spiffeID spiffe://example.org/tatarusgate/gateway \
   -parentID spiffe://example.org/nodes/k8s \
@@ -83,10 +76,9 @@ spire-server entry create \
 
 ### Connect your identity provider
 
-TatarusGate acts as an OAuth 2.1 resource server. Configure your IdP (Entra, Okta, Keycloak) to issue tokens with an audience claim for TatarusGate.
+Configure your IdP (Entra, Okta, Keycloak) to issue tokens with a TatarusGate audience claim:
 
 ```yaml
-# In values.yaml
 auth:
   issuer: https://login.microsoftonline.com/{tenant}/v2.0
   audience: api://tatarusgate
@@ -94,18 +86,18 @@ auth:
   sessionRevocationEndpoint: /v1/revocations/idp-events
 ```
 
-The gateway validates user tokens at the edge and exchanges them for scoped delegation tokens internally. User bearer tokens never travel past the first enforcement point.
+User bearer tokens stop at the first enforcement point. The gateway exchanges them for scoped delegation tokens internally.
 
-## Step 3: Write Your First Policy
+## Step 3: Write your first policy
 
-TatarusGate uses [Cedar](https://www.cedarpolicy.com/) for policy. A policy bundle has two layers:
+[Cedar](https://www.cedarpolicy.com/) policy bundles have two layers:
 
 1. **Platform floor** — forbid-only rules signed by two platform signers. These cannot be overridden.
 2. **Team policy** — permit and forbid rules scoped to a namespace.
 
 ### A simple team policy
 
-The example below is one team bundle, loaded under the namespace `demo`. Its names are those of the policy schema in the [Policy Guide](policy-guide.md#the-tatarusgate-policy-model). A rule that needs approval is a `forbid` annotated `@effect("require_approval")`. A restricting rule applies when a fact is missing: a tool with no recorded class is in every high-impact class, so the second rule holds it.
+One bundle, namespace `demo`. See the [Policy Guide](policy-guide.md#the-tatarusgate-policy-model) for the full schema. An approval rule is a `forbid` with `@effect("require_approval")`. A tool with no recorded class is in every high-impact class.
 
 ```cedar
 // Team bundle, namespace demo.
@@ -132,7 +124,7 @@ when { resource.classes.contains("financial_transaction") }
 unless { context.approved_rules.contains("demo::financial-needs-approval") };
 ```
 
-### Deploy the policy **[future — `policy build`/`apply` planned; `policy verify` & `policy rollback` are implemented today]**
+### Deploy the policy **[future]** (`policy verify` and `policy rollback` work today)
 
 ```bash
 # Validate Cedar syntax/types locally (note: stock `cedar validate` does NOT run
@@ -163,13 +155,13 @@ tatarusctl policy build \
 tatarusctl policy apply bundle.tar.gz --namespace my-team
 ```
 
-Policy changes deploy through shadow evaluation first: the new bundle evaluates alongside the live one, and differences are logged before the switch. See the [Policy Guide](policy-guide.md) for the full Cedar schema, action classes, and typed values.
+New bundles shadow-evaluate alongside the live bundle before switching. See the [Policy Guide](policy-guide.md) for the full schema, action classes, and typed values.
 
-## Step 4: Register Your First Agent **[future]**
+## Step 4: Register your first agent **[future]**
 
-### Create an AgentBOM **[future]**
+### Create an AgentBOM
 
-An AgentBOM declares what an agent is — its tools, models, prompts, egress domains, and requested trust tier. It is a CycloneDX 1.7 JSON document inside a signed DSSE envelope.
+An AgentBOM declares what an agent is: tools, models, prompts, egress domains, trust tier. CycloneDX 1.7 JSON inside a signed DSSE envelope.
 
 ```bash
 # Generate an AgentBOM from your agent's manifest [future]
@@ -179,7 +171,7 @@ nexus-symbiote scan \
   --output agentbom.json
 ```
 
-### Register with the gateway **[future — `tatarusctl registry` CLI planned; library implemented in `tatarus-registry`]**
+### Register with the gateway **[future]** (library: `tatarus-registry`)
 
 ```bash
 # Submit the AgentBOM for review [future]
@@ -197,11 +189,9 @@ tatarusctl registry approve assistant-v1 \
   --sign-with reviewer1.pem
 ```
 
-The controller verifies the AgentBOM signature, checks that the image digest matches the SPIRE registration, and pins every tool definition by its `rfc8785-jcs-v2` hash.
+The controller verifies the AgentBOM signature, checks that the image digest matches the SPIRE registration, and pins every tool definition by `rfc8785-jcs-v2` hash.
 
-## Step 5: Route Traffic Through TatarusGate **[future]**
-
-### Configure a Gateway API route
+## Step 5: Route traffic **[future]**
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -243,11 +233,9 @@ A route policy does not set data zones. The zone of each input comes from its so
 
 A route policy does not set state isolation either. Each agent and MCP server declares `stateIsolation` in its Registry entry, which two reviewers sign with the entry's grants, and an entry without it is treated as `shared_mutable`.
 
-A route policy cannot turn the fast path off. As specified, the fast path screens every inspected message, and on a model route such as this one a late or absent fast path gives 503 (specification, *When a dependency is down*). That handling is not built yet: `tatarus-inspection` implements the fast-path detectors and the deep path's outage handling, not the fast-path miss.
+A route policy cannot turn the fast path off. The fast path screens every inspected message, and a late or absent fast path gives 503. That handling is not built yet: `tatarus-inspection` implements the fast-path detectors and the deep path's outage handling, not the fast-path miss.
 
-## Step 6: Verify **[future — use `tatarusctl receipt-verify` and `examples/local_drill.py` today]**
-
-### Check a decision receipt **[future]**
+## Step 6: Verify **[future]** (`tatarusctl receipt-verify` and `examples/local_drill.py` work today)
 
 ```bash
 # List recent receipts [future]
@@ -257,22 +245,20 @@ tatarusctl receipts list --namespace my-team --last 10
 tatarusctl explain --trace-id abc123def456
 ```
 
-The `explain` command joins the trace, the decision receipt, and the policy rule that decided, showing exactly why a call was allowed or denied.
-
-### Run the kill drill **[future — use `python3 examples/revocation_latency.py` today]**
+### Run the kill drill **[future]** (`python3 examples/revocation_latency.py` works today)
 
 ```bash
 # Revoke a test identity and measure propagation [future]
 tatarusctl drill kill --namespace my-team
 ```
 
-The drill reports in-cluster kill latency at the 99th percentile. The target is under 1 second.
+Target: < 1 s p99 in-cluster.
 
 ---
 
-## Adoption Path
+## Adoption path
 
-Deploy progressively. Each step waits for the one before it.
+Deploy progressively:
 
 | Step | What Runs | Move On When |
 |------|----------|-------------|
@@ -281,9 +267,9 @@ Deploy progressively. Each step waits for the one before it.
 | **3. High-impact with approval** | Approval-gated actions, routes added one at a time | Four-week soak, approval drill for every approver group, every runbook executed once |
 | **4. Partner routes and modes** | Partner routes, hosted tools, memory, cooperative modes | Each qualified individually; security owner accepts residual risk in writing |
 
-A deployment that handles regulated data does not pass Step 1 before Release 2 (MNPI barriers and processing-domain matrix).
+Regulated data: do not pass Step 1 before Release 2 (MNPI barriers and processing-domain matrix).
 
-## Key Configuration Reference **[future]**
+## Key configuration reference **[future]**
 
 | Field | Location | Description |
 |-------|----------|-------------|
@@ -291,11 +277,11 @@ A deployment that handles regulated data does not pass Step 1 before Release 2 (
 | `engine.policy.bundlePath` | `values.yaml` | Path to the signed Cedar policy bundle |
 | `keyManager.provider` | `values.yaml` | `aws-kms`, `azure-keyvault`, `gcp-kms`, `pkcs11` |
 | `auth.issuer` | `values.yaml` | OIDC issuer URL for user authentication |
-| `spec.inspection.routerMode` (proposed) | `RoutePolicy` CRD | When the deep path runs, in the specification's three router modes as `tatarus_inspection::RouterMode` names them: `deep_on_risk` (the default), `deep_always`, or `fast_only`. A route that carries `code_execution` or `financial_transaction` cannot be set to `fast_only` |
-| `spec.inspection.deepPath` (proposed) | `RoutePolicy` CRD | `inline` for a route that is not high-impact, or `hold`, the default on a high-impact route |
-| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | Unset or `pass_tainted`. When unset, a late or absent fast path gives 503. With `pass_tainted`, content on a tree not yet tainted passes uninspected and the tree takes the `untrusted_content` and `sensitive_data` flags. High-impact actions, external egress, model routes, memory writes, calls to a trust tier 2 or 3 destination and MNPI-governed routes get 503 whatever this field says |
-| `spec.delegation.maxHops` (proposed) | `RoutePolicy` CRD | Hop budget: how many agent callees a tree may pass through. The default is 2 and the ceiling is 3 |
-| `stateIsolation` | Registry entry | Not a route setting. Mandatory on every agent and MCP server entry and signed by two reviewers with the entry's grants: `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable`. An entry without it is treated as `shared_mutable` |
+| `spec.inspection.routerMode` (proposed) | `RoutePolicy` CRD | `deep_on_risk` (default), `deep_always`, or `fast_only`. Routes with `code_execution` or `financial_transaction` cannot be set to `fast_only` |
+| `spec.inspection.deepPath` (proposed) | `RoutePolicy` CRD | `inline` or `hold` (default on high-impact routes) |
+| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | Unset (503 on miss) or `pass_tainted`. High-impact, external egress, model routes, memory writes, tier 2–3, and MNPI routes get 503 regardless |
+| `spec.delegation.maxHops` (proposed) | `RoutePolicy` CRD | Hop budget for agent callees. Default 2, ceiling 3 |
+| `stateIsolation` | Registry entry | Not a route setting. Signed by two reviewers: `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` (default if absent) |
 
 ---
 

@@ -106,12 +106,12 @@ Availability is **derived from dependencies**, not asserted. A call succeeds onl
 | High-impact calls | `0.9999^7 * 0.9998 * 0.9995` | 99.86% (`99.8600%`) | **99.85%** | ~65 minutes (exact: 64.8 min; Derived = 60.5 min) |
 
 **Notes:**
-- **Model / read-only excludes Vault lease outages** because model routes ride through one 60 s cached lease (`Vault / vault adapter`), yielding `0.9999^3 * 0.9998 = 99.9500%` (including Vault synchronously would give `99.9400%`).
-- **Allowed Downtime is computed from the rounded Target SLA**, not the raw Derived product, leaving operational headroom above the independent-failure product.
-- **External exclusions:** Upstream model providers, third-party SaaS backends, enterprise IdPs, key manager, and SPIRE are absent from the product — key manager and SPIRE tolerate outages longer than their recovery times, while external providers have their own SLAs.
-- **Deep path is counted at its worst.** Hold mode and the approval fallback absorb slowness and short outages, so the real high-impact figure is better than the product.
-- **99.99% is not promised per call.** A chain of fail-closed services cannot reach four nines; the document does not pretend otherwise.
-- Each budget is an operating objective with an **owner**, a **burn-rate alert**, and a **fault-injection test**.
+- Model / read-only excludes Vault lease outages — model routes ride a 60 s cached lease.
+- Allowed downtime is from the rounded Target SLA, not the raw product — this leaves operational headroom.
+- External providers (model, SaaS, IdP, key manager, SPIRE) are excluded — they have their own SLAs or tolerate outages beyond recovery time.
+- Deep path is counted at its worst. Hold mode and the approval fallback absorb slowness.
+- 99.99% is not promised per call. A chain of fail-closed services cannot reach four nines.
+- Each budget has an **owner**, a **burn-rate alert**, and a **fault-injection test**.
 
 ---
 
@@ -194,7 +194,7 @@ The gateway uses the Registry's recorded action classes and effects for tools an
 
 ## Cost Model
 
-No unit cost is quoted before measurement. The drivers and sizing formulas are fixed so a deployment can be sized from its own traffic.
+No unit cost is quoted before measurement. Drivers and sizing formulas let a deployment be sized from its own traffic.
 
 ### Cost Drivers
 
@@ -248,7 +248,7 @@ Where **lambda** is the call rate:
 
 ## Runbooks
 
-Each runbook will be a versioned document in the repository with its trigger, owner, steps as commands, and exit check. None has been written yet. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing.
+Each runbook is a versioned document with trigger, owner, steps, and exit check. None written yet. Times below are targets — drills confirm each. A missed target is changed or fixed, never left standing.
 
 | Runbook | Trigger | Owner | Target | What Stops |
 |---------|---------|-------|--------|-----------|
@@ -267,13 +267,13 @@ Each runbook will be a versioned document in the repository with its trigger, ow
 | **Deep-path outage** | Deep-path availability alert | Platform on-call | Capacity restored or auditor swapped in 30 min | High-impact calls beyond the approval fallback |
 | **Clock fault** | Node reports skew > 500 ms | Platform on-call | Node drained in 5 min | That node (already stale) |
 
-**Every runbook's last column answers the question the on-call engineer actually faces at 3 AM: what breaks if I do this now.**
+The last column answers the 3 AM question: what breaks if I do this now.
 
 ---
 
 ## Drills
 
-Procedures decay unless they are run.
+Untested procedures decay.
 
 | Drill | Frequency | What It Proves |
 |-------|-----------|---------------|
@@ -293,18 +293,18 @@ Procedures decay unless they are run.
 
 ### Testing the Humans
 
-Approval is a control performed by people, and its quality is measured like any other control.
+Approval is a human control. Its quality is measured like any other.
 
 - **Drill tickets** are synthetic, issued on real queues. Some show a signing page that disagrees with the notice. Others have plausible but out-of-pattern requests.
-- **False-accept rate** per group: the share of drill tickets that should have been refused and were approved. Median time-to-decision is recorded.
-- **Threshold:** proposed 5%, set from first quarter of data. A group above threshold moves to entry mode and repeats training.
-- **A drill can never execute.** Drill tickets target a test identity against a sink backend; their approvals are void by construction.
+- **False-accept rate** per group: share of drill tickets that should have been refused and were approved. Median time-to-decision recorded.
+- **Threshold:** proposed 5%, set from first quarter of data. Groups above threshold move to entry mode and repeat training.
+- **A drill can never execute.** Drill tickets target a test identity against a sink backend; approvals are void by construction.
 
 ---
 
 ## Disaster Recovery
 
-Each cluster has its own controller, Token Service keys, and policy bundles. No request crosses regions. Active-active state across regions is deferred. The recovery story is deliberately simple: a lost cluster's trees die, and its users start elsewhere.
+Each cluster has its own controller, Token Service keys, and policy bundles. No request crosses regions. Active-active is deferred. A lost cluster's trees die, and its users start elsewhere.
 
 ### Cross-Region Replication
 
@@ -327,7 +327,7 @@ Each cluster has its own controller, Token Service keys, and policy bundles. No 
 - **Cumulative limits restart conservatively.** Each surviving cluster rebuilds running totals from receipts in object-lock storage before serving high-impact calls under a cumulative limit.
 - **Residency can forbid failover.** A tenant whose data may be processed only in the lost region waits for that region. The processing-domain matrix decides, never the load balancer.
 
-The regional failover procedure is a runbook exercised twice a year.
+Regional failover is a runbook exercised twice a year.
 
 ---
 

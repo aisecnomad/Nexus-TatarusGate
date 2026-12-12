@@ -1,12 +1,12 @@
 # Nexus TatarusGate reference gateway
 
-Run an agent's first governed tool call on a local machine. A client asks for a public catalog entry. The gateway authenticates the caller, evaluates two Cedar policies, checks the backend's live tool descriptor against its approved digest, and exchanges the caller's token for one bound to the gateway's egress certificate. The backend independently verifies the new token. Each token mint and decision leaves a signed record.
+Run an agent's first governed tool call on a local machine. The gateway authenticates the caller, evaluates Cedar policy, checks the backend's tool descriptor against its pinned digest, and exchanges the caller's token for one bound to the egress certificate. The backend independently verifies the new token. Every decision leaves a signed record.
 
-This MIT-licensed implementation covers a read-only slice of architecture phases 0–2. Its single tenant, issuer, caller, tool and downstream address are fixed. The client includes a development issuer so contributors can reproduce the entire exchange offline after installation.
+MIT-licensed. Covers a read-only slice of phases 0–2 with a single fixed tenant, issuer, caller, tool and backend. Includes a development issuer for offline reproduction.
 
 ## Run the gateway
 
-Use Python 3.12 with OpenSSL and SQLite. From the repository root, create a virtual environment and initialize a disposable rig. Initialization requires a new state directory. It creates a one-day local CA and leaf certificates, an issuer, an exchange signer, an Ed25519 audit signer and the local evidence database. Two ephemeral fixture reviewers sign the route snapshot, then initialization discards their private keys.
+Python 3.12 with OpenSSL and SQLite. From the repository root:
 
 ```sh
 cd reference
@@ -32,11 +32,11 @@ From a third terminal in the same directory, list the pinned tool and call it.
 .venv/bin/python -m tatarusgate call --protocol MCP
 ```
 
-The second response contains HTTP 200, the text `Model Context Protocol`, and the digest of the decision receipt. The gateway accepts the `tools/list` and `tools/call` JSON-RPC methods on `POST /mcp/catalog` with protocol revision `2025-11-25`. It sends canonical JSON to the backend. The tool accepts only the two documented catalog keys. This fixture covers those two methods of the MCP protocol.
+The response contains HTTP 200, the text `Model Context Protocol`, and the receipt digest. The gateway accepts `tools/list` and `tools/call` on `POST /mcp/catalog` (revision `2025-11-25`). Canonical JSON is sent to the backend.
 
-When updating an existing rig, restart both listeners with the updated reference and run `call` again to mint a fresh token. A token minted by an earlier build can receive HTTP 401 before it expires if it uses the previous identifier format. Use `verify` and `export` to inspect previously signed receipts.
+When updating an existing rig, restart both listeners and run `call` again. Use `verify` and `export` to inspect signed receipts.
 
-The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a missing description and an explicit JSON null. Live registration and serving use a separate check. An omitted description is allowed. A present description must be a string. Registration and every observed backend listing reject an unknown top-level field. [Descriptor profile decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
+The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a missing and an explicit null description. Registration and every observed backend listing reject unknown top-level fields. [Descriptor profile decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 
 ## Follow a call through the gateway and catalog
 
@@ -58,7 +58,7 @@ Run `.venv/bin/python -m tatarusgate call` in a third terminal. A successful cal
 jq -r '[.context.trace_id, .context.span_id, .parent_id, .resource.attributes["service.name"], .attributes["mcp.method.name"], .attributes["tatarus.receipt_hash"]] | @tsv' .state/*-spans.jsonl
 ```
 
-Recording is off by default. Enabling it writes JSON lines to standard error through a bounded in-memory queue. The exporter may drop spans under load. The signed receipt path is independent of that queue. Span attributes are limited to the HTTP method and status, validated MCP method, authenticated opaque user ID, enforcement mode, policy bundle digest and local receipt digest. This reference exercises MCP over HTTP with OpenTelemetry Python 1.45.3 and semantic conventions package 0.66b3. Cross-protocol propagation and GenAI model spans require the production adapters.
+Recording is off by default. `--trace-json` writes JSON lines to stderr through a bounded queue. The exporter may drop spans under load; the signed receipt path is independent. Span attributes: HTTP method/status, validated MCP method, opaque user ID, enforcement mode, policy digest, receipt digest.
 
 ## Kill a transaction and verify the evidence
 
@@ -195,6 +195,6 @@ python3.12 -m venv .verifier-venv
 
 The suite opens real TLS connections to both processes' server implementations. It covers token narrowing and binding, wrong audiences, floor and team denials, evaluation errors, live descriptor and certificate drift, malformed data, scoped revocation, concurrent appends, modified receipts and dependency failures. The pin vectors were generated with Nexus-Symbiote's `tool_definition_digest`. Its independent `verify_receipt_chain` verifier authenticated the seven-record drill using the rig's public key. Both checks used [Nexus-Symbiote at 76c28be](https://github.com/aisecnomad/Nexus-Symbiote/tree/76c28bebd417f8ea55000740bf7dd1e762b40a1a).
 
-The development keys, reviewer trust anchors and evidence store share the local operator's trust domain. The two fixture signatures exercise cryptographic verification. Separate human custody requires independently provisioned reviewer keys in a deployment. The exchange signer runs inside the reference gateway. SQLite provides single-host durability. Replacing local state, keys and the verifier's trust anchor can replace history. The services implement one closed catalog and an application-specific response validator. Distributed STS, SPIRE enrollment, distributed configuration rollout, pushed revocation with freshness heartbeats, quotas, a replicated dispatch WAL, full protocol negotiation and production proxy integration remain release work. High-impact actions also require the approval service, operation templates, sandbox, vault and deployment acceptance tests.
+Development keys and evidence share the local operator's trust domain. Separate human custody requires independently provisioned reviewer keys. SQLite provides single-host durability. Distributed STS, SPIRE, pushed revocation, quotas, replicated WAL, full protocol negotiation and production proxy integration remain release work.
 
-Use the shared issue to coordinate production work, record the owning session and link checked commits. [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1)
+[Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1)

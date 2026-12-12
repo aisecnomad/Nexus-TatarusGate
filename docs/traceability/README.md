@@ -1,7 +1,6 @@
 # Traceability
 
-The specification has about 3,900 normative statements. This directory keeps them as a register, so that
-code, tests and status can refer to each by a stable ID.
+3,900 normative statements from the specification, each with a stable ID for code, tests and status to reference.
 
 | Piece | What it is | Check |
 | --- | --- | --- |
@@ -13,20 +12,11 @@ code, tests and status can refer to each by a stable ID.
 
 ## What this does not give you
 
-**No requirement is marked implemented or verified.** The coverage page is an upper bound: it says which
-requirements could be met by code that exists, not which are. The evidence layer is a start, not a measure:
-[`evidence.md`](evidence.md) lists the few requirements that have an entry, with the tests that exercise
-each and, in words, what those tests do not show. Most entries are partial, because most requirements name
-a component (the Engine, the PEP) that is built to the level of primitives only.
+**No requirement is marked implemented or verified.** Coverage is an upper bound — which requirements *could* be met by existing code, not which *are*. Evidence lists the few requirements with named tests and states what each test does not show.
 
-The strongest status the evidence layer gives is "a named test passes on this commit", checked by
-`evidence.py --run`. It cannot check that the test shows what the entry says: that is a reading, by one
-session. "Qualified" is reserved for requirements whose test another session has also reproduced, as the
-[ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1) requires before a control is claimed, and
-no entry is qualified.
+The strongest status is "a named test passes on this commit" (`evidence.py --run`). "Qualified" requires reproduction by another session per the [ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1). No entry is qualified.
 
-An entry is written from the body of the test, not its name. Add one only for a test you have read, make
-it `partial` when in doubt, and say what is not shown.
+Add an entry only for a test you have read. Mark `partial` when in doubt. Say what is not shown.
 
 ## Keeping the map honest
 

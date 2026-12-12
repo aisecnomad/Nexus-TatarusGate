@@ -1,12 +1,8 @@
 # Phase 2 — Policy, Registry, and the Second Data Plane
 
-**Phase Target:** Months 5–6 (target until Phase 0 re-estimation record closes, `RMP-006`)  
-**Capabilities:** 4 (Policy rules for high-impact actions), 10 (RFC 8693 on-behalf-of, OAuth 2.1 and OIDC), 11 (Envoy and agentgateway) (`RMP-061`)  
-**Specification Reference:** [`docs/traceability/requirements/23-roadmap.yaml`](traceability/requirements/23-roadmap.yaml) (`RMP-048`–`RMP-067`)
+**Months 5–6** | Capabilities: 4 (policy), 10 (delegation), 11 (Envoy/agentgateway) | `RMP-048`–`RMP-067`
 
-This document records the Phase 2 architecture, the exact status of merged code vs. open pull requests, the honest qualification boundary (distinguishing library-level unit/property/differential evidence from open live-rig and deployment exit gates per CML Rule 5), the Phase 2 fork-vs-upstream decision record (`RMP-060`), and the deterministic-path unit-cost methodology (`RMP-067`).
-
-> **Honesty & Merge-Order Invariant (CML Rule 5):** Every crate and rehearsal below explicitly states whether it is **merged on `main`** or **in an open PR pending merge**. No unmerged crate is claimed as present on `main`, and no release gate is closed until measured on its required rig/environment.
+> All 13 Phase 2 libraries are merged on `main`. Live-rig and deployment exit gates remain open. Every item below states merged vs. open.
 
 ---
 
