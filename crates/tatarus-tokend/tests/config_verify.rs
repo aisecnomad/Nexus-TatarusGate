@@ -864,6 +864,40 @@ fn signed_federation_is_validated_before_the_catalog_version_advances() {
         write(json!([bad]));
         assert!(config.verify().is_err(), "{field}");
     }
+    // Entra emits both GUIDs in lower case and they are compared exactly, so
+    // any other spelling would pass review and then never match a token.
+    let directory = "65571180-fa4b-4c3d-a940-f61dcfa814fa";
+    let object = "8637734b-b23e-4150-9af8-e966be9ef30b";
+    let entra = |directory: &str, object: &str| {
+        let mut route = service.clone();
+        route["provider"] = json!("entra");
+        let issuer = format!("https://login.microsoftonline.com/{directory}/v2.0");
+        route["issuer"] = json!(issuer);
+        route["workload"]["entra_object_id"] = json!(object);
+        route
+    };
+    write(json!([entra(directory, object)]));
+    assert_eq!(config.check().unwrap().catalog_version(), 2);
+    // Each spelling changes one thing about a GUID that was just accepted.
+    let spellings = |id: &str| {
+        [
+            ("upper case", id.to_ascii_uppercase()),
+            ("mixed case", id.replacen('a', "A", 1)),
+            ("too short", id.chars().take(35).collect()),
+            ("too long", format!("{id}0")),
+            ("no hyphen", id.replacen('-', "0", 1)),
+            ("misplaced hyphen", id.replacen("0-", "-0", 1)),
+            ("not hexadecimal", id.replacen('a', "g", 1)),
+        ]
+    };
+    let objects = spellings(object).map(|(case, id)| (case, "object", entra(directory, &id)));
+    let issuers = spellings(directory).map(|(case, id)| (case, "issuer", entra(&id, object)));
+    for (case, field, route) in objects.into_iter().chain(issuers) {
+        write(json!([route]));
+        assert!(config.check().is_err(), "{case} {field}");
+        assert!(config.verify().is_err(), "{case} {field}");
+    }
+    assert_eq!(state_files(&deployment), before);
     let mut missing_owner = service.clone();
     missing_owner["workload"]
         .as_object_mut()
