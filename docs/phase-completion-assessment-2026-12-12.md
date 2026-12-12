@@ -219,3 +219,31 @@ Exit gate: unsigned or altered AgentBOM refusal and incomplete-scan-holds are li
 5. **Operational qualification is deferred by ruling**, not by omission: 0 of 33 exit gates observed, 0 of 10 contract claims on a path, no rig, no tag, no second builder, no hardware custody, no 30-day drill.
 6. **Documentation lags code by 248 commits.** The status tables in `docs/roadmap.md` and `README.md` are pinned at `202b2b2`; `docs/kernel/status.md` and `deviations.md` count 38 to 41 crates against 58 workspace members under `crates/`; `docs/phase-1.md` lists the Token Service binary as open although `tatarus-tokend` exists; the release contract's RC-5 text says no running Envoy has consulted the server although `envoy-wire-server.yml` does exactly that.
 7. **Examples of later work excluded from this snapshot** (#325 Phase 5 matrix, #343 Phase 0 drill history, #344 Phase 1 revocation recovery, #345 Phase 5 evidence, #346 memory authority, #347 Phase 2 tool pins).
+
+## Update for the branch of PR #354
+
+The sections above describe `main` at `9aa28f4` and stay as they were. This section records what the branch of [PR #354](https://github.com/aisecnomad/Nexus-TatarusGate/pull/354) adds, scored with the same rule. It counts only what this branch adds, not other merges since the snapshot. The deployable and on-a-path figures are reviewer estimates and are not re-estimated here: nothing the branch adds runs on a deployed request path with CI evidence, and no exit gate was observed.
+
+| Phase | Deliverable | At `9aa28f4` | On this branch | What is there | What is still missing |
+|---|---|---|---|---|---|
+| 3a | Approval Verifier on its own origin | Absent (type only) | Built (service and binary), not deployed | `tatarus-approval-verifier`: the signing page on the relying-party origin over server-only TLS 1.3 with a hashed-source policy and a same-origin check, the `TicketDesk` port with `LocalDesk` and `RemoteDesk`, the mTLS desk API, the enrolment ceremony (`APR-017`, `APR-018`) and payment tickets for Secure Payment Confirmation; tests in `ceremony`, `desk_api`, `origin_http`, `enrolment` and `payment` | The Token Service does not host the desk. The identity-provider bridge and the Registry signing of an enrolment are out of band. No browser or real authenticator runs in CI. |
+| 3a | Independent notice | Partial | Partial | A `Notifier` port with webhook delivery, and a redacted log for diagnostics only | No delivery channel beyond the webhook |
+| 3a | Secure Payment Confirmation | Built (library) | Built (library) | `POST /v1/payment-tickets`, the page's payment confirmation, and desk verification of `payment.get` client data against the ticket's payee, amount and instrument | No browser `payment.get`. ADR 0031 is Proposed. A payment ticket takes no plain assertion, so the fallback is a plain ticket registered at intake. |
+| 3a | Behaviour detection with fixed thresholds | Partial | Built (library), in the Engine decision path | Gate 5d in `tatarus-engine`, after the budget reservation; errors deny; per-tree counters are bounded | The canary scheduler and runner, which is the next row |
+| 3a | Runbooks rehearsed | Absent | Partial | Fifteen new pages and an index under `docs/how-to`; each ends with what is not yet automated | No rehearsal record |
+| 3a | Restore within a region, legal holds | Absent | Partial | `tatarus-legal-hold` (hold register, receipted place and lift, retention sweep) and the `restore-from-backup.md` page | No WAL or receipt backup and restore tooling |
+| 3b | Fast-path service with content cache; PII and secret defaults | Partial | Partial | `tatarus-inspectd` serves `/v1/classify` over mTLS with a caller allowlist: the deterministic scanners under one pinned detector bundle and a 15-minute window cache | No model, tokenizer or GPU behind the pin |
+| 3b | Deep-path auditor: inline and hold, reserved capacity, admission | Partial | Built (library and service), no model behind it | `tatarus-inference` clients and `tatarus-inspectd` `/v1/audit` with the `AuditQueue`, per-tenant shares, an optional upstream auditor port, and a distinct-family check; with no upstream every audit is `unsure` | No auditor model |
+| 4 | Boundary sidecar with three conditions per CNI, devcontainer proxy | Partial | Partial | The `tatarus-sidecar` binary (CONNECT and absolute-URI forward proxy, an `Authority` port, nftables ruleset rendering with a golden digest, a bounded egress recorder), the Engine egress module and the `tatarus-engined` daemon that answers its question over a Unix socket, and `deploy/sidecar/pod-with-sidecar.yaml` | No CNI matrix, no devcontainer proxy, and the sample Pod is not exercised in CI |
+
+Scored again with the rule in Method, the Built (library) measure moves as follows. Phases 0, 1, 2 and 5 are unchanged by this branch.
+
+| Phase | At `9aa28f4` | On this branch |
+|---|---:|---:|
+| 3a Deterministic boundary | 57% (8.5/15) | 73% (11/15) |
+| 3b Inspection and live taint | 81% (6.5/8) | 88% (7/8) |
+| 4 Modes, memory, vault | 67% (6/9) | 67% (6/9) |
+
+Two additions are not scored because no row above names them: the approver drill library (`tatarus-approval-drill`, `OPS-104` to `OPS-115`, which the desk does not yet consult), and the Engine egress authority behind the sidecar's `/v1/egress/authorize`, whose revocation state is a signed or private state document in place of the revocation replica.
+
+The new evidence rows are all `partial` and each states what its tests do not show. `evidence.py` reports 409 requirements with evidence on the tip of this branch, against 379 at `9aa28f4`; the difference includes rows from other merges.

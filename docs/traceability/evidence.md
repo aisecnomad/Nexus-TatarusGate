@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 409 of 3,889 requirements have an entry (361 of 2,757 security-critical): 8 full and 401 partial, over 828 named tests.
+Branch `main`. 410 of 3,889 requirements have an entry (362 of 2,757 security-critical): 8 full and 402 partial, over 836 named tests.
 
 ## By section
 
@@ -30,7 +30,7 @@ Branch `main`. 409 of 3,889 requirements have an entry (361 of 2,757 security-cr
 | Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
-| Revocation and kill switch | REV | 151 | 0 | 20 |
+| Revocation and kill switch | REV | 151 | 0 | 21 |
 | Key management | KEY | 146 | 0 | 13 |
 | Threat model | THR | 218 | 0 | 2 |
 | Observability and audit | OBS | 171 | 0 | 30 |
@@ -46,10 +46,11 @@ Branch `main`. 409 of 3,889 requirements have an entry (361 of 2,757 security-cr
 
 Full; security-critical; components at level library.
 
-**Shows.** The desk refuses an assertion over a challenge issued more than five minutes earlier on the injected clock (`CHALLENGE_TTL`), and over a challenge already consumed.
+**Shows.** The desk refuses an assertion over a challenge issued more than five minutes earlier on the injected clock (`CHALLENGE_TTL`), and over a challenge already consumed. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
 
 Tests:
 - `tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes`
+- `tatarus-approval-verifier::ceremony::a_signature_is_accepted_until_its_challenge_is_five_minutes_old`
 
 ### PRIN-079: A stale freshness timestamp stops high-impact work
 
@@ -2819,20 +2820,22 @@ Tests:
 
 Full; security-critical; components at level library.
 
-**Shows.** For a read-only self-approval the effective code mode is compare: the `PageModel` carries `code.mode = compare` with the code derived from H, the independent notice returned to the intake caller carries the same code, and the assertion is accepted with no entry code.
+**Shows.** For a read-only self-approval the effective code mode is compare: the `PageModel` carries `code.mode = compare` with the code derived from H, the independent notice returned to the intake caller carries the same code, and the assertion is accepted with no entry code. A page for a different call (one argument changed, so a different digest) shows a different code, so beside the notice of the first call it does not match.
 
 Tests:
 - `tatarus-approval-verifier::ceremony::a_read_only_self_approval_runs_in_compare_mode_and_the_page_shows_the_code`
+- `tatarus-approval-verifier::ceremony::a_page_for_another_digest_shows_a_code_that_does_not_match_the_notice`
 
 ### APR-073: In entry mode the approver types the keyed code
 
 Full; security-critical; components at level library.
 
-**Shows.** A destructive call is floored to entry mode: the page carries no code, the notice carries the keyed code derived from the tenant's day key, and the assertion is recorded only when the submission's `entry_code` matches. A wrong code is refused with 403 `entry_code_invalid` and counted; the third wrong code voids the ticket with `TooManyWrongCodes`, after which a challenge for the ticket is refused as closed.
+**Shows.** A destructive call is floored to entry mode: the `PageModel` carries no code, the page served over HTTP has the `entry-code` input and never the keyed code, the notice carries the keyed code derived from the tenant's day key, and the assertion is recorded only when the submission's `entry_code` matches. A wrong code is refused with 403 `entry_code_invalid` and counted; the third wrong code voids the ticket with `TooManyWrongCodes`, after which a challenge for the ticket is refused as closed.
 
 Tests:
 - `tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice`
 - `tatarus-approval-verifier::ceremony::a_wrong_entry_code_is_refused_and_three_of_them_void_the_ticket`
+- `tatarus-approval-verifier::origin_http::the_page_is_served_with_a_strict_policy_and_without_the_entry_code`
 
 ### APR-077: Secure Payment Confirmation is used where the browser offers it
 
@@ -2893,10 +2896,11 @@ Tests:
 
 Full; security-critical; components at level library.
 
-**Shows.** A challenge issued by the desk is accepted once; a second assertion over the same challenge is refused as `challenge_invalid`. A fresh challenge over which no assertion arrives for five minutes on the injected clock is refused in the same way, so no signature older than `CHALLENGE_TTL` is accepted.
+**Shows.** A challenge issued by the desk is accepted once; a second assertion over the same challenge is refused as `challenge_invalid`. A fresh challenge over which no assertion arrives for five minutes on the injected clock is refused in the same way, so no signature older than `CHALLENGE_TTL` is accepted, and a fresh challenge replaces it. A signature made 4 minutes after its challenge was issued, and one made one second inside `CHALLENGE_TTL`, are accepted.
 
 Tests:
 - `tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes`
+- `tatarus-approval-verifier::ceremony::a_signature_is_accepted_until_its_challenge_is_five_minutes_old`
 
 ### APR-089: An assertion is single use and is marked used at the mint
 
@@ -3622,13 +3626,16 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The egress authority denies every request from a killed delegation tree, whatever the destination (an internal record, an external sink, an unknown host or a CONNECT), before it considers the destination, and the decision record carries the tree's transaction. The same refusal is served over the sidecar's socket.
+**Shows.** The egress authority denies every request from a killed delegation tree, whatever the destination (an internal record, an external sink, an unknown host or a CONNECT), before it considers the destination, and the decision record carries the tree's transaction. The same refusal is served over the sidecar's socket. The state document carries a revision that only rises. A correctly signed older document written back over the file is refused, and so is a document of the same revision with other content, so the kill that the process holds stays in force.
 
-**Does not show.** A kill arriving from the revocation journal and the kill of a workload as such are not shown, because the authority's state document stands in for the revocation replica. The network control that turns the refusal into a refused connection from inside a pod was not exercised on a cluster.
+**Does not show.** A kill arriving from the revocation journal and the kill of a workload as such are not shown, because the authority's state document stands in for the revocation replica. The network control that turns the refusal into a refused connection from inside a pod was not exercised on a cluster. The revision floor is held in memory: a restarted process takes the first document that verifies, so the volume holding the document has to be closed to everything but its writer.
 
 Tests:
 - `tatarus-engined::authority::a_killed_tree_is_denied`
 - `tatarus-engine::lib::egress::tests::a_killed_tree_is_denied_whatever_the_destination`
+- `tatarus-engined::authority::an_older_document_cannot_undo_a_kill`
+- `tatarus-engined::lib::state::tests::an_older_document_never_replaces_a_newer_one`
+- `tatarus-engined::lib::state::tests::the_same_revision_with_other_content_is_refused`
 
 ### REV-111: Work a backend accepted before the kill is outside the figure
 
@@ -3658,6 +3665,19 @@ Tests:
 - `tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three`
 - `tatarus-registry::suite::defaults::a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default`
 - `tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule`
+
+### REV-115: A node whose clock differs from the heartbeat by more than 500 ms marks itself stale
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The egress authority compares the signed heartbeat time in its state document with its own clock. A heartbeat 500 ms ahead of the clock or less leaves the node fresh, and one more than 500 ms ahead makes it unverified, so no request runs at all. The tolerance is capped at 500 ms: a configuration that asks for more is refused at start, and a larger value given to the library is cut to 500 ms.
+
+**Does not show.** Only the direction in which the heartbeat is ahead of the node's clock is checked. A node whose clock runs ahead of the heartbeat by more than 500 ms is not marked stale on that account: the heartbeat simply ages on the ladder. The heartbeat time is the writer's statement in a signed document, not one this process checked against the Revocation service. The gateway's own clock check, and stepping a clock on a running node as the verification text does, are not exercised here.
+
+Tests:
+- `tatarus-engined::lib::state::tests::a_heartbeat_ahead_of_the_clock_by_more_than_500_ms_is_unverified`
+- `tatarus-engined::lib::config::tests::the_future_skew_is_at_most_500_ms`
+- `tatarus-engined::authority::a_heartbeat_from_the_future_is_unverified_and_nothing_runs`
 
 ### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
 
