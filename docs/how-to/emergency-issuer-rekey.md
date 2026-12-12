@@ -15,10 +15,12 @@ Step 4 replaces a working key only. Every new working key is certified by the
 same issuer key, so rotating a working key does not replace an exposed issuer
 key. For an exposed issuer key the replacement configuration of steps 3 and 5
 must carry a new issuer root and every verifier must pin it (`KEY-046`). This
-repository has no tool that creates or rotates an issuer root beyond the
-[evaluation key ceremony example](../key-ceremony.md), and the specification's
-remedy for an exposed working key, revoking its key identifier on the
-revocation stream, is not built. Record both gaps against `OPS-056`.
+repository has no tool that creates or rotates an issuer root for a Token
+Service to load. The [evaluation key ceremony example](../key-ceremony.md)
+makes its roots in a temporary key store and deletes the store on exit. The
+specification's remedy for an exposed working key, revoking its key
+identifier on the revocation stream, is not built. Record both gaps against
+`OPS-056`.
 
 ## Steps
 
@@ -42,16 +44,19 @@ revocation stream, is not built. Record both gaps against `OPS-056`.
    command, signal or route for more
    ([TD14](../kernel/known-limits.md#tatarus-tokend)). To replace a suspect key
    sooner, restart each Token Service node on the verified replacement
-   configuration. The new process generates a new working key and publishes
-   only that key's certificate, and the restart empties live trees and
-   cumulative limits, so every tree must start again
+   configuration. This restart is the roll-out of step 5, so do not restart
+   twice. The new process generates a new working key and publishes only that
+   key's certificate, and the restart empties live trees and cumulative
+   limits, so every tree must start again
    ([TD1](../kernel/known-limits.md#tatarus-tokend)).
    `TokenService::rotate_working_key` and `retire_superseded_working_keys` are
-   library calls for an integration that embeds `TokenService`; this
-   repository ships no such integration. Publish the replacement through the
-   authenticated issuer trust channel and withdraw the old key from every
-   verifier. A workload kill matches an authenticated identity. It cannot
-   publish a key, revoke a key ID or prove removal from a verifier's cache.
+   library calls. `tatarus-tokend` calls the first only from its timer, and
+   nothing outside the tests calls the second, so neither can be asked for on
+   demand. Once the new processes are running, publish the replacement
+   through the authenticated issuer trust channel and withdraw the old key
+   from every verifier. A workload kill matches an authenticated identity. It
+   cannot publish a key, revoke a key ID or prove removal from a verifier's
+   cache.
 5. Roll out the verified replacement configuration while issuance stays
    fenced. Confirm the loaded key ID and pinned trust state on every node.
 6. Check rejection of an otherwise valid old-key test token on each
@@ -84,7 +89,7 @@ The deployment must supply the freeze and trust distribution controls.
 `check-config` validates local inputs. It cannot confirm live publication
 or verifier state. On-demand rotation and retirement of a working key are not
 built into `tatarus-tokend`
-([TD14](../kernel/known-limits.md#tatarus-tokend)). Beyond the evaluation key
-ceremony example, no tool creates or rotates an issuer root, and revoking a
-key identifier on the revocation stream is not built. Keep issuance fenced if
+([TD14](../kernel/known-limits.md#tatarus-tokend)). No tool creates or rotates
+an issuer root for a Token Service to load, and revoking a key identifier on
+the revocation stream is not built. Keep issuance fenced if
 any of these controls cannot be verified and record the gap against `OPS-056`.
