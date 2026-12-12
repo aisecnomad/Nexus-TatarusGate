@@ -131,7 +131,7 @@ struct ServeArgs {
     /// The relying-party origin, `https://host[:port]`.
     #[arg(long)]
     origin: String,
-    /// The relying-party ID. Defaults to the origin's host.
+    /// The relying-party ID. Must equal the origin's host, which is the default.
     #[arg(long)]
     rp_id: Option<String>,
     /// The origin's certificate chain, as browsers verify it.
@@ -163,7 +163,7 @@ struct DeskArgs {
     /// The relying-party origin the assertions must name, `https://host[:port]`.
     #[arg(long)]
     origin: String,
-    /// The relying-party ID. Defaults to the origin's host.
+    /// The relying-party ID. Must equal the origin's host, which is the default.
     #[arg(long)]
     rp_id: Option<String>,
     #[command(flatten)]
@@ -186,6 +186,10 @@ fn rp_for(origin: &str, rp_id: Option<&str>) -> Result<RelyingParty> {
         .context("--origin must start with https://")?;
     let host = host.split(':').next().unwrap_or(host);
     ensure!(!host.is_empty(), "--origin has no host");
+    ensure!(
+        rp_id.is_none_or(|id| id == host),
+        "--rp-id must equal the --origin host"
+    );
     RelyingParty::new(origin, rp_id.unwrap_or(host)).context("--origin / --rp-id")
 }
 
@@ -249,6 +253,12 @@ fn local_desk(
     identity: &Arc<IdentitySource>,
     clock: &Arc<dyn Clock>,
 ) -> Result<LocalDeskParts> {
+    let intake_callers = spiffe_set(&args.intake_caller, "--intake-caller")?;
+    let ceremony_callers = spiffe_set(&args.ceremony_caller, "--ceremony-caller")?;
+    ensure!(
+        intake_callers.is_disjoint(&ceremony_callers),
+        "intake and ceremony identities must be disjoint"
+    );
     let files = RegistryFiles {
         registry: args.registry.clone().context("--registry")?,
         trust_roots: args.trust_roots.clone().context("--trust-roots")?,
@@ -285,7 +295,7 @@ fn local_desk(
         )),
         _ => {
             eprintln!(
-                "tatarus-approval-verifier: no notice channel; notices are logged with the code withheld and entry-mode approvals cannot complete"
+                "tatarus-approval-verifier: no notice channel configured, all ticket intake will be refused"
             );
             Arc::new(RedactedLogNotifier)
         }
@@ -293,8 +303,8 @@ fn local_desk(
     let api = Arc::new(DeskApi::new(
         desk.clone(),
         notifier,
-        spiffe_set(&args.intake_caller, "--intake-caller")?,
-        spiffe_set(&args.ceremony_caller, "--ceremony-caller")?,
+        intake_callers,
+        ceremony_callers,
     ));
     Ok(LocalDeskParts { desk, api, files })
 }

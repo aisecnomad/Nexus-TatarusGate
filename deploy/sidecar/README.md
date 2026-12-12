@@ -105,16 +105,25 @@ only way out, and the runtime check of the three boundary conditions. One
 JSON configuration file drives all three subcommands; `pod-with-sidecar.yaml`
 carries a sample in its ConfigMap.
 
+The sample illustrates a separate deployment design. The Restricted pilot
+rejects its root init container and `NET_ADMIN`. The identity policy also
+prohibits init containers and the sample's mounts, and the egress policy
+excludes DNS and TCP 443. Keep the pilot controls intact. The sample still
+needs an operator-approved network setup, admission checks, immutable images,
+a credential provider and an Engine. The sidecar creates its own private
+directory, so the network initializer never mounts its credential volume.
+
 **Ports and shapes.** The proxy listens on `127.0.0.1:15001` (`listen_port`)
 and on nothing else: the Pod's containers share one network namespace, so
 loopback is reachable from the agent and from no other Pod. The agent's
 `HTTPS_PROXY` and `HTTP_PROXY` name it. It serves HTTP/1.1 `CONNECT host:port`
 (a TLS tunnel; the agent's TLS is never terminated) and plain requests to an
 absolute `http://` URI. Hosts are DNS names only, at most 253 bytes, lowercase
-DNS characters; an IP literal, a missing or non-numeric port, a request line or
-header block over the bound, a `Transfer-Encoding` body or a `CONNECT` with a
-body is refused with `400` before anything is decided. Plain requests are
-rebuilt from their parsed parts: `Proxy-Authorization`, `Proxy-Connection`,
+DNS characters. Plain HTTP defaults to port 80. An IP literal, a `CONNECT`
+without a port or with a body, an invalid port or an oversized head is
+refused with `400`. A `Transfer-Encoding` header returns `411`, an oversized
+body `413` and a head timeout `408`. All stop before the Engine is asked.
+Plain requests are rebuilt from their parsed parts. `Proxy-Authorization`, `Proxy-Connection`,
 every hop-by-hop header and anything named in `Connection` is removed, `Host`
 is taken from the URI, and no byte the parser did not understand reaches the
 destination.
@@ -136,8 +145,12 @@ carries `"internal": true`, so a name whose records the destination's owner
 controls cannot aim the sidecar at the Pod network or the node. Connections
 are capped (`limits.max_connections`, default 256) with `503` for the next one,
 and each has a lifetime and an idle limit. Every connection ends in one record
-(host, port, kind, outcome, status, bytes each way) through the recorder, a
-`tracing` event in the binary.
+through the recorder, including an `interrupted` outcome when the shutdown
+grace period expires. The binary writes one JSON line to stdout with the
+parsed destination and request kind when available, the outcome, proxy
+status and byte counts. It omits request headers, bodies, paths and free-form
+reasons. Restrict access to these logs and monitor stderr for write failures.
+They are operational logs, with no durability guarantee.
 
 **Ruleset generation.** `tatarus-sidecar ruleset --config sidecar.json`
 prints a deterministic `nft -f` ruleset and its SHA-256 on stderr. The chain
@@ -168,10 +181,10 @@ init container left has the expected digest. The evidence that the rules are
 in force is the init container's exit status and the admission policy that
 keeps `NET_ADMIN` and `NET_RAW` out of the agent container. The identity check
 is a uid comparison: whether the agent can become that uid is a property of
-the Pod, which the admission policy in `identity/` enforces, not something the
-process can see; the SPIFFE ID is checked where it is used, at the mTLS
-handshake. The credential check sees one directory, not whether a copy exists
-elsewhere. The agent's uid is configuration, not a kernel fact: a TCP
+the Pod that must be independently enforced by admission. The process
+cannot see this property. The proxy also cannot verify a workload identity
+inside a TLS tunnel. The credential check sees a single directory. Other
+copies require separate checks. The agent's uid is configuration, not a kernel fact: a TCP
 connection on loopback carries no peer credentials. Plain `http://` requests
 with `Transfer-Encoding` are refused rather than relayed, and the destination's
 response is relayed unparsed. The CNI matrix for production clusters, the

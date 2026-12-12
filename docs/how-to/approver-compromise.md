@@ -13,38 +13,33 @@ be in someone else's hands.
 
 ## Steps
 
-1. Revoke the approver in the Registry. The approver entry carries a
-   `revoked` flag, and the Registry envelope is re-signed by the two Registry
-   signers; a desk that loads the new envelope refuses assertions from the
-   approver's credentials and excludes them from every rota.
+1. Suspend affected approvals and redemption. Through the trusted
+   Registry publisher, revoke the approver, obtain the required signatures
+   on a higher version and install it at the configured path on each desk.
+2. Reload the Registry on **each** local desk, including standalone desk
+   services. An origin using a remote desk cannot reload that desk.
+   For a single pod where the verifier runs as PID 1, use the following
+   example with the correct namespace and container.
 
    ```bash
-   tatarus-registry-sign --input "$REGISTRY_DIR/registry.json" --revoke-approver "$PERSON" \
-     --signer-key "$SIGNER_A" --cosigner-key "$SIGNER_B" --output "$REGISTRY_DIR/registry.v$NEXT.dsse"
+   kubectl -n tatarus-approval exec "$DESK_POD" -- kill -HUP 1
+   kubectl -n tatarus-approval logs "$DESK_POD" --since=1m
    ```
 
-2. Reload the Registry on every Verifier desk. The desk reloads on `SIGHUP`
-   and refuses to downgrade the version; the `--versions` guard records the
-   version it accepted.
+   Confirm a new `registry reloaded` event and verify the revoked identity
+   is rejected on each desk. A failed reload leaves the previous Registry
+   active. Keep any unverified desk out of service.
 
-   ```bash
-   kubectl -n tatarus-approval exec deploy/tatarus-approval-verifier -- kill -HUP 1
-   kubectl -n tatarus-approval logs deploy/tatarus-approval-verifier --since=1m | grep -i registry
-   ```
-
-3. Void the approver's pending tickets. Every ticket that holds a rule the
-   approver could satisfy, and that no one else has yet approved, is voided
-   with the reason `approver_revoked`; the requesting user is told to request
-   again, and the ticket is reissued to the remaining on-duty approvers.
-4. Review the approver's approvals of the last 30 days. Each approval is a
-   receipt that names the ticket, the rule and the sign count. A sign count
-   that moved backwards or jumped is the clone signal; any such approval is
-   reported to the affected tenant.
-
-   ```bash
-   tatarusctl receipt-verify --spool "$RECEIPT_SPOOL" --node "$NODE" --key "$AUDIT_PUBKEY" \
-     --expected-head "$RETAINED_HEAD" && grep -F "\"approver\":\"$PERSON\"" "$RECEIPT_SPOOL"/*.jsonl > "$INCIDENT_DIR/recent-approvals.jsonl"
-   ```
+3. Identify affected tickets at the authoritative approval store. Cancel
+   pending tickets and block redemption of previously approved tickets
+   until revalidated. A desk Registry refresh alone cannot revoke an
+   issued approval. If cancellation is unavailable, keep redemption
+   suspended until all affected tickets expire.
+4. Review the last 30 days of authenticated approval records. Check the
+   ticket, credential, rule and authenticator counter evidence where
+   available. Escalate missing evidence and report suspect approvals to
+   the affected tenants. The local decision spool has no approver or sign
+   count fields. `receipt-verify` checks its chain and final head only.
 
 5. Re-enrol the approver with a new authenticator through the enrolment
    ceremony when the report is a loss, or after the investigation when it is a
@@ -52,8 +47,7 @@ be in someone else's hands.
 
 ## Exit check
 
-- An assertion signed by any of the approver's old credentials is refused by
-  every desk with `approver_not_eligible`.
+- Every desk refuses assertions from the approver's old credentials.
 - No pending ticket lists the approver among its eligible approvers.
 - The review of recent approvals is recorded in the incident.
 - Time from the report to the last voided ticket is recorded; the target is
@@ -67,8 +61,7 @@ credential and must be refused.
 
 ## Not yet automated
 
-`tatarus-registry-sign` stands for the Registry's two-signer envelope tool,
-which exists as the `tatarus_registry::sign` library and not as a command.
-The desk voids tickets individually today; the bulk void by approver in step
-3 is tracked against `OPS-069`. The enrolment ceremony of step 5 is not
-built. Steps 2 and 4 run today.
+The local desk supports `SIGHUP` reload and checks the current Registry
+on assertions. Its HTTP API provides no operator void route. The Registry
+publisher, cancellation and redemption controls, durable approval history
+and re-enrolment ceremony require deployment integrations (`OPS-069`).

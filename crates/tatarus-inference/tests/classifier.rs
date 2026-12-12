@@ -299,6 +299,11 @@ async fn malformed_answers_and_server_errors_are_unavailable() {
     let pki = Pki::new();
     let pin = remote_pin();
     let answers: Vec<Reply> = vec![
+        Reply::json(&serde_json::json!({"pin": pin,"verdicts": [[0,"clean",10]]})),
+        Reply::json(&serde_json::json!({"pin": pin,"verdicts": [
+            {"index":0,"verdict":{"clean":null},"score_bps":10}
+        ]})),
+        Reply::json(&serde_json::json!([pin,[{"index":0,"verdict":"clean","score_bps":10}]])),
         Reply::raw("<html>"),
         Reply::json(&serde_json::json!({"pin": pin, "verdicts": []})),
         Reply::json(&serde_json::json!({"pin": pin, "verdicts": [
@@ -325,6 +330,9 @@ async fn malformed_answers_and_server_errors_are_unavailable() {
     let client = client(&pki, &fake);
 
     for expected in [
+        ClassifierFailure::Malformed,
+        ClassifierFailure::Malformed,
+        ClassifierFailure::Malformed,
         ClassifierFailure::Malformed,
         ClassifierFailure::Malformed,
         ClassifierFailure::Malformed,
@@ -429,4 +437,35 @@ async fn a_server_that_is_not_the_pinned_identity_is_unavailable_and_gets_nothin
     );
     assert_eq!(fake.requests(), 0);
     fake.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_block_still_applies_when_the_next_window_cannot_be_classified() {
+    let pki = Pki::new();
+    let fake = Fake::spawn(&pki, classifier(remote_pin(), "malicious_block", 9_900)).await;
+    let client = client(&pki, &fake)
+        .with_window_config(tatarus_inspection::WindowConfig::new(8, 0, 8).unwrap());
+    let first = client
+        .screen(&input("schedule", DataZone::Zone2))
+        .await
+        .unwrap();
+    assert_eq!(first.action, InspectionAction::Block);
+    let repeated = client
+        .screen(&input("invoicedschedule", DataZone::Zone2))
+        .await
+        .unwrap();
+    fake.stop().await;
+    let mixed = client
+        .screen(&input("schedulecomplete", DataZone::Zone2))
+        .await
+        .unwrap();
+    assert!(mixed.remote_unavailable());
+    assert_eq!(mixed.action, InspectionAction::Block);
+    assert_eq!(mixed.max_score_bps, 9_900);
+    assert!(
+        repeated
+            .findings
+            .iter()
+            .any(|f| f.detector_id == "remote:piguard-v2" && f.span == Some((8, 16)))
+    );
 }

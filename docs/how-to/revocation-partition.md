@@ -13,8 +13,10 @@ partition mode, recorded by two administrators.
 
 ## Steps
 
-1. Confirm the staleness is real and local. The watch reports the freshness
-   heartbeat age and whether the push feed, the pull feed or both are stale.
+1. Check the gateway's feed telemetry and compare it with a synthetic
+   watch on the same authority. The watch streams changes in combined
+   status (`clear`, `revoked` or `unavailable`) and the head. Obtain
+   heartbeat age and per-feed health from separate instrumentation.
 
    ```bash
    tatarusctl watch --network-config "$WATCH_CONFIG" --cluster "$CLUSTER" \
@@ -34,7 +36,8 @@ partition mode, recorded by two administrators.
 
    - **Fail over** when the cluster's revocation service cannot be repaired
      but another region's can serve it. Point the cluster's pull feed at the
-     surviving region and watch until the heartbeat is fresh.
+     surviving region only if it serves the same verified history and pins.
+     Confirm a fresh heartbeat and matching checkpoint.
    - **Partition mode** when the cluster is healthy, the global tier is
      unreachable, and the business cost of refusing high-impact work exceeds
      the stated exposure (`REV-086`). It needs two administrators, whose
@@ -76,7 +79,6 @@ administrators on the reference deployment.
 
 Declaring, renewing and ending partition mode is a `tatarus-revocation-global`
 operation that needs two signatures. The library carries the two-administrator
-record; the operator command that collects the two signatures and publishes
-the declaration is not built, so a drill performs the declaration through
-the global tier's administrative API from a trusted operator pod and records
-that it did so.
+record; this repository has no command to collect and publish a
+declaration. Use only a qualified administrative integration that verifies
+both signatures. Without it, keep restrictions in force.

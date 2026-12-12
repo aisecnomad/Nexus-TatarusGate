@@ -84,6 +84,9 @@ impl DeskApi {
             .filter(|segment| !segment.is_empty())
             .collect();
         let caller = peer.spiffe_id();
+        if self.intake_callers.contains(caller) && self.ceremony_callers.contains(caller) {
+            return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+        }
         match (parts.method.clone(), segments.as_slice()) {
             (Method::POST, ["v1", "tickets"]) => {
                 if !self.intake_callers.contains(caller) {
@@ -154,22 +157,21 @@ impl DeskApi {
     }
 
     async fn intake(&self, intake: TicketIntake) -> Response<Full<Bytes>> {
-        let (mut receipt, notices) = match self.desk.intake(intake) {
-            Ok(result) => result,
+        let pending = match self.desk.prepare(intake) {
+            Ok(pending) => pending,
             Err(refusal) => {
                 tracing::info!(code = refusal.code(), %refusal, "ticket not taken in");
                 return error(refusal.status(), refusal.code());
             }
         };
-        if let Err(failure) = self.notifier.notify(&notices).await {
-            // A ticket nobody was told about must not wait for a signature.
-            let ticket = TicketId::parse(&receipt.ticket_id).ok();
-            if let Some(ticket) = ticket {
-                drop(self.desk.take(&ticket));
-            }
-            tracing::warn!(%failure, "notice not delivered; the ticket was dropped");
+        if let Err(failure) = self.notifier.notify(&pending.notices).await {
+            tracing::warn!(%failure, "notice not delivered, ticket discarded");
             return error(StatusCode::SERVICE_UNAVAILABLE, "notice_failed");
         }
+        let (mut receipt, _) = match pending.publish() {
+            Ok(result) => result,
+            Err(refusal) => return error(refusal.status(), refusal.code()),
+        };
         receipt.notified = true;
         json(StatusCode::CREATED, &receipt)
     }

@@ -319,3 +319,104 @@ async fn a_remote_desk_that_is_not_the_pinned_identity_or_is_down_is_unavailable
         Err(DeskError::Unavailable)
     ));
 }
+
+struct WaitingNotifier(tokio::sync::Notify);
+
+impl Notifier for WaitingNotifier {
+    fn notify(&self, _: &[Notice]) -> BoxFuture<'_, Result<(), NotifyError>> {
+        self.0.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_delivered_notice_can_publish_a_ticket() {
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let served = serve_desk(&world, &transport).await;
+    // Obtain a real, TLS-verified caller for the API. Poll the handler directly
+    // so cancellation between reservation and delivery is deterministic.
+    let response = Client::new(transport.source("engine"))
+        .send(
+            &served.destination,
+            Request::get("/").body(Full::new(Bytes::new())).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let peer = tatarus_net::server_identity(&response).unwrap();
+    let make_api = |notifier: Arc<dyn Notifier>| {
+        DeskApi::new(
+            served.desk.clone(),
+            notifier,
+            BTreeSet::from([peer.spiffe_id().clone()]),
+            BTreeSet::new(),
+        )
+    };
+    let intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let request = || post_json("/v1/tickets", &intake);
+    let ticket = TicketId::parse(TICKET_ID).unwrap();
+    let waiting = Arc::new(WaitingNotifier(tokio::sync::Notify::new()));
+    let api = make_api(waiting.clone());
+    let mut pending = Box::pin(api.handle(request(), peer));
+    tokio::select! {
+        _ = waiting.0.notified() => {},
+        _ = &mut pending => panic!("ticket published before delivery"),
+    }
+    assert!(served.desk.status(&ticket).is_none());
+    assert!(matches!(
+        served.desk.page(&ticket).await,
+        Err(DeskError::UnknownTicket)
+    ));
+    assert!(matches!(
+        served
+            .desk
+            .challenge(&ticket, &RuleId::parse(RULE).unwrap())
+            .await,
+        Err(DeskError::UnknownTicket)
+    ));
+    assert!(served.desk.take(&ticket).is_none());
+    let retry = make_api(served.notifier.clone());
+    assert_eq!(
+        retry.handle(request(), peer).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(served.notifier.notices.lock().unwrap().is_empty());
+    drop(pending);
+    assert_eq!(served.desk.held(), 0);
+    let no_channel = make_api(Arc::new(tatarus_approval_verifier::RedactedLogNotifier));
+    assert_eq!(
+        no_channel.handle(request(), peer).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(served.desk.status(&ticket).is_none());
+
+    let overlap = DeskApi::new(
+        served.desk.clone(),
+        served.notifier.clone(),
+        BTreeSet::from([peer.spiffe_id().clone()]),
+        BTreeSet::from([peer.spiffe_id().clone()]),
+    );
+    assert_eq!(
+        overlap.handle(request(), peer).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(served.notifier.notices.lock().unwrap().is_empty());
+    assert_eq!(
+        retry.handle(request(), peer).await.status(),
+        StatusCode::CREATED
+    );
+    assert!(served.desk.page(&ticket).await.is_ok());
+    drop(response);
+    served.stop.send(()).ok();
+    served.task.await.unwrap();
+}

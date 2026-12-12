@@ -16,7 +16,8 @@
 //! - a tree not seen for the idle duration (default [`DEFAULT_TREE_IDLE`], the
 //!   longest a delegation tree may live) is evicted on the next access.
 //!
-//! Eviction only forgets a tree that is over or silent. The 200-call tree cap
+//! Eviction can also forget recent history under load. The Engine restores
+//! the count of open operations before enforcing concurrency. The 200-call tree cap
 //! is also enforced durably by the [`crate::BudgetLedger`], so an evicted tree
 //! cannot buy a fresh step budget by going quiet.
 
@@ -159,6 +160,17 @@ impl BehaviourMonitor {
     /// even when the verdict is a deny: a retry storm cannot reset the detector.
     #[must_use]
     pub fn check(&mut self, tree: &Txn, record: &CallRecord, clock: &dyn Clock) -> Verdict {
+        self.check_with_open_calls(tree, record, clock, 0)
+    }
+
+    /// Keep the Engine's open operations independent of history eviction.
+    pub(crate) fn check_with_open_calls(
+        &mut self,
+        tree: &Txn,
+        record: &CallRecord,
+        clock: &dyn Clock,
+        open: u32,
+    ) -> Verdict {
         let now = clock.now();
         self.evict_idle(now);
         if !self.trees.contains_key(tree) {
@@ -183,6 +195,7 @@ impl BehaviourMonitor {
         }
         entry.last_seen = now;
         self.recency.insert(seq, tree.clone());
+        entry.counters.in_flight = entry.counters.in_flight.max(open);
         check(&self.profile, &mut entry.counters, record, clock)
     }
 

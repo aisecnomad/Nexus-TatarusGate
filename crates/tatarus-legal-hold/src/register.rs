@@ -74,14 +74,13 @@ impl LegalHoldRegister {
     /// Places a hold and returns its identifier and the receipt of placing it.
     ///
     /// The receipt is built before the register changes, so an error leaves
-    /// the register as it was. The caller appends the receipt to its ledger;
-    /// a hold whose receipt was never written should be treated as never
-    /// placed.
+    /// the register as it was. A successful call mutates this instance
+    /// immediately. Use a private candidate until external commit succeeds.
     ///
     /// # Errors
     /// [`LegalHoldError::NotAuthorised`] when the port refuses the actor, and
     /// [`LegalHoldError::Full`] when the register is at capacity. The
-    /// specification's own bounds were checked when it was built.
+    /// time must be positive and exactly representable in RFC 3339.
     pub fn place(
         &mut self,
         spec: HoldSpec,
@@ -93,7 +92,7 @@ impl LegalHoldRegister {
                 action: HoldAction::Place,
             });
         };
-        if now <= UnixMillis::EPOCH || !self.authority.may_place(&self.tenant, person, &spec, now) {
+        if !self.authority.may_place(&self.tenant, person, &spec, now) {
             return Err(LegalHoldError::NotAuthorised {
                 action: HoldAction::Place,
             });
@@ -141,8 +140,12 @@ impl LegalHoldRegister {
         let Actor::Person(person) = actor else {
             return Err(DENY_LIFT);
         };
-        if now < hold.placed_at() || !self.authority.may_lift(&self.tenant, person, hold, now) {
+        if !self.authority.may_lift(&self.tenant, person, hold, now) {
             return Err(DENY_LIFT);
+        }
+        crate::receipt::validate_time(now)?;
+        if now < hold.placed_at() {
+            return Err(LegalHoldError::InvalidTime);
         }
         Ok(())
     }
@@ -193,7 +196,9 @@ impl LegalHoldRegister {
     ///
     /// # Errors
     /// [`LegalHoldError::Unknown`] when no such hold exists,
-    /// [`LegalHoldError::AlreadyLifted`] when it was lifted before, and
+    /// [`LegalHoldError::AlreadyLifted`] when it was lifted before,
+    /// [`LegalHoldError::InvalidTime`] for a time before placement or
+    /// outside the supported receipt range, and
     /// [`LegalHoldError::NotAuthorised`] when the port refuses the actor.
     pub fn lift(
         &mut self,

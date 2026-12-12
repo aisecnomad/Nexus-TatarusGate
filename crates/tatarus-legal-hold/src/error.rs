@@ -26,6 +26,9 @@ impl fmt::Display for HoldAction {
 /// when one of these is returned.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LegalHoldError {
+    /// The action predates placement or its exact time cannot be receipted.
+    #[error("invalid legal-hold action time")]
+    InvalidTime,
     /// No hold with this identifier exists in the register.
     #[error("no legal hold {0} exists")]
     Unknown(HoldId),
@@ -42,11 +45,11 @@ pub enum LegalHoldError {
         capacity: usize,
     },
     /// A hold names more subjects and trees than the bound allows.
-    #[error("a legal hold names at most {max} targets; {given} were given")]
+    #[error("a legal hold names at most {max} targets, received at least {given}")]
     TooManyTargets {
         /// The most targets a hold may name.
         max: usize,
-        /// How many were given, after duplicates were removed.
+        /// Distinct targets seen before stopping at the first excess target.
         given: usize,
     },
     /// A hold names nothing. A hold with no target would suspend nothing and

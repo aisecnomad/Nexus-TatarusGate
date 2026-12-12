@@ -7,30 +7,20 @@
 | Target | Triage within one working day |
 | What stops while it runs | Only the tool whose pin no longer matches. It is hidden from tool listings and calls to it are denied. Other tools of the same server keep working (`OPS-072`) |
 
-The containment is automatic and happens before this runbook starts: the
-Registry's drift check marks the served tool `not exact`, the gateway hides
-it and denies calls to it. This runbook is the triage that follows.
+First confirm that both listing and dispatch pass through the deployed pin
+gate. If coverage is uncertain, suspend the affected route until containment
+is verified.
 
 ## Steps
 
-1. Read the verdict. The gateway's pin gate
-   (`tatarus_dataplane_diff::pin_gate`, over
-   `tatarus_registry::Registry::check_tools_list_at`) records a verdict per
-   served tool with the served digest and the pinned digest, hides a tool
-   that is not exact from `tools/list` and refuses `tools/call` for it; take
-   the `not exact` or `invalid` verdict for the tool from its log.
-
-   ```bash
-   kubectl -n tatarus-gateway logs deploy/tatarus-extproc-server --since=1h | grep -i drift | grep -F "$TOOL"
-   ```
-
-2. Compare. Fetch the served definition from the backend as the gateway did,
-   compute the canonical preimage and compare it with the pinned one. The
-   difference is the drift.
-
-   ```bash
-   cargo run -q -p tatarus-registry --example pin-preimage -- --served "$INCIDENT_DIR/served.json" --pinned "$REGISTRY_DIR/pins/$TOOL.json"
-   ```
+1. Inspect the gateway's recorded finding and pinned Registry version.
+   `tatarus-dataplane-diff` provides `mediate_tools_list` and
+   `mediate_tool_call`. Verify a drifted fixture is hidden and denied
+   through the actual integration before relying on that behaviour.
+2. Compare the served and pinned definitions using
+   `tatarus_registry::pin::canonical_preimage`. For instruction changes,
+   compare `pin_instructions` against the reviewed pin. Keep both
+   observations with the incident.
 
 3. Triage with the tool's owner.
    - A change the owner made and can account for: the owner submits the new
@@ -56,17 +46,12 @@ it and denies calls to it. This runbook is the triage that follows.
 
 ## Drill
 
-Not scheduled separately. The control canary's probe set includes a drifted
-fixture tool each hour, which must be hidden and denied; see
-`control-canary.md`.
+On each qualified integration, test a drifted fixture and require both
+listing and dispatch checks. The [hourly control canary](control-canary.md)
+tests a separate sequence of calls. It does not establish drift coverage.
 
 ## Not yet automated
 
-The pin gate hides and denies a drifted tool in the data-plane path that
-`tatarus-dataplane-diff` mediates (`RMP-063`); whether a given deployment's
-Envoy integration routes `tools/list` and `tools/call` through that gate is
-part of the gateway qualification, not of this runbook. The `pin-preimage`
-example does not exist;
-`tatarus_registry::pin::canonical_preimage` is the library function it
-would call. Re-pinning is the two-signer Registry envelope tool described in
-`approver-compromise.md`, also not yet a command. Step 3's kill runs today.
+The deployment must integrate the pin gate on both paths and provide
+the Registry publisher and comparison tooling. The CLI can commit a local
+backend revocation. Verify propagation and enforcement before closing.

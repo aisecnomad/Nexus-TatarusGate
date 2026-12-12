@@ -356,7 +356,13 @@ impl ClassifierClient {
                         input.zone,
                         window.slice,
                     );
-                    let verdict = cache.get(self.clock.as_ref(), &key);
+                    let mut verdict = cache.get(self.clock.as_ref(), &key);
+                    if let Some(hit) = &mut verdict {
+                        // The cache key identifies content, not its current position.
+                        for finding in &mut hit.findings {
+                            finding.span = Some((window.byte_start, window.byte_end));
+                        }
+                    }
                     Slot {
                         index: window.index,
                         span: (window.byte_start, window.byte_end),
@@ -398,6 +404,10 @@ impl ClassifierClient {
                     }
                 }
                 Err(failure) => {
+                    // A missing verdict for another window cannot lift a known block.
+                    for verdict in slots.iter().filter_map(|slot| slot.verdict.as_ref()) {
+                        outcome.absorb(verdict);
+                    }
                     return Ok(self.unavailable(outcome, failure, windows_total));
                 }
             }
@@ -490,7 +500,20 @@ impl ClassifierClient {
             max_depth: 8,
             max_nodes: 16_384,
         };
-        let envelope = tatarus_canon::parse_as::<ClassifyEnvelope>(&bytes, &limits)
+        let wire =
+            tatarus_canon::parse(&bytes, &limits).map_err(|_| ClassifierFailure::Malformed)?;
+        if wire.get("pin").and_then(|v| v.as_object()).is_none()
+            || !wire
+                .get("verdicts")
+                .and_then(|v| v.as_array())
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .all(|row| row.get("verdict").and_then(|v| v.as_str()).is_some())
+                })
+        {
+            return Err(ClassifierFailure::Malformed);
+        }
+        let envelope = tatarus_canon::from_value::<ClassifyEnvelope>(&wire)
             .map_err(|_| ClassifierFailure::Malformed)?;
         if envelope.pin != remote.endpoint.pin {
             return Err(ClassifierFailure::PinMismatch);

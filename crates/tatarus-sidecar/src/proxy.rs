@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -133,6 +133,7 @@ enum ConnectFailure {
 struct Progress {
     request: Option<EgressRequest>,
     responded: Option<u16>,
+    relaying_response: bool,
     bytes_up: u64,
     bytes_down: u64,
 }
@@ -192,6 +193,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
     {
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut shutdown = pin!(shutdown);
+        let (interrupt, _) = watch::channel(());
         loop {
             tokio::select! {
                 biased;
@@ -204,14 +206,8 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
                             continue;
                         }
                         let proxy = Arc::clone(&self);
-                        match Arc::clone(&self.connections).try_acquire_owned() {
-                            Ok(permit) => {
-                                tasks.spawn(proxy.connection(stream, permit));
-                            }
-                            Err(_full) => {
-                                tasks.spawn(proxy.overloaded(stream));
-                            }
-                        }
+                        let permit = Arc::clone(&self.connections).try_acquire_owned().ok();
+                        tasks.spawn(proxy.connection(stream, permit, interrupt.subscribe()));
                     }
                     Err(error) => {
                         tracing::warn!(%error, "accepting a connection failed");
@@ -226,7 +222,9 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
             Ok(()) => ShutdownReport::default(),
             Err(_elapsed) => {
                 let connections_cut_off = tasks.len();
-                tasks.abort_all();
+                // Cancel the I/O, then wait for each recorder before returning.
+                interrupt.send_replace(());
+                while tasks.join_next().await.is_some() {}
                 ShutdownReport {
                     connections_cut_off,
                 }
@@ -234,50 +232,24 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         }
     }
 
-    /// Answers `503` to a connection the cap refuses, reading nothing.
-    async fn overloaded(self: Arc<Self>, mut stream: TcpStream) {
-        let written = timeout(REFUSAL_WRITE_TIMEOUT, write_response(&mut stream, 503)).await;
-        let status = match written {
-            Ok(Ok(())) => Some(503),
-            Ok(Err(_)) | Err(_) => None,
-        };
-        self.recorder.record(DecisionRecord {
-            request: None,
-            outcome: Outcome::Overloaded,
-            status,
-            bytes_up: 0,
-            bytes_down: 0,
-        });
-    }
-
-    /// Serves one admitted connection within its lifetime and records it.
-    async fn connection(self: Arc<Self>, mut stream: TcpStream, permit: OwnedSemaphorePermit) {
-        let _permit = permit;
+    /// Keep recording outside the cancellable work, including at shutdown.
+    async fn connection(
+        self: Arc<Self>,
+        mut stream: TcpStream,
+        permit: Option<OwnedSemaphorePermit>,
+        mut interrupt: watch::Receiver<()>,
+    ) {
         let mut progress = Progress {
             request: None,
             responded: None,
+            relaying_response: false,
             bytes_up: 0,
             bytes_down: 0,
         };
-        let outcome = match timeout(
-            self.limits.connection_lifetime,
-            self.run(&mut stream, &mut progress),
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_elapsed) => {
-                if progress.responded.is_none() {
-                    let status = if progress.request.is_none() { 408 } else { 504 };
-                    if timeout(REFUSAL_WRITE_TIMEOUT, write_response(&mut stream, status))
-                        .await
-                        .is_ok_and(|written| written.is_ok())
-                    {
-                        progress.responded = Some(status);
-                    }
-                }
-                Outcome::TimedOut
-            }
+        let outcome = tokio::select! {
+            biased;
+            _ = interrupt.changed() => Outcome::Interrupted,
+            outcome = self.handle(&mut stream, &mut progress, permit) => outcome,
         };
         let _shutdown = stream.shutdown().await;
         self.recorder.record(DecisionRecord {
@@ -287,6 +259,39 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
             bytes_up: progress.bytes_up,
             bytes_down: progress.bytes_down,
         });
+    }
+
+    async fn handle(
+        &self,
+        stream: &mut TcpStream,
+        progress: &mut Progress,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Outcome {
+        let Some(_permit) = permit else {
+            // Read nothing when the connection cap is reached.
+            if timeout(REFUSAL_WRITE_TIMEOUT, write_response(stream, 503))
+                .await
+                .is_ok_and(|written| written.is_ok())
+            {
+                progress.responded = Some(503);
+            }
+            return Outcome::Overloaded;
+        };
+        match timeout(self.limits.connection_lifetime, self.run(stream, progress)).await {
+            Ok(outcome) => outcome,
+            Err(_elapsed) => {
+                if progress.responded.is_none() && !progress.relaying_response {
+                    let status = if progress.request.is_none() { 408 } else { 504 };
+                    if timeout(REFUSAL_WRITE_TIMEOUT, write_response(stream, status))
+                        .await
+                        .is_ok_and(|written| written.is_ok())
+                    {
+                        progress.responded = Some(status);
+                    }
+                }
+                Outcome::TimedOut
+            }
+        }
     }
 
     /// The decision path. Writes the response to the agent itself and
@@ -549,6 +554,9 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
                 Ok(Err(_)) => return Outcome::Allowed,
                 Err(_elapsed) => return Outcome::TimedOut,
             };
+            // After the first write starts, a timeout may only close the
+            // stream. A generated 504 would become part of the response body.
+            progress.relaying_response = true;
             if client
                 .write_all(buffer.get(..read).unwrap_or(&[]))
                 .await

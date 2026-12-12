@@ -5,12 +5,12 @@
 | Trigger | Loss of the primary PostgreSQL instance (`OPS-062`) |
 | Owner | Automatic first; the platform on-call owns what follows |
 | Target | 60 seconds to a serving primary (`DEP-042`) |
-| What stops while it runs | New trees are not started, approvals are not recorded and Registry changes are not applied; each waits for the new primary (`DEP-168`). Live trees keep running from a replica and count as tainted until their records are confirmed (`DEP-166`, `DEP-167`). Kills are still accepted and fanned out (`DEP-169`) |
+| What stops while it runs | New trees are not started, approvals are not recorded and Registry changes are not applied; each waits for the new primary (`DEP-168`). Keep live trees restricted unless the deployment can enforce taint until their records are confirmed (`DEP-166`, `DEP-167`). Verify revocation delivery independently (`DEP-169`) |
 
-The failover loses no acknowledged write, and the old primary is fenced
-before the new one accepts its first write (`DEP-042`, `DEP-043`). The
-on-call does not start the failover; the on-call confirms it finished
-correctly and handles what the automation cannot.
+Require evidence that the old primary was fenced before the first new
+write and that no acknowledged write was lost (`DEP-042`, `DEP-043`).
+These are checks on the database deployment. A leader listing alone
+cannot establish either guarantee.
 
 ## Steps
 
@@ -18,19 +18,16 @@ correctly and handles what the automation cannot.
    replicas following the new primary.
 
    ```bash
-   kubectl -n tatarus-data exec sts/tatarus-postgres-0 -- patronictl list
+   kubectl -n tatarus-data exec "$HEALTHY_POSTGRES_POD" -- patronictl list
    ```
 
    Exactly one row is `Leader`, its state is `running`, and the old leader is
    `stopped` or absent. If two rows claim leadership, stop: page the database
    owner and do not proceed, because the fence failed.
 
-2. Confirm the Token Service reconnected and resumed writes. The first
-   successful mint after the failover ends the pause on new trees.
-
-   ```bash
-   kubectl -n tatarus-trust logs deploy/tatarus-tokend --since=3m | grep -E 'postgres (reconnected|primary)'
-   ```
+2. Verify reconnection through the database writer and a controlled,
+   acknowledged transaction on the replacement primary. Keep affected
+   write paths paused until verified.
 
 3. Clear the taint on live trees by confirming their records against the taint
    watermark in each tree's txn record (`DEP-051`, `DEP-167`). The
@@ -64,6 +61,6 @@ The fenced failover is the managed database's own behaviour, and the
 `patronictl` command is the reference deployment's. The Token Service does
 not yet mark live trees tainted on a database failover nor run the
 confirmation pass of step 3; both are tracked against `DEP-167` and
-`DEP-051`, and the log lines quoted in steps 2 and 3 name the events those
-changes must emit. Until they exist, a drill records the failover time and
-the completeness check of step 4 only.
+`DEP-051`. Without an independently verified taint and reconciliation
+integration, keep affected live trees restricted. Record any unverified
+step as an outstanding drill gap.

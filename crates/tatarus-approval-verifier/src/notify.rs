@@ -48,7 +48,9 @@ pub trait Notifier: Send + Sync {
 }
 
 /// Delivers notices to a service over mutual TLS: one `POST` with a JSON
-/// array of `{"recipient", "notice"}` documents.
+/// array of `{"recipient", "notice"}` documents. The pinned service must
+/// confirm delivery of the entire batch with 200 or 204. Queued requests
+/// and partial successes do not confirm delivery.
 pub struct WebhookNotifier {
     client: Client,
     destination: Destination,
@@ -108,7 +110,7 @@ impl Notifier for WebhookNotifier {
                 .send(&self.destination, request, self.timeout)
                 .await
                 .map_err(|error| NotifyError::Transport(error.to_string()))?;
-            if response.status().is_success() {
+            if matches!(response.status(), StatusCode::OK | StatusCode::NO_CONTENT) {
                 Ok(())
             } else {
                 Err(NotifyError::Refused(response.status()))
@@ -119,9 +121,8 @@ impl Notifier for WebhookNotifier {
 
 /// Writes each notice to the log with the code redacted.
 ///
-/// For development only. Nobody receives the code, so in entry mode no
-/// approval can complete, which is the safe direction; in compare mode the
-/// approver has nothing to compare the page with, and the log says so.
+/// For development only. Logging cannot confirm independent delivery,
+/// so this notifier always refuses publication in both code modes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RedactedLogNotifier;
 
@@ -137,6 +138,10 @@ impl Notifier for RedactedLogNotifier {
                 "approval notice not delivered: no notice channel is configured; the code is withheld from this log"
             );
         }
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            Err(NotifyError::Transport(
+                "no notice channel configured".to_owned(),
+            ))
+        })
     }
 }

@@ -248,11 +248,35 @@ async fn state_changing_requests_need_the_pages_own_origin() {
         serde_json::from_str(&own.body).unwrap();
     assert_eq!(challenge.rp_id, RP_ID);
     assert_eq!(challenge.rule, RULE);
+    for headers in [
+        vec![("Sec-Fetch-Site", "same-origin")],
+        vec![
+            ("Origin", common::ORIGIN),
+            ("Origin", "https://broker.eval.example"),
+        ],
+        vec![("Origin", common::ORIGIN), ("Origin", common::ORIGIN)],
+        vec![("Origin", common::ORIGIN), ("Sec-Fetch-Site", "cross-site")],
+    ] {
+        let refused = request(&origin, "POST", &path, &headers, &body).await;
+        assert_eq!(refused.status, 403);
+        let refused = request(
+            &origin,
+            "POST",
+            &format!("/t/{TICKET_ID}/assertions"),
+            &headers,
+            "{}",
+        )
+        .await;
+        assert_eq!(refused.status, 403);
+    }
     let same_origin = request(
         &origin,
         "POST",
         &path,
-        &[("Sec-Fetch-Site", "same-origin")],
+        &[
+            ("Origin", common::ORIGIN),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
         &body,
     )
     .await;

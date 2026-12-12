@@ -60,6 +60,15 @@ pub struct HoldReceipt {
     digest: Sha256Digest,
 }
 
+pub(crate) fn validate_time(at: UnixMillis) -> Result<(), LegalHoldError> {
+    // UnixMillis::to_rfc3339 clamps times beyond the end of year 9999.
+    // Every timestamp covered by a receipt must be exactly representable.
+    if !(1..=253_402_300_799_999).contains(&at.as_millis()) {
+        return Err(LegalHoldError::InvalidTime);
+    }
+    Ok(())
+}
+
 impl HoldReceipt {
     pub(crate) fn new(
         tenant: &Namespace,
@@ -75,6 +84,10 @@ impl HoldReceipt {
         } else {
             HoldReceiptKind::Placed
         };
+        validate_time(at)?;
+        if let Some(first) = endorsement {
+            validate_time(first.at)?;
+        }
         let body = Body {
             tenant,
             endorsed_by: endorsement.map(|e| &e.by),

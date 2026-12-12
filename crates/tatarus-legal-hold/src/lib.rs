@@ -22,14 +22,13 @@
 //!   an active hold names its subject or tree. Lifting a hold deletes nothing;
 //!   the next sweep deletes what the hold had protected.
 //! - [`LegalHoldRegister::is_held`] and [`LegalHoldRegister::is_tree_held`]
-//!   answer the memory guard's erasure path and any other code that must
-//!   stop before destroying a held subject's records.
+//!   report which subjects and trees this register protects.
 //! - [`HoldAuthority`] is the port through which the embedding service
 //!   decides who may place or lift a hold.
 //!
 //! The crate is a pure library: no I/O, no network, no clock of its own. Every
 //! operation is given `now`, every receipt is a deterministic function of its
-//! inputs, and nothing here allocates beyond the register's bounds
+//! inputs, and each register enforces its configured bounds
 //! ([`DEFAULT_CAPACITY`] holds, [`MAX_TARGETS_PER_HOLD`] targets each,
 //! [`MAX_REASON_BYTES`] of reason).
 //!
@@ -42,37 +41,20 @@
 //! sorted targets, the actor, the time as RFC 3339 text and the reason. Two
 //! registers given the same placements produce byte-identical receipts.
 //!
-//! The audit ledger's chained receipt body (`tatarus_audit_ledger::ReceiptBody`)
-//! describes a decision about a request, with a trace id, an enforcement mode
-//! and a keyed hash of call arguments that a hold has no counterpart for, so
-//! this crate does not convert into it. The embedding service appends a hold
-//! receipt the way it appends any administrative action: as an
-//! `AdminAction` receipt whose payload digest is [`HoldReceipt::digest`],
-//! with the canonical bytes kept beside it, or as a leaf of its own in the
-//! same chain. What matters for OBS-111 is that both bytes and digest are
-//! fixed before the register changes, so a hold without a durable receipt
-//! can be rolled back and never silently exists.
+//! The v2 receipt binds the tenant and, for lifts, the independent first
+//! reviewer and endorsement time. The receipts are unsigned. They cannot
+//! serve as signed hold orders, administrative
+//! decision receipts or proof of durable commitment. The embedding service
+//! must authenticate the tenant, actor and decision independently, stage
+//! changes privately and publish them only after a durable commit. There
+//! is no automatic rollback. After an ambiguous commit, suspend deletion
+//! and reconcile the authoritative records before rebuilding this index.
 //!
-//! # The memory guard
-//!
-//! The memory guard's tombstone already has a held state
-//! (`Tombstone::hold` and `Tombstone::release_hold` in
-//! `tatarus-memory-guard`). The erasure orchestrator consults
-//! [`LegalHoldRegister::is_held`] with the subject before it sends any
-//! provider delete: `true` means the tombstone is put in the held state and no
-//! delete is sent; when a later check answers `false`, the hold is released
-//! and the erasure runs. This crate does not depend on the memory guard and
-//! the memory guard does not depend on this crate; the orchestrator joins the
-//! two.
-//!
-//! # Backups (OBS-112)
-//!
-//! A backup is never a way around retention. This crate cannot see a backup,
-//! but the rule it supports is simple: the records inside a backup are
-//! [`RetainedRecord`]s like any other, and the same sweep, against the same
-//! register, decides them. A backup that contains a record the sweep would
-//! delete has expired with that record; a backup that contains a held
-//! record is kept, held, until the hold is lifted and the next sweep runs.
+//! The register does not update the audit archive, memory store or backups.
+//! Consult each store's current authority before deleting or releasing
+//! data. For backup reviews use the original event time and trusted current
+//! time. A hold protects an expired record in custody only. Never restore
+//! it to ordinary service or extend the lifetime of unrelated records.
 //!
 //! # Compliance review (OBS-Q16)
 //!

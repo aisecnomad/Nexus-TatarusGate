@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tatarus_net::PeerCredPolicy;
 use tatarus_sidecar::{
-    BoundaryProbe, BoundaryReport, MAX_SPEC_BYTES, Proxy, SidecarSpec, TracingRecorder,
+    BoundaryProbe, BoundaryReport, DecisionRecord, MAX_SPEC_BYTES, Proxy, Recorder, SidecarSpec,
     UdsAuthority, check_runtime, render_ruleset, ruleset_digest,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -119,6 +119,25 @@ fn check_boundary(config: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The service has no tracing subscriber. Emit one complete JSON line per
+/// decision. Keep free-form reasons and transport diagnostics off stdout.
+struct DecisionLog;
+
+impl Recorder for DecisionLog {
+    fn record(&self, record: DecisionRecord) {
+        let Ok(serde_json::Value::Object(mut fields)) = serde_json::to_value(record) else {
+            eprintln!("tatarus-sidecar: could not serialize the egress decision");
+            return;
+        };
+        fields.remove("reason");
+        fields.remove("detail");
+        let event = serde_json::Value::Object(fields);
+        if let Err(error) = writeln!(std::io::stdout().lock(), "{event}") {
+            eprintln!("tatarus-sidecar: could not record the egress decision: {error}");
+        }
+    }
+}
+
 async fn serve(config: &Path) -> Result<()> {
     let spec = load_spec(config)?;
     let report = boundary_report(&spec)?;
@@ -139,12 +158,12 @@ async fn serve(config: &Path) -> Result<()> {
     let proxy = Arc::new(Proxy::new(
         spec.rules().to_vec(),
         authority,
-        TracingRecorder,
+        DecisionLog,
         spec.agent_uid(),
         *spec.limits(),
     ));
     let port = spec.config().listen_port();
-    let listener = Proxy::<UdsAuthority, TracingRecorder>::bind_loopback(port)
+    let listener = Proxy::<UdsAuthority, DecisionLog>::bind_loopback(port)
         .await
         .with_context(|| format!("listen on 127.0.0.1:{port}"))?;
     eprintln!(

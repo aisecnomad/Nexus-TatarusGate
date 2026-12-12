@@ -34,7 +34,7 @@ use tatarus_core::{
     TaintFlags, TicketId, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{Secret, b64url_decode_strict, b64url_encode};
-use tatarus_registry::{ApproverEntry, CredentialId, Registry};
+use tatarus_registry::{CredentialId, Registry};
 
 use crate::desk::{BoxFuture, DeskError, TicketDesk};
 use crate::notify::Notice;
@@ -124,16 +124,55 @@ struct Held {
     ticket: Ticket,
     display: DisplayInput,
     exclusions: ExclusionContext,
-    /// The last sign count each credential presented, so a cloned
-    /// authenticator is caught (`verify_assertion` refuses a count that does
-    /// not advance).
-    sign_counts: BTreeMap<CredentialId, u32>,
+    recipients: BTreeMap<RuleId, BTreeSet<PersonId>>,
+    min_read_duration: Duration,
     refused_assertions: u8,
 }
 
 struct Inner {
     registry: Registry,
     tickets: BTreeMap<TicketId, Held>,
+    reserved: BTreeSet<TicketId>,
+    // A counter belongs to a credential across every ticket on this desk.
+    sign_counts: BTreeMap<CredentialId, u32>,
+}
+
+struct Reservation<'a> {
+    desk: &'a LocalDesk,
+    id: TicketId,
+    active: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.desk.lock().reserved.remove(&self.id);
+        }
+    }
+}
+
+/// Keep the ticket out of every read and decision path while awaiting delivery.
+/// Cancelling the handler releases its ID and capacity through the reservation.
+pub(crate) struct PendingIntake<'a> {
+    reservation: Reservation<'a>,
+    held: Held,
+    receipt: IntakeReceipt,
+    pub(crate) notices: Vec<Notice>,
+}
+
+impl PendingIntake<'_> {
+    pub(crate) fn publish(mut self) -> Result<(IntakeReceipt, Vec<Notice>), IntakeError> {
+        let desk = self.reservation.desk;
+        let mut inner = desk.lock();
+        let now = desk.clock.now();
+        if now >= self.receipt.expires_at {
+            return Err(IntakeError::Refused(ApprovalError::Expired));
+        }
+        inner.reserved.remove(&self.reservation.id);
+        self.reservation.active = false;
+        inner.tickets.insert(self.reservation.id.clone(), self.held);
+        Ok((self.receipt, self.notices))
+    }
 }
 
 /// The ticket desk: holds tickets, mints challenges and verifies assertions.
@@ -173,6 +212,8 @@ impl LocalDesk {
             inner: Mutex::new(Inner {
                 registry,
                 tickets: BTreeMap::new(),
+                reserved: BTreeSet::new(),
+                sign_counts: BTreeMap::new(),
             }),
             rp,
             clock,
@@ -192,6 +233,9 @@ impl LocalDesk {
     /// credential that was re-enrolled under another person, no longer counts.
     pub fn replace_registry(&self, registry: Registry) {
         let mut inner = self.lock();
+        inner
+            .sign_counts
+            .retain(|id, _| registry.approver_by_credential_id(id).is_some());
         inner.registry = registry;
     }
 
@@ -245,11 +289,10 @@ impl LocalDesk {
     /// Registers a ticket and renders the notice for its approvers.
     ///
     /// Returns the receipt for the caller and one [`Notice`] per recipient.
-    /// The receipt carries the notice too, so that the Token Service can send
-    /// it through its own channel (`APR-065`). The caller sends the notices
-    /// to its [`crate::Notifier`] and, if that fails, drops the ticket with
-    /// [`LocalDesk::take`]: a ticket nobody was told about must not wait for
-    /// a signature.
+    /// Synchronous use only. The embedding Token Service must keep the desk
+    /// isolated until it delivers all notices and remove the ticket on failure.
+    /// Network services should use [`crate::DeskApi`], which enforces this
+    /// across concurrent requests and cancellation.
     ///
     /// # Errors
     /// [`IntakeError`] when the document is malformed, the library refuses the
@@ -259,15 +302,35 @@ impl LocalDesk {
         &self,
         intake: TicketIntake,
     ) -> Result<(IntakeReceipt, Vec<Notice>), IntakeError> {
-        let now = self.clock.now();
+        self.prepare(intake)?.publish()
+    }
+
+    pub(crate) fn prepare(&self, intake: TicketIntake) -> Result<PendingIntake<'_>, IntakeError> {
         let ticket_id = TicketId::parse(&intake.ticket_id).map_err(malformed("ticket_id"))?;
         let (spec, display, exclusions) = parse_intake(intake)?;
 
         let mut inner = self.lock();
-        if inner.tickets.contains_key(&ticket_id) {
+        let now = self.clock.now();
+        if spec.created_at > now || now >= spec.subject.expires_at {
+            return Err(IntakeError::Refused(ApprovalError::Invalid(
+                "ticket outside its lifetime",
+            )));
+        }
+        if self
+            .rp
+            .origin()
+            .strip_prefix("https://")
+            .and_then(|s| s.split(':').next())
+            != Some(self.rp.rp_id())
+        {
+            return Err(IntakeError::Refused(ApprovalError::Invalid(
+                "RP ID must equal the origin host",
+            )));
+        }
+        if inner.tickets.contains_key(&ticket_id) || inner.reserved.contains(&ticket_id) {
             return Err(IntakeError::Duplicate);
         }
-        if inner.tickets.len() >= self.limits.max_tickets {
+        if inner.tickets.len().saturating_add(inner.reserved.len()) >= self.limits.max_tickets {
             let terminal: Vec<TicketId> = inner
                 .tickets
                 .iter()
@@ -277,22 +340,40 @@ impl LocalDesk {
             for id in terminal {
                 inner.tickets.remove(&id);
             }
-            if inner.tickets.len() >= self.limits.max_tickets {
+            if inner.tickets.len().saturating_add(inner.reserved.len()) >= self.limits.max_tickets {
                 return Err(IntakeError::Full);
             }
         }
 
+        let min_read_duration = spec.min_read_duration;
         let ticket =
             Ticket::register(spec, &inner.registry, &exclusions).map_err(IntakeError::Refused)?;
         let key = self.code_key(&ticket)?;
         let (_, notice) =
             render_views(&ticket, &display, Some(&key)).map_err(IntakeError::Refused)?;
-        let recipients = recipients(&inner.registry, &ticket, &exclusions, now);
-        if recipients.is_empty() {
-            return Err(IntakeError::NoRecipient(
-                "no eligible approver with an enrolled authenticator",
-            ));
+        let mut by_rule = BTreeMap::new();
+        for (rule, hold) in ticket.holds() {
+            let mut eligible = ticket
+                .eligible_recipients(rule, &inner.registry, &exclusions, now)
+                .map_err(IntakeError::Refused)?;
+            eligible.retain(|person| {
+                inner
+                    .registry
+                    .approver_by_person(person)
+                    .is_some_and(|approver| {
+                        approver.credentials.iter().any(|credential| {
+                            credential.rp_id == self.rp.rp_id() && credential.enrolled_at <= now
+                        })
+                    })
+            });
+            if eligible.len() < usize::from(hold.approver_count.get()) {
+                return Err(IntakeError::NoRecipient(
+                    "not enough eligible approvers with an enrolled authenticator",
+                ));
+            }
+            by_rule.insert(rule.clone(), eligible);
         }
+        let recipients: BTreeSet<_> = by_rule.values().flatten().cloned().collect();
         let code_mode = match ticket.code_mode() {
             CodeMode::Compare => CodeModeWire::Compare,
             CodeMode::Entry => CodeModeWire::Entry,
@@ -332,17 +413,24 @@ impl LocalDesk {
                 notice: notice_wire.clone(),
             })
             .collect();
-        inner.tickets.insert(
-            ticket_id,
-            Held {
+        inner.reserved.insert(ticket_id.clone());
+        Ok(PendingIntake {
+            reservation: Reservation {
+                desk: self,
+                id: ticket_id,
+                active: true,
+            },
+            held: Held {
                 ticket,
                 display,
                 exclusions,
-                sign_counts: BTreeMap::new(),
+                recipients: by_rule,
+                min_read_duration,
                 refused_assertions: 0,
             },
-        );
-        Ok((receipt, notices))
+            receipt,
+            notices,
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -375,6 +463,7 @@ impl LocalDesk {
             view,
             self.rp.rp_id(),
             self.clock.now(),
+            held.min_read_duration,
         ))
     }
 
@@ -383,8 +472,8 @@ impl LocalDesk {
         ticket: &TicketId,
         rule: &RuleId,
     ) -> Result<IssuedChallenge, DeskError> {
-        let now = self.clock.now();
         let mut inner = self.lock();
+        let now = self.clock.now();
         let held = inner
             .tickets
             .get_mut(ticket)
@@ -407,7 +496,6 @@ impl LocalDesk {
         ticket: &TicketId,
         submission: AssertionSubmission,
     ) -> Result<AssertionOutcome, DeskError> {
-        let now = self.clock.now();
         let rule = RuleId::parse(&submission.rule).map_err(|_| DeskError::Malformed("rule"))?;
         let challenge_id = decode_field(&submission.challenge_id, "challenge_id")?;
         let challenge_id: [u8; 32] = challenge_id
@@ -428,7 +516,12 @@ impl LocalDesk {
         }
 
         let mut inner = self.lock();
-        let Inner { registry, tickets } = &mut *inner;
+        let Inner {
+            registry,
+            tickets,
+            sign_counts,
+            ..
+        } = &mut *inner;
         let held = tickets.get_mut(ticket).ok_or(DeskError::UnknownTicket)?;
         if held.refused_assertions >= self.limits.max_refused_assertions {
             return Err(DeskError::Exhausted);
@@ -446,8 +539,7 @@ impl LocalDesk {
                 AssertionError::UnknownCredential,
             ));
         };
-        let stored_sign_count = held
-            .sign_counts
+        let stored_sign_count = sign_counts
             .get(&credential.credential_id)
             .copied()
             .unwrap_or(0);
@@ -475,8 +567,31 @@ impl LocalDesk {
                 return Err(refuse(held, self.limits.max_refused_assertions, error));
             }
         };
-        held.sign_counts
-            .insert(credential.credential_id.clone(), verified.sign_count());
+        let now = self.clock.now();
+        let issued = held
+            .ticket
+            .challenge_issued_at(challenge_id, &rule, now)
+            .map_err(DeskError::Ticket)?;
+        // The signing page expires at its exclusive deadline. Both decisions
+        // require the original challenge, a notified approver and a live rota.
+        if now >= issued.plus(CHALLENGE_TTL) || credential.enrolled_at > issued {
+            return Err(DeskError::Ticket(ApprovalError::ChallengeInvalid));
+        }
+        if !held
+            .recipients
+            .get(&rule)
+            .is_some_and(|people| people.contains(verified.person()))
+            || !held
+                .ticket
+                .eligible_recipients(&rule, registry, &held.exclusions, now)
+                .map_err(DeskError::Ticket)?
+                .contains(verified.person())
+        {
+            return Err(DeskError::Ticket(ApprovalError::NotEligible(
+                "no current notice and eligibility for this rule",
+            )));
+        }
+        sign_counts.insert(credential.credential_id.clone(), verified.sign_count());
 
         match submission.decision {
             Decision::Approve => {
@@ -577,8 +692,7 @@ fn malformed<E: std::fmt::Display>(field: &'static str) -> impl FnOnce(E) -> Int
 
 fn is_terminal(ticket: &Ticket, now: UnixMillis) -> bool {
     match ticket.state() {
-        TicketState::Pending => now >= ticket.subject().expires_at,
-        TicketState::Approved => false,
+        TicketState::Pending | TicketState::Approved => now >= ticket.subject().expires_at,
         TicketState::Redeemed { .. }
         | TicketState::Denied { .. }
         | TicketState::Expired
@@ -588,7 +702,9 @@ fn is_terminal(ticket: &Ticket, now: UnixMillis) -> bool {
 
 fn state_wire(ticket: &Ticket, now: UnixMillis) -> StateWire {
     match ticket.state() {
-        TicketState::Pending if now >= ticket.subject().expires_at => StateWire::Expired,
+        TicketState::Pending | TicketState::Approved if now >= ticket.subject().expires_at => {
+            StateWire::Expired
+        }
         TicketState::Pending => StateWire::Pending,
         TicketState::Approved => StateWire::Approved,
         TicketState::Redeemed { .. } => StateWire::Redeemed,
@@ -598,67 +714,13 @@ fn state_wire(ticket: &Ticket, now: UnixMillis) -> StateWire {
     }
 }
 
-/// The people the notice goes to: for a self rule, the user in `sub` if they
-/// have an enrolled authenticator; for a group rule, the unrevoked group
-/// members on duty in the rota who are not excluded from this call.
-///
-/// The owners of the agents in the actor chain are excluded by the library
-/// at the assertion, not here; one of them may receive a notice they cannot
-/// act on, which costs a message and no security.
-fn recipients(
-    registry: &Registry,
+fn page_model(
     ticket: &Ticket,
-    exclusions: &ExclusionContext,
+    view: SigningPageView,
+    rp_id: &str,
     now: UnixMillis,
-) -> Vec<PersonId> {
-    let subject = ticket.subject();
-    let requesting_user = subject.sub.as_user();
-    let mut people: BTreeSet<PersonId> = BTreeSet::new();
-    for hold in ticket.holds().values() {
-        match &hold.approvers {
-            Approvers::SelfUser => {
-                if let Some(user) = requesting_user
-                    && let Some(approver) = registry
-                        .approvers()
-                        .iter()
-                        .find(|approver| approver.user.as_ref() == Some(user))
-                    && !approver.revoked
-                {
-                    people.insert(approver.person.clone());
-                }
-            }
-            Approvers::Group { group, rota } => {
-                let members = registry.group_members(group).unwrap_or(&[]);
-                for person in registry.on_duty(rota, now) {
-                    if !members.contains(person) {
-                        continue;
-                    }
-                    let Some(approver) = registry.approver_by_person(person) else {
-                        continue;
-                    };
-                    if approver.revoked
-                        || exclusions.live_revoked_people.contains(person)
-                        || exclusions.extra_excluded_people.contains(person)
-                        || is_requesting_user(approver, requesting_user)
-                    {
-                        continue;
-                    }
-                    people.insert(person.clone());
-                }
-            }
-        }
-    }
-    people.into_iter().collect()
-}
-
-fn is_requesting_user(approver: &ApproverEntry, requesting_user: Option<&UserHandle>) -> bool {
-    match (&approver.user, requesting_user) {
-        (Some(user), Some(requesting)) => user == requesting,
-        _ => false,
-    }
-}
-
-fn page_model(ticket: &Ticket, view: SigningPageView, rp_id: &str, now: UnixMillis) -> PageModel {
+    min_read_duration: Duration,
+) -> PageModel {
     let holds = ticket
         .holds()
         .values()
@@ -737,7 +799,7 @@ fn page_model(ticket: &Ticket, view: SigningPageView, rp_id: &str, now: UnixMill
             SigningPageCode::PromptForEntryCode => CodeWire::Entry,
         },
         holds,
-        min_read_ms: millis(DEFAULT_MIN_READ_DURATION),
+        min_read_ms: millis(min_read_duration),
         challenge_ttl_ms: millis(CHALLENGE_TTL),
         sanitized_chars: view.total_sanitized_chars,
         truncated_fields: view.total_truncated_fields,

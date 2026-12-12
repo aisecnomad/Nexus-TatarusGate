@@ -214,6 +214,8 @@ enum FakeAnswer {
     Deny,
     Hang,
     Garbage,
+    Array,
+    ObjectDecision,
     WrongStatus,
 }
 
@@ -255,6 +257,10 @@ async fn fake_authority(
                     }
                     FakeAnswer::Garbage => {
                         json_response(StatusCode::OK, r#"{"v":1,"decision":"maybe"}"#)
+                    }
+                    FakeAnswer::Array => json_response(StatusCode::OK, r#"[1,"allow",null]"#),
+                    FakeAnswer::ObjectDecision => {
+                        json_response(StatusCode::OK, r#"{"v":1,"decision":{"allow":null}}"#)
                     }
                     FakeAnswer::WrongStatus => json_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -465,7 +471,12 @@ async fn authority_outages_are_503_and_nothing_is_connected() {
         running.stop().await;
 
         // Garbage and a non-200 status are not decisions.
-        for answer in [FakeAnswer::Garbage, FakeAnswer::WrongStatus] {
+        for answer in [
+            FakeAnswer::Garbage,
+            FakeAnswer::WrongStatus,
+            FakeAnswer::Array,
+            FakeAnswer::ObjectDecision,
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let (socket, _seen, _stop) = fake_authority(dir.path(), answer).await;
             let running = start(
@@ -476,6 +487,13 @@ async fn authority_outages_are_503_and_nothing_is_connected() {
             .await;
             let (_s, status) = send(running.address, request.as_bytes()).await;
             assert_eq!(status, 503);
+            let records = running.settled_records(1).await;
+            assert_eq!(records.len(), 1);
+            assert!(matches!(
+                records[0].outcome,
+                Outcome::AuthorityUnavailable { .. }
+            ));
+            assert_eq!(accepted.load(Ordering::SeqCst), 0);
             running.stop().await;
         }
 
@@ -635,6 +653,38 @@ async fn absolute_uri_request_is_forwarded_without_proxy_headers() {
     .await;
 }
 
+#[tokio::test]
+async fn lifetime_expiry_never_appends_a_second_status_to_a_partial_response() {
+    with_timeout(async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let mut limits = limits();
+        limits.connection_lifetime = Duration::from_secs(1);
+        let running = start(
+            internal_rule(port),
+            AllowAll(Arc::new(AtomicUsize::new(0))),
+            limits,
+        )
+        .await;
+        let mut client = TcpStream::connect(running.address).await.unwrap();
+        let request = format!("GET http://{LOCAL}:{port}/ HTTP/1.1\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (mut origin, _) = upstream.accept().await.unwrap();
+        let mut received = Vec::new();
+        origin.read_to_end(&mut received).await.unwrap();
+        let partial = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart";
+        origin.write_all(partial).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, partial);
+        let records = running.settled_records(1).await;
+        assert_eq!(records[0].outcome, Outcome::TimedOut);
+        assert_eq!(records[0].status, None);
+        running.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_connection_cap_refuses_the_next_connection_with_503() {
     with_timeout(async {
@@ -689,8 +739,17 @@ async fn shutdown_cuts_connections_past_the_grace_period() {
         let (_tunnel, status) = send(running.address, request.as_bytes()).await;
         assert_eq!(status, 200);
         let address = running.address;
+        let proxy = Arc::clone(&running.proxy);
         let report = running.stop().await;
         assert_eq!(report.connections_cut_off, 1);
+        let records = proxy.recorder().records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, Some(200));
+        assert_eq!(records[0].request.as_ref().unwrap().port, echo.port());
+        assert_eq!(
+            serde_json::to_value(&records[0]).unwrap()["outcome"],
+            "interrupted"
+        );
         assert!(TcpStream::connect(address).await.is_err());
     })
     .await;

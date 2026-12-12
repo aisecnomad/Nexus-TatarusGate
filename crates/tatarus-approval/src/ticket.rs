@@ -789,6 +789,71 @@ impl Ticket {
         Ok((id, encoded))
     }
 
+    /// Look up an unused, live challenge issued for this exact holding rule.
+    /// A denial adapter must check the same binding as an approval before
+    /// calling [`Ticket::deny`]. This lookup does not consume the challenge.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError::ChallengeInvalid`] on a missing, used,
+    /// mismatched or stale challenge.
+    pub fn challenge_issued_at(
+        &self,
+        id: ChallengeId,
+        rule: &RuleId,
+        now: UnixMillis,
+    ) -> Result<UnixMillis, ApprovalError> {
+        let ch = self
+            .challenges
+            .get(&id)
+            .ok_or(ApprovalError::ChallengeInvalid)?;
+        if ch.used
+            || &ch.rule != rule
+            || now < ch.issued_at
+            || now.since(ch.issued_at) > CHALLENGE_TTL
+        {
+            return Err(ApprovalError::ChallengeInvalid);
+        }
+        Ok(ch.issued_at)
+    }
+
+    /// Approvers who may receive this rule's independent notice at `now`.
+    /// Apply the same exclusions as the decision, including linked trees.
+    ///
+    /// # Errors
+    /// Returns an error if actor ownership or the holding rule cannot be resolved.
+    pub fn eligible_recipients(
+        &self,
+        rule: &RuleId,
+        registry: &Registry,
+        exclusions: &ExclusionContext,
+        now: UnixMillis,
+    ) -> Result<BTreeSet<PersonId>, ApprovalError> {
+        let hold = self
+            .holds
+            .get(rule)
+            .ok_or(ApprovalError::UnknownHoldingRule)?;
+        let owners = exclusions.chain_owners(&self.subject, registry)?;
+        let eligible = |person: &PersonId| {
+            exclusions
+                .check_person_eligible_for_rule(person, &self.subject.sub, &owners, hold, registry)
+                .is_ok()
+        };
+        Ok(match &hold.approvers {
+            Approvers::Group { rota, .. } => registry
+                .on_duty(rota, now)
+                .into_iter()
+                .filter(|person| eligible(person))
+                .cloned()
+                .collect(),
+            Approvers::SelfUser => registry
+                .approvers()
+                .iter()
+                .filter(|approver| eligible(&approver.person))
+                .map(|approver| approver.person.clone())
+                .collect(),
+        })
+    }
+
     /// Records a cryptographically verified WebAuthn assertion toward one holding rule.
     ///
     /// Enforces challenge single-use & 5-minute TTL, that the challenge was issued for
@@ -897,20 +962,8 @@ impl Ticket {
         };
 
         // Check challenge existence, unused status, and 5-minute freshness (`APR-088`).
-        let issued_at = {
-            let Some(ch) = self.challenges.get(&verified.challenge_id()) else {
-                return Err(ApprovalError::ChallengeInvalid);
-            };
-            if ch.used || now < ch.issued_at || now.since(ch.issued_at) > CHALLENGE_TTL {
-                return Err(ApprovalError::ChallengeInvalid);
-            }
-            // The challenge was issued for one holding rule; the rule named by the
-            // assertion is caller-supplied, so it must match the stored one.
-            if &ch.rule != verified.rule_id() {
-                return Err(ApprovalError::ChallengeInvalid);
-            }
-            ch.issued_at
-        };
+        let issued_at =
+            self.challenge_issued_at(verified.challenge_id(), verified.rule_id(), now)?;
 
         // Re-bind `(credential_id, person, key_id)` against THIS `registry` so an
         // assertion verified against an older/rotated Registry snapshot is refused.
