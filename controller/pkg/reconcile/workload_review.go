@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"time"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/pkg/rollout"
 )
 
 const workloadReviewType = "application/vnd.tatarusgate.registry.workload-review.v1+json"
@@ -41,6 +43,7 @@ type WorkloadReviews interface {
 }
 
 type reviewGuard struct {
+	live  *inventoryRollout
 	pins  map[string]ReviewPin
 	store WorkloadReviews
 }
@@ -119,6 +122,7 @@ func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[st
 	if guard == nil {
 		return nil
 	} // Existing discovery-only profile.
+	checked := make(map[string]InventoryMode)
 	var firstExpiry time.Time
 	for backend, namespace := range owners {
 		target := WorkloadTarget{RegistryDigest: digest, Namespace: namespace, Backend: backend}
@@ -130,6 +134,18 @@ func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[st
 				status, expiry = verifyReview(data, pin, target, r.currentTime())
 			}
 		}
+		if guard.live != nil && pin.AuditInventory {
+			stage, found := checked[namespace]
+			if !found {
+				var err error
+				stage, err = guard.live.current(namespace, r.currentTime())
+				if err != nil {
+					return err
+				}
+				checked[namespace] = stage
+			}
+			pin.AuditInventory = stage.Stage == rollout.StageAudit
+		}
 		if status != "verified" {
 			audit := status == "inventory_refused" && pin.AuditInventory
 			if err := guard.store.RecordFailure(ReviewFailure{Target: target, Reason: status, AuditOnly: audit}); err != nil || !audit {
@@ -138,6 +154,13 @@ func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[st
 		}
 		if firstExpiry.IsZero() || expiry.Before(firstExpiry) {
 			firstExpiry = expiry
+		}
+	}
+	// The durable failure append or another backend review may have
+	// overlapped a transition on a different controller.
+	for ns := range checked {
+		if _, err := guard.live.current(ns, r.currentTime()); err != nil {
+			return err
 		}
 	}
 	if len(owners) > 0 && !r.currentTime().Before(firstExpiry) {
