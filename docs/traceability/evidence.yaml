@@ -5625,6 +5625,8 @@ evidence:
   - tatarus-wald::replica_process::a_withdrawn_grant_cannot_be_put_back_with_the_older_document
   - tatarus-wald::replica_process::the_configuration_has_no_member_that_names_a_grantee
   - tatarus-wald::replica_process::check_config_records_nothing_and_runs_beside_a_serving_replica
+  - tatarus-wald::replica_process::check_config_and_serve_reject_a_pem_identity_outside_its_validity_window
+  - tatarus-wald::replica_process::check_config_and_serve_reject_two_names_for_the_same_state_directory
   - tatarus-wald::replica_process::a_caller_whose_certificate_names_no_pod_is_turned_away_unless_configured
   - tatarus-wald::replica_process::a_second_replica_on_the_same_directories_does_not_start
   - tatarus-wald::replica_process::a_start_that_fails_after_the_checks_does_not_make_its_document_the_floor
@@ -5675,6 +5677,8 @@ evidence:
     naming this replica, making a replica a writer, or older than one it accepted. A start that fails
     later (address in use, a log directory that is not private) leaves the version of the document
     unrecorded, and a `SIGTERM` during a start that waits on the Workload API ends the process.
+    Both `check-config` and `serve` reject PEM certificates that expired an hour ago or take effect
+    in an hour. They also reject two paths to the same directory for the log and version state.
 
     '
   not_shown: 'A deployed gateway process wiring `DispatchRecorder` into agentgateway or Envoy live

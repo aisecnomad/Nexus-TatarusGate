@@ -15,6 +15,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,11 +23,11 @@ use common::{
     DEPLOYMENT, PATIENCE, Process, ReplicaFiles, World, auditor, engine, grants, pod, replica_id,
     replicas, spiffe, token_service,
 };
-use tatarus_core::{Reason, SpiffeId};
+use tatarus_core::{Clock, Reason, SpiffeId, SystemClock};
 use tatarus_wal::client::NoQuorumCause;
 use tatarus_wal::{
-    MtlsTransport, ReplicaSpec, Replication, StatementKind, Transport, TransportError, WalAccess,
-    WalClient, WalError, WalRecord,
+    Durable, MtlsTransport, ReplicaSpec, Replication, StatementKind, Transport, TransportError,
+    WalAccess, WalClient, WalError, WalRecord,
 };
 use tokio::time::Instant;
 
@@ -91,6 +92,15 @@ impl Cluster {
         )
     }
 
+    fn acknowledged(&self, write: &Durable) -> BTreeSet<usize> {
+        self.specs
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| write.acks().iter().any(|ack| ack.replica == spec.identity))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
     /// The digests replica `n` holds, read as the auditor.
     async fn held_by(&self, n: usize) -> Vec<tatarus_core::Sha256Digest> {
         let page = self
@@ -123,18 +133,24 @@ async fn three_processes_hold_a_quorum_through_a_stop_and_keep_their_log() {
         assert_eq!(ack.digest, first.digest());
     }
 
+    // The remaining write can still be in flight when append returns. Check
+    // persistence only on the two replicas that acknowledged this record.
+    let mut holders = cluster.acknowledged(&durable).into_iter();
+    let first_stopped = holders.next().unwrap();
+    let second_stopped = holders.next().unwrap();
+
     // One replica stopped: two of three is still a quorum.
-    let said = cluster.stop(0);
+    let said = cluster.stop(first_stopped);
     assert!(said.contains("receipt WAL replica stopped"), "{said}");
     let second = cluster.world.mint(&tokens, 2);
     writer.append(&second).await.unwrap();
     assert_eq!(
-        cluster.held_by(1).await,
+        cluster.held_by(second_stopped).await,
         vec![first.digest(), second.digest()]
     );
 
     // Two stopped: the write fails, and says that it is not durable.
-    cluster.stop(1);
+    cluster.stop(second_stopped);
     let third = cluster.world.mint(&tokens, 3);
     let lost = writer.append(&third).await.unwrap_err();
     assert!(
@@ -153,27 +169,32 @@ async fn three_processes_hold_a_quorum_through_a_stop_and_keep_their_log() {
     // Both come back with what they held, and the same record is then
     // accepted: a retry sends the same bytes, and a replica holds a digest
     // once.
-    cluster.restart(0);
-    cluster.restart(1);
-    let held = cluster.held_by(0).await;
+    cluster.restart(first_stopped);
+    cluster.restart(second_stopped);
+    let held = cluster.held_by(first_stopped).await;
     assert!(held.contains(&first.digest()), "{held:?}");
     assert_eq!(
-        cluster.held_by(1).await,
+        cluster.held_by(second_stopped).await,
         vec![first.digest(), second.digest()]
     );
-    writer.append(&third).await.unwrap();
-    writer.append(&third).await.unwrap();
-    let on_two = cluster.held_by(2).await;
+    let written = writer.append(&third).await.unwrap();
+    let retry = writer.append(&third).await.unwrap();
+    let repeated = *cluster
+        .acknowledged(&written)
+        .intersection(&cluster.acknowledged(&retry))
+        .next()
+        .expect("two quorums share a replica");
+    let held = cluster.held_by(repeated).await;
     assert_eq!(
-        on_two.iter().filter(|d| **d == third.digest()).count(),
+        held.iter().filter(|d| **d == third.digest()).count(),
         1,
-        "{on_two:?}"
+        "{held:?}"
     );
 
     // A replica that is killed, not stopped, also keeps what it acknowledged.
-    cluster.running[1].take().unwrap().kill();
-    cluster.restart(1);
-    let after_kill = cluster.held_by(1).await;
+    cluster.running[second_stopped].take().unwrap().kill();
+    cluster.restart(second_stopped);
+    let after_kill = cluster.held_by(second_stopped).await;
     assert!(after_kill.contains(&first.digest()));
     assert!(after_kill.contains(&second.digest()));
 }
@@ -452,6 +473,47 @@ fn a_withdrawn_grant_cannot_be_put_back_with_the_older_document() {
         replica.start_line()
     );
     replica.stop();
+}
+
+#[test]
+fn check_config_and_serve_reject_a_pem_identity_outside_its_validity_window() {
+    let world = World::new();
+    let files = ReplicaFiles::new(&world, 0, &world.access(1, &replicas(1), &grants()));
+    let now = SystemClock.now();
+    for (issued, reason) in [
+        (
+            world.ca.issue_expired(&files.id, None, now).unwrap(),
+            "already expired",
+        ),
+        (
+            world.ca.issue_not_yet_valid(&files.id, None, now).unwrap(),
+            "not valid yet",
+        ),
+    ] {
+        files.write("tls.crt", issued.cert_chain_pem().as_bytes());
+        files.write("tls.key", issued.private_key_pem().as_bytes());
+        let (ok, out, err) = files.check();
+        assert!(!ok && err.contains(reason), "{out}{err}");
+        let said = files.serve_refused();
+        assert!(said.contains(reason), "{said}");
+        assert!(!files.log_was_opened());
+        assert!(!files.path("state/wal-replica-versions.json").exists());
+    }
+}
+
+#[test]
+fn check_config_and_serve_reject_two_names_for_the_same_state_directory() {
+    let world = World::new();
+    let files = ReplicaFiles::new(&world, 0, &world.access(1, &replicas(1), &grants()));
+    files.write_config(&world, |config| {
+        config["log_dir"] = serde_json::json!(files.path("state/../state"));
+    });
+    let reason = "log_dir and state_dir must be different directories";
+    let (ok, out, err) = files.check();
+    assert!(!ok && err.contains(reason), "{out}{err}");
+    let said = files.serve_refused();
+    assert!(said.contains(reason), "{said}");
+    assert_eq!(std::fs::read_dir(files.path("state")).unwrap().count(), 0);
 }
 
 #[test]

@@ -189,8 +189,10 @@ ok: replica spiffe://prod.tatarus.internal/ns/tatarus-system/sa/wal-0, access do
 
 The command verifies the trust roots against the pinned digest and the access
 document against the roots, checks that the document is for this deployment
-and this replica, and checks its version against `state_dir`. It opens no
-socket and no log, writes nothing and takes no lock, so it is safe to run
+and this replica, and checks its version against `state_dir`. In PEM mode it
+checks the certificate's validity window just as `serve` does. In Workload API
+mode it checks the configured SPIFFE ID without contacting the agent. It opens
+no socket and no log, writes nothing and takes no lock, so it is safe to run
 beside a serving replica and to run on a candidate document before you deploy
 it. Compare the digest it prints across the three replicas: they must be the
 same.
@@ -263,7 +265,8 @@ as far as listening.
 | `open the configuration`, `open the trust roots`, `open the access document` | The file is missing, is a symbolic link, is not owned by the process's account, or is writable by group or others. |
 | `spire_agent_uid is required` | The identity names a Workload API socket and not the account the agent runs as. |
 | `fetch the workload identity from the Workload API` | The agent did not answer in ten seconds, runs as another account than `spire_agent_uid`, or issued another SPIFFE ID than `spiffe_id`. |
-| `load the workload identity files` | A PEM file is missing, is writable by group or others, or the private key is readable by more than its owner. |
+| `load the workload identity files` | A PEM file is missing or writable by group or others, the private key is readable by more than its owner, or the leaf certificate has expired or is not yet valid. |
+| `log_dir and state_dir must be different directories` | Check whether both paths resolve to the same directory, including through a mount or a parent directory link. |
 | `not a signed envelope in canonical JSON` | The file was reformatted, or holds more than the envelope. Use the bytes the signing step produced. |
 | `signature or payload is invalid` | Not signed by a platform administrator of the pinned roots, signed under another payload type, the signer's entry has expired, or the payload has an unknown member. |
 | `for another deployment` | `deployment` in the configuration and in the document differ. |

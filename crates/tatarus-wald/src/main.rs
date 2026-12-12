@@ -6,8 +6,8 @@
 //! ```
 //!
 //! `check-config` verifies the trust roots and the signed access document and exits. `serve`
-//! does the same, records the document's version, opens the log, and serves until it receives
-//! `SIGTERM` or `SIGINT`.
+//! also opens the log, binds the listener, records the document's version and serves until
+//! it receives `SIGTERM` or `SIGINT`.
 
 #![expect(
     clippy::print_stdout,
