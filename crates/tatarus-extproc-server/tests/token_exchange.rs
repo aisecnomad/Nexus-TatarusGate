@@ -84,7 +84,10 @@ impl RevocationSource for NothingRevoked {
 
 /// Keeps every mint record the service makes durable before it answers.
 #[derive(Default)]
-struct MintRecords(Mutex<Vec<MintRecord>>);
+struct MintRecords(
+    Mutex<Vec<MintRecord>>,
+    Option<tatarus_tokend::mintlog::WalMintLog>,
+);
 
 impl MintLog for MintRecords {
     fn record<'a>(
@@ -92,6 +95,9 @@ impl MintLog for MintRecords {
         record: &'a MintRecord,
     ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
         Box::pin(async move {
+            if let Some(log) = &self.1 {
+                log.record(record).await?;
+            }
             self.0.lock().unwrap().push(record.clone());
             Ok(())
         })
@@ -117,7 +123,17 @@ impl TokenServiceProcess {
             },
         )
         .unwrap();
-        let records = Arc::new(MintRecords::default());
+        let records = Arc::new(MintRecords(
+            Mutex::default(),
+            world.annotation.then(|| {
+                let signer = world.pki.signer(&world.pki.node(&token_service_id()));
+                tatarus_tokend::mintlog::WalMintLog::new(
+                    Arc::new(signer),
+                    world.replicas.client(2, GENEROUS),
+                    world.clock.clone(),
+                )
+            }),
+        ));
         let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
             admission: tatarus_tokend::AdmissionLimits::default(),
             service,
@@ -244,6 +260,15 @@ async fn submit(
     token: &str,
     tool: &str,
 ) -> (Stream, ProcessingResponse) {
+    submit_body(envoy, world, token, &tools_call(tool, "inv-2026-001", 1)).await
+}
+
+async fn submit_body(
+    envoy: &mut Client,
+    world: &World,
+    token: &str,
+    body: &[u8],
+) -> (Stream, ProcessingResponse) {
     let mut headers = World::check_headers(token);
     headers.extend(
         mcp_headers()
@@ -276,9 +301,7 @@ async fn submit(
         matches!(headers.response, Some(EnvoyResponse::RequestHeaders(_))),
         "{headers:?}"
     );
-    stream
-        .send(&request_body(&tools_call(tool, "inv-2026-001", 1)))
-        .await;
+    stream.send(&request_body(body)).await;
     let reply = stream.next().await.expect("a body response");
     (stream, reply)
 }
@@ -337,6 +360,7 @@ async fn answer_with(mut stream: Stream, result: &[u8]) {
 struct ObservedBackend {
     data: MemoryBackend,
     reads: AtomicUsize,
+    allow_annotations: bool,
 }
 
 impl BackendPort for ObservedBackend {
@@ -347,11 +371,15 @@ impl BackendPort for ObservedBackend {
 
     fn annotate(
         &self,
-        _: &RecordId,
-        _: NoteText,
-        _: IdempotencyKey,
+        record: &RecordId,
+        note: NoteText,
+        key: IdempotencyKey,
     ) -> BackendFuture<'_, Annotation> {
-        panic!("a pilot call reached the write handler")
+        assert!(
+            self.allow_annotations,
+            "unexpected write on read-only pilot"
+        );
+        self.data.annotate(record, note, key)
     }
 }
 
@@ -465,6 +493,7 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
     let observed = Arc::new(ObservedBackend {
         data,
         reads: AtomicUsize::new(0),
+        allow_annotations: false,
     });
     let connector = Connector::new(
         Authorizer::new(

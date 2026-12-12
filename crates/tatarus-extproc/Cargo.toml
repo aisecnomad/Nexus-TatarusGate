@@ -16,6 +16,7 @@ tatarus-crypto.workspace = true
 tatarus-pep.workspace = true
 tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
 tatarus-token-api = { path = "../tatarus-token-api", version = "0.1.0" }
+tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
 tatarus-envoy = { path = "../tatarus-envoy", version = "0.1.0" }
 tatarus-dispatch-record = { path = "../tatarus-dispatch-record", version = "0.1.0" }
 tokio.workspace = true

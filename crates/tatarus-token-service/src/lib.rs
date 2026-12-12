@@ -23,6 +23,7 @@
 //!   mTLS, endpoint-vouched gateway forwarding within the 15-minute renewal window, and
 //!   request-bound SVID proof exchange via [`tatarus_exchange_proof`].
 
+pub mod annotation;
 pub mod approvals;
 pub mod claims;
 pub mod entry_file;

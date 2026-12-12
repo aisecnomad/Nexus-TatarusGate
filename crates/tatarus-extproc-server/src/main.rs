@@ -46,8 +46,9 @@
 //!
 //! Release 1a limits, stated:
 //!
-//! - Only a low-impact read on a plain backend is exchanged. All writes
-//!   are refused. Calls to agents and high-impact calls need the
+//! - Exchange serves low-impact reads on plain backends by default. With
+//!   `--annotation-task` the only write is the exact signed annotation with
+//!   current Registry evidence of reversal. Calls to agents and high-impact calls need the
 //!   agent's own request-bound proof, which no header of the call brings
 //!   to this server; it is refused at gate 7 with its intent closed as not
 //!   sent.
@@ -115,6 +116,10 @@ enum Command {
 
 #[derive(clap::Args)]
 struct ServeArgs {
+    /// Trusted directory with one independently authorized annotation and three public pins.
+    /// Without it this pilot serves reads only.
+    #[arg(long)]
+    annotation_task: Option<PathBuf>,
     /// The address to accept Envoy on.
     #[arg(long, default_value = "0.0.0.0:9443")]
     listen: SocketAddr,
@@ -397,6 +402,12 @@ async fn run(args: ServeArgs) -> Result<()> {
         exchange_deadline,
         clock.clone(),
     );
+    let exchange = match args.annotation_task {
+        Some(path) => exchange.with_annotation(Arc::new(
+            tatarus_token_service::annotation::AnnotationGrant::load(&path, clock.now())?,
+        )),
+        None => exchange,
+    };
     let deployment = Arc::new(
         Deployment::new(
             config,

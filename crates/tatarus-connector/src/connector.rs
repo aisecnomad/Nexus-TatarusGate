@@ -52,6 +52,7 @@ impl Default for ConnectorLimits {
 
 /// The connector: the handler the listener calls for each request.
 pub struct Connector {
+    writes: WritePolicy,
     authorizer: Authorizer,
     backend: Arc<dyn BackendPort>,
     implementation: Implementation,
@@ -68,7 +69,24 @@ impl std::fmt::Debug for Connector {
     }
 }
 
+enum WritePolicy {
+    // The original embedding API delegates record authorization to the backend.
+    Backend,
+    ReadOnly,
+    Exact(Arc<tatarus_token_service::annotation::AnnotationGrant>),
+}
+
 impl Connector {
+    /// Restrict this connector to the first-party pilot. No task means no writes.
+    #[must_use]
+    pub fn with_annotation_task(
+        mut self,
+        grant: Option<Arc<tatarus_token_service::annotation::AnnotationGrant>>,
+    ) -> Self {
+        self.writes = grant.map_or(WritePolicy::ReadOnly, WritePolicy::Exact);
+        self
+    }
+
     /// A connector that authorises with `authorizer`, acts through `backend`
     /// and reads time from `clock`.
     ///
@@ -81,6 +99,7 @@ impl Connector {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ImplementationError> {
         Ok(Self {
+            writes: WritePolicy::Backend,
             authorizer,
             backend,
             implementation: Implementation::new("tatarus-connector", env!("CARGO_PKG_VERSION"))?,
@@ -267,6 +286,29 @@ impl Connector {
                 };
                 if arguments.len() != 3 {
                     return invalid_arguments(&id);
+                }
+                let permitted = match &self.writes {
+                    WritePolicy::Backend => true,
+                    WritePolicy::ReadOnly => false,
+                    WritePolicy::Exact(grant) => authorized.actor.as_ref().is_some_and(|actor| {
+                        grant.covers(
+                            &tatarus_token_service::annotation::AnnotationUse {
+                                subject: &authorized.sub,
+                                txn: &authorized.txn,
+                                actor,
+                                audience: self.authorizer.resource().resource_uri(),
+                                gateway: peer.certificate_thumbprint(),
+                                request: &sha256(body),
+                            },
+                            self.clock.now(),
+                        )
+                    }),
+                };
+                if !permitted {
+                    return refusal_reply(
+                        Some(&id),
+                        &Refusal::new(Reason::PolicyDenied, Stage::Authorize),
+                    );
                 }
                 match self.backend.annotate(&record_id, note, key).await {
                     Ok(annotation) => tool_result(&id, &annotation, false),
