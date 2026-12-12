@@ -17,8 +17,11 @@ use std::collections::BTreeMap;
 
 use tatarus_approval::{
     ApprovalError, ApprovalSubject, ExclusionContext, Redemption, Ticket, TicketState,
+    payment::PaymentRoute,
 };
-use tatarus_core::{OperationId, Sha256Digest, TicketId, UnixMillis};
+use tatarus_core::{
+    ActionClass, OperationId, ScopeName, Sha256Digest, SpiffeId, TicketId, UnixMillis,
+};
 use tatarus_registry::Registry;
 
 /// How many approval tickets the service holds at once. A ticket in a terminal state
@@ -42,6 +45,9 @@ pub struct ApprovalEvidence {
 /// Why an approval was not redeemed. Each is a decision about the request, never an outage.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApprovalRefusal {
+    /// This backend requires its pinned Secure Payment Confirmation ceremony.
+    #[error("matching payment confirmation required")]
+    PaymentRequired,
     /// The service was given no Registry to check approvers against, so it redeems nothing.
     #[error("the service holds no Registry to check approvers against")]
     NoRegistry,
@@ -98,6 +104,45 @@ impl ApprovalDesk {
 
     pub(crate) fn held(&self) -> usize {
         self.tickets.len()
+    }
+
+    /// Check the service's own route, the current signed Registry and the
+    /// immutable ceremony before consuming an intent, ticket or call budget.
+    pub(crate) fn check_payment(
+        &self,
+        route: &PaymentRoute,
+        scope: &ScopeName,
+        workload: &SpiffeId,
+        evidence: Option<&ApprovalEvidence>,
+        now: UnixMillis,
+    ) -> Result<(), ApprovalRefusal> {
+        let evidence = evidence.ok_or(ApprovalRefusal::PaymentRequired)?;
+        let registry = self.registry.as_ref().ok_or(ApprovalRefusal::NoRegistry)?;
+        let ticket = self
+            .tickets
+            .get(&evidence.ticket_id)
+            .ok_or(ApprovalRefusal::UnknownTicket)?;
+        let backend = registry
+            .backend_by_name(&route.backend)
+            .ok_or(ApprovalRefusal::PaymentRequired)?;
+        let tool = registry
+            .tool_at(&route.backend, &route.tool, now)
+            .ok_or(ApprovalRefusal::PaymentRequired)?;
+        if backend.namespace != route.tenant
+            || backend.resource != route.target
+            || &backend.spiffe_id != workload
+            || !tool.pin.has_current_scheme()
+            || tool.pin.digest != route.tool_pin
+            || !tool
+                .action_classes()
+                .contains(ActionClass::FinancialTransaction)
+            || &tool.scope != scope
+            || registry.tools_in_scope(&route.backend, scope).len() != 1
+            || !route.matches_ticket(ticket, registry)
+        {
+            return Err(ApprovalRefusal::PaymentRequired);
+        }
+        Ok(())
     }
 
     /// Holds `ticket` for redemption.
