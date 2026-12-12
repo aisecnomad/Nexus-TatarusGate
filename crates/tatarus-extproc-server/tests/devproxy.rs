@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::deployment::{
@@ -335,11 +335,27 @@ async fn exercise(transport: Transport) {
     let address = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();
     let observed = gateway.clone();
+    let authority = Arc::new(world.authority);
+    // Require the fixture to renew even when startup happens to be fast.
+    world.replica.lock().unwrap().require_fresh_heartbeat();
     let task = tokio::spawn(tatarus_net::serve(
         listener,
         workspace.tls.clone(),
         ServerLimits::default(),
         move |request, peer: Arc<PeerIdentity>| {
+            // Docker startup can outlast the initial heartbeat. Replica age
+            // uses real monotonic time, independent of the fixture's clock.
+            // Deliver a new signed heartbeat before the gateway's Check.
+            let authority = authority.lock().unwrap();
+            world.clock.advance(Duration::from_millis(1));
+            let now = u64::try_from(world.clock.now().0).unwrap();
+            let proof = authority.heartbeat(now).unwrap();
+            world
+                .replica
+                .lock()
+                .unwrap()
+                .apply_heartbeat(&proof, now, Instant::now())
+                .unwrap();
             let observed = observed.clone();
             async move { observed.call(request, &peer).await }
         },
