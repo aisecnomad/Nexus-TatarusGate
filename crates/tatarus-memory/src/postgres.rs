@@ -267,7 +267,11 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
 
     async fn insert(&self, record: &Record) -> Result<Insert, Unavailable> {
         let before = self.session_time()?;
-        if record.provenance.promotion.is_some() {
+        let partition = &record.provenance.key.partition;
+        if record.provenance.promotion.is_some()
+            || (partition.trust == PartitionTrust::Curated
+                && matches!(partition.owner, crate::Owner::Team(_)))
+        {
             return Err(Unavailable);
         }
         let key = &record.provenance.key;
@@ -290,7 +294,7 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         let before = self.session_time()?;
         let source = commit.source();
         let destination = commit.destination();
-        let proof = destination
+        destination
             .provenance
             .promotion
             .as_ref()
@@ -315,11 +319,17 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         let zone = partition_zone(&key.partition);
         let (version, protector) = self.keys.active(&key.partition, zone)?;
         let sealed = seal_record(protector, &version, &address, destination)?;
+        // The subject lock protects the writer's erasure boundary, not
+        // the independent person who reviewed a team entry.
+        let subject = match &key.partition.owner {
+            crate::Owner::Personal(owner) => owner.as_str(),
+            crate::Owner::Team(_) => source.writer.as_str(),
+        };
         let written = database_call(self.client.query_one(
             "SELECT tatarus_memory.promote($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             &[
                 &key.partition.tenant.as_str(),
-                &proof.approver.as_str(),
+                &subject,
                 &source_partition.as_bytes().as_slice(),
                 &source_address.as_bytes().as_slice(),
                 &source_key,
