@@ -439,6 +439,7 @@ pub(crate) struct HeldSigner {
     held: Mutex<bool>,
     released: Condvar,
     panic_on_sign: AtomicBool,
+    fail_on_sign: AtomicBool,
 }
 
 impl HeldSigner {
@@ -448,6 +449,7 @@ impl HeldSigner {
             held: Mutex::new(false),
             released: Condvar::new(),
             panic_on_sign: AtomicBool::new(false),
+            fail_on_sign: AtomicBool::new(false),
         })
     }
 
@@ -458,6 +460,12 @@ impl HeldSigner {
 
     pub(crate) fn panic_on_release(&self) {
         self.panic_on_sign.store(true, Ordering::SeqCst);
+        self.hold(false);
+    }
+
+    /// The next signature, once released, is refused with an error.
+    pub(crate) fn fail_on_release(&self) {
+        self.fail_on_sign.store(true, Ordering::SeqCst);
         self.hold(false);
     }
 }
@@ -479,6 +487,9 @@ impl Signer for HeldSigner {
         let held = self.held.lock().unwrap();
         drop(self.released.wait_while(held, |held| *held).unwrap());
         assert!(!self.panic_on_sign.load(Ordering::SeqCst), "signer panic");
+        if self.fail_on_sign.load(Ordering::SeqCst) {
+            return Err(SignError::Failed);
+        }
         self.inner.sign(message)
     }
 }
