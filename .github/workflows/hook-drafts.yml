@@ -91,9 +91,12 @@ jobs:
               ) ;;
             *) exit 2 ;;
           esac
-          log="$RUNNER_TEMP/$TOPIC.log"
-          cargo +1.100.0 test --locked -p agentgateway --lib -- --exact --color never --test-threads=1 "${tests[@]}" | tee "$log"
+          # Upstream diagnostics can split a test name from its "ok" line.
+          # Each exact invocation must report one pass and no ignored cases.
+          test "${#tests[@]}" -gt 0
           for name in "${tests[@]}"; do
-            grep -Fxq "test $name ... ok" "$log"
+            log="$RUNNER_TEMP/$TOPIC-$name.log"
+            cargo +1.100.0 test --locked -p agentgateway --lib -- --exact --color never --test-threads=1 "$name" | tee "$log"
+            grep -Fq "test $name ... " "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
           done
-          grep -Fq "test result: ok. ${#tests[@]} passed; 0 failed; 0 ignored;" "$log"
