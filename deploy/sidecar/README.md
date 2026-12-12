@@ -148,7 +148,7 @@ and each has a lifetime and an idle limit.
 
 **Open streams.** The proxy repeats the original Engine request every minute
 for both tunnels and plain HTTP streams (`limits.reauthorize_interval_ms`,
-default 60000, minimum 1000). Each interval starts when the proxy asks.
+default and maximum 60000, minimum 1000). Each interval starts when the proxy asks.
 The initial decision, DNS lookup and connection setup all consume time from
 the first interval. If a check is due when setup finishes, the proxy waits
 for it before sending a tunnel's `200` or forwarding any request bytes.
@@ -177,9 +177,12 @@ They are operational logs, with no durability guarantee.
 
 **Ruleset generation.** `tatarus-sidecar ruleset --config sidecar.json`
 prints a deterministic `nft -f` ruleset and its SHA-256 on stderr. The chain
-hooks `output` with policy `drop`: established and related traffic is
-accepted; the agent's uid may reach `127.0.0.1:<listen_port>` over `lo` and
-nothing else, DNS included; the sidecar's uid may send DNS and open TCP
+hooks `output` with policy `drop`: the agent's uid may reach
+`127.0.0.1:<listen_port>` over `lo` and nothing else, DNS included, and every
+other packet it sends is dropped before any connection-tracking rule is
+reached, so a connection that something outside opens to the agent cannot be
+used to send data back out past the proxy; established and related traffic is
+then accepted; the sidecar's uid may send DNS and open TCP
 connections to the ports the allowlist names (a rule without a port opens
 every TCP port for the sidecar's uid, and the rendering says so); everything
 else is dropped. The same rules in any order give the same text and digest.
@@ -212,5 +215,7 @@ connection on loopback carries no peer credentials. Plain `http://` requests
 with `Transfer-Encoding` are refused rather than relayed, and the destination's
 response is relayed unparsed. The CNI matrix for production clusters, the
 Workload API delivery of the sidecar's SVID, the devcontainer proxy for coding
-agents, and the Engine's egress endpoint itself remain open; until a
-deployment records them, the sidecar is cooperative.
+agents, and the writer of the state document that the Engine's egress
+service reads remain open. `tatarus-engined` serves the egress endpoint, and
+[its how-to](../../docs/how-to/run-the-egress-authority.md) says what a writer
+must do. Until a deployment records these, the sidecar is cooperative.

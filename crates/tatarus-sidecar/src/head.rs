@@ -72,6 +72,10 @@ pub enum HeadError {
     BodyTooLarge,
     /// A `CONNECT` request carries a body.
     ConnectWithBody,
+    /// A `GET`, `HEAD` or `OPTIONS` request announces a body. The Engine
+    /// classes these methods as reads, so a body on one would be data sent
+    /// under a read's freshness rules.
+    BodyOnReadMethod,
 }
 
 impl HeadError {
@@ -97,7 +101,8 @@ impl HeadError {
             | Self::BadHost
             | Self::BadPort
             | Self::BadContentLength
-            | Self::ConnectWithBody => 400,
+            | Self::ConnectWithBody
+            | Self::BodyOnReadMethod => 400,
         }
     }
 
@@ -124,6 +129,7 @@ impl HeadError {
             Self::LengthRequired => "transfer-encoding not relayed",
             Self::BodyTooLarge => "body over the limit",
             Self::ConnectWithBody => "CONNECT with a body",
+            Self::BodyOnReadMethod => "GET, HEAD or OPTIONS with a body",
         }
     }
 }
@@ -366,6 +372,15 @@ pub fn parse_head(head: &[u8], limits: &HeadLimits) -> Result<Head, HeadError> {
     if !is_connect && has_transfer_encoding {
         return Err(HeadError::LengthRequired);
     }
+    // The Engine treats these methods as reads. A read with a body would carry
+    // data out under the looser freshness a read is held to, so it is refused.
+    if ["GET", "HEAD", "OPTIONS"]
+        .iter()
+        .any(|read| method.eq_ignore_ascii_case(read))
+        && content_length.is_some_and(|n| n > 0)
+    {
+        return Err(HeadError::BodyOnReadMethod);
+    }
     if content_length.is_some_and(|n| n > limits.max_body_bytes) {
         return Err(HeadError::BodyTooLarge);
     }
@@ -509,12 +524,17 @@ pub fn validate_host(host: &str) -> Result<String, HeadError> {
         if label.starts_with('-') || label.ends_with('-') {
             return Err(HeadError::BadHost);
         }
-        if !label.bytes().all(|b| b.is_ascii_digit()) {
+        // A label is numeric to a resolver when it is decimal digits or a
+        // `0x` hex literal (`0x7f.1`, `0x7f000001`): `inet_aton` reads both.
+        let hex_literal = label
+            .strip_prefix("0x")
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !(label.bytes().all(|b| b.is_ascii_digit()) || hex_literal) {
             all_numeric = false;
         }
     }
     // Every label numeric is a dotted quad or something that resolvers may
-    // treat as one (`1.2.3`, `0x7f.1`); none of it is a DNS name.
+    // treat as one (`1.2.3`, `0x7f.1`, `0x7f000001`); none of it is a DNS name.
     if all_numeric {
         return Err(HeadError::BadHost);
     }
@@ -555,7 +575,7 @@ mod tests {
     #[test]
     fn absolute_uri_parses_and_strips_hop_by_hop() {
         let head = parse_head(
-            b"GET http://echo.example.com/path?q=1 HTTP/1.1\r\nHost: echo.example.com\r\nProxy-Authorization: secret\r\nX-Keep: yes\r\nConnection: X-Drop\r\nX-Drop: no\r\nContent-Length: 3\r\n\r\n",
+            b"POST http://echo.example.com/path?q=1 HTTP/1.1\r\nHost: echo.example.com\r\nProxy-Authorization: secret\r\nX-Keep: yes\r\nConnection: X-Drop\r\nX-Drop: no\r\nContent-Length: 3\r\n\r\n",
             &limits(),
         )
         .unwrap();
@@ -687,6 +707,18 @@ mod tests {
                 HeadError::ConnectWithBody,
             ),
             (
+                b"GET http://a.example/ HTTP/1.1\r\nContent-Length: 1\r\n\r\n",
+                HeadError::BodyOnReadMethod,
+            ),
+            (
+                b"head http://a.example/ HTTP/1.1\r\nContent-Length: 5\r\n\r\n",
+                HeadError::BodyOnReadMethod,
+            ),
+            (
+                b"OPTIONS http://a.example/ HTTP/1.1\r\nContent-Length: 2\r\n\r\n",
+                HeadError::BodyOnReadMethod,
+            ),
+            (
                 b"G\x7fT http://a.example/ HTTP/1.1\r\n\r\n",
                 HeadError::BadCharacter,
             ),
@@ -702,6 +734,23 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(input)
             );
+        }
+    }
+
+    #[test]
+    fn numeric_spellings_of_an_address_are_not_dns_names() {
+        for host in [
+            "0x7f.1",
+            "0x7f000001",
+            "0X7F.0.0.1",
+            "127.1",
+            "0x7f.0x0.0x0.0x1",
+        ] {
+            assert_eq!(validate_host(host), Err(HeadError::BadHost), "{host}");
+        }
+        // A name that merely contains hex-looking text is still a name.
+        for host in ["0x7f.example.com", "a0x7f.com", "0xyz.example"] {
+            assert!(validate_host(host).is_ok(), "{host}");
         }
     }
 

@@ -10,11 +10,17 @@
 //!
 //! The ruleset, in order:
 //!
-//! - Established and related traffic is accepted, so replies flow for
-//!   connections the rules below admitted.
 //! - The agent's user may reach the proxy at `127.0.0.1:<listen_port>` over
 //!   loopback, and nothing else. DNS is included in "nothing else": names are
-//!   resolved by the sidecar, after the decision, not by the agent.
+//!   resolved by the sidecar, after the decision, not by the agent. These two
+//!   rules come before the connection-tracking rule below on purpose: the
+//!   chain has only an output hook, so if established traffic were accepted
+//!   first, a connection that something outside opened *to* the agent would
+//!   let the agent send data back out, past the proxy, the Engine's decision
+//!   and the recorder.
+//! - Established and related traffic is accepted, so replies flow for
+//!   connections the rules below admitted. The agent's own packets never
+//!   reach this rule.
 //! - The sidecar's user may send DNS queries and may open TCP connections to
 //!   the ports the allowlist names. A rule without a port lets it reach any
 //!   TCP port, which the rendering says in a comment.
@@ -100,14 +106,18 @@ pub fn render(spec: &RulesetSpec<'_>) -> Result<String, RulesetError> {
         format!("table inet {TABLE_NAME} {{"),
         "    chain output {".to_owned(),
         "        type filter hook output priority filter; policy drop;".to_owned(),
-        "        ct state established,related accept".to_owned(),
-        "        ct state invalid drop".to_owned(),
         "        # The agent reaches the proxy on loopback and nothing else, DNS included."
+            .to_owned(),
+        "        # These come first so that no connection tracking state can carry the agent's"
+            .to_owned(),
+        "        # packets out: a reply on a connection opened from outside is still dropped."
             .to_owned(),
         format!(
             "        meta skuid {agent} oifname \"lo\" ip daddr 127.0.0.1 tcp dport {listen} accept"
         ),
         format!("        meta skuid {agent} counter drop"),
+        "        ct state established,related accept".to_owned(),
+        "        ct state invalid drop".to_owned(),
         "        # The sidecar resolves names after the decision.".to_owned(),
         format!("        meta skuid {sidecar} udp dport 53 accept"),
         format!("        meta skuid {sidecar} tcp dport 53 accept"),
@@ -209,11 +219,13 @@ mod tests {
             "table inet tatarus_sidecar {\n",
             "    chain output {\n",
             "        type filter hook output priority filter; policy drop;\n",
-            "        ct state established,related accept\n",
-            "        ct state invalid drop\n",
             "        # The agent reaches the proxy on loopback and nothing else, DNS included.\n",
+            "        # These come first so that no connection tracking state can carry the agent's\n",
+            "        # packets out: a reply on a connection opened from outside is still dropped.\n",
             "        meta skuid 20001 oifname \"lo\" ip daddr 127.0.0.1 tcp dport 15001 accept\n",
             "        meta skuid 20001 counter drop\n",
+            "        ct state established,related accept\n",
+            "        ct state invalid drop\n",
             "        # The sidecar resolves names after the decision.\n",
             "        meta skuid 20002 udp dport 53 accept\n",
             "        meta skuid 20002 tcp dport 53 accept\n",
@@ -229,8 +241,32 @@ mod tests {
         // every init container must record; make it on purpose.
         assert_eq!(
             digest(&text).to_hex(),
-            "b7d141ffe863777ab792f33b69fb08d0258e956b242e105b49923b04e22a6d4d"
+            "2b0bdd0076d87e71e442900957fa8e5b191c1a94d39e817ca59c897daf1b812b"
         );
+    }
+
+    #[test]
+    fn the_agent_rules_come_before_connection_tracking() {
+        // The chain has only an output hook. A connection opened from outside
+        // to the agent's uid makes every reply the agent sends "established";
+        // if that were accepted before the agent's drop rule, the agent could
+        // send data out past the proxy.
+        let rules = rules();
+        let text = render(&RulesetSpec {
+            agent_uid: 20_001,
+            sidecar_uid: 20_002,
+            listen_port: 15_001,
+            rules: &rules,
+        })
+        .unwrap();
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let drop_agent = at("meta skuid 20001 counter drop");
+        assert!(drop_agent < at("ct state established,related accept"));
+        assert!(drop_agent < at("ct state invalid drop"));
+        assert!(at("meta skuid 20001 oifname") < drop_agent);
     }
 
     #[test]

@@ -8,8 +8,8 @@
 | What stops while it runs | The quarantined backends. Every other backend keeps working |
 
 Start with the authoritative backend roster for every affected tenant.
-A directory listing of available bills omits missing evidence. Keep
-unresolved entries quarantined pending review.
+A directory listing of available bills omits missing evidence. Treat
+unresolved entries as affected until review resolves them (see step 3).
 
 ## Steps
 
@@ -35,17 +35,28 @@ unresolved entries quarantined pending review.
 
 3. For each confirmed affected or unresolved backend, check its tenant and
    exact registered ID before committing a persistent backend revocation.
-   Confirm the acknowledgement and verify enforcement at each gateway.
+   A committed backend revocation cannot be lifted with `tatarusctl` or any
+   other tool in this repository (the two-person lift, `REV-059`, is not
+   built), and it matches the exact backend name, so committing it for an
+   unresolved entry is a one-way step. Confirm the acknowledgement and verify
+   enforcement at each gateway.
 
    ```bash
    tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
      --tenant "$TENANT" --kind backend --value "$BACKEND" --owner "$SUPPLY_CHAIN_ONCALL" --reason-code vulnerable_component
    ```
 
+   Set `$SUPPLY_CHAIN_ONCALL` to an identifier of 1 to 256 characters from
+   ASCII letters, digits and `._:/-`, for example `person:7f3a9c`. An email address
+   or a name with spaces is refused. `$BACKEND` must be the backend's
+   registered name: lowercase letters, digits and inner hyphens, up to 63
+   characters. A kill whose value the Token Service cannot read as a backend
+   name stops every mint.
+
 4. Require a fresh reviewed bill and successful admission for a replacement.
    A new bill cannot cancel the existing persistent revocation. Keep the
-   backend quarantined until the approved recovery procedure confirms the
-   replacement's identity and revocation state.
+   backend quarantined until the deployment's approved recovery procedure
+   confirms the replacement's identity and revocation state.
 
 ## Exit check
 
@@ -56,11 +67,14 @@ unresolved entries quarantined pending review.
 
 ## Drill
 
-Twice a year with the release-pipeline compromise drill (`OPS-102`), using a
-fixture advisory that names a component in one fixture backend's bill.
+The specification sets no drill for the sweep. Run it twice a year beside the
+release-pipeline compromise drill (`OPS-102`), using a fixture advisory that
+names a component in one fixture backend's bill. Nothing in this repository
+runs it.
 
 ## Not yet automated
 
 The verifier handles one reviewed bill at a time. The deployment supplies
 the complete backend roster, advisory assessment and recovery workflow.
-Record missing coverage under `OPS-073`.
+Lifting a backend revocation is not built (`REV-059`). Record missing
+coverage under `OPS-073`.

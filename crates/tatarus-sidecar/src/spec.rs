@@ -28,7 +28,10 @@
 //! refused. `limits.reauthorize_interval_ms` is how often the Engine is asked
 //! again about a stream that is still open. It defaults to 60000 and must be
 //! at least [`MIN_REAUTHORIZE_INTERVAL_MS`], so a typing slip cannot make
-//! every open stream ask the Engine many times a second.
+//! every open stream ask the Engine many times a second, and at most
+//! [`MAX_REAUTHORIZE_INTERVAL_MS`], because `REV-116` has every open stream
+//! put to the Engine every 60 seconds and a slip of extra zeros would leave a
+//! killed workload's stream open for an hour.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -48,6 +51,12 @@ pub const MAX_SPEC_BYTES: usize = 1 << 20;
 /// milliseconds. A shorter interval would put every open stream to the Engine
 /// many times a second.
 pub const MIN_REAUTHORIZE_INTERVAL_MS: u64 = 1_000;
+
+/// The greatest `limits.reauthorize_interval_ms` the configuration accepts, in
+/// milliseconds. `REV-116` has a node re-authorize every open stream every 60
+/// seconds, so a longer interval is refused and the default is also the
+/// ceiling.
+pub const MAX_REAUTHORIZE_INTERVAL_MS: u64 = 60_000;
 
 /// Why a configuration file was refused.
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +105,14 @@ pub enum SpecError {
         field: &'static str,
         /// The least accepted value, in the unit the name ends with.
         minimum: u64,
+    },
+    /// A limit is above the greatest value the proxy accepts for it.
+    #[error("limits.{field} must be at most {maximum}")]
+    AboveMaximum {
+        /// The limit's name.
+        field: &'static str,
+        /// The greatest accepted value, in the unit the name ends with.
+        maximum: u64,
     },
     /// A path is empty.
     #[error("{field} must not be empty")]
@@ -323,6 +340,12 @@ fn limits_from(entry: &LimitsEntry) -> Result<ProxyLimits, SpecError> {
                 minimum: MIN_REAUTHORIZE_INTERVAL_MS,
             });
         }
+        if value > MAX_REAUTHORIZE_INTERVAL_MS {
+            return Err(SpecError::AboveMaximum {
+                field: "reauthorize_interval_ms",
+                maximum: MAX_REAUTHORIZE_INTERVAL_MS,
+            });
+        }
         limits.reauthorize_interval = Duration::from_millis(value);
     }
     if let Some(value) = positive(entry.connect_timeout_ms, "connect_timeout_ms")? {
@@ -448,10 +471,37 @@ mod tests {
         ));
         let spec = SidecarSpec::parse(text.as_bytes()).unwrap();
         assert_eq!(spec.limits().reauthorize_interval, Duration::from_secs(1));
+        // So is the upper bound, which is also the default.
+        let text = with_limits(&format!(
+            "\"reauthorize_interval_ms\": {MAX_REAUTHORIZE_INTERVAL_MS}"
+        ));
+        let spec = SidecarSpec::parse(text.as_bytes()).unwrap();
+        assert_eq!(spec.limits().reauthorize_interval, Duration::from_secs(60));
         // Nothing else moved.
         let defaults = ProxyLimits::default();
         assert_eq!(spec.limits().max_connections, defaults.max_connections);
         assert_eq!(spec.limits().authority_timeout, defaults.authority_timeout);
+    }
+
+    #[test]
+    fn a_reauthorization_interval_above_the_bound_is_refused() {
+        for above in [MAX_REAUTHORIZE_INTERVAL_MS + 1, 3_600_000, u64::MAX] {
+            let text = with_limits(&format!("\"reauthorize_interval_ms\": {above}"));
+            match SidecarSpec::parse(text.as_bytes()) {
+                Err(SpecError::AboveMaximum { field, maximum }) => {
+                    assert_eq!(field, "reauthorize_interval_ms");
+                    assert_eq!(maximum, 60_000);
+                }
+                other => panic!("expected AboveMaximum for {above}, got {other:?}"),
+            }
+        }
+        let error =
+            SidecarSpec::parse(with_limits("\"reauthorize_interval_ms\": 60001").as_bytes())
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "limits.reauthorize_interval_ms must be at most 60000"
+        );
     }
 
     #[test]

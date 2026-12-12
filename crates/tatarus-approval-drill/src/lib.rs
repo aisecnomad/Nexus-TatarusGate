@@ -50,8 +50,10 @@
 //!
 //! It does not schedule drills, deliver notices, talk to the desk or store
 //! anything. The desk does not yet consult [`GroupPosture`] at intake, so the
-//! entry-mode escalation is a figure the attack loop must apply when it
-//! builds the next intake for that group.
+//! entry-mode escalation is a floor that whichever component submits an intake
+//! has to apply when it builds the next one for that group. An attack loop can
+//! do that for its own drill tickets only, and nothing in this repository
+//! calls this crate yet.
 
 mod catalogue;
 mod error;

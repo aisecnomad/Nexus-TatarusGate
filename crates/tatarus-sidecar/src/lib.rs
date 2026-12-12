@@ -55,4 +55,7 @@ pub use recorder::{DecisionRecord, MemoryRecorder, Outcome, Recorder, TracingRec
 pub use ruleset::{
     RulesetError, RulesetSpec, TABLE_NAME, digest as ruleset_digest, render as render_ruleset,
 };
-pub use spec::{MAX_SPEC_BYTES, MIN_REAUTHORIZE_INTERVAL_MS, SidecarSpec, SpecError};
+pub use spec::{
+    MAX_REAUTHORIZE_INTERVAL_MS, MAX_SPEC_BYTES, MIN_REAUTHORIZE_INTERVAL_MS, SidecarSpec,
+    SpecError,
+};

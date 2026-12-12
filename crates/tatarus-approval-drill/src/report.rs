@@ -82,7 +82,8 @@ pub enum ThresholdStatus {
     /// The proposed default, not yet confirmed by a quarter of data
     /// (`OPS-112`).
     Proposed,
-    /// Confirmed or changed by a dated decision that cites the data.
+    /// Confirmed or changed by a dated decision. The crate holds only the
+    /// date and does not check that the decision cites data.
     Set {
         /// The decision date, as the deployment record writes it.
         decided_on: String,
@@ -172,7 +173,8 @@ pub struct GroupReport {
     /// Who the report is addressed to: the group's owner, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// Drill tickets issued to the group in the period.
+    /// Drill tickets issued to the group, among the outcomes the report was
+    /// given. The report takes no period.
     pub issued: u32,
     /// Of those, decided (approved or refused).
     pub decided: u32,

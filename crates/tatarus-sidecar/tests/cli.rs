@@ -330,6 +330,11 @@ async fn serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_th
         assert!(ready.contains("serving"), "{ready}");
 
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        // The proxy counts its first interval from the question to the Engine,
+        // which it asks after this request arrives. Starting the clock here
+        // leaves the Engine's answer, the lookup and the connection out of the
+        // margin, so a slow machine cannot make the cut look early.
+        let started = std::time::Instant::now();
         client
             .write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n").as_bytes())
             .await
@@ -349,7 +354,6 @@ async fn serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_th
         // Quiet in both directions from here on. The cut comes from the
         // question asked again, and from nothing else: the idle limit is five
         // minutes.
-        let started = std::time::Instant::now();
         assert_eq!(client.read(&mut byte).await.unwrap_or(0), 0);
         assert!(
             started.elapsed() >= Duration::from_millis(900),
@@ -394,6 +398,29 @@ fn a_reauthorization_interval_below_one_second_is_refused_by_every_command() {
     }
     // The same document with a valid value is served as usual by `ruleset`.
     document["limits"] = serde_json::json!({"reauthorize_interval_ms": 1000});
+    fs::write(&config, document.to_string()).unwrap();
+    assert!(run(&["ruleset"], &config).status.success());
+}
+
+#[test]
+fn a_reauthorization_interval_above_a_minute_is_refused_by_every_command() {
+    let fixture = fixture();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+    document["limits"] = serde_json::json!({"reauthorize_interval_ms": 60001});
+    let config = fixture.config.with_file_name("long-interval.json");
+    fs::write(&config, document.to_string()).unwrap();
+    for command in ["ruleset", "check-boundary", "serve"] {
+        let output = run(&[command], &config);
+        assert!(!output.status.success(), "{command}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("limits.reauthorize_interval_ms must be at most 60000"),
+            "{command}: {stderr}"
+        );
+    }
+    // A minute itself is accepted.
+    document["limits"] = serde_json::json!({"reauthorize_interval_ms": 60000});
     fs::write(&config, document.to_string()).unwrap();
     assert!(run(&["ruleset"], &config).status.success());
 }

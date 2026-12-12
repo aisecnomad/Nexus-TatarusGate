@@ -113,8 +113,10 @@ pub struct ProxyLimits {
     /// before relay. Each check has its own [`authority_timeout`](Self::authority_timeout).
     /// A refusal, an error or a late answer cuts the stream. The configuration
     /// refuses less than [`MIN_REAUTHORIZE_INTERVAL_MS`](crate::MIN_REAUTHORIZE_INTERVAL_MS)
-    /// milliseconds. A shorter value built directly is used as given, down to
-    /// one millisecond, which is for tests.
+    /// milliseconds and more than
+    /// [`MAX_REAUTHORIZE_INTERVAL_MS`](crate::MAX_REAUTHORIZE_INTERVAL_MS). A
+    /// value built directly is used as given, down to one millisecond, which
+    /// is for tests.
     pub reauthorize_interval: Duration,
     /// How long resolving and connecting to the destination may take, all
     /// addresses together.
@@ -858,7 +860,9 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         // Benchmarking (198.18.0.0/15).
         || (a == 198 && (b & 0xfe) == 18)
         // Reserved (240.0.0.0/4).
-        || a >= 240)
+        || a >= 240
+        // IETF protocol assignments (192.0.0.0/24).
+        || (ip.octets()[..3] == [192, 0, 0]))
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
@@ -873,6 +877,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || (first & 0xffc0) == 0xfe80
         // Documentation (2001:db8::/32).
         || (first == 0x2001 && segments.get(1).copied().unwrap_or(0) == 0x0db8)
+        // NAT64 well-known prefix (64:ff9b::/96): it carries an IPv4 address
+        // that is not judged here, so it is refused.
+        || (first == 0x0064 && segments.get(1).copied().unwrap_or(0) == 0xff9b)
+        // 6to4 (2002::/16), which embeds an IPv4 address the same way.
+        || first == 0x2002
         // IPv4-compatible and other reserved space under ::/8.
         || first == 0)
 }
@@ -908,6 +917,9 @@ mod tests {
             "2001:db8::1",
             "::ffff:10.0.0.1",
             "::ffff:127.0.0.1",
+            "192.0.0.8",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::1",
         ];
         for text in refused {
             let ip: IpAddr = text.parse().unwrap();

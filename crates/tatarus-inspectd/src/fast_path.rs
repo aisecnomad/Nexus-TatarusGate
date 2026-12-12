@@ -4,8 +4,9 @@
 //! # From findings to a verdict
 //!
 //! Each window is screened on its own with [`screen_fast_path`]: secrets,
-//! personal data, stealth Unicode and injected instructions, under the served
-//! [`DetectorPin`]'s calibrated thresholds. The result's restrict-only action
+//! personal data, stealth Unicode (which cannot fire on a client's windows,
+//! see below) and injected instructions, under the served [`DetectorPin`]'s
+//! calibrated thresholds. The result's restrict-only action
 //! is mapped to the three-value vocabulary the client understands
 //! ([`ContentClassifierVerdict`]):
 //!
@@ -20,10 +21,12 @@
 //! action from its own cache. `score_bps` is the highest detector score on
 //! the window, so the client's uncertain band (`INS-137`) applies to it.
 //!
-//! The windows arrive normalised (lower-cased, whitespace collapsed), so the
-//! case-sensitive secret formats are the caller's deterministic stage's to
-//! find on the raw text; the client combines both restrict-only, and a
-//! `clean` from here never clears a finding made there.
+//! The windows arrive normalised: lower-cased, whitespace collapsed, tag, bidi
+//! and invisible formatting characters removed and confusable characters
+//! folded. So the case-sensitive secret formats and the stealth-Unicode check
+//! are the caller's deterministic stage's to find on the raw text; the client
+//! combines both restrict-only, and a `clean` from here never clears a
+//! finding made there.
 //!
 //! # Determinism and the cache
 //!

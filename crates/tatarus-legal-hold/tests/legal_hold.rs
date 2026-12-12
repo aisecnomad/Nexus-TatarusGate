@@ -613,7 +613,7 @@ fn both_people_must_still_be_eligible_when_the_second_vote_arrives() {
     #[derive(Debug)]
     struct Directory {
         roster: ActorAllowList,
-        first_active: Arc<AtomicBool>,
+        officer_active: Arc<AtomicBool>,
     }
 
     impl HoldAuthority for Directory {
@@ -630,28 +630,37 @@ fn both_people_must_still_be_eligible_when_the_second_vote_arrives() {
         fn may_lift(&self, tenant: &Namespace, person: &PersonId, _: &Hold, _: UnixMillis) -> bool {
             self.roster.contains(tenant, person)
                 && (person.as_str() != officer().as_str()
-                    || self.first_active.load(Ordering::SeqCst))
+                    || self.officer_active.load(Ordering::SeqCst))
         }
     }
 
-    let active = Arc::new(AtomicBool::new(true));
-    let directory = Directory {
-        roster: ActorAllowList::new(tenant(), [officer(), reviewer()]),
-        first_active: active.clone(),
-    };
-    let mut reg = LegalHoldRegister::new(tenant(), Box::new(directory));
-    let spec = HoldSpec::new([HoldTarget::Tree(tree(5))], "case").unwrap();
-    let (id, _) = reg.place(spec, &officer(), T0).unwrap();
-    reg.endorse_lift(id, &officer(), T0).unwrap();
-    active.store(false, Ordering::SeqCst);
-    assert_eq!(
-        reg.lift(id, &reviewer(), T0),
-        Err(LegalHoldError::NotAuthorised {
-            action: HoldAction::Lift
-        })
-    );
-    assert!(reg.is_tree_held(&tree(5)));
-    assert!(reg.get(id).unwrap().lifted().is_none());
+    // Revoke the endorser and the confirmer in separate cases. The first
+    // vote must be valid before either refusal is tested.
+    for (first, second) in [(officer(), reviewer()), (reviewer(), officer())] {
+        let active = Arc::new(AtomicBool::new(true));
+        let directory = Directory {
+            roster: ActorAllowList::new(tenant(), [officer(), reviewer()]),
+            officer_active: active.clone(),
+        };
+        let mut reg = LegalHoldRegister::new(tenant(), Box::new(directory));
+        let spec = HoldSpec::new(
+            [HoldTarget::Subject(user(1)), HoldTarget::Tree(tree(5))],
+            "case",
+        )
+        .unwrap();
+        let (id, _) = reg.place(spec, &officer(), T0).unwrap();
+        reg.endorse_lift(id, &first, T0).unwrap();
+        active.store(false, Ordering::SeqCst);
+        assert_eq!(
+            reg.lift(id, &second, T0),
+            Err(LegalHoldError::NotAuthorised {
+                action: HoldAction::Lift
+            })
+        );
+        assert!(reg.is_held(&user(1)));
+        assert!(reg.is_tree_held(&tree(5)));
+        assert!(reg.get(id).unwrap().lifted().is_none());
+    }
 }
 
 #[test]
@@ -666,6 +675,15 @@ fn two_spellings_of_one_person_cannot_lift_a_hold() {
     .unwrap();
     let (id, _) = reg.place(spec, &officer(), T0).unwrap();
     reg.endorse_lift(id, &officer(), T0).unwrap();
+    assert_eq!(
+        reg.lift(id, &intruder(), T0),
+        Err(LegalHoldError::NotAuthorised {
+            action: HoldAction::Lift
+        })
+    );
+    assert!(reg.is_held(&user(1)));
+    assert!(reg.is_tree_held(&tree(5)));
+    assert!(reg.get(id).unwrap().lifted().is_none());
     assert_eq!(
         reg.lift(id, &alias, T0),
         Err(LegalHoldError::NotAuthorised {
@@ -689,6 +707,9 @@ fn replacing_the_roster_preserves_holds_but_discards_outstanding_votes() {
     .unwrap();
     let (id, _) = reg.place(spec, &officer(), T0).unwrap();
     reg.endorse_lift(id, &officer(), T0).unwrap();
+    reg.replace_authority(Box::new(ActorAllowList::new(tenant(), [reviewer()])));
+    assert!(reg.lift(id, &reviewer(), T0).is_err());
+    // Re-enrolment must not revive the vote from the previous roster.
     reg.replace_authority(Box::new(ActorAllowList::new(
         tenant(),
         [reviewer(), officer()],
