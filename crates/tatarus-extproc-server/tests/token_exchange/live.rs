@@ -275,16 +275,25 @@ async fn check_reversal_evidence(version: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
 async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange() {
-    run_read_pilot(false).await;
+    // Keep the three connector attempts (mismatch, commit, replay) in one
+    // task. Pre-mint denials have their own task and an empty mint log.
+    run_read_pilot(Pilot::Refusals).await;
+    run_read_pilot(Pilot::Recovery).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
 async fn devcontainer_relay_through_stock_envoy_with_mint_quorum_outage() {
-    run_read_pilot(true).await;
+    run_read_pilot(Pilot::Relay).await;
 }
 
-async fn run_read_pilot(through_relay: bool) {
+enum Pilot {
+    Refusals,
+    Recovery,
+    Relay,
+}
+
+async fn run_read_pilot(pilot: Pilot) {
     let dir = TempDir::new().unwrap();
     let mut world = World::new();
     world.annotation = true;
@@ -458,7 +467,7 @@ async fn run_read_pilot(through_relay: bool) {
         })
         .await;
     let (_envoy, destination) = start(dir.path(), harness.addr.port(), port).await;
-    if through_relay {
+    if matches!(pilot, Pilot::Relay) {
         check_relay(
             dir.path(),
             &destination,
@@ -475,6 +484,44 @@ async fn run_read_pilot(through_relay: bool) {
         return;
     }
     let client = tatarus_net::Client::new(workload);
+    if matches!(pilot, Pilot::Refusals) {
+        let altered = std::str::from_utf8(write)
+            .unwrap()
+            .replace("Checked", "Changed");
+        let denied = client
+            .send(
+                &destination,
+                request(altered.as_bytes(), &minted.compact_jws),
+                GENEROUS,
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), http::StatusCode::FORBIDDEN);
+        assert!(tokens.records().is_empty());
+        assert!(observed.data.journal().is_empty());
+        let before = world.replicas.begin_disk_outage().await;
+        let unavailable = client
+            .send(&destination, request(write, &minted.compact_jws), GENEROUS)
+            .await
+            .unwrap();
+        assert_eq!(unavailable.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(tokens.records().is_empty());
+        assert!(observed.data.journal().is_empty());
+        world
+            .replicas
+            .end_disk_outage_after_one_request(before)
+            .await;
+        let refused = world.replicas.sorted(&world.pki.roots);
+        assert_eq!(refused.intents.len(), 1);
+        assert_eq!(refused.outcomes.len(), 1);
+        assert_eq!(refused.outcomes[0].statement().outcome, Outcome::NotSent);
+        assert!(refused.mints.is_empty());
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        world.replicas.verify_recovery(2).await;
+        return;
+    }
     let call = || {
         request(
             &tools_call(READ_TOOL, "inv-2026-001", 1),
@@ -524,32 +571,6 @@ async fn run_read_pilot(through_relay: bool) {
     }
     *mode.lock().unwrap() = Inventory::Approved;
 
-    let altered = std::str::from_utf8(write)
-        .unwrap()
-        .replace("Checked", "Changed");
-    let denied = client
-        .send(
-            &destination,
-            request(altered.as_bytes(), &minted.compact_jws),
-            GENEROUS,
-        )
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), http::StatusCode::FORBIDDEN);
-    assert_eq!(tokens.records().len(), 1);
-    assert!(observed.data.journal().is_empty());
-    let before = world.replicas.begin_disk_outage().await;
-    let unavailable = client
-        .send(&destination, request(write, &minted.compact_jws), GENEROUS)
-        .await
-        .unwrap();
-    assert_eq!(unavailable.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(tokens.records().len(), 1);
-    assert!(observed.data.journal().is_empty());
-    world
-        .replicas
-        .end_disk_outage_after_one_request(before)
-        .await;
     mismatch.store(true, Ordering::SeqCst);
     let wrong = client
         .send(&destination, request(write, &minted.compact_jws), GENEROUS)
@@ -587,8 +608,8 @@ async fn run_read_pilot(through_relay: bool) {
     assert_eq!(record.notes.len(), 1);
     assert_eq!(record.notes[0].text.as_str(), "Checked");
     let recorded = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(recorded.intents.len(), 5);
-    assert_eq!(recorded.outcomes.len(), 5);
+    assert_eq!(recorded.intents.len(), 4);
+    assert_eq!(recorded.outcomes.len(), 4);
     assert_eq!(
         recorded
             .intents
@@ -647,8 +668,8 @@ async fn run_read_pilot(through_relay: bool) {
     assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
     let sorted = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(sorted.intents.len(), 6);
-    assert_eq!(sorted.outcomes.len(), 6);
+    assert_eq!(sorted.intents.len(), 5);
+    assert_eq!(sorted.outcomes.len(), 5);
     assert_eq!(sorted.mints.len(), 4);
     let refused = sorted
         .intents
