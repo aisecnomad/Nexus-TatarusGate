@@ -849,3 +849,25 @@ fn signed_federation_is_validated_before_the_catalog_version_advances() {
     assert!(config.check().is_err());
     assert!(config.verify().is_err());
 }
+
+#[test]
+fn a_restart_cannot_change_revocation_streams_to_forget_the_prior_head() {
+    let deployment = Deployment::new();
+    let cfg = deployment.config();
+    let original = deployment.load(&cfg).unwrap();
+    drop(original.verify().unwrap());
+    let before = state_files(&deployment);
+    let mut changed = cfg;
+    changed["revocation"]["cluster"] = json!("other-cluster");
+    let other = deployment.load(&changed).unwrap();
+    assert!(
+        other.check().is_err(),
+        "preflight accepted a different stream"
+    );
+    assert!(
+        other.verify().is_err(),
+        "restart accepted a different stream"
+    );
+    assert_eq!(before, state_files(&deployment));
+    assert!(original.verify().is_ok());
+}

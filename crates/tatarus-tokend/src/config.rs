@@ -368,7 +368,7 @@ pub struct Verified {
     catalog: SignedEntryCatalog,
     keys: SoftwareKeyStore,
     node: NodeSigner,
-    versions: VersionGuard,
+    replica: Replica,
 }
 
 impl std::fmt::Debug for Verified {
@@ -396,9 +396,6 @@ impl Verified {
 
 /// The running pieces of the process.
 pub struct Running {
-    /// Held until the process ends: it keeps the version file locked, so no second process
-    /// can accept a lower catalog version behind this one's back.
-    _versions: VersionGuard,
     listener: TcpListener,
     tls: ServerTls,
     limits: ServerLimits,
@@ -543,8 +540,15 @@ impl Config {
     pub fn check(&self) -> Result<Checked> {
         let now = SystemClock.now();
         let (roots, catalog) = self.signed_inputs(now)?;
-        VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
-            .context("read the durable version state")?
+        let observed = VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
+            .context("read the durable version state")?;
+        Replica::check_stream(&self.revocation.cluster, &observed)?;
+        Replica::new(
+            &self.revocation.cluster,
+            read_public_key(&self.revocation.entry_key)?,
+            read_public_key(&self.revocation.freshness_key)?,
+        )?;
+        observed
             .would_accept(
                 CATALOG_KIND,
                 roots.trust_domain().as_str(),
@@ -575,6 +579,14 @@ impl Config {
         let (roots, catalog) = self.signed_inputs(now)?;
         let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
             .context("open the durable version state")?;
+        let versions = Arc::new(versions);
+        let replica = Replica::retained(
+            &self.revocation.cluster,
+            read_public_key(&self.revocation.entry_key)?,
+            read_public_key(&self.revocation.freshness_key)?,
+            Arc::clone(&versions),
+        )
+        .context("start the revocation replica")?;
         versions
             .accept(
                 CATALOG_KIND,
@@ -592,7 +604,7 @@ impl Config {
             catalog,
             keys,
             node,
-            versions,
+            replica,
         })
     }
 
@@ -648,13 +660,8 @@ impl Config {
         let wal = self.receipt_wal.client(transport.clone())?;
         let log = Arc::new(WalMintLog::new(node, wal, clock.clone()));
 
-        let replica = Replica::new(
-            &self.revocation.cluster,
-            read_public_key(&self.revocation.entry_key)?,
-            read_public_key(&self.revocation.freshness_key)?,
-        )
-        .context("start the revocation replica")?;
-        let view = Arc::new(ReplicaView::new(replica));
+        // The replica keeps the version lock through the lifetime of the endpoint.
+        let view = Arc::new(ReplicaView::new(verified.replica));
         let follower = RevocationFollower::new(
             DistributionClient::new(
                 client,
@@ -718,7 +725,6 @@ impl Config {
             Some(feed) => Some(feed.pump(&verified.roots, transport, endpoint.clone(), clock)?),
         };
         Ok(Running {
-            _versions: verified.versions,
             listener,
             tls,
             limits: transport_limits(timeout),

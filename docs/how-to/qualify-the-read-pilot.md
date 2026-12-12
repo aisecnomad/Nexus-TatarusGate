@@ -54,7 +54,7 @@ the mint count unchanged.
    still parses typed identifiers before calling the backend. Re-sign the
    Registry and bundles at higher versions with the exact shipped floor.
    Limit the pilot identity to the read scope. Keep writes inaccessible.
-2. Start the signed inputs, revocation and WAL services, then the Token
+2. Preserve the per-instance Registry version file and follow the [revocation recovery procedure](run-the-token-service.md#revocation-recovery). Start the signed inputs, revocation and WAL services, then the Token
    Service, connector, processor and proxy. Require fresh revocation state,
    a healthy exchange and WAL quorum before admitting a canary read.
 3. Compare the intent and outcome by operation ID. Correlate a plain
