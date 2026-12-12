@@ -1308,10 +1308,13 @@ async fn a_tunnel_stays_up_while_every_question_is_allowed_and_the_record_counts
         )
         .await;
         let (mut client, mut far) = tunnel(running.address, &origin).await;
-        let opened = tokio::time::Instant::now();
 
         // Four rounds, each after another question has been put and allowed:
         // data goes both ways every time, so the tunnel crossed four intervals.
+        // The clock for the first interval starts inside the proxy, before the
+        // agent has read the answer to its CONNECT, so the test measures the
+        // gaps between the questions themselves, further down, and not its own
+        // time since the tunnel opened.
         for asked_by_now in 2..6usize {
             until("the next question", || authority.count() >= asked_by_now).await;
             let up = format!("up {asked_by_now}");
@@ -1321,7 +1324,6 @@ async fn a_tunnel_stays_up_while_every_question_is_allowed_and_the_record_counts
             far.write_all(down.as_bytes()).await.unwrap();
             read_exactly(&mut client, down.as_bytes()).await;
         }
-        assert!(opened.elapsed() >= interval.saturating_mul(4));
 
         drop(client);
         drop(far);
@@ -1650,10 +1652,41 @@ impl tracing::Subscriber for Events {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
+// The question is logged from one call site, and tracing decides whether
+// anything listens to a call site the first time any thread reaches it. With
+// one subscriber registered, a thread that has none can leave the call site
+// marked as unheard for every thread, so this test's events vanish whenever
+// another test in the binary puts a question first. The test therefore runs
+// alone, in a child process of this same binary.
+const ALONE: &str = "TATARUS_SIDECAR_TEST_RUNS_ALONE";
+const LOG_TEST: &str = "each_question_about_an_open_stream_is_one_debug_event_and_none_is_info";
+
+#[test]
+fn each_question_about_an_open_stream_is_one_debug_event_and_none_is_info() {
+    if std::env::var_os(ALONE).is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(each_question_is_one_debug_event());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", LOG_TEST, "--test-threads=1", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 // One thread runs the test and the proxy, so the subscriber this thread
 // installed sees the proxy's events.
-#[tokio::test]
-async fn each_question_about_an_open_stream_is_one_debug_event_and_none_is_info() {
+async fn each_question_is_one_debug_event() {
     let events = Events::default();
     let _installed = tracing::subscriber::set_default(events.clone());
     with_timeout(async {
