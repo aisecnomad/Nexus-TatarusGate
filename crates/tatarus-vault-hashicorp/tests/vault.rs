@@ -1,22 +1,25 @@
 //! The adapter against a stand-in Vault: what is released, what is
-//! refused, what each failure is, and the deadline.
+//! refused, what each failure is, the logins, and the deadline.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use common::{
-    FakeVault, REFERENCE, Script, Stored, T0, TENANT, VAULT_PATH, World, billing, gateway,
+    FakeVault, MOUNTS, REFERENCE, Script, Stored, T0, TENANT, VAULT_PATH, World, billing, gateway,
     reference, spec, spiffe,
 };
 use http::Method;
-use tatarus_core::TrustDomain;
+use tatarus_core::{BackendName, Subject, TrustDomain};
 use tatarus_devpki::DevCa;
+use tatarus_net::ExpectedServer;
 use tatarus_vault::{
-    CredentialError, CredentialKind, ExternalVaultKind, ExternalVaultPort, RawVaultReply,
-    VAULT_DEADLINE, VaultError, VaultSecretRef,
+    CallerRole, CredentialError, CredentialKind, CredentialReleaseRequest, DelegationTokenProof,
+    ExternalVaultKind, ExternalVaultPort, RawVaultReply, ReleaseOutcome, ReleaseProof, RouteKind,
+    VAULT_DEADLINE, VaultBroker, VaultError, VaultSecretRef,
 };
 use tatarus_vault_hashicorp::{ConfigError, HashiCorpError, HashiCorpVault};
 
@@ -30,9 +33,17 @@ fn fetch(vault: &mut HashiCorpVault) -> Result<RawVaultReply, VaultError> {
 /// it are about what an answer means, and a busy machine can miss 250 ms.
 /// A test about the deadline itself does not use it.
 fn settled(vault: &mut HashiCorpVault) -> Result<RawVaultReply, VaultError> {
+    settled_ref(vault, &reference())
+}
+
+/// [`settled`], for another reference.
+fn settled_ref(
+    vault: &mut HashiCorpVault,
+    secret_ref: &VaultSecretRef,
+) -> Result<RawVaultReply, VaultError> {
     let mut last = Err(VaultError::Timeout);
     for _ in 0..8 {
-        last = fetch(vault);
+        last = vault.fetch_short_lived_credential(secret_ref, VAULT_DEADLINE);
         if !matches!(last, Err(VaultError::Timeout)) {
             break;
         }
@@ -48,6 +59,30 @@ fn refusal(outcome: Result<RawVaultReply, VaultError>) -> VaultError {
     }
 }
 
+/// A HashiCorp Vault reference of the test tenant.
+fn named(reference: &str) -> VaultSecretRef {
+    VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, TENANT, reference).unwrap()
+}
+
+/// Waits until the stand-in has received `logins` logins.
+fn wait_for_logins(fake: &FakeVault, logins: usize) {
+    let waited = Instant::now();
+    while fake.logins() < logins {
+        assert!(waited.elapsed() < Duration::from_secs(5), "no login");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Sleeps until `elapsed` after `start`.
+fn sleep_until(start: Instant, elapsed: Duration) {
+    std::thread::sleep(elapsed.saturating_sub(start.elapsed()));
+}
+
+const FORBIDDEN: VaultError =
+    VaultError::NonCompliantCredential(CredentialError::ForbiddenCredentialKind);
+const UNUSABLE: VaultError =
+    VaultError::NonCompliantCredential(CredentialError::InvalidSecretValue);
+
 #[test]
 fn a_leased_secret_is_released_with_its_lease_as_its_life() {
     let world = World::new();
@@ -61,7 +96,7 @@ fn a_leased_secret_is_released_with_its_lease_as_its_life() {
     assert_eq!(reply.kind, CredentialKind::ShortLivedApiKey);
     assert_eq!(reply.secret, fake.issued().last().unwrap().as_str());
     // The lease of the stand-in's database role, counted from when the read
-    // was asked.
+    // was asked. The token lives five minutes, longer than the lease.
     assert_eq!(reply.expires_at, T0.plus(Duration::from_secs(240)));
     assert!(reply.elapsed <= VAULT_DEADLINE, "{:?}", reply.elapsed);
     // The secret is not printed.
@@ -77,7 +112,13 @@ fn a_leased_secret_is_released_with_its_lease_as_its_life() {
     assert_eq!(login.body, br#"{"name":"tatarus"}"#);
     assert_eq!(login.caller, gateway());
     assert_eq!(login.tokens, 0);
-    let reads: Vec<_> = seen.iter().filter(|s| s.method == Method::GET).collect();
+    // Before the first read with the token, one question about the mount.
+    let mount = &seen[1];
+    assert_eq!(mount.method, Method::GET);
+    assert_eq!(mount.path, format!("{MOUNTS}{VAULT_PATH}"));
+    assert_eq!(mount.token.as_deref(), Some("hvs.CAESIstandin0000"));
+    assert_eq!(fake.mount_checks(), 1);
+    let reads = fake.secret_reads();
     assert_eq!(reads.len(), 2);
     for read in reads {
         assert_eq!(read.path, format!("/v1/{VAULT_PATH}"));
@@ -109,7 +150,7 @@ fn a_reference_that_is_not_configured_is_not_asked_about() {
     let mut vault = world.vault_at(fake.address, vec![billing()]);
     vault.probe(PROBE).unwrap();
     for other in [
-        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, TENANT, "billing/other").unwrap(),
+        named("billing/other"),
         VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "globex", REFERENCE).unwrap(),
         // The right tenant and path, in another kind of vault.
         VaultSecretRef::new(ExternalVaultKind::AwsSecretsManager, TENANT, REFERENCE).unwrap(),
@@ -122,6 +163,7 @@ fn a_reference_that_is_not_configured_is_not_asked_about() {
         );
     }
     assert_eq!(fake.reads(), 0);
+    assert_eq!(fake.mount_checks(), 0);
 }
 
 #[test]
@@ -137,17 +179,119 @@ fn a_value_vault_stores_is_never_released_as_a_short_lived_one() {
         r#"{"request_id":"r","lease_id":"","renewable":false,"lease_duration":2764800,"data":{"password":"A1a-stored-value"},"wrap_info":null,"warnings":null,"auth":null,"mount_type":"kv"}"#,
         // Key value version 2.
         r#"{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":{"data":{"password":"A1a-stored-value"},"metadata":{"version":1}},"wrap_info":null,"warnings":null,"auth":null,"mount_type":"kv"}"#,
+        // Key value version 1 with `leased_passthrough`: a lease, from the
+        // key value engine. The mount was asked about with the token and
+        // said `database`: Vault names the engine that answered.
+        r#"{"request_id":"r","lease_id":"database/creds/billing/Wq3b","renewable":true,"lease_duration":120,"data":{"password":"A1a-stored-value","ttl":"2m"},"wrap_info":null,"warnings":null,"auth":null,"mount_type":"kv"}"#,
         // A reply that holds a Vault token, or a response-wrapping token.
         r#"{"request_id":"r","lease_id":"x/1","renewable":true,"lease_duration":60,"data":{"password":"A1a-stored-value"},"wrap_info":null,"warnings":null,"auth":{"client_token":"hvs.other","lease_duration":60},"mount_type":""}"#,
         r#"{"request_id":"r","lease_id":"x/1","renewable":true,"lease_duration":60,"data":{"password":"A1a-stored-value"},"wrap_info":{"token":"hvs.wrap","ttl":60},"warnings":null,"auth":null,"mount_type":""}"#,
     ] {
         fake.next(Script::ok(body));
-        assert_eq!(
-            refusal(fetch(&mut vault)),
-            VaultError::NonCompliantCredential(CredentialError::ForbiddenCredentialKind),
-            "{body}"
-        );
+        assert_eq!(refusal(fetch(&mut vault)), FORBIDDEN, "{body}");
     }
+}
+
+#[test]
+fn nothing_is_read_from_a_mount_of_another_engine() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    // A key value mount with `leased_passthrough` where the configuration
+    // expects the database engine: by mistake, or because the mount was
+    // replaced. It answers with a lease of a value that outlives it.
+    fake.mount("database/", "kv");
+    fake.store(
+        VAULT_PATH,
+        Stored::Passthrough {
+            lease_seconds: 120,
+            value: "A1a-stored-value".to_owned(),
+        },
+    );
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    for _ in 0..3 {
+        assert_eq!(refusal(settled(&mut vault)), FORBIDDEN);
+    }
+    // Vault was asked once, with this token, what is mounted there, and
+    // the value was never read.
+    assert_eq!(fake.mount_checks(), 1);
+    assert_eq!(fake.reads(), 0);
+
+    // The answer holds for the token's life. The mount is put right; the
+    // next token asks again, and reads.
+    fake.mount("database/", "database");
+    fake.store(VAULT_PATH, Stored::Leased { lease_seconds: 240 });
+    assert_eq!(refusal(settled(&mut vault)), FORBIDDEN);
+    assert_eq!(fake.mount_checks(), 1);
+    vault.probe(PROBE).unwrap();
+    settled(&mut vault).unwrap();
+    assert_eq!(fake.mount_checks(), 2);
+    assert_eq!(fake.reads(), 1);
+
+    // OpenBao, which does not name the engine that answered: the question
+    // about the mount is what refuses it.
+    let bao = FakeVault::start(&world);
+    bao.as_openbao();
+    bao.mount("database/", "kv");
+    bao.store(
+        VAULT_PATH,
+        Stored::Passthrough {
+            lease_seconds: 120,
+            value: "A1a-stored-value".to_owned(),
+        },
+    );
+    let mut vault = world.vault_at(bao.address, vec![billing()]);
+    assert_eq!(refusal(settled(&mut vault)), FORBIDDEN);
+    assert_eq!(bao.reads(), 0);
+    // A mount of the configured engine on OpenBao is read.
+    bao.mount("database/", "database");
+    bao.store(VAULT_PATH, Stored::Leased { lease_seconds: 240 });
+    vault.probe(PROBE).unwrap();
+    let reply = settled(&mut vault).unwrap();
+    assert_eq!(reply.secret, bao.issued().last().unwrap().as_str());
+}
+
+#[test]
+fn what_each_answer_about_a_mount_means() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    for (script, expected) in [
+        (
+            Script::status(503, r#"{"errors":["Vault is sealed"]}"#),
+            VaultError::Unavailable,
+        ),
+        (
+            Script::status(404, r#"{"errors":[]}"#),
+            VaultError::SecretNotFound,
+        ),
+        (Script::ok("[]"), UNUSABLE),
+        (Script::ok(r#"{"data":["database","database/"]}"#), UNUSABLE),
+        (Script::ok(r#"{"data":{"type":"database"}}"#), UNUSABLE),
+        // Mounted above another path than the one read.
+        (
+            Script::ok(r#"{"data":{"type":"database","path":"other/"}}"#),
+            FORBIDDEN,
+        ),
+    ] {
+        fake.next_mount(script);
+        assert_eq!(refusal(fetch(&mut vault)), expected);
+    }
+    // An answer that was not a type is not kept: each of those asked again.
+    assert_eq!(fake.mount_checks(), 6);
+    assert_eq!(fake.reads(), 0);
+
+    // A policy that allows nothing under the mount: one new login to tell
+    // a forgotten token from it, and not found.
+    let fake = FakeVault::start(&world);
+    fake.deny_mount(VAULT_PATH);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    assert_eq!(refusal(settled(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 2);
+    assert_eq!(fake.mount_checks(), 2);
+    assert_eq!(fake.reads(), 0);
 }
 
 #[test]
@@ -168,6 +312,7 @@ fn an_answer_that_is_not_a_leased_string_is_unusable() {
         Script::ok(r#"{"lease_id":"x/1","lease_duration":60,"data":{"username":"v-1"}}"#),
         Script::ok(r#"{"lease_id":"x/1","lease_duration":60,"data":{"password":1234567890}}"#),
         Script::ok(r#"{"lease_id":"x/1","lease_duration":"60","data":{"password":"A1a-value"}}"#),
+        Script::ok(r#"{"lease_id":"x/1","lease_duration":60,"data":["A1a-value"]}"#),
         Script::ok(&large),
         // A success that is not a read's answer.
         Script::status(204, ""),
@@ -177,10 +322,7 @@ fn an_answer_that_is_not_a_leased_string_is_unusable() {
         ),
     ] {
         fake.next(script);
-        assert_eq!(
-            refusal(fetch(&mut vault)),
-            VaultError::NonCompliantCredential(CredentialError::InvalidSecretValue)
-        );
+        assert_eq!(refusal(fetch(&mut vault)), UNUSABLE);
     }
 }
 
@@ -234,9 +376,8 @@ fn a_revoked_token_is_replaced_by_one_new_login() {
     assert_eq!(reply.secret, fake.issued().last().unwrap().as_str());
     assert_eq!(fake.logins(), 2);
     let tokens: Vec<_> = fake
-        .seen()
+        .secret_reads()
         .into_iter()
-        .filter(|s| s.method == Method::GET)
         .map(|s| s.token.unwrap())
         .collect();
     assert_eq!(
@@ -261,37 +402,108 @@ fn a_path_the_policy_does_not_allow_is_not_found_and_does_not_cause_a_login_each
     assert_eq!(refusal(settled(&mut vault)), VaultError::SecretNotFound);
     assert_eq!(fake.logins(), 2);
     assert_eq!(fake.reads(), 2);
-    // Then, for ten seconds, a `403` is the policy's answer.
+    // Then, for ten seconds, a `403` on the path is the policy's answer.
     for _ in 0..5 {
         assert_eq!(refusal(settled(&mut vault)), VaultError::SecretNotFound);
     }
     assert_eq!(fake.logins(), 2);
     assert_eq!(fake.reads(), 7);
+
+    // A `403` with a token the read has just logged in for is the policy's
+    // answer too: no second login.
+    let fake = FakeVault::start(&world);
+    fake.deny(VAULT_PATH);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    assert_eq!(refusal(settled(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 1);
+    assert_eq!(fake.reads(), 1);
 }
 
 #[test]
-fn a_refused_login_is_an_outage_and_is_not_tried_again_at_once() {
+fn a_403_keeps_the_token_in_hand_and_each_path_has_its_own_budget() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    for path in ["database/creds/other", "database/creds/third"] {
+        fake.store(path, Stored::Leased { lease_seconds: 240 });
+        fake.deny(path);
+    }
+    let mut vault = world.vault_at(
+        fake.address,
+        vec![
+            billing(),
+            spec("billing/other", "database/creds/other"),
+            spec("billing/third", "database/creds/third"),
+        ],
+    );
+    vault.probe(PROBE).unwrap();
+
+    // A path the policy refuses: one login to tell, then none.
+    for _ in 0..2 {
+        assert_eq!(
+            refusal(settled_ref(&mut vault, &named("billing/other"))),
+            VaultError::SecretNotFound
+        );
+        assert_eq!(fake.logins(), 2);
+    }
+
+    // Vault forgets the token. A `403` on another path has a login of its
+    // own, and its read goes through.
+    fake.revoke_tokens();
+    settled(&mut vault).unwrap();
+    assert_eq!(fake.logins(), 3);
+
+    // A login that cannot be made after a `403` does not cost the token in
+    // hand: the other path is still read with it.
+    fake.login_status(Some(503));
+    assert_eq!(
+        refusal(settled_ref(&mut vault, &named("billing/third"))),
+        VaultError::SecretNotFound
+    );
+    assert_eq!(fake.logins(), 4);
+    let reply = settled(&mut vault).unwrap();
+    assert_eq!(reply.secret, fake.issued().last().unwrap().as_str());
+    assert_eq!(fake.logins(), 4);
+}
+
+#[test]
+fn a_refused_login_is_a_refusal_and_is_not_tried_again_at_once() {
     let world = World::new();
     let fake = FakeVault::start(&world);
     let other = spiffe("billing-agent");
     let mut vault = world.vault_as(&other, fake.address, vec![billing()]);
 
+    // The probe says only that no login could be made.
     assert_eq!(vault.probe(PROBE), Err(VaultError::Unavailable));
     assert_eq!(fake.logins(), 1);
-    // A read within a second of the refusal does not log in again.
-    assert_eq!(refusal(fetch(&mut vault)), VaultError::Unavailable);
+    // A read within a second of the refusal does not log in again. It is
+    // not found: not an outage that a model route's lease would cover.
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
     assert_eq!(fake.logins(), 1);
     assert_eq!(fake.reads(), 0);
     std::thread::sleep(Duration::from_millis(1_100));
-    assert_eq!(refusal(fetch(&mut vault)), VaultError::Unavailable);
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
     assert_eq!(fake.logins(), 2);
+
+    // A login that Vault could not answer is an outage, and one it
+    // answered with another refusal is not.
+    for (status, expected) in [
+        (503, VaultError::Unavailable),
+        (429, VaultError::Unavailable),
+        (403, VaultError::SecretNotFound),
+    ] {
+        fake.login_status(Some(status));
+        std::thread::sleep(Duration::from_millis(1_100));
+        assert_eq!(refusal(fetch(&mut vault)), expected, "{status}");
+    }
+    assert_eq!(fake.logins(), 5);
     assert_eq!(fake.reads(), 0);
 
     // The same Vault admits it once its role does.
+    fake.login_status(None);
     fake.admit(&other, true);
     std::thread::sleep(Duration::from_millis(1_100));
     settled(&mut vault).unwrap();
-    assert_eq!(fake.seen()[2].caller, other);
+    assert_eq!(fake.secret_reads()[0].caller, other);
 }
 
 #[test]
@@ -357,11 +569,20 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
     );
     assert_eq!(fake.reads(), reads);
 
-    // The late answers were dropped: the next read gets a new one.
+    // Vault issues a value and answers after the deadline. The answer is
+    // dropped: the read is a timeout, and the next read gets another value.
+    let issued = fake.issued().len();
+    fake.next(Script::Late(Duration::from_millis(400)));
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
     std::thread::sleep(Duration::from_millis(600));
     let late = fake.issued();
+    assert_eq!(
+        late.len().checked_sub(issued),
+        Some(1),
+        "the late value was not issued"
+    );
     let reply = settled(&mut vault).unwrap();
-    assert!(!late.contains(&reply.secret));
+    assert_ne!(&reply.secret, late.last().unwrap());
 }
 
 #[test]
@@ -375,64 +596,172 @@ fn the_token_is_replaced_before_it_runs_out() {
 
     // Two thirds of three seconds, with no read in between.
     let waited = Instant::now();
-    while fake.logins() < 2 {
-        assert!(waited.elapsed() < Duration::from_secs(5), "no new login");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_logins(&fake, 2);
     assert!(
         waited.elapsed() >= Duration::from_millis(1_800),
         "{:?}",
         waited.elapsed()
     );
     assert_eq!(fake.reads(), 0);
+    std::thread::sleep(Duration::from_millis(50));
     settled(&mut vault).unwrap();
-    let read = fake
-        .seen()
-        .into_iter()
-        .find(|s| s.method == Method::GET)
-        .unwrap();
+    let read = fake.secret_reads().remove(0);
     assert_eq!(read.token.as_deref(), Some("hvs.CAESIstandin0001"));
 }
 
 #[test]
-fn a_token_that_could_not_be_replaced_is_used_until_its_last_tenth_and_then_not() {
+fn a_replacement_does_not_hold_up_the_reads() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    fake.token_life(3);
+    fake.login_delay(Duration::from_millis(700));
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    settled(&mut vault).unwrap();
+    let first = fake.secret_reads().remove(0).token.unwrap();
+
+    // The replacement starts two seconds after the first login was asked
+    // for and takes 700 ms. A read while it goes on is answered at once,
+    // with the token in hand.
+    wait_for_logins(&fake, 2);
+    let started = Instant::now();
+    settled(&mut vault).unwrap();
+    assert!(
+        started.elapsed() < VAULT_DEADLINE,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(fake.secret_reads().pop().unwrap().token.unwrap(), first);
+
+    // Once it has ended, its token is used.
+    std::thread::sleep(Duration::from_millis(900));
+    settled(&mut vault).unwrap();
+    assert_ne!(fake.secret_reads().pop().unwrap().token.unwrap(), first);
+    assert_eq!(fake.logins(), 2);
+}
+
+#[test]
+fn a_login_slower_than_a_read_goes_on_and_serves_the_next_read() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    fake.login_delay(Duration::from_millis(700));
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+
+    // No probe. The first read starts a login, and gives up at its deadline.
+    let started = Instant::now();
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_millis(350),
+        "{:?}",
+        started.elapsed()
+    );
+    // The next waits for the same login, and also gives up.
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
+    assert_eq!(fake.logins(), 1);
+    // The login ends, and the read after it uses its token.
+    std::thread::sleep(Duration::from_millis(500));
+    settled(&mut vault).unwrap();
+    assert_eq!(fake.logins(), 1);
+    assert_eq!(fake.reads(), 1);
+}
+
+#[test]
+fn a_replacement_vault_refused_ends_the_token_in_hand() {
     let world = World::new();
     let fake = FakeVault::start(&world);
     fake.token_life(3);
     let mut vault = world.vault_at(fake.address, vec![billing()]);
     let start = Instant::now();
     vault.probe(PROBE).unwrap();
-    // The replacement, two seconds in, is refused.
+    settled(&mut vault).unwrap();
+    // The replacement, two seconds in, is refused: Vault no longer admits
+    // the gateway.
     fake.admit(&gateway(), false);
-    while fake.logins() < 2 {
-        assert!(start.elapsed() < Duration::from_secs(5), "no new login");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Still inside nine tenths of the token's life: the old token is used.
+    wait_for_logins(&fake, 2);
+    std::thread::sleep(Duration::from_millis(100));
+    // The token in hand has most of its life left, and is not used.
+    assert!(
+        start.elapsed() < Duration::from_millis(2_600),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.reads(), 1);
+    assert_eq!(fake.logins(), 2);
+}
+
+#[test]
+fn a_token_whose_replacement_could_not_be_made_is_used_until_its_last_tenth() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    fake.token_life(3);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    let start = Instant::now();
+    vault.probe(PROBE).unwrap();
+    // The replacement, two seconds in, finds Vault sealed.
+    fake.login_status(Some(503));
+    wait_for_logins(&fake, 2);
+    // Still inside nine tenths of the token's life: the token in hand is
+    // used.
     assert!(
         start.elapsed() < Duration::from_millis(2_500),
         "{:?}",
         start.elapsed()
     );
     settled(&mut vault).unwrap();
-    // Past them: a read must log in, and the login is refused.
-    std::thread::sleep(Duration::from_millis(2_800).saturating_sub(start.elapsed()));
+    assert_eq!(fake.reads(), 1);
+    // Past them, and less than a second after the failed replacement: no
+    // login, and an outage.
+    sleep_until(start, Duration::from_millis(2_800));
     assert_eq!(refusal(fetch(&mut vault)), VaultError::Unavailable);
+    assert_eq!(fake.logins(), 2);
+    // More than a second after it: a login, and Vault is still sealed.
+    sleep_until(start, Duration::from_millis(3_300));
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::Unavailable);
+    assert_eq!(fake.logins(), 3);
     assert_eq!(fake.reads(), 1);
 }
 
 #[test]
-fn the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent() {
-    use tatarus_core::{BackendName, Subject};
-    use tatarus_vault::{
-        CallerRole, CredentialReleaseRequest, DelegationTokenProof, ReleaseOutcome, ReleaseProof,
-        RouteKind, VaultBroker, VaultDenyReason,
-    };
-
+fn a_credential_does_not_outlive_the_token_that_read_it() {
     let world = World::new();
+    // Vault revokes the leases a token read when the token ends: a lease of
+    // four minutes read with a token of a hundred seconds ends with it.
     let fake = FakeVault::start(&world);
+    fake.token_life(100);
     let mut vault = world.vault_at(fake.address, vec![billing()]);
     vault.probe(PROBE).unwrap();
+    let reply = settled(&mut vault).unwrap();
+    assert!(
+        reply.expires_at <= T0.plus(Duration::from_secs(100)),
+        "{:?}",
+        reply.expires_at
+    );
+    assert!(
+        reply.expires_at >= T0.plus(Duration::from_secs(95)),
+        "{:?}",
+        reply.expires_at
+    );
+
+    // A token with no expiry does not shorten it.
+    let fake = FakeVault::start(&world);
+    fake.token_life(0);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    assert_eq!(
+        settled(&mut vault).unwrap().expires_at,
+        T0.plus(Duration::from_secs(240))
+    );
+}
+
+/// A broker request from the egress gateway for the billing credential on
+/// `route_kind`, under a delegation token for the billing API.
+fn release(
+    broker: &mut VaultBroker,
+    vault: &mut HashiCorpVault,
+    caller_role: CallerRole,
+    route_kind: RouteKind,
+) -> ReleaseOutcome {
     let target = BackendName::parse("billing-api").unwrap();
     let secret = reference().with_bound_backend(target.clone());
     let proof = ReleaseProof::DelegationToken(DelegationTokenProof {
@@ -444,47 +773,82 @@ fn the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent() {
         revoked: false,
         approval_digest: None,
     });
-    let request = |caller_role| CredentialReleaseRequest {
-        caller_role,
-        route_kind: RouteKind::ToolBackend,
-        target_backend: &target,
-        requires_brokered_credential: true,
-        secret_ref: Some(&secret),
-        proof: Some(&proof),
-        required_approval_digest: None,
-        action_digest: None,
-    };
+    broker.release_for_egress(
+        &CredentialReleaseRequest {
+            caller_role,
+            route_kind,
+            target_backend: &target,
+            requires_brokered_credential: true,
+            secret_ref: Some(&secret),
+            proof: Some(&proof),
+            required_approval_digest: None,
+            action_digest: None,
+        },
+        vault,
+        T0,
+    )
+}
+
+/// [`release`], asked again after a timeout, a few times.
+fn released(
+    broker: &mut VaultBroker,
+    vault: &mut HashiCorpVault,
+    route_kind: RouteKind,
+) -> ReleaseOutcome {
+    let mut last = release(broker, vault, CallerRole::EgressGateway, route_kind);
+    for _ in 0..8 {
+        match &last {
+            ReleaseOutcome::Outage(outage) if outage.detail == VaultError::Timeout => {}
+            ReleaseOutcome::NotRequired
+            | ReleaseOutcome::Denied { .. }
+            | ReleaseOutcome::Released { .. }
+            | ReleaseOutcome::Outage(_) => break,
+        }
+        last = release(broker, vault, CallerRole::EgressGateway, route_kind);
+    }
+    last
+}
+
+#[test]
+fn the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
     let mut broker = VaultBroker::default();
 
     // An agent never gets it, and Vault is not asked.
-    match broker.release_for_egress(&request(CallerRole::AgentWorkload), &mut vault, T0) {
+    match release(
+        &mut broker,
+        &mut vault,
+        CallerRole::AgentWorkload,
+        RouteKind::ToolBackend,
+    ) {
         ReleaseOutcome::Denied { detail, .. } => {
-            assert_eq!(detail, VaultDenyReason::DirectAgentReadForbidden);
+            assert_eq!(
+                detail,
+                tatarus_vault::VaultDenyReason::DirectAgentReadForbidden
+            );
         }
         other @ (ReleaseOutcome::NotRequired
         | ReleaseOutcome::Released { .. }
         | ReleaseOutcome::Outage(_)) => panic!("{other:?}"),
     }
     assert_eq!(fake.reads(), 0);
+    assert_eq!(fake.mount_checks(), 0);
 
-    let mut released = None;
-    for _ in 0..8 {
-        match broker.release_for_egress(&request(CallerRole::EgressGateway), &mut vault, T0) {
-            ReleaseOutcome::Released {
-                credential,
-                served_from_model_lease,
-            } => {
-                assert!(!served_from_model_lease);
-                released = Some(credential);
-                break;
-            }
-            ReleaseOutcome::Outage(outage) if outage.detail == VaultError::Timeout => {}
-            other @ (ReleaseOutcome::NotRequired
-            | ReleaseOutcome::Denied { .. }
-            | ReleaseOutcome::Outage(_)) => panic!("{other:?}"),
+    let credential = match released(&mut broker, &mut vault, RouteKind::ToolBackend) {
+        ReleaseOutcome::Released {
+            credential,
+            served_from_model_lease,
+        } => {
+            assert!(!served_from_model_lease);
+            credential
         }
-    }
-    let credential = released.unwrap();
+        other @ (ReleaseOutcome::NotRequired
+        | ReleaseOutcome::Denied { .. }
+        | ReleaseOutcome::Outage(_)) => panic!("{other:?}"),
+    };
     let value = fake.issued().last().unwrap().clone();
     assert_eq!(credential.header_name(), "x-api-key");
     assert_eq!(credential.format_egress_header_value(), value);
@@ -497,13 +861,15 @@ fn the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent() {
     fake.next(Script::ok(
         r#"{"lease_id":"","lease_duration":2764800,"data":{"password":"A1a-stored-value"},"wrap_info":null,"auth":null}"#,
     ));
-    match broker.release_for_egress(&request(CallerRole::EgressGateway), &mut vault, T0) {
+    match release(
+        &mut broker,
+        &mut vault,
+        CallerRole::EgressGateway,
+        RouteKind::ToolBackend,
+    ) {
         ReleaseOutcome::Outage(outage) => {
             assert_eq!(outage.http_status, 503);
-            assert_eq!(
-                outage.detail,
-                VaultError::NonCompliantCredential(CredentialError::ForbiddenCredentialKind)
-            );
+            assert_eq!(outage.detail, FORBIDDEN);
         }
         other @ (ReleaseOutcome::NotRequired
         | ReleaseOutcome::Denied { .. }
@@ -512,51 +878,85 @@ fn the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent() {
 }
 
 #[test]
-fn a_lease_longer_than_the_brokers_ceiling_is_refused_by_the_broker() {
-    use tatarus_core::{BackendName, Subject};
-    use tatarus_vault::{
-        CallerRole, CredentialReleaseRequest, DelegationTokenProof, ReleaseOutcome, ReleaseProof,
-        RouteKind, VaultBroker,
-    };
-
+fn a_model_routes_lease_covers_an_outage_and_not_a_withdrawal() {
     let world = World::new();
     let fake = FakeVault::start(&world);
-    // Vault's default for a database role: an hour.
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    let mut broker = VaultBroker::default();
+    let served = |outcome: ReleaseOutcome| match outcome {
+        ReleaseOutcome::Released {
+            served_from_model_lease,
+            ..
+        } => Ok(served_from_model_lease),
+        ReleaseOutcome::Outage(outage) => Err(outage.detail),
+        other @ (ReleaseOutcome::NotRequired | ReleaseOutcome::Denied { .. }) => {
+            panic!("{other:?}")
+        }
+    };
+
+    // A release on a model route keeps a lease of a minute.
+    assert_eq!(
+        served(released(&mut broker, &mut vault, RouteKind::ModelProvider)),
+        Ok(false)
+    );
+    // A sealed Vault is an outage, and the lease covers it.
+    fake.next(Script::status(503, r#"{"errors":["Vault is sealed"]}"#));
+    assert_eq!(
+        served(release(
+            &mut broker,
+            &mut vault,
+            CallerRole::EgressGateway,
+            RouteKind::ModelProvider
+        )),
+        Ok(true)
+    );
+
+    // Vault no longer admits the gateway and has revoked its tokens. The
+    // read is refused, the new login is refused, and the lease ends.
+    fake.admit(&gateway(), false);
+    fake.revoke_tokens();
+    assert_eq!(
+        served(release(
+            &mut broker,
+            &mut vault,
+            CallerRole::EgressGateway,
+            RouteKind::ModelProvider
+        )),
+        Err(VaultError::SecretNotFound)
+    );
+    assert_eq!(fake.logins(), 2);
+    // An outage after that finds no lease to serve.
+    fake.login_status(Some(503));
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(
+        served(release(
+            &mut broker,
+            &mut vault,
+            CallerRole::EgressGateway,
+            RouteKind::ModelProvider
+        )),
+        Err(VaultError::Unavailable)
+    );
+}
+
+#[test]
+fn a_lease_longer_than_the_brokers_ceiling_is_refused_by_the_broker() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    // Vault's default for a database role: an hour, read with a token that
+    // lives two.
     fake.store(
         VAULT_PATH,
         Stored::Leased {
             lease_seconds: 3_600,
         },
     );
+    fake.token_life(7_200);
     let mut vault = world.vault_at(fake.address, vec![billing()]);
     vault.probe(PROBE).unwrap();
-    let target = BackendName::parse("billing-api").unwrap();
-    let secret = reference().with_bound_backend(target.clone());
-    let proof = ReleaseProof::DelegationToken(DelegationTokenProof {
-        token_id: "jti_02".to_owned(),
-        subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
-        tenant_id: TENANT.to_owned(),
-        audience: target.clone(),
-        expires_at: T0.plus(Duration::from_secs(600)),
-        revoked: false,
-        approval_digest: None,
-    });
     let mut broker = VaultBroker::default();
-    let outcome = broker.release_for_egress(
-        &CredentialReleaseRequest {
-            caller_role: CallerRole::EgressGateway,
-            route_kind: RouteKind::ToolBackend,
-            target_backend: &target,
-            requires_brokered_credential: true,
-            secret_ref: Some(&secret),
-            proof: Some(&proof),
-            required_approval_digest: None,
-            action_digest: None,
-        },
-        &mut vault,
-        T0,
-    );
-    match outcome {
+    match released(&mut broker, &mut vault, RouteKind::ToolBackend) {
         ReleaseOutcome::Outage(outage) => assert_eq!(
             outage.detail,
             VaultError::NonCompliantCredential(CredentialError::LifetimeTooLong {
@@ -606,6 +1006,16 @@ fn a_configuration_is_checked_before_anything_starts() {
     let mut no_field = billing();
     no_field.field = "data/password".to_owned();
     assert_eq!(refused(vec![no_field]), ConfigError::Field { index: 0 });
+    // An engine whose values are stored, whatever a read of it says.
+    for engine in ["kv", "KV", "kv-v2", "generic", "cubbyhole", "", "data/base"] {
+        let mut secret = billing();
+        secret.engine = engine.to_owned();
+        assert_eq!(
+            refused(vec![secret]),
+            ConfigError::Engine { index: 0 },
+            "{engine:?}"
+        );
+    }
     for (header_name, header_prefix, kind, error) in [
         (
             "host",
@@ -671,6 +1081,13 @@ fn a_configuration_is_checked_before_anything_starts() {
     let vault = start(vec![billing(), globex]).unwrap();
     assert_eq!(vault.secrets(), 2);
 
+    let start_with = |config| {
+        HashiCorpVault::start(
+            config,
+            world.client(&gateway()),
+            std::sync::Arc::new(tatarus_core::SystemClock),
+        )
+    };
     for (mount, role) in [
         ("cert", ""),
         ("", "tatarus"),
@@ -680,13 +1097,16 @@ fn a_configuration_is_checked_before_anything_starts() {
         let mut config = common::config(address, vec![billing()]);
         config.login.mount = mount.to_owned();
         config.login.role = role.to_owned();
-        match HashiCorpVault::start(
-            config,
-            world.client(&gateway()),
-            std::sync::Arc::new(tatarus_core::SystemClock),
-        ) {
+        match start_with(config) {
             Err(HashiCorpError::Config(ConfigError::Login)) => {}
             other => panic!("{mount} {role}: {other:?}"),
         }
+    }
+    // No identity Vault's listener could prove.
+    let mut config = common::config(address, vec![billing()]);
+    config.server.expected = ExpectedServer::AnyOf(BTreeSet::new());
+    match start_with(config) {
+        Err(HashiCorpError::Config(ConfigError::Server)) => {}
+        other => panic!("{other:?}"),
     }
 }

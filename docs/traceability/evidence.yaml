@@ -178,19 +178,29 @@ evidence:
   - tatarus-vault::vault_broker_security::enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversal
   - tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug
   - tatarus-vault-hashicorp::vault::a_value_vault_stores_is_never_released_as_a_short_lived_one
+  - tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine
+  - tatarus-vault-hashicorp::vault::a_credential_does_not_outlive_the_token_that_read_it
   - tatarus-vault-hashicorp::vault::a_lease_longer_than_the_brokers_ceiling_is_refused_by_the_broker
   shows: '`EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose expiry
     lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens, long-lived static
     secrets, over-TTL expiries and already-expired credentials. The HashiCorp Vault adapter releases
-    only a reply with a lease and dates the credential from the lease: stored key value secrets (version
-    1 with or without a ttl, version 2) and replies that carry a Vault token or a wrapping token are refused,
-    and a lease longer than the ceiling of the broker is refused by the broker.
+    only a reply with a lease and dates the credential from the lease, or from what is left of the life
+    of the token that read it if that is shorter: stored key value secrets (version 1 with or without a
+    ttl, version 2) and replies that carry a Vault token or a wrapping token are refused, and a lease longer
+    than the ceiling of the broker is refused by the broker. It reads only from a mount whose type is
+    the configured engine, which it asks Vault once for each token: a key value mount with leased_passthrough,
+    which answers with a lease of a stored value, is never read, also from a server that does not name
+    the engine in its replies, as OpenBao does not, and a reply that names another engine is refused.
+    The configuration refuses the key value engine and cubbyhole.
 
     '
-  not_shown: 'In CI, a third-party service that refuses the credential after its expiry. By hand only:
-    against Vault 1.18.5 and PostgreSQL 16.15, a released database password logs in, and stops working
-    once Vault ends its lease (tests/live_vault.rs, ignored; the lease was revoked rather than waited
-    out). That a lease ends the credential is taken from Vault (VH6).
+  not_shown: 'In CI, a third-party service that refuses the credential after its expiry. By hand only
+    (tests/live_vault.rs, ignored), against Vault 1.18.5 and OpenBao 2.7.3 with PostgreSQL 16.15: a released
+    database password logs in, and stops working once Vault ends its lease (revoked with -sync rather
+    than waited out); a credential of a four-minute lease read with a 20-second token is gone from PostgreSQL
+    when the token ends; a leased_passthrough mount and a transit key are refused. That a lease ends the
+    credential is taken from Vault, and an engine of the configured type that leases a value it does
+    not end would be released (VH6).
 
     '
 - requirement: ARCH-179
@@ -5317,16 +5327,22 @@ evidence:
   - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
   - tatarus-vault::property_invariants::deadline_is_strictly_250_ms
   - tatarus-vault-hashicorp::vault::the_deadline_holds_and_a_late_answer_is_not_used
+  - tatarus-vault-hashicorp::vault::a_replacement_does_not_hold_up_the_reads
+  - tatarus-vault-hashicorp::vault::a_login_slower_than_a_read_goes_on_and_serves_the_next_read
   shows: '`VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed
     <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout`
     (HTTP 503). The HashiCorp Vault adapter waits at most the shorter of the deadline of the caller
     and 250 ms, also when the caller offers more, and a Vault that answers in 400 ms is a timeout at about
-    250 ms whose late answer is not used.
+    250 ms. A value Vault issued and answered after the deadline is not used: the next read gets another.
+    Logins run beside the reads: a read during a 700 ms replacement of the token is answered at once
+    with the token in hand, and a login slower than the deadline of a read goes on and serves the next
+    read, with no second login.
 
     '
   not_shown: 'The 240 ms and 260 ms delays of the verification against a real vault: the delay here is
-    a scripted one. A token replacement on the worker can delay a read (VH7). By hand, against Vault 1.18.5
-    on one container, 50 database credentials took 7.6 ms at most (VH12).
+    a scripted one. By hand only, against Vault 1.18.5 and OpenBao 2.7.3 on one container (VH12), three runs against each: a database credential in a median of 4.6 to 5.1 ms (slowest
+    9.3 ms) and a read of a transit key in a median of 0.96 to 1.41 ms (99th percentile 1.9 to 4.5 ms,
+    slowest 5.8 ms).
 
     '
 - requirement: DEP-121
@@ -5352,9 +5368,13 @@ evidence:
   tests:
   - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
   - tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease
+  - tatarus-vault-hashicorp::vault::a_model_routes_lease_covers_an_outage_and_not_a_withdrawal
   shows: 'While the vault is unavailable, a `ModelProvider` route continues on its existing provider credential
     lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE` (60,000 ms), and strictly
-    returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease).
+    returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease). With the
+    HashiCorp Vault adapter as the port, a sealed Vault is an outage that the lease covers, and a Vault
+    that no longer admits the gateway is not: the refused login ends the lease, and a later outage finds
+    none to serve.
 
     '
   not_shown: 'Wall-clock lease expiry against a live LLM provider proxy.
@@ -6163,25 +6183,32 @@ evidence:
   - tatarus-vault-hashicorp::vault::a_reference_that_is_not_configured_is_not_asked_about
   - tatarus-vault-hashicorp::vault::a_server_that_is_not_the_configured_vault_is_asked_nothing
   - tatarus-vault-hashicorp::vault::a_revoked_token_is_replaced_by_one_new_login
+  - tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine
+  - tatarus-vault-hashicorp::vault::a_403_keeps_the_token_in_hand_and_each_path_has_its_own_budget
+  - tatarus-vault-hashicorp::vault::a_refused_login_is_a_refusal_and_is_not_tried_again_at_once
   shows: 'Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe
     `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at
     the egress boundary while refusing direct agent reads and scrubbing echoed credentials. `tatarus-vault-hashicorp`
-    is the port over the HTTP API of HashiCorp Vault: a login through the certificate auth method with
-    the SVID of the workload, so that no Vault credential is configured, then a GET of the path the configuration
-    names for the reference, over mutual TLS to a server that proved a configured SPIFFE ID. A reference
-    that is not configured, or not a HashiCorp Vault one, is not asked about, and a server with another
-    identity or from another authority is sent nothing. Only a reply with a lease is released, with
-    the lease as its life. Through `VaultBroker`, the leased credential goes to the egress gateway in
-    the configured header and is scrubbed from text echoed back, and a request by an agent is refused
-    before Vault is asked. The Vault in these tests is a scripted one that answers in the shapes Vault
-    1.18.5 answers in.
+    is the port over the HTTP API of HashiCorp Vault and OpenBao: a login through the certificate auth
+    method with the SVID of the workload, so that no Vault credential is configured, then, once for each
+    token, a question about what is mounted at the path, and a GET of the path the configuration names
+    for the reference, over mutual TLS to a server that proved a configured SPIFFE ID. A reference that
+    is not configured, or not a HashiCorp Vault one, is not asked about, and a server with another identity
+    or from another authority is sent nothing. Only a reply with a lease, from a mount of the configured
+    engine, is released, with the lease as its life. A revoked token is replaced by one new login; a
+    403 keeps the token in hand and starts at most one login every ten seconds for each path; a login
+    Vault refused is a refusal, not an outage. Through `VaultBroker`, the leased credential goes to the
+    egress gateway in the configured header and is scrubbed from text echoed back, and a request by an
+    agent is refused before Vault is asked. The Vault in these tests is a scripted one that answers in
+    the shapes Vault 1.18.5 answers in.
 
     '
   not_shown: 'The broker on a deployed egress path: no crate outside tatarus-vault calls it, so no tool
-    call through a gateway gets a credential from Vault (VH1). A real Vault in CI: the seven tests in
-    tests/live_vault.rs are ignored without TATARUS_VAULT_BIN and were run by hand against Vault 1.18.5
-    and PostgreSQL 16.15 (VH12). OpenBao, and adapters for AWS Secrets Manager, GCP Secret Manager and
-    Azure Key Vault. Credentials that Vault issues without a lease (VH4).
+    call through a gateway gets a credential from Vault (VH1). A real Vault or OpenBao in CI: the nine
+    tests in tests/live_vault.rs are ignored without TATARUS_VAULT_BIN and were run by hand against Vault
+    1.18.5 and OpenBao 2.7.3 with PostgreSQL 16.15 (VH12). Adapters for AWS Secrets Manager, GCP Secret
+    Manager and Azure Key Vault. Credentials that Vault issues without a lease (VH4). Access taken away
+    at the role ends only when the token in hand is replaced or revoked (VH13).
 
     '
 - requirement: RMP-059

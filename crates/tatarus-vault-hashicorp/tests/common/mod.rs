@@ -2,18 +2,20 @@
 //! certificate authority, client identities, and a stand-in for a Vault
 //! server behind a listener that speaks mutual TLS.
 //!
-//! The stand-in answers a certificate login and reads of secrets in the
-//! shapes a real Vault 1.18.5 answers in (read from one by hand): a login
-//! reply with `auth.client_token`, a leased secret with `lease_id` and
-//! `lease_duration`, `403` with `permission denied` for a token it does not
-//! know, `404` with an empty `errors` list. A test can queue an answer of
-//! its own for the next read.
+//! The stand-in answers a certificate login, the question of what is
+//! mounted at a path, and reads of secrets, in the shapes a real Vault
+//! 1.18.5 answers in (read from one by hand): a login reply with
+//! `auth.client_token`, a mount with `data.type` and `data.path`, a leased
+//! secret with `lease_id` and `lease_duration`, `403` with `permission
+//! denied` for a token it does not know, `404` with an empty `errors` list.
+//! A test can queue an answer of its own for the next read, or for the
+//! next question about a mount.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,7 +39,10 @@ pub(crate) const ROLE: &str = "tatarus";
 pub(crate) const TENANT: &str = "acme";
 pub(crate) const REFERENCE: &str = "billing/api-key";
 pub(crate) const VAULT_PATH: &str = "database/creds/billing";
+pub(crate) const ENGINE: &str = "database";
 pub(crate) const FIELD: &str = "password";
+/// Where Vault says what is mounted at a path.
+pub(crate) const MOUNTS: &str = "/v1/sys/internal/ui/mounts/";
 /// The time the adapter's clock reads.
 pub(crate) const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -68,6 +73,7 @@ pub(crate) fn billing() -> SecretSpec {
         tenant_id: TENANT.to_owned(),
         reference: REFERENCE.to_owned(),
         vault_path: VAULT_PATH.to_owned(),
+        engine: ENGINE.to_owned(),
         field: FIELD.to_owned(),
         header_name: "x-api-key".to_owned(),
         header_prefix: String::new(),
@@ -159,8 +165,12 @@ pub(crate) fn config(address: SocketAddr, secrets: Vec<SecretSpec>) -> HashiCorp
 pub(crate) enum Script {
     /// This status and body.
     Answer { status: u16, body: Vec<u8> },
-    /// Nothing for this long, and then the usual answer.
+    /// Nothing for this long, and then the usual answer. A request the
+    /// caller gives up on in the meantime is dropped, and nothing is
+    /// issued for it.
     Silence(Duration),
+    /// The usual answer, issued at once and sent this much later.
+    Late(Duration),
 }
 
 impl Script {
@@ -183,6 +193,9 @@ pub(crate) enum Stored {
     /// A new value under a new lease of this many seconds at each read, as
     /// a dynamic secrets engine gives.
     Leased { lease_seconds: u64 },
+    /// The same value at each read, under a lease of this many seconds, as
+    /// a key value version 1 mount with `leased_passthrough` answers.
+    Passthrough { lease_seconds: u64, value: String },
 }
 
 /// One request as the stand-in received it.
@@ -203,10 +216,21 @@ struct State {
     token_seconds: Mutex<u64>,
     /// Who may log in.
     admitted: Mutex<BTreeSet<SpiffeId>>,
+    /// How long a login takes.
+    login_delay: Mutex<Duration>,
+    /// A status every login is answered with, in place of logging in.
+    login_status: Mutex<Option<u16>>,
     secrets: Mutex<BTreeMap<String, Stored>>,
-    /// Paths a token's policy does not allow.
+    /// The engines mounted, by the path they are mounted at (with its `/`).
+    mounts: Mutex<BTreeMap<String, String>>,
+    /// Paths a token's policy does not allow to be read.
     denied: Mutex<BTreeSet<String>>,
+    /// Paths under a mount the token's policy allows nothing on.
+    denied_mounts: Mutex<BTreeSet<String>>,
+    /// Whether replies leave `mount_type` out, as OpenBao's do.
+    no_mount_type: AtomicBool,
     scripts: Mutex<VecDeque<Script>>,
+    mount_scripts: Mutex<VecDeque<Script>>,
     held: Mutex<Option<Script>>,
     seen: Mutex<Vec<Seen>>,
     /// The values it handed out, in order.
@@ -235,12 +259,21 @@ impl FakeVault {
             tokens: Mutex::new(BTreeSet::new()),
             token_seconds: Mutex::new(300),
             admitted: Mutex::new(BTreeSet::from([gateway()])),
+            login_delay: Mutex::new(Duration::ZERO),
+            login_status: Mutex::new(None),
             secrets: Mutex::new(BTreeMap::from([(
                 VAULT_PATH.to_owned(),
                 Stored::Leased { lease_seconds: 240 },
             )])),
+            mounts: Mutex::new(BTreeMap::from([(
+                "database/".to_owned(),
+                ENGINE.to_owned(),
+            )])),
             denied: Mutex::new(BTreeSet::new()),
+            denied_mounts: Mutex::new(BTreeSet::new()),
+            no_mount_type: AtomicBool::new(false),
             scripts: Mutex::new(VecDeque::new()),
+            mount_scripts: Mutex::new(VecDeque::new()),
             held: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
             issued: Mutex::new(Vec::new()),
@@ -277,6 +310,11 @@ impl FakeVault {
         self.state.scripts.lock().unwrap().push_back(script);
     }
 
+    /// Queues what happens to the next question about a mount.
+    pub(crate) fn next_mount(&self, script: Script) {
+        self.state.mount_scripts.lock().unwrap().push_back(script);
+    }
+
     /// Makes `script` what happens to every read that has none queued,
     /// until [`FakeVault::release`].
     pub(crate) fn hold(&self, script: Script) {
@@ -296,6 +334,39 @@ impl FakeVault {
     /// Issues tokens that live `seconds`.
     pub(crate) fn token_life(&self, seconds: u64) {
         *self.state.token_seconds.lock().unwrap() = seconds;
+    }
+
+    /// Takes `delay` over each login.
+    pub(crate) fn login_delay(&self, delay: Duration) {
+        *self.state.login_delay.lock().unwrap() = delay;
+    }
+
+    /// Answers each login with `status`, or, with `None`, logs in again.
+    pub(crate) fn login_status(&self, status: Option<u16>) {
+        *self.state.login_status.lock().unwrap() = status;
+    }
+
+    /// Mounts an engine of type `engine` at `path`, which ends with `/`.
+    pub(crate) fn mount(&self, path: &str, engine: &str) {
+        self.state
+            .mounts
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), engine.to_owned());
+    }
+
+    /// Makes the token's policy allow nothing under the mount of `path`.
+    pub(crate) fn deny_mount(&self, path: &str) {
+        self.state
+            .denied_mounts
+            .lock()
+            .unwrap()
+            .insert(path.to_owned());
+    }
+
+    /// Leaves `mount_type` out of the replies, as OpenBao does.
+    pub(crate) fn as_openbao(&self) {
+        self.state.no_mount_type.store(true, Ordering::SeqCst);
     }
 
     /// Lets `id` log in, or not.
@@ -335,11 +406,24 @@ impl FakeVault {
             .count()
     }
 
-    /// How many reads it received.
+    /// How many reads of secrets it received.
     pub(crate) fn reads(&self) -> usize {
+        self.secret_reads().len()
+    }
+
+    /// The reads of secrets it received.
+    pub(crate) fn secret_reads(&self) -> Vec<Seen> {
+        self.seen()
+            .into_iter()
+            .filter(|seen| seen.method == Method::GET && !seen.path.starts_with(MOUNTS))
+            .collect()
+    }
+
+    /// How many questions about a mount it received.
+    pub(crate) fn mount_checks(&self) -> usize {
         self.seen()
             .iter()
-            .filter(|seen| seen.method == Method::GET)
+            .filter(|seen| seen.method == Method::GET && seen.path.starts_with(MOUNTS))
             .count()
     }
 
@@ -396,6 +480,14 @@ async fn answer(
         caller: caller.clone(),
     });
     if method == Method::POST && path == "/v1/auth/cert/login" {
+        let delay = *state.login_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let status = *state.login_status.lock().unwrap();
+        if let Some(status) = status {
+            return json(status, r#"{"errors":["the stand-in's login status"]}"#);
+        }
         let admitted = state.admitted.lock().unwrap().contains(&caller);
         if !admitted || body != format!("{{\"name\":\"{ROLE}\"}}").as_bytes() {
             return json(
@@ -417,27 +509,38 @@ async fn answer(
     if method != Method::GET {
         return json(405, r#"{"errors":[]}"#);
     }
-    let script = {
-        let queued = state.scripts.lock().unwrap().pop_front();
-        queued.or_else(|| state.held.lock().unwrap().clone())
-    };
-    match script {
-        Some(Script::Answer { status, body }) => return json(status, body),
-        Some(Script::Silence(wait)) => tokio::time::sleep(wait).await,
-        None => {}
-    }
     let known = tokens.len() == 1
         && tokens
             .first()
             .is_some_and(|token| state.tokens.lock().unwrap().contains(token));
+    if let Some(asked) = path.strip_prefix(MOUNTS) {
+        return mount_answer(&state, asked, known).await;
+    }
+    let script = {
+        let queued = state.scripts.lock().unwrap().pop_front();
+        queued.or_else(|| state.held.lock().unwrap().clone())
+    };
+    let mut late = None;
+    match script {
+        Some(Script::Answer { status, body }) => return json(status, body),
+        Some(Script::Silence(wait)) => tokio::time::sleep(wait).await,
+        Some(Script::Late(wait)) => late = Some(wait),
+        None => {}
+    }
     let Some(vault_path) = path.strip_prefix("/v1/") else {
         return json(404, r#"{"errors":[]}"#);
     };
     if !known || state.denied.lock().unwrap().contains(vault_path) {
         return json(403, r#"{"errors":["permission denied"]}"#);
     }
+    let mount_type = if state.no_mount_type.load(Ordering::SeqCst) {
+        String::new()
+    } else {
+        let engine = mount_of(&state, vault_path).map_or(String::new(), |(_, engine)| engine);
+        format!(",\"mount_type\":\"{engine}\"")
+    };
     let stored = state.secrets.lock().unwrap().get(vault_path).cloned();
-    match stored {
+    let answer = match stored {
         Some(Stored::Leased { lease_seconds }) => {
             let n = state.counter.fetch_add(1, Ordering::SeqCst);
             let value = format!("A1a-stand-in-password-{n:04}");
@@ -445,12 +548,77 @@ async fn answer(
             json(
                 200,
                 format!(
-                    r#"{{"request_id":"r-{n}","lease_id":"{vault_path}/lease-{n}","renewable":true,"lease_duration":{lease_seconds},"data":{{"password":"{value}","username":"v-cert-{n}"}},"wrap_info":null,"warnings":null,"auth":null,"mount_type":"database"}}"#
+                    r#"{{"request_id":"r-{n}","lease_id":"{vault_path}/lease-{n}","renewable":true,"lease_duration":{lease_seconds},"data":{{"password":"{value}","username":"v-cert-{n}"}},"wrap_info":null,"warnings":null,"auth":null{mount_type}}}"#
+                ),
+            )
+        }
+        Some(Stored::Passthrough {
+            lease_seconds,
+            value,
+        }) => {
+            let n = state.counter.fetch_add(1, Ordering::SeqCst);
+            state.issued.lock().unwrap().push(value.clone());
+            json(
+                200,
+                format!(
+                    r#"{{"request_id":"r-{n}","lease_id":"{vault_path}/passthrough-{n}","renewable":true,"lease_duration":{lease_seconds},"data":{{"password":"{value}","ttl":"{lease_seconds}s"}},"wrap_info":null,"warnings":null,"auth":null{mount_type}}}"#
                 ),
             )
         }
         None => json(404, r#"{"errors":[]}"#),
+    };
+    if let Some(wait) = late {
+        tokio::time::sleep(wait).await;
     }
+    answer
+}
+
+/// The mount `vault_path` is under and its engine: the longest that
+/// matches.
+fn mount_of(state: &State, vault_path: &str) -> Option<(String, String)> {
+    let under = format!("{vault_path}/");
+    state
+        .mounts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(mount, _)| under.starts_with(mount.as_str()))
+        .max_by_key(|(mount, _)| mount.len())
+        .map(|(mount, engine)| (mount.clone(), engine.clone()))
+}
+
+/// What Vault answers to `GET /v1/sys/internal/ui/mounts/<asked>`: what is
+/// mounted there, for a token whose policy allows something under the
+/// mount, and `403` otherwise, for a mount that does not exist as well.
+async fn mount_answer(state: &State, asked: &str, known: bool) -> Response<Full<Bytes>> {
+    let script = state.mount_scripts.lock().unwrap().pop_front();
+    match script {
+        Some(Script::Answer { status, body }) => return json(status, body),
+        Some(Script::Silence(wait) | Script::Late(wait)) => tokio::time::sleep(wait).await,
+        None => {}
+    }
+    if !known {
+        return json(403, r#"{"errors":["permission denied"]}"#);
+    }
+    let refused = json(
+        403,
+        format!(
+            r#"{{"errors":["preflight capability check returned 403, please ensure client's policies grant access to path \"{asked}/\""]}}"#
+        ),
+    );
+    if state.denied_mounts.lock().unwrap().contains(asked) {
+        return refused;
+    }
+    let Some((mount, engine)) = mount_of(state, asked) else {
+        return refused;
+    };
+    let n = state.counter.load(Ordering::SeqCst);
+    json(
+        200,
+        format!(
+            r#"{{"request_id":"m-{n}","lease_id":"","renewable":false,"lease_duration":0,"data":{{"accessor":"{engine}_1","config":{{"default_lease_ttl":0,"force_no_cache":false,"max_lease_ttl":0}},"description":"","external_entropy_access":false,"local":false,"options":null,"path":"{mount}","plugin_version":"","running_plugin_version":"v1.18.5+builtin.vault","running_sha256":"","seal_wrap":false,"type":"{engine}","uuid":"u-{n}"}},"wrap_info":null,"warnings":null,"auth":null}}"#
+        ),
+    )
 }
 
 /// The TLS side of a listener that proves `id` with a certificate from `ca`

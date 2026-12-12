@@ -10,8 +10,10 @@
 //! - reads the secret with `GET` over the mutual TLS client of
 //!   `tatarus-net`, from a Vault listener that proves a configured SPIFFE
 //!   ID, inside the broker's 250 ms deadline (`DEP-120`);
-//! - releases only a value that Vault leased, with the lease as its life,
-//!   so that a stored secret, which does not expire, is never released as a
+//! - releases only a value that Vault leased, from a mount whose type is
+//!   the engine the configuration names, with the lease as its life, or
+//!   what is left of the Vault token's life if that is shorter, so that a
+//!   stored secret, which does not expire, is never released as a
 //!   short-lived one (`ARCH-177`).
 //!
 //! It logs in with Vault's TLS certificate auth method and the workload's
@@ -45,8 +47,9 @@
 //!     secrets: vec![SecretSpec {
 //!         tenant_id: "acme".to_owned(),
 //!         reference: "billing/api-key".to_owned(),
-//!         vault_path: "billing-keys/creds/gateway".to_owned(),
-//!         field: "api_key".to_owned(),
+//!         vault_path: "database/creds/billing".to_owned(),
+//!         engine: "database".to_owned(),
+//!         field: "password".to_owned(),
 //!         header_name: "x-api-key".to_owned(),
 //!         header_prefix: String::new(),
 //!         kind: CredentialKind::ShortLivedApiKey,
@@ -66,7 +69,7 @@ mod reply;
 mod vault;
 
 pub use config::{
-    CertLogin, ConfigError, HashiCorpConfig, MAX_FIELD_LEN, MAX_LOGIN_NAME_LEN, MAX_VAULT_PATH_LEN,
-    SecretSpec,
+    CertLogin, ConfigError, HashiCorpConfig, MAX_ENGINE_LEN, MAX_FIELD_LEN, MAX_LOGIN_NAME_LEN,
+    MAX_VAULT_PATH_LEN, SecretSpec,
 };
 pub use vault::{HashiCorpError, HashiCorpVault, MAX_PROBE_TIMEOUT};

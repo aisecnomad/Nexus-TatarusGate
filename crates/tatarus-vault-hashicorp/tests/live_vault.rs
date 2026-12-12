@@ -1,6 +1,8 @@
-//! The adapter against a real Vault.
+//! The adapter against a real Vault, or a real OpenBao.
 //!
-//! Ignored unless asked for, and they need a Vault binary:
+//! Ignored unless asked for, and they need a Vault binary, or OpenBao's
+//! `bao`, which reads the same flags and the same `VAULT_ADDR` and
+//! `VAULT_TOKEN`:
 //!
 //! ```text
 //! TATARUS_VAULT_BIN=/path/to/vault \
@@ -34,7 +36,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{World, gateway, reference, spec, spiffe, vault_id};
+use common::{World, billing, gateway, reference, spec, spiffe, vault_id};
 use tatarus_core::{BackendName, Clock, ManualClock, SpiffeId, Subject, SystemClock, UnixMillis};
 use tatarus_net::{Address, Destination, ExpectedServer};
 use tatarus_vault::{
@@ -136,12 +138,21 @@ impl LiveVault {
     }
 
     fn try_cli(&self, args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
+        self.run_cli(ROOT, args, stdin)
+    }
+
+    /// Runs the Vault CLI with `token` against the development listener.
+    fn try_cli_as(&self, token: &str, args: &[&str]) -> (bool, String, String) {
+        self.run_cli(token, args, None)
+    }
+
+    fn run_cli(&self, token: &str, args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
         let mut child = Command::new(&self.bin)
             .args(args)
             .env_clear()
             .env("HOME", self.dir.path())
             .env("VAULT_ADDR", format!("http://{}", self.dev))
-            .env("VAULT_TOKEN", ROOT)
+            .env("VAULT_TOKEN", token)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -174,29 +185,51 @@ impl LiveVault {
 
     fn cli_with(&self, args: &[&str], stdin: Option<&str>) -> String {
         let (ok, stdout, stderr) = self.try_cli(args, stdin);
-        assert!(ok, "vault {args:?}: {stderr}");
+        // The database's URL holds its administrator's password.
+        let shown: Vec<&str> = args
+            .iter()
+            .map(|arg| {
+                if arg.starts_with("connection_url=") {
+                    "connection_url=<withheld>"
+                } else {
+                    arg
+                }
+            })
+            .collect();
+        assert!(ok, "vault {shown:?}: {stderr}");
         stdout
     }
 
-    /// The certificate auth method with a role for the gateway, a policy
-    /// that reads the paths of these tests, and the secrets Vault stores.
+    /// The certificate auth method with two roles for the gateway, one
+    /// whose tokens live five minutes and one whose tokens live twenty
+    /// seconds; a policy that reads the paths of these tests; the secrets
+    /// Vault stores; a transit key, which is read without a lease; and the
+    /// database engine, not yet connected.
     fn configure(&self) {
         let bundle = format!("certificate=@{}", self.path("bundle.pem").display());
         self.cli(&["auth", "enable", "cert"]);
-        self.cli(&[
-            "write",
-            "auth/cert/certs/tatarus",
-            &bundle,
-            &format!("allowed_uri_sans={}", gateway()),
-            "token_policies=egress",
-            "token_ttl=300",
-        ]);
+        for (role, ttl) in [
+            ("tatarus", "token_ttl=300"),
+            ("tatarus-short", "token_ttl=20"),
+        ] {
+            self.cli(&[
+                "write",
+                &format!("auth/cert/certs/{role}"),
+                &bundle,
+                &format!("allowed_uri_sans={}", gateway()),
+                "token_policies=egress",
+                ttl,
+            ]);
+        }
         self.cli_with(
             &["policy", "write", "egress", "-"],
             Some(
                 "path \"kv1/finance/*\" { capabilities = [\"read\"] }\n\
+                 path \"lkv/finance/*\" { capabilities = [\"read\"] }\n\
                  path \"secret/data/finance/*\" { capabilities = [\"read\"] }\n\
-                 path \"database/creds/billing\" { capabilities = [\"read\"] }\n",
+                 path \"transit/keys/finance\" { capabilities = [\"read\"] }\n\
+                 path \"database/creds/billing\" { capabilities = [\"read\"] }\n\
+                 path \"database/creds/nothing\" { capabilities = [\"read\"] }\n",
             ),
         );
         self.cli(&["secrets", "enable", "-path=kv1", "-version=1", "kv"]);
@@ -215,12 +248,30 @@ impl LiveVault {
         ]);
         self.cli(&["secrets", "enable", "-path=other", "-version=1", "kv"]);
         self.cli(&["write", "other/api", "password=A1a-stored-value"]);
+        // A key value mount that answers with a lease: what is stored in it
+        // outlives the lease.
+        self.cli(&[
+            "secrets",
+            "enable",
+            "-path=lkv",
+            "-version=1",
+            "-options=leased_passthrough=true",
+            "kv",
+        ]);
+        self.cli(&[
+            "write",
+            "lkv/finance/api",
+            "password=A1a-stored-value",
+            "ttl=2m",
+        ]);
+        self.cli(&["secrets", "enable", "transit"]);
+        self.cli(&["write", "-f", "transit/keys/finance"]);
+        self.cli(&["secrets", "enable", "database"]);
     }
 
     /// Vault's database engine on the PostgreSQL at `url`, with a role whose
     /// credentials live four minutes.
     fn configure_database(&self, url: &str) {
-        self.cli(&["secrets", "enable", "database"]);
         self.cli(&[
             "write",
             "database/config/billing",
@@ -254,12 +305,17 @@ impl LiveVault {
     }
 
     fn config(&self, secrets: Vec<SecretSpec>) -> HashiCorpConfig {
+        self.config_as("tatarus", secrets)
+    }
+
+    /// The configuration, logging in under the certificate role `role`.
+    fn config_as(&self, role: &str, secrets: Vec<SecretSpec>) -> HashiCorpConfig {
         HashiCorpConfig {
             server: Destination {
                 address: Address::from(self.tls),
                 expected: ExpectedServer::Exact(vault_id()),
             },
-            login: CertLogin::cert("tatarus"),
+            login: CertLogin::cert(role),
             secrets,
         }
     }
@@ -277,7 +333,10 @@ impl LiveVault {
 }
 
 impl Drop for LiveVault {
+    /// Revokes what the database engine issued, whether or not the test
+    /// passed, so that no role is left in PostgreSQL, and stops the server.
     fn drop(&mut self) {
+        drop(self.try_cli(&["lease", "revoke", "-sync", "-prefix", "database/"], None));
         drop(self.child.kill());
         drop(self.child.wait());
     }
@@ -287,14 +346,30 @@ fn manual() -> Arc<dyn Clock> {
     Arc::new(ManualClock::new(T0))
 }
 
-/// The stored secrets, each named by its own reference.
+/// A secret at `vault_path`, from an engine of type `engine`, whose
+/// credential is the member `field`.
+fn spec_of(reference: &str, vault_path: &str, engine: &str, field: &str) -> SecretSpec {
+    SecretSpec {
+        engine: engine.to_owned(),
+        field: field.to_owned(),
+        ..spec(reference, vault_path)
+    }
+}
+
+/// The secrets these tests read, each named by its own reference. All but
+/// the transit key are configured as the database engine's, as a mistake
+/// would.
 fn stored() -> Vec<SecretSpec> {
     vec![
         spec("finance/with-ttl", "kv1/finance/with-ttl"),
         spec("finance/plain", "kv1/finance/plain"),
         spec("finance/kv2", "secret/data/finance/api"),
+        spec("finance/passthrough", "lkv/finance/api"),
         spec("finance/other", "other/api"),
-        spec("finance/missing", "kv1/finance/missing"),
+        spec("finance/missing", "database/creds/nothing"),
+        // Transit answers a read of a key with no lease. The member `type`
+        // is a string: the name of the key's algorithm.
+        spec_of("finance/transit", "transit/keys/finance", "transit", "type"),
     ]
 }
 
@@ -324,11 +399,18 @@ fn live_a_value_vault_stores_is_never_released() {
     let forbidden = Err(VaultError::NonCompliantCredential(
         CredentialError::ForbiddenCredentialKind,
     ));
-    // Version 1 with a `ttl`, version 1 without, version 2.
+    // The key value engine, version 1 with a `ttl`, version 1 without,
+    // version 2, and version 1 with `leased_passthrough`, which answers
+    // with a lease. Vault says the mount is `kv`, and the value is not
+    // read.
     assert_eq!(read(&mut adapter, "finance/with-ttl"), forbidden);
     assert_eq!(read(&mut adapter, "finance/plain"), forbidden);
     assert_eq!(read(&mut adapter, "finance/kv2"), forbidden);
-    // A path the policy does not allow, and one with nothing in it.
+    assert_eq!(read(&mut adapter, "finance/passthrough"), forbidden);
+    // An engine of the configured type that answers without a lease: read,
+    // and refused.
+    assert_eq!(read(&mut adapter, "finance/transit"), forbidden);
+    // A path the policy does not allow, and a role that does not exist.
     assert_eq!(
         read(&mut adapter, "finance/other"),
         Err(VaultError::SecretNotFound)
@@ -341,19 +423,61 @@ fn live_a_value_vault_stores_is_never_released() {
 
 #[test]
 #[ignore = "needs TATARUS_VAULT_BIN"]
+fn live_a_passthrough_lease_is_what_it_looks_like() {
+    // What the mount check is for: a read of the passthrough mount by hand
+    // gets a lease, and revoking the lease leaves the value as it was.
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    let read = vault.cli(&["read", "-format=json", "lkv/finance/api"]);
+    let read: serde_json::Value = serde_json::from_str(&read).unwrap();
+    let lease_id = read["lease_id"].as_str().unwrap().to_owned();
+    assert!(lease_id.starts_with("lkv/finance/api/"), "{read}");
+    assert_eq!(read["lease_duration"], 120);
+    vault.cli(&["lease", "revoke", "-sync", &lease_id]);
+    let again = vault.cli(&["read", "-format=json", "lkv/finance/api"]);
+    let again: serde_json::Value = serde_json::from_str(&again).unwrap();
+    assert_eq!(again["data"]["password"], "A1a-stored-value");
+    // What Vault says is mounted there, to a token of the gateway's policy.
+    let token = vault.cli(&[
+        "token",
+        "create",
+        "-policy=egress",
+        "-no-default-policy",
+        "-field=token",
+    ]);
+    let (ok, mount, stderr) = vault.try_cli_as(
+        token.trim(),
+        &[
+            "read",
+            "-format=json",
+            "sys/internal/ui/mounts/lkv/finance/api",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let mount: serde_json::Value = serde_json::from_str(&mount).unwrap();
+    assert_eq!(mount["data"]["type"], "kv", "{mount}");
+    assert_eq!(mount["data"]["path"], "lkv/", "{mount}");
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN"]
 fn live_only_the_configured_identity_logs_in() {
     let world = World::new();
     let vault = LiveVault::start(&world);
     vault.configure();
-    // An SVID of the same trust domain, for another workload.
+    // An SVID of the same trust domain, for another workload. The probe
+    // says only that no login could be made; a read is not found, and not
+    // an outage that a model route's lease would cover.
     let mut other = vault.adapter(&world, &spiffe("billing-agent"), stored(), manual());
     assert_eq!(
         other.probe(Duration::from_secs(5)),
         Err(VaultError::Unavailable)
     );
+    std::thread::sleep(Duration::from_millis(1_100));
     assert_eq!(
-        read(&mut other, "finance/plain"),
-        Err(VaultError::Unavailable)
+        read(&mut other, "finance/transit"),
+        Err(VaultError::SecretNotFound)
     );
     // The gateway, through a role that names another SPIFFE ID.
     vault.cli(&[
@@ -396,15 +520,16 @@ fn live_a_revoked_token_is_replaced() {
     let forbidden = Err(VaultError::NonCompliantCredential(
         CredentialError::ForbiddenCredentialKind,
     ));
-    // A stored value is refused by the adapter only once Vault has answered
-    // `200`, so the answer shows that the read was allowed.
-    assert_eq!(read(&mut adapter, "finance/plain"), forbidden);
+    // The transit key is refused by the adapter only once Vault has
+    // answered `200`, so the answer shows that the read was allowed.
+    assert_eq!(read(&mut adapter, "finance/transit"), forbidden);
     let first = vault.accessors();
     assert_eq!(first.len(), 1, "{first:?}");
-    vault.cli(&["lease", "revoke", "-prefix", "auth/cert"]);
+    // Revocation is queued unless asked for with `-sync`.
+    vault.cli(&["lease", "revoke", "-sync", "-prefix", "auth/cert"]);
     assert!(vault.accessors().is_empty());
     // The read finds its token revoked, logs in once more, and is allowed.
-    assert_eq!(read(&mut adapter, "finance/plain"), forbidden);
+    assert_eq!(read(&mut adapter, "finance/transit"), forbidden);
     let second = vault.accessors();
     assert_eq!(second.len(), 1, "{second:?}");
     assert_ne!(second, first);
@@ -420,7 +545,7 @@ fn live_a_sealed_vault_is_an_outage() {
     adapter.probe(Duration::from_secs(5)).unwrap();
     vault.cli(&["operator", "seal"]);
     assert_eq!(
-        read(&mut adapter, "finance/plain"),
+        read(&mut adapter, "finance/transit"),
         Err(VaultError::Unavailable)
     );
     assert_eq!(
@@ -440,8 +565,10 @@ fn live_reads_answer_inside_the_deadline() {
     let mut times = Vec::new();
     for _ in 0..200 {
         let started = Instant::now();
+        // Each is a read that Vault answers: the transit key, without a
+        // lease.
         assert_eq!(
-            read(&mut adapter, "finance/plain"),
+            read(&mut adapter, "finance/transit"),
             Err(VaultError::NonCompliantCredential(
                 CredentialError::ForbiddenCredentialKind
             ))
@@ -450,7 +577,7 @@ fn live_reads_answer_inside_the_deadline() {
     }
     times.sort();
     eprintln!(
-        "200 reads of a stored secret: median {:?}, 99th percentile {:?}, slowest {:?}",
+        "200 reads of a transit key: median {:?}, 99th percentile {:?}, slowest {:?}",
         times[100], times[197], times[199]
     );
     assert!(times[199] < VAULT_DEADLINE);
@@ -510,12 +637,7 @@ fn live_a_database_credential_is_released_with_its_lease_and_ends_with_it() {
     vault.configure();
     vault.configure_database(&url);
     let before = vault_roles(&url);
-    let mut adapter = vault.adapter(
-        &world,
-        &gateway(),
-        vec![spec(common::REFERENCE, "database/creds/billing")],
-        manual(),
-    );
+    let mut adapter = vault.adapter(&world, &gateway(), vec![billing()], manual());
     adapter.probe(Duration::from_secs(5)).unwrap();
 
     let target = BackendName::parse("billing-api").unwrap();
@@ -574,8 +696,16 @@ fn live_a_database_credential_is_released_with_its_lease_and_ends_with_it() {
         2
     );
 
-    // The credential ends with its lease: Vault drops the role.
-    vault.cli(&["lease", "revoke", "-prefix", "database/creds/billing"]);
+    // The credential ends with its lease: once a synchronous revocation
+    // returns, the role is gone. Without `-sync` it is dropped later, in the
+    // background.
+    vault.cli(&[
+        "lease",
+        "revoke",
+        "-sync",
+        "-prefix",
+        "database/creds/billing",
+    ]);
     assert!(!logs_in(&host, &port, &made[0], &password));
     assert!(vault_roles(&url).iter().all(|r| before.contains(r)));
 
@@ -593,5 +723,61 @@ fn live_a_database_credential_is_released_with_its_lease_and_ends_with_it() {
         times[25], times[49]
     );
     assert!(times[49] < VAULT_DEADLINE);
-    vault.cli(&["lease", "revoke", "-prefix", "database/creds/billing"]);
+    vault.cli(&[
+        "lease",
+        "revoke",
+        "-sync",
+        "-prefix",
+        "database/creds/billing",
+    ]);
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN, TATARUS_VAULT_POSTGRES_URL and psql"]
+fn live_a_database_credential_ends_with_the_token_that_read_it() {
+    let (url, host, port) = postgres();
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    vault.configure_database(&url);
+    let before = vault_roles(&url);
+    // Tokens of twenty seconds, and a role whose credentials live four
+    // minutes.
+    let mut adapter = HashiCorpVault::start(
+        vault.config_as("tatarus-short", vec![billing()]),
+        world.client(&gateway()),
+        manual(),
+    )
+    .unwrap();
+    adapter.probe(Duration::from_secs(5)).unwrap();
+    let started = Instant::now();
+    let reply = adapter
+        .fetch_short_lived_credential(&reference(), VAULT_DEADLINE)
+        .unwrap();
+    // Announced with the token's life, not the lease's.
+    assert!(
+        reply.expires_at <= T0.plus(Duration::from_secs(20)),
+        "{:?}",
+        reply.expires_at
+    );
+    let made: Vec<String> = vault_roles(&url)
+        .into_iter()
+        .filter(|role| !before.contains(role))
+        .collect();
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert!(logs_in(&host, &port, &made[0], &reply.secret));
+    // Vault revokes the lease when the token ends, well inside the four
+    // minutes of the role.
+    while vault_roles(&url).contains(&made[0]) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the role outlived the token"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eprintln!(
+        "a credential read with a 20 s token ended after {:?}",
+        started.elapsed()
+    );
+    assert!(!logs_in(&host, &port, &made[0], &reply.secret));
 }

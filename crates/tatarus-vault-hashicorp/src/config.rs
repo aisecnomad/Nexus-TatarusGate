@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tatarus_core::UnixMillis;
-use tatarus_net::Destination;
+use tatarus_net::{Destination, ExpectedServer};
 use tatarus_vault::{
     CredentialError, CredentialKind, EgressCredential, ExternalVaultKind, MIN_SECRET_LEN,
     SecretRefError, VaultSecretRef,
@@ -19,6 +19,16 @@ pub const MAX_VAULT_PATH_LEN: usize = 512;
 pub const MAX_FIELD_LEN: usize = 128;
 /// The longest auth method mount path, and the longest role name.
 pub const MAX_LOGIN_NAME_LEN: usize = 128;
+/// The longest name of a secrets engine type.
+pub const MAX_ENGINE_LEN: usize = 64;
+
+/// Engine types the adapter never reads from, however they are written:
+/// what they hold is stored, not issued. A key value mount with
+/// `leased_passthrough` answers a read with a lease, and revoking that
+/// lease leaves the value as it was. `generic` is the key value engine's
+/// old name, and `kv-v1` and `kv-v2` are the names Vault's command line
+/// accepts for it.
+const STORED_ENGINES: [&str; 5] = ["kv", "kv-v1", "kv-v2", "generic", "cubbyhole"];
 
 /// Path segments the adapter never reads, wherever they appear: Vault's own
 /// configuration (`sys`), its auth methods, whose replies can hold a Vault
@@ -63,6 +73,13 @@ pub struct SecretSpec {
     /// `database/creds/billing`. It is read with `GET`, and only a reply
     /// that holds a lease is released.
     pub vault_path: String,
+    /// The type of the secrets engine mounted at `vault_path`, as Vault
+    /// names it: `database`, `aws`, `azure`, `gcp`, or the name of a
+    /// plugin. With each new token, before the first read of the path, the
+    /// adapter asks Vault what is mounted there, and reads nothing from a
+    /// mount of another type. The key value engine (`kv`, `generic`) and
+    /// `cubbyhole` are refused.
+    pub engine: String,
     /// The member of the reply's `data` that holds the credential.
     pub field: String,
     /// The header the egress proxy sends the credential in.
@@ -89,6 +106,10 @@ pub struct HashiCorpConfig {
 /// Why a configuration was refused. Nothing is started with one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
+    /// The set of identities Vault's listener may prove is empty, so no
+    /// server could ever be asked.
+    #[error("the set of identities Vault's listener may prove is empty")]
+    Server,
     /// The auth mount or the role is not a name Vault would accept.
     #[error("the login mount or role is not valid")]
     Login,
@@ -115,6 +136,13 @@ pub enum ConfigError {
         /// The secret's position in the configuration.
         index: usize,
     },
+    /// A secret's engine type is not a name, or is one whose values are
+    /// stored and not issued (`kv`, `generic`, `cubbyhole`).
+    #[error("secret {index}: the engine type is not one this adapter reads from")]
+    Engine {
+        /// The secret's position in the configuration.
+        index: usize,
+    },
     /// The broker would refuse every credential of this secret: its header
     /// name or prefix is not one it sends, or its kind is never released.
     #[error("secret {index}: the broker would refuse the header, the prefix or the kind")]
@@ -136,8 +164,13 @@ pub enum ConfigError {
 /// A secret the configuration allows, as the worker reads it.
 #[derive(Debug)]
 pub(crate) struct Secret {
+    /// The Vault path, without `/v1/`.
+    pub(crate) vault_path: String,
     /// `/v1/` and the Vault path.
     pub(crate) request_path: String,
+    /// Where Vault says what is mounted at the path.
+    pub(crate) mount_path: String,
+    pub(crate) engine: String,
     pub(crate) field: String,
     pub(crate) header_name: String,
     pub(crate) header_prefix: String,
@@ -173,10 +206,11 @@ pub(crate) struct LoginRequest {
 }
 
 /// Checks `config` and builds what the worker uses.
-pub(crate) fn validate(
-    login: &CertLogin,
-    secrets: &[SecretSpec],
-) -> Result<(LoginRequest, Table), ConfigError> {
+pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table), ConfigError> {
+    if matches!(&config.server.expected, ExpectedServer::AnyOf(expected) if expected.is_empty()) {
+        return Err(ConfigError::Server);
+    }
+    let login = &config.login;
     if !is_path(&login.mount, MAX_LOGIN_NAME_LEN) || !is_name(&login.role, MAX_LOGIN_NAME_LEN) {
         return Err(ConfigError::Login);
     }
@@ -187,7 +221,7 @@ pub(crate) fn validate(
         body: format!("{{\"name\":\"{}\"}}", login.role),
     };
     let mut table = Table::default();
-    for (index, spec) in secrets.iter().enumerate() {
+    for (index, spec) in config.secrets.iter().enumerate() {
         VaultSecretRef::new(
             ExternalVaultKind::HashiCorpVault,
             &spec.tenant_id,
@@ -199,6 +233,9 @@ pub(crate) fn validate(
         }
         if !is_name(&spec.field, MAX_FIELD_LEN) {
             return Err(ConfigError::Field { index });
+        }
+        if !is_engine(&spec.engine) {
+            return Err(ConfigError::Engine { index });
         }
         // The broker's own check, on a credential that passes every other
         // part of it, so that a secret it would always refuse is refused
@@ -218,7 +255,10 @@ pub(crate) fn validate(
             Entry::Occupied(_) => return Err(ConfigError::Duplicate { index }),
             Entry::Vacant(slot) => {
                 slot.insert(Arc::new(Secret {
+                    vault_path: spec.vault_path.clone(),
                     request_path: format!("/v1/{}", spec.vault_path),
+                    mount_path: format!("/v1/sys/internal/ui/mounts/{}", spec.vault_path),
+                    engine: spec.engine.clone(),
                     field: spec.field.clone(),
                     header_name: spec.header_name.clone(),
                     header_prefix: spec.header_prefix.clone(),
@@ -241,6 +281,15 @@ fn is_name(name: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// A type of secrets engine the adapter may read from: a name, and not one
+/// of [`STORED_ENGINES`].
+fn is_engine(engine: &str) -> bool {
+    is_name(engine, MAX_ENGINE_LEN)
+        && !STORED_ENGINES
+            .iter()
+            .any(|stored| engine.eq_ignore_ascii_case(stored))
+}
+
 /// Names joined by `/`, with no empty segment.
 fn is_path(path: &str, max: usize) -> bool {
     !path.is_empty() && path.len() <= max && path.split('/').all(|s| is_name(s, max))
@@ -258,7 +307,37 @@ fn is_readable(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_name, is_readable};
+    use super::{is_engine, is_name, is_readable};
+
+    #[test]
+    fn an_engine_whose_values_are_stored_is_refused() {
+        for engine in [
+            "kv",
+            "KV",
+            "Kv",
+            "kv-v1",
+            "kv-v2",
+            "KV-V2",
+            "generic",
+            "cubbyhole",
+            "",
+            "a/b",
+            "..",
+        ] {
+            assert!(!is_engine(engine), "{engine:?}");
+        }
+        for engine in [
+            "database",
+            "aws",
+            "azure",
+            "gcp",
+            "kvx",
+            "vault-plugin-secrets-x",
+        ] {
+            assert!(is_engine(engine), "{engine}");
+        }
+        assert!(!is_engine(&"a".repeat(65)));
+    }
 
     #[test]
     fn reserved_segments_are_refused_wherever_they_are_and_however_they_are_written() {

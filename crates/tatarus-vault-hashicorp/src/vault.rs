@@ -16,38 +16,63 @@
 //! connection, so the configuration holds no Vault token, role ID or secret
 //! ID. The token Vault returns stays in the worker, goes only to Vault, and
 //! only in `X-Vault-Token`. It is replaced by a new login when two thirds of
-//! its life have passed, outside any read, and it is not used in the last
-//! tenth of its life.
+//! its life have passed, and it is not used in the last tenth of its life.
 //!
-//! A login is also made by [`HashiCorpVault::probe`], by the first read that
-//! finds no usable token, and by a read that Vault refused with `403` while
-//! the token looked usable: Vault answers `403` for a token it revoked or
-//! forgot as well as for a path the token's policy does not allow, and one
-//! new login tells the two apart. A login that failed is not tried again by
-//! a read for one second, and a `403` causes at most one new login every ten
-//! seconds, so a policy that does not allow a path does not turn every read
-//! into a login.
+//! A login runs beside the reads, in a task of its own, and may take two
+//! seconds ([`HashiCorpVault::probe`] gives it the probe's time). One is
+//! started by the timer that replaces the token, by the probe, by a read
+//! that finds no usable token, and by a read that Vault refused with `403`.
+//! A read that needs the token waits for the login only until its own
+//! deadline, and the login goes on: the read after it uses its token. A read
+//! therefore never waits for a replacement while the token in hand is
+//! usable, and a login slower than a read's deadline still ends.
+//!
+//! A login that failed is not tried again by a read for one second. If a
+//! replacement fails because Vault could not be reached, the token in hand
+//! stays in use while it is usable, and the next replacement is tried five
+//! seconds later. If Vault refused it, the token in hand is no longer used:
+//! Vault no longer admits the workload. A refused login is a `4xx` other
+//! than `412` and `429`, or a reply that is not a usable token.
+//!
+//! Vault answers `403` for a token it revoked or forgot as well as for a
+//! path the token's policy does not allow. One new login tells the two
+//! apart: the read is tried again if a new token came by its deadline. A
+//! `403` on a path starts at most one login every ten seconds, so a policy
+//! that does not allow a path does not turn every read of it into a login,
+//! and the token in hand is kept until a new one comes, so a `403` on one
+//! path does not stop the reads of another.
 //!
 //! # What is released
 //!
-//! A secret is read with `GET` from the path the configuration names for
-//! the reference, and only a reply with a lease is a credential (see
-//! `reply::read_lease`). Its expiry is the time the read was asked plus
-//! the lease duration, which is no later than the end of Vault's lease. The
-//! broker refuses a lease longer than its ceiling, five minutes unless it
-//! was configured lower.
+//! Before the first read of a path with each new token, the adapter asks
+//! Vault what is mounted there (`GET /v1/sys/internal/ui/mounts/<path>`,
+//! which Vault and OpenBao answer for any path the token's policy allows),
+//! and reads nothing from a mount of another type than the configured
+//! engine. A key value mount with `leased_passthrough` answers a read with a
+//! lease, of a value that is stored and outlives it: this check is what
+//! keeps such a value from being released as a short-lived one.
+//!
+//! A secret is then read with `GET` from the path the configuration names
+//! for the reference, and only a reply with a lease is a credential (see
+//! `reply::read_lease`). Its expiry is the time the read was asked plus the
+//! lease duration, or plus what is left of the token's life if that is
+//! shorter: Vault revokes the leases a token read when the token ends. It
+//! is therefore no later than the end of the credential. The broker refuses
+//! a lease longer than its ceiling, five minutes unless it was configured
+//! lower.
 //!
 //! # What a failure is
 //!
 //! | What happened | Error |
 //! | --- | --- |
 //! | A reference that is not configured, or not a HashiCorp Vault one | `SecretNotFound`, without a request |
-//! | `404`; another `4xx` except `403`, `412` and `429`; `403` again after a new login, or with no new login allowed | `SecretNotFound` |
-//! | A reply without a lease, or with a Vault or wrapping token in it | `NonCompliantCredential(ForbiddenCredentialKind)` |
+//! | `404`; another `4xx` except `403`, `412` and `429`; `403` again after a new login, or with no new login allowed or made; a login Vault refused | `SecretNotFound` |
+//! | A reply without a lease, from another type of engine, or with a Vault or wrapping token in it; a mount of another type | `NonCompliantCredential(ForbiddenCredentialKind)` |
 //! | Any other `200` that is not a leased string in `data`, a `2xx` that is not `200`, more than 64 KiB, bytes that are not HTTP | `NonCompliantCredential(InvalidSecretValue)` |
-//! | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login refused or not possible | `Unavailable` |
+//! | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made | `Unavailable` |
 //! | The deadline | `Timeout` |
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -64,11 +89,14 @@ use tatarus_vault::{
     CredentialError, ExternalVaultPort, RawVaultReply, VAULT_DEADLINE, VaultError, VaultSecretRef,
 };
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::config::{ConfigError, HashiCorpConfig, LoginRequest, Secret, Table, validate};
-use crate::reply::{Lease, Login, MAX_REPLY_BYTES, read_lease, read_login};
+use crate::reply::{
+    Lease, Login, MAX_REPLY_BYTES, Mount, forbidden, read_lease, read_login, read_mount,
+};
 
 /// The longest a [probe](HashiCorpVault::probe) may take.
 pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,15 +105,16 @@ pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_HEADER: HeaderName = HeaderName::from_static("x-vault-token");
 /// How long a read waits before it logs in again after a login failed.
 const LOGIN_RETRY: Duration = Duration::from_secs(1);
-/// How long after a `403` caused a login another one may.
+/// How long after a `403` on a path caused a login another `403` on the
+/// same path may.
 const FORCED_LOGIN_INTERVAL: Duration = Duration::from_secs(10);
-/// How long a login that replaces a token may take.
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long after a failed replacement the next is tried.
+/// How long a login that a read or the timer started may take.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long after a replacement that could not be made the next is tried.
 const REFRESH_RETRY: Duration = Duration::from_secs(5);
 /// The longest a token is kept before it is replaced, whatever its life.
 const MAX_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// The shortest, whatever its life.
+/// The shortest, whatever its life, counted from when the login ended.
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// How often a read that found the worker's queue full looks again.
 const HAND_OVER_POLL: Duration = Duration::from_micros(200);
@@ -115,8 +144,9 @@ enum Job {
 
 /// The external vault port over a HashiCorp Vault or OpenBao server.
 ///
-/// The worker thread ends when the adapter is dropped. The token it held is
-/// not revoked: it lapses at the end of its life.
+/// The worker thread ends when the adapter is dropped, and a login under
+/// way ends with it. The token it held is not revoked: it lapses at the end
+/// of its life.
 pub struct HashiCorpVault {
     jobs: tokio::sync::mpsc::Sender<Job>,
     table: Table,
@@ -151,19 +181,15 @@ impl HashiCorpVault {
         client: Client,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, HashiCorpError> {
-        let (login, table) =
-            validate(&config.login, &config.secrets).map_err(HashiCorpError::Config)?;
+        let (login, table) = validate(&config).map_err(HashiCorpError::Config)?;
         // One read may wait while the worker finishes the one before it.
         let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(1);
         let (started, ready) = mpsc::sync_channel::<std::io::Result<()>>(1);
-        let mut worker = Worker {
+        let mut worker = Worker::new(Link {
             client,
             server: config.server.clone(),
             login,
-            session: None,
-            login_failed_at: None,
-            forced_login_at: None,
-        };
+        });
         std::thread::Builder::new()
             .name("tatarus-vault".to_owned())
             .spawn(move || {
@@ -183,35 +209,23 @@ impl HashiCorpVault {
                 };
                 drop(started.try_send(Ok(())));
                 // The runtime runs for as long as the adapter lives, so that
-                // the connection is served and the token replaced between
-                // reads. It ends when the adapter, which holds the only
-                // sender, is dropped.
+                // the connection is served, a login goes on beside the reads
+                // and the token is replaced between them. It ends when the
+                // adapter, which holds the only sender, is dropped.
                 runtime.block_on(async move {
                     loop {
-                        let next = match worker.refresh_at() {
-                            Some(at) => match tokio::time::timeout_at(at, queue.recv()).await {
-                                Ok(next) => next,
-                                Err(_elapsed) => {
-                                    worker.refresh().await;
-                                    continue;
-                                }
-                            },
-                            None => queue.recv().await,
-                        };
-                        let Some(job) = next else {
-                            break;
-                        };
-                        // The caller may have stopped waiting. Its answer was
-                        // a timeout, and this one is dropped.
-                        match job {
-                            Job::Read {
-                                secret,
-                                deadline,
-                                reply,
-                            } => drop(reply.try_send(worker.read(&secret, deadline).await)),
-                            Job::Login { deadline, reply } => {
-                                drop(reply.try_send(worker.login(deadline).await));
+                        let refresh_at = worker.refresh_at();
+                        tokio::select! {
+                            biased;
+                            (asked, outcome) = login_done(&mut worker.pending) => {
+                                worker.pending = None;
+                                worker.settle(asked, outcome);
                             }
+                            () = until(refresh_at) => worker.refresh(),
+                            job = queue.recv() => match job {
+                                Some(job) => worker.run(job).await,
+                                None => break,
+                            },
                         }
                     }
                 });
@@ -235,7 +249,8 @@ impl HashiCorpVault {
     }
 
     /// Logs in, inside `timeout` or [`MAX_PROBE_TIMEOUT`] if that is
-    /// shorter, and keeps the token for the reads that follow.
+    /// shorter, and keeps the token for the reads that follow. A login
+    /// already under way is waited for instead.
     ///
     /// Success means that Vault proved the configured identity and admitted
     /// the workload's certificate under the configured role. It does not
@@ -382,13 +397,7 @@ fn failure_of_status(status: StatusCode) -> VaultError {
     } else if status.is_success() {
         // An answer with no credential in it.
         unusable()
-    } else if status.is_redirection()
-        || status == StatusCode::PRECONDITION_FAILED
-        || status == StatusCode::TOO_MANY_REQUESTS
-        || status.is_server_error()
-    {
-        // A standby that redirects, a replica that is behind, a rate limit,
-        // a sealed or failing Vault.
+    } else if is_outage(status) {
         VaultError::Unavailable
     } else if status.is_client_error() {
         // Vault answered, and will not give this secret: the request does
@@ -397,6 +406,15 @@ fn failure_of_status(status: StatusCode) -> VaultError {
     } else {
         VaultError::Unavailable
     }
+}
+
+/// A standby that redirects, a replica that is behind, a rate limit, a
+/// sealed or failing Vault.
+fn is_outage(status: StatusCode) -> bool {
+    status.is_redirection()
+        || status == StatusCode::PRECONDITION_FAILED
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
 }
 
 /// Why a read of a secret did not give a lease.
@@ -416,202 +434,52 @@ impl Refusal {
     }
 }
 
-/// A Vault token, and when it stops being used and is replaced.
-struct Session {
-    token: Zeroizing<String>,
-    usable_until: Option<Instant>,
-    refresh_at: Option<Instant>,
+/// Why a login gave no token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginFailure {
+    /// Vault answered, and did not log the workload in: a certificate the
+    /// role does not admit, a role or a mount that does not exist, a reply
+    /// that is not a usable token.
+    Refused,
+    /// Vault could not be asked, or did not answer in time.
+    Unavailable,
 }
 
-impl Session {
-    /// The token of `login`, which was asked for at `asked`.
-    fn new(login: Login, asked: Instant) -> Self {
-        let Login { token, duration } = login;
-        if duration.is_zero() {
-            // A token with no expiry is still replaced every hour.
-            return Self {
-                token,
-                usable_until: None,
-                refresh_at: asked.checked_add(MAX_REFRESH_INTERVAL),
-            };
-        }
-        // Not in the last tenth of its life, so that it does not expire on
-        // its way to Vault.
-        let usable = duration
-            .checked_div(10)
-            .and_then(|tenth| duration.checked_sub(tenth))
-            .unwrap_or(duration);
-        let refresh = duration
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_div(3))
-            .unwrap_or(MAX_REFRESH_INTERVAL)
-            .max(MIN_REFRESH_INTERVAL)
-            .min(MAX_REFRESH_INTERVAL);
-        Self {
-            token,
-            usable_until: asked.checked_add(usable),
-            refresh_at: asked.checked_add(refresh),
+impl LoginFailure {
+    /// What a read that needed the token answers. A refusal is not an
+    /// outage that a model route's lease may cover.
+    const fn for_read(self) -> VaultError {
+        match self {
+            Self::Refused => VaultError::SecretNotFound,
+            Self::Unavailable => VaultError::Unavailable,
         }
     }
 
-    fn usable(&self, now: Instant) -> bool {
-        self.usable_until.is_none_or(|until| now < until)
+    /// What a request of the login that got no usable answer is.
+    const fn of(error: &VaultError) -> Self {
+        match error {
+            VaultError::Timeout | VaultError::Unavailable => Self::Unavailable,
+            // A request the client would not send, an answer that is not
+            // HTTP or is too large: nothing a second try would change.
+            VaultError::SecretNotFound
+            | VaultError::NonCompliantCredential(_)
+            | VaultError::CallHandleTrackerFull
+            | VaultError::TenantTrackerShareFull => Self::Refused,
+        }
     }
 }
 
-struct Worker {
+type LoginOutcome = Result<Login, LoginFailure>;
+
+/// What the worker needs to ask Vault anything, shared with the task of a
+/// login.
+struct Link {
     client: Client,
     server: Destination,
     login: LoginRequest,
-    session: Option<Session>,
-    /// When a login last failed other than by its deadline.
-    login_failed_at: Option<Instant>,
-    /// When a `403` last caused a login.
-    forced_login_at: Option<Instant>,
 }
 
-impl Worker {
-    /// When the token is to be replaced.
-    fn refresh_at(&self) -> Option<Instant> {
-        self.session.as_ref().and_then(|session| session.refresh_at)
-    }
-
-    /// Replaces the token, outside any read. If that fails, the token in
-    /// hand stays in use while it is usable, and the next attempt is a few
-    /// seconds away.
-    async fn refresh(&mut self) {
-        let replaced = match Instant::now().checked_add(REFRESH_TIMEOUT) {
-            Some(deadline) => self.login(deadline).await.is_ok(),
-            None => false,
-        };
-        if replaced {
-            return;
-        }
-        let now = Instant::now();
-        match self.session.as_mut() {
-            Some(session) if session.usable(now) => {
-                session.refresh_at = now.checked_add(REFRESH_RETRY);
-            }
-            Some(_) | None => self.session = None,
-        }
-    }
-
-    /// Logs in, inside `deadline`. The new token replaces the one in hand
-    /// only if the login succeeds.
-    async fn login(&mut self, deadline: Instant) -> Result<(), VaultError> {
-        let asked = Instant::now();
-        if asked >= deadline {
-            return Err(VaultError::Timeout);
-        }
-        let login = match self.try_login(deadline).await {
-            Ok(login) => login,
-            Err(VaultError::Timeout) => return Err(VaultError::Timeout),
-            Err(
-                VaultError::Unavailable
-                | VaultError::SecretNotFound
-                | VaultError::NonCompliantCredential(_)
-                | VaultError::CallHandleTrackerFull
-                | VaultError::TenantTrackerShareFull,
-            ) => {
-                self.login_failed_at = Some(Instant::now());
-                return Err(VaultError::Unavailable);
-            }
-        };
-        self.session = Some(Session::new(login, asked));
-        self.login_failed_at = None;
-        Ok(())
-    }
-
-    async fn try_login(&self, deadline: Instant) -> Result<Login, VaultError> {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(self.login.path.as_str())
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(Full::new(Bytes::from(self.login.body.clone())))
-            .map_err(|_| VaultError::Unavailable)?;
-        let response = self.send(request, deadline).await?;
-        // A refused login: a certificate the role does not admit, a role or
-        // mount that does not exist, a sealed Vault.
-        if response.status() != StatusCode::OK {
-            return Err(VaultError::Unavailable);
-        }
-        let body = body_of(response, deadline).await?;
-        read_login(&body).ok_or(VaultError::Unavailable)
-    }
-
-    /// Makes sure there is a usable token, logging in inside `deadline` if
-    /// there is none and a login may be tried. Says whether it logged in.
-    async fn ensure_session(&mut self, deadline: Instant) -> Result<bool, VaultError> {
-        let now = Instant::now();
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.usable(now))
-        {
-            return Ok(false);
-        }
-        self.session = None;
-        if self
-            .login_failed_at
-            .is_some_and(|at| now.saturating_duration_since(at) < LOGIN_RETRY)
-        {
-            return Err(VaultError::Unavailable);
-        }
-        self.login(deadline).await.map(|()| true)
-    }
-
-    /// Whether a `403` may cause a new login now.
-    fn may_force_login(&self, now: Instant) -> bool {
-        self.forced_login_at
-            .is_none_or(|at| now.saturating_duration_since(at) >= FORCED_LOGIN_INTERVAL)
-    }
-
-    async fn read(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, VaultError> {
-        if Instant::now() >= deadline {
-            return Err(VaultError::Timeout);
-        }
-        let fresh = self.ensure_session(deadline).await?;
-        match self.get(secret, deadline).await {
-            Err(Refusal::Forbidden) if !fresh && self.may_force_login(Instant::now()) => {
-                self.forced_login_at = Some(Instant::now());
-                self.session = None;
-                self.ensure_session(deadline).await?;
-                self.get(secret, deadline)
-                    .await
-                    .map_err(Refusal::into_error)
-            }
-            other => other.map_err(Refusal::into_error),
-        }
-    }
-
-    /// One read of `secret` with the token in hand.
-    async fn get(&self, secret: &Secret, deadline: Instant) -> Result<Lease, Refusal> {
-        if Instant::now() >= deadline {
-            return Err(Refusal::Error(VaultError::Timeout));
-        }
-        let Some(session) = self.session.as_ref() else {
-            return Err(Refusal::Error(VaultError::Unavailable));
-        };
-        let mut token = HeaderValue::from_str(session.token.as_str())
-            .map_err(|_| Refusal::Error(VaultError::Unavailable))?;
-        // Not indexed by HTTP/2 header compression.
-        token.set_sensitive(true);
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(secret.request_path.as_str())
-            .header(TOKEN_HEADER, token)
-            .body(Full::new(Bytes::new()))
-            .map_err(|_| Refusal::Error(VaultError::SecretNotFound))?;
-        let response = self.send(request, deadline).await.map_err(Refusal::Error)?;
-        match response.status() {
-            StatusCode::OK => {}
-            StatusCode::FORBIDDEN => return Err(Refusal::Forbidden),
-            status => return Err(Refusal::Error(failure_of_status(status))),
-        }
-        let body = body_of(response, deadline).await.map_err(Refusal::Error)?;
-        read_lease(&body, &secret.field).map_err(Refusal::Error)
-    }
-
+impl Link {
     async fn send(
         &self,
         request: Request<Full<Bytes>>,
@@ -625,6 +493,436 @@ impl Worker {
             .send_until(&self.server, request, deadline)
             .await
             .map_err(|error| failure_of(&error))
+    }
+
+    /// One login, inside `deadline`.
+    async fn login(&self, deadline: Instant) -> LoginOutcome {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(self.login.path.as_str())
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Full::new(Bytes::from(self.login.body.clone())))
+            .map_err(|_| LoginFailure::Refused)?;
+        let response = self
+            .send(request, deadline)
+            .await
+            .map_err(|error| LoginFailure::of(&error))?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            // A certificate the role does not admit, a role or a mount that
+            // does not exist: Vault answers `400` or `403`. A sealed Vault,
+            // a standby, a rate limit: an outage.
+            return Err(if is_outage(status) || status.is_informational() {
+                LoginFailure::Unavailable
+            } else {
+                LoginFailure::Refused
+            });
+        }
+        let body = body_of(response, deadline)
+            .await
+            .map_err(|error| LoginFailure::of(&error))?;
+        read_login(&body).ok_or(LoginFailure::Refused)
+    }
+
+    /// `GET path` with `token`: the response if its status is `200`.
+    async fn get(
+        &self,
+        token: &HeaderValue,
+        path: &str,
+        deadline: Instant,
+    ) -> Result<Response<Incoming>, Refusal> {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(TOKEN_HEADER, token.clone())
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| Refusal::Error(VaultError::SecretNotFound))?;
+        let response = self.send(request, deadline).await.map_err(Refusal::Error)?;
+        match response.status() {
+            StatusCode::OK => Ok(response),
+            StatusCode::FORBIDDEN => Err(Refusal::Forbidden),
+            status => Err(Refusal::Error(failure_of_status(status))),
+        }
+    }
+
+    /// What is mounted at `secret`'s path, asked with `token`.
+    async fn mount(
+        &self,
+        token: &HeaderValue,
+        secret: &Secret,
+        deadline: Instant,
+    ) -> Result<Mount, Refusal> {
+        let response = self.get(token, &secret.mount_path, deadline).await?;
+        let body = body_of(response, deadline).await.map_err(Refusal::Error)?;
+        read_mount(&body).ok_or(Refusal::Error(unusable()))
+    }
+}
+
+/// A Vault token, and when it stops being used and is replaced.
+struct Session {
+    /// The token as the header it is sent in: made once, and marked
+    /// sensitive so that HTTP/2 header compression does not index it.
+    header: HeaderValue,
+    /// When Vault ends the token, counted from when the login was asked
+    /// for: no later than the real end. `None` for a token with no expiry.
+    expires_at: Option<Instant>,
+    usable_until: Option<Instant>,
+    refresh_at: Option<Instant>,
+    /// What Vault said is mounted at each path read with this token.
+    mounts: BTreeMap<String, Mount>,
+}
+
+impl Session {
+    /// The token of `login`, which was asked for at `asked` and came at
+    /// `now`. `None` if the token is not a valid header value, which
+    /// `read_login` has already made sure of.
+    fn new(login: Login, asked: Instant, now: Instant) -> Option<Self> {
+        let Login { token, duration } = login;
+        let mut header = HeaderValue::from_str(token.as_str()).ok()?;
+        drop(token);
+        header.set_sensitive(true);
+        let refresh = if duration.is_zero() {
+            // A token with no expiry is still replaced every hour.
+            MAX_REFRESH_INTERVAL
+        } else {
+            duration
+                .checked_mul(2)
+                .and_then(|twice| twice.checked_div(3))
+                .unwrap_or(MAX_REFRESH_INTERVAL)
+                .min(MAX_REFRESH_INTERVAL)
+        };
+        // Never sooner than a moment after this login ended, so that a
+        // token whose life is shorter than its login cannot set off one
+        // login after another.
+        let refresh_at = asked
+            .checked_add(refresh)
+            .map(|at| at.max(now.checked_add(MIN_REFRESH_INTERVAL).unwrap_or(at)));
+        if duration.is_zero() {
+            return Some(Self {
+                header,
+                expires_at: None,
+                usable_until: None,
+                refresh_at,
+                mounts: BTreeMap::new(),
+            });
+        }
+        // Not in the last tenth of its life, so that it does not expire on
+        // its way to Vault.
+        let usable = duration
+            .checked_div(10)
+            .and_then(|tenth| duration.checked_sub(tenth))
+            .unwrap_or(duration);
+        Some(Self {
+            header,
+            expires_at: asked.checked_add(duration),
+            usable_until: asked.checked_add(usable),
+            refresh_at,
+            mounts: BTreeMap::new(),
+        })
+    }
+
+    fn usable(&self, now: Instant) -> bool {
+        self.usable_until.is_none_or(|until| now < until)
+    }
+
+    /// The longest a lease read now with this token can last.
+    fn life_left(&self, now: Instant) -> Option<Duration> {
+        self.expires_at
+            .map(|expires_at| expires_at.saturating_duration_since(now))
+    }
+}
+
+/// A login under way.
+struct Pending {
+    asked: Instant,
+    outcome: oneshot::Receiver<LoginOutcome>,
+}
+
+struct Worker {
+    link: Arc<Link>,
+    session: Option<Session>,
+    /// Changes each time a new token is taken into use.
+    generation: u64,
+    pending: Option<Pending>,
+    /// When the last login failed, and how. Cleared by one that succeeds.
+    failed: Option<(Instant, LoginFailure)>,
+    /// When a `403` on each path last started a login.
+    forced: BTreeMap<String, Instant>,
+}
+
+/// The outcome of the login under way, when it ends. Never ends if there
+/// is none.
+async fn login_done(pending: &mut Option<Pending>) -> (Instant, LoginOutcome) {
+    match pending {
+        Some(pending) => {
+            // A task that ended without an answer is a login that was not
+            // made.
+            let outcome = (&mut pending.outcome)
+                .await
+                .unwrap_or(Err(LoginFailure::Unavailable));
+            (pending.asked, outcome)
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Ends at `at`, or never.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Worker {
+    fn new(link: Link) -> Self {
+        Self {
+            link: Arc::new(link),
+            session: None,
+            generation: 0,
+            pending: None,
+            failed: None,
+            forced: BTreeMap::new(),
+        }
+    }
+
+    async fn run(&mut self, job: Job) {
+        // The caller may have stopped waiting. Its answer was a timeout, and
+        // this one is dropped.
+        match job {
+            Job::Read {
+                secret,
+                deadline,
+                reply,
+            } => drop(reply.try_send(self.read(&secret, deadline).await)),
+            Job::Login { deadline, reply } => drop(reply.try_send(self.probe(deadline).await)),
+        }
+    }
+
+    /// When the token is to be replaced: never while a login is under way.
+    fn refresh_at(&self) -> Option<Instant> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.session.as_ref().and_then(|session| session.refresh_at)
+    }
+
+    /// Starts the replacement of the token.
+    fn refresh(&mut self) {
+        let now = Instant::now();
+        self.start_login(now.checked_add(LOGIN_TIMEOUT).unwrap_or(now));
+    }
+
+    /// Starts a login that may take until `deadline`, unless one is under
+    /// way.
+    fn start_login(&mut self, deadline: Instant) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (answer, outcome) = oneshot::channel();
+        let link = Arc::clone(&self.link);
+        // The task is not awaited: it ends on its own by `deadline`, or
+        // with the runtime when the adapter is dropped.
+        drop(tokio::spawn(async move {
+            drop(answer.send(link.login(deadline).await));
+        }));
+        self.pending = Some(Pending {
+            asked: Instant::now(),
+            outcome,
+        });
+    }
+
+    /// Takes the outcome of a login that was asked for at `asked` into use.
+    fn settle(&mut self, asked: Instant, outcome: LoginOutcome) {
+        let now = Instant::now();
+        let failure = match outcome {
+            Ok(login) => match Session::new(login, asked, now) {
+                Some(session) => {
+                    self.session = Some(session);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.failed = None;
+                    return;
+                }
+                None => LoginFailure::Refused,
+            },
+            Err(failure) => failure,
+        };
+        self.failed = Some((now, failure));
+        match failure {
+            // Vault no longer admits the workload: what the token in hand
+            // would read, it should no longer get.
+            LoginFailure::Refused => self.session = None,
+            // The token in hand stays in use while it is usable, and the
+            // next replacement is a few seconds away.
+            LoginFailure::Unavailable => {
+                if let Some(session) = self.session.as_mut() {
+                    session.refresh_at = now.checked_add(REFRESH_RETRY);
+                }
+            }
+        }
+    }
+
+    /// Waits until `deadline` for the login under way to end, and takes its
+    /// outcome into use. Returns at once if there is none.
+    ///
+    /// # Errors
+    /// [`VaultError::Timeout`] if it has not ended by `deadline`. It goes
+    /// on, and its outcome is taken into use when it ends.
+    async fn await_login(&mut self, deadline: Instant) -> Result<(), VaultError> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        let outcome = tokio::time::timeout_at(deadline, &mut pending.outcome)
+            .await
+            .map_err(|_elapsed| VaultError::Timeout)?
+            .unwrap_or(Err(LoginFailure::Unavailable));
+        let asked = pending.asked;
+        self.pending = None;
+        self.settle(asked, outcome);
+        Ok(())
+    }
+
+    fn usable(&self, now: Instant) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.usable(now))
+    }
+
+    /// Whether a login failed less than [`LOGIN_RETRY`] ago, and how.
+    fn recent_failure(&self, now: Instant) -> Option<LoginFailure> {
+        self.failed
+            .filter(|(at, _)| now.saturating_duration_since(*at) < LOGIN_RETRY)
+            .map(|(_, failure)| failure)
+    }
+
+    /// Logs in for [`HashiCorpVault::probe`], inside `deadline`, whatever
+    /// the last login did, or waits for the login under way.
+    async fn probe(&mut self, deadline: Instant) -> Result<(), VaultError> {
+        let before = self.generation;
+        self.start_login(deadline);
+        self.await_login(deadline).await?;
+        if self.generation == before {
+            return Err(VaultError::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Makes sure there is a usable token: the one in hand, or the one a
+    /// login under way, or started now, brings by `deadline`.
+    async fn ensure_token(&mut self, deadline: Instant) -> Result<(), VaultError> {
+        let now = Instant::now();
+        if self.usable(now) {
+            return Ok(());
+        }
+        if self.pending.is_none() {
+            if let Some(failure) = self.recent_failure(now) {
+                return Err(failure.for_read());
+            }
+            self.start_login(now.checked_add(LOGIN_TIMEOUT).unwrap_or(now));
+        }
+        self.await_login(deadline).await?;
+        if self.usable(Instant::now()) {
+            return Ok(());
+        }
+        Err(self
+            .failed
+            .map_or(VaultError::Unavailable, |(_, failure)| failure.for_read()))
+    }
+
+    async fn read(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, VaultError> {
+        if Instant::now() >= deadline {
+            return Err(VaultError::Timeout);
+        }
+        let before = self.generation;
+        self.ensure_token(deadline).await?;
+        let used = self.generation;
+        match self.get(secret, deadline).await {
+            // A token this read has just taken into use is not one Vault
+            // forgot: the `403` is the policy's.
+            Err(Refusal::Forbidden) if used == before => {
+                self.relogin_after_forbidden(secret, deadline).await?;
+                if self.generation == used || !self.usable(Instant::now()) {
+                    return Err(VaultError::SecretNotFound);
+                }
+                self.get(secret, deadline)
+                    .await
+                    .map_err(Refusal::into_error)
+            }
+            other => other.map_err(Refusal::into_error),
+        }
+    }
+
+    /// After a `403` on `secret`'s path, waits until `deadline` for a new
+    /// token: from the login under way, or from one started now if the
+    /// path's budget allows it.
+    ///
+    /// # Errors
+    /// [`VaultError::SecretNotFound`] if no login may be started: the `403`
+    /// stands. [`VaultError::Timeout`] at the deadline.
+    async fn relogin_after_forbidden(
+        &mut self,
+        secret: &Secret,
+        deadline: Instant,
+    ) -> Result<(), VaultError> {
+        if self.pending.is_none() {
+            let now = Instant::now();
+            let spent = self
+                .forced
+                .get(&secret.request_path)
+                .is_some_and(|at| now.saturating_duration_since(*at) < FORCED_LOGIN_INTERVAL);
+            if spent || self.recent_failure(now).is_some() {
+                return Err(VaultError::SecretNotFound);
+            }
+            self.forced.insert(secret.request_path.clone(), now);
+            self.start_login(now.checked_add(LOGIN_TIMEOUT).unwrap_or(now));
+        }
+        self.await_login(deadline).await
+    }
+
+    /// One read of `secret` with the token in hand, after Vault has said,
+    /// once for this token, what is mounted at its path.
+    async fn get(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, Refusal> {
+        if Instant::now() >= deadline {
+            return Err(Refusal::Error(VaultError::Timeout));
+        }
+        let Some(session) = self.session.as_ref() else {
+            return Err(Refusal::Error(VaultError::Unavailable));
+        };
+        let token = session.header.clone();
+        let known = session
+            .mounts
+            .get(&secret.vault_path)
+            .map(|mount| mount.serves(&secret.vault_path, &secret.engine));
+        let serves = match known {
+            Some(serves) => serves,
+            None => {
+                let mount = self.link.mount(&token, secret, deadline).await?;
+                let serves = mount.serves(&secret.vault_path, &secret.engine);
+                if let Some(session) = self.session.as_mut() {
+                    session.mounts.insert(secret.vault_path.clone(), mount);
+                }
+                serves
+            }
+        };
+        if !serves {
+            return Err(Refusal::Error(forbidden()));
+        }
+        // Measured before the read is sent: Vault issues the credential
+        // after it, and ends it no later than the token.
+        let life_left = self
+            .session
+            .as_ref()
+            .and_then(|session| session.life_left(Instant::now()));
+        let response = self
+            .link
+            .get(&token, &secret.request_path, deadline)
+            .await?;
+        let body = body_of(response, deadline).await.map_err(Refusal::Error)?;
+        let mut lease = read_lease(&body, &secret.field, &secret.engine).map_err(Refusal::Error)?;
+        if let Some(life_left) = life_left {
+            lease.duration = lease.duration.min(life_left);
+        }
+        Ok(lease)
     }
 }
 
