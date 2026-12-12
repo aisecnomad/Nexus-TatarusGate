@@ -78,7 +78,7 @@ use crate::admission::{Admission, AdmissionLimits, Charge, Class};
 use crate::mintlog::MintLog;
 use crate::refusal::{Refused, detail_of, new_trace, refusal_for, trace_text};
 use crate::refusals::{RefusalLimiter, Verdict};
-use crate::replay::MemoryReplayStore;
+use crate::replay::{Authority, MemoryReplayStore, Writer};
 use crate::revocation::RevocationSource;
 use crate::wire::{
     ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, EXCHANGE_PATH, ExchangeBody,
@@ -86,6 +86,7 @@ use crate::wire::{
     MAX_CHAIN_CERTIFICATES, MAX_REQUEST_BYTES, ProviderBody, RENEW_PATH, REQUEST_LIMITS, ROOT_PATH,
     RenewBody, RootBody, SessionBody, TOKEN_EXCHANGE_GRANT, TokenResponse,
 };
+use tatarus_exchange_proof::{ProofError, ReplayError};
 
 /// How old the active working key is when the process replaces it: half the life its certificate
 /// has. A replacement that fails is tried again, with the other half of the life to spare.
@@ -154,7 +155,7 @@ pub struct TokenEndpoint {
     key_manager: Arc<dyn KeyManager>,
     clock: Arc<dyn Clock>,
     identity: Arc<IdentitySource>,
-    replay: Option<Arc<MemoryReplayStore>>,
+    replay: Option<Authority>,
     request_timeout: Duration,
     refusals: RefusalLimiter,
     admission: Admission,
@@ -205,11 +206,16 @@ impl TokenEndpoint {
             key_manager: parts.key_manager,
             clock: parts.clock,
             identity: parts.identity,
-            replay: parts.replay,
+            replay: parts.replay.map(Authority::Memory),
             request_timeout: parts.request_timeout,
             refusals: RefusalLimiter::new(),
             admission: Admission::new(parts.admission),
         }
+    }
+
+    pub(crate) fn with_writer(mut self, writer: Writer) -> Self {
+        self.replay = Some(Authority::Postgres(Box::new(writer)));
+        self
     }
 
     /// Runs `f` on the service. A lock that a panic poisoned means the tree state may be torn:
@@ -379,7 +385,7 @@ impl TokenEndpoint {
         };
         let minted = match route {
             Route::Exchange => match parse::<ExchangeBody>(&body) {
-                Some(parsed) => self.exchange(peer, parsed, deadline),
+                Some(parsed) => self.exchange(peer, parsed, deadline).await,
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
             Route::Renew => match parse::<RenewBody>(&body) {
@@ -536,7 +542,7 @@ impl TokenEndpoint {
         .map_err(|ServiceUnavailable| RotationError::Unavailable)?
     }
 
-    fn exchange(
+    async fn exchange(
         &self,
         peer: &PeerIdentity,
         body: ExchangeBody,
@@ -574,23 +580,53 @@ impl TokenEndpoint {
                 .map(|binding| (binding.operation_id, binding.request_digest)),
             canonical_request,
         };
-        self.mint(deadline, |service, revocations, now| {
-            if with_proof {
-                // Only reachable with a nonce store: `caller_of` refused otherwise.
-                let Some(store) = &self.replay else {
-                    return Err(MintError::HighAssuranceRequiresFreshPop);
-                };
-                service.exchange_with_proof(
-                    request,
-                    &self.roots,
-                    revocations,
-                    &self.identity,
-                    store.as_ref(),
-                    now,
-                )
-            } else {
+        if !with_proof {
+            return self.mint(deadline, |service, revocations, now| {
                 service.exchange(request, &self.roots, revocations, now)
-            }
+            });
+        }
+        let store = self.replay.as_ref().ok_or(Failure::Unavailable)?;
+        let target = self
+            .with_service(|service| {
+                start_mint(
+                    service,
+                    deadline,
+                    self.revocation.as_ref(),
+                    self.clock.as_ref(),
+                    |svc, revocations, now| {
+                        svc.proof_target(&request, &self.roots, revocations, now)
+                    },
+                )
+            })
+            .map_err(|ServiceUnavailable| Failure::Unavailable)??
+            .0;
+        // No service lock is held across the database transaction. The immutable
+        // request that consumed the nonce goes through the full exchange again
+        // under the lock, with fresh time, revocations and trust.
+        let receipt =
+            tokio::time::timeout_at(deadline, store.admit(&self.identity, &request, &target))
+                .await
+                .map_err(|_| Failure::Late)?
+                .map_err(|error| match error {
+                    ProofError::Replay(ReplayError::Unavailable) => Failure::Unavailable,
+                    ProofError::Binding
+                    | ProofError::Invalid
+                    | ProofError::Time
+                    | ProofError::Signing
+                    | ProofError::Key
+                    | ProofError::Replay(ReplayError::AlreadyUsed) => {
+                        Failure::Mint(MintError::InvalidActorProof(error.to_string()))
+                    }
+                })?;
+        self.mint(deadline, |service, revocations, now| {
+            service.exchange_with_proof(
+                request,
+                &self.roots,
+                revocations,
+                &self.identity,
+                &receipt,
+                now,
+            )
         })
     }
 

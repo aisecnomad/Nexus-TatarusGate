@@ -16,7 +16,7 @@
 //! - [`mintlog`]: a mint record is durable on the Receipt WAL quorum before the token leaves;
 //! - [`feed`]: dispatch intents are read from a Receipt WAL replica, verified, and offered to the
 //!   service, so that an exchange for a high-impact call is held to the intent on record;
-//! - [`replay`]: the nonce store of the high-assurance exchange, for a deployment of one replica.
+//! - [`replay`]: the nonce store of the high-assurance exchange, backed by PostgreSQL or single-process memory.
 //!
 //! The wire messages are in [`wire`], which is `tatarus-token-api`'s, so that a caller needs the
 //! messages and a client without this crate; the endpoints are in [`server`]; [`config`] reads the

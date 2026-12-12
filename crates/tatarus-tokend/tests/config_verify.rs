@@ -717,6 +717,69 @@ fn a_request_deadline_outside_its_range_is_refused() {
 }
 
 #[test]
+fn postgres_replay_is_explicit_strict_and_checked_without_a_connection() {
+    let deployment = Deployment::new();
+    let mut config = deployment.config();
+    for mode in [json!("none"), json!("single_replica_memory")] {
+        config["replay"] = mode;
+        deployment.load(&config).unwrap().check().unwrap();
+    }
+    config["replay"] = json!({"postgres": {
+        "address": "127.0.0.1:5432",
+        "identity": spiffe("tatarus-system","postgres"),
+        "database": "tokens",
+        "writer": "proof_writer"
+    }});
+    deployment.load(&config).unwrap().check().unwrap();
+    assert!(state_files(&deployment).is_empty());
+    for (field, value) in [
+        ("address", "127.0.0.1:0"),
+        ("address", "0.0.0.0:5432"),
+        ("database", "tokens\0"),
+        ("writer", ""),
+        ("identity", "postgres"),
+        ("sslmode", "disable"),
+        ("fallback", "single_replica_memory"),
+    ] {
+        let mut bad = config.clone();
+        bad["replay"]["postgres"][field] = json!(value);
+        assert!(deployment.load(&bad).is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn unreachable_proof_writer_prevents_startup() {
+    let deployment = Deployment::new();
+    let ca = tatarus_devpki::DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
+    let cert = ca
+        .issue_workload(&deployment.service, None, HOUR, deployment.now)
+        .unwrap();
+    deployment.write("cert.pem", cert.cert_chain_pem().as_bytes());
+    deployment.write("key.pem", cert.private_key_pem().as_bytes());
+    deployment.write("ca.pem", ca.bundle_pem().as_bytes());
+    let mut config = deployment.config();
+    config["identity"] = json!({
+        "certificate_chain": deployment.path("cert.pem"),
+        "private_key": deployment.path("key.pem"),
+        "trust_bundle": deployment.path("ca.pem")
+    });
+    let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    config["replay"] = json!({"postgres": {
+        "address": stalled.local_addr().unwrap(),
+        "identity": spiffe("tatarus-system","postgres"),
+        "database": "tokens",
+        "writer": "proof_writer"
+    }});
+    let Err(error) = deployment.load(&config).unwrap().start().await else {
+        panic!("started without the configured writer");
+    };
+    assert!(
+        error.to_string().contains("PostgreSQL proof writer"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn signed_federation_is_validated_before_the_catalog_version_advances() {
     let deployment = Deployment::new();
     let config = deployment.load(&deployment.config()).unwrap();

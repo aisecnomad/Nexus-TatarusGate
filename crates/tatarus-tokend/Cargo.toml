@@ -32,6 +32,7 @@ tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 tatarus-exchange-proof = { path = "../tatarus-exchange-proof", version = "0.1.0" }
 tatarus-net.workspace = true
+tatarus-postgres-replay = { path = "../tatarus-postgres-replay", version = "0.1.0" }
 tatarus-revocation.workspace = true
 tatarus-revocation-api = { path = "../tatarus-revocation-api", version = "0.1.0" }
 tatarus-revocation-state.workspace = true

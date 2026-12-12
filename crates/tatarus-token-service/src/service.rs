@@ -3096,6 +3096,59 @@ impl TokenService {
         self.exchange_inner(req, roots, revocations, proof_ctx, now)
     }
 
+    /// Authenticate the parent and forwarding peer before an asynchronous
+    /// nonce admission. The returned URI is routing data only. The mint still
+    /// requires the complete proof and repeats all checks after the wait.
+    ///
+    /// # Errors
+    /// Refuses an invalid parent, gateway, operation binding or target.
+    pub fn proof_target(
+        &mut self,
+        request: &ExchangeRequest,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<ResourceUri, MintError> {
+        self.prune_working_certificates(now);
+        verify_token_cryptography_and_profile(
+            Some(&request.subject_token),
+            &self.issuer_uri,
+            &self.service_spiffe,
+            &self.published_certs,
+            roots,
+            now,
+        )?;
+        self.forwarded_target(request, revocations, now)
+    }
+
+    fn forwarded_target(
+        &self,
+        request: &ExchangeRequest,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<ResourceUri, MintError> {
+        let ExchangeCaller::GatewayWithProof { peer, actor, proof } = &request.caller else {
+            return Err(MintError::HighAssuranceRequiresFreshPop);
+        };
+        revocations.check_transport_peer(peer, peer_pod(peer, now)?)?;
+        if !self.catalog.is_forwarding_gateway(peer.spiffe_id()) {
+            return Err(MintError::UnregisteredEntry(
+                peer.spiffe_id().as_str().to_owned(),
+            ));
+        }
+        peer_pod(actor, now)?;
+        // A gateway cannot pair a signed body with another operation's bytes.
+        if let Some((operation, digest)) = &request.operation_binding
+            && sha256(&proof.body) != *digest
+        {
+            return Err(MintError::RequestDigestMismatch(operation.clone()));
+        }
+        self.catalog
+            .resolve_target(&request.target_backend)
+            .map(|(_, _, uri, _)| uri)
+            .ok_or_else(|| MintError::UnregisteredEntry(request.target_backend.as_str().to_owned()))
+    }
+
     /// The one exchange, with or without a proof.
     fn exchange_inner(
         &mut self,
@@ -3143,23 +3196,12 @@ impl TokenService {
                 )
             }
             ExchangeCaller::GatewayWithProof { peer, actor, proof } => {
+                let target_uri_for_proof = self.forwarded_target(&req, revocations, now)?;
                 let gateway_pod = peer_pod(peer, now)?;
-                revocations.check_transport_peer(peer, gateway_pod)?;
-                if !self.catalog.is_forwarding_gateway(peer.spiffe_id()) {
-                    return Err(MintError::UnregisteredEntry(
-                        peer.spiffe_id().as_str().to_owned(),
-                    ));
-                }
                 let Some((source, store)) = proof_ctx else {
                     return Err(MintError::HighAssuranceRequiresFreshPop);
                 };
                 let actor_pod = peer_pod(actor, now)?;
-                let (_, _, target_uri_for_proof, _) = self
-                    .catalog
-                    .resolve_target(&req.target_backend)
-                    .ok_or_else(|| {
-                        MintError::UnregisteredEntry(req.target_backend.as_str().to_owned())
-                    })?;
                 let proof_req = ProofExchangeRequest::new(
                     &target_uri_for_proof,
                     &proof.method,
