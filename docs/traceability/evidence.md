@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-critical): 4 full and 362 partial, over 699 named tests.
+Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 375 partial, over 784 named tests.
 
 ## By section
 
@@ -27,9 +27,9 @@ Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-cr
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
-| Persistent memory | MEM | 144 | 0 | 0 |
+| Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 5 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 1 |
@@ -232,26 +232,101 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide` across bad token, revoked caller, rate/budget refusal, CEL refusal and stale-freshness scenarios.
+**Shows.** `check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide` across bad token, revoked caller, rate/budget refusal, CEL refusal and stale-freshness scenarios. `tatarus-extproc-server` serves `envoy.service.auth.v3.Authorization/Check` as gRPC over mutual TLS (`hyper` HTTP/2 through `tatarus-net`, hand-written `prost` messages for the Envoy v3 types): the caller is read from the leaf certificate Envoy forwards (one workload SPIFFE ID in the configured trust domain, pod from the DNS SAN, `cnf` thumbprint of the DER), the route from the filter's `tatarus.route` context extension, the token from the `authorization` header; a call admitted at gate 3 is kept on its own thread under a 128-bit random single-use tag that `Check` returns as a request header with the untrusted-header removals, and a call whose `ext_proc` stream never comes is abandoned after the configured wait with its reservation handed back. A missing credential, an unnamed route, a certificate from another trust domain and a client that is not one of the configured Envoy identities are refused with nothing left waiting. `Check` writes the tag and a refusal's headers (such as `Retry-After`) to the string `value` Envoy's `ext_authz` client copies, not to `raw_value`, and reads the unary stream to its end before admitting: a second message, or a stream that ends inside one, admits nothing. `Check` reads the request's headers in Envoy's raw form only (`encode_raw_headers: true`) and refuses `403 policy_error` a request whose headers come as a map, the form that joins a repeated header into one value. Header values are bytes to this server: a credential that is not UTF-8 is refused `401` at `Check` (reason `invalid_token`, the reply carrying the status alone since a `Check` has no request id) with nothing waiting, and such a value in a header the server does not read reaches the ports as the caller sent it and errors no stream. A denial keeps the status `Check` chose: Envoy sends the denial's local reply through the `ext_proc` filter as a stream whose first message is the response, so `Check` marks each denial with a single-use 128-bit tag (`x-tatarus-denial`) bound to its status, kept for the pending lifetime in a table bounded at sixteen per worker; that stream passes the reply and its body unchanged, the mark removed. A response-first stream with no mark, a mark nobody issued, a mark already used, a mark on another status, the mark twice, a request after the reply, or an expired mark is refused `403`, and past the bound a denial goes out unmarked and still refused. Removing the client allowlist, the trust-domain check or the abandonment, writing the tag to `raw_value` alone, answering after the first message, or accepting the map form each makes its test fail, as does each of eight mutations of the denial mark (no mark, no pass-through, no status binding, duplicates accepted, no expiry, no bound, the pass-through not remembered, a request accepted after the reply). The `deployment` module binds the ports to a deployment: gate 2 verifies the presented token with `tatarus-token-service`'s resource-server verifier against the Token Service's published working certificates, bound to the peer's SPIFFE ID, pod and certificate thumbprint (a credential minted for another pod or another certificate, or a string that is not a token, is refused `401` with nothing waiting); gate 2 asks the revocation `Replica` for the workload, instance, transaction, user, logical-agent and backend selectors (a killed workload is refused `401` once the replica has the kill and a later heartbeat); gate 3 reserves a slot in a per-route sliding minute from the Registry route's `rate_per_minute` (the next call at the rate is refused `429` while the first still waits). Binding a constant instead of the peer thumbprint, asking with no selectors or without the workload selector, and ignoring the route rate each make a test fail. The `tatarus-extproc-server serve` binary builds this deployment from files and serves nothing until each has verified. It refuses trust roots that are not the pinned document (before any version guard is opened), roots of another trust domain, a Registry older than one the node accepted, an empty working-certificate set, an audit key that group or others can read or that has a second name, a path that names a pipe or device (refused without waiting on it), a chain that claims hardware custody for a key read from a file, and a chain that certifies the key for another workload or pod than the node's own certificate names, which every write-ahead log replica would refuse. Until the revocation feed has verified a heartbeat for the replica's head, every call is refused: the feed applies a kill as the authority commits it, an authority that refuses the node voids the proof the replica held, and an unreachable one lets the held proof age through the freshness ladder. Over the wire the binary answers a configured Envoy identity whose certificate names its pod, answers another workload `PERMISSION_DENIED`, and turns away an Envoy certificate that names no pod at TLS. `SIGHUP` reloads the trust roots, Registry and working certificates as one unit, the audit key and the workload identity, which stays pinned to the SPIFFE ID it started with; a reload that fails keeps what is in use. Removing any of these start-up or reload checks, the proof void, the pod requirement, the node identity check or the identity pin makes a test fail.
 
-**Does not show.** Running a live Envoy `ext_authz` gRPC server over the network with real Token Service, Revocation and CEL evaluators attached.
+**Does not show.** A live Envoy consulting the server over the network, CEL route rules (the deployment passes a route the Registry names), a Token Service client (`NoExchange` refuses every call that reaches the exchange), a policy bundle changed while the binary runs (it takes effect at the next start, because replacing the Engine would discard its in-memory budget ledger), and a write-ahead log replica reached by the binary (its test makes no call that reaches the dispatch intent). The release harness has shown Envoy 1.40.2 sending an `ext_authz` denial through `ext_proc` this way; the fix has not yet run in it.
 
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
+- `tatarus-extproc-server::server_path::a_call_is_checked_forwarded_and_its_response_released`
+- `tatarus-extproc-server::server_path::a_call_without_a_credential_is_refused_at_check_and_leaves_nothing_waiting`
+- `tatarus-extproc-server::server_path::a_route_the_filter_does_not_name_is_refused`
+- `tatarus-extproc-server::server_path::a_certificate_from_another_trust_domain_yields_no_caller`
+- `tatarus-extproc-server::server_path::a_workload_that_is_not_envoy_gets_nothing`
+- `tatarus-extproc-server::server_path::an_admitted_call_whose_stream_never_comes_is_abandoned`
+- `tatarus-extproc-server::deployment_path::a_governed_read_is_authorised_forwarded_recorded_and_released`
+- `tatarus-extproc-server::deployment_path::a_credential_for_another_pod_or_another_certificate_is_refused_at_check`
+- `tatarus-extproc-server::deployment_path::a_revoked_workload_is_refused_at_check`
+- `tatarus-extproc-server::deployment_path::a_route_at_its_rate_refuses_the_next_call_at_check`
+- `tatarus-extproc-server::ext_authz_contract::the_tag_and_a_refusals_headers_are_in_the_field_envoys_authorizer_reads`
+- `tatarus-extproc-server::ext_authz_contract::check_is_one_message_and_nothing_after_it`
+- `tatarus-extproc-server::service_binary::the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm`
+- `tatarus-extproc-server::service_binary::the_binary_refuses_trust_roots_other_than_the_pinned_document_and_moves_no_guard`
+- `tatarus-extproc-server::service_binary::the_binary_refuses_an_audit_key_certified_for_another_workload`
+- `tatarus-extproc-server::service_binary::the_binary_refuses_an_audit_key_that_others_can_read`
+- `tatarus-extproc-server::inputs::the_signed_state_loads_from_files_and_the_guards_record_it`
+- `tatarus-extproc-server::inputs::trust_roots_other_than_the_pinned_document_are_refused_before_any_guard_is_opened`
+- `tatarus-extproc-server::inputs::roots_for_another_trust_domain_are_refused`
+- `tatarus-extproc-server::inputs::an_older_registry_is_refused_after_a_newer_one`
+- `tatarus-extproc-server::inputs::an_empty_working_certificate_set_is_refused`
+- `tatarus-extproc-server::inputs::a_seed_that_others_can_read_is_refused_and_one_only_its_owner_can_read_is_taken`
+- `tatarus-extproc-server::inputs::a_seed_with_a_second_name_is_refused`
+- `tatarus-extproc-server::inputs::key_files_of_any_other_length_or_kind_are_refused`
+- `tatarus-extproc-server::inputs::a_named_pipe_at_an_input_path_is_refused_without_waiting_for_a_writer`
+- `tatarus-extproc-server::inputs::a_file_key_is_taken_under_evaluation_custody_and_refused_under_hardware_custody`
+- `tatarus-extproc-server::inputs::a_node_key_certified_for_another_workload_or_pod_than_this_one_is_refused`
+- `tatarus-extproc-server::inputs::the_feed_makes_the_replica_fresh_and_applies_a_kill_as_it_is_committed`
+- `tatarus-extproc-server::inputs::an_authority_that_refuses_the_gateway_voids_the_proof_it_held`
+- `tatarus-extproc-server::inputs::an_unreachable_authority_lets_the_held_proof_age`
+- `tatarus-extproc-server::server_path::a_check_with_its_headers_as_a_map_is_refused`
+- `tatarus-extproc-server::server_path::a_credential_that_is_not_utf_8_is_refused_at_check_and_leaves_nothing_waiting`
+- `tatarus-extproc-server::server_path::a_header_value_that_is_not_utf_8_crosses_as_bytes_and_errors_no_stream`
+- `tatarus-extproc-server::server_path::a_check_denial_reaches_the_caller_with_its_own_status`
+- `tatarus-extproc-server::server_path::a_response_with_no_request_and_no_live_denial_mark_is_refused`
+- `tatarus-extproc-server::server_path::a_denial_mark_expires_with_the_pending_lifetime`
+- `tatarus-extproc-server::server_path::past_the_bound_a_denial_goes_out_unmarked`
 
 ### MODE-076: The external processing server fronts the Engine for gates 4 to 8 on bodies and responses
 
 Partial; security-critical; components at level library.
 
-**Shows.** `process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8 over `tatarus-pep`'s typestate transitions: request-path allow/deny/pause, dispatch-time revocation recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome handling (`504 OutcomeUnknown` carrying the operation ID). `audit_envoy_config` and `audit_stream_settings` refuse every `ProcessingMode` in which `ext_proc` would not be given the response headers, body and trailers (`ResponseNotProcessed`), including the stock-Envoy wire rehearsal template's `response_header_mode: SKIP` / `response_body_mode: NONE`, and such a stream is refused before the Engine or Token Service is called.
+**Shows.** `process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8 over `tatarus-pep`'s typestate transitions: request-path allow/deny/pause, dispatch-time revocation recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome handling (`504 OutcomeUnknown` carrying the operation ID). `audit_envoy_config` and `audit_stream_settings` refuse every `ProcessingMode` in which `ext_proc` would not be given the response headers, body and trailers (`ResponseNotProcessed`), including the stock-Envoy wire rehearsal template's `response_header_mode: SKIP` / `response_body_mode: NONE`, and such a stream is refused before the Engine or Token Service is called. `tatarus-extproc-server` serves `envoy.service.ext_proc.v3.ExternalProcessor/Process` as a bidirectional gRPC stream over mutual TLS: the stream's request headers must carry the tag `Check` issued, for the same method and path, or the stream is refused `403 policy_error` and the admitted call abandoned; the body modes Envoy reports in `protocol_config`, observability mode and whether `authorization` was stripped overwrite the configured settings before the audit; the request path runs `tatarus_extproc::process_request` with the dispatch intent on signed WAL replicas, and Envoy is told to forward the Engine's payload (not the caller's bytes) with the exchanged credential, its `content-length`, and the tag removed; the backend's response is recorded (Committed, NotSent, Unknown when the stream closes unanswered) and released or withheld. A refusal carries the caller's JSON-RPC id. Frames that are compressed, oversized or malformed and unknown methods end with gRPC statuses, not HTTP bodies; the size limit applies to each message, so two messages in one DATA frame are read one by one. The stream keeps Envoy's side of the protocol: a BUFFERED body is answered as the one message it is, whether or not trailers follow it; every message is answered in its own kind, a headers message with no body after it by a headers reply that may still replace the body; every request and response trailer is removed; a request with trailers and no body is refused `400 malformed_request` and its admission abandoned; a response with trailers and no body is ruled on by Gate 8 when they come, and a body released there is withheld and recorded withheld; a trailer Envoy keeps from a processor (`host`, a `:`-name, an `x-envoy` name, which under the audited `disallow_is_error` Envoy would not skip but fail the whole call on, with its bare 503) is never named for removal: a request trailer so named refuses the call `400 malformed_request`, recorded NotSent, since Envoy holds a BUFFERED request until its trailers are answered; a response trailer so named withholds the response `403 response_withheld`, recorded withheld when the trailers end the response, and after a record that says released when a body came before them; an `x-envoy` header on the stream, which the forward would name for removal, is refused `403 policy_error` before the ports see the request, `Check` having had Envoy's authorizer remove every one it saw and the forward naming none again; a stream whose bodies are not both BUFFERED is refused `403 policy_error` before the ports see the body; and a sent call's outcome is recorded even when the stream's lifetime ends while it is being appended. Envoy strips every `mcp-*` header on `Check`'s answer, so gate 4 reads the caller's own MCP headers as `Check` read them, once each; an MCP header still on the stream is refused `403 policy_error` before the ports see the request; the MCP headers the ports write from the verified call are set on the forwarded request and taken off its removals, beside the exchanged credential; and ports that name `authorization` stop the call `403 policy_error`, recorded NotSent. Mutations each make a test fail: tag match, client allowlist, the per-message bound, observability, trust domain, abandonment, no-answer record, forwarded body, the BUFFERED body in either direction, the reply kind, request trailers kept, a body-less request forwarded, Gate 8 skipped on trailers, a release at trailers delivered, a kept trailer named for removal in either direction, a kept header on the stream forwarded, a full-duplex stream served, gate 4 reading the stream's headers alone, an MCP header on the stream accepted, and the ports' upstream headers dropped or let replace the credential. The `deployment` module binds gates 4 to 8 to a deployment: the body is classified with `tatarus-mcp`, the tool resolved in the signed Registry and its `inputSchema` compiled, the arguments canonicalised and zoned, and `tatarus-engine` consulted over a `PolicyStore` built from the platform floor and the team bundle with the schema `tatarus-pap` generates from the Registry; an allowed call's `DispatchIntent` carries the Registry version, the bundle versions, the tool pin, the replica's revocation sequence and the route's audience, and the body Envoy forwards is `forward_tools_call`'s canonical form, with the MCP protocol revision and session it writes from the verified call set on the forwarded request. The call is classified on the caller's MCP headers as `Check` read them, with the stream carrying none, as Envoy delivers it once `Check` had them stripped; classified on the stream's headers alone, every call fails gate 4 with `malformed_request`. A tool the Registry does not list is refused before the Engine and its slot is given back; a call no policy permits is refused with no intent and no exchange. The backend's answer is parsed with `parse_response` and classified: a result is re-encoded and released, with `isError: true` recorded `Rejected`; a JSON-RPC error or an unreadable body is withheld, and an unreadable body on a 2xx is recorded `Committed` because the write may have happened. The Token Service client is the one port still scripted: `NoExchange` refuses every call until the service exists. Five mutations (a tool error recorded committed, an unreadable 2xx recorded rejected, an unreadable body released, a refused call keeping its slot, the Engine seeing no scopes) each make a test fail. The service binary builds the Engine's `PolicyStore` from a platform bundle signed by two reviewers, and only after the bundle verifies, was proved against the schema the Registry generates, and its floor and team policies load strictly does the policy version guard and floor record advance: a refused bundle leaves no version accepted, and a bundle older than one the node ran is refused.
 
-**Does not show.** A live Envoy `ext_proc` gRPC server connected to a running Engine process and end-to-end receipt emission for gates 4 to 8.
+**Does not show.** A live Envoy `ext_proc` stream from a running Envoy, a Token Service client over the wire (R1a-4), an `ext_proc` stream through the service binary (its test runs `Check` only), the taint view (every call is evaluated with `TaintView::Unknown`, the most restrictive), approvals (a hold is refused), and the argument-zone index, which is empty. Whether Envoy sends a body the server puts on a request that came with none (`CONTINUE_AND_REPLACE` in reply to end-of-stream headers) is not exercised against a running Envoy. That Envoy fails a call whose processor names `host`, a `:`-name or an `x-envoy` name for removal under `disallow_is_error`, rather than skip the name, is read from Envoy v1.40.2's source (`mutation_rules.cc`, `mutation_utils.cc`, `ext_proc.cc`), not exercised against a running Envoy; the server's refusals that pre-empt it are.
 
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
 - `tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec`
 - `tatarus-envoy::differential_replay::stream_that_skips_the_response_is_refused_before_any_credential_is_minted`
 - `tatarus-envoy::wire_rehearsal_template::wire_rehearsal_template_skips_the_response_and_the_audit_refuses_it`
+- `tatarus-extproc-server::server_path::a_call_is_checked_forwarded_and_its_response_released`
+- `tatarus-extproc-server::server_path::a_stream_without_an_admitted_call_is_refused_closed`
+- `tatarus-extproc-server::server_path::a_stream_for_another_request_than_the_admitted_one_abandons_the_call`
+- `tatarus-extproc-server::server_path::a_stream_in_observability_mode_is_refused_before_the_engine`
+- `tatarus-extproc-server::server_path::an_engine_refusal_answers_the_caller_with_its_request_id`
+- `tatarus-extproc-server::server_path::a_token_service_outage_forwards_nothing_and_closes_the_intent_not_sent`
+- `tatarus-extproc-server::server_path::a_stream_that_closes_after_the_forward_records_the_call_unanswered`
+- `tatarus-extproc-server::server_path::a_withheld_response_is_an_immediate_response_and_the_outcome_is_recorded`
+- `tatarus-extproc-server::server_path::an_unknown_method_an_oversized_frame_and_a_compressed_frame_get_grpc_statuses`
+- `tatarus-extproc-server::deployment_path::a_governed_read_is_authorised_forwarded_recorded_and_released`
+- `tatarus-extproc-server::deployment_path::an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot`
+- `tatarus-extproc-server::deployment_path::a_call_no_policy_permits_is_refused_by_the_engine_with_nothing_recorded`
+- `tatarus-extproc-server::deployment_path::a_tool_error_result_is_released_and_recorded_rejected`
+- `tatarus-extproc-server::deployment_path::an_unreadable_answer_is_withheld_and_recorded_as_a_write_that_may_have_happened`
+- `tatarus-extproc-server::deployment_path::a_token_service_outage_forwards_nothing_and_records_the_intent_not_sent`
+- `tatarus-extproc-server::ext_proc_contract::two_messages_in_one_data_frame_are_read_one_by_one`
+- `tatarus-extproc-server::ext_proc_contract::a_buffered_request_body_with_trailers_after_it_is_answered_at_once`
+- `tatarus-extproc-server::ext_proc_contract::a_buffered_response_body_with_trailers_after_it_is_ruled_on_at_once`
+- `tatarus-extproc-server::ext_proc_contract::a_second_body_message_ends_the_stream_and_the_call_is_recorded_unanswered`
+- `tatarus-extproc-server::ext_proc_contract::a_message_with_no_body_after_it_is_answered_in_its_own_kind`
+- `tatarus-extproc-server::ext_proc_contract::request_trailers_after_the_forward_are_removed`
+- `tatarus-extproc-server::ext_proc_contract::request_trailers_with_no_body_before_them_refuse_the_call`
+- `tatarus-extproc-server::ext_proc_contract::response_trailers_after_the_ruling_are_removed`
+- `tatarus-extproc-server::ext_proc_contract::response_trailers_with_no_body_before_them_do_not_skip_gate_8`
+- `tatarus-extproc-server::ext_proc_contract::a_body_released_in_reply_to_trailers_is_withheld_and_recorded_so`
+- `tatarus-extproc-server::ext_proc_contract::a_request_trailer_envoy_keeps_is_refused_and_the_call_recorded_unsent`
+- `tatarus-extproc-server::ext_proc_contract::a_response_trailer_envoy_keeps_withholds_a_body_less_response_recorded_so`
+- `tatarus-extproc-server::ext_proc_contract::a_response_trailer_envoy_keeps_after_the_release_withholds_the_response`
+- `tatarus-extproc-server::server_path::a_callers_x_envoy_header_is_removed_at_check_and_not_named_again_on_the_stream`
+- `tatarus-extproc-server::server_path::an_x_envoy_header_still_on_the_stream_after_check_named_it_is_refused_before_the_engine`
+- `tatarus-extproc-server::ext_proc_contract::a_full_duplex_streamed_body_is_refused_before_the_engine`
+- `tatarus-extproc-server::ext_proc_contract::an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway`
+- `tatarus-extproc-server::inputs::a_bundle_proved_against_another_schema_is_refused_before_the_policy_guard_accepts_it`
+- `tatarus-extproc-server::inputs::an_older_policy_bundle_is_refused_after_a_newer_one`
+- `tatarus-extproc-server::server_path::gate_four_reads_the_callers_mcp_headers_from_check_not_the_stripped_stream`
+- `tatarus-extproc-server::server_path::an_mcp_header_on_the_stream_after_check_stripped_it_is_refused_before_the_engine`
+- `tatarus-extproc-server::server_path::the_mcp_headers_the_ports_name_are_set_on_the_forwarded_request`
+- `tatarus-extproc-server::server_path::ports_that_name_the_credential_header_stop_the_call_unsent`
 
 ### MODE-079: Envoy message timeouts are set explicitly above the summed deadlines, or full-duplex streaming is used
 
@@ -2019,12 +2094,15 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `generate_policy_schema_from_backends` synthesizes a strict Cedar `PolicySchema` from approved Registry tool `inputSchema` definitions, rejects conflicting cross-tool argument types, and causes policies referencing undeclared attributes to fail validation.
+**Shows.** `generate_policy_schema_from_backends` synthesizes a strict Cedar `PolicySchema` from approved Registry tool `inputSchema` definitions, rejects conflicting cross-tool argument types, and causes policies referencing undeclared attributes to fail validation. The processing server serves a platform bundle only when the schema it was proved against is the one `generate_policy_schema` derives from the Registry being served, at start and at every trust reload: a bundle proved against another schema is refused before the policy version guard accepts it, and a Registry whose tools would change the schema is refused on `SIGHUP` while the loaded trust stays in use.
 
 **Does not show.** End-to-end controller build pipeline invoking `generate_policy_schema` on Registry updates.
 
 Tests:
 - `tatarus-pap::proofs_and_lint::schema_generation_captures_approved_tool_types_and_rejects_conflicts`
+- `tatarus-extproc-server::inputs::a_bundle_proved_against_another_schema_is_refused_before_the_policy_guard_accepts_it`
+- `tatarus-extproc-server::inputs::reload_refuses_a_registry_whose_tools_need_another_schema_and_takes_one_that_does_not`
+- `tatarus-extproc-server::service_binary::the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm`
 
 ### POL-023: Rego runs only as an external OPA advisor that can only restrict
 
@@ -3056,6 +3134,106 @@ Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
 
+### MEM-036: A personal entry is read only on an exact match on sub
+
+Partial; security-critical; components at level library.
+
+**Shows.** Cross-tenant, cross-domain and different-subject calls reach neither read nor write. The owning subject can read the original entry.
+
+**Does not show.** Enforcement over a deployed framework adapter or memory server.
+
+Tests:
+- `tatarus-memory::guard::tenant_domain_and_personal_scope_are_checked_before_storage`
+
+### MEM-041: A tainted tree writes only to the scratchpad, whatever the agent asked for
+
+Partial; security-critical; components at level library.
+
+**Shows.** A session with unverified taint is refused a curated write. It may write the same text to the authorized scratchpad.
+
+**Does not show.** Authoritative taint leases held through a live provider write.
+
+Tests:
+- `tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint`
+
+### MEM-044: A read from the scratchpad taints the reader
+
+Partial; security-critical; components at level library.
+
+**Shows.** Scratchpad reads call the taint port before exposing spotlighted Zone 3 text. An unavailable taint port withholds the text.
+
+**Does not show.** A committed taint update read back from a deployed Token Service.
+
+Tests:
+- `tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint`
+
+### MEM-048: No agent writes directly to team curated memory
+
+Partial; security-critical; components at level library.
+
+**Shows.** Owning group membership cannot authorize a direct curated write. A member can write the scratchpad and a nonmember cannot read it.
+
+**Does not show.** An independently approved promotion and receipt in a deployed service.
+
+Tests:
+- `tatarus-memory::guard::team_membership_allows_scratch_access_without_direct_curated_writes`
+
+### MEM-062: The guard stops an agent from automatically re-ingesting its own output
+
+Partial; security-critical; components at level library.
+
+**Shows.** Automatic retrieval hides agent output written by the current tree and allows the same authorized entry in a different tree.
+
+**Does not show.** Invocation by a framework's automatic retriever.
+
+Tests:
+- `tatarus-memory::guard::automatic_reads_do_not_reingest_a_trees_own_output`
+
+### MEM-075: Where a store returns what was written, a digest check detects tampering behind the gateway
+
+Partial; security-critical; components at level library.
+
+**Shows.** The guard drops an altered stored value and a missing cross-store entry. The remaining scratchpad record labels the result Zone 3.
+
+**Does not show.** An MCP or vector store response mapped to exact entry IDs on the wire.
+
+Tests:
+- `tatarus-memory::guard::search_drops_altered_and_wrong_store_chunks_and_labels_the_remainder`
+
+### MEM-086: The tombstone is recorded before any delete path is called
+
+Partial; security-critical; components at level library.
+
+**Shows.** The erasure coordinator calls no provider while a legal hold is active or the tombstone journal is unavailable. It commits the tombstone before the first provider call.
+
+**Does not show.** Deletion and evidence from all deployed providers and their backup systems.
+
+Tests:
+- `tatarus-memory::erasure::legal_holds_and_missing_durable_tombstones_prevent_provider_mutation`
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
+
+### MEM-090: No record derived from a write that a tombstone names is served
+
+Partial; security-critical; components at level library.
+
+**Shows.** The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition.
+
+**Does not show.** Provenance read-back from a deployed provider that rewrites or restores memory.
+
+Tests:
+- `tatarus-memory::erasure::derived_records_are_hidden_without_deleting_an_unrelated_team_entry`
+
+### MEM-093: An erasure is reported complete only when a direct read of each provider finds no record
+
+Partial; security-critical; components at level library.
+
+**Shows.** A successful deletion reply does not mark erasure complete while a direct read of that provider still finds the subject's data. Repeating the plan completes after all reads show absence.
+
+**Does not show.** Independent reads from multiple production providers.
+
+Tests:
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
+
 ### SUP-022: Grants carry a version number that only rises
 
 Partial; security-critical; components at level library.
@@ -3069,6 +3247,17 @@ Tests:
 - `tatarus-registry::suite::load::another_file_with_the_same_version_is_refused`
 - `tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### SUP-037: Admission refuses an image whose provenance names an unpinned source repository
+
+Partial; security-critical; components at level none.
+
+**Shows.** A reviewed inventory binds the exact identity and image. A pinned builder signature over the wrong source repository is refused.
+
+**Does not show.** Image admission through a deployed controller using Sigstore and independently issued provenance.
+
+Tests:
+- `tatarus-governance::contracts::compiled_workloads_bind_the_exact_identity_and_image`
 
 ### SUP-056: Remote-server credentials are injected at egress toward the pinned origin only
 
@@ -3095,6 +3284,39 @@ Partial; security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
+
+### SUP-084: An automatic hold needs a runtime identity that the mesh itself attested
+
+Partial; not security-critical; components at level none.
+
+**Shows.** A candidate named in a validly signed report receives no hold without an independent mesh observation.
+
+**Does not show.** A fresh SPIRE observation consumed by a deployed findings API.
+
+Tests:
+- `tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities`
+
+### SUP-090: An incomplete scan holds and revokes nothing
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The incomplete fixture freezes promotions and yields zero holds when the report signature and scope verify.
+
+**Does not show.** HTTP intake and an independent read of the deployed hold and revocation state.
+
+Tests:
+- `tatarus-governance::contracts::signed_shadow_scan_contract_uses_the_controller_mesh_as_its_authority`
+
+### SUP-092: Automation budget: at most three automatic holds in 10 minutes
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The first report can produce at most three holds. A later report remains subject to the hourly limit.
+
+**Does not show.** Hold enforcement with a durable scope budget shared by replicas of the deployed findings service.
+
+Tests:
+- `tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities`
 
 ### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
 

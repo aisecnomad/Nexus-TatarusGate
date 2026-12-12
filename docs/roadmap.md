@@ -36,7 +36,7 @@ Every new tunable control ships off, runs in audit mode for two weeks, then enfo
                                             Release 1a      Release 1b                   Release 2
 ```
 
-The grey diamond after Phase 0 is where the plan is re-estimated. Every later date is a target until then.
+The grey diamond after Phase 0 is where the plan is re-estimated. Every later date is a target until then. The [working estimate and decision record](how-to/phase-0-exit-plan.md) lists the assumptions to confirm at that review.
 
 ---
 

@@ -26,7 +26,7 @@ use http::header::{ALLOW, CONTENT_LANGUAGE, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use tatarus_core::UnixMillis;
 
-use crate::ports::{RevocationSink, SubjectResolver};
+use crate::ports::{EventResolver, RevocationSink};
 use crate::receiver::{Delivery, Receiver};
 use crate::rejection::Rejection;
 use crate::replay::ReplayStore;
@@ -51,7 +51,7 @@ pub fn handle<R, S, P>(
     now: UnixMillis,
 ) -> (Response<Bytes>, Option<Delivery>)
 where
-    R: SubjectResolver,
+    R: EventResolver,
     S: RevocationSink,
     P: ReplayStore,
 {

@@ -143,6 +143,7 @@ impl Approved {
         let root = svc
             .mint_root(
                 RootMintRequest {
+                    session: None,
                     edge_caller: world.edge_spiffe.clone(),
                     client_id: "edge-web".to_owned(),
                     sub: Subject::User(user.clone()),
@@ -395,6 +396,7 @@ impl Approved {
     ) -> Result<MintedToken, MintError> {
         self.svc.exchange(
             ExchangeRequest {
+                canonical_request: None,
                 subject_token: self.root.compact_jws.clone(),
                 caller: ExchangeCaller::Direct(self.specialist.clone()),
                 target_backend: name("payments-mcp"),
@@ -721,6 +723,7 @@ fn an_approval_for_another_call_is_refused_before_the_ticket_is_touched() {
     );
     let no_operation = world.svc.exchange(
         ExchangeRequest {
+            canonical_request: None,
             subject_token: world.root.compact_jws.clone(),
             caller: ExchangeCaller::Direct(world.specialist.clone()),
             target_backend: name("payments-mcp"),

@@ -36,8 +36,8 @@ def read_measurement(path, expected_digest):
     return json.loads(data.decode("utf-8"), object_pairs_hook=object_members), digest
 
 
-def load_report(path):
-    return read_measurement(path, None)[0]
+def load_report(path, expected_sha256=None):
+    return read_measurement(path, expected_sha256)[0]
 
 
 def reviewed_revisions(path=Path(__file__).with_name("agentgateway.lock")):
