@@ -60,30 +60,26 @@ and nothing more.
 
 ## Write the policy
 
-Start from [`rego/advisor.rego`](../../crates/tatarus-advisor-opa/rego/advisor.rego):
+Start from [`rego/advisor.rego`](../../crates/tatarus-advisor-opa/rego/advisor.rego).
+For `issue_refund`, the example denies blocked notes first. It requires exactly
+one supported amount field in `input.context.input`. The tool schema determines
+which representation the Engine projects.
 
-```rego
-package tatarus.advisor
+| Field | Projected value for USD 500 |
+| --- | --- |
+| `amount_usd` | `{"__extn":{"fn":"decimal","arg":"500.0000"}}` |
+| `amount_usd_cents` | `50000` |
+| `amount_cents` (legacy) | `50000` |
 
-decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
-	not input.format == "tatarus-policy/decision-input/1"
-} else := {"decision": "deny", "rule": "opa::blocked-note"} if {
-	input.resource.name == "issue_refund"
-	input.context.input.note in {"chargeback-dispute"}
-} else := {
-	"decision": "require_approval",
-	"rule": "opa::large-refund",
-	"approvers": "group",
-	"group": "finance-approvers",
-	"rota": "finance-oncall",
-	"approver_count": 2,
-} if {
-	input.resource.name == "issue_refund"
-	input.context.input.amount_cents >= 50000
-} else := {"decision": "allow"}
-```
+The USD field uses Cedar's nonnegative decimal representation with four
+fractional digits. Cents must be nonnegative safe integers. A missing,
+invalid or ambiguous amount denies the call with `opa::invalid-refund-amount`.
+Remove duplicate aliases before deploying this policy. Verify the projected
+input against the registered schema. At USD 500 or more, `opa::large-refund`
+requires two people from `finance-approvers` on the `finance-oncall` rota.
+Below that threshold the advisor raises no objection.
 
-Five rules for the policy:
+Follow these rules when adapting the policy.
 
 1. **End the chain with a value.** A rule that is undefined for an input gives
    an answer with no result, and that denies the call. A path that names no
@@ -98,10 +94,9 @@ Five rules for the policy:
    ([OA7](../kernel/known-limits.md#tatarus-advisor-opa)).
 
 4. **Say what a missing member means.** In Rego a condition over a member
-   the input does not have is false, and is not an error. The deny above does
-   not match a refund with no `note`, and the chain goes on to `allow`. Where
-   a missing member must deny, write that:
-   `not input.context.input.note` as a deny of its own. A built-in function
+   the input does not have is false. A refund with no `note` still reaches
+   the amount checks. The explicit `not refund_cents` branch denies a
+   refund when the policy cannot establish its amount. A built-in function
    that fails, such as a date that does not parse, is an error and denies the
    call ([OA10](../kernel/known-limits.md#tatarus-advisor-opa)).
 5. **Check `input.format` first.** A new layout of the decision input has a
