@@ -214,7 +214,8 @@ async fn live_spire_outage_stops_serving_at_expiry_and_recovers_after_renewal() 
     assert_eq!(before_expiry.status(), StatusCode::NO_CONTENT);
 
     tokio::time::timeout(Duration::from_secs(55), async {
-        while clock.now() < deadline {
+        // X.509 notAfter is inclusive. Probe only once the serving SVID has lapsed.
+        while clock.now() <= deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
