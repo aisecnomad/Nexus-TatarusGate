@@ -839,6 +839,56 @@ fn a_credential_does_not_outlive_the_token_that_read_it() {
     );
 }
 
+/// A replacement login that settles while the mount is being looked up must
+/// not change which token the credential is bounded by. The request goes out
+/// with the token the read began with, and Vault ends the credential with
+/// that token: the cap is that token's remaining life, and not the longer
+/// life of the token that has since taken its place.
+#[test]
+fn a_replacement_that_settles_during_mount_discovery_does_not_lend_its_life_to_the_read() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    fake.token_life(2);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    let started = Instant::now();
+    vault.probe(PROBE).unwrap();
+    assert_eq!(fake.logins(), 1);
+
+    // The first token lasts two seconds and is replaced after two thirds of
+    // it, at 1.33 s. The replacement lasts a hundred seconds and takes 100 ms
+    // to arrive, so it settles at about 1.43 s.
+    fake.token_life(100);
+    fake.login_delay(Duration::from_millis(100));
+    // Begin the read while the replacement is on its way, and hold the mount
+    // answer back until it has been taken in (about 1.55 s). The first token
+    // is still usable then: it is, until nine tenths of its life, 1.8 s.
+    sleep_until(started, Duration::from_millis(1_400));
+    fake.next_mount(Script::Late(Duration::from_millis(150)));
+    let reply = fetch(&mut vault).unwrap();
+
+    assert_eq!(
+        fake.logins(),
+        2,
+        "the replacement did not settle during the mount lookup"
+    );
+    let reads = fake.secret_reads();
+    assert_eq!(reads.len(), 1);
+    assert!(reads[0].token.as_deref() == Some("hvs.CAESIstandin0000"));
+    assert!(
+        reply.expires_at <= T0.plus(Duration::from_secs(2)),
+        "a credential read with a two-second token is held to {:?}",
+        reply.expires_at
+    );
+
+    // What Vault said about the mount under the first token is not carried
+    // into the second: the next read asks again, with the new token.
+    let again = settled(&mut vault).unwrap();
+    assert_eq!(fake.mount_checks(), 2);
+    let reads = fake.secret_reads();
+    assert!(reads[1].token.as_deref() == Some("hvs.CAESIstandin0001"));
+    assert!(again.expires_at >= T0.plus(Duration::from_secs(95)));
+}
+
 /// A broker request from the egress gateway for the billing credential on
 /// `route_kind`, under a delegation token for the billing API.
 fn release(
