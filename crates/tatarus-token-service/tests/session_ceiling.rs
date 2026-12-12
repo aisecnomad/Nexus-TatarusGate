@@ -672,6 +672,53 @@ fn a_new_root_removes_expired_trees_from_their_sessions_without_a_separate_sweep
 }
 
 #[test]
+fn an_inactive_probe_ends_the_surviving_tree_after_the_first_root_is_withdrawn() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let session = edge_session("sid-1", "alice");
+    let root =
+        |edge: &Edge, pod| edge.user_root("alice", pod, T0.plus(HOUR), Some(session.clone()));
+    let first = edge.mint(root(&edge, 1), T0).unwrap();
+    let probe = edge.svc.session_probe(&session.key, T0).unwrap();
+    // The second tree joined the same session before the first root's log write failed.
+    let second = edge.mint(root(&edge, 3), T0).unwrap();
+    assert_eq!(edge.svc.withdraw(&first, T0), Withdrawn::Root);
+    edge.svc.record_session_observation(probe.check(
+        &Provider::answering([Ok(inactive())]),
+        &tatarus_core::ManualClock::new(T0),
+    ));
+    assert!(matches!(
+        edge.exchange(&second, T0),
+        Err(MintError::SessionRefused(
+            SessionRefusal::SessionEnded { .. }
+        ))
+    ));
+    let ending = edge.svc.pending_session_ending(&session.key).unwrap();
+    assert!(ending.deliver(&edge.list).is_some());
+    assert_eq!(edge.endings()[0].trees, vec![second.claims.txn]);
+}
+
+#[test]
+fn an_inactive_probe_cannot_end_a_recreated_session_at_the_same_tick() {
+    let mut edge = Edge::new(Signals::IntrospectionOnly);
+    let session = edge_session("sid-1", "alice");
+    let root =
+        |edge: &Edge, pod| edge.user_root("alice", pod, T0.plus(HOUR), Some(session.clone()));
+    let first = edge.mint(root(&edge, 1), T0).unwrap();
+    let probe = edge.svc.session_probe(&session.key, T0).unwrap();
+    assert_eq!(edge.svc.withdraw(&first, T0), Withdrawn::Root);
+    assert_eq!(edge.svc.store_size().sessions, 0);
+    // Same identity, generation and due time, but the previous session was already gone.
+    let second = edge.mint(root(&edge, 3), T0).unwrap();
+    edge.svc.record_session_observation(probe.check(
+        &Provider::answering([Ok(inactive())]),
+        &tatarus_core::ManualClock::new(T0),
+    ));
+    assert!(edge.svc.pending_session_ending(&session.key).is_none());
+    assert!(edge.svc.session_probe(&session.key, T0).is_some());
+    edge.exchange(&second, T0).unwrap();
+}
+
+#[test]
 fn a_provider_answer_at_its_timeout_cannot_extend_an_older_tree() {
     use tatarus_core::ManualClock;
 

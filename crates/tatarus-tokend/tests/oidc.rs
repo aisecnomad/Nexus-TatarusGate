@@ -292,6 +292,66 @@ async fn only_a_valid_access_token_with_the_requested_scope_opens_a_tree() {
 }
 
 #[tokio::test]
+async fn hosted_sessions_require_an_explicit_policy_for_the_signed_route() {
+    use std::sync::Arc;
+    use tatarus_token_service::{
+        IntrospectionReply, Introspector, IssuerName, NoAnswer, SessionKey, SessionPolicy, Signals,
+        TreeEnding, TreeRevocationSink, service::SessionSinkUnavailable,
+    };
+    use tatarus_tokend::{SessionChecks, TokenEndpoint};
+
+    struct Unused;
+    impl Introspector for Unused {
+        fn introspect(&self, _: &SessionKey) -> Result<IntrospectionReply, NoAnswer> {
+            panic!("the explicit expiry-only policy never polls")
+        }
+    }
+    impl TreeRevocationSink for Unused {
+        fn end_trees(&self, _: &TreeEnding) -> Result<(), SessionSinkUnavailable> {
+            panic!("no session has ended")
+        }
+    }
+
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let provider = ProviderBody::Keycloak;
+    let req = request(provider, &key, &claims(REALM), "at+jwt");
+    assert!(req.session_issuer.is_none());
+    for issuer in ["other-idp", "finance-idp"] {
+        let mut catalog = catalog_doc();
+        catalog.federation.push(binding(provider, REALM, &key));
+        let checks = SessionChecks {
+            policies: [(
+                IssuerName::parse(issuer).unwrap(),
+                SessionPolicy::with_defaults(Signals::Neither),
+            )]
+            .into(),
+            provider: Arc::new(Unused),
+            sink: Arc::new(Unused),
+        };
+        let h = Harness::start_with_parts(
+            Duration::from_secs(5),
+            AdmissionLimits::default(),
+            catalog,
+            true,
+            None,
+            T0,
+            |parts| TokenEndpoint::new_with_session_checks(parts, checks),
+        )
+        .await;
+        let edge = h.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
+        if issuer == "finance-idp" {
+            assert_eq!(
+                h.post(&edge, FEDERATED_ROOT_PATH, &req).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(h.records().len(), 1);
+        } else {
+            denied(&h, &edge, &req, Reason::Unauthenticated).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_edge_cannot_move_a_session_beyond_the_signed_authentication_time() {
     let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
     let provider = ProviderBody::Keycloak;

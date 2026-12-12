@@ -1,9 +1,12 @@
 //! Two-phase session checks. Take the pending work under the service lock, do
 //! network I/O outside it and compare the snapshot again before committing.
 
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::Arc;
 use std::time::Instant;
 
-use tatarus_core::{Clock, Txn, UnixMillis};
+use tatarus_core::{Clock, UnixMillis};
+use tatarus_idp_events::IssuerName;
 use tatarus_idp_session::{
     Answer, CheckFailure, Effect, Introspector, SessionIdentity, SessionKey, SessionPolicy,
     TreeEnding, TreeRevocationSink, judge,
@@ -11,11 +14,11 @@ use tatarus_idp_session::{
 
 use super::{MintedToken, TokenService};
 
-/// A due check. A live transaction distinguishes a replacement session that
-/// happens to share the old key, identity, generation and clock tick.
+/// A due check. A session may outlive every tree present when the check
+/// started. Hold its map key to distinguish a replacement at the same tick.
 pub struct SessionProbe {
     identity: SessionIdentity,
-    anchor: Txn,
+    instance: Arc<SessionKey>,
     generation: u64,
     due: UnixMillis,
     policy: SessionPolicy,
@@ -72,6 +75,13 @@ impl PendingEnding {
 }
 
 impl TokenService {
+    /// Require a verified session on every user root and use only the host's
+    /// explicit issuer policies, replacing any defaults from signed routes.
+    pub fn configure_hosted_sessions(&mut self, policies: &BTreeMap<IssuerName, SessionPolicy>) {
+        self.session_policies.clone_from(policies);
+        self.require_edge_sessions(true);
+    }
+
     /// Rechecks a user mint after asynchronous logging. Its session can
     /// end or receive a shorter-lived credential while the log is committing.
     #[must_use]
@@ -97,10 +107,14 @@ impl TokenService {
         self.sessions
             .iter()
             .filter_map(|(key, session)| {
-                let policy = self.session_policies.get(&session.identity().issuer)?;
-                (!session.trees_to_end().is_empty()
-                    || session.next_check(policy).is_some_and(|due| due <= now))
-                .then(|| key.clone())
+                // A change of policy cannot cancel a revocation already owed.
+                let due = !session.trees_to_end().is_empty()
+                    || self
+                        .session_policies
+                        .get(&session.identity().issuer)
+                        .and_then(|policy| session.next_check(policy))
+                        .is_some_and(|due| due <= now);
+                due.then(|| key.as_ref().clone())
             })
             .collect()
     }
@@ -108,12 +122,12 @@ impl TokenService {
     /// Prepares a due provider call for the host.
     #[must_use]
     pub fn session_probe(&self, key: &SessionKey, now: UnixMillis) -> Option<SessionProbe> {
-        let session = self.sessions.get(key)?;
+        let (instance, session) = self.sessions.get_key_value(key)?;
         let policy = *self.session_policies.get(&session.identity().issuer)?;
         let due = session.next_check(&policy).filter(|due| *due <= now)?;
         Some(SessionProbe {
             identity: session.identity().clone(),
-            anchor: session.live_trees().first()?.clone(),
+            instance: Arc::clone(instance),
             generation: session.token_generation(),
             due,
             policy,
@@ -124,12 +138,15 @@ impl TokenService {
     /// Inactivity ends every current tree before any revocation I/O starts.
     pub fn record_session_observation(&mut self, observation: Observation) {
         let Observation { probe, answer, at } = observation;
-        let Some(session) = self.sessions.get_mut(&probe.identity.key) else {
+        let Entry::Occupied(held) = self.sessions.entry(Arc::clone(&probe.instance)) else {
             return;
         };
+        if !Arc::ptr_eq(held.key(), &probe.instance) {
+            return;
+        }
+        let session = held.into_mut();
         if self.session_policies.get(&probe.identity.issuer) != Some(&probe.policy)
             || session.identity() != &probe.identity
-            || !session.live_trees().contains(&probe.anchor)
             || session.next_check(&probe.policy) != Some(probe.due)
             || at < probe.due
         {

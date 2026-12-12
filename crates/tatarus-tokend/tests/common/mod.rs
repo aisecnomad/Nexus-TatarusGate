@@ -498,7 +498,7 @@ impl Harness {
         .await
     }
 
-    async fn start_with_parts(
+    pub(crate) async fn start_with_parts(
         request_timeout: Duration,
         admission: AdmissionLimits,
         catalog: MinimalEntryCatalogDoc,

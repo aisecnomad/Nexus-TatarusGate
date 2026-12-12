@@ -221,12 +221,10 @@ impl TokenEndpoint {
 
     /// Runs the supplied provider policies when [`serve`] starts. Every user
     /// root must name a verified session, including federated user roots.
+    /// The supplied policies replace the signed catalog's expiry-only defaults.
     #[must_use]
     pub fn new_with_session_checks(mut parts: EndpointParts, checks: SessionChecks) -> Self {
-        for (issuer, policy) in &checks.policies {
-            parts.service.set_session_policy(issuer.clone(), *policy);
-        }
-        parts.service.require_edge_sessions(true);
+        parts.service.configure_hosted_sessions(&checks.policies);
         let mut endpoint = Self::new(parts);
         endpoint.checks = Some(Arc::new(checks));
         endpoint

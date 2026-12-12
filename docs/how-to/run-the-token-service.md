@@ -21,9 +21,12 @@ Hosts that already construct `EndpointParts` can instead call
 `TokenEndpoint::new_with_session_checks(parts, checks)` and `serve`. The
 standalone CLI supplies no provider adapters and keeps its existing behaviour.
 
-- Pin each issuer's `SessionPolicy` in the host. Require the authenticated edge
-  to give every user root its verified session. A missing session or unknown
-  issuer refuses the root before minting. Scheduled service roots stay separate.
+- Pin each issuer's `SessionPolicy` in the host. Include each signed OIDC
+  binding by its catalog name. Hosted mode replaces the standalone defaults,
+  so choose `Signals::Neither` explicitly for an expiry-only route. Require the
+  authenticated edge to give every user root its verified session. A missing
+  session or unknown issuer refuses the root before minting. Scheduled service
+  roots stay separate.
 - Supply an `Introspector` that resolves the exact opaque key and generation to
   the verified credential. Use unique keys across tenants, users and issuers.
   Keep tokens out of logs. Enforce the timeout inside the adapter and use the

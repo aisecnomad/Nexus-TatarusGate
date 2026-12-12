@@ -1733,7 +1733,8 @@ pub struct TokenService {
     /// The session rules of each identity provider, by configured name.
     session_policies: BTreeMap<IssuerName, SessionPolicy>,
     /// The identity-provider sessions with a live tree, and the ended ones still remembered.
-    sessions: BTreeMap<SessionKey, Session>,
+    /// The stored key's allocation identifies one continuous session to in-flight probes.
+    sessions: BTreeMap<Arc<SessionKey>, Session>,
     /// The session each user tree opened under one belongs to.
     tree_sessions: BTreeMap<Txn, SessionKey>,
     /// Whether a user's root mint without a session is refused.
@@ -2243,7 +2244,7 @@ impl TokenService {
             if !was_ended && session.is_ended() {
                 sweep.sessions_ended = sweep.sessions_ended.saturating_add(1);
                 if let Err(SessionRefusal::SessionEnded { at }) = session.ceiling(now, policy) {
-                    ended_now.push((key.clone(), at));
+                    ended_now.push((key.as_ref().clone(), at));
                 }
             }
         }
@@ -3041,8 +3042,10 @@ impl TokenService {
             session.start_tree(txn.clone(), now, policy)?;
             self.tree_sessions
                 .insert(txn.clone(), session.identity().key.clone());
+            // BTreeMap::insert retains the original key when updating an existing
+            // session. Only a new session after removal gets a new allocation.
             self.sessions
-                .insert(session.identity().key.clone(), session);
+                .insert(Arc::new(session.identity().key.clone()), session);
         }
         // A pod bound to this tree and no other can be set free again if the token is
         // withdrawn: no other mint can have found the binding already there, because it would
