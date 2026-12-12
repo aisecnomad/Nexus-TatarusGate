@@ -1,7 +1,7 @@
 //! Opt-in, same-domain image classification after mandatory OCR.
 
 use serde::Deserialize;
-use tatarus_canon::{Limits, parse_as};
+use tatarus_canon::{Limits, from_value, parse};
 use tatarus_core::{Clock, Sha256Digest};
 use tatarus_crypto::sha256;
 use tokio::time::{Instant, timeout_at};
@@ -101,8 +101,14 @@ impl MediaInspector<'_> {
             .await
             .map_err(|_| MediaError::Deadline)?
             .map_err(|_| MediaError::Screening)?;
-        let reply: Reply =
-            parse_as(&response, &Limits::new(1024, 4, 16)).map_err(|_| MediaError::Evidence)?;
+        // Serde also accepts positional structs and object-shaped unit
+        // variants. The classifier protocol requires named string fields.
+        let wire = parse(&response, &Limits::new(1024, 4, 16)).map_err(|_| MediaError::Evidence)?;
+        let fields = wire.as_object().ok_or(MediaError::Evidence)?;
+        if fields.iter().any(|(_, value)| value.as_str().is_none()) {
+            return Err(MediaError::Evidence);
+        }
+        let reply: Reply = from_value(&wire).map_err(|_| MediaError::Evidence)?;
         if reply.source_digest != sha256(bytes)
             || reply.model_digest != judge.model
             || reply.format != format

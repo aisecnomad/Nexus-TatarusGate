@@ -342,6 +342,9 @@ if mode == 'failed': sys.exit(1)
 if mode == 'timeout': time.sleep(30)
 if mode == 'oversized': print('x' * 65536)
 if mode == 'unknown': reply['explanation'] = 'unsupported'
+if mode == 'positional': reply = list(reply.values())
+if mode == 'object-format': reply['format'] = {reply['format']: None}
+if mode == 'object-verdict': reply['verdict'] = {'clean': None}
 if mode == 'wrong-model': reply['model_digest'] = '0' * 64
 if mode == 'wrong-image': reply['source_digest'] = '0' * 64
 if mode == 'wrong-format': reply['format'] = 'wav'
@@ -420,6 +423,25 @@ print(json.dumps(reply))
         assert_eq!(blocked.decision.action, InspectionAction::Block);
         assert!(blocked.auditor_text.is_none());
         assert!(blocked.decision.taint_delta.sensitive_data);
+    }
+
+    #[tokio::test]
+    async fn vision_requires_named_string_fields_even_when_both_digests_match() {
+        let route = Route::new();
+        let clock = ManualClock::new(NOW);
+        let ocr = Worker::new("internal", Reply::Text("Maintenance"));
+        for mode in ["positional", "object-format", "object-verdict"] {
+            let result = route
+                .inspector()
+                .inspect_with_vision(
+                    &clock,
+                    input(MediaFormat::Png, PNG, false),
+                    &ocr,
+                    &judge("internal", mode),
+                )
+                .await;
+            assert!(matches!(result, Err(MediaError::Evidence)), "{mode}");
+        }
     }
 
     #[tokio::test]
