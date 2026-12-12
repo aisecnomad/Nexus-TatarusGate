@@ -59,7 +59,7 @@ fn a_leased_secret_is_released_with_its_lease_as_its_life() {
     assert_eq!(reply.header_name, "x-api-key");
     assert_eq!(reply.header_prefix, "");
     assert_eq!(reply.kind, CredentialKind::ShortLivedApiKey);
-    assert_eq!(reply.secret, fake.issued().last().unwrap().as_str());
+    assert!(reply.secret == fake.issued().last().unwrap().as_str());
     // The lease of the stand-in's database role, counted from when the read
     // was asked.
     assert_eq!(reply.expires_at, T0.plus(Duration::from_secs(240)));
@@ -69,7 +69,7 @@ fn a_leased_secret_is_released_with_its_lease_as_its_life() {
 
     // A new lease and a new value at each read, with the same token.
     let again = settled(&mut vault).unwrap();
-    assert_ne!(again.secret, reply.secret);
+    assert!(again.secret != reply.secret);
     let seen = fake.seen();
     let login = &seen[0];
     assert_eq!(login.method, Method::POST);
@@ -88,8 +88,8 @@ fn a_leased_secret_is_released_with_its_lease_as_its_life() {
     assert_eq!(fake.logins(), 1);
     // Nothing secret in the adapter's own description.
     let printed = format!("{vault:?}");
-    assert!(!printed.contains("hvs."), "{printed}");
-    assert!(!printed.contains(&reply.secret), "{printed}");
+    assert!(!printed.contains("hvs."));
+    assert!(!printed.contains(&reply.secret));
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn a_revoked_token_is_replaced_by_one_new_login() {
     fake.revoke_tokens();
 
     let reply = settled(&mut vault).unwrap();
-    assert_eq!(reply.secret, fake.issued().last().unwrap().as_str());
+    assert!(reply.secret == fake.issued().last().unwrap().as_str());
     assert_eq!(fake.logins(), 2);
     let tokens: Vec<_> = fake
         .seen()
@@ -487,11 +487,11 @@ fn the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent() {
     let credential = released.unwrap();
     let value = fake.issued().last().unwrap().clone();
     assert_eq!(credential.header_name(), "x-api-key");
-    assert_eq!(credential.format_egress_header_value(), value);
+    assert!(credential.format_egress_header_value() == value);
     assert_eq!(credential.expires_at(), T0.plus(Duration::from_secs(240)));
     // What a tool echoes back to the agent is scrubbed of it.
     let echoed = credential.scrub_agent_visible_text(&format!("upstream said: key={value}"));
-    assert!(!echoed.contains(&value), "{echoed}");
+    assert!(!echoed.contains(&value), "credential scrubbing failed");
 
     // A value Vault stores is an outage for the tool route, not a release.
     fake.next(Script::ok(
