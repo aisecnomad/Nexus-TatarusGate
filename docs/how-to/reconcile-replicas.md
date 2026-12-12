@@ -32,6 +32,14 @@ size. A scan retains distinct statements in memory until reconciliation complete
    the ordering, signatures and certificate chains of duplicate copies. Later
    appends enter the next scan.
 
+Re-signing the checkpoint preserves the prefix commitment. The next scan
+also verifies every writer certificate and grant at the new verification
+time. An expired certificate or retired grant can make an old record
+unverifiable even if its bytes are unchanged. Plan an independently
+verified archive and migration before the earliest expiry or withdrawal.
+Retain the last accepted checkpoint and investigate any regression. Never
+backdate a scan or replace an established baseline to clear an alert.
+
 ## Reconcile and retain evidence
 
 Call `tatarus_audit_ledger::reconcile_replica_union(&ledger, &union, now)`.
