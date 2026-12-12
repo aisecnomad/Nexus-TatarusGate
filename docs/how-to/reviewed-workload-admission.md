@@ -122,6 +122,9 @@ reviews, wrong builders, stale evidence and an unavailable refusal journal
 stop publication. Set `AuditInventory` to false for enforcement and replay
 the same candidate. Confirm a refusal record and unchanged Registry, route
 state and revision. Every route emission, including an exact retry, rechecks
-the live view. If checks fail, freeze publication, retain the current signed
+the live view. Use `SnapshotForPublication` to recheck all routes before
+redistribution. Its error means no update. Do not distribute a snapshot
+without a digest. Releasing an existing backend from quarantine also requires
+current coverage and review. If checks fail, freeze publication, retain the current signed
 snapshot and reconcile the evidence feed before retry. Existing traffic
 still requires independent revocation at dispatch.

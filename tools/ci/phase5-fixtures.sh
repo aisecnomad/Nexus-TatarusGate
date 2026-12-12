@@ -29,6 +29,8 @@ download https://storage.googleapis.com/etcd/v3.6.5/etcd-v3.6.5-linux-amd64.tar.
   66bad39ed920f6fc15fd74adcb8bfd38ba9a6412f8c7852d09eb11670e88cac3
 tar -xzf etcd.tar.gz --strip-components=1 etcd-v3.6.5-linux-amd64/etcd
 chmod 0700 kube-apiserver etcd
+download https://github.com/spiffe/spire/releases/download/v1.16.0/spire-1.16.0-linux-amd64-musl.tar.gz spire.tar.gz \
+  7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5
 
 download https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.2 whisper.tar.gz \
   bcee25589bb8052d9e155369f6759a05729a2022d2a8085c1aa4345108523077
@@ -56,6 +58,7 @@ ffmpeg -nostdin -loglevel error -f lavfi \
   -t 2 -an -c:v libx264 -threads 1 -pix_fmt yuv420p -r 12 injected.mp4
 {
   echo "TATARUS_KUBE_FIXTURES=$work"
+  echo "TATARUS_SPIRE_ARCHIVE=$work/spire.tar.gz"
   echo "TATARUS_MEDIA_FIXTURES=$work"
   echo "TATARUS_MEDIA_MODEL=$work/model.bin"
   echo "TATARUS_MEDIA_MODEL_SHA256=$model_sha"

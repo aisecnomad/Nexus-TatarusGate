@@ -659,7 +659,7 @@ func (r *ControlPlaneReconciler) UnquarantineBackend(backendName string) error {
 	defer r.mu.Unlock()
 
 	if r.discovery != nil && r.backends[backendName] == BackendQuarantined {
-		if err := r.checkCoverageLocked(r.registryDigest, []promotionTarget{{r.registryBackendOwner[backendName], backendName}}); err != nil {
+		if err := r.checkRouteLocked(backendName, r.registryBackendOwner[backendName]); err != nil {
 			return err
 		}
 	}
@@ -1058,13 +1058,48 @@ func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResu
 	}
 }
 
-// Snapshot returns a deterministic, longest-prefix-first sorted xDS cluster snapshot
-// for distribution so shorter prefixes in lexicographically earlier namespaces
-// cannot shadow more specific routes in Envoy first-match evaluation (CC-SWARM-016).
+// Snapshot returns the zero value (no digest or routes) on refusal. Governed
+// publishers should use SnapshotForPublication to distinguish an error from
+// an authorized withdrawal and retain their last accepted configuration.
 func (r *ControlPlaneReconciler) Snapshot() XdsClusterSnapshot {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	snap, _ := r.SnapshotForPublication()
+	return snap
+}
 
+// SnapshotForPublication also gates redistribution of previously admitted
+// routes. Check all scopes against one view and review each backend once.
+// Failed distribution never evicts a route or advances the revision.
+func (r *ControlPlaneReconciler) SnapshotForPublication() (XdsClusterSnapshot, error) {
+	if r.discovery == nil || r.discovery.reviews == nil {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		return r.snapshotLocked(), nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	snap := r.snapshotLocked()
+	owners := make(map[string]string)
+	var targets []promotionTarget
+	for _, route := range snap.Routes {
+		backend := stringsTrimPrefixCluster(route.BackendCluster)
+		owner := r.registryBackendOwner[backend]
+		if _, ok := owners[backend]; !ok {
+			owners[backend] = owner
+			targets = append(targets, promotionTarget{owner, backend})
+		}
+		if route.Namespace != owner {
+			targets = append(targets, promotionTarget{route.Namespace, backend})
+		}
+	}
+	if err := r.checkAuthorityLocked(r.registryDigest, targets, owners); err != nil {
+		return XdsClusterSnapshot{}, err
+	}
+	return snap, nil
+}
+
+// Sort longest-prefix-first so earlier namespaces cannot shadow more
+// specific routes in Envoy first-match evaluation (CC-SWARM-016).
+func (r *ControlPlaneReconciler) snapshotLocked() XdsClusterSnapshot {
 	routes := make([]EnvoyXdsRoute, 0, len(r.routes))
 	for _, rt := range r.routes {
 		routes = append(routes, cloneEnvoyXdsRoute(rt))

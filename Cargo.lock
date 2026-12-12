@@ -2301,6 +2301,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ac9aa371f599d22256307c24a9d748c041e548cbf599f35d890f9d365361790"
 
 [[package]]
+name = "tatarus-agentbom"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-approval"
 version = "0.1.0"
 dependencies = [
@@ -2332,6 +2344,16 @@ dependencies = [
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-behaviour-detector"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
  "thiserror",
 ]
 
@@ -2431,6 +2453,16 @@ dependencies = [
  "thiserror",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tatarus-discovery"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -2577,6 +2609,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-hook-daemon"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-idp-events"
 version = "0.1.0"
 dependencies = [
@@ -2660,6 +2702,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-memory-guard"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-middleware"
 version = "0.1.0"
 dependencies = [
@@ -2671,6 +2723,16 @@ dependencies = [
  "thiserror",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "tatarus-middleware-adapter"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -2854,6 +2916,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-sandbox-model"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-schema"
 version = "0.1.0"
 dependencies = [
@@ -2861,6 +2933,36 @@ dependencies = [
  "serde_json",
  "tatarus-canon",
  "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-sdk"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-shim"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-sandbox-model",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-sidecar"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
  "thiserror",
 ]
 

@@ -14,9 +14,15 @@ type reviewFixture struct {
 	envelope []byte
 	events   []ReviewFailure
 	fail     bool
+	onRead   func()
 }
 
-func (s *reviewFixture) ReadReview(WorkloadTarget) ([]byte, error) { return s.envelope, nil }
+func (s *reviewFixture) ReadReview(WorkloadTarget) ([]byte, error) {
+	if s.onRead != nil {
+		s.onRead()
+	}
+	return s.envelope, nil
+}
 func (s *reviewFixture) RecordFailure(f ReviewFailure) error {
 	if s.fail {
 		return errors.New("ledger offline")
@@ -54,7 +60,7 @@ func TestWorkloadReviewBeforeSnapshotAndRoute(t *testing.T) {
 	scope := DiscoveryScope{Namespace: "billing", Scope: "runtime"}
 	coverage := map[string]NamespaceCoverage{"billing": {AllBackends: []string{"runtime"}}}
 	read := func(digest string) (DiscoveryView, error) {
-		return DiscoveryView{PayloadDigestHex: digest, ObservedAt: now, ValidUntil: now.Add(time.Minute),
+		return DiscoveryView{PayloadDigestHex: digest, ObservedAt: now, ValidUntil: now.Add(30 * time.Second),
 			Scopes: map[DiscoveryScope]ScopeState{scope: {LastSeen: now, Generation: 1, CompleteGeneration: 1, Enforcing: true}}}, nil
 	}
 	snap := buildSignedRegistrySnapshot(t, 1, "", []string{"books"}, map[string]string{"books": "billing"}, signers)
@@ -108,9 +114,41 @@ func TestWorkloadReviewBeforeSnapshotAndRoute(t *testing.T) {
 				t.Fatalf("route refused: %v", violations)
 			}
 			before = r.Snapshot()
+			if len(before.Routes) != 1 || before.DigestSHA256 == "" {
+				t.Fatal("approved configuration was not distributable")
+			}
 			store.envelope = nil
-			if route, violations := r.ReconcileRoute(validBufferedRoute("books")); route != nil || len(violations) == 0 || !reflect.DeepEqual(before, r.Snapshot()) {
-				t.Fatal("missing review must stop xDS emission without mutation")
+			if route, violations := r.ReconcileRoute(validBufferedRoute("books")); route != nil || len(violations) == 0 {
+				t.Fatal("missing review must stop xDS emission")
+			}
+			if stale := r.Snapshot(); len(stale.Routes) != 0 || stale.DigestSHA256 != "" {
+				t.Error("cached xDS distribution continued after review loss")
+			}
+			if stale, err := r.SnapshotForPublication(); !errors.Is(err, ErrWorkloadReview) || stale.DigestSHA256 != "" {
+				t.Fatalf("missing publication refusal: %v", err)
+			}
+			store.envelope = tc.review
+			// The review is still valid when the scan expires during this read.
+			instant := now
+			r.clock = func() time.Time { return instant }
+			store.onRead = func() { instant = now.Add(30 * time.Second) }
+			if stale, err := r.SnapshotForPublication(); !errors.Is(err, ErrPromotionFrozen) || stale.DigestSHA256 != "" {
+				t.Fatalf("scan expired before distribution: %v", err)
+			}
+			store.onRead = nil
+			instant = now
+			if !reflect.DeepEqual(before, r.Snapshot()) {
+				t.Fatal("refusal changed stored routes or revision")
+			}
+			r.QuarantineBackend("books")
+			checkpoint = r.ExportRegistryCheckpoint()
+			store.envelope = nil
+			if err := r.UnquarantineBackend("books"); !errors.Is(err, ErrWorkloadReview) || !reflect.DeepEqual(checkpoint, r.ExportRegistryCheckpoint()) {
+				t.Fatalf("quarantine lifted without review: %v", err)
+			}
+			store.envelope = tc.review
+			if err := r.UnquarantineBackend("books"); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

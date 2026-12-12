@@ -11,12 +11,15 @@ with the exact commit under test. A merge or rebuild creates a new candidate.
 - `python3 -B tools/ci/build_fips.py --regression` checks the FIPS build,
   runs ordinary workspace tests and separately executes every exact case
   under the [thirteen architecture rows](../../tools/ci/capability_matrix.py)
-  and governance. It inventories the five external tests and emits no report.
+  and governance. It inventories the thirteen external tests and three
+  release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
   failed or skipped case, changed executable or wrong ancestry prevents
   publication. A previous report is never replaced. Record a failed run
-  separately and retry with a fresh output path.
+  separately and retry with a fresh output path. Every ignored functional
+  case in the compiled Rust harnesses must be classified and executed. A new
+  or missing ignored case fails the run.
 
 ## Run the external cases
 
@@ -24,7 +27,10 @@ Use the toolchain and pinned bindgen in the
 [build workflow](../../.github/workflows/fips-candidate.yml). Run as an
 unprivileged user on a worker with loopback and Unix sockets, PostgreSQL
 17+ server and matching client tools including `pg_dump` and `pg_restore`,
-OpenSSL and curl. Configure the checksum-verified binaries in
+OpenSSL, curl and a disposable Docker daemon for the digest-pinned PostgreSQL
+replay tests. Set `TATARUS_SPIRE_ARCHIVE` to the absolute path of the Linux
+amd64 musl archive pinned by the [SPIRE rehearsal](../../examples/spire-workload-api/rehearse.py).
+Configure the checksum-verified binaries in
 [`TATARUS_KUBE_FIXTURES`](reviewed-workload-admission.md) and all paths
 and the model digest in the [media fixture guide](media-inspection.md).
 Use controlled fixtures with no customer data or production credentials.
@@ -38,17 +44,37 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
 The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
 and saves a version 2 report after all checks pass. Inspect the result against
 the manifest. Require every row from 1 through 13, the separate governance
-group and exactly five external passes. Each named case must run once in
+group and exactly thirteen external passes. Each named case must run once in
 the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
 an ordinary library in place of a test binary and changed executable hashes.
 
 Check memory persistence and erasure,
 discovery replay and budget, admission through the API server, watch-store
-authorisation and restore, and real recorded media conversion. Compare
+authorisation and restore, and real recorded media conversion. The other eight
+external checks cover the five durable exchange-proof cases, native PostgreSQL
+replay, SPIRE rotation and withdrawal, and SPIRE outage and recovery. Compare
 the commit, parents, OS, kernel, target and executable hashes against the
 approved candidate. Retain the workflow run and fixture provenance with
 the report. The report is unsigned and cannot certify an environment,
 supply an independent audit or establish a deployment result.
+
+## Release measurements
+
+Hosted CI lists the three release-only measurements in
+`release_measurements_pending`. It cannot establish timing on the reference
+hardware. On a dedicated, quiet reference worker, use the same fixtures
+and commit with a fresh target and report path.
+
+```sh
+out="$(mktemp -d)"
+python3 -B tools/ci/build_fips.py --target-dir "$out/build" --regression \
+  --release-measurements --capability-report "$out/release-results.json"
+```
+
+This uses the release test profile throughout. It requires the signing,
+hook-cost and Cedar latency tests to run, prints their measurements, and
+will only publish a report with an empty pending list after all three pass.
+Keep the raw timings and reference worker configuration with the result.
 
 ## Interpreting a candidate
 

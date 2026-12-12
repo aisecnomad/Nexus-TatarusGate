@@ -56,11 +56,14 @@ MATRIX = {
     ]),
     12: ("Enforcement modes", [
         ("tatarus-policy", "shipped_floor", "a_call_outside_gateway_mode_is_forbidden_before_anything_else"),
+        ("tatarus-sidecar", None, "boundary::tests::exhaustive_boundary_combinations"),
+        ("tatarus-hook-daemon", None, "verdict::tests::headless_promotes_ask_to_deny"),
         ("tatarus-middleware", None, "tests::checks_a_real_peer_and_correlates_exactly_one_before_and_after"),
         ("tatarus-middleware", None, "tests::binds_each_supported_wire_name_to_the_registration_and_rejects_unknowns"),
         ("tatarus-middleware", None, "tests::approval_outage_and_expiry_never_create_a_post_check_permission"),
     ]),
     13: ("Persistent memory", [
+        ("tatarus-memory-guard", None, "guard::tests::tombstone_by_digest_blocks_read"),
         ("tatarus-memory", "guard", "tenant_domain_and_personal_scope_are_checked_before_storage"),
         ("tatarus-memory", "erasure", "erasure_waits_for_a_direct_read_from_every_provider"),
         ("tatarus-memory", "erasure", "legal_holds_and_missing_durable_tombstones_prevent_provider_mutation"),
@@ -70,6 +73,10 @@ MATRIX = {
 # Supplier and discovery checks are additional obligations, not a 14th capability.
 GATES = {
     "governance": [
+        ("tatarus-agentbom", None, "manifest::tests::all_requests_no_grants_yields_safe_defaults"),
+        ("tatarus-agentbom", None, "manifest::tests::request_wider_than_grant_is_capped"),
+        ("tatarus-discovery", None, "response::tests::inside_mesh_classified_gets_auto_hold"),
+        (*GOVERNANCE, "signed_shadow_scan_contract_uses_the_controller_mesh_as_its_authority"),
         (*GOVERNANCE, "captured_native_bom_compiles_without_granting_workload_authority"),
         (*GOVERNANCE, "compiled_workloads_bind_the_exact_identity_and_image"),
         (*GOVERNANCE, "signed_claims_cannot_hold_unattested_platform_or_over_budget_identities"),

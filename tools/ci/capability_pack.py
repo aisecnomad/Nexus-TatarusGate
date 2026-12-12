@@ -1,4 +1,4 @@
-"""Check thirteen engineering rows and five external cases on the same build."""
+"""Check thirteen engineering rows and every functional fixture on the same build."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -23,7 +24,20 @@ PARENTS = {
     "capability_matrix": "611875bb809da43554ad9bd7bbb6299c8c57ee69",
     "admission": "20ccba80c97810530bbf0e9c33c76cffae07393f",
     "frameworks": "32ebbbf384dbb9d60f18d148d2693ccd974dd7d5",
+    "platform": "1fce23d15254ff1bbbfc92580a906230cb88ec33",
 }
+
+SPIRE_DIGEST = "7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5"
+SPIRE = (
+    ("tatarus-net", "workload_api", "live_spire_socket_rotates_and_withdraws_the_selected_credential"),
+    ("tatarus-net", "workload_api", "live_spire_outage_stops_serving_at_expiry_and_recovers_after_renewal"),
+)
+# These three explicitly require release optimizations and an isolated host.
+MEASUREMENTS = (
+    ("tatarus-exchange-proof", "exchange", "high_assurance_cost"),
+    ("tatarus-pep", "cost", "what_the_hook_costs_per_call"),
+    ("tatarus-policy", "latency", "policy_evaluation_meets_the_release_gate"),
+)
 
 # (crate directory, integration-test target, exact libtest name)
 REQUIRED = (
@@ -52,6 +66,13 @@ REQUIRED = (
         "media",
         "inspected_media_uses_the_real_conversion_executable",
     ),
+    ("tatarus-postgres-replay", "postgres", "native_postgres_exchange"),
+    ("tatarus-exchange-proof", "exchange", "postgres::durable_nonce_consumption"),
+    ("tatarus-exchange-proof", "exchange", "postgres::caller_expiry_cannot_steer_the_collection_cutoff"),
+    ("tatarus-exchange-proof", "exchange", "postgres::collector_clock_cannot_move_the_watermark_past_the_database_clock"),
+    ("tatarus-exchange-proof", "exchange", "postgres::a_collected_nonce_cannot_be_replayed"),
+    ("tatarus-exchange-proof", "exchange", "postgres::the_documented_repair_lowers_a_raised_watermark"),
+    *SPIRE,
 )
 
 
@@ -70,6 +91,11 @@ def prerequisites(environment: dict[str, str]) -> None:
         path = Path(environment["TATARUS_KUBE_FIXTURES"]) / name
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"missing executable {name}")
+    archive = Path(environment.get("TATARUS_SPIRE_ARCHIVE", ""))
+    if not archive.is_absolute() or not archive.is_file() or digest(archive) != SPIRE_DIGEST:
+        raise ValueError("missing or unpinned TATARUS_SPIRE_ARCHIVE")
+    if "TATARUS_REPLAY_INNER" in environment:
+        raise ValueError("the candidate must launch the replay container itself")
     for key in ("PYTHON", "FFMPEG", "FFPROBE", "WHISPER", "TESSERACT"):
         path = Path(environment.get(f"TATARUS_MEDIA_{key}", ""))
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
@@ -120,12 +146,50 @@ def require_one(output: str, name: str, *, execute: bool) -> None:
     expected = f"test {name} ... ok" if execute else f"{name}: test"
     if output.splitlines().count(expected) != 1:
         raise ValueError(f"missing, ignored or ambiguous test result for {name}")
-    if execute and "test result: ok. 1 passed; 0 failed; 0 ignored;" not in output:
-        raise ValueError(f"expected one executed test for {name}")
+    # Replay has one serial wrapper and one in-container test, both of
+    # which must report success. The inner process emits the exact test line.
+    summaries = 2 if name == "native_postgres_exchange" else 1
+    if execute and output.count("test result: ok. 1 passed; 0 failed; 0 ignored;") != summaries:
+        raise ValueError(f"missing or ambiguous successful harness result for {name}")
+
+
+def check_ignored(target: tuple, output: str) -> None:
+    expected = sorted(case[2] for case in (*REQUIRED, *MEASUREMENTS) if case[:2] == target)
+    actual = sorted(line[:-6] for line in output.splitlines() if line.endswith(": test"))
+    if expected != actual:
+        raise ValueError(f"unclassified or missing ignored tests for {target}: {actual}")
+
+
+def audit_ignored(messages: list[dict], source: Path, environment: dict[str, str]) -> None:
+    # Ask the built harnesses so feature-gated and generated tests also count.
+    for item in messages:
+        if (item.get("reason") != "compiler-artifact" or not item["executable"]
+                or not item["profile"]["test"]):
+            continue
+        manifest = Path(item["manifest_path"])
+        package = manifest.parent.name
+        target = item["target"]
+        name = target["name"] if target["kind"] == ["test"] else None
+        output = subprocess.check_output(
+            [item["executable"], "--list", "--ignored", "--color", "never"],
+            cwd=manifest.parent, env=environment, text=True, timeout=30,
+        )
+        scope = package if manifest.parent.parent == source / "crates" else str(manifest)
+        check_ignored((scope, name), output)
+
+
+def check_spire(report: dict) -> None:
+    if report != {
+        "spire": "1.16.0", "archive_sha256": SPIRE_DIGEST, "identities_checked": 2,
+        "mtls": "passed", "rotation": "passed", "withdrawal_before_expiry": "passed",
+        "outage_expiry_refusal_and_recovery": "passed",
+    }:
+        raise ValueError("incomplete SPIRE lifecycle rehearsal")
 
 
 def inspect_pack(
-    source: Path, cargo: list[str], environment: dict[str, str], *, execute: bool
+    source: Path, cargo: list[str], environment: dict[str, str], *, execute: bool,
+    measurements: bool = False,
 ) -> list[dict]:
     if execute:
         prerequisites(environment)
@@ -136,8 +200,13 @@ def inspect_pack(
         text=True,
     )
     rows = capability_matrix.manifest()
-    cases = select([json.loads(line) for line in raw.splitlines()], source, (*rows, *REQUIRED))
+    messages = [json.loads(line) for line in raw.splitlines()]
+    cases = select(messages, source, (*rows, *REQUIRED, *MEASUREMENTS))
+    audit_ignored(messages, source, environment)
+    if measurements and (not execute or "--release" not in cargo):
+        raise ValueError("timings require a release build and the full external pack")
     results = []
+    spire_hash = None
     for (package, target, name), binary in cases.items():
         argv = [
             str(binary),
@@ -148,12 +217,19 @@ def inspect_pack(
             "--color",
             "never",
         ]
-        row = rows.get((package, target, name), "external")
-        if row == "external":
+        case = package, target, name
+        timing = case in MEASUREMENTS
+        row = rows.get(case, "measurement" if timing else "external")
+        run = case in rows or (measurements if timing else execute)
+        if case not in rows:
             argv.append("--ignored")
-            if not execute:
+            if not run or case in SPIRE:
                 argv.append("--list")
-        run = row != "external" or execute
+            elif timing:
+                argv.append("--show-output")
+            elif name == "native_postgres_exchange":
+                # The outer harness waits for the inner container's libtest.
+                argv.append("--test-threads=1")
         checksum = digest(binary)
         print(f"[{row}] {package}/{target or 'lib'} {name}", flush=True)
         completed = subprocess.run(
@@ -169,9 +245,24 @@ def inspect_pack(
             raise RuntimeError(
                 f"{package}/{target} {name} exited {completed.returncode}"
             )
-        require_one(completed.stdout, name, execute=run)
+        require_one(completed.stdout, name, execute=run and case not in SPIRE)
+        if run and case in SPIRE:
+            if spire_hash is None:
+                report = subprocess.check_output(
+                    [sys.executable, "-B", source / "examples/spire-workload-api/rehearse.py",
+                     environment["TATARUS_SPIRE_ARCHIVE"], binary],
+                    env=environment, cwd=source, timeout=360, text=True,
+                )
+                check_spire(json.loads(report))
+                spire_hash = checksum
+            if checksum != spire_hash:
+                raise ValueError("SPIRE cases require the same tested binary")
+        if timing and run:
+            print(completed.stdout, flush=True)
         if digest(binary) != checksum:
             raise ValueError(f"test binary changed during {name}")
+        if timing and not run:
+            continue
         results.append(
             {
                 "row": row,
@@ -186,9 +277,12 @@ def inspect_pack(
 
 
 def record(
-    path: Path, root: Path, commit: str, target: str, binary: Path, results: list[dict]
+    path: Path, root: Path, commit: str, target: str, binary: Path, results: list[dict],
+    *, measurements: bool = False,
 ) -> None:
     expected = {**capability_matrix.manifest(), **dict.fromkeys(REQUIRED, "external")}
+    if measurements:
+        expected.update(dict.fromkeys(MEASUREMENTS, "measurement"))
     seen = set()
     binaries = {}
     for result in results:
@@ -213,6 +307,8 @@ def record(
     report = {
         "schema_version": 2,
         "scope": "engineering regressions and disposable integration fixtures",
+        "release_measurements_pending": [] if measurements else list(MEASUREMENTS),
+        "spire_archive_sha256": SPIRE_DIGEST,
         "capabilities": {str(k): v[0] for k, v in capability_matrix.MATRIX.items()},
         "commit": commit,
         "parents": PARENTS,

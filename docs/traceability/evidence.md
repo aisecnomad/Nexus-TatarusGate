@@ -108,7 +108,7 @@ Tests:
 
 ### ARCH-072: Agents never read third-party credentials
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** A canary credential planted in `InMemoryExternalVault` is released only to `CallerRole::EgressGateway`, refused to `CallerRole::AgentWorkload`, omitted from `Debug` output, and scrubbed from upstream error text before delivery to an agent.
 
@@ -1872,7 +1872,7 @@ Tests:
 
 ### DEL-100: High-assurance mode: DPoP or RFC 9421 proof bound to target, body hash, token hash, time and nonce
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate binding causes a refusal.
 
@@ -2302,7 +2302,7 @@ Tests:
 
 ### POL-079: Code execution through a gateway runs only in a sandbox, whatever the route's mode
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Release 1a ships no sandbox, and the shipped floor refuses every tool in the `code_execution` class outright (`platform::no-code-execution`), whatever approvals the context carries: through this floor no code-execution call is dispatched anywhere. This is the stand that ADR 0027 takes for the release, not the sandbox dispatch the requirement describes.
 
@@ -2852,7 +2852,7 @@ Tests:
 
 ### MED-068: A tool pin is SHA-256 over the RFC 8785 canonical JSON of the whole descriptor a model can see
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered members are the same set; a test that links both crates compares them.
 
@@ -2878,7 +2878,7 @@ Tests:
 
 ### MED-070: The hashing scheme is named rfc8785-jcs-v2 and matches the reference AgentBOM tool
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never current, and the Registry refuses it even when its digest is right.
 
@@ -3559,7 +3559,7 @@ Tests:
 
 ### KEY-039: A working key is accepted only with its certificate
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** For delegation tokens, the requirement's verification as written. A verifier pins the Token Service's keys from certificates checked against roots pinned by the digest of their file. A token from a key with a valid certificate from the pinned issuer root is accepted and names its key by the key's thumbprint. A token with a valid ES256 signature from a key with no certificate is refused (`UnknownKey`). A certificate is refused from the moment it ends (it is accepted in its last millisecond), and one signed by the issuer root of another key manager verifies under no pinned root (`CertificateError::Dsse`), so neither key is ever pinned. A token from a key used after its certificate ended is refused. Only a token-signing certificate for the Token Service's workload and an ES256 key is pinned; a revocation-entry certificate, one for another workload, an Ed25519 key, one key twice, no key and more than 64 keys are refused. A token carries the weakest custody of its key's chain, and a key pinned with no certificate (`IssuerKeys::uncertified`) gives evaluation custody.
 
@@ -3633,7 +3633,7 @@ Tests:
 
 ### THR-068: Receipts from middleware, tool hooks and cooperative sidecars are labelled lower-assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before they can be signed, appended to an authenticated ledger or recovered from a historical spool. Correctly labelled receipts retain their mode and label through ledger ingestion and evidence export. A contradictory signed historical record is rejected without changing the chain, Merkle root or open gap, while a corrected sequence recovers successfully.
 
@@ -3689,7 +3689,7 @@ Tests:
 
 ### OBS-044: Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence. Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
 
@@ -4939,7 +4939,7 @@ Tests:
 
 ### RMP-109: Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Authenticated receipt ingestion, node and pod assignments, exact call correlation and countersigned checkpoints compose through the production AuditLedger API. Matching binds the session, principal, actor, trace, backend, tool, pin and keyed argument digest. Repeated calls consume distinct observations. Missing and excess receipts are reported individually. Empty traffic, unfinished windows, open gaps and absent checkpoints cannot establish coverage. Gateway, sidecar, middleware and hook roles cannot overlap in the deployment assignment.
 

@@ -164,15 +164,12 @@ func (r *ControlPlaneReconciler) checkPromotionsLocked(digest string, owners map
 			changed = append(changed, promotionTarget{old, backend})
 		}
 	}
-	if err := r.checkCoverageLocked(digest, changed); err != nil {
-		return err
-	}
-	return r.checkReviewsLocked(digest, owners)
+	return r.checkAuthorityLocked(digest, changed, owners)
 }
 
-func (r *ControlPlaneReconciler) checkCoverageLocked(digest string, changed []promotionTarget) error {
+func (r *ControlPlaneReconciler) checkAuthorityLocked(digest string, changed []promotionTarget, owners map[string]string) error {
 	if len(changed) == 0 {
-		return nil
+		return r.checkReviewsLocked(digest, owners)
 	}
 	view, err := r.discovery.read(digest)
 	if err != nil || view.PayloadDigestHex != digest {
@@ -199,6 +196,13 @@ func (r *ControlPlaneReconciler) checkCoverageLocked(digest string, changed []pr
 	if view.ObservedAt.IsZero() || view.ObservedAt.After(now) || !now.Before(view.ValidUntil) {
 		return fmt.Errorf("%w: discovery view outside validity interval", ErrPromotionFrozen)
 	}
+	if err := r.checkReviewsLocked(digest, owners); err != nil {
+		return err
+	}
+	// A bounded read or durable audit append can still outlive the scan.
+	if !r.currentTime().Before(view.ValidUntil) {
+		return ErrPromotionFrozen
+	}
 	return nil
 }
 
@@ -208,8 +212,5 @@ func (r *ControlPlaneReconciler) checkRouteLocked(backend, namespace string) err
 	if namespace != owner {
 		targets = append(targets, promotionTarget{namespace, backend})
 	}
-	if err := r.checkCoverageLocked(r.registryDigest, targets); err != nil {
-		return err
-	}
-	return r.checkReviewsLocked(r.registryDigest, map[string]string{backend: owner})
+	return r.checkAuthorityLocked(r.registryDigest, targets, map[string]string{backend: owner})
 }

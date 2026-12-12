@@ -167,10 +167,14 @@ def main() -> None:
     parser.add_argument("--target-dir", type=Path, default=ROOT / "target" / "fips")
     parser.add_argument("--regression", action="store_true", help="Run the FIPS workspace tests")
     parser.add_argument("--capability-report", type=Path,
-                        help="Require the five external cases and write a new evidence file")
+                        help="Require all external functional cases and write a new evidence file")
+    parser.add_argument("--release-measurements", action="store_true",
+                        help="Run the release-only timing cases on an isolated reference worker")
     args = parser.parse_args()
     if args.capability_report and not args.regression:
         parser.error("--capability-report requires --regression")
+    if args.release_measurements and not args.capability_report:
+        parser.error("--release-measurements requires --capability-report")
     if sys.platform != "linux":
         parser.error("the FIPS build runs on Linux")
     target = subprocess.check_output(["rustc", "--print", "host-tuple"], text=True, cwd=ROOT).strip()
@@ -198,12 +202,16 @@ def main() -> None:
         verify_artifact(binary, environment)
         if args.regression:
             cargo = ["cargo", "test", *common, "--workspace", "--no-fail-fast", "--features", "tatarusctl/fips"]
+            if args.release_measurements:
+                cargo.append("--release")
             subprocess.run(cargo, cwd=source, env=environment, check=True)
             cases = capability_pack.inspect_pack(
                 source, cargo, environment, execute=args.capability_report is not None,
+                measurements=args.release_measurements,
             )
             if args.capability_report:
-                capability_pack.record(args.capability_report, ROOT, commit, target, binary, cases)
+                capability_pack.record(args.capability_report, ROOT, commit, target, binary, cases,
+                                       measurements=args.release_measurements)
             else:
                 print("Five external cases listed only. Release 2 capability testing remains open.")
     print(binary)

@@ -22,15 +22,41 @@ class CapabilityPackTests(unittest.TestCase):
                 "manifest_path": str(root / "crates" / package / "Cargo.toml"),
                 "executable": str(root / package / target),
             }
-            for package, target, _ in pack.REQUIRED
+            for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 5)
+        self.assertEqual(len(pack.select(items, root)), 13)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
         items[0]["manifest_path"] = str(root / "other" / "Cargo.toml")
         with self.assertRaises(ValueError):
             pack.select(items, root)
+
+    def test_every_ignored_case_is_classified_and_bound_to_its_binary(self):
+        groups = {}
+        for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
+            groups.setdefault(case[:2], []).append(case[2])
+        self.assertEqual(len(pack.MEASUREMENTS), 3)
+        self.assertEqual(len(pack.SPIRE), 2)
+        for target, names in groups.items():
+            lines = [f"{name}: test" for name in names]
+            pack.check_ignored(target, "\n".join(lines))
+            for invalid in [lines[1:], lines + [lines[0]], lines + ["new_test: test"]]:
+                with self.assertRaises(ValueError):
+                    pack.check_ignored(target, "\n".join(invalid))
+            with self.assertRaises(ValueError):
+                pack.check_ignored(("wrong-crate", target[1]), "\n".join(lines))
+        pack.check_ignored(("other", None), "0 tests, 0 benchmarks")
+
+    def test_spire_requires_both_lifecycle_checks_and_the_reviewed_archive(self):
+        report = dict(spire="1.16.0", archive_sha256=pack.SPIRE_DIGEST,
+                      identities_checked=2, mtls="passed", rotation="passed",
+                      withdrawal_before_expiry="passed",
+                      outage_expiry_refusal_and_recovery="passed")
+        pack.check_spire(report)
+        for key in report:
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                pack.check_spire({**report, key: None})
 
     def test_zero_ignored_duplicate_and_unrelated_results_fail(self):
         line = "test required ... ok"
@@ -47,6 +73,16 @@ class CapabilityPackTests(unittest.TestCase):
         ):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 pack.require_one(text, "required", execute=True)
+
+    def test_replay_requires_the_container_and_wrapper_results(self):
+        name = "native_postgres_exchange"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out"
+        inner = f"test {name} ... ok\n{summary}"
+        both = f"test {name} ... \nrunning 1 test\n{inner}\n\nok\n{summary}"
+        pack.require_one(both, name, execute=True)
+        for output in (inner, both + "\n" + summary, both.replace(" ... ok", " ... ignored")):
+            with self.assertRaises(ValueError):
+                pack.require_one(output, name, execute=True)
 
     def test_missing_external_fixtures_fail_before_execution(self):
         for environment in ({}, {"TATARUS_KUBE_FIXTURES": "."}):
@@ -146,6 +182,16 @@ class CapabilityPackTests(unittest.TestCase):
                 pack.record(*args)
                 report = json.loads(output.read_text())
                 self.assertEqual(report["parents"], {"source": parent})
+                self.assertEqual(len(report["release_measurements_pending"]), 3)
+                release = root / "release.json"
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    pack.record(release, *args[1:], measurements=True)
+                timings = [
+                    dict(package=p, target=t, test=n, result="passed", row="measurement",
+                         sha256="0" * 64) for p, t, n in pack.MEASUREMENTS
+                ]
+                pack.record(release, *args[1:-1], rows + timings, measurements=True)
+                self.assertEqual(json.loads(release.read_text())["release_measurements_pending"], [])
                 self.assertEqual(report["cli_sha256"], pack.digest(binary))
                 binary.write_bytes(b"other")
                 with self.assertRaises(FileExistsError):
