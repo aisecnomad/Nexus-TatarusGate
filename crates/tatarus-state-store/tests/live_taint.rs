@@ -4,6 +4,8 @@
 
 #[path = "../../../tests/support/postgres.rs"]
 mod fixture;
+#[path = "live_taint/model.rs"]
+mod model;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -314,6 +316,7 @@ async fn unresolved_or_abandoned_reads_never_clear_the_tree() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
 async fn hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text() {
+    Box::pin(model::exercise()).await;
     use std::collections::BTreeMap;
     use tatarus_core::{ActionClass, DataZone, Effect, ToolName};
     use tatarus_crypto::sha256;
