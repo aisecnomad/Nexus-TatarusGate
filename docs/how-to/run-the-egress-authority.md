@@ -240,9 +240,9 @@ document. It does **not** evaluate Cedar policy, consult the budget ledger,
 inspect request or response bodies, resolve the Registry's action classes
 for a destination, or hold a live replica of the revocation stream. The
 Engine's part of the eight-gate decision on a tool call (gates 4 to 8), the
-live taint store and the revocation replica live in their own crates and
-processes; this process reads their conclusions from the document its writer
-produces. Until the
+live taint store and the revocation replica are separate components that this
+process does not run; this process reads their conclusions from the document
+its writer produces. Until the
 Engine writes that document itself, the writer is the integration point, and
 the document is trusted exactly as far as its signature.
 
