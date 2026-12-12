@@ -256,6 +256,12 @@ fn a_call_under_the_limit_mints_and_reserves_its_amount() {
     let mut refunds = Refunds::new();
     let request = refund(300_000);
     let token = refunds.refund(1, &request, T0).unwrap();
+    let charge = token.cumulative_charge().unwrap();
+    assert_eq!(charge.amount, 300_000);
+    assert_eq!(charge.window, WINDOW);
+    assert_eq!(charge.ceiling, CEILING);
+    assert_ne!(charge.user, charge.agent);
+    assert!(refunds.root.cumulative_charge().is_none());
     assert_eq!(token.mint_record.operation_id, Some(op(1)));
     assert_eq!(token.mint_record.request_digest, Some(sha256(&request)));
     assert_eq!(refunds.reservations(), 2);

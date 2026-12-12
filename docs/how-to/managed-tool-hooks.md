@@ -40,8 +40,23 @@ two independent administrator public keys using `VerifiedProfile::verify`.
 Keep the highest accepted version, device ID, active bundle digest, last
 complete sync and a nondecreasing clock watermark outside agent control.
 Only a complete gateway and revocation refresh advances the sync time.
-Invoke `VerifiedProfile::decide` with the current sealed state on every
-offline hook, including post-tool events. Do not derive isolation or network
+On Linux, serve the middleware socket with
+`tatarus_hook_daemon::managed::OfflineDaemon` for the disconnected profile.
+Use a dedicated hook socket. This authority refuses generic framework
+registrations. It reads the PID, UID and GID from the same connection.
+Implement `Workstation::lookup` against trusted live registration state.
+Pin the host, workspace, session, expected skill and delegation tree outside
+the event. Revoke the registration on host exit or skill replacement.
+
+For each pre-tool and post-tool event the daemon compares its bundle and
+last complete synchronization with sealed state and invokes
+`VerifiedProfile::decide_for_tree`. In `ManagedEngine::advance_clock`,
+compare the current device, version, bundle and synchronized time with
+durable state and atomically advance the watermark before deciding. Reject
+a stale state, rollback or failed write. At receipt commit recheck that
+registration and atomically correlate the call ID, stage and exact input.
+Persist a denial when correlation fails. Reject a replay without executing
+the operation twice. Do not derive isolation or network
 facts from shell syntax. A trusted local Engine must verify the session and
 the actual sandbox, inspect the content and commit both taint and an
 `offline_tainted` receipt to protected storage before returning success.

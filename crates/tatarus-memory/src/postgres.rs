@@ -28,7 +28,8 @@ use crate::{
 pub const POSTGRES_SCHEMA: &str = concat!(
     include_str!("../sql/memory.sql"),
     include_str!("../sql/erasure.sql"),
-    include_str!("../sql/promotion.sql")
+    include_str!("../sql/promotion.sql"),
+    include_str!("../sql/holds.sql")
 );
 
 const MAX_SEALED_BYTES: usize = 212_992;
@@ -99,7 +100,12 @@ impl<K: MemoryKeys> PostgresStore<K> {
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE')
-            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,boolean)', 'EXECUTE')
+            AND to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NULL
+            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,uuid,boolean)', 'EXECUTE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.entry', 'UPDATE,REFERENCES')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";

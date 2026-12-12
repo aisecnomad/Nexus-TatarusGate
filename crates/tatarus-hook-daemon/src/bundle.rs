@@ -107,6 +107,13 @@ impl BundleState {
         u64::try_from(now.as_millis().checked_sub(last.as_millis())?).ok()
     }
 
+    /// Last successful refresh, paired with the installed bundle. A detected
+    /// rollback invalidates the pair even if the previous time is retained.
+    #[must_use]
+    pub fn synchronized_at(&self) -> Option<UnixMillis> {
+        self.bundle_digest.and(self.last_pull)
+    }
+
     pub(crate) fn offline_window(&self, now: UnixMillis) -> bool {
         const END: u64 = STALENESS_LIMIT_MS + 72 * 60 * 60 * 1000;
         self.age(now)

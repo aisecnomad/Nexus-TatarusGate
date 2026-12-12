@@ -27,7 +27,7 @@ pub enum HandleState {
 /// call completes or is killed. The `credential_token` is an opaque
 /// reference that the egress boundary uses to look up the real secret;
 /// the tool server never sees the real credential.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CallHandle {
     /// Identity of the caller's delegation tree.
     tree_id: SpiffeId,
@@ -39,6 +39,16 @@ pub struct CallHandle {
     deadline: UnixMillis,
     /// Current state.
     state: HandleState,
+}
+
+impl std::fmt::Debug for CallHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallHandle")
+            .field("created_at", &self.created_at)
+            .field("deadline", &self.deadline)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CallHandle {
