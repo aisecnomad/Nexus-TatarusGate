@@ -1,6 +1,8 @@
 # Compliance Posture
 
-TatarusGate is a control and a source of evidence. It is not a certificate, and it holds none. This document states what is claimed, who is responsible for what, which frameworks the evidence serves, and what an auditor can ask for.
+Most AI governance frameworks were built for a world where a human reviews model output before anything happens. Agentic AI breaks that assumption — agents plan, act, delegate, and modify system state at machine speed. The governance gap between written policy and runtime enforcement is the defining compliance risk of 2026.
+
+TatarusGate is a control and a source of evidence that closes that gap at runtime. It is not a certificate, and it holds none. This document states what is claimed, who is responsible for what, which frameworks the evidence serves, and what an auditor can ask for.
 
 ## What Is Claimed and What Is Not
 

@@ -1,10 +1,8 @@
 # Deployment, Operations & Availability
 
-> **Status — Pre-Release Target Architecture:** TatarusGate is in active pre-Release 1a development. No packaged release, Helm chart, or production deployment runbook bundle has been published yet (see [Kernel Status](kernel/status.md) and [SECURITY.md](../SECURITY.md)). The topologies, availability budgets, and drills below specify the target operational contract.
->
-> This document is for the engineer who deploys, operates, and gets paged for TatarusGate. It covers topologies, state stores, availability targets, failure behaviour, performance, cost, operations procedures, runbooks, drills, disaster recovery, and overload protection.
->
-> For system design details, see [Architecture](architecture.md). For release phasing, see [Roadmap](roadmap.md).
+> **Pre-Release 1a.** No Helm chart or production runbook bundle published yet. See [Kernel Status](kernel/status.md). Everything below is the target operational contract.
+
+For the engineer who deploys, operates, and gets paged for TatarusGate. See also [Architecture](architecture.md) and [Roadmap](roadmap.md).
 
 ---
 
@@ -18,6 +16,17 @@
 | **Sidecar** | VMs, batch, other clusters | One enforcement point and Engine beside the agent, with policy pulled from the administration point | Agents outside Kubernetes |
 | **Developer machines / CI** | Workstations, CI runners | Hook program + local Engine daemon, installed and locked through device management | Coding agents (Claude Code and Codex CLI first; others follow) |
 | **Standalone** | Air-gapped, edge, evaluation | One static binary + a YAML file, a local signed policy bundle, and only the services the site needs. Each release is specified to ship a parity table for Kubernetes and file-configured modes. | Air-gapped sites, edge deployments, evaluation |
+
+### Topology by agent archetype
+
+Different agent architectures present different control surfaces. The topology maps to four common archetypes:
+
+| Archetype | Primary enforcement | Key controls | Why |
+|-----------|-------------------|--------------|-----|
+| **RAG assistant** | Gateway | Data zones, spotlighting, taint, fast-path inspection | Retrieval content is Zone 3 (untrusted). Every document the agent reads can carry an injection. Spotlighting and taint tracking are the primary defences. |
+| **Browser / computer-use agent** | Gateway + boundary sidecar | Sandbox, egress enforcement, action classes, human approval | The agent can reach arbitrary URLs and interact with live systems. Egress default-deny and sandbox isolation bound the blast radius. |
+| **Coding agent (IDE / CI)** | Tool hook + gateway for high-impact | Tool pins, code-execution action class, hop budget, kill switch | The agent executes code in the developer's environment. The hook enforces policy locally; high-impact actions (production deploy, credential use) route through a gateway. |
+| **Multi-agent orchestrator** | Gateway | Delegation tokens, hop budget, per-tree taint, kill by tree | Each agent-to-agent call exchanges a narrower token. A compromised inner agent cannot exceed the authority its parent delegated. The hop budget (default: 3) limits delegation depth. |
 
 ---
 

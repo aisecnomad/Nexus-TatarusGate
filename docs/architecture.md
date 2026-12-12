@@ -1,10 +1,18 @@
 # Architecture
 
-> **Status: target architecture overview.** This document describes the specified target architecture across all releases, not solely what ships on `main` today. Verified per-phase implementation status, local drills, and open operational exit gates are tracked in [Phase 0](phase-0.md), [Phase 1](phase-1.md), [Phase 2](phase-2.md), [Traceability Evidence](traceability/evidence.md), and the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+> Target architecture across all releases. Per-phase implementation status: [Phase 0](phase-0.md), [Phase 1](phase-1.md), [Phase 2](phase-2.md), [evidence](traceability/evidence.md).
 
 TatarusGate is a security gateway for AI agents. It sits on the request path between agents and everything they reach — models, tools, other agents, memory, and external systems — and enforces deterministic controls that no prompt can override.
 
-## Design Principles
+## Why a control plane, not more guardrails
+
+Prompt injection guardrails are probabilistic. They filter known attack patterns while real injections ride inside tool results, RAG documents, and agent-to-agent messages. The model cannot reliably distinguish instructions from data when both share the same context window.
+
+The governance gap between written policy and runtime enforcement is the defining risk. Organizations deploy agentic AI while governance remains static documents and review boards. Agents act at machine speed; governance committees do not.
+
+TatarusGate implements an **Agent Control Plane (ACP)** — a vendor-neutral infrastructure layer that separates the system that *decides* from the system that *acts*. The LLM proposes; the control plane authorizes. This is the same control-plane / data-plane separation that networking and container orchestration use to govern systems at scale.
+
+## Design principles
 
 1. **The model is not a security boundary.** Anything in the context window can steer the model: a web page, a tool result, an email, another agent's message. Controls that hold sit outside the model.
 
