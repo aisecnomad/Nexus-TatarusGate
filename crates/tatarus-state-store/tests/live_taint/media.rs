@@ -453,6 +453,37 @@ async fn hosted_dispatch_cannot_borrow_classes_from_prior_reads_or_siblings() {
         assert_eq!(world.query("SELECT revision FROM tatarus_taint.tree"), "2");
     }
 
+    // The inverse mismatch must fail before the policy callback, even
+    // when the tree already carries the sensitive flag.
+    for class in [
+        DataClass::PersonalData,
+        DataClass::Secret,
+        DataClass::Mnpi,
+        DataClass::Custom("regulated".into()),
+        DataClass::Custom("  ".into()),
+    ] {
+        let mismatched = BTreeMap::from([(
+            first.clone(),
+            read(Exposure {
+                flags: TaintFlags::CLEAN,
+                labels: BTreeSet::from([Label::Class(class)]),
+            }),
+        )]);
+        let result = db
+            .begin_hosted(
+                &scope,
+                bundle,
+                &mismatched,
+                std::slice::from_ref(&first),
+                CALL_DEADLINE,
+                |_, _, _| panic!("inconsistent source reached policy"),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+        assert_eq!(world.query("SELECT revision FROM tatarus_taint.tree"), "2");
+    }
+
     // Complete registrations still dispatch. Policy must see both the
     // prior sensitive class and the new, independently classified source.
     let mut registry = registry;

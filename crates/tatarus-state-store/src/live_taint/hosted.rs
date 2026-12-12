@@ -90,16 +90,23 @@ impl Authority {
             let entry = registry.get(name).ok_or(Unavailable)?;
             // A prior read or a sibling tool cannot classify this source.
             // Refuse incomplete registrations before authorizing dispatch.
-            if entry.source.flags.sensitive_data
-                && !entry.source.labels.iter().any(|label| match label {
-                    Label::Class(DataClass::PersonalData | DataClass::Secret | DataClass::Mnpi) => {
-                        true
+            let mut sensitive_class = false;
+            for label in &entry.source.labels {
+                match label {
+                    Label::Class(DataClass::Custom(name)) if name.trim().is_empty() => {
+                        return Err(Unavailable);
                     }
-                    Label::Class(DataClass::Custom(name)) => !name.trim().is_empty(),
+                    Label::Class(
+                        DataClass::PersonalData
+                        | DataClass::Secret
+                        | DataClass::Mnpi
+                        | DataClass::Custom(_),
+                    ) => sensitive_class = true,
                     Label::Class(DataClass::Public | DataClass::Internal)
-                    | Label::Compartment(_) => false,
-                })
-            {
+                    | Label::Compartment(_) => {}
+                }
+            }
+            if entry.source.flags.sensitive_data != sensitive_class {
                 return Err(Unavailable);
             }
             if entry.effect != Effect::ReadOnly

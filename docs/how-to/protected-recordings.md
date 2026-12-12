@@ -15,8 +15,9 @@ prove that every sensitive write was classified. Reapplying the script keeps
 each recorded classification. Every new sensitive write must supply a sensitive
 class of its own. A compartment, Public or Internal label alone leaves a
 permanent gap even if an earlier or later write supplies a sensitive class.
-For hosted reads, register a sensitive class on each sensitive tool. An
-incomplete registration now refuses the entire request before dispatch, even
+For hosted reads, set the sensitive flag exactly when the tool carries a
+PersonalData, Secret, Mnpi or nonblank custom class. A blank custom class or
+a mismatch between the flag and the classes refuses the entire request before dispatch, even
 when another tool or a previous read supplied a class. Policy still checks
 the combined exposure. Only the new source labels enter the write.
 New clients refuse recording observations against the old schema. On rollback
