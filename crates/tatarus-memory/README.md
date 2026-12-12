@@ -54,7 +54,10 @@ caller. Promotion leaves that source intact and never extends its retention.
 Use `Guard::promote_team` with a `PromotionRequest` for a team proposal.
 A group member needs permission on both partitions. The signed ticket must
 include a group hold for that same owning group. The reviewer must be a
-different person from the source writer and the requester. A scheduled job
+different person from the source writer and the requester. The current
+registry must resolve the writing agent and any service writer. Their owners
+cannot count toward the group quorum, even if the request uses a different
+agent. A scheduled job
 may propose scratchpad text under its own service identity. The source writer
 determines the subject lock. The store records the approver, ticket, approval
 digest and reviewed revision in encrypted provenance in the same transaction

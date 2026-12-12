@@ -3,7 +3,7 @@ use tatarus_approval::{
     ApprovalSubject, Approvers, ExclusionContext, PreviewBinding, RetryCaller, Ticket,
 };
 use tatarus_canon::{Limits, Value, canonical_bytes_of, parse};
-use tatarus_core::{DataZone, Sha256Digest, TicketId, UnixMillis, UserHandle};
+use tatarus_core::{DataZone, Sha256Digest, Subject, TicketId, UnixMillis, UserHandle};
 use tatarus_crypto::sha256;
 use tatarus_registry::Registry;
 
@@ -120,8 +120,28 @@ impl PromotionRequest<'_> {
             actor: session.actor,
             txn: session.tree,
         };
+        // The requester can use a different workload from the source writer.
+        // Include both ends in the verifier's registry and quorum checks.
+        let mut team_exclusions;
+        let exclusions = if matches!(self.destination.partition.owner, Owner::Team(_)) {
+            team_exclusions = self.exclusions.clone();
+            team_exclusions
+                .linked_actor_chains
+                .push(source.provenance.actor.clone());
+            match &source.provenance.writer {
+                Subject::Service(service) => {
+                    team_exclusions.linked_actor_chains.push(service.clone());
+                }
+                Subject::User(user) => {
+                    team_exclusions.linked_subjects.insert(user.clone());
+                }
+            }
+            &team_exclusions
+        } else {
+            self.exclusions
+        };
         self.ticket
-            .verify_for_engine(self.subject, caller, self.registry, self.exclusions, now)
+            .verify_for_engine(self.subject, caller, self.registry, exclusions, now)
             .map_err(|_| Error::Denied)?;
         // Standing, revocation, the signed digest, chain exclusions and
         // every required quorum were checked by verify_for_engine above.

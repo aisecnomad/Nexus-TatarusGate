@@ -479,7 +479,13 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     .await
     .unwrap();
     Box::pin(check_personal_promotion(&writer, &eraser, &db, &authority)).await;
-    for proposal in [Proposal::Member, Proposal::Scheduled, Proposal::Reviewer] {
+    for proposal in [
+        Proposal::Member,
+        Proposal::Scheduled,
+        Proposal::Reviewer,
+        Proposal::ActorOwner,
+        Proposal::ServiceOwner,
+    ] {
         Box::pin(check_team_promotion(&writer, &authority, proposal)).await;
     }
 }
@@ -1195,6 +1201,8 @@ enum Proposal {
     Member,
     Scheduled,
     Reviewer,
+    ActorOwner,
+    ServiceOwner,
 }
 
 async fn check_team_promotion(
@@ -1210,7 +1218,13 @@ async fn check_team_promotion(
 
     let mut world = TestWorld::new();
     let alice = PersonId::parse("person:alice").unwrap();
+    let worker = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/linked-worker").unwrap();
     world.registry = world.registry_with(|file| {
+        for agent in &mut file.agents {
+            if agent.spiffe_id == worker {
+                agent.owner = alice.clone();
+            }
+        }
         for rota in &mut file.rotas {
             if rota.name.as_str() == "finance-oncall" {
                 rota.schedule = RotaSchedule::AlwaysOn(vec![alice.clone()]);
@@ -1281,12 +1295,18 @@ async fn check_team_promotion(
     };
     let text = "Quarterly maintenance begins next Tuesday.";
     let author = match proposal {
-        Proposal::Member => session.subject.clone(),
+        Proposal::Member | Proposal::ActorOwner => session.subject.clone(),
         Proposal::Scheduled => Subject::Service(actor.clone()),
+        Proposal::ServiceOwner => Subject::Service(worker.clone()),
         Proposal::Reviewer => Subject::User(world.alice_user.clone()),
     };
     let proposer = Session {
         subject: &author,
+        actor: if matches!(proposal, Proposal::ActorOwner) {
+            &worker
+        } else {
+            &actor
+        },
         ..session
     };
     guard
@@ -1422,7 +1442,10 @@ async fn check_team_promotion(
     ));
     assert!(writer.get(&other).await.unwrap().is_none());
     assert!(writer.get(&destination).await.unwrap().is_none());
-    if matches!(proposal, Proposal::Reviewer) {
+    if matches!(
+        proposal,
+        Proposal::Reviewer | Proposal::ActorOwner | Proposal::ServiceOwner
+    ) {
         assert!(matches!(
             guard
                 .promote_team(
