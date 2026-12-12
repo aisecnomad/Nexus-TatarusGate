@@ -32,7 +32,7 @@ not start when a check fails. It names the file or the directory that failed.
 | The configuration, trust roots, entry catalog and the two revocation public keys | A regular file owned by the account that runs the process and not writable by group or others |
 | The node key | The same, and not readable by group or others either: mode `0600` or `0400` |
 | The key store directory | Private to that account |
-| `state_dir`, the version state file and its lock file | Each owned by that account and not writable by group or others. This protects the record of the highest catalog version accepted, which is unsigned: whoever can replace it can have an old catalog accepted again. |
+| `state_dir`, the version state file and its lock file | Each owned by that account and not writable by group or others. This protects the unsigned records of the accepted catalog version and revocation head. Whoever can replace it can have an old catalog accepted again. |
 | PEM identity files, when you use them | Owned by that account or by root and not writable by group or others, the private key readable by its owner alone. A link is followed and the file it leads to is checked, so a mounted secret volume works. |
 
 A volume that a platform makes group-writable is refused for `state_dir`, even
@@ -278,3 +278,34 @@ reason says where to look.
   makes it refuse every mint until it is restarted ([TD10](../kernel/known-limits.md#tatarus-tokend)).
 - The catalog version only moves forward. To roll back, sign the earlier
   content as a new, higher version.
+
+## Revocation recovery
+
+Both `tatarus-tokend` and `tatarus-extproc-server` retain the authority cluster
+digest and highest verified revocation sequence and hash in their existing
+version guards. The Token Service uses its catalog file and the processing
+server uses its Registry file. Give each instance its own protected, durable
+state directory on encrypted storage. Keep the original state across restarts.
+The checkpoint stores no subject names or credentials. It does not reconstruct
+the kill set by itself.
+
+1. Drain one instance at a time. Preserve its version files, verify the current
+   authority journal against an independent trusted copy, and check the stream
+   name and pinned keys. On first upgrade the prior binary has no retained
+   head. Establish the initial head only from a trusted, current authority.
+2. Start the instance. It replays signed entries from zero. A shorter history or
+   a different entry at the retained sequence cannot restore freshness. A matching
+   replay still needs a new signed heartbeat. Check the loaded sequence against
+   the authority, verify that the killed subject stays denied, then restore traffic.
+3. Monitor refused mints, stream reconnects, unverified freshness, checkpoint write
+   errors and storage sync latency. New kills require a synced version file before
+   advancing the visible cursor. A disk failure stops acceptance until restart.
+   Repair storage, reconcile the retained file and authority journal, then restart.
+   Never delete the version state to clear a refusal.
+
+If an upgrade fails, drain the node and recover forward with a checkpoint-aware
+binary. An older binary cannot enforce or advance this record. Deleting the entire
+volume, restoring it together with a stale authority, or a writer able to replace
+trusted files is outside this local guard. Quarantine those instances until an
+independent current head can be verified. Live trees and spending totals remain
+in memory. This checkpoint does not establish database failover or a deployment gate.
