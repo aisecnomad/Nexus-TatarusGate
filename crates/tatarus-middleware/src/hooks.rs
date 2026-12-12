@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tatarus_canon::parse_as;
 use tatarus_crypto::{random, sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +22,96 @@ pub enum Agent {
     ClaudeCode,
     /// Codex CLI pre-tool and post-tool events.
     CodexCli,
+    /// Cursor or Grok Build Agents Window, with generic tool hooks.
+    Cursor,
+    /// Grok Build Terminal UI.
+    GrokBuild,
+    /// Google Antigravity command hooks. After reports status only.
+    Antigravity,
+}
+
+type Fields = Map<String, Value>;
+
+/// The administrator chooses the dialect. Do not auto-detect by probing
+/// untrusted keys or accepting an event in another dialect as a fallback.
+struct Dialect {
+    event: &'static str,
+    before: &'static str,
+    after: &'static str,
+    session: &'static str,
+    call: &'static str,
+    name: &'static str,
+    input: &'static str,
+    output: &'static str,
+}
+
+impl Agent {
+    const fn dialect(self) -> Dialect {
+        let standard = Dialect {
+            event: "hook_event_name",
+            before: "PreToolUse",
+            after: "PostToolUse",
+            session: "session_id",
+            call: "tool_use_id",
+            name: "tool_name",
+            input: "tool_input",
+            output: "tool_response",
+        };
+        match self {
+            Self::ClaudeCode | Self::CodexCli => standard,
+            Self::Cursor => Dialect {
+                before: "preToolUse",
+                after: "postToolUse",
+                session: "conversation_id",
+                output: "tool_output",
+                ..standard
+            },
+            Self::GrokBuild => Dialect {
+                event: "hookEventName",
+                before: "pre_tool_use",
+                after: "post_tool_use",
+                session: "sessionId",
+                call: "toolUseId",
+                name: "toolName",
+                input: "toolInput",
+                output: "toolResult",
+            },
+            Self::Antigravity => Dialect {
+                event: "hookEventName",
+                session: "conversationId",
+                call: "id",
+                name: "name",
+                input: "args",
+                output: "error",
+                ..standard
+            },
+        }
+    }
+}
+
+// Grok also emits Claude-compatible aliases. Do not accept different
+// arguments, identities or results for the same event.
+fn complete_grok_event(event: &Fields, expected: &str) -> bool {
+    event.get("toolInputTruncated") == Some(&Value::Bool(false))
+        && match expected {
+            "PreToolUse" => !event.contains_key("toolResultTruncated"),
+            "PostToolUse" => event.get("toolResultTruncated") == Some(&Value::Bool(false)),
+            _ => false,
+        }
+        && event.get("hook_event_name").is_none_or(|v| v == expected)
+        && [
+            ("session_id", "sessionId"),
+            ("tool_name", "toolName"),
+            ("tool_use_id", "toolUseId"),
+            ("tool_input", "toolInput"),
+            ("tool_response", "toolResult"),
+        ]
+        .iter()
+        .all(|(alias, native)| {
+            event
+                .get(*alias)
+                .is_none_or(|v| event.get(*native) == Some(v))
+        })
 }
 
 /// Untrusted correlation data and exact tool input. No caller-supplied
@@ -41,7 +131,7 @@ pub struct Event {
     pub tool: String,
     /// Unmodified input at both stages.
     pub input: Value,
-    /// Only a post-tool event can carry a result, including JSON null.
+    /// Post-tool result or an explicit status-only marker for Antigravity.
     pub stage: Stage,
 }
 
@@ -51,7 +141,7 @@ pub struct Event {
 pub enum Stage {
     /// No effect has been authorized yet.
     Before,
-    /// The action already ran. Check the result before returning to the model.
+    /// The action already ran. A status-only marker cannot authorize output release.
     After(Value),
 }
 
@@ -76,21 +166,64 @@ impl Event {
         let Value::Object(mut event) = parse_as(raw, &PARSE_LIMITS).ok()? else {
             return None;
         };
-        if event.get("hook_event_name")?.as_str()? != expected {
+        let dialect = agent.dialect();
+        let name = event.get(dialect.event)?.as_str()?;
+        let native = if agent == Agent::GrokBuild {
+            if !complete_grok_event(&event, expected) {
+                return None;
+            }
+            match expected {
+                "PreToolUse" => dialect.before,
+                "PostToolUse" => dialect.after,
+                _ => return None,
+            }
+        } else {
+            expected
+        };
+        if name != native {
             return None;
         }
-        let stage = match (expected, event.remove("tool_response")) {
-            ("PreToolUse", None) => Stage::Before,
-            ("PostToolUse", Some(value)) => Stage::After(value),
-            _ => return None,
+        let result = event.remove(dialect.output);
+        let stage = if native == dialect.before && result.is_none() {
+            Stage::Before
+        } else if native == dialect.after {
+            match agent {
+                Agent::Antigravity => {
+                    // The host supplies optional error text, never the output.
+                    // Record status only, and keep private errors off the wire.
+                    let failed = match result {
+                        Some(Value::String(error)) => !error.is_empty(),
+                        None => false,
+                        _ => return None,
+                    };
+                    Stage::After(json!({"output_available":false, "failed":failed}))
+                }
+                Agent::Cursor => {
+                    let output = result?;
+                    if !output.is_string() {
+                        return None;
+                    }
+                    Stage::After(output)
+                }
+                Agent::ClaudeCode | Agent::CodexCli | Agent::GrokBuild => Stage::After(result?),
+            }
+        } else {
+            return None;
+        };
+        let session = event.get(dialect.session)?.as_str()?.to_owned();
+        let cwd = event.get("cwd")?.as_str()?.to_owned();
+        let tool = if agent == Agent::Antigravity {
+            event.get_mut("toolCall")?.as_object_mut()?
+        } else {
+            &mut event
         };
         let out = Self {
             agent,
-            session: event.get("session_id")?.as_str()?.to_owned(),
-            call: event.get("tool_use_id")?.as_str()?.to_owned(),
-            cwd: event.get("cwd")?.as_str()?.to_owned(),
-            tool: event.get("tool_name")?.as_str()?.to_owned(),
-            input: event.remove("tool_input")?,
+            session,
+            call: tool.get(dialect.call)?.as_str()?.to_owned(),
+            cwd,
+            tool: tool.get(dialect.name)?.as_str()?.to_owned(),
+            input: tool.remove(dialect.input)?,
             stage,
         };
         out.valid().then_some(out)
@@ -263,5 +396,153 @@ mod tests {
             }
         }
         assert_eq!(server.authority.0.load(Ordering::Relaxed), 10);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod dialect_tests {
+    use super::*;
+    use crate::{Authority, Check, Decision, Peer, Scope, Server};
+
+    struct Enrolled(Agent);
+    impl Authority for Enrolled {
+        fn accepts_peer(&self, _: Peer) -> bool {
+            true
+        }
+        async fn register(&self, _: &Scope) -> Option<Duration> {
+            None
+        }
+        async fn authorize(&self, _: &Scope, _: Check<'_>) -> Decision {
+            Decision::Deny
+        }
+        async fn hook(&self, _: Peer, event: &Event) -> Decision {
+            if event.agent != self.0
+                || event.session != "s"
+                || event.call != "c"
+                || event.cwd != "/project"
+                || event.tool != "Read"
+                || event.input != json!({"path":"note"})
+            {
+                return Decision::Deny;
+            }
+            match &event.stage {
+                Stage::Before => Decision::Allow,
+                Stage::After(value) if self.0 == Agent::Antigravity => {
+                    if *value == json!({"output_available":false,"failed":false}) {
+                        Decision::Allow
+                    } else {
+                        Decision::Deny
+                    }
+                }
+                Stage::After(value) if value == "public" => Decision::Allow,
+                Stage::After(_) => Decision::Deny,
+            }
+        }
+    }
+
+    async fn allowed(agent: Agent, stage: &str, value: &Value) -> bool {
+        let server = Server::new(Enrolled(agent), Duration::from_millis(500)).unwrap();
+        let (client, peer) = UnixStream::pair().unwrap();
+        let uid = client.peer_cred().unwrap().uid();
+        let payload = serde_json::to_vec(value).unwrap();
+        let (decision, response) = tokio::join!(
+            exchange(agent, stage, uid, &payload, async { Ok(client) }),
+            server.exchange(peer)
+        );
+        response.unwrap();
+        decision.is_ok()
+    }
+
+    fn refused(agent: Agent, stage: &str, value: &Value) {
+        let bytes = serde_json::to_vec(value).unwrap();
+        assert!(Event::parse(agent, stage, &bytes).is_none());
+    }
+
+    #[tokio::test]
+    async fn cursor_checks_both_stages_with_native_ids_and_requires_actual_output() {
+        let agent = Agent::Cursor;
+        let mut value = json!({"hook_event_name":"preToolUse","conversation_id":"s","cwd":"/project",
+            "tool_use_id":"c","tool_name":"Read","tool_input":{"path":"note"}});
+        assert!(allowed(agent, "preToolUse", &value).await);
+        refused(agent, "postToolUse", &value);
+        refused(Agent::CodexCli, "PreToolUse", &value);
+        let obj = value.as_object_mut().unwrap();
+        obj.insert("tool_output".into(), json!("public"));
+        refused(agent, "preToolUse", &value);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("hook_event_name".into(), json!("postToolUse"));
+        assert!(allowed(agent, "postToolUse", &value).await);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("tool_output".into(), json!("private"));
+        assert!(!allowed(agent, "postToolUse", &value).await);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("tool_output".into(), json!({"redacted":true}));
+        refused(agent, "postToolUse", &value);
+    }
+
+    #[tokio::test]
+    async fn grok_rejects_different_alias_values_and_truncated_frames() {
+        let agent = Agent::GrokBuild;
+        let mut value = json!({"hookEventName":"pre_tool_use","hook_event_name":"PreToolUse",
+            "sessionId":"s","session_id":"s","cwd":"/project","toolUseId":"c",
+            "toolName":"Read","toolInput":{"path":"note"},"toolInputTruncated":false});
+        assert!(allowed(agent, "PreToolUse", &value).await);
+        for (key, replacement) in [
+            ("tool_input", json!({"path":"other"})),
+            ("toolInputTruncated", json!(true)),
+            ("session_id", json!("forged")),
+            ("tool_response", json!("early")),
+            ("hook_event_name", json!("PostToolUse")),
+        ] {
+            let mut altered = value.clone();
+            altered
+                .as_object_mut()
+                .unwrap()
+                .insert(key.into(), replacement);
+            refused(agent, "PreToolUse", &altered);
+        }
+        let obj = value.as_object_mut().unwrap();
+        obj.insert("hookEventName".into(), json!("post_tool_use"));
+        obj.insert("hook_event_name".into(), json!("PostToolUse"));
+        obj.insert("toolResult".into(), json!("public"));
+        refused(agent, "PostToolUse", &value);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("toolResultTruncated".into(), json!(false));
+        assert!(allowed(agent, "PostToolUse", &value).await);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("toolResultTruncated".into(), json!(true));
+        refused(agent, "PostToolUse", &value);
+    }
+
+    #[tokio::test]
+    async fn antigravity_correlates_the_inner_call_and_only_reports_completion_status() {
+        let agent = Agent::Antigravity;
+        let mut value = json!({"hookEventName":"PreToolUse","conversationId":"s","cwd":"/project",
+            "toolCall":{"id":"c","name":"Read","args":{"path":"note"}}});
+        assert!(allowed(agent, "PreToolUse", &value).await);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("hookEventName".into(), json!("PostToolUse"));
+        assert!(allowed(agent, "PostToolUse", &value).await);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("error".into(), json!("private"));
+        assert!(!allowed(agent, "PostToolUse", &value).await);
+        let event =
+            Event::parse(agent, "PostToolUse", &serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(!serde_json::to_string(&event).unwrap().contains("private"));
     }
 }
