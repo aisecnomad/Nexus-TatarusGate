@@ -1,17 +1,39 @@
-//! The signing page: one fixed template (`APR-016`, `APR-026`).
+//! The signing page and the enrolment page: two fixed templates (`APR-016`,
+//! `APR-026`, `APR-017`).
 //!
-//! The page is rendered on the server from a [`PageModel`] into static HTML
-//! with every value escaped, and one script that runs the ceremony. The
-//! script and the style are constants; their digests go into the
-//! `Content-Security-Policy`, so a script that is not this one does not run on
-//! the origin, and nothing on the page can load from anywhere else.
+//! Each page is rendered on the server from its model into static HTML with
+//! every value escaped, and one script that runs its ceremony. The two scripts
+//! and the style are constants; their digests go into the
+//! `Content-Security-Policy`, so a script that is not one of these does not
+//! run on the origin, and nothing on either page can load from anywhere else.
+//!
+//! For a payment ticket the signing page's script asks the browser for its own
+//! confirmation first (Secure Payment Confirmation through the Payment Request
+//! API, `APR-069`, `APR-077`), so the payee and the amount are shown by the
+//! browser and signed into the client data; a browser that offers none falls
+//! back to a plain assertion and says so in the submission, which the desk
+//! refuses for a payment ticket.
 
 use std::sync::OnceLock;
 
 use tatarus_core::DataZone;
 use tatarus_crypto::{b64_encode, sha256};
 
+use crate::enrol::{EnrolPageModel, EnrolmentState};
 use crate::wire::{CodeWire, PageModel, PreviewWire, StateWire};
+
+/// The instrument icon the browser's payment dialog fetches from this origin,
+/// at [`crate::local::SPC_INSTRUMENT_ICON_PATH`]: a 16 by 16 PNG of one
+/// colour. The library binds its URL into the signed payment data; the
+/// picture itself carries no meaning.
+pub const SPC_INSTRUMENT_ICON: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0xf3, 0xff,
+    0x61, 0x00, 0x00, 0x00, 0x19, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x90, 0xf7, 0xeb, 0xf9,
+    0x4f, 0x09, 0x66, 0x18, 0x35, 0x60, 0xd4, 0x80, 0x51, 0x03, 0x86, 0x8b, 0x01, 0x00, 0x90, 0xf2,
+    0xf8, 0x10, 0x29, 0xe2, 0x07, 0x97, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+    0x60, 0x82,
+];
 
 /// The style sheet of the page.
 pub const STYLE: &str = r"
@@ -37,7 +59,9 @@ input{font:inherit;padding:.4rem;letter-spacing:.2rem}
 li{margin:.4rem 0}
 ";
 
-/// The script of the page: the WebAuthn ceremony and nothing else.
+/// The script of the signing page: the WebAuthn ceremony, through the
+/// browser's own payment confirmation where the ticket is a payment, and
+/// nothing else.
 pub const SCRIPT: &str = r#"
 (function(){
 'use strict';
@@ -46,11 +70,33 @@ var ticket=body.getAttribute('data-ticket');
 var rpId=body.getAttribute('data-rp-id');
 var minRead=parseInt(body.getAttribute('data-min-read-ms'),10)||3000;
 var codeMode=body.getAttribute('data-code-mode');
+var payee=body.getAttribute('data-payee');
 var status=document.getElementById('status');
 function say(text){status.textContent=text;}
 function b64uToBytes(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4){s+='=';}var bin=atob(s);var out=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++){out[i]=bin.charCodeAt(i);}return out;}
 function bytesToB64u(buf){var bytes=new Uint8Array(buf);var bin='';for(var i=0;i<bytes.length;i++){bin+=String.fromCharCode(bytes[i]);}return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
 function post(path,payload){return fetch(path,{method:'POST',credentials:'omit',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){return r.json().then(function(j){return {ok:r.ok,status:r.status,body:j};},function(){return {ok:false,status:r.status,body:{}};});});}
+function paymentRequest(c){
+if(!payee||!window.PaymentRequest){return null;}
+var ids=(body.getAttribute('data-credential-ids')||'').split(' ').filter(function(x){return x;}).map(b64uToBytes);
+var data={challenge:b64uToBytes(c.body.challenge),rpId:rpId,credentialIds:ids,payeeName:payee,instrument:{displayName:body.getAttribute('data-instrument'),icon:body.getAttribute('data-instrument-icon')},timeout:Math.min(c.body.expires_in_ms,300000)};
+var total={label:body.getAttribute('data-instrument'),amount:{currency:body.getAttribute('data-currency'),value:body.getAttribute('data-amount')}};
+try{return new PaymentRequest([{supportedMethods:'secure-payment-confirmation',data:data}],{total:total});}catch(e){return null;}
+}
+function plainAssertion(c){
+var options={publicKey:{challenge:b64uToBytes(c.body.challenge),rpId:rpId,userVerification:'required',timeout:Math.min(c.body.expires_in_ms,300000)}};
+say(payee?'This browser offers no payment confirmation. Trying a plain signature…':'Touch your authenticator…');
+return navigator.credentials.get(options).then(function(cred){return {cred:cred,spc:false};});
+}
+function assertion(c){
+var request=paymentRequest(c);
+if(!request){return plainAssertion(c);}
+return request.canMakePayment().then(function(offered){
+if(!offered){return plainAssertion(c);}
+say('Confirm the payee and the amount in your browser…');
+return request.show().then(function(response){var cred=response.details;return response.complete('success').then(function(){return {cred:cred,spc:true};});});
+},function(){return plainAssertion(c);});
+}
 function decide(rule,decision){
 var input=document.getElementById('entry-code');
 var code=input?input.value.trim():'';
@@ -59,16 +105,17 @@ var base='/t/'+encodeURIComponent(ticket);
 say('Asking for a challenge…');
 post(base+'/challenge',{rule:rule}).then(function(c){
 if(!c.ok){throw new Error('challenge refused ('+(c.body.error||c.status)+')');}
-var options={publicKey:{challenge:b64uToBytes(c.body.challenge),rpId:rpId,userVerification:'required',timeout:Math.min(c.body.expires_in_ms,300000)}};
-say('Touch your authenticator…');
-return navigator.credentials.get(options).then(function(cred){
-var r=cred.response;
-var payload={rule:rule,decision:decision,challenge_id:c.body.challenge_id,credential_id:cred.id,authenticator_data:bytesToB64u(r.authenticatorData),client_data_json:bytesToB64u(r.clientDataJSON),signature:bytesToB64u(r.signature)};
+return assertion(c).then(function(got){
+var r=got.cred.response;
+var payload={rule:rule,decision:decision,challenge_id:c.body.challenge_id,credential_id:got.cred.id,authenticator_data:bytesToB64u(r.authenticatorData),client_data_json:bytesToB64u(r.clientDataJSON),signature:bytesToB64u(r.signature),spc_used:got.spc};
 if(code){payload.entry_code=code;}
 return post(base+'/assertions',payload);
 });
 }).then(function(a){
-if(!a.ok){say('Refused: '+(a.body.error||a.status)+'.');return;}
+if(!a.ok){
+if(a.body.error==='payment_confirmation_required'){say('Refused: this payment needs the browser\'s own confirmation, which this browser does not offer. Open the link in a browser that supports Secure Payment Confirmation.');}
+else{say('Refused: '+(a.body.error||a.status)+'.');}
+return;}
 if(a.body.outcome==='approved'){say('Approved. Every rule is satisfied.');}
 else if(a.body.outcome==='denied'){say('Denied. The request will not run.');}
 else{say('Recorded. '+a.body.unsatisfied_rules+' rule(s) still need an approver.');}
@@ -84,19 +131,61 @@ for(var i=0;i<buttons.length;i++){(function(b){b.addEventListener('click',functi
 })();
 "#;
 
-/// The `Content-Security-Policy` of every response on the origin: only this
-/// page's script and style run, requests go to the origin alone, and the page
-/// cannot be framed (`APR-063`).
+/// The script of the enrolment page: the WebAuthn registration ceremony and
+/// nothing else (`APR-017`). It asks for ES256 only, user verification, and
+/// no attestation statement; a `packed` self-attestation the authenticator
+/// returns anyway is accepted by the desk.
+pub const ENROL_SCRIPT: &str = r#"
+(function(){
+'use strict';
+var body=document.body;
+var session=body.getAttribute('data-session');
+var status=document.getElementById('status');
+var button=document.getElementById('enrol');
+function say(text){status.textContent=text;}
+function b64uToBytes(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4){s+='=';}var bin=atob(s);var out=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++){out[i]=bin.charCodeAt(i);}return out;}
+function bytesToB64u(buf){var bytes=new Uint8Array(buf);var bin='';for(var i=0;i<bytes.length;i++){bin+=String.fromCharCode(bytes[i]);}return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
+function post(path,payload){return fetch(path,{method:'POST',credentials:'omit',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){return r.json().then(function(j){return {ok:r.ok,status:r.status,body:j};},function(){return {ok:false,status:r.status,body:{}};});});}
+function enrol(){
+button.disabled=true;
+var base='/enrol/'+encodeURIComponent(session);
+say('Asking for a challenge…');
+post(base+'/challenge',{}).then(function(c){
+if(!c.ok){throw new Error('challenge refused ('+(c.body.error||c.status)+')');}
+var options={publicKey:{challenge:b64uToBytes(c.body.challenge),rp:{id:c.body.rp_id,name:c.body.rp_name},user:{id:b64uToBytes(c.body.user_id),name:c.body.user_name,displayName:c.body.user_display_name},pubKeyCredParams:c.body.algorithms.map(function(a){return {type:'public-key',alg:a};}),authenticatorSelection:{userVerification:'required',residentKey:'preferred'},attestation:'none',timeout:Math.min(c.body.expires_in_ms,300000)}};
+say('Touch your authenticator…');
+return navigator.credentials.create(options).then(function(cred){
+var r=cred.response;
+return post(base+'/attestation',{credential_id:cred.id,attestation_object:bytesToB64u(r.attestationObject),client_data_json:bytesToB64u(r.clientDataJSON)});
+});
+}).then(function(a){
+if(!a.ok){say('Refused: '+(a.body.error||a.status)+'.');button.disabled=false;return;}
+say('Enrolled. Document digest '+a.body.document_sha256+'. Two administrators must now record the key in the Registry; until they do, it approves nothing.');
+}).catch(function(e){say('Not enrolled: '+e.message);button.disabled=false;});
+}
+var state=body.getAttribute('data-state');
+if(state!=='open'&&state!=='challenged'){say('This enrolment session is '+state+'. Nothing can be enrolled.');}
+else if(!window.PublicKeyCredential){say('This browser has no WebAuthn support. Nothing can be enrolled here.');}
+else{button.disabled=false;say('Press the button, then touch your authenticator.');}
+button.addEventListener('click',enrol);
+})();
+"#;
+
+/// The `Content-Security-Policy` of every response on the origin: only the
+/// two pages' scripts and their style run, requests go to the origin alone,
+/// and the pages cannot be framed (`APR-063`).
 #[must_use]
 pub fn content_security_policy() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
         let script = b64_encode(sha256(SCRIPT.as_bytes()).as_bytes());
+        let enrol = b64_encode(sha256(ENROL_SCRIPT.as_bytes()).as_bytes());
         let style = b64_encode(sha256(STYLE.as_bytes()).as_bytes());
         format!(
-            "default-src 'none'; script-src 'sha256-{script}'; style-src 'sha256-{style}'; \
-             connect-src 'self'; img-src 'none'; font-src 'none'; frame-ancestors 'none'; \
-             form-action 'none'; base-uri 'none'; sandbox allow-scripts allow-same-origin"
+            "default-src 'none'; script-src 'sha256-{script}' 'sha256-{enrol}'; \
+             style-src 'sha256-{style}'; connect-src 'self'; img-src 'none'; font-src 'none'; \
+             frame-ancestors 'none'; form-action 'none'; base-uri 'none'; \
+             sandbox allow-scripts allow-same-origin"
         )
     })
 }
@@ -162,6 +251,20 @@ pub fn render_page(model: &PageModel) -> String {
     html.push_str(code_mode);
     html.push_str("\" data-min-read-ms=\"");
     html.push_str(&model.min_read_ms.to_string());
+    if let Some(payment) = &model.payment {
+        html.push_str("\" data-payee=\"");
+        html.push_str(&escape(&payment.payee));
+        html.push_str("\" data-amount=\"");
+        html.push_str(&escape(&payment.amount));
+        html.push_str("\" data-currency=\"");
+        html.push_str(&escape(&payment.currency));
+        html.push_str("\" data-instrument=\"");
+        html.push_str(&escape(&payment.instrument));
+        html.push_str("\" data-instrument-icon=\"");
+        html.push_str(&escape(&payment.instrument_icon));
+        html.push_str("\" data-credential-ids=\"");
+        html.push_str(&escape(&payment.credential_ids.join(" ")));
+    }
     html.push_str("\"><main>\n<h1>Approve this call?</h1>\n<p class=\"state\">Ticket state: ");
     html.push_str(state_text(model.state));
     html.push_str("</p>\n<dl><dt>Tool</dt><dd><code>");
@@ -218,6 +321,19 @@ pub fn render_page(model: &PageModel) -> String {
         html.push_str("</strong> of a ceiling of ");
         html.push_str(&spend.ceiling_minor.to_string());
         html.push_str(".</p>\n");
+    }
+    if let Some(payment) = &model.payment {
+        html.push_str("<h2>Payment</h2>\n<dl><dt>Payee</dt><dd><code>");
+        html.push_str(&escape(&payment.payee));
+        html.push_str("</code></dd><dt>Amount</dt><dd>");
+        html.push_str(&escape(&payment.amount));
+        html.push(' ');
+        html.push_str(&escape(&payment.currency));
+        html.push_str("</dd><dt>Instrument</dt><dd>");
+        html.push_str(&escape(&payment.instrument));
+        html.push_str(
+            "</dd></dl>\n<p>Your browser's own confirmation shows the payee and the amount again and signs them. Approve there only if they match the notice you received separately.</p>\n",
+        );
     }
     html.push_str("<h2>Preview</h2>\n");
     match &model.preview {
@@ -308,5 +424,63 @@ pub fn render_not_found() -> String {
     html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><title>Approval request</title><style>");
     html.push_str(STYLE);
     html.push_str("</style></head><body><main><h1>No such approval request</h1><p>This link does not name a request this service holds. The request may have ended, or the link may be wrong. Nothing here can be signed.</p></main></body></html>\n");
+    html
+}
+
+fn enrol_state_text(state: EnrolmentState) -> &'static str {
+    match state {
+        EnrolmentState::Open => "open",
+        EnrolmentState::Challenged => "challenged",
+        EnrolmentState::Attested => "attested",
+        EnrolmentState::Expired => "expired",
+        EnrolmentState::Void => "void",
+    }
+}
+
+/// Renders the enrolment page for `model` (`APR-017`).
+#[must_use]
+pub fn render_enrol_page(model: &EnrolPageModel) -> String {
+    let mut html = String::with_capacity(4 * 1024);
+    html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    html.push_str(
+        "<meta name=\"referrer\" content=\"no-referrer\"><title>Enrol an authenticator</title>",
+    );
+    html.push_str("<style>");
+    html.push_str(STYLE);
+    html.push_str("</style></head>\n<body data-session=\"");
+    html.push_str(&escape(&model.session));
+    html.push_str("\" data-rp-id=\"");
+    html.push_str(&escape(&model.rp_id));
+    html.push_str("\" data-state=\"");
+    html.push_str(enrol_state_text(model.state));
+    html.push_str("\"><main>\n<h1>Enrol an authenticator</h1>\n<p class=\"state\">Session state: ");
+    html.push_str(enrol_state_text(model.state));
+    html.push_str("</p>\n<dl><dt>Person</dt><dd><code>");
+    html.push_str(&escape(&model.person));
+    html.push_str("</code></dd><dt>Relying party</dt><dd><code>");
+    html.push_str(&escape(&model.rp_id));
+    html.push_str("</code></dd><dt>Session ends in</dt><dd>");
+    html.push_str(&model.expires_in_ms.div_ceil(60_000).to_string());
+    html.push_str(
+        " minute(s)</dd></dl>\n<p>Your authenticator creates a key for this origin and keeps the private half on the device. Only the public key leaves it. Two administrators must then record that key in the Registry; until they do, it approves nothing.</p>\n",
+    );
+    html.push_str(
+        "<p><button type=\"button\" id=\"enrol\" disabled>Enrol this authenticator</button></p>\n",
+    );
+    html.push_str("<p id=\"status\" role=\"status\" aria-live=\"polite\"></p>\n");
+    html.push_str("</main>\n<script>");
+    html.push_str(ENROL_SCRIPT);
+    html.push_str("</script>\n</body></html>\n");
+    html
+}
+
+/// The page for an enrolment session the desk does not know.
+#[must_use]
+pub fn render_enrol_not_found() -> String {
+    let mut html = String::with_capacity(1024);
+    html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><title>Enrol an authenticator</title><style>");
+    html.push_str(STYLE);
+    html.push_str("</style></head><body><main><h1>No such enrolment session</h1><p>This link does not name an enrolment this service holds. The session may have ended, or the link may be wrong. Nothing here can be enrolled.</p></main></body></html>\n");
     html
 }

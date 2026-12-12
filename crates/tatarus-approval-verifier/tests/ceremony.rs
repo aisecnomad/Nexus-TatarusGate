@@ -76,6 +76,7 @@ async fn decide(
             client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
             signature: tatarus_crypto::b64url_encode(&built.signature_der),
             entry_code: entry_code.map(str::to_owned),
+            spc_used: false,
         },
     )
     .await
@@ -271,6 +272,7 @@ async fn a_challenge_is_single_use_and_dies_after_five_minutes() {
             client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
             signature: tatarus_crypto::b64url_encode(&built.signature_der),
             entry_code: Some(receipt.notice.code.clone()),
+            spc_used: false,
         }
     };
     let refused = desk
@@ -366,6 +368,7 @@ async fn an_assertion_from_another_origin_or_an_unknown_credential_is_refused_an
         client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
         signature: tatarus_crypto::b64url_encode(&built.signature_der),
         entry_code: Some(receipt.notice.code.clone()),
+        spc_used: false,
     };
     let refused = desk
         .submit(&ticket(), submission.clone())
@@ -624,6 +627,7 @@ async fn malformed_submissions_are_refused_before_anything_is_looked_up() {
         client_data_json: tatarus_crypto::b64url_encode(b"{}"),
         signature: tatarus_crypto::b64url_encode(&[0; 64]),
         entry_code: None,
+        spc_used: false,
     };
     let cases = [
         AssertionSubmission {
@@ -715,6 +719,7 @@ async fn denial_requires_a_live_unused_challenge_for_the_same_rule() {
             client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
             signature: tatarus_crypto::b64url_encode(&built.signature_der),
             entry_code: Some(receipt.notice.code.clone()),
+            spc_used: false,
         }
     };
     let stale = desk.challenge(&ticket(), &rule()).await.unwrap();

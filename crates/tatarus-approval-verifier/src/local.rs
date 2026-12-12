@@ -14,12 +14,23 @@
 //! [`Ticket::record_assertion`] applies single use, freshness, the entry code,
 //! separation of duties and the two-person rule. This module holds state,
 //! bounds it, and turns each library refusal into a [`DeskError`].
+//!
+//! A payment ticket ([`LocalDesk::intake_payment`]) is registered with
+//! [`Ticket::register_payment`], which binds the browser's own confirmation
+//! (Secure Payment Confirmation, `APR-069`, `APR-077`) into the ticket: its
+//! assertions are verified by [`PaymentConfirmation::verify`], which demands
+//! client data of type `payment.get` carrying the ticket's payee, amount and
+//! instrument, and a plain assertion is refused with
+//! [`DeskError::PaymentConfirmationRequired`] before any signature is looked
+//! at. The library allows no downgrade at recording, so a ticket either
+//! requires the browser's confirmation on every assertion or takes none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::StatusCode;
+use tatarus_approval::payment::{PaymentConfirmation, PaymentRoute};
 use tatarus_approval::{
     ApprovalError, ApprovalSubject, ApproverCount, Approvers, ArgumentMetadata, AssertionError,
     AssertionResponse, AuditorVerdict, CHALLENGE_TTL, Ceremony, ChallengeId, CodeMode,
@@ -28,7 +39,7 @@ use tatarus_approval::{
     PreviewBanner, PreviewBinding, RelyingParty, SigningPageCode, SigningPageView, Ticket,
     TicketProgress, TicketSpec, TicketState, VoidReason, render_views, verify_assertion,
 };
-use tatarus_canon::from_serde_json;
+use tatarus_canon::{Value, from_serde_json};
 use tatarus_core::{
     ActionClasses, BackendName, Clock, GroupName, Namespace, PersonId, RuleId, Sha256Digest,
     TaintFlags, TicketId, ToolName, Txn, UnixMillis, UserHandle,
@@ -41,9 +52,14 @@ use crate::notify::Notice;
 use crate::wire::{
     ApprovalWire, ApproversWire, ArgumentWire, AssertionOutcome, AssertionSubmission,
     AuditorVerdictWire, CodeModeWire, CodeWire, Decision, HoldWire, IntakeReceipt, IssuedChallenge,
-    NoticeWire, OutcomeKind, PageModel, PreviewBindingWire, PreviewWire, SpendWire, StateWire,
-    TicketIntake, TicketStatus,
+    NoticeWire, OutcomeKind, PageModel, PaymentIntake, PaymentWire, PreviewBindingWire,
+    PreviewWire, SpendWire, StateWire, TicketIntake, TicketStatus,
 };
+
+/// The path on the origin where the instrument icon of the browser's payment
+/// dialog is served; the library binds `<origin>/spc-instrument.png` into the
+/// signed payment data.
+pub const SPC_INSTRUMENT_ICON_PATH: &str = "/spc-instrument.png";
 
 /// The longest base64url field the desk decodes. The library bounds the
 /// decoded `clientDataJSON` and `authenticatorData` at 4 KiB each; this bounds
@@ -283,6 +299,7 @@ impl LocalDesk {
             h: held.ticket.h().to_prefixed(),
             approvals,
             wrong_code_attempts: held.ticket.wrong_code_attempts(),
+            spc_used: held.ticket.payment().is_some(),
         })
     }
 
@@ -305,9 +322,50 @@ impl LocalDesk {
         self.prepare(intake)?.publish()
     }
 
+    /// Registers a ticket that requires the browser's own payment confirmation
+    /// on every assertion (`APR-069`, `APR-077`, `THR-088`), and renders the
+    /// notice as [`LocalDesk::intake`] does.
+    ///
+    /// The payment route is built from the ticket's own subject (tenant,
+    /// backend, tool, pin and target) and from `payment` (instrument and
+    /// credentials), so the payee and the amount the browser shows are the
+    /// canonical arguments the approver signs for. The library refuses a
+    /// subject that is not a USD transfer of its pinned shape, a credential
+    /// that is not enrolled, and a tool that is not a financial transaction.
+    ///
+    /// # Errors
+    /// [`IntakeError`] as for [`LocalDesk::intake`], and
+    /// [`IntakeError::Refused`] when the library refuses the payment binding.
+    pub fn intake_payment(
+        &self,
+        intake: TicketIntake,
+        payment: PaymentIntake,
+    ) -> Result<(IntakeReceipt, Vec<Notice>), IntakeError> {
+        self.prepare_payment(intake, payment)?.publish()
+    }
+
     pub(crate) fn prepare(&self, intake: TicketIntake) -> Result<PendingIntake<'_>, IntakeError> {
+        self.prepare_inner(intake, None)
+    }
+
+    pub(crate) fn prepare_payment(
+        &self,
+        intake: TicketIntake,
+        payment: PaymentIntake,
+    ) -> Result<PendingIntake<'_>, IntakeError> {
+        self.prepare_inner(intake, Some(payment))
+    }
+
+    fn prepare_inner(
+        &self,
+        intake: TicketIntake,
+        payment: Option<PaymentIntake>,
+    ) -> Result<PendingIntake<'_>, IntakeError> {
         let ticket_id = TicketId::parse(&intake.ticket_id).map_err(malformed("ticket_id"))?;
         let (spec, display, exclusions) = parse_intake(intake)?;
+        let route = payment
+            .map(|payment| payment_route(&spec, payment, &self.rp))
+            .transpose()?;
 
         let mut inner = self.lock();
         let now = self.clock.now();
@@ -346,8 +404,11 @@ impl LocalDesk {
         }
 
         let min_read_duration = spec.min_read_duration;
-        let ticket =
-            Ticket::register(spec, &inner.registry, &exclusions).map_err(IntakeError::Refused)?;
+        let ticket = match &route {
+            Some(route) => Ticket::register_payment(spec, route, &inner.registry, &exclusions),
+            None => Ticket::register(spec, &inner.registry, &exclusions),
+        }
+        .map_err(IntakeError::Refused)?;
         let key = self.code_key(&ticket)?;
         let (_, notice) =
             render_views(&ticket, &display, Some(&key)).map_err(IntakeError::Refused)?;
@@ -539,6 +600,14 @@ impl LocalDesk {
                 AssertionError::UnknownCredential,
             ));
         };
+        // A payment ticket takes the browser's own confirmation and nothing
+        // else (`APR-077`). The page says which path it took; a plain
+        // assertion is refused by name, before any signature is examined and
+        // without counting as a guessed credential.
+        let spc_used = held.ticket.payment().is_some();
+        if spc_used && !submission.spc_used {
+            return Err(DeskError::PaymentConfirmationRequired);
+        }
         let stored_sign_count = sign_counts
             .get(&credential.credential_id)
             .copied()
@@ -554,14 +623,18 @@ impl LocalDesk {
             client_data_json: &client_data_json,
             signature: &signature,
         };
-        let verified = match verify_assertion(
-            &self.rp,
-            approver,
-            credential,
-            stored_sign_count,
-            &ceremony,
-            &response,
-        ) {
+        let outcome = match held.ticket.payment() {
+            Some(payment) => payment.verify(registry, stored_sign_count, &ceremony, &response),
+            None => verify_assertion(
+                &self.rp,
+                approver,
+                credential,
+                stored_sign_count,
+                &ceremony,
+                &response,
+            ),
+        };
+        let verified = match outcome {
             Ok(verified) => verified,
             Err(error) => {
                 return Err(refuse(held, self.limits.max_refused_assertions, error));
@@ -622,6 +695,7 @@ impl LocalDesk {
                     outcome,
                     unsatisfied_rules,
                     fast_decision: held.ticket.fast_decision_flagged(),
+                    spc_used,
                 })
             }
             Decision::Deny => {
@@ -632,6 +706,7 @@ impl LocalDesk {
                     outcome: OutcomeKind::Denied,
                     unsatisfied_rules: held.ticket.holds().len(),
                     fast_decision: held.ticket.fast_decision_flagged(),
+                    spc_used,
                 })
             }
         }
@@ -803,7 +878,57 @@ fn page_model(
         challenge_ttl_ms: millis(CHALLENGE_TTL),
         sanitized_chars: view.total_sanitized_chars,
         truncated_fields: view.total_truncated_fields,
+        payment: ticket.payment().map(payment_wire),
     }
+}
+
+/// What the browser's dialog shows, read back from the exact payment data the
+/// library requires in the signed client data, so the page and the desk
+/// cannot disagree about it.
+fn payment_wire(payment: &PaymentConfirmation) -> PaymentWire {
+    let display = payment.display();
+    let text = |path: &[&str]| -> String {
+        let mut value: Option<&Value> = Some(display);
+        for name in path {
+            value = value.and_then(|value| value.get(name));
+        }
+        value.and_then(Value::as_str).unwrap_or("").to_owned()
+    };
+    PaymentWire {
+        payee: text(&["payeeName"]),
+        amount: text(&["total", "value"]),
+        currency: text(&["total", "currency"]),
+        instrument: text(&["instrument", "displayName"]),
+        instrument_icon: text(&["instrument", "icon"]),
+        credential_ids: payment
+            .credential_ids()
+            .map(|id| id.as_str().to_owned())
+            .collect(),
+    }
+}
+
+/// The payment route for `spec`: the subject's own pins and the intake
+/// caller's instrument and credentials.
+fn payment_route(
+    spec: &TicketSpec,
+    payment: PaymentIntake,
+    rp: &RelyingParty,
+) -> Result<PaymentRoute, IntakeError> {
+    let mut credential_ids = BTreeSet::new();
+    for id in &payment.credential_ids {
+        credential_ids
+            .insert(CredentialId::parse(id).map_err(malformed("payment.credential_ids"))?);
+    }
+    Ok(PaymentRoute {
+        tenant: spec.tenant.clone(),
+        backend: spec.subject.backend.clone(),
+        tool: spec.subject.tool.clone(),
+        tool_pin: spec.subject.tool_pin,
+        target: spec.subject.target.clone(),
+        rp: rp.clone(),
+        instrument: payment.instrument,
+        credential_ids,
+    })
 }
 
 /// Turns the intake document into what the library registers.

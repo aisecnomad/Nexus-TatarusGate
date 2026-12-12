@@ -42,8 +42,9 @@ be in someone else's hands.
    count fields. `receipt-verify` checks its chain and final head only.
 
 5. Re-enrol the approver with a new authenticator through the enrolment
-   ceremony when the report is a loss, or after the investigation when it is a
-   compromise. The old credential id never returns.
+   ceremony ([enrol an approver](enrol-an-approver.md)) when the report is a
+   loss, or after the investigation when it is a compromise. The old
+   credential id never returns.
 
 ## Exit check
 
@@ -63,5 +64,8 @@ credential and must be refused.
 
 The local desk supports `SIGHUP` reload and checks the current Registry
 on assertions. Its HTTP API provides no operator void route. The Registry
-publisher, cancellation and redemption controls, durable approval history
-and re-enrolment ceremony require deployment integrations (`OPS-069`).
+publisher, cancellation and redemption controls and durable approval
+history require deployment integrations (`OPS-069`). The re-enrolment
+ceremony runs on the Verifier ([enrol an approver](enrol-an-approver.md)),
+but the identity provider's sign-in, the bridge that signs the enrolment
+grant and the two-signer Registry signing of the result stay out of band.

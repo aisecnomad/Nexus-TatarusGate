@@ -59,6 +59,10 @@ pub enum DeskError {
     /// Too many assertions were refused on this ticket; it is void.
     #[error("too many refused assertions; the ticket is void")]
     Exhausted,
+    /// The ticket requires the browser's own payment confirmation and the
+    /// page offered a plain assertion (`APR-077`).
+    #[error("the ticket requires the browser's payment confirmation")]
+    PaymentConfirmationRequired,
     /// A remote desk refused with this status and code.
     #[error("the desk answered {status}: {code}")]
     Remote {
@@ -103,6 +107,7 @@ impl DeskError {
                 _ => StatusCode::FORBIDDEN,
             },
             Self::Exhausted => StatusCode::TOO_MANY_REQUESTS,
+            Self::PaymentConfirmationRequired => StatusCode::FORBIDDEN,
             Self::Remote { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
@@ -141,6 +146,7 @@ impl DeskError {
                 _ => "ticket_refused",
             },
             Self::Exhausted => "exhausted",
+            Self::PaymentConfirmationRequired => "payment_confirmation_required",
             Self::Remote { code, .. } => code.as_str(),
             Self::Unavailable => "unavailable",
         }

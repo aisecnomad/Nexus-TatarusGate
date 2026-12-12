@@ -1,4 +1,4 @@
-#![allow(dead_code, unreachable_pub)]
+#![allow(dead_code, unreachable_pub, clippy::arithmetic_side_effects)]
 #![cfg(test)]
 
 //! Shared deterministic test world for the Approval Verifier, adapted from the
@@ -771,4 +771,273 @@ pub async fn loopback() -> (TcpListener, u16) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     (listener, port)
+}
+
+// ---------------------------------------------------------------------------
+// Enrolment (`APR-017`) and Secure Payment Confirmation (`APR-077`) helpers.
+
+use tatarus_approval_verifier::wire::PaymentWire;
+use tatarus_approval_verifier::{ENROLMENT_GRANT_PAYLOAD_TYPE, EnrolmentGrant};
+use tatarus_canon::{from_serde_json, to_canonical_bytes};
+use tatarus_crypto::{b64url_decode_strict, dsse};
+
+/// A minimal CBOR writer for what a software authenticator emits (RFC 8949):
+/// definite lengths and shortest integer forms.
+pub mod cbor {
+    fn head(major: u8, value: u64, out: &mut Vec<u8>) {
+        let major = major << 5;
+        if value < 24 {
+            out.push(major | u8::try_from(value).unwrap());
+        } else if let Ok(byte) = u8::try_from(value) {
+            out.push(major | 24);
+            out.push(byte);
+        } else if let Ok(short) = u16::try_from(value) {
+            out.push(major | 25);
+            out.extend_from_slice(&short.to_be_bytes());
+        } else {
+            out.push(major | 26);
+            out.extend_from_slice(&u32::try_from(value).unwrap().to_be_bytes());
+        }
+    }
+
+    pub fn int(value: i64, out: &mut Vec<u8>) {
+        if value >= 0 {
+            head(0, u64::try_from(value).unwrap(), out);
+        } else {
+            head(
+                1,
+                u64::try_from((-1_i64).saturating_sub(value)).unwrap(),
+                out,
+            );
+        }
+    }
+
+    pub fn bytes(data: &[u8], out: &mut Vec<u8>) {
+        head(2, u64::try_from(data.len()).unwrap(), out);
+        out.extend_from_slice(data);
+    }
+
+    pub fn text(text: &str, out: &mut Vec<u8>) {
+        head(3, u64::try_from(text.len()).unwrap(), out);
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    pub fn map(entries: usize, out: &mut Vec<u8>) {
+        head(5, u64::try_from(entries).unwrap(), out);
+    }
+}
+
+/// The AAGUID every software authenticator in the tests reports.
+pub const AAGUID: [u8; 16] = [0xa1; 16];
+
+pub struct BuiltAttestation {
+    pub attestation_object: Vec<u8>,
+    pub client_data_json: Vec<u8>,
+}
+
+/// How a software authenticator answers a registration challenge. The
+/// defaults are a conforming answer; a test changes one field to get one
+/// refusal.
+pub struct AttestationOptions<'a> {
+    /// The issued challenge, raw.
+    pub challenge: &'a [u8],
+    /// `authenticatorData` flags; `0x45` is UP, UV and AT.
+    pub flags: u8,
+    /// `none` or `packed` (self-attestation); another value is written as is.
+    pub format: &'a str,
+    pub origin: &'a str,
+    pub ceremony_type: &'a str,
+    /// The COSE algorithm of the key: `-7` writes a real ES256 key, another
+    /// value an OKP-shaped key carrying that algorithm.
+    pub cose_alg: i64,
+}
+
+impl<'a> AttestationOptions<'a> {
+    pub fn standard(challenge: &'a [u8]) -> Self {
+        Self {
+            challenge,
+            flags: 0x45,
+            format: "none",
+            origin: ORIGIN,
+            ceremony_type: "webauthn.create",
+            cose_alg: -7,
+        }
+    }
+}
+
+/// A COSE_Key for `key`.
+pub fn cose_key(key: &SigningKey, alg: i64) -> Vec<u8> {
+    let point = key.public_key().as_bytes().to_vec();
+    assert_eq!(point.len(), 65);
+    let x = &point[1..33];
+    let y = &point[33..65];
+    let mut out = Vec::new();
+    if alg == -7 {
+        cbor::map(5, &mut out);
+        cbor::int(1, &mut out);
+        cbor::int(2, &mut out);
+        cbor::int(3, &mut out);
+        cbor::int(-7, &mut out);
+        cbor::int(-1, &mut out);
+        cbor::int(1, &mut out);
+        cbor::int(-2, &mut out);
+        cbor::bytes(x, &mut out);
+        cbor::int(-3, &mut out);
+        cbor::bytes(y, &mut out);
+    } else {
+        cbor::map(4, &mut out);
+        cbor::int(1, &mut out);
+        cbor::int(1, &mut out);
+        cbor::int(3, &mut out);
+        cbor::int(alg, &mut out);
+        cbor::int(-1, &mut out);
+        cbor::int(6, &mut out);
+        cbor::int(-2, &mut out);
+        cbor::bytes(x, &mut out);
+    }
+    out
+}
+
+/// Builds a WebAuthn Level 2 registration answer for `rp`: `clientDataJSON`
+/// of the given type and origin, and an `attestationObject` whose
+/// `authenticatorData` attests `credential_id` with `key`.
+pub fn build_es256_attestation(
+    rp: &RelyingParty,
+    key: &SigningKey,
+    credential_id: &[u8],
+    options: &AttestationOptions<'_>,
+) -> BuiltAttestation {
+    let client_data_json = format!(
+        r#"{{"type":"{}","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
+        options.ceremony_type,
+        b64url_encode(options.challenge),
+        options.origin
+    )
+    .into_bytes();
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(rp.rp_id_hash());
+    auth_data.push(options.flags);
+    auth_data.extend_from_slice(&0_u32.to_be_bytes());
+    auth_data.extend_from_slice(&AAGUID);
+    auth_data.extend_from_slice(&u16::try_from(credential_id.len()).unwrap().to_be_bytes());
+    auth_data.extend_from_slice(credential_id);
+    auth_data.extend_from_slice(&cose_key(key, options.cose_alg));
+
+    let mut object = Vec::new();
+    cbor::map(3, &mut object);
+    cbor::text("fmt", &mut object);
+    cbor::text(options.format, &mut object);
+    cbor::text("attStmt", &mut object);
+    if options.format == "packed" {
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(sha256(&client_data_json).as_bytes());
+        let signature = fixed_es256_to_der(&key.sign(&signed).unwrap());
+        cbor::map(2, &mut object);
+        cbor::text("alg", &mut object);
+        cbor::int(-7, &mut object);
+        cbor::text("sig", &mut object);
+        cbor::bytes(&signature, &mut object);
+    } else {
+        cbor::map(0, &mut object);
+    }
+    cbor::text("authData", &mut object);
+    cbor::bytes(&auth_data, &mut object);
+    BuiltAttestation {
+        attestation_object: object,
+        client_data_json,
+    }
+}
+
+/// A DSSE envelope of `payload_type` over `payload`, signed by `bridge`, as
+/// JSON bytes. The payload is not checked for canonical form here, so a test
+/// can present one that is not.
+pub fn signed_grant(bridge: &SigningKey, payload_type: &str, payload: &[u8]) -> Vec<u8> {
+    let envelope = dsse::sign(payload_type, payload, &[bridge as &dyn Signer]).unwrap();
+    serde_json::to_vec(&envelope).unwrap()
+}
+
+/// What the IdP bridge issues after a sign-in: a grant for `person` to enrol
+/// at `origin`, signed by `bridge`.
+pub fn enrolment_grant(
+    bridge: &SigningKey,
+    person: &str,
+    origin: &str,
+    issued_at: UnixMillis,
+    expires_at: UnixMillis,
+    nonce: &[u8],
+) -> Vec<u8> {
+    let grant = EnrolmentGrant {
+        person: PersonId::parse(person).unwrap(),
+        user: None,
+        origin: origin.to_owned(),
+        issued_at,
+        expires_at,
+        nonce: b64url_encode(nonce),
+    };
+    signed_grant(
+        bridge,
+        ENROLMENT_GRANT_PAYLOAD_TYPE,
+        &canonical_bytes_of(&grant).unwrap(),
+    )
+}
+
+/// The payment data the browser signs into the client data of a Secure
+/// Payment Confirmation, built from what the page shows.
+pub fn payment_display(rp: &RelyingParty, payment: &PaymentWire) -> serde_json::Value {
+    serde_json::json!({
+        "rpId": rp.rp_id(),
+        "topOrigin": rp.origin(),
+        "payeeName": payment.payee,
+        "total": { "currency": payment.currency, "value": payment.amount },
+        "instrument": { "displayName": payment.instrument, "icon": payment.instrument_icon }
+    })
+}
+
+/// Signs `client_data_json` with `key` as an assertion for `rp`.
+pub fn sign_client_data(
+    rp: &RelyingParty,
+    key: &SigningKey,
+    client_data_json: Vec<u8>,
+    flags: u8,
+    sign_count: u32,
+) -> BuiltAssertion {
+    let mut auth_data = Vec::with_capacity(37);
+    auth_data.extend_from_slice(rp.rp_id_hash());
+    auth_data.push(flags);
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+    let mut signed = auth_data.clone();
+    signed.extend_from_slice(sha256(&client_data_json).as_bytes());
+    let signature_der = fixed_es256_to_der(&key.sign(&signed).unwrap());
+    BuiltAssertion {
+        auth_data,
+        client_data_json,
+        signature_der,
+    }
+}
+
+/// A software authenticator's answer to an issued challenge through the
+/// browser's payment confirmation: client data of type `payment.get` carrying
+/// the payment the page shows.
+pub fn sign_payment_challenge(
+    rp: &RelyingParty,
+    key: &SigningKey,
+    challenge_id_b64: &str,
+    h_prefixed: &str,
+    sign_count: u32,
+    payment: &PaymentWire,
+) -> BuiltAssertion {
+    let id: [u8; 32] = b64url_decode_strict(challenge_id_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let h = Sha256Digest::from_prefixed(h_prefixed).unwrap();
+    let client = serde_json::json!({
+        "type": "payment.get",
+        "challenge": encoded_webauthn_challenge(&ChallengeId::from_bytes(id), &h),
+        "origin": rp.origin(),
+        "crossOrigin": false,
+        "payment": payment_display(rp, payment),
+    });
+    let client_data_json = to_canonical_bytes(&from_serde_json(&client).unwrap());
+    sign_client_data(rp, key, client_data_json, 0x05, sign_count)
 }
