@@ -1,0 +1,195 @@
+//! Exercise real CLI stdin, exit status, Linux peer credentials and framing.
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used)]
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+use tatarus_middleware::{
+    Authority, Check, Decision, Peer, Scope, Server,
+    hooks::{Agent, Event, Stage},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+
+struct Engine {
+    calls: Arc<AtomicUsize>,
+    user: u32,
+}
+
+impl Authority for Engine {
+    fn accepts_peer(&self, peer: Peer) -> bool {
+        peer.uid() == self.user
+    }
+    async fn register(&self, _: &Scope) -> Option<Duration> {
+        None
+    }
+    async fn authorize(&self, _: &Scope, _: Check<'_>) -> Decision {
+        Decision::Deny
+    }
+    async fn hook(&self, peer: Peer, event: &Event) -> Decision {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if peer.uid() != self.user
+            || event.session != "registered"
+            || event.call != "call_1"
+            || event.cwd != "/workspace"
+            || event.input != json!({"command":"test-input"})
+        {
+            return Decision::Deny;
+        }
+        match (event.agent, &event.stage, event.tool.as_str()) {
+            (_, Stage::Before, "Bash") => Decision::Allow,
+            (Agent::CodexCli, Stage::Before, "apply_patch") => Decision::RequireApproval,
+            (Agent::ClaudeCode, Stage::Before, "Edit") => Decision::Outage,
+            (_, Stage::Before, "Slow") => std::future::pending().await,
+            (_, Stage::After(v), "Bash") if v == "safe" => Decision::Allow,
+            _ => Decision::Deny,
+        }
+    }
+}
+
+struct Socket(PathBuf);
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_file(&self.0);
+    }
+}
+
+fn socket() -> (Socket, UnixListener, u32) {
+    let mut bytes = [0; 16];
+    tatarus_crypto::random::fill(&mut bytes).unwrap();
+    let path = Socket(std::env::temp_dir().join(tatarus_crypto::b64url_encode(&bytes)));
+    let listener = UnixListener::bind(&path.0).unwrap();
+    let (local, _) = UnixStream::pair().unwrap();
+    (path, listener, local.peer_cred().unwrap().uid())
+}
+
+async fn run(path: &Path, uid: u32, host: &str, stage: &str, input: &str) -> i32 {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tatarus-hook"))
+        .arg(host)
+        .arg(stage)
+        .arg(path)
+        .arg(uid.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let waiter = tokio::task::spawn_blocking(move || child.wait_with_output());
+    let out = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("test-input"));
+    out.status.code().unwrap()
+}
+
+fn pre(tool: &str) -> serde_json::Value {
+    json!({"session_id":"registered","tool_use_id":"call_1","cwd":"/workspace",
+        "hook_event_name":"PreToolUse","tool_name":tool,"tool_input":{"command":"test-input"},
+        "permission_mode":"bypassPermissions","txn":"ignored"})
+}
+
+#[tokio::test]
+async fn both_hosts_stop_on_denials_approval_errors_bad_input_and_unavailable_daemon() {
+    let (socket, listener, uid) = socket();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = Engine {
+        calls: calls.clone(),
+        user: uid,
+    };
+    let daemon = tokio::spawn(
+        Arc::new(Server::new(engine, Duration::from_millis(150)).unwrap()).serve(listener),
+    );
+    let (before, after) = ("PreToolUse", "PostToolUse");
+    for (host, protected) in [("claude-code", "Edit"), ("codex-cli", "apply_patch")] {
+        let allowed = pre("Bash").to_string();
+        assert_eq!(run(&socket.0, uid, host, before, &allowed).await, 0);
+        for tool in [protected, "Unknown", "Slow"] {
+            assert_eq!(
+                run(&socket.0, uid, host, before, &pre(tool).to_string()).await,
+                2
+            );
+        }
+        let mut result = pre("Bash");
+        *result.get_mut("hook_event_name").unwrap() = json!(after);
+        result
+            .as_object_mut()
+            .unwrap()
+            .insert("tool_response".to_owned(), json!("safe"));
+        assert_eq!(
+            run(&socket.0, uid, host, after, &result.to_string()).await,
+            0
+        );
+        *result.get_mut("tool_response").unwrap() = json!("restricted");
+        assert_eq!(
+            run(&socket.0, uid, host, after, &result.to_string()).await,
+            2
+        );
+        let count = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            run(&socket.0, uid.wrapping_add(1), host, before, &allowed).await,
+            2
+        );
+        assert_eq!(run(&socket.0, uid, host, after, &allowed).await, 2);
+        assert_eq!(run(&socket.0, uid, host, before, "{}").await, 2);
+        let duplicate = allowed.replacen('{', "{\"tool_name\":\"Bash\",", 1);
+        assert_eq!(run(&socket.0, uid, host, before, &duplicate).await, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+    }
+    daemon.abort();
+    let _stopped = daemon.await;
+    assert_eq!(
+        run(
+            &socket.0,
+            uid,
+            "codex-cli",
+            before,
+            &pre("Bash").to_string()
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn forged_allow_for_a_different_request_never_permits() {
+    let (socket, listener, uid) = socket();
+    let fake = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let reply = br#"{"v":1,"request_id":"other","decision":"allow","reason":"allowed","assurance":"cooperative"}"#;
+        stream
+            .write_u32(u32::try_from(reply.len()).unwrap())
+            .await
+            .unwrap();
+        stream.write_all(reply).await.unwrap();
+    });
+    assert_eq!(
+        run(
+            &socket.0,
+            uid,
+            "claude-code",
+            "PreToolUse",
+            &pre("Bash").to_string()
+        )
+        .await,
+        2
+    );
+    fake.await.unwrap();
+}

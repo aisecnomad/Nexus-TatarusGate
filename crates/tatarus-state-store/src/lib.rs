@@ -23,6 +23,7 @@
 //!   (`DEP-092`, `DEP-093`, `DEP-153`, `CMP-067`).
 
 pub mod fenced_db;
+pub mod live_taint;
 pub mod topology;
 pub mod volatile;
 

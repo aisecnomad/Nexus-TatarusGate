@@ -72,6 +72,60 @@ pub trait SubjectResolver: Send + Sync {
     ) -> Result<ScimLookup, Unavailable>;
 }
 
+/// Outcome when a verified event cannot be mapped to a local user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingError {
+    /// The directory answered and has no enrollment for this resource.
+    NotEnrolled,
+    /// Enrollment contradicts the issuer's signed scope. Keep the rate charge.
+    WrongIssuer,
+    /// The mapping service could not answer. Retry without spending a write.
+    Unavailable,
+}
+
+/// Map only after signature, replay and issuer budget checks. An off-process
+/// implementation can forward the original signed token to the Token Service
+/// so that it independently authenticates the event before deriving a handle.
+pub trait EventResolver: Send + Sync {
+    /// Resolve the subject of this authenticated token in its pinned tenant.
+    /// Never persist or log the supplied token.
+    ///
+    /// # Errors
+    /// Returns a mapping error when no trustworthy handle is available.
+    fn resolve_event(
+        &self,
+        event: &crate::VerifiedEvent<'_, crate::EventSubject>,
+        token: &[u8],
+    ) -> Result<UserHandle, MappingError>;
+}
+
+impl<T: SubjectResolver + ?Sized> EventResolver for T {
+    fn resolve_event(
+        &self,
+        event: &crate::VerifiedEvent<'_, crate::EventSubject>,
+        _token: &[u8],
+    ) -> Result<UserHandle, MappingError> {
+        let issuer = event.issuer();
+        let mapped;
+        let identity = match event.subject() {
+            crate::EventSubject::Identity(identity) => identity,
+            crate::EventSubject::Scim(resource) => {
+                mapped = match self.enrolled_scim_user(issuer.tenant(), issuer.issuer(), resource) {
+                    Ok(ScimLookup::Enrolled(identity)) => identity,
+                    Ok(ScimLookup::NotEnrolled) => return Err(MappingError::NotEnrolled),
+                    Err(_) => return Err(MappingError::Unavailable),
+                };
+                if !issuer.speaks_for(mapped.issuer()) {
+                    return Err(MappingError::WrongIssuer);
+                }
+                &mapped
+            }
+        };
+        self.resolve(issuer.tenant(), identity)
+            .map_err(|_| MappingError::Unavailable)
+    }
+}
+
 /// A user entry to write to a tenant's revocation list.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserRevocation {

@@ -13,6 +13,10 @@
 //!   client pins the server it expects.
 //! - [`peer`] is the result: a [`PeerIdentity`] that exists only for a
 //!   verified certificate.
+//! - [`forwarded`] checks a certificate chain that a request carries for a
+//!   workload that did not connect. Its result is a [`ForwardedActor`], not a
+//!   [`PeerIdentity`], because nothing has shown that the workload holds the
+//!   key.
 //! - [`server`] and [`client`] carry HTTP/1.1 and HTTP/2 over those
 //!   connections, with a limit on everything the other side controls: how
 //!   many connections one identity may hold, how long a connection may sit
@@ -48,6 +52,7 @@ pub use client::{
     Address, AddressError, AfterSendError, Client, ClientError, Destination, InvalidRequest,
     RequestBody, server_identity,
 };
+pub use forwarded::{ForwardedActor, ForwardedSvid, ForwardedSvidError};
 pub use headers::strip_untrusted_headers;
 pub use identity::{IdentityError, IdentityPart, IdentityPaths, IdentitySource, WorkloadIdentity};
 pub use peer::{PeerIdentity, PeerIdentityError};

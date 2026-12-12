@@ -1,4 +1,4 @@
-//! Read-only revocation distribution across a mutual TLS 1.3 connection.
+//! Revocation distribution and isolated event intake across a mutual TLS 1.3 connection.
 //!
 //! The deployment supplies the exact SPIFFE readers from its verified
 //! policy. The service authorizes that TLS identity before reading the
@@ -30,6 +30,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
 
 mod client;
+pub mod events;
 mod policy;
 mod stream;
 
