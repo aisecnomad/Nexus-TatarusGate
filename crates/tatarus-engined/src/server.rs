@@ -249,6 +249,18 @@ impl Engined {
     }
 }
 
+/// An error followed by each error beneath it, joined by `: `.
+fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
+}
+
 /// Rereads the document every `every`, logging a change between readable and
 /// not and a change from one failure to another, and never each repeat of a
 /// failure: a document that is being replaced is a moment of unreadability,
@@ -273,15 +285,53 @@ async fn refresh_on_timer(state: Arc<FileEgressState>, every: Duration) {
                 }
             }
             Err(error) => {
-                let failure = error.to_string();
+                // The error and its cause, so that a file that was missing and
+                // is now unreadable counts as a different failure, and so that
+                // the line says why.
+                let failure = with_causes(&error);
                 if last_failure.as_deref() != Some(failure.as_str()) {
                     tracing::warn!(
-                        %error,
+                        error = %failure,
                         "state document could not be reloaded; the last verified document is kept and ages on the ladder"
                     );
                     last_failure = Some(failure);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::with_causes;
+    use crate::state::StateError;
+
+    #[test]
+    fn a_failure_is_told_with_its_cause_so_two_causes_are_two_failures() {
+        let path = PathBuf::from("/run/tatarus/state.json");
+        let missing = StateError::Io {
+            path: path.clone(),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        };
+        let unreadable = StateError::Io {
+            path,
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        };
+        let (first, second) = (with_causes(&missing), with_causes(&unreadable));
+        assert_ne!(first, second);
+        assert!(
+            first.starts_with("could not read the state document"),
+            "{first}"
+        );
+        assert!(first.ends_with("entity not found"), "{first}");
+        assert!(second.ends_with("permission denied"), "{second}");
+        // An error with no cause is told as it is.
+        assert_eq!(
+            with_causes(&StateError::NotOwned),
+            "an unsigned state document must be owned by the account running this process"
+        );
     }
 }
