@@ -207,16 +207,20 @@ decision.
 
 ### Open streams
 
-The sidecar asks again about a stream that stays open. The default is every
-minute (`limits.reauthorize_interval_ms` in the sidecar's configuration, at
-least one second), and the question is the one it asked first. This process
-decides each question from the document as it stands then, so a tree that a
-later document marks killed is denied at the next question and the sidecar
-cuts the stream at once. The delay from a kill to a cut is at most the
-sidecar's interval, plus the reread interval (`refresh_ms`), plus the time the
-writer takes to publish the kill. A question this process does not answer in
-time cuts the stream too, as an outage refuses a new connection. The
-sidecar's own README says what it records when it cuts a stream.
+The sidecar repeats the original question for each open stream. It measures
+`limits.reauthorize_interval_ms` from the start of each check (default 60
+seconds, minimum one second). If the first interval elapses during setup,
+the sidecar waits for a fresh decision before relaying any bytes. Once the
+Engine loads a kill, the next check denies the stream. A missing or late
+answer also cuts the stream.
+
+For a running stream, allow time for the writer to publish the kill, the
+Engine to reload it (`state.refresh_ms` or an explicit reload), the next
+sidecar check and its answer. With the default sidecar settings, budget
+60 seconds for the interval and two seconds for the answer, plus scheduling
+delay. Checks run serially. If `limits.authority_timeout_ms` exceeds the
+interval, a pending check can delay the next one until that timeout.
+See the [sidecar guide](../../deploy/sidecar/README.md) for the decision log.
 
 ### Decided here, and what needs the full Engine
 

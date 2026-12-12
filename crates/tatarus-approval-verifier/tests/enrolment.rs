@@ -1155,6 +1155,65 @@ fn a_person_spelled_differently_from_the_registry_is_refused() {
 }
 
 #[test]
+fn a_grant_cannot_assign_another_persons_user_handle_after_a_registry_reload() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let bridge = bridge();
+    let limits = EnrolmentLimits {
+        max_refused_attestations: 2,
+        ..EnrolmentLimits::default()
+    };
+    let desk = desk(None, &clock, &bridge, limits);
+    let open_with_alices_handle = |person: &str| {
+        let payload = canonical_bytes_of(&tatarus_approval_verifier::EnrolmentGrant {
+            person: tatarus_core::PersonId::parse(person).unwrap(),
+            user: Some(world.alice_user.clone()),
+            origin: common::ORIGIN.to_owned(),
+            issued_at: T0,
+            expires_at: T0.plus(TEN_MINUTES),
+            nonce: b64url_encode(&grant_nonce()),
+        })
+        .unwrap();
+        desk.open(&signed_grant(
+            &bridge,
+            ENROLMENT_GRANT_PAYLOAD_TYPE,
+            &payload,
+        ))
+        .unwrap()
+    };
+
+    let erin = open_with_alices_handle("person:erin");
+    let alice = open_with_alices_handle("person:alice");
+    desk.replace_registry(world.registry_with(|_| {}));
+
+    // Alice can re-enrol under her own handle.
+    attest(
+        &desk,
+        &alice.session,
+        &authenticator(),
+        &CREDENTIAL_ID,
+        |_| {},
+    )
+    .unwrap();
+    let document = desk.status(&alice.session).unwrap().document.unwrap();
+    assert!(document.registry_checked);
+    assert_eq!(document.approver.user.as_ref(), Some(&world.alice_user));
+    assert_eq!(document.replaces.len(), 2);
+
+    // A different person with a fresh credential would make the Registry
+    // refuse the record (ApproverUserShared). Both attempts count.
+    let attempt = || attest(&desk, &erin.session, &authenticator(), &[0x5e; 32], |_| {});
+    assert!(matches!(attempt(), Err(EnrolError::GrantRefused(_))));
+    let status = desk.status(&erin.session).unwrap();
+    assert_eq!(status.state, EnrolmentState::Open);
+    assert!(status.document.is_none());
+    assert!(matches!(attempt(), Err(EnrolError::Exhausted)));
+    let status = desk.status(&erin.session).unwrap();
+    assert_eq!(status.state, EnrolmentState::Void);
+    assert!(status.document.is_none());
+}
+
+#[test]
 fn a_credential_the_registry_already_holds_cannot_be_enrolled_again() {
     let world = TestWorld::new();
     let clock = Arc::new(ManualClock::new(T0));

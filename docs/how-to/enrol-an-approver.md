@@ -29,10 +29,12 @@ Four parties take part:
 
 ## Before you start
 
-The Verifier serves enrolment when it is started with the bridge's public key
-and at least one enrolment caller. The desk API must be listening, with or
-without a local ticket desk; a Verifier whose tickets live in a remote desk
-serves the enrolment routes alone.
+Start the Verifier with the bridge's public key and at least one enrolment
+caller. Assign each SPIFFE ID to only one desk role. The Verifier refuses
+to start if the same identity appears under more than one of
+`--enrolment-caller`, `--intake-caller` and `--ceremony-caller`. The desk API
+must be listening. A Verifier whose tickets live in a remote desk serves
+the enrolment routes alone.
 
 ```bash
 tatarus-approval-verifier serve \
@@ -130,9 +132,18 @@ ticket. The desk refuses plain assertions for that ticket.
      signature verifies under the new key. Attestation certificate chains
      are not evaluated; an authenticator that returns one is refused.
 
-   A refusal is `403 attestation_refused`; the fifth refusal on one session
-   voids it (`429 exhausted`), and the approver needs a new grant. The page
-   shows the document digest when the ceremony succeeds.
+   At attestation the desk consults the latest loaded Registry, including
+   any reload since the session opened. If the person's name differs only
+   in case from a registered name or the grant's user handle belongs to
+   someone else, the desk returns `403 grant_refused`. Correct the identity
+   with the bridge and obtain a new grant. An approver can keep their own
+   handle when replacing a credential.
+
+   A failed attestation check, including an identifier or public key already
+   in the Registry, returns `403 attestation_refused`. Both kinds of refusal
+   count towards the session limit. The fifth voids the session
+   (`429 exhausted`), and the approver needs a new grant. The page shows the
+   document digest when the ceremony succeeds.
 
 4. **Read the document.** The enrolment caller reads the session:
 
@@ -159,7 +170,9 @@ ticket. The desk refuses plain assertions for that ticket.
 5. **Two administrators sign the record into the Registry.** Each signer,
    independently, recomputes the digest, checks `person` against the
    sign-in record the bridge keeps for `grant_sha256`, and checks that the
-   request came from that person. Then the record is added to the next
+   request came from that person. Check the current Registry for conflicting
+   names, handles and credentials even if the desk had no Registry loaded
+   (`registry_checked: false`). Then the record is added to the next
    Registry file: as a new approver entry when the person is new, or as a
    new credential on the existing entry when they are not. Every identifier
    in `replaces` is removed from the entry at the same time, unless the

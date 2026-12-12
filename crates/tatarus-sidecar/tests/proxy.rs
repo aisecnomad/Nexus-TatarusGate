@@ -783,6 +783,9 @@ async fn shutdown_cuts_connections_past_the_grace_period() {
 #[derive(Clone, Copy)]
 enum Step {
     Allow,
+    AllowAfter(Duration),
+    /// A single poll that returns an allow after the test deadline.
+    LateAllow,
     Deny(&'static str),
     /// An outage the authority reports itself.
     Fail,
@@ -840,6 +843,20 @@ impl Authority for Scripted {
             .unwrap_or(Step::Allow);
         match step {
             Step::Allow => Ok(Decision::Allow),
+            Step::AllowAfter(delay) => {
+                tokio::time::sleep(delay).await;
+                Ok(Decision::Allow)
+            }
+            Step::LateAllow => {
+                // Deliberately do not yield. An ordinary sleep future would
+                // let the timer win without exercising the completion check.
+                std::thread::sleep(
+                    limits()
+                        .authority_timeout
+                        .saturating_add(Duration::from_millis(25)),
+                );
+                Ok(Decision::Allow)
+            }
             Step::Deny(reason) => Ok(Decision::Deny {
                 reason: reason.to_owned(),
             }),
@@ -1290,6 +1307,102 @@ async fn a_later_question_that_is_not_answered_in_time_cuts_the_tunnel_as_an_out
             }
         );
         assert_eq!(records[0].reauthorizations, 1);
+        running.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_ready_allow_is_an_outage_before_connect() {
+    with_timeout(async {
+        assert_eq!(
+            first_question_outage(Step::LateAllow).await,
+            AuthorityError::Timeout.to_string()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_ready_allow_cuts_the_tunnel_without_another_question() {
+    with_timeout(async {
+        let (origin, port) = origin().await;
+        let authority =
+            Scripted::new(&[Step::Allow, Step::LateAllow, Step::Deny("unexpected retry")]);
+        let running = start(
+            internal_rule(port),
+            authority.clone(),
+            reauthorizing(Duration::from_millis(150)),
+        )
+        .await;
+        let (mut client, mut far) = tunnel(running.address, &origin).await;
+        expect_closed(&mut client, "the agent").await;
+        expect_closed(&mut far, "the destination").await;
+        let records = running.settled_records(1).await;
+        assert_eq!(
+            records[0].outcome,
+            Outcome::ReauthorizationUnavailable {
+                detail: AuthorityError::Timeout.to_string()
+            }
+        );
+        assert_eq!(records[0].reauthorizations, 1);
+        assert_eq!(authority.count(), 2);
+        running.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reauthorization_intervals_do_not_accumulate_authority_latency() {
+    with_timeout(async {
+        let (origin, port) = origin().await;
+        let slow = Step::AllowAfter(Duration::from_millis(350));
+        let authority = Scripted::new(&[slow, slow, slow, slow, Step::Deny("done")]);
+        let interval = Duration::from_millis(500);
+        let mut limits = reauthorizing(interval);
+        limits.authority_timeout = SHORT;
+        let running = start(internal_rule(port), authority.clone(), limits).await;
+        let (mut client, mut far) = tunnel(running.address, &origin).await;
+        expect_closed(&mut client, "the agent").await;
+        expect_closed(&mut far, "the destination").await;
+        let questions = authority.questions();
+        assert_eq!(questions.len(), 5);
+        let elapsed = questions[4].at.duration_since(questions[0].at);
+        // Allow a full second of scheduling slack. Waiting a new interval
+        // after each reply would add at least 1.4 seconds to the four gaps.
+        let target = interval.saturating_mul(4);
+        assert!(
+            elapsed >= target && elapsed < target.saturating_add(Duration::from_secs(1)),
+            "{elapsed:?}"
+        );
+        let records = running.settled_records(1).await;
+        assert_eq!(records[0].reauthorizations, 4);
+        running.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overdue_check_finishes_before_the_tunnel_opens() {
+    with_timeout(async {
+        let (origin, port) = origin().await;
+        let authority = Scripted::new(&[
+            Step::AllowAfter(Duration::from_millis(200)),
+            Step::Deny("withdrawn"),
+        ]);
+        let mut limits = reauthorizing(Duration::from_millis(100));
+        limits.authority_timeout = SHORT;
+        let running = start(internal_rule(port), authority.clone(), limits).await;
+        let request = format!("CONNECT {LOCAL}:{port} HTTP/1.1\r\n\r\nearly bytes");
+        let (_client, status) = send(running.address, request.as_bytes()).await;
+        assert_eq!(status, 403);
+        let (mut far, _) = origin.accept().await.unwrap();
+        expect_closed(&mut far, "the destination before any payload").await;
+        let records = running.settled_records(1).await;
+        assert_eq!(records[0].status, Some(403));
+        assert_eq!(records[0].reauthorizations, 1);
+        assert_eq!(records[0].bytes_up, 0);
+        assert_eq!(authority.count(), 2);
         running.stop().await;
     })
     .await;
