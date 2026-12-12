@@ -28,8 +28,8 @@ use tatarus_net::PeerIdentity;
 use tatarus_token::{Counter, IntentField, MintError as CoreMintError, SpendError};
 use tatarus_token_service::{
     CatalogError, CumulativeLimit, ExchangeCaller, ExchangeRequest, IntentRegistration,
-    MinimalEntryCatalogDoc, MintError, MintedToken, OutcomeRegistration, RevocationSet,
-    TokenService,
+    MinimalEntryCatalogDoc, MintError, MintedToken, OutcomeRegistration, RenewalRequest,
+    RevocationSet, TokenService,
 };
 use tatarus_wal::statement::{DispatchIntent, DispatchOutcome};
 
@@ -442,6 +442,95 @@ fn a_limited_tool_is_exchanged_for_under_an_operation_with_its_request() {
         "{request_without_operation:?}"
     );
     assert_eq!(refunds.reservations(), 0);
+}
+
+/// Neither a root nor a renewal can carry the dispatch intent for a new operation.
+fn unbound_refusals() -> [(Option<ToolName>, MintError); 3] {
+    let marked = |selector| {
+        (
+            Some(tool(selector)),
+            MintError::OperationRequired {
+                backend: name("payments-mcp"),
+                tool: tool(selector),
+            },
+        )
+    };
+    [
+        marked(REFUND),
+        marked(CANCEL),
+        (None, MintError::ToolSelectorRequired(name("payments-mcp"))),
+    ]
+}
+
+#[test]
+fn a_root_cannot_replace_an_exchange_that_requires_an_intent() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    svc.update_catalog(world.sign_and_load_catalog(&limited_catalog(&world)).1)
+        .unwrap();
+    let mut root = service_root(
+        &world,
+        "specialist-agent",
+        &pod(2),
+        cnf_for(b"specialist"),
+        "payments-mcp",
+        &["payments:refund"],
+    );
+    let before = svc.store_size();
+    for (selector, expected) in unbound_refusals() {
+        root.target_tool = selector;
+        let result = svc.mint_root(root.clone(), &world.roots, &RevocationSet::new(), T0);
+        assert_eq!(result.err(), Some(expected));
+        assert_eq!(svc.store_size(), before);
+    }
+    root.target_tool = Some(tool("refund.list"));
+    svc.mint_root(root, &world.roots, &RevocationSet::new(), T0)
+        .unwrap();
+    assert_eq!(svc.store_size().trees, before.trees + 1);
+}
+
+#[test]
+fn a_renewal_rechecks_the_original_selector_against_the_current_catalog() {
+    let world = Phase1World::new();
+    let svc = world.new_service();
+    let mut refunds = Refunds::with_service(world, svc, 1, T0);
+    let mut tokens = Vec::new();
+    for (selector, expected) in unbound_refusals() {
+        let token = refunds
+            .exchange(T0, |req| req.target_tool = selector)
+            .unwrap();
+        tokens.push((token, expected));
+    }
+    let read = refunds
+        .exchange(T0, |req| req.target_tool = Some(tool("refund.list")))
+        .unwrap();
+    let catalog = limited_catalog(&refunds.world);
+    refunds
+        .svc
+        .update_catalog(refunds.world.sign_and_load_catalog(&catalog).1)
+        .unwrap();
+    let renew = |svc: &mut TokenService, token: MintedToken| {
+        svc.renew(
+            RenewalRequest {
+                current_token: token.compact_jws,
+                target_backend: name("payments-mcp"),
+                caller: refunds.specialist.clone(),
+            },
+            &refunds.world.roots,
+            &RevocationSet::new(),
+            T0.plus(Duration::from_secs(1)),
+        )
+    };
+    let txn = &refunds.root.claims.txn;
+    let before = refunds.svc.store_size();
+    let calls = refunds.svc.txn_record(txn).unwrap().calls_minted;
+    for (token, expected) in tokens {
+        assert_eq!(renew(&mut refunds.svc, token).err(), Some(expected));
+        assert_eq!(refunds.svc.store_size(), before);
+        assert_eq!(refunds.svc.txn_record(txn).unwrap().calls_minted, calls);
+    }
+    renew(&mut refunds.svc, read).unwrap();
+    assert_eq!(refunds.svc.txn_record(txn).unwrap().calls_minted, calls + 1);
 }
 
 /// A tool marked high-impact without a limit is exchanged for under its operation too, and an
