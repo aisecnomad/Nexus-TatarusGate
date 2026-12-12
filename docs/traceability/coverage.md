@@ -69,7 +69,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `approval-verifier` | library | `tatarus-approval`, `tatarus-registry`, `tatarus-trust`, `tatarus-crypto`, `tatarus-approval-verifier`, `tatarus-net`, `tatarus-approval-drill` | none | 128 |
 | `vault` | library | `tatarus-vault` | none | 113 |
 | `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | none | 105 |
-| `sidecar` | library | `tatarus-sidecar`, `tatarus-crypto` | none | 95 |
+| `sidecar` | library | `tatarus-sidecar`, `tatarus-crypto`, `tatarus-engined` | none | 95 |
 | `sandbox` | library | `tatarus-sandbox-model` | none | 87 |
 | `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
 | `middleware-adapter` | library | `tatarus-middleware-adapter` | none | 85 |

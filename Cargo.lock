@@ -2569,8 +2569,36 @@ dependencies = [
  "tatarus-inspection",
  "tatarus-pep",
  "tatarus-policy",
+ "tatarus-revocation",
  "tatarus-schema",
  "thiserror",
+]
+
+[[package]]
+name = "tatarus-engined"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-engine",
+ "tatarus-net",
+ "tatarus-revocation",
+ "tatarus-sidecar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

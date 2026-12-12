@@ -18,6 +18,12 @@
 //!   repetition, identical-call loops and concurrency. Restrict-only, always on,
 //!   errors deny, counters advance on a deny, bounded per-tree state (`THR-050`,
 //!   `OBS-144`, `OBS-145`).
+//! - **Egress authority** ([`egress`]): the Engine's side of the boundary
+//!   sidecar's `/v1/egress/authorize` question. A pure, deterministic
+//!   [`EgressAuthority`] decides from a bounded destination table, the
+//!   delegation tree's revocation and taint state through [`EgressState`],
+//!   the shared freshness ladder, and the static taint floor; unknown
+//!   destinations, unknown agents and killed trees are denied.
 //!
 //! Gate order inside [`DecisionEngine::evaluate_call`]: Gate 4 (parse, schema,
 //! projection, zones, target, operation id), Gate 5a (Cedar), Gate 5b (advisor),
@@ -29,6 +35,7 @@ pub mod behaviour;
 pub mod budget;
 pub mod circuit_breaker;
 pub mod degraded;
+pub mod egress;
 pub mod engine;
 pub mod metrics;
 pub mod route_exemptions;
@@ -44,6 +51,12 @@ pub use budget::{
     DEFAULT_TXN_CALL_CAP, MAX_CONSUME_FUTURE_SKEW_MS, OutageShare, PERMISSIVE_RESET_DOMAIN,
     RESTRICTIVE_CONSUME_DOMAIN, SignedConsumeEvent, SignedWindowResetEvent, StreamBudgetVerdict,
     sign_consume_event, sign_consume_event_with_id, sign_window_reset_event,
+};
+pub use egress::{
+    DestinationClass, DestinationRule, DestinationTable, DestinationTableError, EgressAuthority,
+    EgressDecision, EgressDecisionRecord, EgressKind, EgressQuery, EgressState, Evaluated,
+    MAX_DESTINATIONS, MAX_HOST_BYTES, MAX_REASON_BYTES, ReasonCode, TreeState, Verdict,
+    bounded_reason, freshness_label,
 };
 pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,

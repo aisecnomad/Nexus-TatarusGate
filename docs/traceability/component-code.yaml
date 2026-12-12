@@ -15,7 +15,9 @@ components:
       fail-closed errors-deny, action-class decision recording, identity-keyed multi-tenant budgets (reserve/settle/release,
       streaming cut, 200-call txn cap, Valkey outage per-node shares, asymmetric node vs Token Service
       signing authority), and tatarus-pep EngineReply bridging. Live service deployment and Valkey/PostgreSQL
-      storage adapters are separate.
+      storage adapters are separate. The egress module (tatarus-engine::egress) is the Engine side of the boundary sidecar egress
+      authority, a deterministic decision from a bounded destination table, the delegation tree revocation and taint state,
+      the shared freshness ladder and the static taint floor, served by the tatarus-engined binary.
   pep:
     level: primitives
     crates:
@@ -236,8 +238,8 @@ components:
       with automatic assurance downgrade for cooperative mode and fail-open. 29 tests.'
   sidecar:
     level: library
-    crates: [tatarus-sidecar, tatarus-crypto]
-    note: 'Boundary sidecar enforcement point: the three boundary conditions (separate identity, network isolation, exclusive credentials), validated configuration, default-deny egress filtering with domain-port rules, and the tatarus-sidecar binary: CONNECT and absolute-URI forward proxy, the Authority port that asks the Engine over its Unix socket before any egress, nftables ruleset rendering with a golden digest, a bounded egress recorder, and the pod manifest under deploy/sidecar. The Engine endpoint the sidecar consults (/v1/egress/authorize) is specified in authority.rs and not yet served by the Engine; the pod manifest is not exercised in CI.'
+    crates: [tatarus-sidecar, tatarus-crypto, tatarus-engined]
+    note: 'Boundary sidecar enforcement point: the three boundary conditions (separate identity, network isolation, exclusive credentials), validated configuration, default-deny egress filtering with domain-port rules, and the tatarus-sidecar binary: CONNECT and absolute-URI forward proxy, the Authority port that asks the Engine over its Unix socket before any egress, nftables ruleset rendering with a golden digest, a bounded egress recorder, and the pod manifest under deploy/sidecar. The Engine endpoint the sidecar consults (/v1/egress/authorize) is specified in authority.rs and served by tatarus-engined, which answers it over a peer-checked Unix socket from the tatarus-engine egress module and a signed state document, and whose integration tests drive it with the UdsAuthority of tatarus-sidecar; the pod manifest is not exercised in CI.'
   memory-guard:
     level: library
     crates: [tatarus-memory, tatarus-memory-guard]

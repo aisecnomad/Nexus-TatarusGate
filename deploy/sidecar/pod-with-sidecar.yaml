@@ -114,6 +114,35 @@ spec:
           drop: ["ALL"]
       # No volumes: the agent holds no credential, no socket and no
       # configuration of the sidecar.
+    # The Engine's egress authority. `tatarus-engined` serves
+    # /v1/egress/authorize on the socket in the `engine` volume as uid 20002,
+    # the uid the sidecar's `engine_uid` names. It decides locally from its
+    # destination table and from the signed state document at
+    # /run/tatarus-engine/state.json: which tree each agent uid serves, the
+    # tree's taint and kill state, and the time of the last revocation
+    # heartbeat. What writes that document (the process holding the Engine's
+    # revocation replica and taint view) is not in this sample. See
+    # docs/how-to/run-the-egress-authority.md.
+    - name: engine
+      image: REPLACE_ME/tatarus-engined:VERSION
+      args: ["serve", "--config", "/etc/tatarus/engined.json"]
+      securityContext:
+        runAsUser: 20002
+        runAsGroup: 20002
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: config
+          mountPath: /etc/tatarus
+          readOnly: true
+        - name: engine
+          mountPath: /run/tatarus-engine
+      readinessProbe:
+        exec:
+          command: ["tatarus-engined", "check-config", "--config", "/etc/tatarus/engined.json"]
+        periodSeconds: 30
   volumes:
     - name: config
       configMap:
@@ -121,6 +150,8 @@ spec:
         items:
           - key: sidecar.json
             path: sidecar.json
+          - key: engined.json
+            path: engined.json
     - name: ruleset
       emptyDir:
         medium: Memory
@@ -157,4 +188,21 @@ data:
         { "domain": "api.example.com", "port": 443 }
       ],
       "limits": { "max_connections": 256 }
+    }
+  # The egress authority's configuration: the socket the sidecar's
+  # `engine_socket` names, the sidecar's uid as the only admitted peer, the
+  # destination table, and the Ed25519 public key that signs the state
+  # document. Everything the sidecar's rules admit must be classified here or
+  # it is denied.
+  engined.json: |
+    {
+      "socket": { "path": "/run/tatarus-engine/engine.sock" },
+      "sidecar_uid": 20002,
+      "destinations": [
+        { "suffix": "api.example.com", "port": 443, "class": "external_sink" }
+      ],
+      "state": {
+        "path": "/run/tatarus-engine/state.json",
+        "verify_key": "REPLACE_ME_WITH_64_HEX_CHARACTERS_OF_THE_ED25519_PUBLIC_KEY"
+      }
     }
