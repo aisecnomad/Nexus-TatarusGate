@@ -90,7 +90,10 @@ func TestLocalDiscoveryPublisherRecovery(t *testing.T) {
 	if err := os.WriteFile(staging, []byte("partial"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	p, err = open(floor, &checkpoint)
+	// A separately stored UTC floor may deserialize with a distinct location.
+	restored := floor
+	restored.ObservedAt = floor.ObservedAt.In(time.FixedZone("UTC", 0))
+	p, err = open(restored, &checkpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,5 +187,75 @@ func TestLocalDiscoveryPublisherRecovery(t *testing.T) {
 	}
 	if _, err := open(DiscoveryCursor{}, nil); err == nil {
 		t.Fatal("reset deleted cursor")
+	}
+}
+
+func TestLocalDiscoveryPublisherRechecksCursor(t *testing.T) {
+	now := time.Now().UTC().Add(-time.Second)
+	feed, key := feedFixture(t, &now, new(cursorFixture))
+	reviewers, signers := discoveryKeys(t)
+	coverage := map[string]NamespaceCoverage{"billing": {AllBackends: []string{"runtime"}}}
+	snap := buildSignedRegistrySnapshot(t, 1, "", []string{"books"}, map[string]string{"books": "billing"}, signers)
+	spec := validBufferedRoute("books")
+	path := filepath.Join(t.TempDir(), "stream")
+	if err := ProvisionDiscoveryStream(path, feed.pin.Stream); err != nil {
+		t.Fatal(err)
+	}
+	p, err := OpenLocalDiscoveryPublisher(path, DiscoveryCursor{}, feed.pin, time.Minute, reviewers, coverage, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	accept := func(seq uint64) {
+		t.Helper()
+		if err := p.Accept(signedProjection(t, key, now, snap.PayloadDigestHex, seq, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(path, "cursor")
+	checkLoss := func(damage []byte, refuse func()) {
+		t.Helper()
+		before := p.r.Snapshot()
+		committed, _ := p.Checkpoints()
+		// Restoring the file alone must not restore the disconnected view.
+		for _, data := range [][]byte{damage, cursorRecord(feed.pin.Stream, committed)} {
+			if err := os.WriteFile(file, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			refuse()
+			if !reflect.DeepEqual(before, p.r.Snapshot()) {
+				t.Fatal("refusal changed configuration")
+			}
+		}
+	}
+
+	accept(1)
+	checkLoss(cursorRecord(feed.pin.Stream, DiscoveryCursor{}), func() {
+		if err := p.ApplyRegistrySnapshot(snap); !errors.Is(err, ErrPromotionFrozen) {
+			t.Fatalf("promotion after cursor rollback: %v", err)
+		}
+	})
+	accept(2)
+	if err := p.ApplyRegistrySnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	if route, v := p.PublishRoute(spec); route == nil || len(v) != 0 {
+		t.Fatal(v)
+	}
+	checkLoss([]byte("partial"), func() {
+		if route, v := p.PublishRoute(spec); route != nil || len(v) != 1 || v[0].Requirement != "SUP-089" {
+			t.Fatalf("route retry after cursor damage: %v", v)
+		}
+	})
+	accept(3)
+	if route, v := p.PublishRoute(spec); route == nil || len(v) != 0 {
+		t.Fatalf("fresh projection could not resume delivery: %v", v)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	removal := buildSignedRegistrySnapshot(t, 2, snap.PayloadDigestHex, nil, nil, signers)
+	if err := p.ApplyRegistrySnapshot(removal); err != nil || len(p.r.Snapshot().Routes) != 0 {
+		t.Fatalf("removal blocked after cursor loss: %v", err)
 	}
 }

@@ -25,6 +25,8 @@ A scan cannot authorize a workload or clear a latched freeze.
    in independently protected storage before distributing configuration.
    Pass each route to `publisher.PublishRoute`. Return its result only on
    success. This checks current coverage on unchanged retries as well.
+   Serialize checkpoint storage and delivery with incoming updates in the
+   embedding controller. The publisher locks each method individually.
 4. On channel, trusted clock or ownership loss, stop delivery and call
    `publisher.Disconnect()`. Call `publisher.Close()` to release the lock
    before rotating pins or handing off the stream. Resume with a higher signed
@@ -34,9 +36,16 @@ The publisher serializes updates and publication. It syncs a staging file,
 renames it over the committed cursor and syncs the directory before making a
 new view available. An interrupted update may leave a staging file, which is
 discarded on the next write. A checksum detects corruption or swapped streams.
-A filesystem rollback needs a trusted external floor to detect it. Stop
-publication if either durable position is uncertain. The embedding controller
-owns the transport, recovery of the Registry checkpoint and delivery to Envoy.
+
+Before applying a Registry snapshot or publishing a route, the local publisher
+compares the stored sequence, observation instant and digest with the accepted
+cursor. A missing, unreadable or mismatched cursor disconnects the feed.
+Removal-only Registry updates remain possible. Restore verified state and
+obtain a higher signed sequence before resuming delivery.
+
+Detecting a filesystem rollback across restarts requires a trusted external
+floor. Stop publication if either durable position is uncertain. The embedding
+controller owns the transport, Registry checkpoint recovery and delivery to Envoy.
 Workload review and fleet-wide publication require separate controls.
 
 ## Embed a different store

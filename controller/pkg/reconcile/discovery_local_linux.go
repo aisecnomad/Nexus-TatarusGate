@@ -103,7 +103,7 @@ func (s *localCursors) Load(stream string) (DiscoveryCursor, error) {
 
 func (s *localCursors) CompareAndSwap(stream string, old, next DiscoveryCursor) error {
 	current, err := s.Load(stream)
-	if err != nil || current != old || next.Sequence <= old.Sequence || next.ObservedAt.Before(old.ObservedAt) {
+	if err != nil || !current.samePosition(old) || next.Sequence <= old.Sequence || next.ObservedAt.Before(old.ObservedAt) {
 		return ErrPromotionFrozen
 	}
 	return s.write(next)
@@ -167,7 +167,7 @@ func OpenLocalDiscoveryPublisher(path string, floor DiscoveryCursor, pin Discove
 		return nil, err
 	}
 	c, err := s.Load(pin.Stream)
-	if err != nil || c.Sequence < floor.Sequence || (c.Sequence == floor.Sequence && c != floor) || c.ObservedAt.Before(floor.ObservedAt) {
+	if err != nil || c.Sequence < floor.Sequence || (c.Sequence == floor.Sequence && !c.samePosition(floor)) || c.ObservedAt.Before(floor.ObservedAt) {
 		return nil, ErrPromotionFrozen
 	}
 	feed.cursor = c
@@ -194,12 +194,25 @@ func (p *LocalDiscoveryPublisher) Disconnect() {
 	p.feed.Disconnect()
 }
 
+// Check storage under the publisher lock, before taking the reconciler lock.
+// Disconnecting leaves removal-only updates available without a live view.
+func (p *LocalDiscoveryPublisher) checkCursorLocked() {
+	if p.store == nil {
+		return
+	}
+	current, err := p.store.Load(p.store.stream)
+	if err != nil || !current.samePosition(p.feed.cursor) {
+		p.feed.Disconnect()
+	}
+}
+
 func (p *LocalDiscoveryPublisher) ApplyRegistrySnapshot(snapshot RegistrySnapshot) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.store == nil {
 		return ErrPromotionFrozen
 	}
+	p.checkCursorLocked()
 	return p.r.ApplyRegistrySnapshot(snapshot)
 }
 
@@ -216,6 +229,7 @@ func (p *LocalDiscoveryPublisher) Checkpoints() (DiscoveryCursor, RegistryCheckp
 func (p *LocalDiscoveryPublisher) PublishRoute(spec RouteSpec) (*EnvoyXdsRoute, []AdmissionViolation) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.checkCursorLocked()
 	p.r.mu.RLock()
 	err := p.r.checkRouteLocked(spec.BackendName, spec.Namespace)
 	p.r.mu.RUnlock()

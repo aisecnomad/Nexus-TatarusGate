@@ -35,6 +35,11 @@ type DiscoveryCursor struct {
 	Digest     [sha256.Size]byte
 }
 
+// Persisted timestamps identify an instant, independent of Go's location object.
+func (c DiscoveryCursor) samePosition(other DiscoveryCursor) bool {
+	return c.Sequence == other.Sequence && c.Digest == other.Digest && c.ObservedAt.Equal(other.ObservedAt)
+}
+
 // DiscoveryCursors must linearize Load and CompareAndSwap on a fenced,
 // rollback-protected store. A missing existing stream, compare failure,
 // loss of ownership or uncertain commit must return an error.
@@ -130,7 +135,7 @@ func (f *DiscoveryFeed) Accept(envelope []byte) error {
 		return ErrPromotionFrozen
 	}
 	old, err := f.cursors.Load(f.pin.Stream)
-	if err != nil || old.Sequence < f.cursor.Sequence || (old.Sequence == f.cursor.Sequence && old != f.cursor) ||
+	if err != nil || old.Sequence < f.cursor.Sequence || (old.Sequence == f.cursor.Sequence && !old.samePosition(f.cursor)) ||
 		next.ObservedAt.Before(old.ObservedAt) {
 		return ErrPromotionFrozen
 	}
@@ -138,7 +143,7 @@ func (f *DiscoveryFeed) Accept(envelope []byte) error {
 		if f.cursors.CompareAndSwap(f.pin.Stream, old, next) != nil {
 			return ErrPromotionFrozen
 		}
-	} else if !active || next != old || old != f.cursor {
+	} else if !active || !next.samePosition(old) || !old.samePosition(f.cursor) {
 		return ErrPromotionFrozen
 	}
 	f.cursor = next

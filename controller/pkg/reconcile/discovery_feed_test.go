@@ -175,6 +175,11 @@ func TestDiscoveryFeedRequiresFreshCommit(t *testing.T) {
 	if f.Accept(first) != nil || f.Accept(first) != nil {
 		t.Fatal("exact live retry refused")
 	}
+	// A store may decode UTC instants with a different location object.
+	store.current.ObservedAt = store.current.ObservedAt.In(time.FixedZone("UTC", 0))
+	if err := f.Accept(first); err != nil {
+		t.Fatalf("same cursor instant refused: %v", err)
+	}
 	v, err := f.Read(digest)
 	if err != nil {
 		t.Fatal(err)
