@@ -337,7 +337,8 @@ impl<'a> DurableAuditLedger<'a> {
     }
 
     /// Retry deferred signatures in bounded, independently committed batches.
-    /// Preserve the original signer replies for replay.
+    /// Preserve signer replies for batches that advance at least one checkpoint.
+    /// A retry with no state change leaves the durable head unchanged.
     ///
     /// # Errors
     /// A rejected replica does not discard other replicas' progress. Read back the head
@@ -359,6 +360,20 @@ impl<'a> DurableAuditLedger<'a> {
         for (instance, len) in replicas {
             for start in (0..len).step_by(RETRY_BATCH) {
                 let end = start.saturating_add(RETRY_BATCH).min(len);
+                // Retry can only move a checkpoint forward, from waiting for
+                // receipts to waiting for a signature and then to signed. The
+                // first transition can precede a clock or signer refusal.
+                let awaiting_receipts = |ledger: &AuditLedger| -> Result<usize, Error> {
+                    let batch = ledger
+                        .checkpoints_for_instance(&instance)
+                        .get(start..end)
+                        .ok_or(Error::Unavailable)?;
+                    Ok(batch
+                        .iter()
+                        .filter(|cp| cp.status == CheckpointStatus::PendingReceiptVerification)
+                        .count())
+                };
+                let waiting_before = awaiting_receipts(&self.ledger)?;
                 self.unavailable = true;
                 let mut replies = Vec::new();
                 let mut changed = Vec::new();
@@ -374,13 +389,11 @@ impl<'a> DurableAuditLedger<'a> {
                         attempt
                     },
                 );
-                for seq in changed {
+                for &seq in &changed {
                     self.ledger
                         .verify_stored_checkpoint(&instance, seq, self.roots)?;
                 }
-                // Prefix verification can advance a checkpoint before the clock
-                // check refuses the signer. Persist that even without replies.
-                if !replies.is_empty() || result.is_err() {
+                if !changed.is_empty() || awaiting_receipts(&self.ledger)? != waiting_before {
                     self.commit(Event::Retry {
                         at,
                         batch: Some((instance.clone(), start..end)),

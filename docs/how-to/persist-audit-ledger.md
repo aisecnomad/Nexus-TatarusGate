@@ -33,8 +33,11 @@ commit a backend transaction.
    volumes together can hide progress newer than the external witness.
    When the Key Manager returns, call `countersign_pending_checkpoints`.
    It commits at most 64 checkpoints per batch on each replica. A refusal
-   on one replica allows the others to continue. Check the head even after
-   a refusal.
+   on one replica allows the others to continue. A newly verified receipt
+   prefix can advance the head even if the signer is unavailable or the
+   clock check refuses the retry. Check the head even after a refusal.
+   Repeated attempts with no state change leave the head unchanged. Monitor
+   retry failures separately and back off during a Key Manager outage.
 
 ## Recover and verify
 
@@ -78,6 +81,13 @@ This also raises `ReplicaRegression`. Plan an independently verified archive
 and migration before the oldest writer certificate expires. Preserve the
 last accepted witness and investigate the rejected records. Never backdate
 a live scan or reset the journal to clear the alert.
+
+Keep the first scan and each new scan delta within the 8 MiB frame limit.
+An oversized delta cannot commit, and retrying with more observations will
+not reduce its size. Preserve the last accepted witness and the complete WAL
+while planning a verified migration. This implementation has no automatic
+re-baseline. Test replay of the retained journal with the proposed reader
+before upgrading any dependency that changes a serialized record.
 
 Run `cargo test --locked -p tatarus-audit-ledger --lib --test journal --test reconciliation`
 for local recovery and three loopback mTLS WAL servers. Exercise storage

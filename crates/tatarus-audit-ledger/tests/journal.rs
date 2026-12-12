@@ -353,6 +353,92 @@ fn failed_head_commit_latches_reads_and_writes_until_operator_repairs_only_uncom
 }
 
 #[test]
+fn untrusted_submit_and_quarantine_signatures_never_advance_the_durable_head() {
+    for quarantine in [false, true] {
+        let f = Fixture::new();
+        let other = AuditTestWorld::new();
+        let (node, key, enrolled) = f.world.enrol_node("pilot", T0);
+        let mut j = DurableAuditLedger::create(f.config()).unwrap();
+        j.register_node_chain(enrolled.chain, T0).unwrap();
+        let signed = first(&key);
+        if quarantine {
+            j.submit_checkpoint(checkpoint(&key, 1, &signed), &f.world.km, at(2))
+                .unwrap();
+        } else {
+            j.append_receipt(signed.clone(), T0).unwrap();
+        }
+        let floor = j.head().unwrap();
+        if quarantine {
+            assert!(
+                j.quarantine_checkpoints(
+                    &Fixture::node(),
+                    &[1],
+                    &spiffe("operator"),
+                    &other.km,
+                    at(3)
+                )
+                .is_err()
+            );
+        } else {
+            assert!(
+                j.submit_checkpoint(checkpoint(&key, 1, &signed), &other.km, at(2))
+                    .is_err()
+            );
+        }
+        assert!(matches!(j.ledger(), Err(Error::Unavailable)));
+        drop(j);
+        let reopened = DurableAuditLedger::open(f.config(), floor).unwrap();
+        assert_eq!(reopened.head().unwrap(), floor);
+        let ledger = reopened.ledger().unwrap();
+        assert!(
+            ledger
+                .quarantined_checkpoints_for_instance(&Fixture::node())
+                .is_empty()
+        );
+        if quarantine {
+            assert_eq!(ledger.checkpoints(&node).len(), 1);
+            assert_eq!(
+                ledger.checkpoints(&node)[0].status,
+                CheckpointStatus::PendingReceiptVerification
+            );
+        } else {
+            assert!(ledger.checkpoints(&node).is_empty());
+        }
+    }
+}
+
+#[test]
+fn repeated_signer_outages_do_not_append_empty_retries() {
+    let f = Fixture::new();
+    let (_, key, enrolled) = f.world.enrol_node("pilot", T0);
+    let mut j = DurableAuditLedger::create(f.config()).unwrap();
+    j.register_node_chain(enrolled.chain, T0).unwrap();
+    let receipt = first(&key);
+    j.append_receipt(receipt.clone(), T0).unwrap();
+    f.world.km.set_unavailable(true);
+    j.submit_checkpoint(checkpoint(&key, 1, &receipt), &f.world.km, at(2))
+        .unwrap();
+    let floor = j.head().unwrap();
+    for t in 3..=6 {
+        assert_eq!(
+            j.countersign_pending_checkpoints(&f.world.km, at(t))
+                .unwrap(),
+            0
+        );
+        assert_eq!(j.head().unwrap(), floor);
+    }
+    drop(j);
+    let mut j = DurableAuditLedger::open(f.config(), floor).unwrap();
+    f.world.km.set_unavailable(false);
+    assert_eq!(
+        j.countersign_pending_checkpoints(&f.world.km, at(7))
+            .unwrap(),
+        1
+    );
+    assert!(j.head().unwrap().bytes > floor.bytes);
+}
+
+#[test]
 fn wrong_signing_root_on_retry_never_commits_an_unverifiable_checkpoint() {
     let f = Fixture::new();
     let rogue = AuditTestWorld::new();
@@ -630,6 +716,11 @@ fn clock_refusal_after_verifying_pending_receipts_is_consistent_across_replay() 
     let status = j.ledger().unwrap().checkpoints(&node)[0].status.clone();
     assert!(matches!(status, CheckpointStatus::PendingCountersignature));
     let floor = j.head().unwrap();
+    assert!(matches!(
+        j.countersign_pending_checkpoints(&f.world.km, at(3)),
+        Err(Error::Rejected(LedgerError::InvalidCountersignature(_)))
+    ));
+    assert_eq!(j.head().unwrap(), floor);
     drop(j);
     let mut recovered = DurableAuditLedger::open(f.config(), floor).unwrap();
     assert_eq!(
