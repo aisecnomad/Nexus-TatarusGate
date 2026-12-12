@@ -8,6 +8,8 @@ The Python SDK checks local function tools in these tested framework versions:
 | OpenAI Agents | 0.27.0 | Copied local `FunctionTool` |
 | Pydantic AI | 2.80.0 | Wrapped async `FunctionToolset` |
 | AWS Strands | 1.69.0 | Configured native `Agent` with inspected async tools |
+| Google ADK | 2.16.0 | Non-live `LlmAgent` with inspected async JSON functions |
+| CrewAI | 1.15.51 | Configured `Crew.akickoff` with async ReAct executor nodes |
 
 Checks run before execution and before returning a tool result. The SDK
 contains no policy evaluator, token minter or receipt signing key. A separate,
@@ -15,8 +17,8 @@ administrator-controlled Engine daemon must supply those decisions.
 
 This increment is the client and native tool adapters. A production daemon for
 the protocol below, authenticated session registration at the gateway, native
-model-call interception, native memory integration and the Google ADK, CrewAI
-and Vercel adapters are still required. The test daemon is a protocol fixture, not an
+model-call interception, native memory integration and the Vercel adapter
+are still required. The test daemon is a protocol fixture, not an
 Engine or a deployment example. These tests do not close MODE-100..104 or
 MODE-106 in full.
 
@@ -84,6 +86,69 @@ configuration. The socket directory must be writable only by the administrator;
 the daemon must validate the connecting UID before reading content and map that
 peer to authenticated Registry state. A client-supplied transaction is a lookup
 hint, never proof of identity or permission.
+
+For Google ADK, register `framework="google_adk"` and use
+`tatarusgate_middleware.google_adk.governed_agent` with an explicitly configured
+`BaseLlm`, a list of native `FunctionTool` objects and the session. Run the returned
+agent with `Runner.run_async`. Only async functions accepting and returning plain
+JSON are supported. Arguments reach the function unchanged after inspection;
+ADK's implicit argument coercion is not used. Tools accepting `ToolContext`,
+streams, long-running tools and native confirmation flows are refused. Live/BIDI
+invocation stops before tool execution. Use the gateway's signed approvals.
+
+`GoogleAdkMiddlewareStop` derives from `BaseException` to bypass ADK's error
+callbacks, which can otherwise turn a denial or private exception into model
+input. Catch it only at the application boundary. Cancellation propagates.
+Do not add callbacks, plugins, delegation, code execution or other tools to the
+configured agent. Those are separate cooperative surfaces, outside this adapter.
+The ADK compatibility suite has its own hash-locked CI environment because its
+OpenTelemetry constraints differ from the other SDKs. The existing exact certifi
+version and wheel hash are approved only for these isolated test environments;
+neither the frameworks nor these CI dependencies ship in TatarusGate artifacts.
+
+For CrewAI 1.15.51, use the configured crew factory and its native `akickoff`
+entry point:
+
+```python
+from crewai.tools.base_tool import tool
+from tatarusgate_middleware.crewai import governed_crew, CrewAiMiddlewareStop
+
+session = await client.register(framework="crewai", txn=gateway_issued_txn)
+crew = governed_crew(
+    model=configured_async_model, tools=[tool(my_async_tool)], session=session,
+    role="worker", goal="Complete the approved task", backstory="Local worker",
+    task_description=approved_task, expected_output="A checked result",
+)
+try:
+    result = await crew.akickoff()
+except CrewAiMiddlewareStop:
+    raise  # Handle at the application boundary, never as a tool response.
+```
+
+The default CrewAI 1.15.51 executor runs synchronous model/tool steps even in an
+async kickoff. This factory supplies async ReAct nodes using the native async
+helpers and preserves the native flow graph explicitly; subclasses otherwise
+omit inherited flow steps in this version. Standalone `Agent.kickoff_async`
+ignores its configured executor, so it is not a supported entry point. The adapter
+refuses other CrewAI versions pending compatibility review. Do not switch the
+executor, enable caching, use native function-call dispatch, add global hooks,
+or enable planning, delegation, memory, code execution, streaming or checkpoint
+restore. Synchronous tool invocation and iteration-exhaustion fallback stop.
+
+Only async JSON `Tool` functions with stable lowercase names are accepted.
+The executor decodes the native ReAct action and invokes the checked async tool
+directly. It bypasses CrewAI's cached/repeated-call observations so every dispatch
+gets a fresh policy check, including repeated arguments. The actual arguments
+reach the function unchanged without implicit type coercion or field filtering. Tool
+exceptions are withheld, denied calls are not retried, and cancellation reaches
+the tool coroutine. Native runner tests verify zero execution on denial, no
+second model request after blocked output, and no cached-result bypass on a
+later run. The remaining model and memory surfaces are outside this increment.
+
+On 2026-12-11 the maintainer approved the pinned `tqdm==4.70.1` wheel
+(MPL-2.0 AND MIT) only in `sdk/python/crewai_tests/requirements.txt`.
+The disposable CrewAI test environment also uses the reviewed `certifi`
+wheel. Neither exception covers runtime distribution.
 
 `MiddlewareDenied`, `ApprovalRequired` and `MiddlewareUnavailable` stop an
 invocation. In OpenAI Agents 0.27.0, the runner wraps a tool exception in
@@ -225,9 +290,9 @@ update. No signature or provenance verification of those wheels is claimed.
 
 The maintainer approved a CI-only exception on 2026-12-10 for
 `certifi==2026.11.20` and `orjson==3.13.0`. Dependency review still denies MPL
-generally and checks vulnerabilities for both packages. An additional gate reads
-its unfiltered dependency-change report and rejects either exception in any
-other manifest, version or package URL; the local lock check also pins the
+generally and checks vulnerabilities for all three packages. An additional gate reads
+its unfiltered dependency-change report and checks each exception against its
+approved manifests, version and package URL. The local lock check also pins the
 reviewed wheel hashes. A version update requires a new review. The framework job
 installs these wheels into a disposable virtual environment and publishes no
 package or artifact. The grant does not authorize runtime distribution.
