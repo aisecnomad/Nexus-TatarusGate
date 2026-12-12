@@ -103,6 +103,17 @@ fn the_advisor_is_asked_about_exactly_what_the_engine_evaluated() {
         Some(tatarus_crypto::sha256(document)),
         output.record.input_digest
     );
+
+    // A refund's amount is a Cedar decimal under the tool schema's own name
+    // for it. The example policy reads exactly this (`rego/advisor.rego`),
+    // and `live_opa` runs it on the same document: if the Engine writes the
+    // amount another way, this fails before a policy goes on reading a
+    // member that is no longer there and allowing what it should hold.
+    let read: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(
+        read["input"]["context"]["input"],
+        serde_json::json!({ "amount_usd": { "__extn": { "arg": "50.0000", "fn": "decimal" } } })
+    );
 }
 
 #[test]

@@ -62,7 +62,10 @@ fn the_advisor_is_sent_the_document_the_permit_digest_covers() {
     assert_eq!(sent.body, request_body(&document));
     let read: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
     assert_eq!(read["input"]["format"], "tatarus-policy/decision-input/1");
-    assert_eq!(read["input"]["context"]["input"]["amount_cents"], 12500);
+    assert_eq!(
+        read["input"]["context"]["input"]["amount_usd"],
+        serde_json::json!({ "__extn": { "arg": "125.0000", "fn": "decimal" } })
+    );
     assert_eq!(read["input"]["resource"]["name"], "issue_refund");
     assert_eq!(
         read["input"]["principal"]["id"],

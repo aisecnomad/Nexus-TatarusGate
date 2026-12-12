@@ -27,14 +27,28 @@ package tatarus.advisor
 
 blocked_notes := {"chargeback-dispute"}
 
-# Refunds of 500.00 or more need two people from the finance group.
-large_refund_cents := 50000
+# Refunds of 500.00 USD or more need two people from the finance group.
+large_refund_usd := 500
+
+# The refund's amount in USD. The Engine writes a decimal argument into the
+# input in Cedar's extension form, `{"__extn": {"fn": "decimal", "arg":
+# "600.0000"}}`, under the tool schema's own name for it, here `amount_usd`.
+# It is undefined for any other shape (no amount, a bare number, a string),
+# and the chain below refuses such a refund: a rule that read a name the
+# call does not carry would find nothing to object to and end in `allow`.
+# Read the name and the form your own tool schema sends.
+refund_usd := to_number(input.context.input.amount_usd["__extn"].arg) if {
+	input.context.input.amount_usd["__extn"].fn == "decimal"
+}
 
 decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 	not input.format == "tatarus-policy/decision-input/1"
 } else := {"decision": "deny", "rule": "opa::blocked-note"} if {
 	input.resource.name == "issue_refund"
 	input.context.input.note in blocked_notes
+} else := {"decision": "deny", "rule": "opa::refund-amount-unreadable"} if {
+	input.resource.name == "issue_refund"
+	not refund_usd
 } else := {
 	"decision": "require_approval",
 	"rule": "opa::large-refund",
@@ -44,5 +58,5 @@ decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 	"approver_count": 2,
 } if {
 	input.resource.name == "issue_refund"
-	input.context.input.amount_cents >= large_refund_cents
+	refund_usd >= large_refund_usd
 } else := {"decision": "allow"}

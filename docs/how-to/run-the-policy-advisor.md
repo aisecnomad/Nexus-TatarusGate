@@ -65,11 +65,21 @@ Start from [`rego/advisor.rego`](../../crates/tatarus-advisor-opa/rego/advisor.r
 ```rego
 package tatarus.advisor
 
+# The Engine writes a decimal argument in Cedar's extension form,
+# {"__extn": {"fn": "decimal", "arg": "600.0000"}}, under the name the tool
+# schema gives it. Undefined for any other shape.
+refund_usd := to_number(input.context.input.amount_usd["__extn"].arg) if {
+	input.context.input.amount_usd["__extn"].fn == "decimal"
+}
+
 decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 	not input.format == "tatarus-policy/decision-input/1"
 } else := {"decision": "deny", "rule": "opa::blocked-note"} if {
 	input.resource.name == "issue_refund"
 	input.context.input.note in {"chargeback-dispute"}
+} else := {"decision": "deny", "rule": "opa::refund-amount-unreadable"} if {
+	input.resource.name == "issue_refund"
+	not refund_usd
 } else := {
 	"decision": "require_approval",
 	"rule": "opa::large-refund",
@@ -79,7 +89,7 @@ decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 	"approver_count": 2,
 } if {
 	input.resource.name == "issue_refund"
-	input.context.input.amount_cents >= 50000
+	refund_usd >= 500
 } else := {"decision": "allow"}
 ```
 
@@ -100,8 +110,14 @@ Five rules for the policy:
 4. **Say what a missing member means.** In Rego a condition over a member
    the input does not have is false, and is not an error. The deny above does
    not match a refund with no `note`, and the chain goes on to `allow`. Where
-   a missing member must deny, write that:
-   `not input.context.input.note` as a deny of its own. A built-in function
+   a missing member must deny, write that: the `opa::refund-amount-unreadable`
+   deny above does it for the amount, and `not input.context.input.note` would
+   for the note. The same holds for a name the call never carries: a rule that
+   read `amount_cents` from a tool that sends `amount_usd` would not match any
+   refund and would allow every one. Take each name and form from the tool
+   schema the Engine validated the call against, and test the policy on the
+   document the Engine really sends (the `live_opa` test of
+   `tatarus-advisor-opa` does so through the Engine). A built-in function
    that fails, such as a date that does not parse, is an error and denies the
    call ([OA10](../kernel/known-limits.md#tatarus-advisor-opa)).
 5. **Check `input.format` first.** A new layout of the decision input has a
