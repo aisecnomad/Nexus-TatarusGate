@@ -1097,3 +1097,288 @@ fn a_watermark_set_by_a_revoked_key_does_not_refuse_its_replacement() {
         Err(NodeStateError::StateRollback)
     ));
 }
+
+fn recovery_record(n: u16) -> tatarus_node_state::AuthoritativeTreeRecord {
+    tatarus_node_state::AuthoritativeTreeRecord {
+        txn: txn(n),
+        sub: subject(),
+        authoritative_key_epoch: 4,
+        ledger_observed_at: Some(NOW),
+        min_revocation_seq: 75,
+        max_expires_at: NOW.plus(HOUR),
+        tainted: true,
+        state_digest: None,
+    }
+}
+
+#[test]
+fn recovery_requires_the_exact_active_tree_set_before_mutation() {
+    use std::collections::BTreeMap;
+    use tatarus_node_state::execute_compromise_resign_from_authority;
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-snapshot");
+    let old = pki.enroll_node(&node, Some(pod(1)));
+    let new = pki.enroll_node(&node, Some(pod(1)));
+    let states = [old
+        .sign_tree_state(&tree_state(&node, Some(pod(1)), 1), NOW)
+        .unwrap()];
+    for authority in [
+        BTreeMap::from([(txn(1), recovery_record(1)), (txn(2), recovery_record(2))]),
+        BTreeMap::from([(txn(1), recovery_record(2))]),
+    ] {
+        let mut list = NodeKeyRevocationList::new();
+        let result = execute_compromise_resign_from_authority(
+            &states, &authority, None, &new, &pki.roots, &mut list, NOW,
+        );
+        assert!(matches!(result, Err(NodeStateError::DrillPrecondition(_))));
+        assert_eq!(list.revoked_count(), 0);
+    }
+}
+
+#[test]
+fn recovery_never_reports_an_epoch_the_consumer_cannot_accept() {
+    use std::collections::BTreeMap;
+    use tatarus_node_state::{MAX_KEY_EPOCH, execute_compromise_resign_from_authority};
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-epoch");
+    let old = pki.enroll_node(&node, Some(pod(3)));
+    let new = pki.enroll_node(&node, Some(pod(3)));
+    let mut state = tree_state(&node, Some(pod(3)), 1);
+    state.key_epoch = MAX_KEY_EPOCH - 1;
+    let states = [old.sign_tree_state(&state, NOW).unwrap()];
+    let mut record = recovery_record(1);
+    record.authoritative_key_epoch = MAX_KEY_EPOCH - 1;
+    let mut list = NodeKeyRevocationList::new();
+    assert!(matches!(
+        execute_compromise_resign_from_authority(
+            &states,
+            &BTreeMap::from([(txn(1), record)]),
+            None,
+            &new,
+            &pki.roots,
+            &mut list,
+            NOW,
+        ),
+        Err(NodeStateError::DrillPrecondition(_))
+    ));
+    assert!(matches!(
+        execute_compromise_resign_drill(&states, &new, &pki.roots, &mut list, NOW,),
+        Err(NodeStateError::DrillPrecondition(_))
+    ));
+    assert_eq!(list.revoked_count(), 0);
+}
+
+#[test]
+fn recovery_stale_writers_cannot_erase_a_durable_revocation() {
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-retry");
+    let a = pki.enroll_node(&node, Some(pod(1)));
+    let b = pki.enroll_node(&node, Some(pod(2)));
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("revocations.json");
+    let mut first = NodeKeyRevocationList::new();
+    first.save_to_path(&path).unwrap();
+    let mut stale = NodeKeyRevocationList::load_from_path(&path).unwrap();
+    first.revoke(a.key_id(), *a.serial()).unwrap();
+    first.save_to_path(&path).unwrap();
+    stale.revoke(b.key_id(), *b.serial()).unwrap();
+    assert!(stale.save_to_path(&path).is_err());
+    let mut current = NodeKeyRevocationList::load_from_path(&path).unwrap();
+    assert_eq!(current, first);
+    current.revoke(b.key_id(), *b.serial()).unwrap();
+    current.save_to_path(&path).unwrap();
+    current.save_to_path(&path).unwrap();
+    assert_eq!(
+        NodeKeyRevocationList::load_from_path(&path).unwrap(),
+        current
+    );
+}
+
+#[test]
+fn durable_recovery_keeps_the_old_key_revoked_across_failed_rebuild_and_retry() {
+    use std::collections::BTreeMap;
+    use tatarus_node_state::{NodeStateVerifier, RecoverySnapshot, revoke_and_recover_node};
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-rotation");
+    let old = pki.enroll_node(&node, Some(pod(1)));
+    let new = pki.enroll_node(&node, Some(pod(2)));
+    let foreign = pki.enroll_node(&spiffe("gateway", "another-node"), Some(pod(2)));
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("revocations.json");
+    let since = NOW.plus(Duration::from_secs(10));
+    let now = NOW.plus(Duration::from_secs(30));
+    let active = [txn(1), txn(2)].into();
+    let recover = |records: &BTreeMap<_, _>, signer| {
+        revoke_and_recover_node(
+            old.chain(),
+            since,
+            RecoverySnapshot {
+                key: &old.key_id(),
+                active: &active,
+                records,
+            },
+            signer,
+            &pki.roots,
+            &path,
+            now,
+        )
+    };
+    let mut snapshot = BTreeMap::from([(txn(1), recovery_record(1)), (txn(2), recovery_record(2))]);
+    assert!(matches!(
+        recover(&snapshot, &new),
+        Err(NodeStateError::Persistence(_))
+    ));
+    assert!(!path.exists());
+    NodeKeyRevocationList::new().save_to_path(&path).unwrap();
+    assert!(matches!(
+        recover(&BTreeMap::from([(txn(1), recovery_record(1))]), &new),
+        Err(NodeStateError::DrillPrecondition(_))
+    ));
+    snapshot.get_mut(&txn(2)).unwrap().ledger_observed_at = Some(since);
+    assert!(matches!(
+        recover(&snapshot, &new),
+        Err(NodeStateError::CompromiseWindow)
+    ));
+    let disk = NodeKeyRevocationList::load_from_path(&path).unwrap();
+    assert!(disk.is_revoked(&old.key_id(), old.serial()));
+    assert_eq!(disk.revoked_count(), 1);
+    let old_state = old
+        .sign_tree_state(&tree_state(&node, Some(pod(1)), 1), now)
+        .unwrap();
+    assert!(matches!(
+        verify_node_state(&old_state, Some(&node), &pki.roots, &disk, now),
+        Err(NodeStateError::KeyRevoked { .. })
+    ));
+    snapshot.get_mut(&txn(2)).unwrap().ledger_observed_at = None;
+    assert!(matches!(
+        recover(&snapshot, &new),
+        Err(NodeStateError::CompromiseWindow)
+    ));
+    snapshot.insert(txn(2), recovery_record(2));
+    let unbound = pki.enroll_node(&node, None);
+    for signer in [&old, &foreign, &unbound] {
+        assert!(matches!(
+            recover(&snapshot, signer),
+            Err(NodeStateError::IdentityMismatch)
+        ));
+    }
+    let batch = recover(&snapshot, &new).unwrap();
+    assert_eq!(batch, recover(&snapshot, &new).unwrap());
+    assert_eq!(batch.len(), snapshot.len());
+    let mut verifier = NodeStateVerifier::new();
+    for (signed, record) in batch.iter().zip(snapshot.values()) {
+        let got = verifier
+            .verify_and_advance(signed, Some(&node), None, &pki.roots, &disk, now)
+            .unwrap();
+        assert_eq!(got.state.txn, record.txn);
+        assert_eq!(got.state.key_epoch, 5);
+        assert_eq!(got.state.revocation_seq, 75);
+        assert_eq!(got.state.pod_uid, Some(pod(2)));
+        assert_eq!(got.state.sub, record.sub);
+        assert!(got.state.tainted);
+    }
+    assert_eq!(NodeKeyRevocationList::load_from_path(&path).unwrap(), disk);
+    let mut rejected = disk;
+    rejected.revoke(new.key_id(), *new.serial()).unwrap();
+    rejected.save_to_path(&path).unwrap();
+    assert!(matches!(
+        recover(&snapshot, &new),
+        Err(NodeStateError::KeyRevoked { .. })
+    ));
+    assert_eq!(
+        NodeKeyRevocationList::load_from_path(&path).unwrap(),
+        rejected
+    );
+}
+
+#[test]
+fn durable_recovery_times_the_complete_local_rehearsal() {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+    use tatarus_node_state::{NodeStateVerifier, RecoverySnapshot, revoke_and_recover_node};
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-rehearsal");
+    let old = pki.enroll_node(&node, Some(pod(1)));
+    let new = pki.enroll_node(&node, Some(pod(2)));
+    let path = pki._dir.path().join("revocations.json");
+    NodeKeyRevocationList::new().save_to_path(&path).unwrap();
+    let since = NOW.plus(Duration::from_secs(1));
+    let now = NOW.plus(Duration::from_secs(5));
+    let records: BTreeMap<_, _> = (0..128).map(|n| (txn(n), recovery_record(n))).collect();
+    let originals: Vec<_> = (0..128)
+        .map(|n| {
+            old.sign_tree_state(
+                &tree_state(&node, Some(pod(1)), n)
+                    .with_computed_digest()
+                    .unwrap(),
+                NOW,
+            )
+            .unwrap()
+        })
+        .collect();
+    let active = (0..128).map(txn).collect();
+    let snapshot = RecoverySnapshot {
+        key: &old.key_id(),
+        active: &active,
+        records: &records,
+    };
+    let start = Instant::now();
+    let signed =
+        revoke_and_recover_node(old.chain(), since, snapshot, &new, &pki.roots, &path, now)
+            .unwrap();
+    let disk = NodeKeyRevocationList::load_from_path(&path).unwrap();
+    let mut verifier = NodeStateVerifier::new();
+    assert_eq!(signed.len(), records.len());
+    for (old_state, new_state) in originals.iter().zip(&signed) {
+        assert!(matches!(
+            verifier.verify_and_advance(old_state, Some(&node), None, &pki.roots, &disk, now),
+            Err(NodeStateError::KeyRevoked { .. })
+        ));
+        let state = verifier
+            .verify_and_advance(new_state, Some(&node), None, &pki.roots, &disk, now)
+            .unwrap();
+        assert!(state.state.tainted);
+    }
+    assert_eq!(verifier.tracked_trees(), records.len());
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!(
+            "local_recovery trees={} elapsed_us={}",
+            signed.len(),
+            start.elapsed().as_micros()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_writers_cannot_publish_disjoint_revocation_lists() {
+    use std::sync::Barrier;
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-conflict");
+    let path = pki._dir.path().join("revocations.json");
+    NodeKeyRevocationList::new().save_to_path(&path).unwrap();
+    let barrier = Barrier::new(2);
+    let candidate = |n| {
+        let signer = pki.enroll_node(&node, Some(pod(n)));
+        let mut list = NodeKeyRevocationList::load_from_path(&path).unwrap();
+        list.revoke(signer.key_id(), *signer.serial()).unwrap();
+        list
+    };
+    let (one, two) = (candidate(1), candidate(2));
+    let attempt = |list: &NodeKeyRevocationList| {
+        barrier.wait();
+        list.save_to_path(&path)
+    };
+    let results = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| attempt(&one));
+        let second = attempt(&two);
+        (writer.join().unwrap(), second)
+    });
+    let stored = NodeKeyRevocationList::load_from_path(&path).unwrap();
+    match results {
+        (Ok(()), Err(NodeStateError::StateRollback)) => assert_eq!(stored, one),
+        (Err(NodeStateError::StateRollback), Ok(())) => assert_eq!(stored, two),
+        other => panic!("unexpected concurrent write results {other:?}"),
+    }
+}
