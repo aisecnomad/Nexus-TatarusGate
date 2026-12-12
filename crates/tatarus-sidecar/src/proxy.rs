@@ -22,9 +22,31 @@
 //!    pod network or the node.
 //! 6. A connection, with a timeout, and the relay, with an idle limit and a
 //!    lifetime.
+//! 7. For as long as the stream is open, the same question again. A client
+//!    cannot present anything new in the middle of a stream, and the proxy
+//!    does not look inside a tunnel, so the proxy puts the same
+//!    [`EgressRequest`] to the same [`Authority`] every
+//!    [`ProxyLimits::reauthorize_interval`] (60 seconds by default), with the
+//!    same authority timeout. `Allow` lets the stream run on. `Deny`, an
+//!    error or a late answer cuts it at once: the sockets are dropped, nothing
+//!    more moves in either direction and no status is written. Errors deny
+//!    here as they do at step 4. This covers a `CONNECT` tunnel for its whole
+//!    life and a plain request from its head to the end of its response, so
+//!    a response that streams for a long time is covered too.
+//!
+//! The interval starts with each question. If setup takes that long, the
+//! proxy waits for another decision before opening the tunnel or forwarding
+//! the request. During relay only one question is outstanding at a time.
+//! A slow answer that consumes the interval leaves only the minimum pause
+//! before the next question. Bytes relayed before a cut are not recalled.
 //!
 //! Each connection ends in exactly one [`DecisionRecord`] handed to the
-//! [`Recorder`], whatever step it stopped at.
+//! [`Recorder`], whatever step it stopped at. The record counts the questions
+//! of step 7, and a stream that step 7 cut ends in
+//! [`Outcome::ReauthorizationDenied`] or [`Outcome::ReauthorizationUnavailable`].
+//! Each of those questions is also one `tracing` event at `debug` level, with
+//! the host and the decision, on the target `tatarus_sidecar::reauthorization`;
+//! nothing is logged at `info` for them, because the record is the log.
 
 use std::future::Future;
 use std::io;
@@ -40,7 +62,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::authority::{Authority, Decision, EgressRequest, RequestKind};
+use crate::authority::{Authority, AuthorityError, Decision, EgressRequest, RequestKind};
 use crate::head::{Head, HeadError, HeadLimits, Target, read_head};
 use crate::netfilter::{EgressRule, EgressVerdict};
 use crate::recorder::{DecisionRecord, Outcome, Recorder};
@@ -49,6 +71,16 @@ pub use crate::head::{MAX_HEADERS, MAX_HOST_BYTES};
 
 /// The default cap on connections served at once.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+/// The default time between two questions to the authority about a stream
+/// that is still open.
+pub const DEFAULT_REAUTHORIZE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The shortest pause the proxy leaves between two such questions, whatever
+/// [`ProxyLimits::reauthorize_interval`] says, so that a zero built directly
+/// cannot make a stream ask without stopping. The configuration refuses far
+/// more than this.
+const MIN_REAUTHORIZE_PAUSE: Duration = Duration::from_millis(1);
 
 /// The size of the buffer each relay direction reads into.
 const RELAY_BUFFER: usize = 16 * 1024;
@@ -76,6 +108,14 @@ pub struct ProxyLimits {
     pub idle_timeout: Duration,
     /// How long the authority has to answer.
     pub authority_timeout: Duration,
+    /// Time between the starts of consecutive authority checks. The initial
+    /// check precedes connection setup. A check due during setup must finish
+    /// before relay. Each check has its own [`authority_timeout`](Self::authority_timeout).
+    /// A refusal, an error or a late answer cuts the stream. The configuration
+    /// refuses less than [`MIN_REAUTHORIZE_INTERVAL_MS`](crate::MIN_REAUTHORIZE_INTERVAL_MS)
+    /// milliseconds. A shorter value built directly is used as given, down to
+    /// one millisecond, which is for tests.
+    pub reauthorize_interval: Duration,
     /// How long resolving and connecting to the destination may take, all
     /// addresses together.
     pub connect_timeout: Duration,
@@ -92,6 +132,7 @@ impl Default for ProxyLimits {
             connection_lifetime: Duration::from_secs(60 * 60),
             idle_timeout: Duration::from_secs(5 * 60),
             authority_timeout: Duration::from_secs(2),
+            reauthorize_interval: DEFAULT_REAUTHORIZE_INTERVAL,
             connect_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(10),
             head: HeadLimits::default(),
@@ -246,10 +287,14 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
             bytes_up: 0,
             bytes_down: 0,
         };
+        // Counted outside `progress`, which the relay borrows whole, and
+        // outside the cancellable work, so that a lifetime or a shutdown that
+        // drops the relay still leaves the count for the record.
+        let reasked = AtomicU64::new(0);
         let outcome = tokio::select! {
             biased;
             _ = interrupt.changed() => Outcome::Interrupted,
-            outcome = self.handle(&mut stream, &mut progress, permit) => outcome,
+            outcome = self.handle(&mut stream, &mut progress, &reasked, permit) => outcome,
         };
         let _shutdown = stream.shutdown().await;
         self.recorder.record(DecisionRecord {
@@ -258,6 +303,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
             status: progress.responded,
             bytes_up: progress.bytes_up,
             bytes_down: progress.bytes_down,
+            reauthorizations: reasked.load(Ordering::Relaxed),
         });
     }
 
@@ -265,6 +311,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         &self,
         stream: &mut TcpStream,
         progress: &mut Progress,
+        reasked: &AtomicU64,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Outcome {
         let Some(_permit) = permit else {
@@ -277,7 +324,12 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
             }
             return Outcome::Overloaded;
         };
-        match timeout(self.limits.connection_lifetime, self.run(stream, progress)).await {
+        match timeout(
+            self.limits.connection_lifetime,
+            self.run(stream, progress, reasked),
+        )
+        .await
+        {
             Ok(outcome) => outcome,
             Err(_elapsed) => {
                 if progress.responded.is_none() && !progress.relaying_response {
@@ -295,9 +347,14 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
     }
 
     /// The decision path. Writes the response to the agent itself and
-    /// returns what to record; `progress` keeps what was reached so a
-    /// cancellation still records it.
-    async fn run(&self, stream: &mut TcpStream, progress: &mut Progress) -> Outcome {
+    /// returns what to record; `progress` and `reasked` keep what was reached
+    /// so a cancellation still records it.
+    async fn run(
+        &self,
+        stream: &mut TcpStream,
+        progress: &mut Progress,
+        reasked: &AtomicU64,
+    ) -> Outcome {
         let (head, head_rest) = match read_head(stream, &self.limits.head).await {
             Ok(read) => read,
             Err(error) => return self.refuse_malformed(stream, progress, error).await,
@@ -332,27 +389,17 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
 
         // 4. The authority. An error or a late answer is an outage, not a
         // refusal, and connects nothing either way.
-        let asked = timeout(
-            self.limits.authority_timeout,
-            self.authority.authorize(&request),
-        )
-        .await;
-        match asked {
-            Ok(Ok(Decision::Allow)) => {}
-            Ok(Ok(Decision::Deny { reason })) => {
+        let mut asked_at = Instant::now();
+        match self.ask(&request, asked_at).await {
+            Ok(Decision::Allow) => {}
+            Ok(Decision::Deny { reason }) => {
                 progress.responded = respond(stream, 403).await;
                 return Outcome::DeniedByAuthority { reason };
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 progress.responded = respond(stream, 503).await;
                 return Outcome::AuthorityUnavailable {
                     detail: error.to_string(),
-                };
-            }
-            Err(_elapsed) => {
-                progress.responded = respond(stream, 503).await;
-                return Outcome::AuthorityUnavailable {
-                    detail: "the authority did not answer in time".to_owned(),
                 };
             }
         }
@@ -370,23 +417,123 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
             }
         };
 
-        match &head.target {
-            Target::Connect { .. } => {
-                if write_response(stream, 200).await.is_err() {
-                    return Outcome::Allowed;
-                }
-                progress.responded = Some(200);
-                if !head_rest.is_empty() {
-                    if upstream.write_all(&head_rest).await.is_err() {
+        // The first answer, resolution and connection all use time from
+        // the first interval. Finish an overdue check before sending a 200
+        // or forwarding any part of the agent's request.
+        let interval = self.limits.reauthorize_interval.max(MIN_REAUTHORIZE_PAUSE);
+        if asked_at.elapsed() >= interval {
+            asked_at = Instant::now();
+            if let Some(cut) = self.recheck(&request, reasked, asked_at).await {
+                drop(upstream);
+                let status = if matches!(cut, Outcome::ReauthorizationDenied { .. }) {
+                    403
+                } else {
+                    503
+                };
+                progress.responded = respond(stream, status).await;
+                return cut;
+            }
+        }
+
+        // 7. The stream is open. Whatever it is doing, a blocked read or a
+        // blocked write included, the question asked again at the interval
+        // wins as soon as it ends the stream, and dropping the exchange
+        // stops it at its next await.
+        let exchange = async {
+            match &head.target {
+                Target::Connect { .. } => {
+                    if write_response(stream, 200).await.is_err() {
                         return Outcome::Allowed;
                     }
-                    progress.bytes_up = progress.bytes_up.saturating_add(len_u64(head_rest.len()));
+                    progress.responded = Some(200);
+                    if !head_rest.is_empty() {
+                        if upstream.write_all(&head_rest).await.is_err() {
+                            return Outcome::Allowed;
+                        }
+                        progress.bytes_up =
+                            progress.bytes_up.saturating_add(len_u64(head_rest.len()));
+                    }
+                    self.relay(stream, &mut upstream, progress).await
                 }
-                self.relay(stream, &mut upstream, progress).await
+                Target::Absolute { .. } => {
+                    self.forward_plain(stream, &mut upstream, &head, head_rest, progress)
+                        .await
+                }
             }
-            Target::Absolute { .. } => {
-                self.forward_plain(stream, &mut upstream, &head, head_rest, progress)
-                    .await
+        };
+        tokio::select! {
+            biased;
+            cut = self.reauthorize(&request, reasked, asked_at, interval) => cut,
+            outcome = exchange => outcome,
+        }
+    }
+
+    /// A ready future can win the timeout poll after its deadline. Check
+    /// completion time as well, both at admission and on an open stream.
+    async fn ask(
+        &self,
+        request: &EgressRequest,
+        started: Instant,
+    ) -> Result<Decision, AuthorityError> {
+        let deadline = started
+            .checked_add(self.limits.authority_timeout)
+            .ok_or(AuthorityError::Timeout)?;
+        let answer = timeout_at(deadline, self.authority.authorize(request))
+            .await
+            .map_err(|_| AuthorityError::Timeout)?;
+        if Instant::now() >= deadline {
+            return Err(AuthorityError::Timeout);
+        }
+        answer
+    }
+
+    /// Count only completed questions, including a refusal or outage.
+    async fn recheck(
+        &self,
+        request: &EgressRequest,
+        reasked: &AtomicU64,
+        asked_at: Instant,
+    ) -> Option<Outcome> {
+        let answer = self.ask(request, asked_at).await;
+        let count = reasked.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let (decision, cut) = match answer {
+            Ok(Decision::Allow) => ("allow", None),
+            Ok(Decision::Deny { reason }) => {
+                ("deny", Some(Outcome::ReauthorizationDenied { reason }))
+            }
+            Err(error) => (
+                "unavailable",
+                Some(Outcome::ReauthorizationUnavailable {
+                    detail: error.to_string(),
+                }),
+            ),
+        };
+        tracing::debug!(
+            target: "tatarus_sidecar::reauthorization",
+            host = request.host.as_str(),
+            port = request.port,
+            decision,
+            reauthorizations = count,
+            "open stream put to the authority again"
+        );
+        cut
+    }
+
+    /// Charge the time spent waiting for an answer to the interval. Start
+    /// each interval at the actual question, so a delay never causes a burst.
+    async fn reauthorize(
+        &self,
+        request: &EgressRequest,
+        reasked: &AtomicU64,
+        mut asked_at: Instant,
+        interval: Duration,
+    ) -> Outcome {
+        loop {
+            let remaining = interval.saturating_sub(asked_at.elapsed());
+            sleep(remaining.max(MIN_REAUTHORIZE_PAUSE)).await;
+            asked_at = Instant::now();
+            if let Some(cut) = self.recheck(request, reasked, asked_at).await {
+                return cut;
             }
         }
     }

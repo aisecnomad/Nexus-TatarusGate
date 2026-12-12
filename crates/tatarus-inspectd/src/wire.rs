@@ -143,3 +143,64 @@ pub struct ErrorWire {
     /// The reason, from a fixed vocabulary.
     pub error: &'static str,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A valid audit request document.
+    fn request() -> serde_json::Value {
+        let pin = ModelPin::new(
+            "a-model",
+            tatarus_crypto::sha256(b"weights"),
+            tatarus_crypto::sha256(b"prompt"),
+            "a-family",
+        )
+        .unwrap();
+        serde_json::json!({
+            "schema": "tatarus/audit-request/v1",
+            "pin": pin,
+            "mode": "hold",
+            "deadline_ms": 1000,
+            "view": {
+                "goal_turns": [{"turn": 1, "text": "refund it", "captured_by": "gateway"}],
+                "approved_purpose": null,
+                "tool": "billing.issue-refund.v2",
+                "arg_zones": {"invoice_id": 2},
+                "read_sources": [{"source": "mail:inbox", "zone": 3}],
+                "goal_assurance": "boundary",
+            },
+        })
+    }
+
+    fn parses(document: &serde_json::Value) -> bool {
+        let bytes = serde_json::to_vec(document).unwrap();
+        tatarus_canon::parse_as::<AuditRequest>(&bytes, &tatarus_canon::Limits::DEFAULT).is_ok()
+    }
+
+    #[test]
+    fn an_unknown_member_of_the_request_or_the_view_is_refused() {
+        assert!(parses(&request()));
+        let mut document = request();
+        document["extra"] = serde_json::json!(1);
+        assert!(!parses(&document));
+        let mut document = request();
+        document["view"]["extra"] = serde_json::json!(1);
+        assert!(!parses(&document));
+    }
+
+    /// A tripwire for the how-to, which says these two nested members are not
+    /// strict. `GoalTurn` and `ReadSourceSummary` belong to `tatarus-inspection`
+    /// and do not set `deny_unknown_fields`, so a member they do not know is
+    /// dropped, not refused. When that crate refuses it, this test fails: make
+    /// it assert the refusal and take the sentence out of the how-to.
+    #[test]
+    fn an_unknown_member_of_a_goal_turn_or_a_read_source_is_ignored_for_now() {
+        let mut document = request();
+        document["view"]["goal_turns"][0]["extra"] = serde_json::json!(1);
+        assert!(parses(&document));
+        let mut document = request();
+        document["view"]["read_sources"][0]["extra"] = serde_json::json!(1);
+        assert!(parses(&document));
+    }
+}

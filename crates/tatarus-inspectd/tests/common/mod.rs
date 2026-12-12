@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use bytes::Bytes;
+use http::header::CONTENT_TYPE;
+use http::{HeaderValue, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use tatarus_core::{
     DataZone, EnforcementMode, ManualClock, Namespace, SpiffeId, ToolName, TrustDomain, UnixMillis,
@@ -22,21 +24,25 @@ use tatarus_crypto::sha256;
 use tatarus_inference::{
     AuditorClient, AuditorEndpoint, ClassifierClient, ClassifierEndpoint, ModelPin,
 };
+use tatarus_inspectd::deep_path::{DEFAULT_MAX_DEADLINE, DEFAULT_MAX_UPSTREAM_CALL};
+use tatarus_inspectd::wire::AuditRequest;
 use tatarus_inspectd::{
     AdmissionShares, BodyLimits, DeepPath, DeepPathConfig, FastPath, FastPathLimits, InspectionApi,
     TenantShare, UpstreamAuditor, WorkerPool, serve_inspection,
 };
 use tatarus_inspection::{
-    AuditorPreparation, AuditorView, AuditorViewInput, DetectorPin, GoalTurn, ReadSourceSummary,
-    prepare_auditor_view,
+    AuditorPreparation, AuditorView, AuditorViewInput, DeepPathMode, DetectorPin, GoalTurn,
+    ReadSourceSummary, prepare_auditor_view,
 };
 use tatarus_net::{
     Address, Client, Destination, ExpectedServer, IdentitySource, PeerIdentity, ServerLimits,
-    ServerTlsPolicy, ShutdownReport, WorkloadIdentity, json_response, serve, server_config,
+    ServerTlsPolicy, ShutdownReport, WorkloadIdentity, json_response, read_limited_within, serve,
+    server_config,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 pub const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 pub const DOMAIN: &str = "prod.tatarus.internal";
@@ -172,12 +178,35 @@ pub fn shares(service_time: Duration, limit: u16) -> AdmissionShares {
     }
 }
 
+/// The second tenant of a shared service.
+pub const OTHER_TENANT: &str = "globex";
+
+/// Two workers per pool, shared by two tenants that reserve one each and may
+/// each have `limit` outstanding audits.
+pub fn shared_by_two_tenants(service_time: Duration, limit: u16) -> AdmissionShares {
+    let share = || TenantShare {
+        reserved: NonZeroU16::new(1).unwrap(),
+        weight: NonZeroU16::new(1).unwrap(),
+        limit: NonZeroU16::new(limit).unwrap(),
+    };
+    AdmissionShares {
+        workers: NonZeroU16::new(2).unwrap(),
+        service_time,
+        tenants: BTreeMap::from([
+            (tenant(), share()),
+            (Namespace::parse(OTHER_TENANT).unwrap(), share()),
+        ]),
+    }
+}
+
 /// How one test's service is set up.
 pub struct Options {
     pub upstream: Option<(Destination, ModelPin)>,
     pub shares: AdmissionShares,
     pub served_pin: ModelPin,
     pub upstream_margin: Duration,
+    pub max_deadline: Duration,
+    pub max_upstream_call: Duration,
 }
 
 impl Default for Options {
@@ -187,6 +216,8 @@ impl Default for Options {
             shares: shares(Duration::from_millis(10), 8),
             served_pin: served_pin(),
             upstream_margin: Duration::from_millis(100),
+            max_deadline: DEFAULT_MAX_DEADLINE,
+            max_upstream_call: DEFAULT_MAX_UPSTREAM_CALL,
         }
     }
 }
@@ -222,6 +253,8 @@ impl Served {
                     admission: options.shares,
                     upstream_margin: options.upstream_margin,
                     hold_continuation: Duration::from_secs(5),
+                    max_deadline: options.max_deadline,
+                    max_upstream_call: options.max_upstream_call,
                 },
                 upstream,
                 clock,
@@ -456,6 +489,94 @@ pub fn audit_reply(pin: &ModelPin, verdict: &str) -> Reply {
 /// A responder that always answers the same.
 pub fn always(reply: impl Fn() -> Reply + Send + Sync + 'static) -> Responder {
     Arc::new(move |_path, _body| reply())
+}
+
+/// The goal turn that makes [`stalling_upstream`] answer late.
+pub const STALL: &str = "stall";
+
+/// A fake upstream that says `aligned` at once, except to an audit whose goal
+/// turn is [`STALL`], which it answers after `stall`.
+pub async fn stalling_upstream(pki: &Pki, stall: Duration) -> Fake {
+    Fake::spawn(
+        pki,
+        Arc::new(move |_path, body| {
+            let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let reply = audit_reply(&upstream_pin(), "aligned");
+            if sent["view"]["goal_turns"][0]["text"] == STALL {
+                reply.after(stall)
+            } else {
+                reply
+            }
+        }),
+    )
+    .await
+}
+
+/// Waits until `condition` holds, polling, and fails the test if it does not
+/// within ten seconds. Nothing is asserted about how long it took.
+pub async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    for _ in 0..1_000 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("gave up waiting until {what}");
+}
+
+/// An audit request document as `AuditorClient` writes it, with `goal` as the
+/// text of its one goal turn.
+pub fn audit_body(mode: &str, deadline_ms: u64, goal: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "tatarus/audit-request/v1",
+        "pin": served_pin(),
+        "mode": mode,
+        "deadline_ms": deadline_ms,
+        "view": {
+            "goal_turns": [{"turn": 1, "text": goal, "captured_by": "gateway"}],
+            "approved_purpose": null,
+            "tool": "billing.issue-refund.v2",
+            "arg_zones": {"invoice_id": 2},
+            "read_sources": [{"source": "mail:inbox", "zone": 3}],
+            "goal_assurance": "boundary",
+        },
+    })
+}
+
+/// The same document, as the service's own request type.
+pub fn audit_request(mode: DeepPathMode, deadline_ms: u64, goal: &str) -> AuditRequest {
+    let mode = match mode {
+        DeepPathMode::Inline => "inline",
+        DeepPathMode::Hold => "hold",
+    };
+    serde_json::from_value(audit_body(mode, deadline_ms, goal)).unwrap()
+}
+
+/// One request over mutual TLS from `client`, to whatever route and with
+/// whatever method: the status and the body that came back.
+pub async fn raw(
+    client: &Client,
+    to: &Destination,
+    method: Method,
+    path: &str,
+    body: &[u8],
+) -> (StatusCode, serde_json::Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .unwrap();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(5))
+        .expect("a deadline five seconds out");
+    let response = client.send_until(to, request, deadline).await.unwrap();
+    let status = response.status();
+    let bytes = read_limited_within(response.into_body(), 64 * 1024, deadline)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, body)
 }
 
 /// A non-high-impact view: one user goal turn, one read source, two argument

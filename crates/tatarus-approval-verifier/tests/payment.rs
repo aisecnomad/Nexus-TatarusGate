@@ -27,8 +27,8 @@ use tatarus_approval_verifier::page::{
 };
 use tatarus_approval_verifier::wire::{AssertionSubmission, Decision, PaymentIntake, PaymentWire};
 use tatarus_approval_verifier::{
-    AssertionOutcome, DeskError, DeskLimits, EnrolmentState, IntakeError, LocalDesk, OutcomeKind,
-    SPC_INSTRUMENT_ICON_PATH, StateWire, TicketDesk, TicketIntake,
+    AssertionOutcome, DeskError, DeskLimits, EnrolmentState, IntakeError, IntakeReceipt, LocalDesk,
+    Notice, OutcomeKind, SPC_INSTRUMENT_ICON_PATH, StateWire, TicketDesk, TicketIntake,
 };
 use tatarus_core::{ManualClock, RuleId, TicketId};
 use tatarus_crypto::{Secret, b64_encode, b64url_encode, sha256};
@@ -547,4 +547,91 @@ fn payment_intake_is_refused_when_the_route_does_not_fit() {
         Err(IntakeError::Refused(_))
     ));
     assert_eq!(desk.held(), 0);
+}
+
+/// A payment route for the instrument, listing the first credential of each
+/// of `people`.
+fn route_of(world: &TestWorld, people: &[&str]) -> PaymentIntake {
+    PaymentIntake {
+        instrument: INSTRUMENT.to_owned(),
+        credential_ids: people
+            .iter()
+            .map(|person| world.credential_of(person))
+            .collect(),
+    }
+}
+
+fn two_approvers(world: &TestWorld, ticket_id: &str) -> TicketIntake {
+    world.intake(
+        ticket_id,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            2,
+        )],
+        true,
+    )
+}
+
+/// Asserts that intake refused the ticket for want of enough approvers.
+fn assert_no_recipient(outcome: Result<(IntakeReceipt, Vec<Notice>), IntakeError>) {
+    match outcome {
+        Err(IntakeError::NoRecipient(_)) => {}
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok((receipt, _)) => panic!("taken in, and told {:?}", receipt.recipients),
+    }
+}
+
+#[tokio::test]
+async fn a_payment_route_that_cannot_reach_its_quorum_is_refused_at_intake() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock);
+
+    // The rule needs two approvers. Four people are eligible and enrolled,
+    // and the route names Alice's credential alone: Bob's assertion could
+    // only fail as an unknown credential, and sixteen such failures void the
+    // ticket, so the quorum is out of reach before any notice goes out.
+    assert_no_recipient(desk.intake_payment(
+        two_approvers(&world, TICKET_ID),
+        route_of(&world, &["person:alice"]),
+    ));
+    // Two credentials of one person are still one approver.
+    let mut both = route_of(&world, &["person:alice"]);
+    both.credential_ids.push(b64url_encode(&[0x03; 16]));
+    assert_no_recipient(desk.intake_payment(two_approvers(&world, TICKET_ID), both));
+    // A route credential of someone who is not eligible for the rule does
+    // not count: Carol is in another group.
+    assert_no_recipient(desk.intake_payment(
+        two_approvers(&world, TICKET_ID),
+        route_of(&world, &["person:alice", "person:carol"]),
+    ));
+    // The same holds for one approver: a route that only Carol is on.
+    assert_no_recipient(desk.intake_payment(
+        intake(&world, TICKET_ID, true),
+        route_of(&world, &["person:carol"]),
+    ));
+    assert_eq!(desk.held(), 0);
+
+    // With two eligible approvers on the route the ticket is taken in, and
+    // only they are told. A plain ticket for the same rule tells everyone
+    // who is eligible and enrolled.
+    let (receipt, notices) = desk
+        .intake_payment(
+            two_approvers(&world, TICKET_ID),
+            route_of(&world, &["person:alice", "person:bob", "person:carol"]),
+        )
+        .unwrap();
+    assert_eq!(receipt.recipients, vec!["person:alice", "person:bob"]);
+    assert_eq!(notices.len(), 2);
+    let other = "apr-43434343-4343-4343-8343-434343434343";
+    let (plain, _) = desk.intake(two_approvers(&world, other)).unwrap();
+    assert!(plain.recipients.len() > 2, "{:?}", plain.recipients);
+    assert!(plain.recipients.contains(&"person:alice".to_owned()));
+    assert!(plain.recipients.contains(&"person:bob".to_owned()));
+    // The page lists the route's credentials that belong to the people the
+    // ticket went to, which leaves out Carol's.
+    let page = desk.page(&ticket()).await.unwrap();
+    assert_eq!(page.payment.unwrap().credential_ids.len(), 2);
 }

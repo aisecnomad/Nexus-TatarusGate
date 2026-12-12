@@ -4,6 +4,11 @@
 //! concerned. The proxy therefore hands one [`DecisionRecord`] per accepted
 //! connection to a [`Recorder`], whatever the outcome: an allowed tunnel, a
 //! refusal, an outage, a request that could not even be parsed.
+//!
+//! A stream that stays open is put to the authority again at an interval. The
+//! record says how many times that happened, and a stream the authority cut
+//! ends in [`Outcome::ReauthorizationDenied`] or
+//! [`Outcome::ReauthorizationUnavailable`].
 
 use std::sync::Mutex;
 
@@ -50,6 +55,20 @@ pub enum Outcome {
     Overloaded,
     /// The connection hit its lifetime or idle limit while relaying.
     TimedOut,
+    /// The stream was open and allowed, and a later question to the authority
+    /// was refused. The proxy cut both sockets at once and relayed nothing
+    /// more in either direction.
+    ReauthorizationDenied {
+        /// The authority's reason, bounded like [`Outcome::DeniedByAuthority`].
+        reason: String,
+    },
+    /// The stream was open and allowed, and a later question to the authority
+    /// got no decision. The proxy cut both sockets at once, as it refuses a
+    /// new connection when the authority cannot be consulted.
+    ReauthorizationUnavailable {
+        /// What failed, in the same words as [`Outcome::AuthorityUnavailable`].
+        detail: String,
+    },
     /// The proxy closed this connection after the shutdown grace period.
     Interrupted,
 }
@@ -70,6 +89,13 @@ pub struct DecisionRecord {
     pub bytes_up: u64,
     /// Bytes relayed from the destination to the agent.
     pub bytes_down: u64,
+    /// How many times the authority was asked again about this stream while
+    /// it was open, after the question that let it through. A question counts
+    /// once it has an answer or has failed, and the one that cut the stream
+    /// is included. A question still open when the connection ended is not
+    /// counted. A record written before this field existed reads as zero.
+    #[serde(default)]
+    pub reauthorizations: u64,
 }
 
 /// Where decisions go.
@@ -103,6 +129,7 @@ impl Recorder for TracingRecorder {
             status = record.status,
             bytes_up = record.bytes_up,
             bytes_down = record.bytes_down,
+            reauthorizations = record.reauthorizations,
             "egress decision"
         );
     }
@@ -153,6 +180,7 @@ mod tests {
             status: Some(503),
             bytes_up: 0,
             bytes_down: 0,
+            reauthorizations: 0,
         });
         recorder.record(DecisionRecord {
             request: None,
@@ -160,6 +188,7 @@ mod tests {
             status: Some(403),
             bytes_up: 0,
             bytes_down: 0,
+            reauthorizations: 0,
         });
         let records = recorder.records();
         assert_eq!(records.len(), 2);
@@ -177,10 +206,52 @@ mod tests {
             status: Some(403),
             bytes_up: 0,
             bytes_down: 0,
+            reauthorizations: 0,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(json["outcome"], "denied_by_authority");
         assert_eq!(json["reason"], "budget");
         assert_eq!(json["status"], 403);
+        assert_eq!(json["reauthorizations"], 0);
+    }
+
+    #[test]
+    fn a_cut_by_reauthorization_serialises_flat_with_its_count() {
+        let denied = DecisionRecord {
+            request: None,
+            outcome: Outcome::ReauthorizationDenied {
+                reason: "workload killed".to_owned(),
+            },
+            status: Some(200),
+            bytes_up: 4,
+            bytes_down: 4,
+            reauthorizations: 3,
+        };
+        let json = serde_json::to_value(&denied).unwrap();
+        assert_eq!(json["outcome"], "reauthorization_denied");
+        assert_eq!(json["reason"], "workload killed");
+        assert_eq!(json["reauthorizations"], 3);
+        let back: DecisionRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back, denied);
+
+        let unavailable = DecisionRecord {
+            outcome: Outcome::ReauthorizationUnavailable {
+                detail: "the authority did not answer in time".to_owned(),
+            },
+            ..denied
+        };
+        let json = serde_json::to_value(&unavailable).unwrap();
+        assert_eq!(json["outcome"], "reauthorization_unavailable");
+        assert_eq!(json["detail"], "the authority did not answer in time");
+        assert_eq!(json["reauthorizations"], 3);
+    }
+
+    #[test]
+    fn a_record_from_before_the_count_existed_reads_as_zero() {
+        let old =
+            r#"{"request":null,"outcome":"allowed","status":200,"bytes_up":1,"bytes_down":2}"#;
+        let record: DecisionRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(record.outcome, Outcome::Allowed);
+        assert_eq!(record.reauthorizations, 0);
     }
 }

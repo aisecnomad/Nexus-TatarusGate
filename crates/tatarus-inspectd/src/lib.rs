@@ -11,7 +11,8 @@
 //! Both routes are reached over mutual TLS through `tatarus-net`. The caller is
 //! whoever the handshake proved, checked against a per-route allowlist of
 //! SPIFFE IDs; nothing in a header or a body names the caller, and headers
-//! that claim an identity are dropped on arrival.
+//! that claim an identity are dropped on arrival. A caller on neither list is
+//! refused with `403` whatever method and path it asks for.
 //!
 //! # Fail closed, bounded, deterministic where possible
 //!
@@ -27,11 +28,16 @@
 //! |---|---|
 //! | Caller not on the route's allowlist | `403` |
 //! | Pin in the request is not the served pin | `409` |
-//! | Body not the schema, repeated window index, zero or over-long deadline | `400` |
+//! | Body not the schema, not read in time, repeated window index, zero or over-long deadline | `400` |
 //! | Body, window count or window length over the bound | `413` |
 //! | Admission shed, lane full, or the queue refused | `503` |
-//! | No answer before the deadline | `504` |
+//! | No answer before the deadline, or the upstream call ran into its ceiling | `504` |
 //! | Upstream auditor gave no usable answer | `502` |
+//!
+//! A request's deadline is bounded, and so is one exchange with the upstream,
+//! whatever deadline the caller asks for: the queue never preempts, so these
+//! bounds are what keep one tenant's slow audits from holding every worker.
+//! See [`deep_path`].
 //!
 //! The fast path is deterministic: the same window under the same pin always
 //! gets the same verdict. The deep path is model-backed when an upstream
@@ -52,6 +58,11 @@
 //! Never a window's text, the view's values or a model's answer body. The
 //! types that carry those implement no `Debug`.
 //!
+//! A refusal is something a caller inside the trust domain can cause at will,
+//! so refusals are counted by route and code and a kind is written in full at
+//! most once per interval, with the count of the ones that were not. The
+//! counts that wait are written every interval and when the service stops.
+//!
 //! [`DetectorPin`]: tatarus_inspection::DetectorPin
 //! [`ModelPin`]: tatarus_inference::ModelPin
 
@@ -59,6 +70,7 @@ pub mod config;
 pub mod deep_path;
 pub mod fast_path;
 pub mod log;
+mod refusals;
 pub mod server;
 pub mod wire;
 

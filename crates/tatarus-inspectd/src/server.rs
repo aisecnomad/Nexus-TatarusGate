@@ -2,19 +2,29 @@
 //!
 //! Who may do what is decided by SPIFFE ID, which the handshake proved:
 //! classify callers may post to `/v1/classify`, audit callers to `/v1/audit`,
-//! each under the tenant the configuration maps them to. Nobody else gets
-//! past `403`, and the refusal comes before a byte of the body is read.
+//! each under the tenant the configuration maps them to. A caller on neither
+//! list gets `403` for every method and every path, before the route is looked
+//! at and before a byte of the body is read, so it learns nothing about which
+//! routes exist. A caller on one list only gets `403` on the other route. A
+//! listed caller that asks for a route that does not exist gets `404`.
 //! Headers that claim an identity or a forwarding chain are dropped on
 //! arrival: nothing in a request names the caller.
 //!
-//! Bodies are read to a bound and parsed strictly (no duplicate members, no
-//! unknown members, bounded depth and node count). A body outside the bound
-//! is `413`; one outside the schema is `400`. Every answer is JSON with a
-//! fixed `content-type`, `cache-control: no-store` and `nosniff`.
+//! Bodies are read to a bound, within a time bound, and parsed strictly (no
+//! duplicate members, no unknown members in the request types of this crate,
+//! bounded depth and node count). A body outside the size bound is `413`; one
+//! that does not arrive in time, or fails, or is outside the schema is `400`.
+//! Every answer is JSON with a fixed `content-type`, `cache-control: no-store`
+//! and `nosniff`.
+//!
+//! Refusals are logged at a limited rate: see the `refusals` module. The first
+//! of a kind is written at once and the rest are counted.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -25,16 +35,21 @@ use serde::de::DeserializeOwned;
 use tatarus_core::{Namespace, SpiffeId};
 use tatarus_inference::{AUDIT_PATH, CLASSIFY_PATH};
 use tatarus_net::{
-    BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, json_response, read_limited,
-    serve, strip_untrusted_headers,
+    BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, json_response,
+    read_limited_within, serve, strip_untrusted_headers,
 };
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 
 use crate::deep_path::DeepPath;
 use crate::fast_path::FastPath;
+use crate::refusals::{REFUSAL_LOG_INTERVAL, Refusals, Refused};
 use crate::wire::{AuditEnvelope, AuditRequest, ClassifyEnvelope, ClassifyRequest, ErrorWire};
 
-/// How large a request body may be, per route.
+/// How long, by default, a request body may take to arrive once its head has.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How large a request body may be, per route, and how long it may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyLimits {
     /// The largest encoded classification request. The default 1 MiB cap
@@ -43,6 +58,12 @@ pub struct BodyLimits {
     /// The largest audit request: goal turns, zones and sources, never
     /// values.
     pub max_audit_body_bytes: usize,
+    /// How long a body may take to arrive once the request head has. A caller
+    /// that is allowed on a route and then sends its body slowly is answered
+    /// `400` when this passes, and does not hold the handler until the
+    /// listener's own request timeout. Zero refuses every body that is not
+    /// already complete.
+    pub read_timeout: Duration,
 }
 
 impl Default for BodyLimits {
@@ -50,6 +71,43 @@ impl Default for BodyLimits {
         Self {
             max_classify_body_bytes: 1024 * 1024,
             max_audit_body_bytes: 256 * 1024,
+            read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+        }
+    }
+}
+
+/// The code of a refusal that the caller is not on the route's list.
+const CALLER_NOT_ALLOWED: &str = "caller_not_allowed";
+/// What the log calls a request for no route this service has.
+const OTHER_ROUTE: &str = "other";
+
+/// A request body that was not taken: the status and the fixed code.
+type BodyRefusal = (StatusCode, &'static str);
+
+/// The route a request is for, by method and exact path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Classify,
+    Audit,
+    Other,
+}
+
+impl Route {
+    fn of(method: &Method, path: &str) -> Self {
+        match (method, path) {
+            (&Method::POST, CLASSIFY_PATH) => Self::Classify,
+            (&Method::POST, AUDIT_PATH) => Self::Audit,
+            _ => Self::Other,
+        }
+    }
+
+    /// The route as the log names it. A fixed string, never what the peer
+    /// wrote in its request line.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Classify => CLASSIFY_PATH,
+            Self::Audit => AUDIT_PATH,
+            Self::Other => OTHER_ROUTE,
         }
     }
 }
@@ -72,6 +130,7 @@ pub struct InspectionApi {
     classify_callers: BTreeSet<SpiffeId>,
     audit_callers: BTreeMap<SpiffeId, Namespace>,
     limits: BodyLimits,
+    refusals: Refusals,
 }
 
 impl fmt::Debug for InspectionApi {
@@ -101,6 +160,7 @@ impl InspectionApi {
             classify_callers,
             audit_callers,
             limits,
+            refusals: Refusals::new(),
         }
     }
 
@@ -124,11 +184,43 @@ impl InspectionApi {
         let (mut parts, body) = request.into_parts();
         strip_untrusted_headers(&mut parts.headers, &[]);
         let caller = peer.spiffe_id();
-        match (parts.method, parts.uri.path()) {
-            (Method::POST, CLASSIFY_PATH) => self.classify(caller, body).await,
-            (Method::POST, AUDIT_PATH) => self.audit(caller, body).await,
-            _ => error(StatusCode::NOT_FOUND, "no_such_route"),
+        let route = Route::of(&parts.method, parts.uri.path());
+        // A caller on neither list is refused whatever it asks for, so that it
+        // cannot tell the routes that exist from the ones that do not.
+        if !self.classify_callers.contains(caller) && !self.audit_callers.contains_key(caller) {
+            return self.refuse(
+                caller,
+                None,
+                route.label(),
+                StatusCode::FORBIDDEN,
+                CALLER_NOT_ALLOWED,
+            );
         }
+        match route {
+            Route::Classify => self.classify(caller, body).await,
+            Route::Audit => self.audit(caller, body).await,
+            Route::Other => error(StatusCode::NOT_FOUND, "no_such_route"),
+        }
+    }
+
+    /// Counts a refusal, writes it to the log if its kind is due a line, and
+    /// answers it.
+    fn refuse(
+        &self,
+        caller: &SpiffeId,
+        tenant: Option<&str>,
+        route: &'static str,
+        status: StatusCode,
+        code: &'static str,
+    ) -> Response<Full<Bytes>> {
+        self.refusals.note(&Refused {
+            caller,
+            tenant,
+            route,
+            status: status.as_u16(),
+            code,
+        });
+        error(status, code)
     }
 
     async fn classify<B>(&self, caller: &SpiffeId, body: B) -> Response<Full<Bytes>>
@@ -136,8 +228,13 @@ impl InspectionApi {
         B: Body<Data = Bytes>,
     {
         if !self.classify_callers.contains(caller) {
-            tracing::info!(caller = %caller, route = CLASSIFY_PATH, "caller not allowed");
-            return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+            return self.refuse(
+                caller,
+                None,
+                CLASSIFY_PATH,
+                StatusCode::FORBIDDEN,
+                CALLER_NOT_ALLOWED,
+            );
         }
         let max_nodes = self
             .fast_path
@@ -149,13 +246,13 @@ impl InspectionApi {
             body,
             self.limits.max_classify_body_bytes,
             max_nodes,
+            self.limits.read_timeout,
         )
         .await
         {
             Ok(request) => request,
-            Err(response) => {
-                tracing::info!(caller = %caller, route = CLASSIFY_PATH, status = response.status().as_u16(), "request body refused");
-                return response;
+            Err((status, code)) => {
+                return self.refuse(caller, None, CLASSIFY_PATH, status, code);
             }
         };
         match self.fast_path.classify(caller, &request) {
@@ -166,16 +263,13 @@ impl InspectionApi {
                     verdicts,
                 },
             ),
-            Err(refusal) => {
-                tracing::info!(
-                    caller = %caller,
-                    route = CLASSIFY_PATH,
-                    status = refusal.status().as_u16(),
-                    code = refusal.code(),
-                    "classification refused"
-                );
-                error(refusal.status(), refusal.code())
-            }
+            Err(refusal) => self.refuse(
+                caller,
+                None,
+                CLASSIFY_PATH,
+                refusal.status(),
+                refusal.code(),
+            ),
         }
     }
 
@@ -184,20 +278,26 @@ impl InspectionApi {
         B: Body<Data = Bytes>,
     {
         let Some(tenant) = self.audit_callers.get(caller) else {
-            tracing::info!(caller = %caller, route = AUDIT_PATH, "caller not allowed");
-            return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+            return self.refuse(
+                caller,
+                None,
+                AUDIT_PATH,
+                StatusCode::FORBIDDEN,
+                CALLER_NOT_ALLOWED,
+            );
         };
+        let tenant_name = Some(tenant.as_str());
         let request: AuditRequest = match read_json(
             body,
             self.limits.max_audit_body_bytes,
             MAX_AUDIT_NODES,
+            self.limits.read_timeout,
         )
         .await
         {
             Ok(request) => request,
-            Err(response) => {
-                tracing::info!(caller = %caller, route = AUDIT_PATH, status = response.status().as_u16(), "request body refused");
-                return response;
+            Err((status, code)) => {
+                return self.refuse(caller, tenant_name, AUDIT_PATH, status, code);
             }
         };
         match self.deep_path.audit(tenant, request).await {
@@ -208,22 +308,21 @@ impl InspectionApi {
                     audit: &audit,
                 },
             ),
-            Err(refusal) => {
-                tracing::info!(
-                    caller = %caller,
-                    tenant = tenant.as_str(),
-                    route = AUDIT_PATH,
-                    status = refusal.status().as_u16(),
-                    code = refusal.code(),
-                    "audit refused"
-                );
-                error(refusal.status(), refusal.code())
-            }
+            Err(refusal) => self.refuse(
+                caller,
+                tenant_name,
+                AUDIT_PATH,
+                refusal.status(),
+                refusal.code(),
+            ),
         }
     }
 }
 
 /// Serves `api` on `listener` behind `tls` until `shutdown` completes.
+///
+/// Refusals that were counted and not logged one by one are written every
+/// ten seconds and when the service stops.
 pub async fn serve_inspection<S>(
     listener: TcpListener,
     tls: ServerTls,
@@ -234,29 +333,56 @@ pub async fn serve_inspection<S>(
 where
     S: Future<Output = ()>,
 {
-    let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
+    let handler = {
         let api = Arc::clone(&api);
-        async move { api.handle(request, &peer).await }
+        move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
+            let api = Arc::clone(&api);
+            async move { api.handle(request, &peer).await }
+        }
     };
-    serve(listener, tls, limits, handler, shutdown).await
+    let report = tokio::select! {
+        report = serve(listener, tls, limits, handler, shutdown) => report,
+        never = write_refusal_counts(&api.refusals) => match never {},
+    };
+    api.refusals.flush();
+    report
 }
 
-/// Reads a JSON body within `max_bytes` and parses it strictly.
+/// Writes the refusal counts that no line has carried, every interval, for as
+/// long as it is polled.
+async fn write_refusal_counts(refusals: &Refusals) -> Infallible {
+    let mut every = tokio::time::interval(REFUSAL_LOG_INTERVAL);
+    loop {
+        every.tick().await;
+        refusals.flush();
+    }
+}
+
+/// Reads a JSON body within `max_bytes` and `read_timeout`, and parses it
+/// strictly.
+///
+/// The listener's own request timeout would end a body that trickles in, but
+/// only after a minute by default, with an empty `503`. This ends it sooner,
+/// with the fixed refusal the clients read as an outage. A timeout too long to
+/// add to the clock leaves no time, which refuses the body.
 async fn read_json<B, T>(
     body: B,
     max_bytes: usize,
     max_nodes: usize,
-) -> Result<T, Response<Full<Bytes>>>
+    read_timeout: Duration,
+) -> Result<T, BodyRefusal>
 where
     B: Body<Data = Bytes>,
     T: DeserializeOwned,
 {
-    let bytes = read_limited(body, max_bytes)
+    let now = Instant::now();
+    let deadline = now.checked_add(read_timeout).unwrap_or(now);
+    let bytes = read_limited_within(body, max_bytes, deadline)
         .await
         .map_err(|err| match err {
-            BodyError::TooLarge { .. } => error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+            BodyError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
             BodyError::Read(_) | BodyError::DeadlineExceeded => {
-                error(StatusCode::BAD_REQUEST, "body_unreadable")
+                (StatusCode::BAD_REQUEST, "body_unreadable")
             }
         })?;
     let limits = tatarus_canon::Limits {
@@ -265,7 +391,7 @@ where
         max_nodes,
     };
     tatarus_canon::parse_as::<T>(&bytes, &limits)
-        .map_err(|_| error(StatusCode::BAD_REQUEST, "malformed"))
+        .map_err(|_| (StatusCode::BAD_REQUEST, "malformed"))
 }
 
 /// A JSON answer, or `500` if the value cannot be written, which no value
@@ -285,7 +411,104 @@ fn error(status: StatusCode, code: &'static str) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use hyper::body::Frame;
+
     use super::*;
+
+    /// A body that sends the start of a document and then nothing, ever.
+    struct Stalled {
+        sent: bool,
+    }
+
+    impl Body for Stalled {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            if self.sent {
+                return Poll::Pending;
+            }
+            self.sent = true;
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"{\"schema\":")))))
+        }
+    }
+
+    async fn read(body: &'static [u8], max_bytes: usize) -> Result<serde_json::Value, BodyRefusal> {
+        read_json(
+            Full::new(Bytes::from_static(body)),
+            max_bytes,
+            64,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_body_that_stops_arriving_is_refused_at_the_read_timeout() {
+        // The outer limit is far past the read timeout and far under the
+        // listener's own request timeout: a read that waits for the listener
+        // would not end inside it.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_json::<_, serde_json::Value>(
+                Stalled { sent: false },
+                1024,
+                64,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("the read ends at its own deadline");
+        assert_eq!(
+            outcome.unwrap_err(),
+            (StatusCode::BAD_REQUEST, "body_unreadable")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_taken_is_refused_with_the_code_that_says_why() {
+        assert_eq!(
+            read(br#"{"a":1}"#, 1024).await.unwrap(),
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(
+            read(&[b'x'; 2048], 1024).await.unwrap_err(),
+            (StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
+        );
+        assert_eq!(
+            read(b"not json", 1024).await.unwrap_err(),
+            (StatusCode::BAD_REQUEST, "malformed")
+        );
+        // A repeated member is not a document.
+        assert_eq!(
+            read(br#"{"a":1,"a":2}"#, 1024).await.unwrap_err(),
+            (StatusCode::BAD_REQUEST, "malformed")
+        );
+    }
+
+    #[test]
+    fn a_route_is_a_post_to_its_exact_path() {
+        assert_eq!(Route::of(&Method::POST, CLASSIFY_PATH), Route::Classify);
+        assert_eq!(Route::of(&Method::POST, AUDIT_PATH), Route::Audit);
+        for (method, path) in [
+            (Method::GET, AUDIT_PATH),
+            (Method::PUT, CLASSIFY_PATH),
+            (Method::POST, "/v1/audit/"),
+            (Method::POST, "/v1/Audit"),
+            (Method::POST, ""),
+        ] {
+            assert_eq!(Route::of(&method, path), Route::Other, "{method} {path}");
+        }
+        // What the log says about a route is fixed text, not the request line.
+        assert_eq!(Route::Other.label(), "other");
+        assert_eq!(Route::Audit.label(), AUDIT_PATH);
+    }
 
     #[test]
     fn an_error_answer_is_json_with_the_code_alone() {

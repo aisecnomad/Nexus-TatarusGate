@@ -23,6 +23,12 @@
 //! Unknown fields are refused, so a misspelt limit cannot silently leave the
 //! default in force. Domains must be lowercase DNS names, because the proxy
 //! lowercases what the agent sends and compares exactly.
+//!
+//! A limit that is left out keeps its default, and a limit of zero is
+//! refused. `limits.reauthorize_interval_ms` is how often the Engine is asked
+//! again about a stream that is still open. It defaults to 60000 and must be
+//! at least [`MIN_REAUTHORIZE_INTERVAL_MS`], so a typing slip cannot make
+//! every open stream ask the Engine many times a second.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,6 +43,11 @@ use crate::ruleset::RulesetSpec;
 
 /// The largest configuration file read.
 pub const MAX_SPEC_BYTES: usize = 1 << 20;
+
+/// The least `limits.reauthorize_interval_ms` the configuration accepts, in
+/// milliseconds. A shorter interval would put every open stream to the Engine
+/// many times a second.
+pub const MIN_REAUTHORIZE_INTERVAL_MS: u64 = 1_000;
 
 /// Why a configuration file was refused.
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +89,14 @@ pub enum SpecError {
         /// The limit's name.
         field: &'static str,
     },
+    /// A limit is below the least value the proxy accepts for it.
+    #[error("limits.{field} must be at least {minimum}")]
+    BelowMinimum {
+        /// The limit's name.
+        field: &'static str,
+        /// The least accepted value, in the unit the name ends with.
+        minimum: u64,
+    },
     /// A path is empty.
     #[error("{field} must not be empty")]
     EmptyPath {
@@ -107,6 +126,8 @@ struct LimitsEntry {
     idle_timeout_secs: Option<u64>,
     #[serde(default)]
     authority_timeout_ms: Option<u64>,
+    #[serde(default)]
+    reauthorize_interval_ms: Option<u64>,
     #[serde(default)]
     connect_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -295,6 +316,15 @@ fn limits_from(entry: &LimitsEntry) -> Result<ProxyLimits, SpecError> {
     if let Some(value) = positive(entry.authority_timeout_ms, "authority_timeout_ms")? {
         limits.authority_timeout = Duration::from_millis(value);
     }
+    if let Some(value) = positive(entry.reauthorize_interval_ms, "reauthorize_interval_ms")? {
+        if value < MIN_REAUTHORIZE_INTERVAL_MS {
+            return Err(SpecError::BelowMinimum {
+                field: "reauthorize_interval_ms",
+                minimum: MIN_REAUTHORIZE_INTERVAL_MS,
+            });
+        }
+        limits.reauthorize_interval = Duration::from_millis(value);
+    }
     if let Some(value) = positive(entry.connect_timeout_ms, "connect_timeout_ms")? {
         limits.connect_timeout = Duration::from_millis(value);
     }
@@ -318,6 +348,7 @@ fn limits_from(entry: &LimitsEntry) -> Result<ProxyLimits, SpecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::DEFAULT_REAUTHORIZE_INTERVAL;
 
     const MINIMAL: &str = r#"{
         "engine_socket": "/run/tatarus/engine.sock",
@@ -381,6 +412,101 @@ mod tests {
         assert!(matches!(
             SidecarSpec::parse(&vec![b' '; MAX_SPEC_BYTES + 1]),
             Err(SpecError::TooLarge)
+        ));
+    }
+
+    fn with_limits(limits: &str) -> String {
+        MINIMAL.replace("\"rules\"", &format!("\"limits\": {{{limits}}}, \"rules\""))
+    }
+
+    #[test]
+    fn the_reauthorization_interval_defaults_to_sixty_seconds() {
+        let spec = SidecarSpec::parse(MINIMAL.as_bytes()).unwrap();
+        assert_eq!(spec.limits().reauthorize_interval, Duration::from_secs(60));
+        assert_eq!(
+            spec.limits().reauthorize_interval,
+            DEFAULT_REAUTHORIZE_INTERVAL
+        );
+        // An empty `limits` object and an unrelated limit leave it alone.
+        for text in [with_limits(""), with_limits("\"max_connections\": 3")] {
+            let spec = SidecarSpec::parse(text.as_bytes()).unwrap();
+            assert_eq!(spec.limits().reauthorize_interval, Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn a_valid_reauthorization_interval_applies() {
+        let spec = SidecarSpec::parse(with_limits("\"reauthorize_interval_ms\": 15000").as_bytes())
+            .unwrap();
+        assert_eq!(
+            spec.limits().reauthorize_interval,
+            Duration::from_millis(15_000)
+        );
+        // The lower bound itself is accepted.
+        let text = with_limits(&format!(
+            "\"reauthorize_interval_ms\": {MIN_REAUTHORIZE_INTERVAL_MS}"
+        ));
+        let spec = SidecarSpec::parse(text.as_bytes()).unwrap();
+        assert_eq!(spec.limits().reauthorize_interval, Duration::from_secs(1));
+        // Nothing else moved.
+        let defaults = ProxyLimits::default();
+        assert_eq!(spec.limits().max_connections, defaults.max_connections);
+        assert_eq!(spec.limits().authority_timeout, defaults.authority_timeout);
+    }
+
+    #[test]
+    fn a_reauthorization_interval_below_the_bound_is_refused() {
+        let below = MIN_REAUTHORIZE_INTERVAL_MS - 1;
+        let text = with_limits(&format!("\"reauthorize_interval_ms\": {below}"));
+        match SidecarSpec::parse(text.as_bytes()) {
+            Err(SpecError::BelowMinimum { field, minimum }) => {
+                assert_eq!(field, "reauthorize_interval_ms");
+                assert_eq!(minimum, 1_000);
+            }
+            other => panic!("expected BelowMinimum, got {other:?}"),
+        }
+        let error = SidecarSpec::parse(text.as_bytes()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "limits.reauthorize_interval_ms must be at least 1000"
+        );
+        // Zero is refused as every other zero limit is.
+        assert!(matches!(
+            SidecarSpec::parse(with_limits("\"reauthorize_interval_ms\": 0").as_bytes()),
+            Err(SpecError::ZeroLimit {
+                field: "reauthorize_interval_ms"
+            })
+        ));
+        // So is a value that is not a non-negative whole number.
+        for bad in ["-1", "1.5", "\"60000\"", "true", "[60000]"] {
+            let text = with_limits(&format!("\"reauthorize_interval_ms\": {bad}"));
+            assert!(
+                matches!(SidecarSpec::parse(text.as_bytes()), Err(SpecError::Json(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_limit_is_still_refused() {
+        // The seconds spelling, a plural and a near miss are not members.
+        for name in [
+            "reauthorize_interval_secs",
+            "reauthorize_intervals_ms",
+            "reauthorise_interval_ms",
+            "reauthorize_interval",
+        ] {
+            let text = with_limits(&format!("\"{name}\": 60000"));
+            assert!(
+                matches!(SidecarSpec::parse(text.as_bytes()), Err(SpecError::Json(_))),
+                "{name}"
+            );
+        }
+        // The member beside a good one does not make the document pass.
+        let text = with_limits("\"reauthorize_interval_ms\": 60000, \"nope_ms\": 1");
+        assert!(matches!(
+            SidecarSpec::parse(text.as_bytes()),
+            Err(SpecError::Json(_))
         ));
     }
 

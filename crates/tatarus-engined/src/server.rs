@@ -250,18 +250,21 @@ impl Engined {
 }
 
 /// Rereads the document every `every`, logging a change between readable and
-/// not, and never each failure: a document that is being replaced is a
-/// moment of unreadability, not an event per second.
+/// not and a change from one failure to another, and never each repeat of a
+/// failure: a document that is being replaced is a moment of unreadability,
+/// not an event per second.
 async fn refresh_on_timer(state: Arc<FileEgressState>, every: Duration) {
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut failing = false;
+    // What was last written for a failure, so that a different failure is
+    // written too: an older document put back after a read error is not the
+    // same event as the read error.
+    let mut last_failure: Option<String> = None;
     loop {
         ticker.tick().await;
         match state.reload() {
             Ok(summary) => {
-                if failing {
-                    failing = false;
+                if last_failure.take().is_some() {
                     tracing::info!(
                         trees = summary.trees,
                         freshness = freshness_label(summary.freshness),
@@ -270,12 +273,13 @@ async fn refresh_on_timer(state: Arc<FileEgressState>, every: Duration) {
                 }
             }
             Err(error) => {
-                if !failing {
-                    failing = true;
+                let failure = error.to_string();
+                if last_failure.as_deref() != Some(failure.as_str()) {
                     tracing::warn!(
                         %error,
                         "state document could not be reloaded; the last verified document is kept and ages on the ladder"
                     );
+                    last_failure = Some(failure);
                 }
             }
         }

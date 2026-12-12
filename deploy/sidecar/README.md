@@ -144,12 +144,35 @@ unspecified or documentation space is refused with `403` unless the rule
 carries `"internal": true`, so a name whose records the destination's owner
 controls cannot aim the sidecar at the Pod network or the node. Connections
 are capped (`limits.max_connections`, default 256) with `503` for the next one,
-and each has a lifetime and an idle limit. Every connection ends in one record
-through the recorder, including an `interrupted` outcome when the shutdown
-grace period expires. The binary writes one JSON line to stdout with the
-parsed destination and request kind when available, the outcome, proxy
-status and byte counts. It omits request headers, bodies, paths and free-form
-reasons. Restrict access to these logs and monitor stderr for write failures.
+and each has a lifetime and an idle limit.
+
+**Open streams.** The proxy repeats the original Engine request every minute
+for both tunnels and plain HTTP streams (`limits.reauthorize_interval_ms`,
+default 60000, minimum 1000). Each interval starts when the proxy asks.
+The initial decision, DNS lookup and connection setup all consume time from
+the first interval. If a check is due when setup finishes, the proxy waits
+for it before sending a tunnel's `200` or forwarding any request bytes.
+At this point a refusal returns `403` and an outage returns `503`.
+
+During relay a denial closes both sockets without adding an HTTP status.
+The record ends in `reauthorization_denied`. An error or an answer at or
+after the deadline closes the stream with `reauthorization_unavailable`.
+Each check has its own `limits.authority_timeout_ms` (default 2000). Checks
+on one stream run serially. If a reply takes the entire interval, the proxy
+waits one millisecond before asking again. It skips missed checks.
+
+The record's `reauthorizations` field counts completed checks after the
+initial decision, including a check that cut the stream. It excludes a
+check still pending when the connection ended. The proxy relays without
+parsing between checks. The ruleset governs the agent's own sockets.
+
+Every connection ends in one record through the recorder, including an
+`interrupted` outcome when the shutdown grace period expires. The binary writes
+one JSON line to stdout with the parsed destination and request kind when
+available, the outcome, proxy status, byte counts and the number of questions
+put to the Engine after the first. It omits request headers, bodies, paths and
+free-form reasons, and that includes the reason and detail of the two new
+outcomes. Restrict access to these logs and monitor stderr for write failures.
 They are operational logs, with no durability guarantee.
 
 **Ruleset generation.** `tatarus-sidecar ruleset --config sidecar.json`

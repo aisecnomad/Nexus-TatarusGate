@@ -41,6 +41,28 @@
 //! hold mode the continuation the client keeps the exchange open for as well,
 //! bounded by the pending ticket's lifetime.
 //!
+//! # What bounds a worker
+//!
+//! The queue never preempts: a worker that has taken an assignment keeps its
+//! slot until it hands the answer back, and a tenant's reserved share is only
+//! as good as how soon a slot comes free. Two ceilings, both configured, keep
+//! that time short whatever a caller asks for:
+//!
+//! - [`DeepPathConfig::max_deadline`] refuses a request whose `deadline_ms`
+//!   is longer, as `bad_deadline`, before it is admitted. Without it a caller
+//!   could ask for the whole lifetime of a pending ticket and make every
+//!   worker wait that long on a stalled upstream.
+//! - [`DeepPathConfig::max_upstream_call`] caps one exchange with the
+//!   upstream, whatever deadline the request carried and however long its
+//!   ticket lives. It is the bound on the time a worker is held.
+//!
+//! # What is retained, and until when
+//!
+//! The parsed request waits in a map until a worker takes it. The handler
+//! that put it there removes it when it ends, however it ends, including when
+//! the framework drops the handler while the job is still queued, so a request
+//! nobody is waiting for is never kept for a worker that may never come.
+//!
 //! Logs carry the tenant, the mode, the reason and durations. Never the view
 //! or the upstream's body.
 
@@ -84,6 +106,14 @@ pub const DEFAULT_UPSTREAM_MARGIN: Duration = Duration::from_millis(100);
 /// How long, by default, a hold-mode audit may keep running after the
 /// caller's hold deadline: the client's own default continuation.
 pub const DEFAULT_HOLD_CONTINUATION: Duration = tatarus_inference::DEFAULT_HOLD_CONTINUATION;
+
+/// The default ceiling on the `deadline_ms` a request may carry. The client's
+/// own defaults are 1 and 2 seconds.
+pub const DEFAULT_MAX_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The default ceiling on one exchange with the upstream auditor, whatever the
+/// request's deadline.
+pub const DEFAULT_MAX_UPSTREAM_CALL: Duration = Duration::from_secs(10);
 
 /// The short reason of the `unsure` answered when no upstream is configured.
 pub const NO_UPSTREAM_REASON: &str = "no auditor model is configured";
@@ -140,6 +170,15 @@ pub struct DeepPathConfig {
     pub upstream_margin: Duration,
     /// How long a hold-mode audit may run past the caller's hold deadline.
     pub hold_continuation: Duration,
+    /// The longest `deadline_ms` a request may carry. A longer one is refused
+    /// as `bad_deadline` before it is admitted, and so is one longer than a
+    /// pending ticket lives, whatever this says. Zero refuses every request.
+    pub max_deadline: Duration,
+    /// The longest one exchange with the upstream may run, whatever deadline
+    /// the request carried and however long its ticket lives. This is what
+    /// bounds the time a worker is held. Zero ends every exchange before it
+    /// starts.
+    pub max_upstream_call: Duration,
 }
 
 /// The upstream auditor model: where it is, who must answer, which model.
@@ -204,8 +243,9 @@ pub enum AuditRefusal {
     /// The pin in the request is not the one this service serves.
     #[error("the request names a model pin this service does not serve")]
     PinMismatch,
-    /// The deadline is zero or longer than a pending ticket lives.
-    #[error("the deadline is zero or longer than a pending ticket lives")]
+    /// The deadline is zero, longer than the service allows, or longer than a
+    /// pending ticket lives.
+    #[error("the deadline is zero or longer than this service allows")]
     BadDeadline,
     /// The queue shed the request: the tenant's lane is full or the answer
     /// would miss the deadline.
@@ -281,6 +321,8 @@ pub struct DeepPath {
     upstream: Option<UpstreamAuditor>,
     upstream_margin: Duration,
     hold_continuation: Duration,
+    max_deadline: Duration,
+    max_upstream_call: Duration,
     workers: NonZeroU16,
     queue: Mutex<AuditQueue>,
     pending: Mutex<BTreeMap<TicketId, Pending>>,
@@ -341,6 +383,8 @@ impl DeepPath {
             upstream,
             upstream_margin: config.upstream_margin,
             hold_continuation: config.hold_continuation,
+            max_deadline: config.max_deadline.min(DEFAULT_PENDING_TICKET_TTL),
+            max_upstream_call: config.max_upstream_call,
             workers: config.admission.workers,
             queue: Mutex::new(queue),
             pending: Mutex::new(BTreeMap::new()),
@@ -359,6 +403,15 @@ impl DeepPath {
     #[must_use]
     pub const fn has_upstream(&self) -> bool {
         self.upstream.is_some()
+    }
+
+    /// How many admitted requests are held in memory for a worker. A request
+    /// leaves when a worker takes it and when the handler that admitted it
+    /// ends, however it ends, so no request waits here for a handler that is
+    /// gone.
+    #[must_use]
+    pub fn waiting_requests(&self) -> usize {
+        lock(&self.pending).len()
     }
 
     /// Starts the workers of the high-impact and the other pool, as many per
@@ -408,8 +461,11 @@ impl DeepPath {
         if !self.pin.is_echoed_by(&request.pin) {
             return Err(AuditRefusal::PinMismatch);
         }
+        // The caller chooses the deadline and the deadline decides how long a
+        // worker may be held and how long the job may queue, so it is bounded
+        // here, before anything is retained for it.
         let deadline = Duration::from_millis(request.deadline_ms);
-        if deadline.is_zero() || deadline > DEFAULT_PENDING_TICKET_TTL {
+        if deadline.is_zero() || deadline > self.max_deadline {
             return Err(AuditRefusal::BadDeadline);
         }
         let mode = request.mode;
@@ -541,7 +597,8 @@ impl DeepPath {
         lock(&self.queue).finish(self.clock.as_ref(), job, &text)
     }
 
-    /// Asks the upstream within what is left of the budget, less the margin.
+    /// Asks the upstream within what is left of the budget, less the margin,
+    /// and never for longer than `max_upstream_call`.
     async fn ask_upstream(
         &self,
         upstream: &UpstreamAuditor,
@@ -551,7 +608,8 @@ impl DeepPath {
         let budget = pending
             .hard_deadline
             .saturating_duration_since(now)
-            .saturating_sub(self.upstream_margin);
+            .saturating_sub(self.upstream_margin)
+            .min(self.max_upstream_call);
         if budget.is_zero() {
             return Err(AuditRefusal::Timeout);
         }
@@ -822,6 +880,8 @@ mod tests {
             },
             upstream_margin: DEFAULT_UPSTREAM_MARGIN,
             hold_continuation: DEFAULT_HOLD_CONTINUATION,
+            max_deadline: DEFAULT_MAX_DEADLINE,
+            max_upstream_call: DEFAULT_MAX_UPSTREAM_CALL,
         };
         let path = DeepPath::new(config, None, clock.clone()).unwrap();
         let request = AuditRequest {

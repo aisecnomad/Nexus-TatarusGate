@@ -53,6 +53,13 @@ impl EnrolmentApi {
         &self.desk
     }
 
+    /// Whether `caller` is on the enrolment allowlist. [`crate::DeskApi`]
+    /// asks it, so that an identity listed to enrol is never also served as
+    /// an intake or ceremony caller (`APR-017`).
+    pub(crate) fn allows(&self, caller: &SpiffeId) -> bool {
+        self.callers.contains(caller)
+    }
+
     /// Answers one request from `peer`.
     pub async fn handle<B>(&self, request: Request<B>, peer: &PeerIdentity) -> Response<Full<Bytes>>
     where

@@ -9,17 +9,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Fake, Options, Pki, Reply, Served, always, audit_reply, detector_pin, other_detector_pin,
-    proposer_pin, served_pin, shares, upstream_pin, view,
+    Fake, OTHER_TENANT, Options, Pki, Reply, STALL, Served, always, audit_body, audit_reply,
+    audit_request, detector_pin, eventually, other_detector_pin, proposer_pin, raw, served_pin,
+    shared_by_two_tenants, shares, stalling_upstream, tenant, upstream_pin, view,
 };
-use http::StatusCode;
-use tatarus_core::{DataZone, Sha256Digest};
+use http::{Method, StatusCode};
+use serde_json::json;
+use tatarus_core::{DataZone, Namespace, Sha256Digest};
 use tatarus_inference::{AuditReason, ClassifierFailure, RemoteScreen};
-use tatarus_inspectd::{DeepPath, DeepPathConfig, DeepPathError, NO_POLICY_BUNDLE};
+use tatarus_inspectd::deep_path::{DEFAULT_MAX_DEADLINE, DEFAULT_MAX_UPSTREAM_CALL};
+use tatarus_inspectd::{AuditRefusal, DeepPath, DeepPathConfig, DeepPathError, NO_POLICY_BUNDLE};
 use tatarus_inspection::{
     AuditVerdict, ContentClassifierVerdict, DeepPathMode, FastPathInput, InspectionAction,
     apply_audit_verdict,
 };
+use tokio::time::Instant;
 
 fn input<'a>(tenant: &'a str, content: &'a str) -> FastPathInput<'a> {
     FastPathInput {
@@ -175,6 +179,8 @@ async fn an_upstream_of_the_proposer_family_is_refused_at_configuration() {
         admission: shares(Duration::from_millis(10), 8),
         upstream_margin: Duration::from_millis(100),
         hold_continuation: Duration::from_secs(5),
+        max_deadline: DEFAULT_MAX_DEADLINE,
+        max_upstream_call: DEFAULT_MAX_UPSTREAM_CALL,
     };
     let upstream = |pin| {
         Some(tatarus_inspectd::UpstreamAuditor {
@@ -416,4 +422,220 @@ async fn a_model_pin_the_service_does_not_serve_is_an_outage_at_the_client() {
 #[test]
 fn the_service_holds_no_policy_bundle() {
     assert_eq!(NO_POLICY_BUNDLE, Sha256Digest::from_bytes([0; 32]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_on_no_allowlist_gets_403_whatever_it_asks_for() {
+    let pki = Pki::new();
+    let served = Served::spawn(&pki, Options::default()).await;
+    let to = served.destination();
+    let stranger = pki.client(&pki.stranger);
+    let gateway = pki.client(&pki.gateway);
+
+    // A route with the wrong method, spellings that are not exactly a route,
+    // a route that does not exist and the root.
+    let asks = [
+        (Method::GET, "/v1/classify"),
+        (Method::GET, "/v1/audit"),
+        (Method::PUT, "/v1/audit"),
+        (Method::DELETE, "/v1/classify"),
+        (Method::POST, "/v1/audit/"),
+        (Method::POST, "/v1/classify/extra"),
+        (Method::POST, "/v1/unknown"),
+        (Method::GET, "/"),
+    ];
+    for (method, path) in &asks {
+        let (status, body) = raw(&stranger, &to, method.clone(), path, b"{}").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(
+            body,
+            json!({"error": "caller_not_allowed"}),
+            "{method} {path}"
+        );
+    }
+
+    // A caller that is on a list is told what is wrong with its request.
+    for (method, path) in &asks {
+        let (status, body) = raw(&gateway, &to, method.clone(), path, b"{}").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(body, json!({"error": "no_such_route"}), "{method} {path}");
+    }
+    let (status, body) = raw(&gateway, &to, Method::POST, "/v1/classify", b"{}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": "malformed"}));
+
+    // The refused callers reached nothing: no window was screened.
+    assert_eq!(served.api.fast_path().windows_screened(), 0);
+    served.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_over_the_ceiling_is_refused_before_anything_is_admitted() {
+    let pki = Pki::new();
+    let fake = Fake::spawn(&pki, always(|| audit_reply(&upstream_pin(), "aligned"))).await;
+    let served = Served::spawn(
+        &pki,
+        Options {
+            upstream: Some((fake.destination(), upstream_pin())),
+            max_deadline: Duration::from_secs(2),
+            ..Options::default()
+        },
+    )
+    .await;
+    let to = served.destination();
+    let gateway = pki.client(&pki.gateway);
+    let audit = |mode: &'static str, deadline_ms: u64| {
+        let body = serde_json::to_vec(&audit_body(mode, deadline_ms, "refund")).unwrap();
+        let (gateway, to) = (gateway.clone(), to.clone());
+        async move { raw(&gateway, &to, Method::POST, "/v1/audit", &body).await }
+    };
+
+    // The longest a pending ticket lives, one millisecond past the ceiling,
+    // and nothing at all: refused in every mode, with the same fixed code.
+    for mode in ["hold", "inline"] {
+        for deadline_ms in [900_000, 2_001, 0] {
+            let (status, body) = audit(mode, deadline_ms).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{mode} {deadline_ms}");
+            assert_eq!(
+                body,
+                json!({"error": "bad_deadline"}),
+                "{mode} {deadline_ms}"
+            );
+        }
+    }
+    // The ceiling itself is served.
+    for mode in ["hold", "inline"] {
+        let (status, body) = audit(mode, 2_000).await;
+        assert_eq!(status, StatusCode::OK, "{mode}");
+        assert_eq!(body["audit"]["verdict"], "aligned", "{mode}");
+    }
+    assert_eq!(fake.requests(), 2, "only the two admitted audits asked");
+    assert_eq!(served.api.deep_path().waiting_requests(), 0);
+    served.stop().await;
+    fake.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_upstream_cannot_hold_both_workers_past_the_call_ceiling() {
+    let pki = Pki::new();
+    // The upstream is slow for one tenant's audits and not for the other's.
+    let fake = stalling_upstream(&pki, Duration::from_secs(3)).await;
+    let served = Served::spawn(
+        &pki,
+        Options {
+            upstream: Some((fake.destination(), upstream_pin())),
+            shares: shared_by_two_tenants(Duration::from_millis(250), 4),
+            max_deadline: Duration::from_secs(2),
+            max_upstream_call: Duration::from_millis(300),
+            ..Options::default()
+        },
+    )
+    .await;
+    let deep = served.api.deep_path().clone();
+    let acme = tenant();
+    let globex = Namespace::parse(OTHER_TENANT).unwrap();
+
+    // One tenant's two hold audits take both workers of the high-impact pool
+    // and sit in the upstream exchange.
+    let stalled: Vec<_> = (0..2)
+        .map(|_| {
+            let (deep, acme) = (deep.clone(), acme.clone());
+            tokio::spawn(async move {
+                deep.audit(&acme, audit_request(DeepPathMode::Hold, 2_000, STALL))
+                    .await
+                    .map(|audit| audit.verdict)
+            })
+        })
+        .collect();
+    eventually("both workers are in the upstream exchange", || {
+        fake.requests() == 2
+    })
+    .await;
+
+    // The other tenant's audit, which its reservation is for, is served well
+    // inside its own hold deadline: the stalled exchanges end at the ceiling.
+    let started = Instant::now();
+    let served_at_last = deep
+        .audit(&globex, audit_request(DeepPathMode::Hold, 2_000, "refund"))
+        .await
+        .map(|audit| audit.verdict);
+    let waited = started.elapsed();
+    assert_eq!(served_at_last, Ok(AuditVerdict::Aligned));
+    assert!(
+        waited < Duration::from_secs(2),
+        "the second tenant waited {waited:?} for a worker"
+    );
+    for task in stalled {
+        assert_eq!(task.await.unwrap(), Err(AuditRefusal::Timeout));
+    }
+    served.stop().await;
+    fake.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handler_dropped_while_its_job_waits_leaves_nothing_behind() {
+    let pki = Pki::new();
+    let fake = stalling_upstream(&pki, Duration::from_secs(2)).await;
+    let served = Served::spawn(
+        &pki,
+        Options {
+            upstream: Some((fake.destination(), upstream_pin())),
+            ..Options::default()
+        },
+    )
+    .await;
+    let deep = served.api.deep_path().clone();
+    let acme = tenant();
+
+    // Both high-impact workers are held by audits the upstream is slow to
+    // answer, so the next job can only wait.
+    let busy: Vec<_> = (0..2)
+        .map(|_| {
+            let (deep, acme) = (deep.clone(), acme.clone());
+            tokio::spawn(async move {
+                deep.audit(&acme, audit_request(DeepPathMode::Hold, 2_000, STALL))
+                    .await
+                    .map(|audit| audit.verdict)
+            })
+        })
+        .collect();
+    eventually("both workers are in the upstream exchange", || {
+        fake.requests() == 2
+    })
+    .await;
+
+    // The next audit is admitted and parks on its reply. Its handler is then
+    // dropped, as the listener does when the caller cuts the connection or its
+    // own timer fires first.
+    let mut abandoned =
+        Box::pin(deep.audit(&acme, audit_request(DeepPathMode::Hold, 2_000, "abandoned")));
+    tokio::select! {
+        biased;
+        _ = &mut abandoned => panic!("an audit was answered with both workers busy"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(deep.waiting_requests(), 1, "the job waits for a worker");
+    drop(abandoned);
+    assert_eq!(
+        deep.waiting_requests(),
+        0,
+        "the dropped handler took it away"
+    );
+
+    // The workers stay busy past the lifetime of the abandoned job's ticket,
+    // so the queue forgets the job without any worker having seen it.
+    pki.clock.advance(Duration::from_secs(600));
+    for task in busy {
+        let _answered_or_not = task.await.unwrap();
+    }
+    assert_eq!(deep.waiting_requests(), 0);
+
+    // The service goes on serving.
+    let again = deep
+        .audit(&acme, audit_request(DeepPathMode::Hold, 2_000, "refund"))
+        .await
+        .map(|audit| audit.verdict);
+    assert_eq!(again, Ok(AuditVerdict::Aligned));
+    served.stop().await;
+    fake.stop().await;
 }
