@@ -28,7 +28,7 @@ one actor for both actions. It cannot establish two independent approvals.
    [its migration and grant instructions](../../crates/tatarus-memory/README.md).
    The store gives no case identifier, receipt or reviewer step. This
    repository defines no receipt-archive hold interface, signed hold order or
-   reviewer enrolment. `tatarus-legal-hold` does not update the audit
+   enrolment of hold reviewers. `tatarus-legal-hold` does not update the audit
    archive, memory store or backups, and its receipts are unsigned and carry
    no tenant. Where the deployment's archive requires a signed order or
    reviewer approval, follow that deployment's own procedure and record that
@@ -87,8 +87,8 @@ cargo test --locked -p tatarus-legal-hold --test legal_hold
 ## Not yet automated
 
 This repository has no shared case coordinator, durable case identifier,
-receipt-archive hold interface, signed hold order, reviewer enrolment or
-two-person rule on lifting. `tatarus-legal-hold` does not append its receipts
+receipt-archive hold interface, signed hold order, enrolment of hold
+reviewers or two-person rule on lifting. `tatarus-legal-hold` does not append its receipts
 to the audit ledger (`OBS-111`). Where the deployment cannot enforce a hold,
 keep the relevant retention, backup purge and erasure workers paused. Record
 this as a manual containment action.

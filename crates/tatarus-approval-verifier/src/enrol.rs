@@ -35,7 +35,7 @@
 //! replaced credentials, and sign the next Registry file (`APR-018`,
 //! `KEY-085`). Until they do, the new key approves nothing. The Verifier holds
 //! no private key of the authenticator at any point: the attestation carries
-//! the public key and nothing else (`KEY-084`).
+//! only the public part of the key (`KEY-084`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

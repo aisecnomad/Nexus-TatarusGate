@@ -12,8 +12,8 @@ after a phishing-resistant sign-in at the identity provider (`APR-017`). The
 Verifier runs the WebAuthn registration ceremony and checks the result, but
 it never writes the Registry: the record it produces is signed into the next
 Registry file by two administrators, out of band (`APR-018`, `KEY-085`). The
-Verifier keeps the public key alone; the private key never leaves the
-authenticator (`KEY-084`).
+Verifier keeps no private key, only the public key and the record around it;
+the private key never leaves the authenticator (`KEY-084`).
 
 Four parties take part:
 

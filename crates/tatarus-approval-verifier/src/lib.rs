@@ -68,8 +68,7 @@
 //! re-enrolment replaces (`KEY-086`), and its SHA-256. The Verifier never
 //! writes the Registry: two administrators sign the record into the next
 //! Registry file out of band (`APR-018`, `KEY-085`), and until they do the
-//! new key approves nothing. The Verifier holds the public key only
-//! (`KEY-084`).
+//! new key approves nothing. The Verifier holds no private key (`KEY-084`).
 //!
 //! # Payments
 //!
@@ -82,9 +81,10 @@
 //! and signed into the client data (`APR-069`, `APR-077`, `THR-088`); the
 //! desk verifies the assertion with the library's payment verifier, which
 //! demands client data of type `payment.get` carrying exactly the ticket's
-//! payment fields, and records `spc_used`. If the browser cannot offer
-//! confirmation, the page stops. A plain assertion sent to the desk for a
-//! payment ticket still receives `403 payment_confirmation_required`.
+//! payment fields, and reports `spc_used` from the ticket's mode, not from
+//! anything the page sends. If the browser cannot offer confirmation, the
+//! page stops. A plain assertion sent to the desk for a payment ticket still
+//! receives `403 payment_confirmation_required`.
 //! The intake caller selects a payment route per ticket and must supply
 //! previously provisioned payment credentials. The ordinary enrolment page
 //! does not request the WebAuthn payment extension.

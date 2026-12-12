@@ -4,8 +4,8 @@
 |---|---|
 | Trigger | PostgreSQL in a cluster is lost beyond its replicas, or a region is lost in a Release 1a deployment (`RMP-074`, `RMP-155`) |
 | Owner | Platform on-call, with the incident commander for a region |
-| Target | The cluster serves ordinary calls when the restore completes, and high-impact calls and new delegations only once every revocation recorded after the backup has been applied (`REV-148`) |
-| What stops while it runs | Governed traffic stops while the primary is gone (`DEP-172`). After the restore: high-impact calls and new delegations, until the revocation replay completes |
+| Target | The cluster serves ordinary calls when the restore completes, and new delegations only once every revocation recorded after the backup has been applied (`REV-148`), and high-impact calls only after that and once the running totals have been rebuilt from receipts (`DEP-081`) |
+| What stops while it runs | Governed traffic stops while the primary is gone (`DEP-172`). After the restore: new delegations until the revocation replay completes (`REV-148`), and high-impact calls until the replay completes and the running totals have been rebuilt from receipts (`DEP-081`) |
 
 The Receipt WAL and revocation journal are separate records. A valid
 checkpoint establishes a minimum history. It cannot recover a missing
@@ -91,8 +91,8 @@ with each adopting deployment before it moves on from adoption step 3
 Steps 4 and 6 are not built here. Nothing applies the replayed revocations
 to the restored database or rebuilds the running totals from receipts
 (`REV-147`, `DEP-081`), and the CLI checks do not perform those operations.
-Keep both high-impact calls and new delegations blocked until steps 4 and 6
-are verified. Serve ordinary calls only where the deployment independently
+Keep high-impact calls blocked until steps 4 and 6 are verified, and new
+delegations blocked until step 4 is verified. Serve ordinary calls only where the deployment independently
 satisfies its recovery gates.
 
 Steps 2, 3, 5 and 7 need heads retained outside the journal and the spool,

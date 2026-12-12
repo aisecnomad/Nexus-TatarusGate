@@ -655,7 +655,7 @@ fn a_re_enrolment_names_the_credentials_it_replaces() {
     let key = authenticator();
 
     // Alice already holds two credentials; the document names both so that
-    // the administrators revoke them when they sign the new one in
+    // the administrators drop them when they sign the new one in
     // (`KEY-086`).
     let opened = open(&desk, &clock, &bridge, "person:alice", grant_nonce()).unwrap();
     attest(&desk, &opened.session, &key, &CREDENTIAL_ID, |_| {}).unwrap();
