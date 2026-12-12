@@ -147,7 +147,9 @@ pub(super) async fn exercise(
         selector,
         backups_expire_at: record.provenance.expires_at,
     };
-    let make = |native_selector, remote_version: &str| {
+    let make = |native_selector, remote_version: &str, extra_version: Option<KeyId>| {
+        let mut versions = BTreeSet::from([native_version.clone()]);
+        versions.extend(extra_version);
         CustodyPlan::new(
             Plan::new(
                 OperationId::from_random([45; 16]),
@@ -160,7 +162,7 @@ pub(super) async fn exercise(
             )
             .unwrap(),
             BTreeMap::from([
-                (native.clone(), BTreeSet::from([native_version.clone()])),
+                (native.clone(), versions),
                 (
                     remote.clone(),
                     BTreeSet::from([
@@ -172,7 +174,7 @@ pub(super) async fn exercise(
         )
         .unwrap()
     };
-    let plan = make(Selector::PersonalPartition, "remote-1");
+    let plan = make(Selector::PersonalPartition, "remote-1", None);
     let remote_key = Secret::random().unwrap();
     let ciphertext = SealingKey::new(&remote_key)
         .unwrap()
@@ -227,6 +229,7 @@ pub(super) async fn exercise(
     let shared = make(
         Selector::Writes(BTreeSet::from([record.provenance.key.id.clone()])),
         "remote-1",
+        None,
     );
     let shared_approval = Approval(service.digest(&shared).unwrap());
     assert_eq!(
@@ -236,6 +239,41 @@ pub(super) async fn exercise(
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert!(!service.blocks(&key, &[]).await.unwrap());
     assert!(writer.get(&record.provenance.key).await.unwrap().is_some());
+
+    // An approved inventory lists a purported backup version still used by
+    // another owner. Reject before committing tombstones or calling providers.
+    let other_owner = UserHandle::from_bytes([46; 8]);
+    let mut unrelated = Record {
+        provenance: record.provenance.clone(),
+        text: record.text.clone(),
+    };
+    unrelated.provenance.writer = Subject::User(other_owner.clone());
+    unrelated.provenance.key.partition.owner = Owner::Personal(other_owner);
+    assert!(matches!(
+        reader.insert(&unrelated).await,
+        Ok(Insert::Written)
+    ));
+    let overlapping = make(
+        Selector::PersonalPartition,
+        "remote-1",
+        Some(Keys::new().id),
+    );
+    let authorized = Approval(service.digest(&overlapping).unwrap());
+    assert_eq!(
+        service.erase(&overlapping, &authorized).await,
+        Err(Error::Scope)
+    );
+    assert!(!service.blocks(&key, &[]).await.unwrap());
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(manager.destructions.load(Ordering::SeqCst), 0);
+    assert!(writer.get(&record.provenance.key).await.unwrap().is_some());
+    assert!(
+        reader
+            .get(&unrelated.provenance.key)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     drop(writer); // Drain the writer and release its cached data key.
     let pending = || Ok(Outcome::Pending(BTreeSet::from([remote.store.clone()])));
@@ -258,7 +296,7 @@ pub(super) async fn exercise(
         connect_eraser(source, server, db).await,
         remote.domain.clone(),
     );
-    let altered = make(Selector::PersonalPartition, "remote-2");
+    let altered = make(Selector::PersonalPartition, "remote-2", None);
     let altered_approval = Approval(service.digest(&altered).unwrap());
     assert_eq!(
         service.erase(&altered, &altered_approval).await,
@@ -317,6 +355,13 @@ pub(super) async fn exercise(
     assert_eq!(right, Ok(Outcome::Complete));
     assert_eq!(receipts().trim(), "2");
     assert_eq!(manager.destructions.load(Ordering::SeqCst), 2);
+    assert!(
+        reader
+            .get(&unrelated.provenance.key)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(manager.active.lock().unwrap().is_empty());
     let calls = provider.calls.load(Ordering::SeqCst);
     assert_eq!(service.erase(&plan, &approval).await, Ok(Outcome::Complete));

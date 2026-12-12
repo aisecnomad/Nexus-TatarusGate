@@ -250,6 +250,7 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
     ) -> Result<Outcome, Error> {
         let digest = self.digest(plan)?;
         require_approval(authorization, plan, digest)?;
+        let retirements = plan.retirements(digest)?;
         let start = async {
             let mut db = self.native.db.lock().await;
             let tx = db.transaction().await.map_err(|_| Unavailable)?;
@@ -267,15 +268,15 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
             require_approval(authorization, plan, digest)?;
             let state = prepare(&tx, &plan.data, digest).await?;
             if state != Preparation::LegalHold {
-                for item in plan.retirements(digest) {
-                    let saved = self.evidence(&tx, &item).await?;
+                for item in &retirements {
+                    let saved = self.evidence(&tx, item).await?;
                     if !saved && state == Preparation::Complete {
                         return Err(Error::Unavailable(Unavailable));
                     }
                     if state == Preparation::Ready
                         && item.attempt.target.partition.store == self.native.native_store
                     {
-                        check_inventory(&tx, &item).await?;
+                        check_inventory(&tx, item).await?;
                     }
                 }
             }
@@ -289,7 +290,7 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
         }
 
         let mut pending = BTreeSet::new();
-        for item in plan.retirements(digest) {
+        for item in &retirements {
             let work = async {
                 let mut db = self.native.db.lock().await;
                 let tx = db.transaction().await.map_err(|_| Unavailable)?;
@@ -301,7 +302,7 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
                     }
                 }
                 require_approval(authorization, plan, digest)?;
-                let verified = self.retire(&tx, &item, plan, authorization).await?;
+                let verified = self.retire(&tx, item, plan, authorization).await?;
                 tx.commit().await.map_err(|_| Unavailable)?;
                 Ok(verified.then_some(Preparation::Ready))
             };
@@ -318,9 +319,12 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
         if !pending.is_empty() {
             return Ok(Outcome::Pending(pending));
         }
-        timeout(DEADLINE, self.finish(plan, digest, authorization))
-            .await
-            .map_err(|_| Error::Unavailable(Unavailable))?
+        timeout(
+            DEADLINE,
+            self.finish(plan, digest, authorization, &retirements),
+        )
+        .await
+        .map_err(|_| Error::Unavailable(Unavailable))?
     }
 
     // A partially restored journal must neither authorize deletion without
@@ -458,6 +462,7 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
         plan: &CustodyPlan,
         digest: Sha256Digest,
         authorization: &impl AuthorizeCustody,
+        retirements: &[Retirement<'_>],
     ) -> Result<Outcome, Error> {
         let mut db = self.native.db.lock().await;
         let tx = db.transaction().await.map_err(|_| Unavailable)?;
@@ -469,8 +474,8 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
             Preparation::Ready => {}
         }
         let mut pending = BTreeSet::new();
-        for item in plan.retirements(digest) {
-            if !self.evidence(&tx, &item).await? {
+        for item in retirements {
+            if !self.evidence(&tx, item).await? {
                 return Err(Error::Unavailable(Unavailable));
             }
             if !self.absent(&tx, &item.attempt).await? {
@@ -506,19 +511,21 @@ impl<P: Provider, K: KeyCustody> CustodyCoordinator<P, K> {
 }
 
 impl CustodyPlan {
-    fn retirements(&self, digest: Sha256Digest) -> impl Iterator<Item = Retirement<'_>> {
+    fn retirements(&self, digest: Sha256Digest) -> Result<Vec<Retirement<'_>>, Error> {
         self.data
             .targets()
             .iter()
-            .zip(self.versions.values())
-            .map(move |(target, versions)| Retirement {
-                attempt: Attempt {
-                    plan: &self.data,
-                    target,
-                    digest,
-                },
-                versions,
+            .map(|target| {
+                Ok(Retirement {
+                    attempt: Attempt {
+                        plan: &self.data,
+                        target,
+                        digest,
+                    },
+                    versions: self.versions.get(&target.partition).ok_or(Error::Scope)?,
+                })
             })
+            .collect()
     }
 }
 
@@ -534,8 +541,9 @@ fn require_approval(
 }
 
 // Every selected row (even one already wiped) needs a key retirement.
-// A key shared with another write is unsafe. A promoted destination carries
-// its own key, so its own explicit tombstone must also be in this operation.
+// Check version use across all native partitions, including wiped rows which
+// can survive in backups. The key manager must still fence concurrent writes.
+// A promoted destination also needs an explicit tombstone in this operation.
 async fn check_inventory(tx: &Transaction<'_>, item: &Retirement<'_>) -> Result<(), Error> {
     let selection = Selection::new(item.attempt.target())?;
     let versions: Vec<_> = item.versions.iter().map(KeyId::as_str).collect();
@@ -544,7 +552,8 @@ async fn check_inventory(tx: &Transaction<'_>, item: &Retirement<'_>) -> Result<
         "SELECT EXISTS (SELECT FROM tatarus_memory.entry e
          WHERE (e.partition_address=$1 AND
                 (($2 OR e.address=ANY($3::bytea[])) <> (e.key_id=ANY($4::text[]))))
-            OR (e.promoted_from_partition=$1 AND ($2 OR e.promoted_from_entry=ANY($3::bytea[]))
+            OR ((e.key_id=ANY($4::text[])
+                 OR (e.promoted_from_partition=$1 AND ($2 OR e.promoted_from_entry=ANY($3::bytea[]))))
                 AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone t
                      WHERE t.tenant=$5 AND t.operation=$6 AND t.partition_address=e.partition_address
                        AND t.entry_address IN (e.address, '\\x'::bytea))))",
