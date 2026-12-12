@@ -11,6 +11,48 @@ exist: its live tree state is in memory and its keys are in the software key
 store. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
 (`TD1` to `TD16`) before you give it a task that matters.
 
+## Periodic identity checks in an embedded service
+
+For an embedded deployment with a trusted credential store, construct
+`tatarus_tokend::SessionChecks` and call
+`Config::start_with_session_checks(checks)`, then `Running::run`. This uses
+the same catalog, workload identity, admission limits and receipt requirements.
+Hosts that already construct `EndpointParts` can instead call
+`TokenEndpoint::new_with_session_checks(parts, checks)` and `serve`. The
+standalone CLI supplies no provider adapters and keeps its existing behaviour.
+
+- Pin each issuer's `SessionPolicy` in the host. Include each signed OIDC
+  binding by its catalog name. Hosted mode replaces the standalone defaults,
+  so choose `Signals::Neither` explicitly for an expiry-only route. Require the
+  authenticated edge to give every user root its verified session. A missing
+  session or unknown issuer refuses the root before minting. Scheduled service
+  roots stay separate.
+- Supply an `Introspector` that resolves the exact opaque key and generation to
+  the verified credential. Use unique keys across tenants, users and issuers.
+  Keep tokens out of logs. Enforce the timeout inside the adapter and use the
+  client authentication required by [ADR 0024](../adr/0024-session-check-and-expiry-rule.md).
+- Supply a bounded `TreeRevocationSink` that acknowledges only after every
+  transaction entry is durable. Repeating the same set must be idempotent.
+
+The worker scans every second and runs at most eight concurrent jobs. Default
+polling is every 60 seconds for live sessions. A failed or overdue check leaves
+the edge token expiry in force. An inactive answer ends all current trees before
+contacting the sink. If the session ends while a mint awaits acknowledgement,
+the record remains in the audit log and the caller receives a refusal. Monitor
+`session tree revocation pending` and repair the sink while the worker retries.
+A failed worker stops the listener.
+
+Drain user traffic and confirm the revocation backlog has cleared before a
+restart or rollback. Sessions and pending writes are held in memory. After an
+interruption, reconcile outstanding trees with the authority and require fresh
+edge authentication before reopening user traffic. Do not revert a protected
+route to a host that accepts sessionless user roots.
+
+Run `cargo test --locked -p tatarus-tokend --test session_worker` for the
+loopback endpoint and `cargo test --locked -p tatarus-token-service --test session_ceiling`
+for the timeout and expiry rules. Live provider transport and durable restart
+qualification require separate evidence.
+
 ## Prerequisites
 
 You need six things, each produced by a step this page does not repeat.

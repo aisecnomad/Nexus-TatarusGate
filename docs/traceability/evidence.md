@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 435 of 3,889 requirements have an entry (377 of 2,757 security-critical): 6 full and 429 partial, over 995 named tests.
+Branch `main`. 436 of 3,889 requirements have an entry (378 of 2,757 security-critical): 6 full and 430 partial, over 1000 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `main`. 435 of 3,889 requirements have an entry (377 of 2,757 security-cr
 | Operations | OPS | 122 | 0 | 14 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 43 |
+| Roadmap | RMP | 171 | 0 | 44 |
 
 ## The entries
 
@@ -5402,12 +5402,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused.
+**Shows.** Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused. The hosted endpoint checks provider sessions outside the mint lock, rejects stale observations, withholds a token when termination races a WAL write and retries unacknowledged revocations.
 
-**Does not show.** HTTP `POST /v1/revocations/idp-events` Shared Signals parser and periodic RFC 7662 introspection poller (covered in `tatarus-idp-events` and `tatarus-idp-session`).
+**Does not show.** Live provider adapters, provider credential custody and persistent session recovery after a restart.
 
 Tests:
 - `tatarus-token-service::phase1_attack_matrix::idp_termination`
+- `tatarus-tokend::session_worker::an_inactive_session_stops_mints_before_the_revocation_sink_recovers`
+- `tatarus-tokend::session_worker::a_late_inactive_answer_cannot_end_a_newer_token_generation`
+- `tatarus-tokend::session_worker::an_inactive_answer_during_the_wal_write_withholds_the_token`
 
 ### RMP-034: Phase 1 delivers the Entra, Okta and cloud STS adapters
 
@@ -5866,6 +5869,18 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-068: Phase 3a delivers approval
+
+Partial; security-critical; components at level library.
+
+**Shows.** The service checks the live tree, tenant and pin before holding a ticket. The signed payment flow needs notice delivery, authenticated challenge and matching arguments. Only one exchange redeems it.
+
+**Does not show.** Independent origin operation, deployed notification and login services, durable counters and capacity drills.
+
+Tests:
+- `tatarus-token-service::approval_redemption::token_service_ceremony::registration_checks_the_live_tree_tenant_and_tool_before_taking_a_slot`
+- `tatarus-token-service::approval_redemption::token_service_ceremony::only_the_service_challenge_and_confirmed_notice_allow_one_mint`
 
 ### RMP-109: Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic
 
