@@ -225,6 +225,10 @@ pub enum SpoolError {
     /// A spool thread could not be started, or stopped unexpectedly.
     #[error("a spool thread could not be started or stopped unexpectedly")]
     Thread,
+    /// The writer thread panicked: in the signer, the link or the observer
+    /// the node supplied. Reported as the reason of `WriterFailed`.
+    #[error("the spool's writer panicked")]
+    Panicked,
 }
 
 /// Why [`Recorder::record`] did not take a receipt. The receipt is not

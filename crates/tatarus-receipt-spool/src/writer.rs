@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -57,11 +58,28 @@ pub(crate) struct Writer {
     pub(crate) opened_at: UnixMillis,
     pub(crate) segment_bytes: u64,
     pub(crate) batch_receipts: usize,
+    /// The receipts taken off the queue and not yet written or counted as
+    /// lost: the batch being committed. A panic leaves it for [`Self::run`]
+    /// to count, since the batch itself is dropped with the unwinding.
+    pub(crate) in_flight: u64,
 }
 
 impl Writer {
-    /// Runs until told to stop, or until it fails.
+    /// Runs until told to stop, or until it fails. A panic in the signer,
+    /// the link or the observer, which the node supplies, is a failure like
+    /// any other: the spool takes nothing more, counts what it had accepted
+    /// and not written as lost, and reports both (`RS3`).
     pub(crate) fn run(mut self) {
+        let ended = panic::catch_unwind(AssertUnwindSafe(|| self.run_loop()));
+        if ended.is_err() {
+            let lost = std::mem::take(&mut self.in_flight);
+            self.shared.finish_queued(lost);
+            self.shared.release_fill(lost);
+            self.fail(&SpoolError::Panicked, lost);
+        }
+    }
+
+    fn run_loop(&mut self) {
         let mut stopping = false;
         loop {
             let wait = if stopping {
@@ -82,6 +100,8 @@ impl Writer {
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 }
             }
+            // From here until the commit returns, a panic loses the batch.
+            self.in_flight = count(&batch);
             // Every receipt accepted before the spool stopped taking them is
             // counted in `queued` before it is sent, so once the count is
             // zero none is still on its way (see `Recorder::record`).
@@ -98,7 +118,9 @@ impl Writer {
                 self.checkpoint_due()
             };
             let receipts = count(&batch);
-            if let Err(error) = self.commit(batch, checkpoint, done) {
+            let outcome = self.commit(batch, checkpoint, done);
+            self.in_flight = 0;
+            if let Err(error) = outcome {
                 // Nothing of the batch was published: its receipts are lost.
                 self.shared.finish_queued(receipts);
                 self.shared.release_fill(receipts);
@@ -292,25 +314,31 @@ impl Writer {
     /// Stops taking receipts for good. Those accepted and not written,
     /// `lost` of them in the failed batch, are lost; what was written is
     /// still shipped.
+    ///
+    /// The count and the chain's end are published before the observer is
+    /// told, and the writer's end after it: an observer that panics on the
+    /// alert (it is the node's) cannot undo what the spool has counted, and
+    /// a shutdown does not return before the alerts were given.
     fn fail(&self, error: &SpoolError, lost: u64) {
         self.shared.failed.store(true, Ordering::SeqCst);
         self.shared.accepting.store(false, Ordering::SeqCst);
-        self.observer.alert(&SpoolAlert::WriterFailed {
-            reason: error.to_string(),
-        });
         // Receipts still queued were accepted and will not be written. Wait
         // for those whose senders are mid-way, then count them all as lost.
         let lost = lost.saturating_add(self.drain_lost());
-        if lost > 0 {
-            self.observer
-                .alert(&SpoolAlert::ReceiptsLost { count: lost });
-        }
         let end = self.chain.clone();
         self.shared.publish(|published| {
             published.lost = published.lost.saturating_add(lost);
             published.end = Some(end);
-            published.writer_done = true;
         });
+        self.observer.alert(&SpoolAlert::WriterFailed {
+            reason: error.to_string(),
+        });
+        if lost > 0 {
+            self.observer
+                .alert(&SpoolAlert::ReceiptsLost { count: lost });
+        }
+        self.shared
+            .publish(|published| published.writer_done = true);
     }
 
     /// Takes every receipt still accepted after a failure, as lost.
