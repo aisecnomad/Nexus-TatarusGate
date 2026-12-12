@@ -2597,6 +2597,7 @@ dependencies = [
  "tatarus-registry",
  "tatarus-revocation",
  "tatarus-token-api",
+ "tatarus-token-service",
  "tatarus-trust",
  "tatarus-wal",
  "tempfile",

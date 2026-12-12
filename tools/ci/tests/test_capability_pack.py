@@ -90,7 +90,7 @@ class CapabilityPackTests(unittest.TestCase):
             }
             for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 34)
+        self.assertEqual(len(pack.select(items, root)), 39)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
@@ -209,6 +209,19 @@ class CapabilityPackTests(unittest.TestCase):
             pack.prerequisites(
                 {"TATARUS_KUBE_FIXTURES": path, "TATARUS_MEDIA_FIXTURES": path}
             )
+
+    def test_workspace_requires_the_reviewed_image_before_execution(self):
+        with tempfile.TemporaryDirectory() as path:
+            env = {"TATARUS_KUBE_FIXTURES": path, "TATARUS_MEDIA_FIXTURES": path}
+            for name in ("kube-apiserver", "etcd"):
+                tool = Path(path) / name
+                tool.touch(mode=0o700)
+            for image in ("", "python:latest", pack.DEVCONTAINER_IMAGE[:-1] + "0"):
+                with self.assertRaisesRegex(ValueError, "DEVCONTAINER_IMAGE"):
+                    pack.prerequisites(dict(env, TATARUS_DEVCONTAINER_IMAGE=image))
+            with self.assertRaisesRegex(ValueError, "ENVOY_BIN"):
+                pack.prerequisites(dict(env, TATARUS_DEVCONTAINER_IMAGE=pack.DEVCONTAINER_IMAGE))
+        self.assertIn(pack.DEVCONTAINER_IMAGE, Path(pack.__file__).with_name("phase5-fixtures.sh").read_text())
 
     def test_partial_run_cannot_publish_a_report(self):
         with tempfile.TemporaryDirectory() as path:

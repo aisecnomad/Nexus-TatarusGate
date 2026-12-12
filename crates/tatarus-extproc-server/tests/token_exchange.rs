@@ -83,8 +83,10 @@ impl RevocationSource for NothingRevoked {
 }
 
 /// Keeps every mint record the service makes durable before it answers.
-#[derive(Default)]
-struct MintRecords(Mutex<Vec<MintRecord>>);
+struct MintRecords {
+    log: tatarus_tokend::WalMintLog,
+    observed: Mutex<Vec<MintRecord>>,
+}
 
 impl MintLog for MintRecords {
     fn record<'a>(
@@ -92,7 +94,8 @@ impl MintLog for MintRecords {
         record: &'a MintRecord,
     ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
         Box::pin(async move {
-            self.0.lock().unwrap().push(record.clone());
+            self.log.record(record).await?;
+            self.observed.lock().unwrap().push(record.clone());
             Ok(())
         })
     }
@@ -117,7 +120,16 @@ impl TokenServiceProcess {
             },
         )
         .unwrap();
-        let records = Arc::new(MintRecords::default());
+        world.replicas.persist(&world.pki.roots);
+        let signer = world.pki.signer(&world.pki.node(&token_service_id()));
+        let records = Arc::new(MintRecords {
+            log: tatarus_tokend::WalMintLog::new(
+                Arc::new(signer),
+                world.replicas.client(2, GENEROUS),
+                world.clock.clone(),
+            ),
+            observed: Mutex::new(Vec::new()),
+        });
         let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
             admission: tatarus_tokend::AdmissionLimits::default(),
             service,
@@ -150,7 +162,7 @@ impl TokenServiceProcess {
     }
 
     fn records(&self) -> Vec<MintRecord> {
-        self.records.0.lock().unwrap().clone()
+        self.records.observed.lock().unwrap().clone()
     }
 }
 
@@ -337,6 +349,7 @@ async fn answer_with(mut stream: Stream, result: &[u8]) {
 struct ObservedBackend {
     data: MemoryBackend,
     reads: AtomicUsize,
+    allow_annotations: bool,
 }
 
 impl BackendPort for ObservedBackend {
@@ -347,11 +360,15 @@ impl BackendPort for ObservedBackend {
 
     fn annotate(
         &self,
-        _: &RecordId,
-        _: NoteText,
-        _: IdempotencyKey,
+        record: &RecordId,
+        note: NoteText,
+        key: IdempotencyKey,
     ) -> BackendFuture<'_, Annotation> {
-        panic!("a pilot call reached the write handler")
+        assert!(
+            self.allow_annotations,
+            "unexpected write on read-only pilot"
+        );
+        self.data.annotate(record, note, key)
     }
 }
 
@@ -465,6 +482,7 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
     let observed = Arc::new(ObservedBackend {
         data,
         reads: AtomicUsize::new(0),
+        allow_annotations: false,
     });
     let connector = Connector::new(
         Authorizer::new(
@@ -499,6 +517,44 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
     assert_eq!(intent.request_digest, tatarus_crypto::sha256(&body));
     assert_eq!(intent.txn, records[0].txn);
     assert_eq!(intent.target, records[0].audience);
+    assert_eq!(
+        sorted.mints.len(),
+        1,
+        "the WAL must attest the issued token"
+    );
+    let mint = sorted.mints[0].statement();
+    assert_eq!(mint, &records[0]);
+    // The default read uses a gateway-vouched actor (ADR 0006). Its mint
+    // must identify the credential independently verified by the receiver.
+    // A caller's operation assertion is not a high-assurance actor proof.
+    assert_eq!(mint.jti, claims.jti);
+    assert_eq!(mint.txn, intent.txn);
+    assert_eq!(mint.actor, intent.actor);
+    assert_eq!(mint.sub, intent.sub);
+    assert_eq!(mint.audience, intent.target);
+    assert_eq!(
+        mint.scope.as_set(),
+        &claims.scope.names().cloned().collect()
+    );
+    assert_eq!((&mint.operation_id, &mint.request_digest), (&None, &None));
+    assert!(
+        common::envoy::eventually(|| {
+            world.replicas.holders(&sorted.mints[0].digest()) == 3
+                && world.replicas.holders(&sorted.outcomes[0].digest()) == 3
+                && world.replicas.holders(&sorted.intents[0].digest()) == 3
+        })
+        .await
+    );
+    let recovered = world.replicas.recovered().await;
+    assert_eq!(recovered.len(), 3);
+    for replica in recovered {
+        assert_eq!(replica.intents.len(), 1);
+        assert_eq!(replica.intents[0].digest(), sorted.intents[0].digest());
+        assert_eq!(replica.mints.len(), 1);
+        assert_eq!(replica.mints[0].digest(), sorted.mints[0].digest());
+        assert_eq!(replica.outcomes.len(), 1);
+        assert_eq!(replica.outcomes[0].digest(), sorted.outcomes[0].digest());
+    }
     assert_eq!(sorted.outcomes.len(), 1);
     assert_eq!(
         sorted.outcomes[0].statement().operation_id,
@@ -772,3 +828,33 @@ fn all_first_party_connector_definitions_compile_without_regex_support() {
 
 #[path = "token_exchange/live.rs"]
 mod live;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_durable_intent_does_not_replace_the_mint_quorum() {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let source = identity_of(&ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock);
+    let (service, working, minted) = service_and_credential(&world);
+    let tokens = TokenServiceProcess::start(service, &world, &ca).await;
+    let harness = gateway(&world, ca, source, &tokens.address, working).await;
+    let mut envoy = harness.envoy().await;
+    world.replicas.refuse_mints();
+    let (stream, reply) = read_once(&mut envoy, &world, &minted.compact_jws).await;
+    let Some(EnvoyResponse::ImmediateResponse(denied)) = reply.response else {
+        panic!("forwarded without a mint quorum")
+    };
+    assert_eq!(denied.status.unwrap().code, 503);
+    assert_eq!(stream.finish().await, 0);
+    assert!(tokens.records().is_empty());
+    let sorted = world.replicas.sorted(&world.pki.roots);
+    assert!(sorted.mints.is_empty());
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(
+        outcome.operation_id,
+        sorted.intents[0].statement().operation_id
+    );
+    assert_eq!(outcome.outcome, Outcome::NotSent);
+    harness.stop().await;
+}

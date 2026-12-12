@@ -40,6 +40,7 @@ CONTROLLER = tuple(
         "TestValidateAndEmitEnvoyRoute_FailClosedAdmission",
     )
 )
+DEVCONTAINER_IMAGE = "docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 SPIRE_DIGEST = "7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5"
 SPIRE = (
     ("tatarus-net", "workload_api", "live_spire_socket_rotates_and_withdraws_the_selected_credential"),
@@ -118,6 +119,15 @@ REQUIRED = (
         "token_exchange",
         "live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange",
     ),
+    (
+        "tatarus-extproc-server",
+        "token_exchange",
+        "live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage",
+    ),
+    ("tatarus-extproc-server", "devproxy", "isolated_workbench_read_reaches_the_engine"),
+    ("tatarus-state-store", "live_taint", "media::conversion_and_release_each_require_policy_and_durable_taint"),
+    ("tatarus-state-store", "live_taint", "media::restricted_and_ambiguous_recordings_persist_mnpi_even_when_withheld"),
+    ("tatarus-state-store", "live_taint", "media::mismatched_late_and_unacknowledged_recordings_never_release"),
     ("tatarus-state-store", "live_taint", "concurrent_read_and_commit_use_one_database_authority"),
     (
         "tatarus-state-store",
@@ -160,6 +170,8 @@ def prerequisites(environment: dict[str, str]) -> dict[str, str]:
         path = Path(environment["TATARUS_KUBE_FIXTURES"]) / name
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"missing executable {name}")
+    if environment.get("TATARUS_DEVCONTAINER_IMAGE") != DEVCONTAINER_IMAGE:
+        raise ValueError("missing or unpinned TATARUS_DEVCONTAINER_IMAGE")
     envoy = Path(environment.get("TATARUS_ENVOY_BIN", ""))
     if (not envoy.is_absolute() or not envoy.is_file()
             or not os.access(envoy, os.X_OK) or digest(envoy) != ENVOY_DIGEST):
@@ -451,6 +463,7 @@ def record(
         "release_measurements_pending": [] if measurements else list(MEASUREMENTS),
         "spire_archive_sha256": SPIRE_DIGEST,
         "envoy_sha256": ENVOY_DIGEST,
+        "devcontainer_image": DEVCONTAINER_IMAGE,
         "media_model_sha256": MODEL_DIGEST,
         "capabilities": {str(k): v[0] for k, v in capability_matrix.MATRIX.items()},
         "commit": commit,

@@ -1,0 +1,447 @@
+//! Real relay process, kernel peer credentials, mTLS and deployment Engine.
+//! As in deployment_path.rs, a gRPC client plays Envoy, and the token
+//! exchange and backend are local fixtures.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+#[path = "../src/bin/tatarus-devproxy/relay.rs"]
+mod relay;
+use clap::Parser;
+use relay::{Options, Relay};
+
+use std::collections::BTreeSet;
+use std::fs::{self, Permissions};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use common::deployment::{
+    AGENT_POD, CONNECTOR_RESOURCE, READ_TOOL, ROUTE, SESSION, World, agent, canonical_tools_call,
+    domain, pod, tools_call,
+};
+use common::envoy::{
+    Client, GENEROUS, Harness, check_request, envoy, request_body, request_headers, response_body,
+    response_headers, tag_of,
+};
+use http::{Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use tatarus_core::{Clock, Outcome, Sha256Digest, SystemClock};
+use tatarus_crypto::random::random_array;
+use tatarus_devpki::DevCa;
+use tatarus_extproc_server::proto::{Mutation, Response as FilterResponse};
+use tatarus_net::{
+    IdentitySource, PeerCredPolicy, PeerIdentity, ServerLimits, ServerTls, ServerTlsPolicy,
+    UdsClient, WorkloadIdentity, empty_response, json_response, read_limited, server_config,
+};
+use tatarus_revocation_state::{receipt::verify, signing_key_from_seed};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::{Mutex, oneshot};
+
+const RECORD: &str = "inv-2026-001";
+const ANSWER: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Invoice 2026-001"}],"structuredContent":{"id":"inv-2026-001"}}}"#;
+
+fn private_file(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+}
+
+struct Workspace {
+    dir: TempDir,
+    audit_key: [u8; 32],
+    certificate: String,
+    thumbprint: Sha256Digest,
+    tls: ServerTls,
+}
+
+impl Workspace {
+    fn new(ca: &DevCa) -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let start = common::NOW.min(SystemClock.now());
+        let lifetime =
+            Duration::from_millis(start.0.abs_diff(common::NOW.max(SystemClock.now()).0))
+                .saturating_add(common::HOUR);
+        let workload = ca
+            .issue_workload(&agent(), Some(&pod(AGENT_POD)), lifetime, start)
+            .unwrap();
+        let certificate = workload.cert_chain_pem().to_owned();
+        let identity = WorkloadIdentity::from_pem(
+            certificate.as_bytes(),
+            workload.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let thumbprint = *identity.certificate_thumbprint();
+        let audit_key = random_array().unwrap();
+        private_file(&root.join("agent.pem"), certificate.as_bytes());
+        private_file(
+            &root.join("agent.key"),
+            workload.private_key_pem().as_bytes(),
+        );
+        private_file(&root.join("ca.pem"), ca.bundle_pem().as_bytes());
+        private_file(&root.join("session"), SESSION.as_bytes());
+        private_file(&root.join("record"), RECORD.as_bytes());
+        private_file(&root.join("arguments.key"), &random_array::<32>().unwrap());
+        private_file(&root.join("audit.key"), &audit_key);
+        let server = ca.issue_workload(&envoy(), None, lifetime, start).unwrap();
+        let identity = WorkloadIdentity::from_pem(
+            server.cert_chain_pem().as_bytes(),
+            server.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let tls = server_config(
+            IdentitySource::fixed(identity, Arc::new(SystemClock)),
+            ServerTlsPolicy {
+                allowed_trust_domains: BTreeSet::from([domain()]),
+                require_pod_uid: true,
+            },
+        )
+        .unwrap();
+        Self {
+            dir,
+            audit_key,
+            certificate,
+            thumbprint,
+            tls,
+        }
+    }
+
+    fn relay(&self, address: SocketAddr) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tatarus-devproxy"));
+        let root = self.dir.path();
+        cmd.kill_on_drop(true)
+            .arg("--socket")
+            .arg(root.join("relay.sock"))
+            .arg("--inputs")
+            .arg(root)
+            .arg("--receipts")
+            .arg(root.join("receipts"))
+            .arg("--envoy")
+            .arg(address.to_string())
+            .arg("--envoy-id")
+            .arg(envoy().as_str());
+        cmd
+    }
+}
+
+struct Gateway {
+    client: Mutex<Client>,
+    certificate: String,
+    thumbprint: Sha256Digest,
+    connections: AtomicUsize,
+}
+
+impl Gateway {
+    async fn call(&self, request: Request<Incoming>, peer: &PeerIdentity) -> Response<Full<Bytes>> {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(peer.spiffe_id(), &agent());
+        assert_eq!(peer.certificate_thumbprint(), &self.thumbprint);
+        assert_eq!(request.uri(), CONNECTOR_RESOURCE);
+        let headers = request.headers();
+        let fields = [
+            (":authority", "gateway"),
+            (":scheme", "https"),
+            ("x-request-id", "req-1"),
+            (
+                "content-type",
+                headers.get("content-type").unwrap().to_str().unwrap(),
+            ),
+            (
+                "authorization",
+                headers.get("authorization").unwrap().to_str().unwrap(),
+            ),
+            (
+                "mcp-session-id",
+                headers.get("mcp-session-id").unwrap().to_str().unwrap(),
+            ),
+            (
+                "mcp-protocol-version",
+                headers
+                    .get("mcp-protocol-version")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            ),
+        ];
+        let mut client = self.client.lock().await;
+        let check = client
+            .check(&check_request(
+                Some(self.certificate.clone()),
+                Some(ROUTE),
+                &fields,
+            ))
+            .await;
+        let tag = tag_of(&check.message.unwrap());
+        let mut stream = client.process().await;
+        stream.send(&request_headers(&tag, "/mcp")).await;
+        let _headers = stream.next().await.unwrap();
+        let body = read_limited(request.into_body(), 4096).await.unwrap();
+        stream.send(&request_body(&body)).await;
+        match stream.next().await.unwrap().response.unwrap() {
+            FilterResponse::ImmediateResponse(response) => {
+                assert_eq!(response.status.unwrap().code, 503);
+                return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            FilterResponse::RequestBody(response) => {
+                let Mutation::Body(bytes) = response
+                    .response
+                    .unwrap()
+                    .body_mutation
+                    .unwrap()
+                    .mutation
+                    .unwrap()
+                else {
+                    panic!("no body")
+                };
+                assert_eq!(bytes, canonical_tools_call(READ_TOOL, RECORD, 1));
+            }
+            FilterResponse::RequestHeaders(_)
+            | FilterResponse::ResponseHeaders(_)
+            | FilterResponse::ResponseBody(_)
+            | FilterResponse::RequestTrailers(_)
+            | FilterResponse::ResponseTrailers(_) => panic!("unexpected request decision"),
+        }
+        stream.send(&response_headers("200")).await;
+        let _headers = stream.next().await.unwrap();
+        stream.send(&response_body(ANSWER)).await;
+        let Some(FilterResponse::ResponseBody(response)) = stream.next().await.unwrap().response
+        else {
+            panic!("no response")
+        };
+        let Mutation::Body(body) = response
+            .response
+            .unwrap()
+            .body_mutation
+            .unwrap()
+            .mutation
+            .unwrap()
+        else {
+            panic!("no release")
+        };
+        assert_eq!(stream.finish().await, 0);
+        json_response(StatusCode::OK, body)
+    }
+}
+
+fn call(body: Vec<u8>) -> Request<Full<Bytes>> {
+    Request::post("/mcp")
+        .header("host", "localhost")
+        .header("content-length", body.len())
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_handler_runs_the_engine_and_refuses_out_of_scope_and_unrecorded_reads() {
+    exercise(Transport::Handler).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_socket_runs_the_engine_and_records_read_and_refusal() {
+    exercise(Transport::Socket).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux Docker and TATARUS_DEVCONTAINER_IMAGE pinned by digest"]
+async fn isolated_workbench_read_reaches_the_engine() {
+    exercise(Transport::Container).await;
+}
+
+enum Transport {
+    Handler,
+    Socket,
+    Container,
+}
+
+async fn container_read(socket: &Path) -> Bytes {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/devcontainer/run.sh");
+    let mut child = Command::new("bash")
+        .arg(launcher)
+        .arg("--probe")
+        .arg(std::env::var("TATARUS_DEVCONTAINER_IMAGE").unwrap())
+        .arg(socket)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&tools_call(READ_TOOL, RECORD, 1))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.status.success());
+    result.stdout.into()
+}
+
+enum Ingress {
+    Socket(UdsClient),
+    Handler(Box<Relay>),
+}
+
+impl Ingress {
+    async fn submit(&self, req: Request<Full<Bytes>>) -> Response<Full<Bytes>> {
+        match self {
+            Self::Handler(relay) => relay.handle(req).await.unwrap(),
+            Self::Socket(client) => {
+                let response = client.send(req, GENEROUS).await.unwrap();
+                let (parts, body) = response.into_parts();
+                Response::from_parts(parts, Full::new(read_limited(body, 4096).await.unwrap()))
+            }
+        }
+    }
+}
+
+async fn exercise(transport: Transport) {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let workspace = Workspace::new(&ca);
+    let root = workspace.dir.path();
+    let token = world.credential_for(&pod(AGENT_POD), workspace.thumbprint);
+    private_file(&root.join("token"), token.compact_jws.as_bytes());
+    let harness = Harness::start_gateway(
+        world.deployment(None),
+        ca,
+        world.clock.clone(),
+        |settings| settings,
+    )
+    .await;
+    let gateway = Arc::new(Gateway {
+        client: Mutex::new(harness.envoy().await),
+        certificate: tatarus_extproc_server::peer::percent_encode(&workspace.certificate),
+        thumbprint: workspace.thumbprint,
+        connections: AtomicUsize::new(0),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let observed = gateway.clone();
+    let task = tokio::spawn(tatarus_net::serve(
+        listener,
+        workspace.tls.clone(),
+        ServerLimits::default(),
+        move |request, peer: Arc<PeerIdentity>| {
+            let observed = observed.clone();
+            async move { observed.call(request, &peer).await }
+        },
+        async {
+            let _stopped = rx.await;
+        },
+    ));
+    let mut child = None;
+    let client = if !matches!(transport, Transport::Handler) {
+        let mut proxy = workspace.relay(address).spawn().unwrap();
+        let socket = root.join("relay.sock");
+        tokio::time::timeout(GENEROUS, async {
+            while !socket.exists() {
+                assert!(proxy.try_wait().unwrap().is_none(), "relay exited early");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        child = Some(proxy);
+        Ingress::Socket(UdsClient::new(
+            &socket,
+            PeerCredPolicy::current_process().unwrap(),
+        ))
+    } else {
+        let cmd = workspace.relay(address);
+        let opts = Options::parse_from(
+            std::iter::once(cmd.as_std().get_program()).chain(cmd.as_std().get_args()),
+        );
+        Ingress::Handler(Box::new(Relay::open(&opts).unwrap()))
+    };
+    let read = || call(tools_call(READ_TOOL, RECORD, 1));
+    let bytes = if matches!(transport, Transport::Container) {
+        container_read(&root.join("relay.sock")).await
+    } else {
+        let result = client.submit(read()).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        read_limited(result.into_body(), 4096).await.unwrap()
+    };
+    assert!(String::from_utf8(bytes.to_vec()).unwrap().contains(RECORD));
+    let mut altered = read();
+    altered
+        .headers_mut()
+        .insert("authorization", "untrusted".parse().unwrap());
+    let valid = String::from_utf8(tools_call(READ_TOOL, RECORD, 1)).unwrap();
+    let mut oversized = valid.as_bytes().to_vec();
+    oversized.resize(4097, b' ');
+    for refused in [
+        altered,
+        call(tools_call(READ_TOOL, "inv-2026-002", 1)),
+        call(valid.replace(READ_TOOL, "add_note").into_bytes()),
+        call(valid.replace(r#""id":1"#, r#""id":1,"id":1"#).into_bytes()),
+        call(oversized),
+    ] {
+        let response = client.submit(refused).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 1);
+    world.replicas.set_all(common::Mode::Refuse);
+    let refused = client.submit(read()).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(world.exchange.asked.lock().unwrap().len(), 1);
+    let records = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(records.intents.len(), 1);
+    assert_eq!(records.outcomes.len(), 1);
+    assert_eq!(
+        records.outcomes.first().unwrap().statement().outcome,
+        Outcome::Committed
+    );
+    drop(client);
+    if let Some(mut child) = child {
+        child.kill().await.unwrap();
+    }
+    tx.send(()).unwrap();
+    task.await.unwrap();
+    drop(gateway);
+    harness.stop().await;
+    let journal = root.join("receipts");
+    let key = signing_key_from_seed(&workspace.audit_key)
+        .unwrap()
+        .public_key();
+    assert_eq!(
+        verify(&journal, "devproxy", &key, None).unwrap().sequence,
+        9
+    );
+    let log = fs::read_to_string(&journal).unwrap();
+    assert!(log.contains("read_returned") && log.contains("gateway_unavailable"));
+    assert_eq!(log.matches("request_refused").count(), 5);
+    assert!(!log.contains(RECORD) && !log.contains(&token.compact_jws));
+    let cmd = workspace.relay(address);
+    let opts = Options::parse_from(
+        std::iter::once(cmd.as_std().get_program()).chain(cmd.as_std().get_args()),
+    );
+    drop(Relay::open(&opts).unwrap());
+    fs::write(&journal, "corrupt\n").unwrap();
+    assert!(Relay::open(&opts).is_err());
+    let failed = workspace.relay(address).output().await.unwrap();
+    assert!(!failed.status.success());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("could not set up the socket"));
+}

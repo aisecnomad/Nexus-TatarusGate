@@ -418,6 +418,7 @@ pub struct World {
     /// The agent's transport certificate, percent-encoded as Envoy forwards
     /// it, and its thumbprint.
     pub agent_certificate: String,
+    pub annotation: bool,
     pub agent_thumbprint: Sha256Digest,
     pub exchange: StubExchange,
 }
@@ -536,6 +537,7 @@ impl World {
             clock,
             ca: Some(ca),
             agent_certificate,
+            annotation: false,
             agent_thumbprint,
             exchange: StubExchange {
                 down: false,
@@ -576,7 +578,22 @@ impl World {
         });
         backend.tools = vec![
             tool(READ_TOOL, "records:read", Effect::ReadOnly),
-            tool(WRITE_TOOL, "records:write", Effect::Additive),
+            if self.annotation {
+                let mut annotation = entry(
+                    "annotate_record",
+                    tatarus_canon::from_serde_json(
+                        &tatarus_connector::tools::Tool::AnnotateRecord.definition(),
+                    )
+                    .unwrap(),
+                    "records:write",
+                    Effect::Additive,
+                    ActionClass::InternalRecord,
+                );
+                annotation.idempotency_key_argument = Some("idempotency_key".to_owned());
+                annotation
+            } else {
+                tool(WRITE_TOOL, "records:write", Effect::Additive)
+            },
             tool_in_class(
                 REFUND_TOOL,
                 "records:write",
@@ -584,6 +601,12 @@ impl World {
                 ActionClass::FinancialTransaction,
             ),
         ];
+        // The real connector has exactly one read and one additive scope.
+        if self.annotation {
+            backend
+                .tools
+                .retain(|tool| tool.name.as_str() != REFUND_TOOL);
+        }
         let mut agent_entry = AgentEntry::new(
             BackendName::parse(AGENT_NAME).unwrap(),
             agent(),

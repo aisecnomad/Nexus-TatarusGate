@@ -20,7 +20,7 @@ access and renewal of a token issued before payment protection was enabled.
   race detector and checks six exact admission, discovery and route
   publication tests. The Go test binary has its own digest and makes
   no FIPS claim. Install the workflow's Go toolchain and a C compiler.
-  It inventories the 34 external tests and three
+  It inventories the 39 external tests and three
   release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
@@ -48,6 +48,8 @@ and the model digest in the [media fixture guide](media-inspection.md).
 Use controlled fixtures with no customer data or production credentials.
 
 ```sh
+export TATARUS_DEVCONTAINER_IMAGE=docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+docker pull "$TATARUS_DEVCONTAINER_IMAGE"
 out="$(mktemp -d)"
 python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
   --regression --capability-report "$out/results.json"
@@ -56,7 +58,7 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
 The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
 and saves a version 2 report after all checks pass. Inspect the result against
 the manifest. Require every row from 1 through 13, the separate governance
-group and exactly 34 external passes. Each named case must run once in
+group and exactly 39 external passes. Each named case must run once in
 the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
 an ordinary library in place of a test binary and changed executable hashes.
 
@@ -66,7 +68,8 @@ authorisation and restore, and real recorded media conversion. Check
 the five durable exchange-proof cases, native PostgreSQL replay, SPIRE
 rotation and withdrawal, and SPIRE outage and recovery. Require all 15 stock
 Envoy wire cases, the external processor read and outage case, grpc-go
-interoperability, three live taint checks and the token service nonce restart
+interoperability, the relay read and mint outage, a network-isolated Docker
+workspace read, six live taint checks including recordings, and the token service nonce restart
 and session-loss check. Compare the commit, parents, OS, kernel, target and executable hashes against the
 approved candidate. Retain the workflow run and fixture provenance with
 the report. The report is unsigned and cannot certify an environment,
@@ -80,6 +83,8 @@ hardware. On a dedicated, quiet reference worker, use the same fixtures
 and commit with a fresh target and report path.
 
 ```sh
+export TATARUS_DEVCONTAINER_IMAGE=docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+docker pull "$TATARUS_DEVCONTAINER_IMAGE"
 out="$(mktemp -d)"
 python3 -B tools/ci/build_fips.py --target-dir "$out/build" --regression \
   --release-measurements --capability-report "$out/release-results.json"
