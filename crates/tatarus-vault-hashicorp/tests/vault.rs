@@ -116,14 +116,14 @@ fn a_leased_secret_is_released_with_its_lease_as_its_life() {
     let mount = &seen[1];
     assert_eq!(mount.method, Method::GET);
     assert_eq!(mount.path, format!("{MOUNTS}{VAULT_PATH}"));
-    assert_eq!(mount.token.as_deref(), Some("hvs.CAESIstandin0000"));
+    assert!(mount.token.as_deref() == Some("hvs.CAESIstandin0000"));
     assert_eq!(fake.mount_checks(), 1);
     let reads = fake.secret_reads();
     assert_eq!(reads.len(), 2);
     for read in reads {
         assert_eq!(read.path, format!("/v1/{VAULT_PATH}"));
         assert_eq!(read.tokens, 1);
-        assert_eq!(read.token.as_deref(), Some("hvs.CAESIstandin0000"));
+        assert!(read.token.as_deref() == Some("hvs.CAESIstandin0000"));
         assert!(read.body.is_empty());
     }
     assert_eq!(fake.logins(), 1);
@@ -248,7 +248,7 @@ fn nothing_is_read_from_a_mount_of_another_engine() {
     bao.store(VAULT_PATH, Stored::Leased { lease_seconds: 240 });
     vault.probe(PROBE).unwrap();
     let reply = settled(&mut vault).unwrap();
-    assert_eq!(reply.secret, bao.issued().last().unwrap().as_str());
+    assert!(reply.secret == bao.issued().last().unwrap().as_str());
 }
 
 #[test]
@@ -461,7 +461,7 @@ fn a_403_keeps_the_token_in_hand_and_each_path_has_its_own_budget() {
     );
     assert_eq!(fake.logins(), 4);
     let reply = settled(&mut vault).unwrap();
-    assert_eq!(reply.secret, fake.issued().last().unwrap().as_str());
+    assert!(reply.secret == fake.issued().last().unwrap().as_str());
     assert_eq!(fake.logins(), 4);
 }
 
@@ -582,7 +582,7 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
         "the late value was not issued"
     );
     let reply = settled(&mut vault).unwrap();
-    assert_ne!(&reply.secret, late.last().unwrap());
+    assert!(&reply.secret != late.last().unwrap());
 }
 
 #[test]
@@ -606,7 +606,7 @@ fn the_token_is_replaced_before_it_runs_out() {
     std::thread::sleep(Duration::from_millis(50));
     settled(&mut vault).unwrap();
     let read = fake.secret_reads().remove(0);
-    assert_eq!(read.token.as_deref(), Some("hvs.CAESIstandin0001"));
+    assert!(read.token.as_deref() == Some("hvs.CAESIstandin0001"));
 }
 
 #[test]
@@ -631,12 +631,12 @@ fn a_replacement_does_not_hold_up_the_reads() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(fake.secret_reads().pop().unwrap().token.unwrap(), first);
+    assert!(fake.secret_reads().pop().unwrap().token.unwrap() == first);
 
     // Once it has ended, its token is used.
     std::thread::sleep(Duration::from_millis(900));
     settled(&mut vault).unwrap();
-    assert_ne!(fake.secret_reads().pop().unwrap().token.unwrap(), first);
+    assert!(fake.secret_reads().pop().unwrap().token.unwrap() != first);
     assert_eq!(fake.logins(), 2);
 }
 
