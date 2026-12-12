@@ -111,7 +111,9 @@ the freshness ladder:
   writer has to refresh the document about once a second** for the node to
   stay fresh; a writer that stops is a node that restricts itself within
   five seconds and contains itself within fifteen minutes.
-- `trees` lists one entry per agent uid, at most 4096. A listed tree is one
+- `trees` lists one entry per agent uid, at most 4096. The file must fit
+  within 1 MiB. `StateDocument::to_json` uses compact JSON so a full table
+  fits. A listed tree is one
   the writer has seen under that heartbeat and so is live unless `killed`.
   `taint` is `{"known": {...}}`, `"assumed"` or `"unknown"`; the last two
   count as fully tainted.
@@ -124,6 +126,13 @@ that cannot be read or does not verify at a reread leaves the previous one in
 place, where it ages on the ladder, and is logged once per episode at
 `WARN`. At start the document must load and verify, so that a wrong key or a
 wrong path is a refusal to start and not a process that denies everything.
+
+Each decision reads the tree and its heartbeat from the same document.
+Timer and `SIGHUP` reloads run one at a time. During its lifetime the
+process rejects a heartbeat older than the last usable one it loaded.
+A heartbeat too far in the future does not advance that bound. Changes to
+trees between heartbeats can share a timestamp, so the writer must publish
+them in order. The process keeps no record of past heartbeats after restart.
 
 ## Run
 

@@ -13,7 +13,7 @@
 # and the identity pilot forbids init containers and these volumes. Its
 # network policy also excludes DNS and this example's destination. Keep
 # those policies intact. CI covers the pilot, not this separate design.
-# Replace the images and ConfigMap and supply the missing Engine before
+# Replace the images and ConfigMap and supply the state writer before
 # use. The Engine must serve the Unix socket in `engine` as uid 20002.
 apiVersion: v1
 kind: Pod
@@ -159,7 +159,8 @@ spec:
     - name: engine
       emptyDir:
         medium: Memory
-        sizeLimit: 1Mi
+        # Allow the active and staged 1 MiB state files during atomic replacement.
+        sizeLimit: 3Mi
     - name: credentials
       emptyDir:
         medium: Memory

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 409 of 3,889 requirements have an entry (361 of 2,757 security-critical): 8 full and 401 partial, over 827 named tests.
+Branch `main`. 409 of 3,889 requirements have an entry (361 of 2,757 security-critical): 8 full and 401 partial, over 831 named tests.
 
 ## By section
 
@@ -4727,13 +4727,14 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** For a disagreeing drill, `notice_to_deliver` overrides the desk's notice so that exactly one element differs from what the page shows: the target becomes the sink's decoy target, the key argument a decoy payee, or the compare code a different code of the same length. A code disagreement is refused for a financial transfer, for two approvers and when entry mode is requested, where the code mode is floored to entry and there is no code on the notice.
+**Shows.** For a disagreeing drill, the selection changes the pending batch before delivery so that one element differs from what the page shows: the target becomes the sink's decoy target, the key argument a decoy payee, or the compare code a different code of the same length. Recipients stay unchanged. An already delivered receipt is refused. A code disagreement requires compare mode. In entry mode the notice carries the keyed code and the page asks for it.
 
 **Does not show.** Delivery of the override through a live notifier beside the page; the notifier port belongs to the Verifier and the attack loop.
 
 Tests:
 - `tatarus-approval-drill::drill::a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element`
 - `tatarus-approval-drill::drill::a_code_disagreement_needs_compare_mode`
+- `tatarus-approval-drill::drill::a_delivered_notice_cannot_be_overridden`
 
 ### OPS-107: Other drill tickets are plausible but out of pattern
 
@@ -4753,11 +4754,12 @@ Tests:
 
 Partial; not security-critical; components at level library, none.
 
-**Shows.** The report computes, per approver group, the share of decided should-refuse drill tickets that were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported apart. Tickets that expired with no decision are counted separately and leave the denominator; a group with no decision has no rate rather than a rate of zero.
+**Shows.** The report computes, per approver group, the share of decided should-refuse drill tickets that were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported apart. Tickets that expired with no decision are counted separately and leave the denominator; a group with no decision has no rate. A repeated ticket ID invalidates the report.
 
 **Does not show.** The operating practice around the computation, namely that the attack loop issues tickets on a schedule, that the desk's decisions are collected into outcomes and that a report is produced each quarter. The rate is computed from the outcomes handed to the crate, and the operations component is not built.
 
 Tests:
+- `tatarus-approval-drill::drill::a_duplicate_refusal_cannot_lower_the_rate_to_the_threshold`
 - `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
 - `tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart`
 
@@ -4765,11 +4767,12 @@ Tests:
 
 Partial; not security-critical; components at level library, none.
 
-**Shows.** Each group's report carries, beside its false-accept rate, the median time in milliseconds from a drill ticket's arrival to its decision (the mean of the two middle values for an even count), and no median when nothing was decided.
+**Shows.** Each group's report carries, beside its false-accept rate, the median time in milliseconds from a drill ticket's arrival to its decision (the mean of the two middle values for an even count), and no median when nothing was decided. The same decided sample feeds both figures. Missing, reversed and future decision times invalidate a report. A decision at arrival counts as zero milliseconds.
 
 **Does not show.** Collecting the arrival and decision times from the desk. The median is computed from the times handed to the crate, and the operations component is not built.
 
 Tests:
+- `tatarus-approval-drill::drill::an_impossible_decision_time_is_not_a_zero_millisecond_observation`
 - `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
 - `tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart`
 
@@ -4789,11 +4792,12 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** The default threshold is 5% and is marked `proposed` in every report; a threshold set from data carries the day it was decided and is applied instead, so 7.5% is above the proposed 5% and under a set 10%.
+**Shows.** The default threshold is 5% and is marked `proposed` in every report; a threshold set from data carries the day it was decided and is applied instead, so 7.5% is above the proposed 5% and under a set 10%. Both forms round-trip in the flat report format and reject unknown threshold fields.
 
 **Does not show.** The setting itself: a quarter of drill data does not exist yet.
 
 Tests:
+- `tatarus-approval-drill::drill::strict_flat_thresholds_and_reports_round_trip`
 - `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
 - `tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed`
 
@@ -4826,7 +4830,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** At redemption, `redemption_verdict` answers `VoidDrill` for any ticket whose subject is a drill identity or whose backend is a registered sink, and `NotADrill` for an ordinary ticket; the verdict does not depend on what the approver did.
 
-**Does not show.** The Token Service calling the verdict on its redemption path; today the void holds because the sink performs nothing, not because the redemption is refused.
+**Does not show.** The Token Service and Engine applying the verdict before redemption and dispatch. A no-op sink alone cannot establish that nothing was dispatched.
 
 Tests:
 - `tatarus-approval-drill::drill::an_approval_of_a_drill_ticket_is_void_by_construction`

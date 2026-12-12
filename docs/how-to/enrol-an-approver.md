@@ -52,6 +52,14 @@ enrolment desk loads the same Registry files, so that a re-enrolment can
 name the credentials it replaces; it is reloaded with the ticket desk on
 `SIGHUP`.
 
+The ordinary signing page uses credential discovery. Choose a device that
+can store a discoverable ES256 credential with user verification. Enrolment
+on this page does not request the WebAuthn `payment.isPayment` extension.
+For Secure Payment Confirmation (SPC), provision payment credentials
+separately for this relying party and include their Registry identifiers
+in the payment route. A browser without SPC support stops on a payment
+ticket. The desk refuses plain assertions for that ticket.
+
 ## Steps
 
 1. **The approver signs in and the bridge issues a grant.** The sign-in is
@@ -103,9 +111,9 @@ name the credentials it replaces; it is reloaded with the ticket desk on
    that holds the authenticator; the page shows the person and the relying
    party, and one button. Behind it the page asks the Verifier for a
    registration challenge (`POST /enrol/{session}/challenge`, five minutes,
-   single use), calls `navigator.credentials.create` with ES256 as the only
-   algorithm, user verification required, a resident key preferred and no
-   attestation statement requested, and posts the answer
+   single use), calls `navigator.credentials.create` for a discoverable
+   (resident) ES256 key with user verification required and no attestation
+   statement requested, and posts the answer
    (`POST /enrol/{session}/attestation`). Both posts carry the page's own
    origin; nothing else may make them. The desk checks:
 
@@ -187,11 +195,11 @@ name the credentials it replaces; it is reloaded with the ticket desk on
 - The next Registry file carries the new credential under the right person,
   with `rp_id` equal to the Verifier's relying-party ID, and none of the
   identifiers in `replaces`.
-- Every desk has reloaded: an assertion from the new credential is accepted
-  on a drill ticket, and one from a replaced credential is refused with
-  `approver_not_eligible`.
-- The session has expired or been read; no open session remains for the
-  person.
+- After each desk reloads, verify that the new credential can approve a
+  drill ticket. On a separate drill ticket, an assertion from a credential
+  removed from the Registry returns `assertion_refused`.
+- The attested session accepts no further enrolment steps. Reading its
+  document leaves it available until the desk reclaims it after expiry.
 
 ## Not automated
 

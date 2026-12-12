@@ -82,12 +82,12 @@
 //! and signed into the client data (`APR-069`, `APR-077`, `THR-088`); the
 //! desk verifies the assertion with the library's payment verifier, which
 //! demands client data of type `payment.get` carrying exactly the ticket's
-//! payment fields, and records `spc_used`. A browser that offers no such
-//! confirmation falls back to a plain assertion and says so, and the desk
-//! refuses it with `403 payment_confirmation_required`: the library allows no
-//! downgrade at recording, so a ticket either requires the browser's
-//! confirmation on every assertion or takes none. Whether a route is a
-//! payment route is the intake caller's decision, per ticket.
+//! payment fields, and records `spc_used`. If the browser cannot offer
+//! confirmation, the page stops. A plain assertion sent to the desk for a
+//! payment ticket still receives `403 payment_confirmation_required`.
+//! The intake caller selects a payment route per ticket and must supply
+//! previously provisioned payment credentials. The ordinary enrolment page
+//! does not request the WebAuthn payment extension.
 //!
 //! # Out of scope
 //!

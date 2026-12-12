@@ -231,17 +231,12 @@ impl Config {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.socket.path.file_name().is_some(),
             "socket.path does not name a file"
         );
         self.table().context("destinations")?;
-        match (&self.state.verify_key, self.state.unsigned) {
-            (Some(_), true) => bail!("state names both verify_key and unsigned; choose one"),
-            (None, false) => bail!("state names neither verify_key nor unsigned; choose one"),
-            (Some(_), false) | (None, true) => {}
-        }
         self.verifier().context("state.verify_key")?;
         ensure!(
             self.limits.max_connections > 0,
@@ -267,9 +262,11 @@ impl Config {
     /// # Errors
     /// Returns an error when `verify_key` is not an Ed25519 public key.
     pub fn verifier(&self) -> Result<Verifier> {
-        match &self.state.verify_key {
-            Some(key) => Ok(Verifier::from_hex_key(key)?),
-            None => Ok(Verifier::Unsigned),
+        match (&self.state.verify_key, self.state.unsigned) {
+            (Some(_), true) => bail!("state names both verify_key and unsigned; choose one"),
+            (None, false) => bail!("state names neither verify_key nor unsigned; choose one"),
+            (Some(key), false) => Ok(Verifier::from_hex_key(key)?),
+            (None, true) => Ok(Verifier::Unsigned),
         }
     }
 
@@ -318,6 +315,7 @@ impl Config {
     /// Returns an error when the table cannot be built or the document cannot
     /// be read or does not verify.
     pub fn check(&self) -> Result<Checked> {
+        self.validate()?;
         let table = self.table().context("destinations")?;
         let state = self.state()?;
         let summary = state

@@ -194,6 +194,16 @@ async fn an_upstream_of_the_proposer_family_is_refused_at_configuration() {
         Err(DeepPathError::UpstreamFamily(_))
     ));
 
+    let served = served_pin();
+    let other_weights = tatarus_inference::ModelPin::new(
+        served.model_id(),
+        Sha256Digest::from_bytes([7; 32]),
+        served.prompt_template_digest(),
+        served.model_family(),
+    )
+    .unwrap();
+    assert!(DeepPath::new(config(served), upstream(other_weights), clock.clone()).is_err());
+
     let same_family_served = DeepPath::new(config(proposer_pin()), upstream(upstream_pin()), clock);
     assert!(matches!(
         same_family_served,
@@ -211,6 +221,11 @@ async fn an_upstream_that_answers_as_another_pin_or_the_proposer_family_is_an_ou
         audit_reply(&served_pin(), "aligned"),
         // Another status.
         Reply::status(StatusCode::INTERNAL_SERVER_ERROR),
+        // An error with a diagnostic body larger than the verdict limit.
+        Reply {
+            body: vec![b'x'; tatarus_inference::MAX_AUDIT_RESPONSE_BYTES.saturating_add(1)],
+            ..Reply::status(StatusCode::SERVICE_UNAVAILABLE)
+        },
     ]));
     let fake = Fake::spawn(
         &pki,
@@ -238,7 +253,10 @@ async fn an_upstream_that_answers_as_another_pin_or_the_proposer_family_is_an_ou
         );
         assert_ne!(outcome.outcome.action, InspectionAction::Pass);
     }
-    assert_eq!(fake.requests(), 3);
+    let hold = client.audit(&view(), DeepPathMode::Hold).await;
+    assert_eq!(hold.reason, AuditReason::Rejected(StatusCode::BAD_GATEWAY));
+    assert_eq!(hold.outcome.action, InspectionAction::Block);
+    assert_eq!(fake.requests(), 4);
     served.stop().await;
     fake.stop().await;
 }

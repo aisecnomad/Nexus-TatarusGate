@@ -37,10 +37,8 @@ use crate::wire::{AuditEnvelope, AuditRequest, ClassifyEnvelope, ClassifyRequest
 /// How large a request body may be, per route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyLimits {
-    /// The largest classification request. The default holds the client's
-    /// default windows (4,096 windows of 2 KiB would not fit; a client that
-    /// sends that many is refused with `413`, as the fast path's own bound
-    /// would refuse it).
+    /// The largest encoded classification request. The default 1 MiB cap
+    /// can reject a batch of otherwise valid windows with `413`.
     pub max_classify_body_bytes: usize,
     /// The largest audit request: goal turns, zones and sources, never
     /// values.

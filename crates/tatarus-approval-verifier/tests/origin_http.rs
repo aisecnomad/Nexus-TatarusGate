@@ -424,7 +424,7 @@ async fn an_authenticator_is_enrolled_over_the_origin() {
             common::ORIGIN,
             now,
             now.plus(Duration::from_secs(600)),
-            &[3; 16],
+            &tatarus_crypto::random::random_array::<16>().unwrap(),
         ))
         .unwrap();
     let path = format!("/enrol/{}", opened.session);

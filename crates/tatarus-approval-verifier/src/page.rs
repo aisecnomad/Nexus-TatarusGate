@@ -8,11 +8,10 @@
 //! run on the origin, and nothing on either page can load from anywhere else.
 //!
 //! For a payment ticket the signing page's script asks the browser for its own
-//! confirmation first (Secure Payment Confirmation through the Payment Request
+//! confirmation (Secure Payment Confirmation through the Payment Request
 //! API, `APR-069`, `APR-077`), so the payee and the amount are shown by the
-//! browser and signed into the client data; a browser that offers none falls
-//! back to a plain assertion and says so in the submission, which the desk
-//! refuses for a payment ticket.
+//! browser and signed into the client data. If the browser cannot confirm
+//! the payment, the page stops before requesting a plain signature.
 
 use std::sync::OnceLock;
 
@@ -77,7 +76,7 @@ function b64uToBytes(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4
 function bytesToB64u(buf){var bytes=new Uint8Array(buf);var bin='';for(var i=0;i<bytes.length;i++){bin+=String.fromCharCode(bytes[i]);}return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
 function post(path,payload){return fetch(path,{method:'POST',credentials:'omit',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){return r.json().then(function(j){return {ok:r.ok,status:r.status,body:j};},function(){return {ok:false,status:r.status,body:{}};});});}
 function paymentRequest(c){
-if(!payee||!window.PaymentRequest){return null;}
+if(!window.PaymentRequest){return null;}
 var ids=(body.getAttribute('data-credential-ids')||'').split(' ').filter(function(x){return x;}).map(b64uToBytes);
 var data={challenge:b64uToBytes(c.body.challenge),rpId:rpId,credentialIds:ids,payeeName:payee,instrument:{displayName:body.getAttribute('data-instrument'),icon:body.getAttribute('data-instrument-icon')},timeout:Math.min(c.body.expires_in_ms,300000)};
 var total={label:body.getAttribute('data-instrument'),amount:{currency:body.getAttribute('data-currency'),value:body.getAttribute('data-amount')}};
@@ -85,17 +84,23 @@ try{return new PaymentRequest([{supportedMethods:'secure-payment-confirmation',d
 }
 function plainAssertion(c){
 var options={publicKey:{challenge:b64uToBytes(c.body.challenge),rpId:rpId,userVerification:'required',timeout:Math.min(c.body.expires_in_ms,300000)}};
-say(payee?'This browser offers no payment confirmation. Trying a plain signature…':'Touch your authenticator…');
+say('Touch your authenticator…');
 return navigator.credentials.get(options).then(function(cred){return {cred:cred,spc:false};});
 }
+function unsupportedPayment(){throw new Error('Open this link in a browser that supports Secure Payment Confirmation.');}
 function assertion(c){
+if(!payee){return plainAssertion(c);}
 var request=paymentRequest(c);
-if(!request){return plainAssertion(c);}
+if(!request){return unsupportedPayment();}
 return request.canMakePayment().then(function(offered){
-if(!offered){return plainAssertion(c);}
+if(!offered){return unsupportedPayment();}
 say('Confirm the payee and the amount in your browser…');
-return request.show().then(function(response){var cred=response.details;return response.complete('success').then(function(){return {cred:cred,spc:true};});});
-},function(){return plainAssertion(c);});
+return request.show().then(function(response){
+var cred=response.details;
+// The dialog collected an assertion. Only a later dispatch can settle the payment.
+return response.complete('unknown').then(function(){return {cred:cred,spc:true};});
+});
+},unsupportedPayment);
 }
 function decide(rule,decision){
 var input=document.getElementById('entry-code');
@@ -152,7 +157,7 @@ var base='/enrol/'+encodeURIComponent(session);
 say('Asking for a challenge…');
 post(base+'/challenge',{}).then(function(c){
 if(!c.ok){throw new Error('challenge refused ('+(c.body.error||c.status)+')');}
-var options={publicKey:{challenge:b64uToBytes(c.body.challenge),rp:{id:c.body.rp_id,name:c.body.rp_name},user:{id:b64uToBytes(c.body.user_id),name:c.body.user_name,displayName:c.body.user_display_name},pubKeyCredParams:c.body.algorithms.map(function(a){return {type:'public-key',alg:a};}),authenticatorSelection:{userVerification:'required',residentKey:'preferred'},attestation:'none',timeout:Math.min(c.body.expires_in_ms,300000)}};
+var options={publicKey:{challenge:b64uToBytes(c.body.challenge),rp:{id:c.body.rp_id,name:c.body.rp_name},user:{id:b64uToBytes(c.body.user_id),name:c.body.user_name,displayName:c.body.user_display_name},pubKeyCredParams:c.body.algorithms.map(function(a){return {type:'public-key',alg:a};}),authenticatorSelection:{userVerification:'required',residentKey:'required',requireResidentKey:true},attestation:'none',timeout:Math.min(c.body.expires_in_ms,300000)}};
 say('Touch your authenticator…');
 return navigator.credentials.create(options).then(function(cred){
 var r=cred.response;

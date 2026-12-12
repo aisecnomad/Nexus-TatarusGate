@@ -59,7 +59,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -188,13 +188,13 @@ impl StateDocument {
         }
     }
 
-    /// The document as JSON text.
+    /// Compact JSON so even a full table of known taints fits [`MAX_STATE_BYTES`].
     ///
     /// # Errors
     /// Returns [`StateError::Encode`] when the document cannot be serialised,
     /// which a document built from these types never is.
     pub fn to_json(&self) -> Result<Vec<u8>, StateError> {
-        serde_json::to_vec_pretty(self).map_err(|_| {
+        serde_json::to_vec(self).map_err(|_| {
             StateError::Encode(EncodeError::Custom(
                 "the state document could not be serialised".to_owned(),
             ))
@@ -287,6 +287,9 @@ pub enum StateError {
     /// integers beyond 2^53 - 1 first, so this is a second line.
     #[error("the state document's heartbeat time is out of range")]
     Heartbeat,
+    /// A reload would move the last usable heartbeat backwards.
+    #[error("the state document predates the last verified heartbeat")]
+    OlderHeartbeat,
     /// The key is not an Ed25519 key.
     #[error("the key is not an Ed25519 key")]
     Key,
@@ -341,6 +344,9 @@ pub struct FileEgressState {
     verifier: Verifier,
     max_future_skew: Duration,
     clock: Box<dyn Clock>,
+    // Serialize the timer and SIGHUP readers from open through publication.
+    // Decisions only take the snapshot lock and never wait on file I/O.
+    last_heartbeat: Mutex<Option<UnixMillis>>,
     snapshot: RwLock<Option<Snapshot>>,
 }
 
@@ -355,6 +361,7 @@ impl FileEgressState {
             verifier,
             max_future_skew,
             clock: Box::new(SystemClock),
+            last_heartbeat: Mutex::new(None),
             snapshot: RwLock::new(None),
         }
     }
@@ -376,14 +383,27 @@ impl FileEgressState {
     ///
     /// # Errors
     /// Returns [`StateError`] when the document cannot be read or does not
-    /// verify. The previously loaded document, if any, stays in use.
+    /// verify, or its heartbeat predates the last usable one loaded by
+    /// this process. The previously loaded document, if any, stays in use.
     pub fn reload(&self) -> Result<StateSummary, StateError> {
+        let mut last = self
+            .last_heartbeat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let snapshot = self.load()?;
+        if last.is_some_and(|heartbeat| snapshot.heartbeat < heartbeat) {
+            return Err(StateError::OlderHeartbeat);
+        }
         let summary = StateSummary {
             trees: snapshot.trees.len(),
             heartbeat: snapshot.heartbeat,
             freshness: self.freshness_of(&snapshot),
         };
+        // A document too far in the future must not prevent the writer
+        // from correcting its clock. Keep the previous bound in that case.
+        if summary.freshness != Freshness::Unverified {
+            *last = Some(summary.heartbeat);
+        }
         *self
             .snapshot
             .write()
@@ -500,11 +520,15 @@ impl FileEgressState {
 }
 
 impl EgressState for FileEgressState {
-    fn tree(&self, agent_uid: u32) -> Option<TreeState> {
+    fn snapshot(&self, agent_uid: u32) -> (Option<TreeState>, Freshness) {
         let guard = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()
-            .and_then(|snapshot| snapshot.trees.get(&agent_uid).cloned())
+        let Some(snapshot) = guard.as_ref() else {
+            return (None, Freshness::Unverified);
+        };
+        (
+            snapshot.trees.get(&agent_uid).cloned(),
+            self.freshness_of(snapshot),
+        )
     }
 
     fn freshness(&self) -> Freshness {
@@ -607,6 +631,44 @@ mod tests {
     }
 
     #[test]
+    fn a_full_signed_state_fits_the_readers_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut full = body();
+        full.trees = (0..MAX_STATE_TREES)
+            .map(|i| TreeEntry {
+                agent_uid: 20_001_u32.saturating_add(u32::try_from(i).unwrap()),
+                txn: Txn::from_random(u128::try_from(i).unwrap().to_be_bytes()),
+                taint: TaintDoc::Known(TaintFlags::CLEAN),
+                killed: false,
+            })
+            .collect();
+        let state = signed_state(dir.path(), &new_key(), full, heartbeat_ms());
+        assert_eq!(state.reload().unwrap().trees, MAX_STATE_TREES);
+    }
+
+    #[test]
+    fn an_older_heartbeat_cannot_replace_a_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = new_key();
+        let state = signed_state(dir.path(), &key, body(), heartbeat_ms());
+        state.reload().unwrap();
+
+        // A tree may change before the writer sees another heartbeat.
+        let mut killed = body();
+        killed.trees[0].killed = true;
+        write(dir.path(), &StateDocument::sign(killed, &key).unwrap());
+        let latest = state.reload().unwrap();
+        assert!(state.tree(20_001).unwrap().killed);
+
+        let mut old = body();
+        old.heartbeat_unix_ms = HEARTBEAT - 1;
+        write(dir.path(), &StateDocument::sign(old, &key).unwrap());
+        assert!(matches!(state.reload(), Err(StateError::OlderHeartbeat)));
+        assert_eq!(state.summary(), Some(latest));
+        assert!(state.tree(20_001).unwrap().killed);
+    }
+
+    #[test]
     fn the_heartbeat_age_walks_the_ladder() {
         let dir = tempfile::tempdir().unwrap();
         let key = new_key();
@@ -646,6 +708,12 @@ mod tests {
         );
         beyond_skew.reload().unwrap();
         assert_eq!(beyond_skew.freshness(), Freshness::Unverified);
+
+        // A corrected, usable clock can recover from the unverified document.
+        let mut corrected = body();
+        corrected.heartbeat_unix_ms = HEARTBEAT - 301_000;
+        write(dir.path(), &StateDocument::sign(corrected, &key).unwrap());
+        assert_eq!(beyond_skew.reload().unwrap().freshness, Freshness::Fresh);
     }
 
     #[test]

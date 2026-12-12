@@ -34,7 +34,8 @@ use tatarus_approval_verifier::{
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{Clock, ManualClock, TrustDomain};
 use tatarus_crypto::{
-    Secret, SignatureAlgorithm, SigningKey, b64url_decode_strict, b64url_encode, sha256,
+    Secret, SignatureAlgorithm, SigningKey, b64url_decode_strict, b64url_encode,
+    random::random_array, sha256,
 };
 use tatarus_net::{
     Address, Client, Destination, ExpectedServer, PeerIdentity, ServerLimits, ServerTlsPolicy,
@@ -57,6 +58,10 @@ fn authenticator() -> SigningKey {
     SigningKey::generate(SignatureAlgorithm::Es256).unwrap()
 }
 
+fn grant_nonce() -> [u8; 16] {
+    random_array().unwrap()
+}
+
 fn desk(
     world: Option<&TestWorld>,
     clock: &Arc<ManualClock>,
@@ -77,7 +82,7 @@ fn open(
     clock: &ManualClock,
     bridge: &SigningKey,
     person: &str,
-    nonce: u8,
+    nonce: [u8; 16],
 ) -> Result<EnrolmentOpened, EnrolError> {
     let now = clock.now();
     desk.open(&enrolment_grant(
@@ -86,7 +91,7 @@ fn open(
         common::ORIGIN,
         now,
         now.plus(TEN_MINUTES),
-        &[nonce; 16],
+        &nonce,
     ))
 }
 
@@ -122,7 +127,7 @@ fn a_grant_opens_a_session_and_an_attestation_yields_the_registry_record() {
     let bridge = bridge();
     let desk = desk(Some(&world), &clock, &bridge, EnrolmentLimits::default());
 
-    let opened = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
+    let opened = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
     assert_eq!(opened.person, "person:erin");
     assert!(is_session_token(&opened.session));
     assert_eq!(
@@ -224,7 +229,7 @@ fn packed_self_attestation_is_accepted_and_other_formats_are_refused() {
     let desk = desk(None, &clock, &bridge, EnrolmentLimits::default());
     let key = authenticator();
 
-    let packed = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
+    let packed = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
     let outcome = attest(&desk, &packed.session, &key, &CREDENTIAL_ID, |options| {
         options.format = "packed";
     })
@@ -236,7 +241,7 @@ fn packed_self_attestation_is_accepted_and_other_formats_are_refused() {
     assert!(!document.registry_checked);
     assert!(document.replaces.is_empty());
 
-    let other = open(&desk, &clock, &bridge, "person:erin", 2).unwrap();
+    let other = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
     assert!(matches!(
         attest(&desk, &other.session, &key, &CREDENTIAL_ID, |options| {
             options.format = "fido-u2f";
@@ -262,7 +267,7 @@ fn attestations_that_do_not_match_the_ceremony_are_refused() {
     };
     let desk = desk(Some(&world), &clock, &bridge, limits);
     let key = authenticator();
-    let opened = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
+    let opened = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
     let session = opened.session.as_str();
 
     let refused = |adjust: &dyn Fn(&mut AttestationOptions<'_>)| {
@@ -358,7 +363,7 @@ fn attestations_that_do_not_match_the_ceremony_are_refused() {
         desk.attest(session, submission(&built, &CREDENTIAL_ID)),
         Err(EnrolError::Attestation(AttestationError::NoChallenge))
     ));
-    let fresh = open(&desk, &clock, &bridge, "person:erin", 2).unwrap();
+    let fresh = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
     assert!(matches!(
         desk.attest(&fresh.session, submission(&built, &CREDENTIAL_ID)),
         Err(EnrolError::Attestation(AttestationError::NoChallenge))
@@ -383,7 +388,7 @@ fn too_many_refused_attestations_void_the_session() {
     };
     let desk = desk(None, &clock, &bridge, limits);
     let key = authenticator();
-    let opened = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
+    let opened = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
     let wrong = |options: &mut AttestationOptions<'_>| options.origin = "https://evil.example";
     for _ in 0..2 {
         assert!(matches!(
@@ -421,15 +426,18 @@ fn grants_are_verified_before_a_session_opens() {
     let other = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let soon = T0.plus(TEN_MINUTES);
 
-    let grant = |signer: &SigningKey, origin: &str, issued, expires, nonce: u8| {
-        enrolment_grant(signer, "person:erin", origin, issued, expires, &[nonce; 16])
+    // Refused grants do not consume this nonce. After the first accepted
+    // grant, even a newly signed payload with the same nonce is a replay.
+    let nonce = grant_nonce();
+    let grant = |signer: &SigningKey, origin: &str, issued, expires, nonce: [u8; 16]| {
+        enrolment_grant(signer, "person:erin", origin, issued, expires, &nonce)
     };
     assert!(matches!(
-        desk.open(&grant(&other, common::ORIGIN, T0, soon, 1)),
+        desk.open(&grant(&other, common::ORIGIN, T0, soon, nonce)),
         Err(EnrolError::GrantRefused("signature"))
     ));
     assert!(matches!(
-        desk.open(&grant(&bridge, "https://evil.example", T0, soon, 1)),
+        desk.open(&grant(&bridge, "https://evil.example", T0, soon, nonce)),
         Err(EnrolError::GrantRefused("origin"))
     ));
     assert!(matches!(
@@ -438,7 +446,7 @@ fn grants_are_verified_before_a_session_opens() {
             "https://approve.eval.example/",
             T0,
             soon,
-            1
+            nonce
         )),
         Err(EnrolError::GrantRefused("origin"))
     ));
@@ -448,13 +456,13 @@ fn grants_are_verified_before_a_session_opens() {
             common::ORIGIN,
             T0.minus(Duration::from_secs(1200)),
             T0.minus(TEN_MINUTES),
-            1
+            nonce
         )),
         Err(EnrolError::GrantRefused("expired"))
     ));
     // A grant that never was valid is a lifetime error, not an expiry.
     assert!(matches!(
-        desk.open(&grant(&bridge, common::ORIGIN, T0, T0, 1)),
+        desk.open(&grant(&bridge, common::ORIGIN, T0, T0, nonce)),
         Err(EnrolError::GrantRefused("lifetime"))
     ));
     assert!(matches!(
@@ -463,12 +471,12 @@ fn grants_are_verified_before_a_session_opens() {
             common::ORIGIN,
             T0,
             T0.plus(Duration::from_secs(2 * 3600)),
-            1
+            nonce
         )),
         Err(EnrolError::GrantRefused("lifetime"))
     ));
     assert!(matches!(
-        desk.open(&grant(&bridge, common::ORIGIN, soon, T0, 1)),
+        desk.open(&grant(&bridge, common::ORIGIN, soon, T0, nonce)),
         Err(EnrolError::GrantRefused("lifetime"))
     ));
     assert!(matches!(
@@ -477,7 +485,7 @@ fn grants_are_verified_before_a_session_opens() {
             common::ORIGIN,
             T0.plus(Duration::from_secs(300)),
             T0.plus(Duration::from_secs(900)),
-            1
+            nonce
         )),
         Err(EnrolError::GrantRefused("not yet valid"))
     ));
@@ -488,18 +496,18 @@ fn grants_are_verified_before_a_session_opens() {
             common::ORIGIN,
             T0.plus(Duration::from_secs(30)),
             soon,
-            9
+            grant_nonce()
         ))
         .is_ok()
     );
 
     // A nonce is accepted once.
     assert!(
-        desk.open(&grant(&bridge, common::ORIGIN, T0, soon, 1))
+        desk.open(&grant(&bridge, common::ORIGIN, T0, soon, nonce))
             .is_ok()
     );
     assert!(matches!(
-        desk.open(&grant(&bridge, common::ORIGIN, T0, soon, 1)),
+        desk.open(&grant(&bridge, common::ORIGIN, T0, soon, nonce)),
         Err(EnrolError::GrantRefused("replayed"))
     ));
     assert!(matches!(
@@ -508,7 +516,7 @@ fn grants_are_verified_before_a_session_opens() {
             common::ORIGIN,
             T0.plus(Duration::from_secs(1)),
             soon,
-            1
+            nonce
         )),
         Err(EnrolError::GrantRefused("replayed"))
     ));
@@ -520,7 +528,7 @@ fn grants_are_verified_before_a_session_opens() {
         origin: common::ORIGIN.to_owned(),
         issued_at: T0,
         expires_at: soon,
-        nonce: b64url_encode(&[2; 16]),
+        nonce: b64url_encode(&grant_nonce()),
     })
     .unwrap();
     assert!(matches!(
@@ -573,7 +581,7 @@ fn grants_are_verified_before_a_session_opens() {
             common::ORIGIN,
             T0,
             soon,
-            &[3; 8]
+            &random_array::<8>().unwrap()
         )),
         Err(EnrolError::GrantMalformed("nonce"))
     ));
@@ -597,10 +605,11 @@ fn sessions_are_bounded_and_end_with_their_grant() {
         ..EnrolmentLimits::default()
     };
     let desk = desk(None, &clock, &bridge, limits);
-    let first = open(&desk, &clock, &bridge, "person:erin", 1).unwrap();
-    let second = open(&desk, &clock, &bridge, "person:frank", 2).unwrap();
+    let grace_nonce = grant_nonce();
+    let first = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
+    let second = open(&desk, &clock, &bridge, "person:frank", grant_nonce()).unwrap();
     assert!(matches!(
-        open(&desk, &clock, &bridge, "person:grace", 3),
+        open(&desk, &clock, &bridge, "person:grace", grace_nonce),
         Err(EnrolError::Full)
     ));
     assert_eq!(desk.held(), 2);
@@ -619,7 +628,7 @@ fn sessions_are_bounded_and_end_with_their_grant() {
     assert_eq!(desk.page(&second.session).unwrap().expires_in_ms, 0);
 
     // The expired ones make room, and are then gone.
-    let third = open(&desk, &clock, &bridge, "person:grace", 3).unwrap();
+    let third = open(&desk, &clock, &bridge, "person:grace", grace_nonce).unwrap();
     assert_eq!(desk.held(), 1);
     assert!(matches!(
         desk.status(&first.session),
@@ -647,7 +656,7 @@ fn a_re_enrolment_names_the_credentials_it_replaces() {
     // Alice already holds two credentials; the document names both so that
     // the administrators revoke them when they sign the new one in
     // (`KEY-086`).
-    let opened = open(&desk, &clock, &bridge, "person:alice", 1).unwrap();
+    let opened = open(&desk, &clock, &bridge, "person:alice", grant_nonce()).unwrap();
     attest(&desk, &opened.session, &key, &CREDENTIAL_ID, |_| {}).unwrap();
     let document = desk.status(&opened.session).unwrap().document.unwrap();
     assert!(document.registry_checked);
@@ -675,7 +684,7 @@ fn a_re_enrolment_names_the_credentials_it_replaces() {
     );
 
     // A person the Registry does not know replaces nothing.
-    let fresh = open(&desk, &clock, &bridge, "person:erin", 2).unwrap();
+    let fresh = open(&desk, &clock, &bridge, "person:erin", grant_nonce()).unwrap();
     attest(&desk, &fresh.session, &authenticator(), &[0x5e; 32], |_| {}).unwrap();
     let document = desk.status(&fresh.session).unwrap().document.unwrap();
     assert!(document.registry_checked);
@@ -773,7 +782,7 @@ async fn only_enrolment_callers_open_sessions_through_the_api() {
         common::ORIGIN,
         now,
         now.plus(TEN_MINUTES),
-        &[4; 16],
+        &grant_nonce(),
     );
     let timeout = Duration::from_secs(5);
 
@@ -912,7 +921,7 @@ async fn the_desk_api_serves_the_enrolment_routes_once_attached() {
     let desk = Arc::new(LocalDesk::new(
         world.registry_with(|_| {}),
         rp(),
-        Secret::new(&[7; 32]),
+        Secret::random().unwrap(),
         transport.clock.clone(),
         DeskLimits::default(),
     ));
@@ -943,7 +952,7 @@ async fn the_desk_api_serves_the_enrolment_routes_once_attached() {
         common::ORIGIN,
         now,
         now.plus(TEN_MINUTES),
-        &[5; 16],
+        &grant_nonce(),
     );
 
     // Intake and ceremony callers are not enrolment callers, and the other

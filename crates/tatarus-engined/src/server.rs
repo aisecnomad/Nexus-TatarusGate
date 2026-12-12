@@ -174,6 +174,7 @@ impl Engined {
     /// wrong path is a refusal to start and not a process that denies
     /// everything.
     pub fn bind(config: &Config) -> Result<Self> {
+        config.validate()?;
         let table = config.table().context("destinations")?;
         let state = Arc::new(config.state()?);
         let summary = state
