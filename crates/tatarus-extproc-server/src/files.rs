@@ -459,7 +459,7 @@ pub struct InputPaths {
 pub struct Inputs {
     paths: InputPaths,
     trust_domain: TrustDomain,
-    registry_guard: VersionGuard,
+    registry_guard: Arc<VersionGuard>,
     policy: EngineBundleLoader,
     /// The schema text the running bundle was proved against.
     policy_schema: String,
@@ -475,6 +475,24 @@ pub struct Loaded {
 }
 
 impl Inputs {
+    /// Open the gateway revocation stream against the same durable state as the Registry.
+    ///
+    /// # Errors
+    /// Returns an error if the stream, keys or retained history are invalid.
+    pub fn revocation_replica(
+        &self,
+        cluster: &str,
+        entry_key: tatarus_crypto::PublicKey,
+        freshness_key: tatarus_crypto::PublicKey,
+    ) -> anyhow::Result<tatarus_revocation_state::revocation::Replica> {
+        tatarus_revocation_state::revocation::Replica::retained(
+            cluster,
+            entry_key,
+            freshness_key,
+            Arc::clone(&self.registry_guard),
+        )
+    }
+
     /// Reads and checks the signed state, for a server in `trust_domain`.
     ///
     /// The Registry's guard accepts the Registry as soon as it verifies; the
@@ -520,7 +538,7 @@ impl Inputs {
             Self {
                 paths,
                 trust_domain,
-                registry_guard,
+                registry_guard: Arc::new(registry_guard),
                 policy,
                 policy_schema: schema.text().to_owned(),
             },
