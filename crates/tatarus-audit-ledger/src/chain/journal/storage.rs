@@ -121,10 +121,12 @@ impl<'a> Storage<'a> {
     // Each committed frame gets a different key, including after process restarts.
     // A retried uncommitted position still gets a fresh random AES-GCM nonce.
     fn frame_key(&self, aad: &[u8]) -> Result<SealingKey, Error> {
+        // Extract with the trusted ledger/partition binding. The fixed domain
+        // label and framed position are HKDF info, identical on replay.
         let key = hkdf_sha256_secret::<32>(
             self.key.expose_secret(),
-            b"tatarusgate/v1/derive/audit_journal",
-            &[aad],
+            self.binding.as_bytes(),
+            &[b"tatarusgate/v1/derive/audit_journal", aad],
         )
         .map_err(|_| Error::Authentication)?;
         SealingKey::new(&key).map_err(|_| Error::Authentication)

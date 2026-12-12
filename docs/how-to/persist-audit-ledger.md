@@ -19,8 +19,10 @@ commit a backend transaction.
    Authorize operator quarantine against the specific replica and sequences.
 3. Obtain a dedicated 32-byte secret from trusted custody. The journal derives
    a separate AES-256-GCM key for each committed position with HKDF-SHA-256,
-   binding the ledger, partition, offset and preceding digest. Preserve this
-   secret for recovery. Changing it in place makes history unreadable.
+   using the digest of the framed journal kind, ledger ID and partition as
+   salt. The derivation label and associated data bind the key to the purpose,
+   offset and preceding digest. Preserve the secret for recovery. Changing
+   it in place makes history unreadable.
 4. Call `create` only at first boot. Register chains and ingest signed receipts
    and checkpoints through the durable handle. Supply trusted clock readings.
    Keep blocking storage calls off the async request loop. Events are limited
@@ -38,6 +40,14 @@ commit a backend transaction.
    clock check refuses the retry. Check the head even after a refusal.
    Repeated attempts with no state change leave the head unchanged. Monitor
    retry failures separately and back off during a Key Manager outage.
+
+## Pre-merge test journals
+
+The earlier experimental build at `a057b6c2` used a fixed HKDF salt.
+Keep its binary, journal, key and witness together for readback. Verify and
+archive its signed evidence before starting a new journal in fresh directories.
+Opening the experimental log with this build fails authentication. Never
+overwrite that log or its witness.
 
 ## Recover and verify
 

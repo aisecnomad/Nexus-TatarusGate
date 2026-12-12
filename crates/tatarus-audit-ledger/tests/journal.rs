@@ -19,7 +19,7 @@ use tatarus_audit_ledger::{
     NodeInstanceId, ReplicaLimits, SignedCheckpoint, SignedReceipt,
 };
 use tatarus_core::{Jti, Namespace, OperationId, UnixMillis};
-use tatarus_crypto::{Secret, Signer, sha256};
+use tatarus_crypto::{Secret, Signer, aead::SealingKey, frame_fields, hkdf_sha256_secret, sha256};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -243,6 +243,29 @@ fn disconnected_gap_pending_key_and_operator_quarantine_are_retained() {
         .unwrap()
         .verify_stored_checkpoint(&inst, 2, &world.roots)
         .unwrap();
+}
+
+#[test]
+fn genesis_uses_the_partition_binding_as_hkdf_salt() {
+    let f = Fixture::new();
+    let config = f.config();
+    let binding = sha256(&frame_fields(&[
+        b"audit-journal-v1",
+        config.identity.as_str().as_bytes(),
+        config.partition.as_str().as_bytes(),
+    ]));
+    drop(DurableAuditLedger::create(config).unwrap());
+    let log = fs::read(f.data.path().join("audit.log")).unwrap();
+    let aad = frame_fields(&[binding.as_bytes(), &0u64.to_be_bytes(), binding.as_bytes()]);
+    let key = hkdf_sha256_secret::<32>(
+        f.key.expose_secret(),
+        binding.as_bytes(),
+        &[b"tatarusgate/v1/derive/audit_journal", &aad],
+    )
+    .unwrap();
+    let seal = SealingKey::new(&key).unwrap();
+    // Skip the four-byte length prefix and authenticate the first frame.
+    assert!(seal.open(&aad, &log[4..]).is_ok());
 }
 
 #[test]
