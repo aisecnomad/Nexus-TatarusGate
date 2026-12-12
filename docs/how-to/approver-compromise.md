@@ -85,10 +85,11 @@ be in someone else's hands.
    uses 30 days; the requirement leaves the window open (`OPS-070`,
    `OPS-Q9`). Use the approval records the deployment keeps. The Verifier
    keeps no approval history: its tickets are in memory and are lost when
-   the desk restarts. At redemption the Token Service produces a Receipt WAL
-   `ApprovalUse` entry with each approver's person and key id, but the
-   shipped `tatarus-tokend` never reaches it. Check the ticket, credential
-   and rule evidence the deployment kept from the desk's ticket status. No
+   the desk restarts. At redemption the Token Service returns a Receipt WAL
+   `ApprovalUse` statement with each approver's person and key id. The host
+   that calls it signs and writes it, and the shipped `tatarus-tokend` never
+   reaches it. Check the ticket, credential and rule evidence the deployment
+   kept from the desk's ticket status. No
    component records the authenticator counter of an approval. The kernel
    returns it and stores none
    ([DOC-3](../kernel/known-limits.md#library-claims-that-are-not-a-live-control-tg-aud-077)),
@@ -158,8 +159,10 @@ check exists only in a redeemer the deployment builds on the library.
 The Registry publisher, cancellation and redemption controls and durable
 approval history, including the authenticator counter of each approval,
 require deployment integrations. The 5-minute target of `OPS-069` depends on
-them. The quarterly revoked-credential check (see Drill) has no tool behind it. The re-enrolment ceremony runs on
-the Verifier ([enrol an approver](enrol-an-approver.md)), but the identity
-provider's sign-in, the bridge that signs the enrolment grant, the
-two-signer Registry signing of the result and dropping the replaced
-credential from the file stay out of band.
+the first three. The review of recent approvals (`OPS-070`) depends on the
+history. The quarterly revoked-credential check (see Drill) has no tool
+behind it. The re-enrolment ceremony runs on the Verifier
+([enrol an approver](enrol-an-approver.md)), but the identity provider's
+sign-in, the bridge that signs the enrolment grant, the two-signer Registry
+signing of the result and dropping the replaced credential from the file stay
+out of band.
