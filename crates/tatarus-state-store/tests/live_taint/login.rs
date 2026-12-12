@@ -41,6 +41,16 @@ fn step(tenant: &str, event: &str, nonce: &str, timeout: &str) -> String {
     )
 }
 
+/// An observe carries no nonce and no timeout, so it has no nonce argument.
+fn observe_step(tenant: &str) -> String {
+    format!(
+        "tatarus_taint.step({}, {}, 1, {}, NULL, NULL, false, false, '{{}}')",
+        literal(tenant),
+        literal(TREE),
+        literal("observe")
+    )
+}
+
 /// A login with the documented tenant grants and no binding of its own.
 fn provision(world: &World, login: &str) {
     let name = ident(login);
@@ -108,7 +118,7 @@ fn the_binding_admits_only_the_exact_login() {
                 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA tatarus_taint TO writer_member",
             );
         }
-        let observe = step("shop", "observe", "NULL", "NULL");
+        let observe = observe_step("shop");
         refused(&world, &login, &observe, "taint request refused");
         let begin = step("shop", "begin", &nonce, "60000");
         refused(&world, &login, &begin, "taint request refused");
