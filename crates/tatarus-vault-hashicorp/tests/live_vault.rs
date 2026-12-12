@@ -1,0 +1,597 @@
+//! The adapter against a real Vault.
+//!
+//! Ignored unless asked for, and they need a Vault binary:
+//!
+//! ```text
+//! TATARUS_VAULT_BIN=/path/to/vault \
+//!   cargo test -p tatarus-vault-hashicorp --test live_vault -- --ignored --test-threads=1
+//! ```
+//!
+//! Each test starts its own development server, with a second listener
+//! that proves Vault's SPIFFE ID with a certificate from the test's
+//! authority, and configures it through the development listener as root:
+//! the certificate auth method with a role for the gateway's SPIFFE ID, a
+//! policy, and secrets. The tests that need a dynamic secret also need
+//! `TATARUS_VAULT_POSTGRES_URL`, the URL of a PostgreSQL server Vault's
+//! database engine may create roles in (an administrator, with the
+//! password in the URL), and `psql` on the path.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+mod common;
+
+use std::io::Write as _;
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{World, gateway, reference, spec, spiffe, vault_id};
+use tatarus_core::{BackendName, Clock, ManualClock, SpiffeId, Subject, SystemClock, UnixMillis};
+use tatarus_net::{Address, Destination, ExpectedServer};
+use tatarus_vault::{
+    CallerRole, CredentialError, CredentialReleaseRequest, DelegationTokenProof, ExternalVaultPort,
+    ReleaseOutcome, ReleaseProof, RouteKind, VAULT_DEADLINE, VaultBroker, VaultError,
+};
+use tatarus_vault_hashicorp::{CertLogin, HashiCorpConfig, HashiCorpVault, SecretSpec};
+
+const ROOT: &str = "tatarus-live-root";
+const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A Vault development server, with a mutual TLS listener for the adapter.
+struct LiveVault {
+    bin: PathBuf,
+    dir: tempfile::TempDir,
+    child: Child,
+    dev: String,
+    tls: SocketAddr,
+}
+
+impl LiveVault {
+    fn start(world: &World) -> Self {
+        let bin = PathBuf::from(
+            std::env::var_os("TATARUS_VAULT_BIN")
+                .expect("set TATARUS_VAULT_BIN to the path of a vault binary"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let issued = world
+            .ca
+            .issue_workload(
+                &vault_id(),
+                None,
+                Duration::from_secs(3_600),
+                SystemClock.now(),
+            )
+            .unwrap();
+        std::fs::write(dir.path().join("vault.pem"), issued.cert_chain_pem()).unwrap();
+        std::fs::write(dir.path().join("vault.key"), issued.private_key_pem()).unwrap();
+        std::fs::write(dir.path().join("bundle.pem"), world.ca.bundle_pem()).unwrap();
+        let tls: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let dev = format!("127.0.0.1:{}", free_port());
+        let d = dir.path().display();
+        std::fs::write(
+            dir.path().join("listener.hcl"),
+            format!(
+                "listener \"tcp\" {{\n  address = \"{tls}\"\n  tls_cert_file = \"{d}/vault.pem\"\n  tls_key_file = \"{d}/vault.key\"\n  tls_client_ca_file = \"{d}/bundle.pem\"\n}}\n"
+            ),
+        )
+        .unwrap();
+        let log = std::fs::File::create(dir.path().join("vault.log")).unwrap();
+        let child = Command::new(&bin)
+            .args([
+                "server",
+                "-dev",
+                "-dev-no-store-token",
+                &format!("-dev-root-token-id={ROOT}"),
+                &format!("-dev-listen-address={dev}"),
+                &format!("-config={d}/listener.hcl"),
+            ])
+            .env_clear()
+            .env("HOME", dir.path())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let vault = Self {
+            bin,
+            dir,
+            child,
+            dev,
+            tls,
+        };
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while !vault.try_cli(&["status"], None).0 {
+            assert!(
+                Instant::now() < give_up,
+                "vault did not start: {}",
+                vault.log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        vault
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("vault.log")).unwrap_or_default()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn try_cli(&self, args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
+        let mut child = Command::new(&self.bin)
+            .args(args)
+            .env_clear()
+            .env("HOME", self.dir.path())
+            .env("VAULT_ADDR", format!("http://{}", self.dev))
+            .env("VAULT_TOKEN", ROOT)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(input) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// Runs the Vault CLI as root against the development listener.
+    fn cli(&self, args: &[&str]) -> String {
+        self.cli_with(args, None)
+    }
+
+    fn cli_with(&self, args: &[&str], stdin: Option<&str>) -> String {
+        let (ok, stdout, stderr) = self.try_cli(args, stdin);
+        assert!(ok, "vault {args:?}: {stderr}");
+        stdout
+    }
+
+    /// The certificate auth method with a role for the gateway, a policy
+    /// that reads the paths of these tests, and the secrets Vault stores.
+    fn configure(&self) {
+        let bundle = format!("certificate=@{}", self.path("bundle.pem").display());
+        self.cli(&["auth", "enable", "cert"]);
+        self.cli(&[
+            "write",
+            "auth/cert/certs/tatarus",
+            &bundle,
+            &format!("allowed_uri_sans={}", gateway()),
+            "token_policies=egress",
+            "token_ttl=300",
+        ]);
+        self.cli_with(
+            &["policy", "write", "egress", "-"],
+            Some(
+                "path \"kv1/finance/*\" { capabilities = [\"read\"] }\n\
+                 path \"secret/data/finance/*\" { capabilities = [\"read\"] }\n\
+                 path \"database/creds/billing\" { capabilities = [\"read\"] }\n",
+            ),
+        );
+        self.cli(&["secrets", "enable", "-path=kv1", "-version=1", "kv"]);
+        self.cli(&[
+            "write",
+            "kv1/finance/with-ttl",
+            "password=A1a-stored-value",
+            "ttl=60s",
+        ]);
+        self.cli(&["write", "kv1/finance/plain", "password=A1a-stored-value"]);
+        self.cli(&[
+            "kv",
+            "put",
+            "secret/finance/api",
+            "password=A1a-stored-value",
+        ]);
+        self.cli(&["secrets", "enable", "-path=other", "-version=1", "kv"]);
+        self.cli(&["write", "other/api", "password=A1a-stored-value"]);
+    }
+
+    /// Vault's database engine on the PostgreSQL at `url`, with a role whose
+    /// credentials live four minutes.
+    fn configure_database(&self, url: &str) {
+        self.cli(&["secrets", "enable", "database"]);
+        self.cli(&[
+            "write",
+            "database/config/billing",
+            "plugin_name=postgresql-database-plugin",
+            &format!("connection_url={url}"),
+            "allowed_roles=billing",
+            "verify_connection=true",
+        ]);
+        self.cli(&[
+            "write",
+            "database/roles/billing",
+            "db_name=billing",
+            "creation_statements=CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}';",
+            "default_ttl=4m",
+            "max_ttl=4m",
+        ]);
+    }
+
+    /// The accessors of the tokens the certificate method issued.
+    fn accessors(&self) -> Vec<String> {
+        let listed = self.cli(&["list", "-format=json", "auth/token/accessors"]);
+        let accessors: Vec<String> = serde_json::from_str(&listed).unwrap();
+        accessors
+            .into_iter()
+            .filter(|accessor| {
+                let token = self.cli(&["token", "lookup", "-format=json", "-accessor", accessor]);
+                let token: serde_json::Value = serde_json::from_str(&token).unwrap();
+                token["data"]["path"] == "auth/cert/login"
+            })
+            .collect()
+    }
+
+    fn config(&self, secrets: Vec<SecretSpec>) -> HashiCorpConfig {
+        HashiCorpConfig {
+            server: Destination {
+                address: Address::from(self.tls),
+                expected: ExpectedServer::Exact(vault_id()),
+            },
+            login: CertLogin::cert("tatarus"),
+            secrets,
+        }
+    }
+
+    /// The adapter, as `id`, dating credentials from `clock`.
+    fn adapter(
+        &self,
+        world: &World,
+        id: &SpiffeId,
+        secrets: Vec<SecretSpec>,
+        clock: Arc<dyn Clock>,
+    ) -> HashiCorpVault {
+        HashiCorpVault::start(self.config(secrets), world.client(id), clock).unwrap()
+    }
+}
+
+impl Drop for LiveVault {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+fn manual() -> Arc<dyn Clock> {
+    Arc::new(ManualClock::new(T0))
+}
+
+/// The stored secrets, each named by its own reference.
+fn stored() -> Vec<SecretSpec> {
+    vec![
+        spec("finance/with-ttl", "kv1/finance/with-ttl"),
+        spec("finance/plain", "kv1/finance/plain"),
+        spec("finance/kv2", "secret/data/finance/api"),
+        spec("finance/other", "other/api"),
+        spec("finance/missing", "kv1/finance/missing"),
+    ]
+}
+
+fn named(reference: &str) -> tatarus_vault::VaultSecretRef {
+    tatarus_vault::VaultSecretRef::new(
+        tatarus_vault::ExternalVaultKind::HashiCorpVault,
+        common::TENANT,
+        reference,
+    )
+    .unwrap()
+}
+
+fn read(vault: &mut HashiCorpVault, reference: &str) -> Result<(), VaultError> {
+    vault
+        .fetch_short_lived_credential(&named(reference), VAULT_DEADLINE)
+        .map(drop)
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN"]
+fn live_a_value_vault_stores_is_never_released() {
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    let mut adapter = vault.adapter(&world, &gateway(), stored(), manual());
+    adapter.probe(Duration::from_secs(5)).unwrap();
+    let forbidden = Err(VaultError::NonCompliantCredential(
+        CredentialError::ForbiddenCredentialKind,
+    ));
+    // Version 1 with a `ttl`, version 1 without, version 2.
+    assert_eq!(read(&mut adapter, "finance/with-ttl"), forbidden);
+    assert_eq!(read(&mut adapter, "finance/plain"), forbidden);
+    assert_eq!(read(&mut adapter, "finance/kv2"), forbidden);
+    // A path the policy does not allow, and one with nothing in it.
+    assert_eq!(
+        read(&mut adapter, "finance/other"),
+        Err(VaultError::SecretNotFound)
+    );
+    assert_eq!(
+        read(&mut adapter, "finance/missing"),
+        Err(VaultError::SecretNotFound)
+    );
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN"]
+fn live_only_the_configured_identity_logs_in() {
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    // An SVID of the same trust domain, for another workload.
+    let mut other = vault.adapter(&world, &spiffe("billing-agent"), stored(), manual());
+    assert_eq!(
+        other.probe(Duration::from_secs(5)),
+        Err(VaultError::Unavailable)
+    );
+    assert_eq!(
+        read(&mut other, "finance/plain"),
+        Err(VaultError::Unavailable)
+    );
+    // The gateway, through a role that names another SPIFFE ID.
+    vault.cli(&[
+        "write",
+        "auth/cert/certs/tatarus",
+        &format!("certificate=@{}", vault.path("bundle.pem").display()),
+        &format!("allowed_uri_sans={}", spiffe("someone-else")),
+        "token_policies=egress",
+    ]);
+    let mut gateway = vault.adapter(&world, &gateway(), stored(), manual());
+    assert_eq!(
+        gateway.probe(Duration::from_secs(5)),
+        Err(VaultError::Unavailable)
+    );
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN"]
+fn live_the_listener_must_prove_the_configured_identity() {
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    let mut config = vault.config(stored());
+    config.server.expected = ExpectedServer::Exact(spiffe("not-vault"));
+    let mut adapter = HashiCorpVault::start(config, world.client(&gateway()), manual()).unwrap();
+    assert_eq!(
+        adapter.probe(Duration::from_secs(5)),
+        Err(VaultError::Unavailable)
+    );
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN"]
+fn live_a_revoked_token_is_replaced() {
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    let mut adapter = vault.adapter(&world, &gateway(), stored(), manual());
+    adapter.probe(Duration::from_secs(5)).unwrap();
+    let forbidden = Err(VaultError::NonCompliantCredential(
+        CredentialError::ForbiddenCredentialKind,
+    ));
+    // A stored value is refused by the adapter only once Vault has answered
+    // `200`, so the answer shows that the read was allowed.
+    assert_eq!(read(&mut adapter, "finance/plain"), forbidden);
+    let first = vault.accessors();
+    assert_eq!(first.len(), 1, "{first:?}");
+    vault.cli(&["lease", "revoke", "-prefix", "auth/cert"]);
+    assert!(vault.accessors().is_empty());
+    // The read finds its token revoked, logs in once more, and is allowed.
+    assert_eq!(read(&mut adapter, "finance/plain"), forbidden);
+    let second = vault.accessors();
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_ne!(second, first);
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN"]
+fn live_a_sealed_vault_is_an_outage() {
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    let mut adapter = vault.adapter(&world, &gateway(), stored(), manual());
+    adapter.probe(Duration::from_secs(5)).unwrap();
+    vault.cli(&["operator", "seal"]);
+    assert_eq!(
+        read(&mut adapter, "finance/plain"),
+        Err(VaultError::Unavailable)
+    );
+    assert_eq!(
+        adapter.probe(Duration::from_secs(5)),
+        Err(VaultError::Unavailable)
+    );
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN"]
+fn live_reads_answer_inside_the_deadline() {
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    let mut adapter = vault.adapter(&world, &gateway(), stored(), manual());
+    adapter.probe(Duration::from_secs(5)).unwrap();
+    let mut times = Vec::new();
+    for _ in 0..200 {
+        let started = Instant::now();
+        assert_eq!(
+            read(&mut adapter, "finance/plain"),
+            Err(VaultError::NonCompliantCredential(
+                CredentialError::ForbiddenCredentialKind
+            ))
+        );
+        times.push(started.elapsed());
+    }
+    times.sort();
+    eprintln!(
+        "200 reads of a stored secret: median {:?}, 99th percentile {:?}, slowest {:?}",
+        times[100], times[197], times[199]
+    );
+    assert!(times[199] < VAULT_DEADLINE);
+}
+
+/// The PostgreSQL URL for Vault, and where `psql` reaches the same server.
+fn postgres() -> (String, String, String) {
+    let url = std::env::var("TATARUS_VAULT_POSTGRES_URL")
+        .expect("set TATARUS_VAULT_POSTGRES_URL to an administrator's PostgreSQL URL");
+    let authority = url
+        .split_once('@')
+        .map(|(_, rest)| rest.split(['/', '?']).next().unwrap().to_owned())
+        .expect("a URL with user@host:port");
+    let (host, port) = authority.rsplit_once(':').unwrap();
+    (url.clone(), host.to_owned(), port.to_owned())
+}
+
+/// Whether `user` can log in to PostgreSQL with `password`.
+fn logs_in(host: &str, port: &str, user: &str, password: &str) -> bool {
+    Command::new("psql")
+        .args([
+            "-h", host, "-p", port, "-U", user, "-d", "postgres", "-Atc", "select 1",
+        ])
+        .env("PGPASSWORD", password)
+        .env("PGCONNECT_TIMEOUT", "5")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// The roles Vault's database engine made.
+fn vault_roles(url: &str) -> Vec<String> {
+    let output = Command::new("psql")
+        .args([
+            url,
+            "-Atc",
+            "select rolname from pg_roles where rolname like 'v-%' order by rolname",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN, TATARUS_VAULT_POSTGRES_URL and psql"]
+fn live_a_database_credential_is_released_with_its_lease_and_ends_with_it() {
+    let (url, host, port) = postgres();
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    vault.configure_database(&url);
+    let before = vault_roles(&url);
+    let mut adapter = vault.adapter(
+        &world,
+        &gateway(),
+        vec![spec(common::REFERENCE, "database/creds/billing")],
+        manual(),
+    );
+    adapter.probe(Duration::from_secs(5)).unwrap();
+
+    let target = BackendName::parse("billing-api").unwrap();
+    let secret = reference().with_bound_backend(target.clone());
+    let proof = ReleaseProof::DelegationToken(DelegationTokenProof {
+        token_id: "jti_live".to_owned(),
+        subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
+        tenant_id: common::TENANT.to_owned(),
+        audience: target.clone(),
+        expires_at: T0.plus(Duration::from_secs(600)),
+        revoked: false,
+        approval_digest: None,
+    });
+    let mut broker = VaultBroker::default();
+    let request = CredentialReleaseRequest {
+        caller_role: CallerRole::EgressGateway,
+        route_kind: RouteKind::ToolBackend,
+        target_backend: &target,
+        requires_brokered_credential: true,
+        secret_ref: Some(&secret),
+        proof: Some(&proof),
+        required_approval_digest: None,
+        action_digest: None,
+    };
+    let credential = match broker.release_for_egress(&request, &mut adapter, T0) {
+        ReleaseOutcome::Released { credential, .. } => credential,
+        other @ (ReleaseOutcome::NotRequired
+        | ReleaseOutcome::Denied { .. }
+        | ReleaseOutcome::Outage(_)) => panic!("{other:?}"),
+    };
+    // The role's four minutes, counted from when the read was asked.
+    assert_eq!(credential.expires_at(), T0.plus(Duration::from_secs(240)));
+    let password = credential.format_egress_header_value();
+
+    // It is a working credential, of one role Vault made for this lease.
+    let made: Vec<String> = vault_roles(&url)
+        .into_iter()
+        .filter(|role| !before.contains(role))
+        .collect();
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert!(logs_in(&host, &port, &made[0], &password));
+
+    // A second release is a second lease and a second role.
+    let second = match broker.release_for_egress(&request, &mut adapter, T0) {
+        ReleaseOutcome::Released { credential, .. } => credential,
+        other @ (ReleaseOutcome::NotRequired
+        | ReleaseOutcome::Denied { .. }
+        | ReleaseOutcome::Outage(_)) => panic!("{other:?}"),
+    };
+    assert_ne!(second.format_egress_header_value(), password);
+    assert_eq!(
+        vault_roles(&url)
+            .iter()
+            .filter(|r| !before.contains(r))
+            .count(),
+        2
+    );
+
+    // The credential ends with its lease: Vault drops the role.
+    vault.cli(&["lease", "revoke", "-prefix", "database/creds/billing"]);
+    assert!(!logs_in(&host, &port, &made[0], &password));
+    assert!(vault_roles(&url).iter().all(|r| before.contains(r)));
+
+    // Reads that each make a role still answer inside the deadline.
+    let mut times = Vec::new();
+    for _ in 0..50 {
+        let reply = adapter
+            .fetch_short_lived_credential(&reference(), VAULT_DEADLINE)
+            .unwrap();
+        times.push(reply.elapsed);
+    }
+    times.sort();
+    eprintln!(
+        "50 database credentials: median {:?}, slowest {:?}",
+        times[25], times[49]
+    );
+    assert!(times[49] < VAULT_DEADLINE);
+    vault.cli(&["lease", "revoke", "-prefix", "database/creds/billing"]);
+}

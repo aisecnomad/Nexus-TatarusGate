@@ -3266,6 +3266,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-vault-hashicorp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-vault",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-wal"
 version = "0.1.0"
 dependencies = [

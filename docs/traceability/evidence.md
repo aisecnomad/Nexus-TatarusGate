@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 858 named tests.
+Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 867 named tests.
 
 ## By section
 
@@ -111,12 +111,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort` for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats them strictly for egress header injection.
+**Shows.** `VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort` for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats them strictly for egress header injection. With `tatarus-vault-hashicorp` as the port, the credential comes from a HashiCorp Vault (a scripted one in this test) and is released to the egress gateway only.
 
-**Does not show.** Live network adapters to external vault products and the Phase 4 native Token Vault store.
+**Does not show.** An upstream call that succeeds with the credential attached at a deployed egress path (VH1), and the Phase 4 native Token Vault store. By hand only: a database credential from Vault 1.18.5 released through the broker logs in to PostgreSQL 16.15 (tests/live_vault.rs, ignored). Adapters to external vault products other than HashiCorp Vault.
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
+- `tatarus-vault-hashicorp::vault::the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent`
 
 ### ARCH-072: Agents never read third-party credentials
 
@@ -158,13 +159,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose expiry lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens, long-lived static secrets, over-TTL expiries and already-expired credentials.
+**Shows.** `EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose expiry lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens, long-lived static secrets, over-TTL expiries and already-expired credentials. The HashiCorp Vault adapter releases only a reply with a lease and dates the credential from the lease: stored key value secrets (version 1 with or without a ttl, version 2) and replies that carry a Vault token or a wrapping token are refused, and a lease longer than the ceiling of the broker is refused by the broker.
 
-**Does not show.** Verifying that a live third-party API rejects the released credential after its expiry time.
+**Does not show.** In CI, a third-party service that refuses the credential after its expiry. By hand only: against Vault 1.18.5 and PostgreSQL 16.15, a released database password logs in, and stops working once Vault ends its lease (tests/live_vault.rs, ignored; the lease was revoked rather than waited out). That a lease ends the credential is taken from Vault (VH6).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversal`
 - `tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug`
+- `tatarus-vault-hashicorp::vault::a_value_vault_stores_is_never_released_as_a_short_lived_one`
+- `tatarus-vault-hashicorp::vault::a_lease_longer_than_the_brokers_ceiling_is_refused_by_the_broker`
 
 ### ARCH-179: The vault component is on the request path at credentialed egress
 
@@ -4345,25 +4348,28 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503).
+**Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503). The HashiCorp Vault adapter waits at most the shorter of the deadline of the caller and 250 ms, also when the caller offers more, and a Vault that answers in 400 ms is a timeout at about 250 ms whose late answer is not used.
 
-**Does not show.** Measuring wall-clock network timeouts against a live delayed external vault server.
+**Does not show.** The 240 ms and 260 ms delays of the verification against a real vault: the delay here is a scripted one. A token replacement on the worker can delay a read (VH7). By hand, against Vault 1.18.5 on one container, 50 database credentials took 7.6 ms at most (VH12).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
 - `tatarus-vault::property_invariants::deadline_is_strictly_250_ms`
+- `tatarus-vault-hashicorp::vault::the_deadline_holds_and_a_late_answer_is_not_used`
 
 ### DEP-121: Calls that need a third-party credential get 503 when the vault is down or late
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route, `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential.
+**Shows.** When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route, `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential. The HashiCorp Vault adapter reads a sealed (503), failing, rate-limiting or redirecting Vault as unavailable, and through the broker a tool route gets 503 when Vault answers with a value it stores.
 
-**Does not show.** Stopping a live external vault server behind a running egress proxy.
+**Does not show.** Stopping a live external vault server behind a running egress proxy (VH1). By hand only: a sealed Vault 1.18.5 is unavailable to the adapter (tests/live_vault.rs, ignored).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
 - `tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease`
+- `tatarus-vault-hashicorp::vault::what_each_status_means`
+- `tatarus-vault-hashicorp::vault::the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent`
 
 ### DEP-122: Model routes continue for one 60-second lease while the vault is down
 
@@ -5139,14 +5145,20 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at the egress boundary while refusing direct agent reads and scrubbing echoed credentials.
+**Shows.** Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at the egress boundary while refusing direct agent reads and scrubbing echoed credentials. `tatarus-vault-hashicorp` is the port over the HTTP API of HashiCorp Vault: a login through the certificate auth method with the SVID of the workload, so that no Vault credential is configured, then a GET of the path the configuration names for the reference, over mutual TLS to a server that proved a configured SPIFFE ID. A reference that is not configured, or not a HashiCorp Vault one, is not asked about, and a server with another identity or from another authority is sent nothing. Only a reply with a lease is released, with the lease as its life. Through `VaultBroker`, the leased credential goes to the egress gateway in the configured header and is scrubbed from text echoed back, and a request by an agent is refused before Vault is asked. The Vault in these tests is a scripted one that answers in the shapes Vault 1.18.5 answers in.
 
-**Does not show.** Concrete HTTP/TLS wire clients for HashiCorp Vault, AWS Secrets Manager and GCP Secret Manager.
+**Does not show.** The broker on a deployed egress path: no crate outside tatarus-vault calls it, so no tool call through a gateway gets a credential from Vault (VH1). A real Vault in CI: the seven tests in tests/live_vault.rs are ignored without TATARUS_VAULT_BIN and were run by hand against Vault 1.18.5 and PostgreSQL 16.15 (VH12). OpenBao, and adapters for AWS Secrets Manager, GCP Secret Manager and Azure Key Vault. Credentials that Vault issues without a lease (VH4).
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
 - `tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed`
 - `tatarus-vault::property_invariants::secret_ref_rejects_traversal_and_unsafe_paths`
+- `tatarus-vault-hashicorp::vault::a_leased_secret_is_released_with_its_lease_as_its_life`
+- `tatarus-vault-hashicorp::vault::the_broker_releases_it_to_the_egress_gateway_and_never_to_an_agent`
+- `tatarus-vault-hashicorp::vault::a_value_vault_stores_is_never_released_as_a_short_lived_one`
+- `tatarus-vault-hashicorp::vault::a_reference_that_is_not_configured_is_not_asked_about`
+- `tatarus-vault-hashicorp::vault::a_server_that_is_not_the_configured_vault_is_asked_nothing`
+- `tatarus-vault-hashicorp::vault::a_revoked_token_is_replaced_by_one_new_login`
 
 ### RMP-059: Phase 2 delivers the global revocation tier and partition mode
 
