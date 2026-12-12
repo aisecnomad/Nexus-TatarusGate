@@ -1,0 +1,148 @@
+name: Envoy wire server (stock Envoy and grpc-go)
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/envoy-wire-server.yml'
+      - 'crates/tatarus-envoy-grpc/**'
+      - 'crates/tatarus-envoy/**'
+      - 'crates/tatarus-extproc*/**'
+      - 'crates/tatarus-token*/**'
+      - 'crates/tatarus-connector/**'
+      - 'crates/tatarus-policy/**'
+      - 'crates/tatarus-wal/**'
+      - 'crates/tatarus-net/**'
+      - 'Cargo.lock'
+      - 'examples/envoy-baseline/main.go'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/envoy-wire-server.yml'
+      - 'crates/tatarus-envoy-grpc/**'
+      - 'crates/tatarus-envoy/**'
+      - 'crates/tatarus-extproc*/**'
+      - 'crates/tatarus-token*/**'
+      - 'crates/tatarus-connector/**'
+      - 'crates/tatarus-policy/**'
+      - 'crates/tatarus-wal/**'
+      - 'crates/tatarus-net/**'
+      - 'Cargo.lock'
+      - 'examples/envoy-baseline/main.go'
+
+permissions:
+  contents: read
+
+# A pipeline in a step must fail when `cargo test` fails: `bash -eo pipefail`.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: envoy-wire-server-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -D warnings
+  GOTOOLCHAIN: local
+
+jobs:
+  wire:
+    name: Run the gRPC server against stock Envoy 1.40.2 and a grpc-go client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.11'
+          cache: false
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - run: rustup show active-toolchain && cargo --version
+      - name: Download the pinned Envoy release
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            --output "$RUNNER_TEMP/envoy-linux-amd64" \
+            https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          # The one digest the stock-Envoy rehearsal pins, in examples/envoy-baseline.
+          # It is checked here as soon as the file is on disk; the live tests read
+          # the same line and refuse any other executable before they start it.
+          envoy_digest=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
+          [[ "$envoy_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "main.go pins no Envoy digest" >&2; exit 1; }
+          printf '%s  %s\n' "$envoy_digest" "$RUNNER_TEMP/envoy-linux-amd64" | sha256sum --check --strict
+          chmod 0500 "$RUNNER_TEMP/envoy-linux-amd64"
+      - name: Verify the interop module
+        working-directory: crates/tatarus-envoy-grpc/interop
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+          go mod verify
+          go vet -buildvcs=false -mod=readonly ./...
+      # Each name is run exactly and each must be reported as passed. A run that
+      # selects no test, or skips one, must not look like a pass.
+      - name: Run the server behind stock Envoy
+        env:
+          TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
+        run: |
+          set -euo pipefail
+          prefix=path::tests::wire::envoy_live
+          live=(
+            a_call_with_two_credentials_is_refused_whichever_way_the_check_is_written
+            a_call_without_a_body_is_released_by_its_headers_alone
+            a_caller_header_in_envoys_own_namespace_is_stripped_and_the_call_still_goes_through
+            a_check_the_gates_refuse_is_the_status_and_reason_the_client_sees
+            a_credential_that_cannot_be_minted_is_a_503_with_a_retry_delay_and_no_call
+            a_governed_call_goes_through_with_raw_headers_as_it_does_without
+            a_governed_call_reaches_the_backend_as_decided_and_returns_as_gate_8_released_it
+            a_header_value_that_is_not_text_never_reaches_the_backend_in_either_form
+            a_repeated_header_reaches_the_check_joined_by_default_and_apart_when_raw
+            a_response_gate_8_withholds_never_reaches_the_client
+            a_server_at_capacity_turns_a_call_away_with_a_429_and_a_retry_delay
+            an_engine_refusal_is_the_status_and_reason_the_client_sees
+            bodies_of_hundreds_of_kilobytes_cross_every_hop_byte_for_byte
+            concurrent_calls_each_get_their_own_claim_credential_and_answer
+            when_the_server_is_gone_the_call_fails_closed_with_a_503
+          )
+          args=()
+          for name in "${live[@]}"; do args+=("$prefix::$name"); done
+          cargo test --locked -p tatarus-envoy-grpc --lib -- --exact --ignored --test-threads=2 --color never \
+            "${args[@]}" \
+            | tee "$RUNNER_TEMP/envoy-live.log"
+          for name in "${live[@]}"; do
+            grep -Fx "test $prefix::$name ... ok" "$RUNNER_TEMP/envoy-live.log"
+          done
+          grep -E '^test result: ok\. 15 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-live.log"
+      - name: Require a read and two outage refusals through stock Envoy
+        env:
+          TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
+        run: |
+          set -euo pipefail
+          name=live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
+          cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored --color never "$name" \
+            | tee "$RUNNER_TEMP/envoy-read.log"
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-read.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-read.log"
+      - name: Run the server against a grpc-go client
+        run: |
+          set -euo pipefail
+          name=path::tests::wire::interop::grpc_go_runs_the_whole_surface_against_the_server_over_mutual_tls
+          cargo test --locked -p tatarus-envoy-grpc --lib -- --exact --ignored --color never "$name" \
+            | tee "$RUNNER_TEMP/grpc-go-interop.log"
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/grpc-go-interop.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/grpc-go-interop.log"
+      - name: Retain the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: envoy-wire-server
+          path: |
+            ${{ runner.temp }}/envoy-live.log
+            ${{ runner.temp }}/envoy-read.log
+            ${{ runner.temp }}/grpc-go-interop.log
+          if-no-files-found: warn
+          retention-days: 14

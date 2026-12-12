@@ -72,7 +72,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `sandbox` | library | `tatarus-sandbox-model` | none | 87 |
 | `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
 | `middleware-adapter` | library | `tatarus-middleware-adapter` | none | 85 |
-| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff`, `tatarus-extproc` | none | 64 |
+| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff`, `tatarus-extproc`, `tatarus-extproc-server` | none | 64 |
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
 | `agentbom-compiler` | library | `tatarus-agentbom`, `tatarus-governance` | none | 57 |
 | `discovery-scanner` | library | `tatarus-discovery`, `tatarus-governance` | none | 38 |
