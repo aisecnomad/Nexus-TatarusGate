@@ -598,6 +598,36 @@ fn pending_roots_are_single_instance_and_recheck_expiry_and_revocation_after_wai
             .is_err()
     );
     assert_eq!(before, first.svc.store_size());
+    let old_catalog = pending(&first, "before-update");
+    let mut next = first.world.default_catalog_doc();
+    next.version = next.version.checked_add(1).unwrap();
+    first
+        .svc
+        .update_catalog(first.world.sign_and_load_catalog(&next).1)
+        .unwrap();
+    assert!(matches!(
+        first.svc.complete_federated_root(
+            old_catalog,
+            &first.world.roots,
+            &RevocationSet::new(),
+            T0,
+        ),
+        Err(MintError::TreeExpiredOrExhausted)
+    ));
+    let old_router = pending(&first, "before-router-change");
+    first
+        .svc
+        .set_federation_router(router(&first.key, "finance"));
+    assert!(matches!(
+        first.svc.complete_federated_root(
+            old_router,
+            &first.world.roots,
+            &RevocationSet::new(),
+            T0,
+        ),
+        Err(MintError::TreeExpiredOrExhausted)
+    ));
+    assert_eq!(before, first.svc.store_size());
     let valid = pending(&first, "fresh");
     first
         .svc

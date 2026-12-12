@@ -91,8 +91,10 @@ is shorter. A new signature over the same ID cannot open a second tree.
 After a database wait the mint path checks the current catalog, expiry,
 session and revocations again. An interrupted commit or a later refusal
 can leave the credential spent. Obtain a fresh credential for any retry.
-A duplicate returns 401 and an unavailable store returns 503. Neither
-produces a new mint record. Investigate stores and logs with the trace ID.
+An unavailable shared replay writer returns 503. A duplicate or a full
+provider-local guard returns 401. The local guard runs before the shared
+writer, so check both when investigating refusals. Neither failure
+produces a new mint record. Use the trace ID to correlate logs.
 
 Both `none` and `single_replica_memory` retain the provider's local guard
 only for the life of the process. Never mix authorities. If the guard is lost,
