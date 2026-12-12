@@ -53,6 +53,13 @@ struct Keys {
 struct TestPolicy(AtomicUsize);
 
 impl Enforcement for TestPolicy {
+    async fn current_taint(&self, _: &Session<'_>) -> Result<TaintView, Unavailable> {
+        Ok(TaintView::Known(TaintFlags {
+            untrusted_content: self.0.load(Ordering::Relaxed) != 0,
+            sensitive_data: false,
+        }))
+    }
+
     fn permits(&self, _: &Session<'_>, _: &EntryKey, _: Action) -> Result<bool, Unavailable> {
         Ok(true)
     }

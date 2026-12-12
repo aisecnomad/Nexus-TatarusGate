@@ -128,6 +128,13 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             },
             text: Zeroizing::new(text.to_owned()),
         };
+        // No more input is read after this decision. A clean session from
+        // before a scratchpad read cannot authorize a later curated write.
+        if zone == DataZone::Zone2
+            && self.enforcement.current_taint(session).await? != TaintView::Known(TaintFlags::CLEAN)
+        {
+            return Err(Error::Denied);
+        }
         let inserted = self.store.insert(&record).await?;
         self.finish_insert(inserted, record.provenance)
     }
@@ -200,6 +207,14 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             },
             text: source.text,
         };
+        // Only an exact owner-approved promotion can move known tainted
+        // scratchpad text to Zone 2. Unknown authority still denies.
+        if !matches!(
+            self.enforcement.current_taint(session).await?,
+            TaintView::Known(_)
+        ) {
+            return Err(Error::Denied);
+        }
         let valid_until = request.subject.expires_at.min(source.provenance.expires_at);
         let inserted = self
             .store

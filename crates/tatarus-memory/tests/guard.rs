@@ -61,6 +61,20 @@ struct Gate {
 }
 
 impl Enforcement for Gate {
+    async fn current_taint(&self, session: &Session<'_>) -> Result<TaintView, Unavailable> {
+        if self.fail_taint.load(Ordering::Relaxed) {
+            return Err(Unavailable);
+        }
+        let flags = self
+            .taint
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(tree, _)| tree == session.tree)
+            .fold(TaintFlags::CLEAN, |flags, (_, next)| flags.join(*next));
+        Ok(TaintView::Known(flags))
+    }
+
     fn permits(&self, _: &Session<'_>, _: &EntryKey, _: Action) -> Result<bool, Unavailable> {
         Ok(!self.deny.load(Ordering::Relaxed))
     }
@@ -282,6 +296,54 @@ async fn missing_taint_cannot_write_curated_and_scratch_reads_require_committed_
             }
         )]
     );
+}
+
+#[tokio::test]
+async fn a_clean_session_snapshot_cannot_outlive_a_scratch_read() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    guard
+        .write(&session, rig.scratch(), source(), "Remember this")
+        .await
+        .unwrap();
+    let entry = guard.read(&session, &rig.scratch()).await.unwrap();
+    assert_eq!(entry.zone, DataZone::Zone3);
+    let before = rig.store.writes.load(Ordering::Relaxed);
+    assert!(matches!(
+        guard
+            .write(&session, rig.key.clone(), source(), "Remember this")
+            .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(before, rig.store.writes.load(Ordering::Relaxed));
+    assert!(!rig.store.records.lock().unwrap().contains_key(&rig.key));
+    let another = Txn::from_random([9; 16]);
+    guard
+        .write(
+            &Session {
+                tree: &another,
+                ..session
+            },
+            rig.key.clone(),
+            source(),
+            "Independent",
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_live_taint_denies_a_clean_curated_write() {
+    let rig = Rig::new();
+    rig.gate.fail_taint.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        rig.guard()
+            .write(&rig.session(), rig.key.clone(), source(), "No write")
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
