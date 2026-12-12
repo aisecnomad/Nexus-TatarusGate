@@ -10,6 +10,7 @@
 //! Templates are stored in the Registry entry for the tool server.
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::ResourceUri;
 
 /// An HTTP method constraint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,7 +39,7 @@ pub struct OperationTemplate {
     pub method: HttpMethod,
     /// The exact host the request must target.
     pub host: String,
-    /// A path prefix the request path must start with.
+    /// A canonical path prefix ending on a segment boundary.
     /// For example, `/v1/accounts/` matches `/v1/accounts/123/balance`.
     pub path_prefix: String,
 }
@@ -52,8 +53,14 @@ pub enum TemplateError {
         /// Index of the template in the list.
         index: usize,
     },
-    /// The path prefix must start with `/`.
-    #[error("template {index}: path_prefix must start with '/', got {path:?}")]
+    /// The host is not a canonical DNS name.
+    #[error("template {index}: invalid host")]
+    InvalidHost {
+        /// Index of the template in the list.
+        index: usize,
+    },
+    /// The path prefix must have unambiguous segment boundaries.
+    #[error("template {index}: invalid canonical path prefix")]
     InvalidPathPrefix {
         /// Index of the template in the list.
         index: usize,
@@ -79,6 +86,20 @@ pub struct TemplateSet {
     pub templates: Vec<OperationTemplate>,
 }
 
+// ResourceUri bounds the complete URI. Test a directory prefix with its
+// shortest possible child. A request must itself be a canonical target.
+fn canonical_path(host: &str, path: &str, template: bool) -> bool {
+    if host.len() > 253 || !path.starts_with('/') || path.len() > 2048 {
+        return false;
+    }
+    let child = if template && path.ends_with('/') {
+        "x"
+    } else {
+        ""
+    };
+    ResourceUri::parse(&format!("https://{host}{path}{child}")).is_ok_and(|uri| uri.host() == host)
+}
+
 impl TemplateSet {
     /// Checks an outbound request against the templates.
     ///
@@ -86,8 +107,16 @@ impl TemplateSet {
     /// matching template, or [`TemplateVerdict::NoMatch`] if none match.
     #[must_use]
     pub fn check(&self, method: &HttpMethod, host: &str, path: &str) -> TemplateVerdict {
+        if !canonical_path(host, path, false) || self.validate().is_err() {
+            return TemplateVerdict::NoMatch;
+        }
         for (i, t) in self.templates.iter().enumerate() {
-            if &t.method == method && t.host == host && path.starts_with(&t.path_prefix) {
+            if &t.method == method
+                && t.host == host
+                && path.strip_prefix(&t.path_prefix).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('/') || t.path_prefix.ends_with('/')
+                })
+            {
                 return TemplateVerdict::Match(i);
             }
         }
@@ -103,7 +132,13 @@ impl TemplateSet {
             if t.host.is_empty() {
                 return Err(TemplateError::EmptyHost { index: i });
             }
-            if !t.path_prefix.starts_with('/') {
+            if t.host.len() > 253
+                || !ResourceUri::parse(&format!("https://{}", t.host))
+                    .is_ok_and(|uri| uri.host() == t.host)
+            {
+                return Err(TemplateError::InvalidHost { index: i });
+            }
+            if !canonical_path(&t.host, &t.path_prefix, true) {
                 return Err(TemplateError::InvalidPathPrefix {
                     index: i,
                     path: t.path_prefix.clone(),
