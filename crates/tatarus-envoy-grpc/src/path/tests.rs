@@ -668,12 +668,14 @@ impl Rig {
         let claims = ClaimTable::new(8);
         let holder = envoy();
         let (lane, verdict) = Lane::open_for_test(&claims, holder.clone(), claim_ttl);
+        // A Check that has ended is gone before the enforcement can answer it.
+        let verdict = listens.then_some(verdict);
         let task = tokio::spawn(async move { path.run(request, lane).await });
         Self {
             log,
             claims,
             holder,
-            verdict: listens.then_some(verdict),
+            verdict,
             task: Some(task),
         }
     }
