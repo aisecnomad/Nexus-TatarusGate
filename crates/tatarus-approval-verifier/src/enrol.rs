@@ -737,6 +737,8 @@ impl EnrolmentDesk {
     /// # Errors
     /// [`EnrolError::Malformed`] when a field cannot be decoded,
     /// [`EnrolError::UnknownSession`], [`EnrolError::SessionClosed`],
+    /// [`EnrolError::GrantRefused`] when the grant's person or user handle
+    /// conflicts with the current Registry,
     /// [`EnrolError::Attestation`] when the attestation does not verify,
     /// [`EnrolError::Exhausted`] when too many were refused, and
     /// [`EnrolError::Unavailable`] when the document cannot be written out.
@@ -786,6 +788,9 @@ impl EnrolmentDesk {
         let checked = match registry {
             Some(registry) if spelled_differently(registry, &held.grant.person) => Err(
                 EnrolError::GrantRefused("person is spelled differently in the Registry"),
+            ),
+            Some(registry) if user_held_by_another_person(registry, &held.grant) => Err(
+                EnrolError::GrantRefused("user handle belongs to another person in the Registry"),
             ),
             _ => verify_attestation(
                 &self.rp,
@@ -907,10 +912,20 @@ fn spelled_differently(registry: &Registry, person: &PersonId) -> bool {
     })
 }
 
+/// The Registry rejects one user handle under two people (`ApproverUserShared`).
+/// A person can keep their own handle when replacing a credential.
+fn user_held_by_another_person(registry: &Registry, grant: &EnrolmentGrant) -> bool {
+    grant.user.as_ref().is_some_and(|user| {
+        registry
+            .approvers()
+            .iter()
+            .any(|approver| approver.person != grant.person && approver.user.as_ref() == Some(user))
+    })
+}
+
 /// Whether the attested credential's identifier or public key is already in
-/// `registry`, under any approver. These are the two things the Registry
-/// loader refuses to see twice (`CredentialIdShared`, `CredentialKeyShared`):
-/// a document that repeats either could not be signed into a file that loads.
+/// `registry`, under any approver. The Registry rejects a duplicate of either
+/// (`CredentialIdShared`, `CredentialKeyShared`).
 fn already_enrolled(registry: &Registry, attested: &Attested) -> bool {
     let key = attested.public_key.key_id();
     registry

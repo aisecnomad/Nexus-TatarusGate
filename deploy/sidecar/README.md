@@ -146,22 +146,25 @@ controls cannot aim the sidecar at the Pod network or the node. Connections
 are capped (`limits.max_connections`, default 256) with `503` for the next one,
 and each has a lifetime and an idle limit.
 
-**Open streams.** A tunnel or a plain request that stays open is put to the
-Engine again every minute (`limits.reauthorize_interval_ms`, default 60000,
-at least 1000), with the same question as the first. A `deny` cuts both sockets
-at once and relays nothing more in either direction. The record ends
-`reauthorization_denied`. A question that gets no decision cuts the stream the
-same way, because the proxy refuses a new connection when the Engine cannot be
-consulted and does not trust one it cannot ask about. That record ends
-`reauthorization_unavailable`. So a workload that is killed, or whose egress
-the Engine withdraws, loses its open streams within one interval plus the
-Engine's answer time, and not only its next connection. The record's
-`reauthorizations` field counts the questions that were answered or failed
-after the first, the one that cut the stream included. A question still open
-when the connection ends is not counted. Between questions the proxy relays
-without parsing, so the interval is the bound and not a promise of an earlier
-cut. The agent's own sockets are not the proxy's to cut: the ruleset is what
-stops those.
+**Open streams.** The proxy repeats the original Engine request every minute
+for both tunnels and plain HTTP streams (`limits.reauthorize_interval_ms`,
+default 60000, minimum 1000). Each interval starts when the proxy asks.
+The initial decision, DNS lookup and connection setup all consume time from
+the first interval. If a check is due when setup finishes, the proxy waits
+for it before sending a tunnel's `200` or forwarding any request bytes.
+At this point a refusal returns `403` and an outage returns `503`.
+
+During relay a denial closes both sockets without adding an HTTP status.
+The record ends in `reauthorization_denied`. An error or an answer at or
+after the deadline closes the stream with `reauthorization_unavailable`.
+Each check has its own `limits.authority_timeout_ms` (default 2000). Checks
+on one stream run serially. If a reply takes the entire interval, the proxy
+waits one millisecond before asking again. It skips missed checks.
+
+The record's `reauthorizations` field counts completed checks after the
+initial decision, including a check that cut the stream. It excludes a
+check still pending when the connection ended. The proxy relays without
+parsing between checks. The ruleset governs the agent's own sockets.
 
 Every connection ends in one record through the recorder, including an
 `interrupted` outcome when the shutdown grace period expires. The binary writes
