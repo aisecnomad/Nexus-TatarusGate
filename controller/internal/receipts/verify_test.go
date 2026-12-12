@@ -43,12 +43,20 @@ func TestPinnedSymbioteChain(t *testing.T) {
 	}
 	keys := map[string]ed25519.PublicKey{expected.KeyID: pub}
 	data := read("chain.jsonl")
-	wantRes := Result{expected.Count, expected.LastHash, expected.MerkleRoot}
-	got, err := Verify(data, keys)
-	if err != nil || got != wantRes {
+	head := ExpectedHead{Count: expected.Count, LastHash: expected.LastHash}
+	wantRes := Result{
+		Count:      expected.Count,
+		LastHash:   expected.LastHash,
+		MerkleRoot: expected.MerkleRoot,
+	}
+	got, err := Verify(data, keys, head)
+	if err != nil || got.Count != wantRes.Count || got.LastHash != wantRes.LastHash || got.MerkleRoot != wantRes.MerkleRoot {
 		t.Fatalf("fixture: %+v, %v", got, err)
 	}
-	if gotExp, err := VerifyExpected(data, keys, &wantRes); err != nil || gotExp != wantRes {
+	if len(got.SignerSpans) != 1 || got.SignerSpans[0].KeyID != expected.KeyID || got.SignerSpans[0].From != 0 || got.SignerSpans[0].To != expected.Count {
+		t.Fatalf("signer spans: %+v", got.SignerSpans)
+	}
+	if gotExp, err := VerifyExpected(data, keys, &wantRes); err != nil || gotExp.MerkleRoot != wantRes.MerkleRoot || gotExp.Count != wantRes.Count {
 		t.Fatalf("VerifyExpected: %+v, %v", gotExp, err)
 	}
 	for name, altered := range map[string][]byte{
@@ -73,7 +81,7 @@ func TestPinnedSymbioteChain(t *testing.T) {
 		"unknown signer_key_id": bytes.Replace(data, []byte(`"signer_key_id":"`+expected.KeyID+`"`), []byte(`"signer_key_id":"0000000000000000000000000000000000000000000000000000000000000000"`), 1),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Verify(altered, keys); err == nil {
+			if _, err := Verify(altered, keys, head); err == nil {
 				t.Fatalf("Verify accepted invalid fixture (%s)", name)
 			}
 			if _, err := VerifyChain(bytes.NewReader(altered), pub, nil); err == nil {
@@ -96,13 +104,13 @@ func TestPinnedSymbioteChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Verify(append(append(line, '\n'), remaining...), keys); err == nil {
+	if _, err := Verify(append(append(line, '\n'), remaining...), keys, head); err == nil {
 		t.Fatal("changed signature accepted")
 	}
-	if _, err := Verify(data, nil); err == nil {
+	if _, err := Verify(data, nil, head); err == nil {
 		t.Fatal("missing trust anchor accepted")
 	}
-	if _, err := Verify(data, map[string]ed25519.PublicKey{expected.KeyID: make(ed25519.PublicKey, ed25519.PublicKeySize)}); err == nil {
+	if _, err := Verify(data, map[string]ed25519.PublicKey{expected.KeyID: make(ed25519.PublicKey, ed25519.PublicKeySize)}, head); err == nil {
 		t.Fatal("mismatched trust anchor accepted")
 	}
 
@@ -142,7 +150,7 @@ func TestRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
 			}
 			if _, err := Verify([]byte("{}\n"), map[string]ed25519.PublicKey{
 				"0000000000000000000000000000000000000000000000000000000000000000": pub,
-			}); err == nil {
+			}, ExpectedHead{Count: 1, LastHash: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}); err == nil {
 				t.Fatalf("Verify accepted small-order point %d (sign=%#x)", i, signBit)
 			}
 		}
@@ -168,7 +176,7 @@ func TestRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 			}
 			if _, err := Verify([]byte("{}\n"), map[string]ed25519.PublicKey{
 				"0000000000000000000000000000000000000000000000000000000000000000": pub,
-			}); err == nil {
+			}, ExpectedHead{Count: 1, LastHash: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}); err == nil {
 				t.Fatalf("Verify accepted non-canonical key (low=%#x, sign=%#x)", low, signBit)
 			}
 		}

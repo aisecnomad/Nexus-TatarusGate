@@ -45,6 +45,21 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: first_party
+                # Underscore spellings are rejected on the shared HTTP protocol
+                # options. Envoy 1.40 does not accept that field on the
+                # connection manager itself (TG-AUD-002).
+                common_http_protocol_options:
+                  headers_with_underscores_action: REJECT_REQUEST
+                # Collapse dot segments and repeated slashes, refuse escaped
+                # slashes, and do not put the raw client certificate on the
+                # upstream request.
+                normalize_path: true
+                merge_slashes: true
+                path_with_escaped_slashes_action: REJECT_REQUEST
+                forward_client_cert_details: SANITIZE
+                set_current_client_cert_details:
+                  cert: false
+                  chain: false
                 route_config:
                   name: first_party
                   virtual_hosts:
@@ -67,22 +82,49 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
                       mutations:
+                        # Exact names from the shared contract. This filter cannot
+                        # remove an unknown x-envoy-* or x-tatarus-* prefix; that
+                        # stripping is the ext_proc path, which this rehearsal does
+                        # not run (TG-AUD-002).
                         request_mutations:
                           - remove: authorization
+                          - remove: proxy-authorization
                           - remove: baggage
+                          - remove: forwarded
+                          - remove: x-forwarded
                           - remove: x-forwarded-client-cert
                           - remove: x-forwarded-for
                           - remove: x-forwarded-host
                           - remove: x-forwarded-proto
                           - remove: x-forwarded-user
                           - remove: x-forwarded-email
+                          - remove: x-real-ip
+                          - remove: x-client-ip
+                          - remove: x-cluster-client-ip
+                          - remove: x-original-forwarded-for
+                          - remove: x-originating-ip
+                          - remove: true-client-ip
+                          - remove: cf-connecting-ip
+                          - remove: x-client-cert
+                          - remove: x-ssl-client-cert
+                          - remove: ssl-client-cert
+                          - remove: x-original-url
+                          - remove: x-rewrite-url
                           - remove: x-tatarus-subject
+                          - remove: x-tatarus-spiffe-id
+                          - remove: x-tatarus-actor
                           - remove: x-tatarus-txn
                           - remove: x-tatarus-zone
                           - remove: x-tatarus-taint
                           - remove: x-tatarus-approved
+                          - remove: x-tatarus-approval-ticket
+                          - remove: x-tatarus-expected-preview-digest
                           - remove: x-tatarus-operation-id
                           - remove: x-tatarus-trace-id
+                          - remove: mcp-method
+                          - remove: mcp-name
+                          - remove: mcp-protocol-version
+                          - remove: mcp-session-id
                   - name: envoy.filters.http.ext_proc
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor

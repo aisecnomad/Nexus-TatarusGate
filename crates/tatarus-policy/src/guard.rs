@@ -428,6 +428,11 @@ impl<'a> Conditions<'a> {
     /// Tool`, full `action in [...]`, and reflexive variable equality) and
     /// every `unless` body is guaranteed false. A policy without conditions
     /// qualifies.
+    ///
+    /// The publish-time check uses [`Self::team_permit_conditions_restrict`],
+    /// which fails closed on shapes this folder does not classify. This
+    /// method remains for the guard's own tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn always_hold(&self, schema: Option<&PolicySchema>) -> Result<bool, Fault> {
         let space = Space::nothing();
         for body in &self.when {
@@ -441,6 +446,183 @@ impl<'a> Conditions<'a> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a team permit's conditions narrow it, failing closed.
+    ///
+    /// A `when` body counts only when this crate can show it does not hold for
+    /// every request: a comparison, membership, boolean attribute or method
+    /// call on the request that is not a folded tautology, or a boolean
+    /// combination of those. Anything else — including a shape the analysis
+    /// does not recognise — does not count. An `unless` body counts on the
+    /// same terms, and only when the permit also has a `when` (an `unless`
+    /// alone has never scoped a permit).
+    pub(crate) fn team_permit_conditions_restrict(
+        &self,
+        schema: Option<&PolicySchema>,
+    ) -> Result<bool, Fault> {
+        let mut restricts = false;
+        for body in &self.when {
+            if clause_restricts(body, schema, 0, Clause::When)? {
+                restricts = true;
+            }
+        }
+        if !self.when.is_empty() {
+            for body in &self.unless {
+                if clause_restricts(body, schema, 0, Clause::Unless)? {
+                    restricts = true;
+                }
+            }
+        }
+        Ok(restricts)
+    }
+}
+
+/// Which clause a condition sits in. The two clauses narrow a permit in
+/// opposite directions: a `when` that is always true does not, and an
+/// `unless` that is always false does not.
+#[derive(Clone, Copy)]
+enum Clause {
+    When,
+    Unless,
+}
+
+/// Whether `expression` narrows a permit in `clause`.
+///
+/// A shape this analysis cannot classify does not, so an unmodelled
+/// always-true `when` cannot scope a permit.
+fn clause_restricts(
+    expression: &Value,
+    schema: Option<&PolicySchema>,
+    depth: usize,
+    clause: Clause,
+) -> Result<bool, Fault> {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return Err(Fault::TooDeep);
+    }
+    let space = Space::nothing();
+    let tri = truth(expression, &space, schema, depth)?;
+    match clause {
+        // A `when` that holds for every request adds nothing. One that never
+        // holds permits nothing.
+        Clause::When if tri.t == space.all => return Ok(false),
+        Clause::When if tri.f == space.all => return Ok(true),
+        // An `unless` that is false for every request adds nothing. One that
+        // holds for every request permits nothing.
+        Clause::Unless if tri.f == space.all => return Ok(false),
+        Clause::Unless if tri.t == space.all => return Ok(true),
+        Clause::When | Clause::Unless => {}
+    }
+    let Some(node) = expression.as_object() else {
+        return Ok(false);
+    };
+    let (Some((operator, body)), 1) = (node.iter().next(), node.len()) else {
+        return Ok(false);
+    };
+    let below = depth.saturating_add(1);
+    let child = |value: Option<&Value>| -> Result<bool, Fault> {
+        match value {
+            Some(inner) => clause_restricts(inner, schema, below, clause),
+            None => Ok(false),
+        }
+    };
+    Ok(match operator.as_str() {
+        "!" => child(body.get("arg"))?,
+        "&&" | "||" => {
+            let (left, right) = (child(body.get("left"))?, child(body.get("right"))?);
+            // A disjunction scopes a `when` only when both sides can refuse:
+            // one unclassified side can be always true. A conjunction scopes
+            // an `unless` only when both sides can hold, for the same reason.
+            match (operator.as_str(), clause) {
+                ("&&", Clause::When) | ("||", Clause::Unless) => left || right,
+                ("||", Clause::When) | ("&&", Clause::Unless) => left && right,
+                _ => false,
+            }
+        }
+        "if-then-else" => {
+            let condition = truth(
+                body.get("if").unwrap_or(&Value::Null),
+                &space,
+                schema,
+                below,
+            )?;
+            let then_branch = child(body.get("then"))?;
+            let else_branch = child(body.get("else"))?;
+            if condition.t == space.all {
+                then_branch
+            } else if condition.f == space.all {
+                else_branch
+            } else {
+                then_branch && else_branch
+            }
+        }
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => comparison_can_fail(body),
+        "in" => in_restricts(body, schema),
+        "has" => true,
+        "like" => like_restricts(body),
+        "contains" | "containsAny" | "containsAll" => method_call_can_fail(body),
+        // A boolean attribute of the request (`context.boundary`,
+        // `resource.agentic`) can be false. A non-boolean use is a type error
+        // at validation, which also refuses the bundle.
+        "." => path_of(expression).is_some(),
+        _ => false,
+    })
+}
+
+/// A comparison against a request value can fail. Literal-only and reflexive
+/// comparisons are constant and are classified by [`truth`] before this runs.
+fn comparison_can_fail(body: &Value) -> bool {
+    let (Some(left), Some(right)) = (body.get("left"), body.get("right")) else {
+        return false;
+    };
+    if left == right {
+        return false;
+    }
+    request_value(left) || request_value(right)
+}
+
+fn request_value(expression: &Value) -> bool {
+    path_of(expression).is_some() || scope_var(Some(expression)).is_some()
+}
+
+fn in_restricts(body: &Value, schema: Option<&PolicySchema>) -> bool {
+    let left = body.get("left");
+    let Some(right) = body.get("right") else {
+        return false;
+    };
+    if scope_var(left) == Some("action") {
+        return match schema {
+            Some(schema) => !covers_all_schema_actions(right, schema),
+            None => false,
+        };
+    }
+    if let Some(variable) = scope_var(left) {
+        return scope_var(Some(right)) != Some(variable);
+    }
+    request_value(left.unwrap_or(&Value::Null))
+}
+
+fn like_restricts(body: &Value) -> bool {
+    match body.get("pattern") {
+        Some(pattern) if !is_all_star_like_pattern(pattern) => {
+            body.get("left").is_some_and(request_value)
+        }
+        Some(_) | None => false,
+    }
+}
+
+fn method_call_can_fail(body: &Value) -> bool {
+    let Some(left) = body.get("left") else {
+        return false;
+    };
+    if !request_value(left) {
+        return false;
+    }
+    // `containsAll([])` holds for every set. Any other argument can miss.
+    match body.get("right") {
+        Some(right) if is_empty_set_literal(right) => false,
+        Some(_) => true,
+        None => false,
     }
 }
 

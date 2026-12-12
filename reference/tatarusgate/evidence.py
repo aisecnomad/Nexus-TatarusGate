@@ -1,10 +1,12 @@
 """Single-node, transactional evidence and revocation store for the reference rig.
 
-Limitation (TG-AUD H-04): this reference implementation stores the genesis
-hash in the same SQLite database as the receipt chain.  An attacker with
-filesystem access can truncate and re-compute from a chosen point.  The
-production Rust chain (``tatarus-revocation``) mitigates this with a separate
-signed, append-only journal whose integrity is rooted outside the database.
+Limitation (TG-AUD-014): ``head.anchor.json`` is signed by the same node key
+that signs receipts, and it sits next to the database. Export refuses to
+trust that file alone and requires the head the operator retained elsewhere.
+Startup still verifies the anchor with the node key, so an attacker who holds
+``audit.key`` can re-sign what the process loads. A witness key whose private
+half never sits on the node is an owner decision. The production Rust chain
+(``tatarus-revocation``) roots integrity outside the database.
 """
 
 import base64
@@ -244,8 +246,18 @@ def verify(path, public_key, *, anchor_path=None):
             return verify_snapshot(conn, public_key, anchor_payload=anchor_payload)
 
 
-def export_verified(path, public_key, output, *, expected_head=None, anchor_path=None):
-    """Authenticate the entire SQLite snapshot before writing its wire receipts."""
+def export_verified(path, public_key, output, *, expected_head=None, anchor_path=None,
+                     allow_unanchored=False):
+    """Authenticate the entire SQLite snapshot before writing its wire receipts.
+
+    ``expected_head`` is required. It is the digest the operator retained
+    outside this directory. A filesystem holder of the node key can delete
+    ``head.anchor.json`` and sign a new one over a truncated chain; that
+    re-signed file is not enough to export. ``allow_unanchored`` is the
+    explicit drill opt-out (`TG-AUD-014`).
+    """
+    if expected_head is None and not allow_unanchored:
+        raise ValueError("export requires an out-of-band expected head")
     with _shared_anchor_lock(anchor_path):
         anchor_payload = read_anchor(anchor_path, public_key) if anchor_path is not None else None
         with transaction(path) as conn:

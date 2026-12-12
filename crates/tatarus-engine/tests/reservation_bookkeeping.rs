@@ -146,7 +146,8 @@ fn a_reused_live_operation_id_is_refused_before_cedar_or_the_advisor_is_asked() 
     req.estimated_budget_units = UNITS;
     req.operation_id = OperationId::parse(OP_A).unwrap();
 
-    let mut engine = engine();
+    // Advisor consultation is deployment configuration, not the request flag.
+    let mut engine = engine().with_advisor(true);
     let mut advisor = CountingAdvisor(0);
     assert!(matches!(
         engine.evaluate_call(&req, &mut advisor, T0).decision,

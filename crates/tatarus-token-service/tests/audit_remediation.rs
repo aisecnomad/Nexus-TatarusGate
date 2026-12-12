@@ -50,6 +50,7 @@ fn exchange_to(
         target_tool: None,
         requested_scopes: scopes(scope),
         operation_binding: None,
+        approval: None,
     }
 }
 
@@ -225,6 +226,7 @@ fn an_operation_bound_token_is_not_renewed() {
             ExchangeRequest {
                 target_tool: Some(tool),
                 operation_binding: Some(operation),
+                approval: None,
                 ..exchange_to(
                     &root.compact_jws,
                     ExchangeCaller::Direct(specialist.clone()),
@@ -273,6 +275,7 @@ fn a_large_catalog_does_not_stop_root_mints() {
             agentic: Some(false),
             supported_scopes: scopes(&["bulk:read"]),
             destructive_scopes: std::collections::BTreeSet::new(),
+            external_sink: false,
         });
     }
     svc.update_catalog(world.sign_and_load_catalog(&doc).1)
@@ -553,6 +556,7 @@ fn an_entry_agent_reaching_too_many_targets_is_refused_by_name() {
             agentic: Some(false),
             supported_scopes: scopes(&["bulk:read"]),
             destructive_scopes: std::collections::BTreeSet::new(),
+            external_sink: false,
         });
         doc.agents
             .iter_mut()
