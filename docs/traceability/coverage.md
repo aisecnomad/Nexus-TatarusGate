@@ -61,7 +61,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `fast-path` | library | `tatarus-inspection` | none | 207 |
 | `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
-| `memory-guard` | library | `tatarus-memory-guard` | none | 161 |
+| `memory-guard` | library | `tatarus-memory`, `tatarus-memory-guard` | none | 161 |
 | `pap` | library | `tatarus-pap`, `tatarus-policy`, `tatarus-trust`, `tatarus-registry` | none | 161 |
 | `hook-daemon` | library | `tatarus-hook-daemon` | none | 142 |
 | `egress` | library | `tatarus-core`, `tatarus-net`, `tatarus-egress` | none | 137 |
@@ -74,8 +74,8 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `middleware-adapter` | library | `tatarus-middleware-adapter` | none | 85 |
 | `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff`, `tatarus-extproc` | none | 64 |
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
-| `agentbom-compiler` | library | `tatarus-agentbom` | none | 57 |
-| `discovery-scanner` | library | `tatarus-discovery` | none | 38 |
+| `agentbom-compiler` | library | `tatarus-agentbom`, `tatarus-governance` | none | 57 |
+| `discovery-scanner` | library | `tatarus-discovery`, `tatarus-governance` | none | 38 |
 | `policy-advisor` | library | `tatarus-pap`, `tatarus-policy` | none | 38 |
 | `shim` | library | `tatarus-shim` | none | 26 |
 | `relationship-store` | library | `tatarus-relationship` | none | 25 |

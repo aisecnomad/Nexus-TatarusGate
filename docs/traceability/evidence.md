@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-critical): 4 full and 362 partial, over 699 named tests.
+Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 375 partial, over 710 named tests.
 
 ## By section
 
@@ -27,9 +27,9 @@ Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-cr
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
-| Persistent memory | MEM | 144 | 0 | 0 |
+| Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 5 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 1 |
@@ -3056,6 +3056,106 @@ Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
 
+### MEM-036: A personal entry is read only on an exact match on sub
+
+Partial; security-critical; components at level library.
+
+**Shows.** Cross-tenant, cross-domain and different-subject calls reach neither read nor write. The owning subject can read the original entry.
+
+**Does not show.** Enforcement over a deployed framework adapter or memory server.
+
+Tests:
+- `tatarus-memory::guard::tenant_domain_and_personal_scope_are_checked_before_storage`
+
+### MEM-041: A tainted tree writes only to the scratchpad, whatever the agent asked for
+
+Partial; security-critical; components at level library.
+
+**Shows.** A session with unverified taint is refused a curated write. It may write the same text to the authorized scratchpad.
+
+**Does not show.** Authoritative taint leases held through a live provider write.
+
+Tests:
+- `tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint`
+
+### MEM-044: A read from the scratchpad taints the reader
+
+Partial; security-critical; components at level library.
+
+**Shows.** Scratchpad reads call the taint port before exposing spotlighted Zone 3 text. An unavailable taint port withholds the text.
+
+**Does not show.** A committed taint update read back from a deployed Token Service.
+
+Tests:
+- `tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint`
+
+### MEM-048: No agent writes directly to team curated memory
+
+Partial; security-critical; components at level library.
+
+**Shows.** Owning group membership cannot authorize a direct curated write. A member can write the scratchpad and a nonmember cannot read it.
+
+**Does not show.** An independently approved promotion and receipt in a deployed service.
+
+Tests:
+- `tatarus-memory::guard::team_membership_allows_scratch_access_without_direct_curated_writes`
+
+### MEM-062: The guard stops an agent from automatically re-ingesting its own output
+
+Partial; security-critical; components at level library.
+
+**Shows.** Automatic retrieval hides agent output written by the current tree and allows the same authorized entry in a different tree.
+
+**Does not show.** Invocation by a framework's automatic retriever.
+
+Tests:
+- `tatarus-memory::guard::automatic_reads_do_not_reingest_a_trees_own_output`
+
+### MEM-075: Where a store returns what was written, a digest check detects tampering behind the gateway
+
+Partial; security-critical; components at level library.
+
+**Shows.** The guard drops an altered stored value and a missing cross-store entry. The remaining scratchpad record labels the result Zone 3.
+
+**Does not show.** An MCP or vector store response mapped to exact entry IDs on the wire.
+
+Tests:
+- `tatarus-memory::guard::search_drops_altered_and_wrong_store_chunks_and_labels_the_remainder`
+
+### MEM-086: The tombstone is recorded before any delete path is called
+
+Partial; security-critical; components at level library.
+
+**Shows.** The erasure coordinator calls no provider while a legal hold is active or the tombstone journal is unavailable. It commits the tombstone before the first provider call.
+
+**Does not show.** Deletion and evidence from all deployed providers and their backup systems.
+
+Tests:
+- `tatarus-memory::erasure::legal_holds_and_missing_durable_tombstones_prevent_provider_mutation`
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
+
+### MEM-090: No record derived from a write that a tombstone names is served
+
+Partial; security-critical; components at level library.
+
+**Shows.** The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition.
+
+**Does not show.** Provenance read-back from a deployed provider that rewrites or restores memory.
+
+Tests:
+- `tatarus-memory::erasure::derived_records_are_hidden_without_deleting_an_unrelated_team_entry`
+
+### MEM-093: An erasure is reported complete only when a direct read of each provider finds no record
+
+Partial; security-critical; components at level library.
+
+**Shows.** A successful deletion reply does not mark erasure complete while a direct read of that provider still finds the subject's data. Repeating the plan completes after all reads show absence.
+
+**Does not show.** Independent reads from multiple production providers.
+
+Tests:
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
+
 ### SUP-022: Grants carry a version number that only rises
 
 Partial; security-critical; components at level library.
@@ -3069,6 +3169,17 @@ Tests:
 - `tatarus-registry::suite::load::another_file_with_the_same_version_is_refused`
 - `tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### SUP-037: Admission refuses an image whose provenance names an unpinned source repository
+
+Partial; security-critical; components at level none.
+
+**Shows.** A reviewed inventory binds the exact identity and image. A pinned builder signature over the wrong source repository is refused.
+
+**Does not show.** Image admission through a deployed controller using Sigstore and independently issued provenance.
+
+Tests:
+- `tatarus-governance::contracts::compiled_workloads_bind_the_exact_identity_and_image`
 
 ### SUP-056: Remote-server credentials are injected at egress toward the pinned origin only
 
@@ -3095,6 +3206,39 @@ Partial; security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
+
+### SUP-084: An automatic hold needs a runtime identity that the mesh itself attested
+
+Partial; not security-critical; components at level none.
+
+**Shows.** A candidate named in a validly signed report receives no hold without an independent mesh observation.
+
+**Does not show.** A fresh SPIRE observation consumed by a deployed findings API.
+
+Tests:
+- `tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities`
+
+### SUP-090: An incomplete scan holds and revokes nothing
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The incomplete fixture freezes promotions and yields zero holds when the report signature and scope verify.
+
+**Does not show.** HTTP intake and an independent read of the deployed hold and revocation state.
+
+Tests:
+- `tatarus-governance::contracts::signed_shadow_scan_contract_uses_the_controller_mesh_as_its_authority`
+
+### SUP-092: Automation budget: at most three automatic holds in 10 minutes
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The first report can produce at most three holds. A later report remains subject to the hourly limit.
+
+**Does not show.** Hold enforcement with a durable scope budget shared by replicas of the deployed findings service.
+
+Tests:
+- `tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities`
 
 ### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
 

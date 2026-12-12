@@ -2586,6 +2586,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-governance"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-hook-daemon"
 version = "0.1.0"
 dependencies = [
@@ -2654,6 +2677,28 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "thiserror",
+]
+
+[[package]]
+name = "tatarus-memory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-approval",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-inspection",
+ "tatarus-net",
+ "tatarus-registry",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
 ]
 
 [[package]]
