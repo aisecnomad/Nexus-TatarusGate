@@ -171,6 +171,8 @@ pub(crate) enum Script {
     Silence(Duration),
     /// The usual answer, issued at once and sent this much later.
     Late(Duration),
+    /// Advance the adapter's credential clock before returning the answer.
+    Advance(Arc<ManualClock>, Duration),
 }
 
 impl Script {
@@ -525,6 +527,7 @@ async fn answer(
         Some(Script::Answer { status, body }) => return json(status, body),
         Some(Script::Silence(wait)) => tokio::time::sleep(wait).await,
         Some(Script::Late(wait)) => late = Some(wait),
+        Some(Script::Advance(clock, wait)) => clock.advance(wait),
         None => {}
     }
     let Some(vault_path) = path.strip_prefix("/v1/") else {
@@ -595,6 +598,7 @@ async fn mount_answer(state: &State, asked: &str, known: bool) -> Response<Full<
     match script {
         Some(Script::Answer { status, body }) => return json(status, body),
         Some(Script::Silence(wait) | Script::Late(wait)) => tokio::time::sleep(wait).await,
+        Some(Script::Advance(clock, wait)) => clock.advance(wait),
         None => {}
     }
     if !known {

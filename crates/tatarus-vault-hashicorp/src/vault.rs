@@ -77,6 +77,7 @@
 //! | A reference that is not configured, or not a HashiCorp Vault one | `SecretNotFound`, without a request |
 //! | `404`; another `4xx` except `403`, `412` and `429`; a `403` that a new token is not answered otherwise for (see above); a login Vault refused, and one after it that has not ended by the deadline | `SecretNotFound` |
 //! | A reply without a lease, from another type of engine, or with a Vault or wrapping token in it; a mount of another type | `NonCompliantCredential(ForbiddenCredentialKind)` |
+//! | A credential whose lifetime has elapsed by handoff | `NonCompliantCredential(AlreadyExpired)` |
 //! | Any other `200` that is not a leased string in `data`, a `2xx` that is not `200`, more than 64 KiB, bytes that are not HTTP | `NonCompliantCredential(InvalidSecretValue)` |
 //! | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made | `Unavailable` |
 //! | The deadline, except as above | `Timeout` |
@@ -92,7 +93,7 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use tatarus_core::Clock;
+use tatarus_core::{Clock, UnixMillis};
 use tatarus_net::{AfterSendError, BodyError, Client, ClientError, Destination};
 use tatarus_vault::{
     CredentialError, ExternalVaultPort, RawVaultReply, VAULT_DEADLINE, VaultError, VaultSecretRef,
@@ -367,16 +368,40 @@ impl ExternalVaultPort for HashiCorpVault {
             mut value,
             duration,
         } = wait_for(&answer, until)??;
+        let now = self.clock.now();
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return Err(VaultError::Timeout);
+        }
+        let expires_at = expiry_at_handoff(asked_at, duration, now, elapsed)?;
         Ok(RawVaultReply {
             header_name: secret.header_name.clone(),
             header_prefix: secret.header_prefix.clone(),
             // Moved, not copied: the reply zeroizes it when it is dropped.
             secret: std::mem::take(&mut *value),
             kind: secret.kind,
-            expires_at: asked_at.plus(duration),
-            elapsed: started.elapsed(),
+            expires_at,
+            elapsed,
         })
     }
+}
+
+// The token can have less life left than the caller's deadline. Check the
+// expiry we actually report, including the time spent receiving the answer
+// even if the credential clock stopped or moved backwards.
+fn expiry_at_handoff(
+    asked_at: UnixMillis,
+    duration: Duration,
+    now: UnixMillis,
+    elapsed: Duration,
+) -> Result<UnixMillis, VaultError> {
+    let expires_at = asked_at.plus(duration);
+    if now.max(asked_at.plus(elapsed)) >= expires_at {
+        return Err(VaultError::NonCompliantCredential(
+            CredentialError::AlreadyExpired,
+        ));
+    }
+    Ok(expires_at)
 }
 
 /// What a reply that cannot be used is.
@@ -956,12 +981,16 @@ impl Worker {
         if !serves {
             return Err(Refusal::Error(forbidden()));
         }
-        // Measured before the read is sent: Vault issues the credential
-        // after it, and ends it no later than the token.
+        // Mount discovery may have used up the token's usable lifetime.
+        // Recheck just before the credential request and cap the lease with
+        // the remaining life of the same token.
+        let now = Instant::now();
         let life_left = self
             .session
             .as_ref()
-            .and_then(|session| session.life_left(Instant::now()));
+            .filter(|session| session.usable(now))
+            .ok_or(Refusal::Error(VaultError::Unavailable))?
+            .life_left(now);
         let response = self
             .link
             .get(&token, &secret.request_path, deadline)
@@ -996,6 +1025,24 @@ async fn body_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monotonic_elapsed_time_bounds_handoff_even_when_the_credential_clock_stops() {
+        let start = UnixMillis(1_800_000_000_000);
+        let duration = Duration::from_millis(150);
+        assert_eq!(
+            expiry_at_handoff(start, duration, start, Duration::from_millis(149)),
+            Ok(start.plus(duration))
+        );
+        for elapsed in [duration, Duration::from_millis(200)] {
+            assert_eq!(
+                expiry_at_handoff(start, duration, start, elapsed),
+                Err(VaultError::NonCompliantCredential(
+                    CredentialError::AlreadyExpired
+                ))
+            );
+        }
+    }
 
     #[test]
     fn ready_answers_cannot_outlive_the_deadline() {
