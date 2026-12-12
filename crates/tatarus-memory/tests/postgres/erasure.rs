@@ -16,7 +16,7 @@ use tatarus_memory::erasure::{
 use tatarus_memory::{EntryKey, Insert, Owner, PostgresStore, Record, Store, Unavailable};
 use tatarus_net::IdentitySource;
 
-use super::{DATABASE, Database, Keys, WRITER, connect_eraser};
+use super::{DATABASE, Database, Keys, WRITER, connect_eraser, holds};
 
 struct Approval(Sha256Digest);
 
@@ -267,24 +267,23 @@ pub(super) async fn exercise(
     // Verify that the prior operation survived the failed retry. Await its
     // rollback on this session before the synchronous fixture takes the lock.
     assert!(service.blocks(&key, &[]).await.unwrap());
-    let hold = |active: bool| {
-        db.sql(
-            DATABASE,
-            &format!(
-                "SET lock_timeout = '1s'; SELECT tatarus_memory.set_legal_hold('finance','{}',{active})",
-                owner.as_str()
-            ),
-        );
-    };
-    hold(true);
+    holds::place(db, &owner, 4);
     provider.lagging.store(false, Ordering::SeqCst);
-    assert_eq!(
-        service.erase(&plan, &approval).await,
-        Ok(Outcome::LegalHold)
-    );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    assert!(provider.record.lock().unwrap().is_some());
-    hold(false);
+    for first_vote in [false, true] {
+        if first_vote {
+            // Repeated votes and an alias of the same person are still one vote.
+            holds::request_lift(db, &owner, 4);
+        }
+        assert_eq!(
+            service.erase(&plan, &approval).await,
+            Ok(Outcome::LegalHold)
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(provider.record.lock().unwrap().is_some());
+        assert_eq!(manager.active.lock().unwrap().len(), 2);
+        assert!(service.blocks(&key, &[]).await.unwrap());
+    }
+    holds::complete_lift(db, &owner, 4);
 
     manager.wrong_receipt.store(true, Ordering::SeqCst);
     assert_eq!(service.erase(&plan, &approval).await, pending());
