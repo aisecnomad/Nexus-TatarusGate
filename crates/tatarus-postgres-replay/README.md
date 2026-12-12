@@ -9,6 +9,13 @@ namespace marker. The complete SHA-256 replay identity is in the actor hash.
 Only the verified OIDC path has the longer expiry bound. The provider token
 and original token ID are never sent to PostgreSQL.
 
+With a signed cumulative limit, `with_cumulative_limits` additionally
+requires [the limited mint migration](../tatarus-exchange-proof/sql/cumulative.sql).
+The restricted writer uses read committed isolation. Each limited mint
+reserves both counters under the existing session and commit deadlines.
+The nonce collector has no role in retaining or releasing mint rows.
+See [rolling out cumulative limits](../../docs/how-to/run-the-token-service.md#cumulative-limits).
+
 ## Database and identity
 
 Install the proof migration as a separate owner. Configure PostgreSQL 17 or later for direct TLS with ALPN `postgresql` and certificate authentication. Issue the database server its expected SPIFFE URI. Restrict the database's client CA and `pg_hba.conf` / `pg_ident.conf` role mapping to the Token Service writer. In particular, a common subject issued to every workload in a shared CA is insufficient to distinguish the writer. The caller provides its rotating workload identity, expected server SPIFFE ID, address, database and login role. [Migration](../tatarus-exchange-proof/sql/replay.sql)

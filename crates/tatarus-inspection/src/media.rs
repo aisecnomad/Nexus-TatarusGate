@@ -22,6 +22,9 @@ use crate::{
     zone_for_derived_media,
 };
 
+mod vision;
+pub use vision::VisionJudge;
+
 /// Maximum recorded bytes sent to a conversion worker.
 pub const MAX_MEDIA_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum UTF-8 bytes from all OCR samples and speech together, including separators.
@@ -214,7 +217,21 @@ impl ConversionWorker for ProcessWorker {
         // JSON escaping can expand UTF-8 text by up to six times.
         const MAX_RESPONSE: u64 = 400 * 1024;
         const RESPONSE_LIMITS: Limits = Limits::new(400 * 1024, 12, 256);
-        if request.bytes.len() > MAX_MEDIA_BYTES {
+        let response = self
+            .exchange(request.format, request.bytes, MAX_RESPONSE)
+            .await?;
+        parse_as(&response, &RESPONSE_LIMITS).map_err(|_| ConversionUnavailable)
+    }
+}
+
+impl ProcessWorker {
+    async fn exchange(
+        &self,
+        format: MediaFormat,
+        bytes: &[u8],
+        max_response: u64,
+    ) -> Result<Zeroizing<Vec<u8>>, ConversionUnavailable> {
+        if bytes.len() > MAX_MEDIA_BYTES {
             return Err(ConversionUnavailable);
         }
         let mut child = Command::new(&self.launcher)
@@ -232,16 +249,16 @@ impl ConversionWorker for ProcessWorker {
             .stdout
             .take()
             .ok_or(ConversionUnavailable)?
-            .take(MAX_RESPONSE.saturating_add(1));
+            .take(max_response.saturating_add(1));
         let mut response = Zeroizing::new(Vec::new());
         let send = async move {
-            input.write_all(&[request.format.worker_tag()]).await?;
-            input.write_all(request.bytes).await?;
+            input.write_all(&[format.worker_tag()]).await?;
+            input.write_all(bytes).await?;
             input.shutdown().await
         };
         let receive = output.read_to_end(&mut response);
         let (_, read) = tokio::try_join!(send, receive).map_err(|_| ConversionUnavailable)?;
-        if u64::try_from(read).map_err(|_| ConversionUnavailable)? > MAX_RESPONSE
+        if u64::try_from(read).map_err(|_| ConversionUnavailable)? > max_response
             || !child
                 .wait()
                 .await
@@ -250,7 +267,7 @@ impl ConversionWorker for ProcessWorker {
         {
             return Err(ConversionUnavailable);
         }
-        parse_as(&response, &RESPONSE_LIMITS).map_err(|_| ConversionUnavailable)
+        Ok(response)
     }
 }
 
