@@ -6,8 +6,7 @@
 
 **Open-source security gateway for AI agents.**
 
-**Release 1a is in engineering.** The controls, performance targets and editions below describe the target architecture.
-See the [release contract](docs/release-contract.md) for scope and the [acceptance dashboard](docs/traceability/acceptance.md) for deployment evidence.
+**Release 1a is in engineering.** The controls and editions below are design targets. See the [release contract](docs/release-contract.md) for the scope of Release 1a.
 
 <br/>
 
@@ -28,35 +27,39 @@ See the [release contract](docs/release-contract.md) for scope and the [acceptan
 
 <br/>
 
-## The problem
+## The Why
 
-Prompt injection guardrails are theatre. They filter the phrase _"ignore previous instructions"_ while real attacks ride inside tool results, PDFs, and agent-to-agent messages that the model is designed to trust. No model reliably separates data from instructions against an adaptive attacker.
+A prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, PDFs, or messages from other agents. The model may treat that content as a command.
+
+The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). The plan explains how AutoDojo uses AgentDojo and AgentDyn and why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. The plan reports no results for TatarusGate.
 
 The security boundary cannot live inside the model.
 
 Every agent inherits risk from its supply chain of models, datasets, MCP servers, tool registries and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build process as well as the source.
 
-Written policies leave a governance gap when agents can act without a runtime check. TatarusGate puts authorization outside the model so a model response alone cannot grant access.
+## The What
 
-## What TatarusGate does
+TatarusGate puts authorization outside the model so a model response alone cannot grant access.
 
-The design covers traffic on configured routes through an enforcement point. It depends on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
+Its design covers traffic on configured routes through a policy enforcement point (PEP), and it depends on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
 
-Three design assumptions shape every control:
+### Design principles and assumptions
 
-1. **The model can be talked into anything.** Controls that hold sit outside the model.
+1. **The model can be talked into anything.** Controls must sit outside the model.
 2. **Any single component can be compromised.** Each is analyzed under [component compromise](docs/security-model.md#if-a-component-is-compromised).
-3. **A hijacked agent alone must not move data or money** without passing deterministic checks, human approval where policy demands it, and a signed audit trail.
+3. **A hijacked agent alone must not perform high-impact actions (move data or money)** without passing deterministic checks, human approval where policy demands it, and a signed audit trail.
 
 ### Design targets
 
+The [acceptance dashboard](docs/traceability/acceptance.md) tracks evidence for the ten Release 1a claims and the roadmap exit criteria.
+
 | Guarantee | Mechanism | Bound |
 |-----------|-----------|-------|
-| Hijacked agent cannot exceed policy | Cedar policy evaluated outside the model; platform floor that team policy cannot weaken | Evaluation error = deny |
-| Authority only narrows | RFC 8693 token exchange at each hop, single audience, key-bound, 60 s max lifetime | Agent hop budget of 2 by default, 3 at most |
+| A hijacked AI agent cannot exceed policy | Cedar policy evaluated outside the model; platform floor that team policy cannot weaken | Evaluation error = deny |
+| An AI agent’s authority only narrows | RFC 8693 token exchange at each hop, single audience, key-bound, 60 s max lifetime | Agent hop budget of 2 by default, 3 at most |
 | Untrusted content cannot grant authority | Data zones by origin, spotlighting, taint tracking, inspection — can only restrict, never grant | Fast path < 100 ms |
 | Human approves what policy holds | WebAuthn signature over exact request digest | Single use, 5 min challenge |
-| A kill stops new authority | Gateway push and a check at token minting | Connected gateways target < 1 s p99 to last dispatch. In-flight calls can still arrive. The kill does not cancel work already accepted. See [RC-6](docs/release-contract.md#rc-6-new-authority-can-be-stopped-and-an-effect-is-bounded-at-the-resource). |
+| A kill switch stops new authority | Gateway push and a check at token minting | Connected gateways target < 1 s p99 to last dispatch. In-flight calls can still arrive. The kill does not cancel work already accepted. See [RC-6](docs/release-contract.md#rc-6-new-authority-can-be-stopped-and-an-effect-is-bounded-at-the-resource). |
 | High-impact dispatch requires a durable record | Write intent to the Receipt WAL before dispatch and record the outcome afterward | [RC-7](docs/release-contract.md#rc-7-no-record-no-action) covers missing outcomes and reconciliation |
 
 ## Architecture
@@ -199,6 +202,8 @@ python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Code provenance is on the [code provenance](docs/governance/code-provenance.md) page.
+
+The controls, performance targets and editions described here reflect the target architecture. See the [Release 1a contract](docs/release-contract.md) for scope and the [acceptance dashboard](docs/traceability/acceptance.md) for deployment evidence.
 
 ## Security
 
