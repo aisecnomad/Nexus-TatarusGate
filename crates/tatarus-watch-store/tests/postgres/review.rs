@@ -6,6 +6,40 @@ use tatarus_inspection::{
 use tatarus_watch_store::intake::{COPY_TYPE, CopyGrant, CopyRoute, Intake};
 use tatarus_watch_store::review::{AccessReview, MIGRATION, REVIEW_TYPE, ReviewPins};
 
+// Hold the same row lock that an active collector holds. Wait for PostgreSQL
+// to confirm the registrar is blocked before waiting out the signed deadline.
+async fn release_after_expiry(
+    lock: tokio_postgres::Transaction<'_>,
+    registrar_pid: i32,
+    expires_at: UnixMillis,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let blocked: bool = lock
+                .query_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    &[&registrar_pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    lock.query_one(
+        "SELECT pg_sleep_until(to_timestamp($1::bigint / 1000.0))",
+        &[&expires_at.as_millis()],
+    )
+    .await
+    .unwrap();
+    lock.commit().await.unwrap();
+}
+
 pub(super) async fn exercise() {
     let now = SystemClock.now();
     let ca = DevCa::generate(&domain()).unwrap();
@@ -62,7 +96,7 @@ pub(super) async fn exercise() {
     database.sql(DATABASE, "GRANT EXECUTE ON FUNCTION tatarus_watch.publish_review(text,text,bigint,bytea,text,text,bigint,bigint) TO tatarus_eraser;
         GRANT EXECUTE ON FUNCTION tatarus_watch.review_allows(text,text,boolean,bytea) TO tatarus_writer, elevated;");
     let registrar = connection_as(db_peer.clone(), &database, "tatarus_eraser").await;
-    let direct = connection(db_peer.clone(), &database).await;
+    let mut direct = connection(db_peer.clone(), &database).await;
     let a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let enrollment = |person, signer: &SigningKey| Approver {
@@ -162,6 +196,45 @@ pub(super) async fn exercise() {
     for _ in 0..2 {
         verified().publish_review(&registrar).await.unwrap();
     }
+    let lock = direct.transaction().await.unwrap();
+    let allowed: bool = lock
+        .query_one(
+            "SELECT tatarus_watch.review_allows('finance','gb',true,$1)",
+            &[&sha256(&original).as_bytes().as_slice()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(allowed);
+    let pid = registrar
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let replacement = AccessReview {
+        generation: 2,
+        expires_at: SystemClock.now().plus(Duration::from_millis(500)),
+        ..review.clone()
+    };
+    let candidate = bind(&pins, &sign(&replacement, &[&a, &b])).unwrap();
+    let (result, ()) = tokio::join!(
+        candidate.publish_review(&registrar),
+        release_after_expiry(lock, pid, replacement.expires_at),
+    );
+    assert!(
+        result.is_err(),
+        "published a review that expired while waiting"
+    );
+    assert_eq!(
+        database
+            .sql(
+                DATABASE,
+                "SELECT generation, (SELECT count(*) FROM tatarus_watch.review_history)
+                 FROM tatarus_watch.current_review",
+            )
+            .trim(),
+        "1|1"
+    );
     let mut watcher = WatchList::new(now, TTL);
     assert!(watcher.add(sha256(b"rule"), "cedar-account"));
     let subject = sha256(b"subject");

@@ -35,6 +35,7 @@ DECLARE
         date_trunc('quarter', start_at) + interval '3 months');
     writer_id regrole;
     reader_id regrole;
+    completed_at timestamptz;
 BEGIN
     SELECT oid INTO STRICT writer_id FROM pg_roles
         WHERE rolname::text = p_collector AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls;
@@ -63,6 +64,13 @@ BEGIN
             WHERE tenant = p_tenant AND jurisdiction = p_jurisdiction AND generation = p_generation
             AND review = p_digest AND collector = writer_id AND reader = reader_id
             AND reviewed_at = start_at AND expires_at = cutoff)
+    THEN RAISE EXCEPTION 'watch review refused'; END IF;
+
+    -- The upsert can wait for a collector or reader holding FOR SHARE.
+    -- Recheck after all writes, including on an identical retry. Raising
+    -- here rolls back the replacement and its history entry together.
+    completed_at := clock_timestamp();
+    IF completed_at < start_at OR completed_at >= cutoff
     THEN RAISE EXCEPTION 'watch review refused'; END IF;
 END $$;
 
