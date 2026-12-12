@@ -26,7 +26,10 @@ use zeroize::Zeroizing;
 pub use guard::{Guard, GuardConfig, ReadEntry, ReadResult};
 pub use live::{EntryPolicy, LiveEnforcement};
 pub use postgres::{MemoryKeys, POSTGRES_SCHEMA, PostgresStore};
-pub use promotion::{PersonalPromotion, PromotionBinding, PromotionCommit, PromotionProvenance};
+pub use promotion::{
+    PromotionBinding, PromotionCommit, PromotionProvenance, PromotionRequest as PersonalPromotion,
+    PromotionRequest,
+};
 
 /// Largest text accepted per entry, on either path.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024;

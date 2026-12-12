@@ -162,11 +162,37 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
     pub async fn promote_personal(
         &self,
         session: &Session<'_>,
-        mut request: PersonalPromotion<'_>,
+        request: PersonalPromotion<'_>,
     ) -> Result<Provenance, Error> {
-        let Owner::Personal(owner) = &request.source.partition.owner else {
+        if !matches!(request.source.partition.owner, Owner::Personal(_)) {
             return Err(Error::Denied);
-        };
+        }
+        self.promote(session, request).await
+    }
+
+    /// Promote a proposed team entry after an independent member of its
+    /// owning group approved the exact revision through a group hold.
+    /// The encrypted approval record is committed with the curated bytes.
+    ///
+    /// # Errors
+    /// Refuses a different group, missing membership, self review, wrong
+    /// hold, stale authorization, unsafe content or an unconfirmed commit.
+    pub async fn promote_team(
+        &self,
+        session: &Session<'_>,
+        request: crate::PromotionRequest<'_>,
+    ) -> Result<Provenance, Error> {
+        if !matches!(request.source.partition.owner, Owner::Team(_)) {
+            return Err(Error::Denied);
+        }
+        self.promote(session, request).await
+    }
+
+    async fn promote(
+        &self,
+        session: &Session<'_>,
+        mut request: crate::PromotionRequest<'_>,
+    ) -> Result<Provenance, Error> {
         if request.source.partition.trust != PartitionTrust::Scratchpad
             || request.destination.partition.trust != PartitionTrust::Curated
             || request.destination.partition.owner != request.source.partition.owner
@@ -198,7 +224,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         if !current(&source.provenance, now) {
             return Err(Error::Hidden);
         }
-        let promotion = request.verify(session, &source, owner, now)?;
+        let promotion = request.verify(session, &source, now)?;
         let expires_at = now.plus(self.config.curated_lifetime);
         if expires_at <= now {
             return Err(Error::Denied);
@@ -221,7 +247,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             },
             text: source.text,
         };
-        // Only an exact owner-approved promotion can move known tainted
+        // Only an exact reviewed promotion can move known tainted
         // scratchpad text to Zone 2. Unknown authority still denies.
         self.write_taint(session).await?;
         let valid_until = request.subject.expires_at.min(source.provenance.expires_at);
@@ -311,6 +337,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             PartitionTrust::Scratchpad => DataZone::Zone3,
             PartitionTrust::Curated => match &key.partition.owner {
                 Owner::Personal(_) if &provenance.writer != session.subject => DataZone::Zone3,
+                Owner::Team(_) if provenance.promotion.is_none() => return Err(Error::Hidden),
                 Owner::Personal(_) | Owner::Team(_) => DataZone::Zone2,
             },
         };
