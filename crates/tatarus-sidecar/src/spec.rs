@@ -52,7 +52,7 @@ pub const MAX_SPEC_BYTES: usize = 1 << 20;
 /// many times a second.
 pub const MIN_REAUTHORIZE_INTERVAL_MS: u64 = 1_000;
 
-/// The most `limits.reauthorize_interval_ms` the configuration accepts, in
+/// The greatest `limits.reauthorize_interval_ms` the configuration accepts, in
 /// milliseconds. `REV-116` has a node re-authorize every open stream every 60
 /// seconds, so a longer interval is refused and the default is also the
 /// ceiling.
@@ -106,7 +106,7 @@ pub enum SpecError {
         /// The least accepted value, in the unit the name ends with.
         minimum: u64,
     },
-    /// A limit is above the most value the proxy accepts for it.
+    /// A limit is above the greatest value the proxy accepts for it.
     #[error("limits.{field} must be at most {maximum}")]
     AboveMaximum {
         /// The limit's name.
