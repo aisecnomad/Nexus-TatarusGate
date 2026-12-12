@@ -236,6 +236,102 @@ fn a_document_changed_after_signing_is_refused() {
     ));
 }
 
+/// What a replica is given is a file, and [`SignedAccess::load`] is the only
+/// way in. A file that is the canonical form of a good envelope is read as
+/// the document it holds.
+#[test]
+fn a_file_is_loaded_as_the_document_it_holds() {
+    let authority = Authority::new();
+    let envelope = authority.sign(&doc(7));
+    let file = canonical_bytes_of(&envelope).unwrap();
+    let loaded = SignedAccess::load(&file, &authority.roots, NOW).unwrap();
+    let verified = SignedAccess::verify(&envelope, &authority.roots, NOW).unwrap();
+    assert_eq!(loaded.version(), 7);
+    assert_eq!(loaded.deployment(), DEPLOYMENT);
+    assert!(loaded.digest() == verified.digest());
+}
+
+/// `envelope` as the same JSON document with its first two members in
+/// another order: it parses, it means the same, and it is not what the
+/// canonical encoder writes.
+fn reordered(envelope: &Envelope) -> Vec<u8> {
+    let canonical = String::from_utf8(canonical_bytes_of(envelope).unwrap()).unwrap();
+    let (head, rest) = canonical.split_once(",\"payloadType\":").unwrap();
+    let (kind, tail) = rest.split_once(",\"signatures\":").unwrap();
+    let payload = head.strip_prefix("{\"payload\":").unwrap();
+    format!("{{\"payloadType\":{kind},\"payload\":{payload},\"signatures\":{tail}").into_bytes()
+}
+
+#[test]
+fn a_signed_file_that_is_not_in_canonical_form_is_refused_as_a_file() {
+    let authority = Authority::new();
+    let envelope = authority.sign(&doc(1));
+    let canonical = canonical_bytes_of(&envelope).unwrap();
+    // The controls: the envelope verifies, and its canonical file loads. Only
+    // the spelling below is wrong, so that is what refuses it.
+    SignedAccess::verify(&envelope, &authority.roots, NOW).unwrap();
+    SignedAccess::load(&canonical, &authority.roots, NOW).unwrap();
+
+    let mut with_newline = canonical.clone();
+    with_newline.push(b'\n');
+    for file in [reordered(&envelope), with_newline] {
+        // Prove the alternate spelling still parses as the same signed
+        // envelope. A malformed fixture would also yield an Envelope error.
+        assert_ne!(file, canonical);
+        let parsed: Envelope =
+            tatarus_canon::parse_as(&file, &tatarus_canon::Limits::DEFAULT).unwrap();
+        assert!(parsed == envelope);
+        assert!(matches!(
+            SignedAccess::load(&file, &authority.roots, NOW),
+            Err(AccessDocumentError::Envelope)
+        ));
+    }
+}
+
+#[test]
+fn a_file_that_is_not_an_envelope_is_refused_as_a_file() {
+    let authority = Authority::new();
+    for bytes in [&b""[..], b"{}", b"[]", b"not json", b"null"] {
+        assert!(
+            matches!(
+                SignedAccess::load(bytes, &authority.roots, NOW),
+                Err(AccessDocumentError::Envelope)
+            ),
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+#[test]
+fn a_file_past_the_size_limit_is_refused_before_it_is_read_as_a_document() {
+    let authority = Authority::new();
+    let signatures = authority.sign(&doc(1)).signatures;
+    let shaped = |payload: usize| Envelope {
+        payload_type: ACCESS_PAYLOAD_TYPE.to_owned(),
+        payload: vec![b'x'; payload],
+        signatures: signatures.clone(),
+    };
+
+    // The control: in canonical form and within the limit, the file is read
+    // as an envelope and refused later, because its signature is not over
+    // this payload.
+    let small = canonical_bytes_of(&shaped(16)).unwrap();
+    assert!(matches!(
+        SignedAccess::load(&small, &authority.roots, NOW),
+        Err(AccessDocumentError::Statement(StatementError::Dsse(_)))
+    ));
+
+    // The same shape past 512 KiB once encoded (`MAX_ACCESS_FILE_BYTES`) is
+    // refused as a file, and nothing about it is verified.
+    let large = canonical_bytes_of(&shaped(400 * 1024)).unwrap();
+    assert!(large.len() > 512 * 1024);
+    assert!(matches!(
+        SignedAccess::load(&large, &authority.roots, NOW),
+        Err(AccessDocumentError::Envelope)
+    ));
+}
+
 #[test]
 fn a_statement_of_another_kind_is_not_an_access_document() {
     let authority = Authority::new();

@@ -16,7 +16,9 @@
 //!   replicas, is refused.
 //! - **Which version**: a document older than the newest this replica accepted is refused,
 //!   across restarts ([`VersionGuard`], under `state_dir`). An administrator removes a writer by
-//!   signing a higher version, and the document that still named it cannot be put back.
+//!   signing a higher version and restarting the replica with it: until the restart the replica
+//!   keeps applying the grants it started with (see "What changes need a restart" below). The
+//!   document that still named the writer cannot be put back.
 //! - **The Workload API**: the process takes its identity, and the trust bundle it verifies
 //!   every peer against, from whoever listens on the agent's socket. `spire_agent_uid` is
 //!   required with it, so that the listener's account is checked.

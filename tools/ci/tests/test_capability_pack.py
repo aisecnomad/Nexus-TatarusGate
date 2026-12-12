@@ -23,6 +23,33 @@ MEDIA_DIGESTS = {
 
 
 class CapabilityPackTests(unittest.TestCase):
+    def test_panic_location_does_not_echo_fixture_output_or_untrusted_paths(self):
+        path = "crates/tatarus-tokend/src/replay/replicated.rs:384:5"
+        output = f"thread 'replay' panicked at {path}:\nprivate fixture details"
+        self.assertEqual(pack.panic_location(output, "tatarus-tokend"), f" at {path}")
+        self.assertEqual(pack.panic_location(output, "other"), "")
+        for invalid in ("", "/tmp/input.rs:1:2", path + "::warning::", path.replace("replay", "..")):
+            self.assertEqual(pack.panic_location(f"panicked at {invalid}:", "tatarus-tokend"), "")
+
+    def test_failed_live_case_reports_the_location_and_still_fails_the_pack(self):
+        case = ("tatarus-tokend", None, "replay::replicated::example")
+        location = "crates/tatarus-tokend/src/replay/replicated.rs:384:5"
+        output = f"thread 'replay' panicked at {location}:\nprivate fixture details"
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            binary = root / "test"
+            binary.write_bytes(b"harness")
+            with (
+                patch.object(pack, "prerequisites", return_value={}),
+                patch.object(pack, "check_controller", return_value=[]),
+                patch.object(pack, "select", return_value={case: binary}),
+                patch.object(pack.subprocess, "check_output", return_value=""),
+                patch.object(pack.subprocess, "run", return_value=subprocess.CompletedProcess([], 101, output)),
+                self.assertRaises(RuntimeError) as raised,
+            ):
+                pack.inspect_pack(root, ["cargo"], {}, execute=True)
+        self.assertEqual(str(raised.exception), f"tatarus-tokend/lib {case[2]} exited 101 at {location}")
+
     def test_image_qualification_requires_distinct_positive_and_negative_samples(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
