@@ -322,7 +322,7 @@ impl InspectionApi {
 /// Serves `api` on `listener` behind `tls` until `shutdown` completes.
 ///
 /// Refusals that were counted and not logged one by one are written every
-/// [`REFUSAL_LOG_INTERVAL`] and when the service stops.
+/// ten seconds and when the service stops.
 pub async fn serve_inspection<S>(
     listener: TcpListener,
     tls: ServerTls,
