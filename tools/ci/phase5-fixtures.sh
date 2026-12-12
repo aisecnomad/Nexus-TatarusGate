@@ -6,6 +6,8 @@ set -euo pipefail
 work="$(mktemp -d "$RUNNER_TEMP/phase5.XXXXXXXX")"
 envoy_digest=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
 [[ "$envoy_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "main.go pins no Envoy digest" >&2; exit 1; }
+workspace_image=docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+docker pull "$workspace_image"
 cd "$work"
 
 download() {
@@ -66,6 +68,7 @@ ffmpeg -nostdin -loglevel error -f lavfi \
 ffmpeg -nostdin -loglevel error -i injected.mp4 -frames:v 1 -threads 1 injected.png
 ffmpeg -nostdin -loglevel error -i injected.png -threads 1 injected.jpg
 {
+  echo "TATARUS_DEVCONTAINER_IMAGE=$workspace_image"
   echo "TATARUS_ENVOY_BIN=$work/envoy-linux-amd64"
   echo "TATARUS_KUBE_FIXTURES=$work"
   echo "TATARUS_SPIRE_ARCHIVE=$work/spire.tar.gz"
