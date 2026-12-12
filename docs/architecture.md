@@ -6,11 +6,11 @@ TatarusGate is a security gateway for AI agents. It sits on the request path bet
 
 ## Why a control plane, not more guardrails
 
-Prompt injection guardrails are probabilistic. They filter known attack patterns while real injections ride inside tool results, RAG documents, and agent-to-agent messages. The model cannot reliably distinguish instructions from data when both share the same context window.
+A tool result, a retrieved document or a message from another agent can steer a model. In the [inspection design](spec/architecture.md#inspection), a classifier can restrict an action. Only an explicit policy permit can authorize it.
 
-The governance gap between written policy and runtime enforcement is the defining risk. Organizations deploy agentic AI while governance remains static documents and review boards. Agents act at machine speed; governance committees do not.
+An agent can act before a person reviews its output. A written policy only constrains that action if a component outside the model checks the request before dispatch.
 
-TatarusGate implements an **Agent Control Plane (ACP)** — a vendor-neutral infrastructure layer that separates the system that *decides* from the system that *acts*. The LLM proposes; the control plane authorizes. This is the same control-plane / data-plane separation that networking and container orchestration use to govern systems at scale.
+The **Agent Control Plane (ACP)** design separates policy administration from request handling. Administrators publish signed policy. On the data path, the Engine evaluates each proposed call and the enforcement point applies the result. A policy permit alone cannot replace required approval, identity or revocation checks.
 
 ## Design principles
 
