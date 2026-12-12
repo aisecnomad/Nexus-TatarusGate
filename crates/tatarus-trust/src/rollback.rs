@@ -30,6 +30,28 @@
 //! accepted; an unreadable or corrupt file stops the node from accepting
 //! anything and is never read as "nothing accepted".
 //!
+//! # Who may change the state
+//!
+//! The guard checks what it relies on instead of assuming it. Before it
+//! reads or creates anything, [`VersionGuard::open`] and
+//! [`VersionGuard::observe`] require the directory to belong to the account
+//! the process runs as and not to be writable by its group or by others.
+//! They require the same of the state file, and `open` of the lock file
+//! beside it. Otherwise they return [`RollbackError::NotPrivate`] and the
+//! node does not start. A link to a directory is followed and the directory
+//! it leads to is the one checked.
+//! A directory that a group may write is refused even when the group is the
+//! process's own, because every member of that group could then replace the
+//! file: a volume that a platform makes group-writable has to be given to the
+//! node's account and made private before the guard will use it.
+//!
+//! What the checks do not cover: the directories above the state directory
+//! (whoever can rename one of them can put another directory in its place, so
+//! they are the operator's to protect), access control lists and other
+//! mechanisms that grant write access outside the mode bits, and root, who
+//! can change the file whatever its mode. A file is checked once, when it is
+//! opened.
+//!
 //! One guard owns a state file at a time. [`VersionGuard::open`] takes an
 //! advisory lock on a second file beside it and refuses to open a file that
 //! another guard holds, because two guards over one file could each accept a
@@ -327,6 +349,19 @@ pub enum RollbackError {
         #[source]
         source: io::Error,
     },
+    /// The state file, the lock file beside it or the directory they are in
+    /// belongs to another account or can be written by its group or by
+    /// others. The state file has no signature, so whoever can replace it can
+    /// reset the guard and have an old document accepted again. Nothing was
+    /// read from it or written to it.
+    #[error("the version state cannot be trusted: the {what} {problem}")]
+    NotPrivate {
+        /// Which one it is: `state directory`, `state file` or `lock file`,
+        /// as fixed text.
+        what: &'static str,
+        /// What is wrong with it, as fixed text.
+        problem: &'static str,
+    },
     /// Another guard holds the state file.
     #[error("another guard holds the version state file")]
     Locked,
@@ -370,6 +405,85 @@ struct Inner {
     failed: bool,
 }
 
+/// What [`VersionGuard::accept`] decides about a document, given what has been accepted and
+/// before anything is written. The one place the rules are, for the guard that records and the
+/// observer that does not.
+fn decide(
+    entries: &Entries,
+    kind: &str,
+    scope: &str,
+    version: u64,
+    content_digest: &Sha256Digest,
+) -> Result<Accepted, RollbackError> {
+    check_name(kind)?;
+    check_name(scope)?;
+    if version > MAX_VERSION {
+        return Err(RollbackError::VersionOutOfRange);
+    }
+    match entries.get(&(kind.to_owned(), scope.to_owned())) {
+        Some(current) if version < current.version => Err(RollbackError::Rollback {
+            presented: version,
+            highest: current.version,
+        }),
+        Some(current) if version == current.version => {
+            if current.digest == *content_digest {
+                Ok(Accepted::Reload)
+            } else {
+                Err(RollbackError::ConflictingDigest { version })
+            }
+        }
+        Some(current) => Ok(Accepted::Advanced {
+            previous: Some(current.version),
+        }),
+        None if entries.len() >= MAX_ENTRIES => Err(RollbackError::TooManyEntries),
+        None => Ok(Accepted::Advanced { previous: None }),
+    }
+}
+
+/// What a guard's state file said when it was read, for a check that must not change it.
+///
+/// See [`VersionGuard::observe`].
+#[derive(Debug, Clone)]
+pub struct ObservedVersions {
+    entries: Entries,
+}
+
+impl ObservedVersions {
+    /// What [`VersionGuard::accept`] would answer for this document, were the guard to see it
+    /// now. Nothing is recorded.
+    ///
+    /// # Errors
+    /// The same [`RollbackError`] that `accept` returns for it, which is every one that depends
+    /// on the document and on what was accepted before.
+    pub fn would_accept(
+        &self,
+        kind: &str,
+        scope: &str,
+        version: u64,
+        content_digest: &Sha256Digest,
+    ) -> Result<Accepted, RollbackError> {
+        decide(&self.entries, kind, scope, version, content_digest)
+    }
+
+    /// The highest version accepted for `kind` and `scope`, and the digest it was accepted
+    /// with, or `None` when nothing was.
+    ///
+    /// # Errors
+    /// [`RollbackError::InvalidName`].
+    pub fn highest(
+        &self,
+        kind: &str,
+        scope: &str,
+    ) -> Result<Option<(u64, Sha256Digest)>, RollbackError> {
+        check_name(kind)?;
+        check_name(scope)?;
+        Ok(self
+            .entries
+            .get(&(kind.to_owned(), scope.to_owned()))
+            .map(|entry| (entry.version, entry.digest)))
+    }
+}
+
 /// A durable record of the highest version accepted for each kind of signed
 /// document and scope.
 ///
@@ -382,7 +496,9 @@ struct Inner {
 /// The state file has no signature and is protected by the permissions of its
 /// directory alone: whoever can replace it can reset the guard, so it belongs
 /// on storage that only the node's own user can write and that survives a
-/// restart. A missing file is a first start. An unreadable or corrupt file
+/// restart, and `open` refuses a directory, a state file or a lock file that
+/// another account owns or that group or others can write. A missing file is
+/// a first start. An unreadable or corrupt file
 /// fails [`open`](Self::open) and is never read as "nothing accepted". One
 /// guard owns a state file at a time: `open` refuses a file that another
 /// guard holds, because two guards could each accept a version the other
@@ -434,6 +550,54 @@ fn corrupt(reason: &'static str) -> RollbackError {
     RollbackError::StateCorrupt { reason }
 }
 
+/// The directory that holds the state file at `path`: its parent, or the current directory for
+/// a bare file name.
+fn directory_of(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+        Some(_) | None => PathBuf::from("."),
+    }
+}
+
+/// Refuses a file or directory that an account other than this process's could change.
+///
+/// The state file has no signature (see the module docs), so who may write it, or the directory
+/// it is replaced in, is all that stands between a node and a reset that lets an old document
+/// be accepted again. Both questions are answered from the metadata that is passed in, which for
+/// a file is that of the open handle and not of whatever the path names a moment later.
+#[cfg(unix)]
+fn check_private(metadata: &fs::Metadata, what: &'static str) -> Result<(), RollbackError> {
+    use std::os::unix::fs::MetadataExt;
+
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(RollbackError::NotPrivate {
+            what,
+            problem: "belongs to another account",
+        });
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(RollbackError::NotPrivate {
+            what,
+            problem: "can be written by its group or by others",
+        });
+    }
+    Ok(())
+}
+
+/// Without Unix owners and modes there is nothing to read the answer from.
+#[cfg(not(unix))]
+fn check_private(_metadata: &fs::Metadata, _what: &'static str) -> Result<(), RollbackError> {
+    Ok(())
+}
+
+/// Checks the directory the state is kept in, before anything in it is read or created. A link
+/// is followed: a mounted volume is often one, and it is the directory it leads to that others
+/// could write.
+fn check_directory(directory: &Path) -> Result<(), RollbackError> {
+    let metadata = fs::metadata(directory).map_err(io_error("state directory"))?;
+    check_private(&metadata, "state directory")
+}
+
 /// Reads the state file. A file that is not there is a first start. Anything
 /// else that is not a well-formed state file is an error.
 fn load(path: &Path) -> Result<Entries, RollbackError> {
@@ -460,6 +624,9 @@ fn load(path: &Path) -> Result<Entries, RollbackError> {
     if !metadata.is_file() {
         return Err(corrupt("the path is not a regular file"));
     }
+    // Before a byte of it is read: a file that others could have written says nothing about
+    // what this node accepted.
+    check_private(&metadata, "state file")?;
     let mut bytes = Vec::new();
     let read_limit = u64::try_from(MAX_STATE_BYTES)
         .unwrap_or(u64::MAX)
@@ -511,15 +678,17 @@ impl VersionGuard {
     ///
     /// # Errors
     /// Returns [`RollbackError`] when the file exists and cannot be read or
-    /// is not a well-formed state file, and when another guard holds it. The
-    /// node must not accept anything until this succeeds.
+    /// is not a well-formed state file, when another guard holds it, and
+    /// ([`RollbackError::NotPrivate`]) when the directory, the state file or
+    /// the lock file belongs to another account or can be written by its
+    /// group or by others. The node must not accept anything until this
+    /// succeeds.
     pub fn open(path: &Path) -> Result<Self, RollbackError> {
         let lock_path = sibling(path, ".lock")?;
         let temporary = sibling(path, ".tmp")?;
-        let directory = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
-            Some(_) | None => PathBuf::from("."),
-        };
+        let directory = directory_of(path);
+        // Before anything is created in it or read from it.
+        check_directory(&directory)?;
 
         let mut lock_opts = OpenOptions::new();
         lock_opts.create(true).truncate(false).write(true);
@@ -538,6 +707,8 @@ impl VersionGuard {
         if !lock_meta.is_file() {
             return Err(corrupt("the lock path is not a regular file"));
         }
+        // A lock that others can write is one they can hold, and the node then never starts.
+        check_private(&lock_meta, "lock file")?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(RollbackError::Locked),
@@ -554,6 +725,28 @@ impl VersionGuard {
                 failed: false,
             }),
             _lock: lock,
+        })
+    }
+
+    /// Reads the state file at `path` as it is, for a check that must not change it.
+    ///
+    /// It takes no lock and creates and writes nothing, so it can run beside the process that
+    /// holds the guard. That process replaces the file whole (see [`VersionGuard::accept`]), so a
+    /// reader sees all of the old state or all of the new. The file is read as strictly as
+    /// [`VersionGuard::open`] reads it. What it returns can be out of date by the time it is
+    /// used: it is for a pre-flight, and the decision is still `accept`'s.
+    ///
+    /// # Errors
+    /// [`RollbackError`] when the file exists and cannot be read or is not a well-formed state
+    /// file, and [`RollbackError::NotPrivate`] when the directory or the file belongs to another
+    /// account or can be written by its group or by others. A file that is not there is a first
+    /// start.
+    pub fn observe(path: &Path) -> Result<ObservedVersions, RollbackError> {
+        // The same checks on the path as `open` makes, so a path `open` would refuse is refused.
+        sibling(path, ".lock")?;
+        check_directory(&directory_of(path))?;
+        Ok(ObservedVersions {
+            entries: load(path)?,
         })
     }
 
@@ -581,42 +774,17 @@ impl VersionGuard {
         version: u64,
         content_digest: &Sha256Digest,
     ) -> Result<Accepted, RollbackError> {
-        check_name(kind)?;
-        check_name(scope)?;
-        if version > MAX_VERSION {
-            return Err(RollbackError::VersionOutOfRange);
-        }
         let mut inner = self.inner.lock().map_err(|_| RollbackError::Unusable)?;
         if inner.failed {
             return Err(RollbackError::Unusable);
         }
 
-        let key = (kind.to_owned(), scope.to_owned());
-        let previous = match inner.entries.get(&key) {
-            Some(current) => {
-                if version < current.version {
-                    return Err(RollbackError::Rollback {
-                        presented: version,
-                        highest: current.version,
-                    });
-                }
-                if version == current.version {
-                    return if current.digest == *content_digest {
-                        Ok(Accepted::Reload)
-                    } else {
-                        Err(RollbackError::ConflictingDigest { version })
-                    };
-                }
-                Some(current.version)
-            }
-            None => {
-                if inner.entries.len() >= MAX_ENTRIES {
-                    return Err(RollbackError::TooManyEntries);
-                }
-                None
-            }
-        };
+        let decision = decide(&inner.entries, kind, scope, version, content_digest)?;
+        if decision == Accepted::Reload {
+            return Ok(decision);
+        }
 
+        let key = (kind.to_owned(), scope.to_owned());
         // The new state goes to disk first. The in-memory state follows only
         // when the write is durable, so the guard never says "accepted" about
         // a version a restart would forget.
@@ -633,7 +801,7 @@ impl VersionGuard {
             return Err(error);
         }
         inner.entries = next;
-        Ok(Accepted::Advanced { previous })
+        Ok(decision)
     }
 
     /// The highest version accepted for `kind` and `scope` and the digest it
@@ -729,6 +897,20 @@ mod tests {
         VersionGuard::open(&state_path(dir)).unwrap()
     }
 
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// What a refusal because someone else could change the state names, or `None` for any
+    /// other outcome.
+    fn not_private<T>(result: Result<T, RollbackError>) -> Option<&'static str> {
+        if let Err(RollbackError::NotPrivate { what, .. }) = result {
+            Some(what)
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn the_first_version_is_accepted() {
         let dir = TempDir::new().unwrap();
@@ -744,6 +926,101 @@ mod tests {
             guard.highest("policy-bundle", "platform").unwrap(),
             Some((5, digest("a")))
         );
+    }
+
+    fn directory_listing(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn observing_takes_no_lock_writes_nothing_and_judges_as_accept_does() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("policy-bundle", "platform", 3, &digest("a"))
+            .unwrap();
+        let before = fs::read(state_path(&dir)).unwrap();
+        let listing = directory_listing(&dir);
+
+        // The guard is held, and an observer reads beside it.
+        let observed = VersionGuard::observe(&state_path(&dir)).unwrap();
+        assert_eq!(
+            observed.highest("policy-bundle", "platform").unwrap(),
+            Some((3, digest("a")))
+        );
+        // The same answers `accept` gives, with nothing recorded.
+        assert!(matches!(
+            observed.would_accept("policy-bundle", "platform", 2, &digest("a")),
+            Err(RollbackError::Rollback {
+                presented: 2,
+                highest: 3
+            })
+        ));
+        assert!(matches!(
+            observed.would_accept("policy-bundle", "platform", 3, &digest("b")),
+            Err(RollbackError::ConflictingDigest { version: 3 })
+        ));
+        assert_eq!(
+            observed
+                .would_accept("policy-bundle", "platform", 3, &digest("a"))
+                .unwrap(),
+            Accepted::Reload
+        );
+        assert_eq!(
+            observed
+                .would_accept("policy-bundle", "platform", 4, &digest("c"))
+                .unwrap(),
+            Accepted::Advanced { previous: Some(3) }
+        );
+        assert_eq!(
+            guard.highest("policy-bundle", "platform").unwrap(),
+            Some((3, digest("a"))),
+            "a pre-flight advanced the guard"
+        );
+        assert_eq!(fs::read(state_path(&dir)).unwrap(), before);
+        assert_eq!(directory_listing(&dir), listing);
+    }
+
+    #[test]
+    fn observing_a_first_start_creates_nothing() {
+        let dir = TempDir::new().unwrap();
+        let observed = VersionGuard::observe(&state_path(&dir)).unwrap();
+        assert_eq!(observed.highest("policy-bundle", "platform").unwrap(), None);
+        assert_eq!(
+            observed
+                .would_accept("policy-bundle", "platform", 1, &digest("a"))
+                .unwrap(),
+            Accepted::Advanced { previous: None }
+        );
+        assert!(directory_listing(&dir).is_empty());
+    }
+
+    #[test]
+    fn observing_reads_as_strictly_as_opening() {
+        let dir = TempDir::new().unwrap();
+        write_state(&dir, b"{\"not\": \"a state\"}");
+        assert!(matches!(
+            VersionGuard::observe(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+        // A link planted at the path is not followed.
+        let target = dir.path().join("elsewhere.json");
+        fs::write(&target, b"{}").unwrap();
+        fs::remove_file(state_path(&dir)).unwrap();
+        symlink(&target, state_path(&dir)).unwrap();
+        assert!(matches!(
+            VersionGuard::observe(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
     }
 
     #[test]
@@ -965,6 +1242,9 @@ mod tests {
 
     fn write_state(dir: &TempDir, text: &[u8]) {
         fs::write(state_path(dir), text).unwrap();
+        // Whatever the process's umask made of it: a file that others can write is refused
+        // before it is read, and these tests are about what is in it.
+        set_mode(&state_path(dir), 0o600);
     }
 
     #[test]
@@ -1195,6 +1475,148 @@ mod tests {
         guard.accept("registry", "a", 1, &digest("a")).unwrap();
         let mode = fs::metadata(state_path(&dir)).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+    }
+
+    // -- Who may change the state ---------------------------------------
+
+    #[test]
+    fn a_directory_that_group_or_others_can_write_is_refused_before_anything_is_made() {
+        for bad in [0o770, 0o707, 0o777, 0o720, 0o702, 0o722, 0o1777] {
+            let dir = TempDir::new().unwrap();
+            set_mode(dir.path(), bad);
+            assert_eq!(
+                not_private(VersionGuard::open(&state_path(&dir))),
+                Some("state directory"),
+                "{bad:o}"
+            );
+            // The pre-flight reads the same state under the same rule.
+            assert_eq!(
+                not_private(VersionGuard::observe(&state_path(&dir))),
+                Some("state directory"),
+                "{bad:o}"
+            );
+            // Not even a lock file is made in a directory that others can write to.
+            assert!(directory_listing(&dir).is_empty(), "{bad:o}");
+        }
+        // That others can read or search it does not let them change anything.
+        for ok in [0o700, 0o750, 0o755, 0o711] {
+            let dir = TempDir::new().unwrap();
+            set_mode(dir.path(), ok);
+            let guard = open(&dir);
+            guard.accept("registry", "a", 1, &digest("a")).unwrap();
+            drop(guard);
+            assert!(VersionGuard::observe(&state_path(&dir)).is_ok(), "{ok:o}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_directory_is_followed_and_the_directory_it_leads_to_is_checked() {
+        // A mounted volume is often a link. It has no mode of its own to speak of; the directory
+        // that is written is the one that matters.
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        set_mode(&real, 0o700);
+        let link = dir.path().join("link");
+        symlink(&real, &link).unwrap();
+        let through_link = link.join("versions.json");
+        {
+            let guard = VersionGuard::open(&through_link).unwrap();
+            guard.accept("registry", "a", 1, &digest("a")).unwrap();
+        }
+        assert!(VersionGuard::observe(&through_link).is_ok());
+
+        set_mode(&real, 0o770);
+        assert_eq!(
+            not_private(VersionGuard::open(&through_link)),
+            Some("state directory")
+        );
+        assert_eq!(
+            not_private(VersionGuard::observe(&through_link)),
+            Some("state directory")
+        );
+    }
+
+    #[test]
+    fn a_state_file_or_lock_file_that_group_or_others_can_write_is_refused() {
+        // (the suffix of the file, what it is called in the refusal, whether `observe` reads it,
+        // the modes it may have)
+        let cases: [(&str, &str, bool, &[u32]); 2] = [
+            ("", "state file", true, &[0o600, 0o644, 0o640, 0o400, 0o444]),
+            (".lock", "lock file", false, &[0o600, 0o644, 0o640]),
+        ];
+        for (suffix, what, observed, readable) in cases {
+            for bad in [0o620, 0o602, 0o660, 0o606, 0o666, 0o622] {
+                let dir = TempDir::new().unwrap();
+                {
+                    let guard = open(&dir);
+                    guard.accept("registry", "a", 1, &digest("a")).unwrap();
+                }
+                let file = dir.path().join(format!("versions.json{suffix}"));
+                set_mode(&file, bad);
+                assert_eq!(
+                    not_private(VersionGuard::open(&state_path(&dir))),
+                    Some(what),
+                    "{what} {bad:o}"
+                );
+                if observed {
+                    assert_eq!(
+                        not_private(VersionGuard::observe(&state_path(&dir))),
+                        Some(what),
+                        "{what} {bad:o}"
+                    );
+                }
+            }
+            // Whoever may read it, it is theirs to read and nothing more.
+            for ok in readable {
+                let dir = TempDir::new().unwrap();
+                {
+                    let guard = open(&dir);
+                    guard.accept("registry", "a", 1, &digest("a")).unwrap();
+                }
+                set_mode(&dir.path().join(format!("versions.json{suffix}")), *ok);
+                let guard = open(&dir);
+                assert_eq!(
+                    guard.highest("registry", "a").unwrap(),
+                    Some((1, digest("a"))),
+                    "{what} {ok:o}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_that_belongs_to_another_account_is_refused() {
+        for (what, name) in [
+            ("state directory", None),
+            ("state file", Some("versions.json")),
+            ("lock file", Some("versions.json.lock")),
+        ] {
+            let dir = TempDir::new().unwrap();
+            {
+                let guard = open(&dir);
+                guard.accept("registry", "a", 1, &digest("a")).unwrap();
+            }
+            let target = name.map_or_else(|| dir.path().to_owned(), |name| dir.path().join(name));
+            // Giving a file away takes the privilege to: where the tests do not run as root
+            // there is nothing of another account to try.
+            if std::os::unix::fs::chown(&target, Some(12_345), None).is_err() {
+                eprintln!("skipped: giving a file to another account needs root");
+                return;
+            }
+            assert_eq!(
+                not_private(VersionGuard::open(&state_path(&dir))),
+                Some(what),
+                "{what}"
+            );
+            if what != "lock file" {
+                assert_eq!(
+                    not_private(VersionGuard::observe(&state_path(&dir))),
+                    Some(what),
+                    "{what}"
+                );
+            }
+        }
     }
 
     // -- Inputs ---------------------------------------------------------
