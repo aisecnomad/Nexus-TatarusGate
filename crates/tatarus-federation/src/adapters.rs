@@ -982,6 +982,12 @@ impl KeycloakAdapter {
         let subject = claims.sub.clone();
         let scopes = parse_scope_str(claims.scope.as_deref())?;
 
+        // Both spellings describe the same grant. Neither may hide a conflicting flow.
+        if let (Some(gty), Some(grant_type)) = (&claims.gty, &claims.grant_type)
+            && gty != grant_type
+        {
+            return Err(FederationError::FlowMismatch);
+        }
         let grant = claims.gty.as_deref().or(claims.grant_type.as_deref());
         let expected_sa_username = format!("service-account-{}", claims.azp);
         let has_sa_marker = grant == Some("client_credentials")
