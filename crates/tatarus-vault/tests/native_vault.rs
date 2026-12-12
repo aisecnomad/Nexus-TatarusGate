@@ -356,6 +356,9 @@ fn replacing_a_grant_then_restoring_the_previous_ciphertext_never_releases_it() 
         replacement.expires_at,
     );
     vault.enroll(&authority, &grant, replacement, NOW).unwrap();
+    let current = fs::read(&file).unwrap();
+    let approved = proof(&grant, Some(sha256(b"one approved release")));
+    let retry = request(&grant, &approved);
     let proof = proof(&grant, None);
     let mut broker = VaultBroker::default();
     let request = request(&grant, &proof);
@@ -365,7 +368,7 @@ fn replacing_a_grant_then_restoring_the_previous_ciphertext_never_releases_it() 
     ));
     drop(vault);
     // Restore intact authenticated bytes for the same principal, route and grant.
-    fs::write(file, previous).unwrap();
+    fs::write(&file, &previous).unwrap();
     let mut vault = NativeVault::new(FileGrantStore::open(dir.path()).unwrap(), keys);
     let restored = vault.release(&mut broker, &authority, &request, NOW);
     assert!(
@@ -373,6 +376,27 @@ fn replacing_a_grant_then_restoring_the_previous_ciphertext_never_releases_it() 
         "released superseded token"
     );
     assert!(matches!(restored, Err(Error::Consent)));
+    assert!(matches!(
+        vault.release(&mut broker, &authority, &retry, NOW),
+        Err(Error::Consent)
+    ));
+    // Consent refusal must not spend the proof. Repair the file, then release once.
+    fs::write(&file, current).unwrap();
+    assert!(
+        matches!(
+            vault.release(&mut broker, &authority, &retry, NOW),
+            Ok(ReleaseOutcome::Released { .. })
+        ),
+        "provider binding refusal consumed a one-use proof"
+    );
+    assert!(matches!(
+        vault.release(&mut broker, &authority, &retry, NOW),
+        Ok(ReleaseOutcome::Denied {
+            detail: VaultDenyReason::ConsumedDelegationToken,
+            ..
+        })
+    ));
+    fs::write(file, previous).unwrap();
     authority.1 = sha256(FIXTURE_TOKEN.as_bytes());
     authority.2 = authority.2.plus(Duration::from_secs(1));
     assert!(matches!(
