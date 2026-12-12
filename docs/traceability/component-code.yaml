@@ -299,7 +299,7 @@ components:
   behaviour-detector:
     level: library
     crates: [tatarus-behaviour-detector]
-    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition, loop detection, concurrency, with the conservative Release 1a profile (200 calls/tree, 20/window, 10s window) and the hourly control canary. The Engine now runs the detector in its decision path as Gate 5d (tatarus-engine/src/behaviour.rs): after the budget reservation, errors deny, per-tree counters bounded at 65,536 trees, anomalies recorded in the decision record. The count of open operations survives eviction of the bounded history. Tension recorded: OBS-143 and OBS-150 describe detection off the request path; the roadmap''s Phase 3a deliverable is enforcement with fixed thresholds, which is what the in-path gate provides.'
+    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition, loop detection, concurrency, with the conservative Release 1a profile (200 calls/tree, 20/window, 10s window) and the hourly control canary. The Engine now runs the detector in its decision path as Gate 5d (tatarus-engine/src/behaviour.rs): after the budget reservation, errors deny, per-tree counters bounded at 65,536 trees (an evicted tree forgets its frequency, repetition and loop history), anomalies recorded in the decision record. The count of open operations survives eviction of the bounded history. Tension recorded: OBS-143 and OBS-150 describe detection off the request path; the roadmap''s Phase 3a deliverable is enforcement with fixed thresholds, which is what the in-path gate provides.'
   state-store:
     level: library
     crates:
