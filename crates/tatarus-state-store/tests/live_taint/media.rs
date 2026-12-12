@@ -16,7 +16,7 @@ use tatarus_state_store::live_taint::{
 };
 use zeroize::Zeroizing;
 
-use super::{WRITER, World, open};
+use super::{Authority, WRITER, World, open, sensitive};
 
 const INPUT: &[u8] = b"RIFF\0\0\0\0WAVE";
 
@@ -86,6 +86,7 @@ struct Worker<'a> {
     domain: &'static str,
     reply: Response,
     calls: AtomicUsize,
+    pending: tokio::sync::Notify,
 }
 
 impl<'a> Worker<'a> {
@@ -95,6 +96,7 @@ impl<'a> Worker<'a> {
             domain: "eu",
             reply,
             calls: AtomicUsize::new(0),
+            pending: tokio::sync::Notify::new(),
         }
     }
 }
@@ -121,7 +123,10 @@ impl ConversionWorker for Worker<'_> {
                 digest = sha256(b"other");
                 "maintenance"
             }
-            Response::Pending => return std::future::pending().await,
+            Response::Pending => {
+                self.pending.notify_one();
+                return std::future::pending().await;
+            }
             Response::TreeAdvanced => {
                 let peer = self.world.connect(WRITER).await.unwrap();
                 let scope = super::Scope {
@@ -150,7 +155,58 @@ impl ConversionWorker for Worker<'_> {
     }
 }
 
-#[tokio::test]
+// The policy callback waits for another session to commit after it sees
+// the finished inspection. Neither case depends on scheduler timing.
+async fn recheck_after_release_review(world: &World, db: &mut Authority) {
+    let policy = Policy::new();
+    for (id, pending) in [(19, false), (20, true)] {
+        let mut scope = open(db, id).await;
+        let worker = Worker::new(world, Response::Transcript("maintenance"));
+        let peer = world.connect(WRITER).await.unwrap();
+        let (start, ready) = tokio::sync::oneshot::channel::<super::Scope>();
+        let mut start = Some(start);
+        let (committed, done) = std::sync::mpsc::channel();
+        let writer = tokio::spawn(async move {
+            let reviewed = ready.await.unwrap();
+            let lease = if pending {
+                let lease = peer
+                    .begin_read(&reviewed, Duration::from_secs(10), &Exposure::default())
+                    .await
+                    .unwrap();
+                assert_eq!(lease.scope().minimum, 4);
+                Some(lease)
+            } else {
+                // No new labels. The revision alone has changed.
+                let state = peer.raise(&reviewed, &Exposure::default()).await.unwrap();
+                assert_eq!(state.scope.minimum, 4);
+                None
+            };
+            committed.send(()).unwrap();
+            (peer, lease)
+        });
+        let result = db
+            .inspect_recording(&mut scope, policy.route(), upload(), &worker, |review| {
+                if review.stage == Stage::Release {
+                    assert_eq!(review.scope.minimum, 3);
+                    assert!(start.take().unwrap().send(review.scope.clone()).is_ok());
+                    done.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                true
+            })
+            .await;
+        assert!(start.is_none());
+        let (peer, lease) = writer.await.unwrap();
+        assert_eq!(result.err(), Some(Refusal::Unavailable));
+        assert_eq!(scope.minimum, 4);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        if let Some(lease) = lease {
+            assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "1");
+            peer.finish(lease, &Exposure::default()).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
 async fn conversion_and_release_each_require_policy_and_durable_taint() {
     let world = World::new();
@@ -259,6 +315,39 @@ async fn conversion_and_release_each_require_policy_and_durable_taint() {
             .is_err()
     );
     assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    Box::pin(recheck_after_release_review(&world, &mut restarted)).await;
+    Box::pin(upgrade_recording_state(&world, &restarted)).await;
+}
+
+// Recreate the previous table shape on this disposable primary, then
+// reapply the upgrade after new labelled reads have been committed.
+async fn upgrade_recording_state(world: &World, db: &Authority) {
+    let source = Exposure {
+        flags: TaintFlags::ALL,
+        ..sensitive()
+    };
+    let previous = db.raise(&open(db, 21).await, &source).await.unwrap();
+    let row = "SELECT count(*) FROM tatarus_taint.tree WHERE revision=2 AND untrusted AND sensitive AND classification_incomplete";
+    world.db.sql(
+        super::DATABASE,
+        "ALTER TABLE tatarus_taint.tree DROP COLUMN classification_incomplete",
+    );
+    world.db.sql(super::DATABASE, super::SCHEMA);
+    assert_eq!(world.query(row), "1");
+    // Existing runtime grants must still work, and the upgrade must not
+    // treat successful new classifications as historical ambiguity.
+    let current = db.raise(&open(db, 22).await, &source).await.unwrap();
+    world.db.sql(super::DATABASE, super::SCHEMA);
+    assert_eq!(world.query(row), "1");
+    for snapshot in [previous, current] {
+        let view = db
+            .raise(&snapshot.scope, &Exposure::default())
+            .await
+            .unwrap();
+        assert_eq!(view.scope.minimum, 3);
+        assert_eq!(view.exposure.labels, source.labels);
+        assert_eq!(view.exposure.flags, TaintFlags::ALL);
+    }
 }
 
 #[tokio::test]
@@ -299,6 +388,64 @@ async fn restricted_and_ambiguous_recordings_persist_mnpi_even_when_withheld() {
         );
         assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     }
+
+    // This route permits the sensitive class already present. It cannot
+    // explain the missing classification of an unrelated recording.
+    let mut policy = Policy::new();
+    assert!(policy.matrix.allow(DataClass::PersonalData, "eu"));
+    let tree = open(&db, 13).await;
+    let mut scope = db.raise(&tree, &sensitive()).await.unwrap().scope;
+    let wrong = Worker::new(&world, Response::WrongBytes);
+    let result = db
+        .inspect_recording(&mut scope, policy.route(), upload(), &wrong, |_| true)
+        .await;
+    assert_eq!(result.err(), Some(Refusal::Unavailable));
+    assert_eq!(wrong.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(scope.minimum, 4);
+    assert_incomplete_after_raise(&world, &scope, &policy).await;
+}
+
+async fn assert_incomplete_after_raise(world: &World, scope: &super::Scope, policy: &Policy) {
+    let mut restarted = world.connect(WRITER).await.unwrap();
+    let mut raised = restarted.raise(scope, &sensitive()).await.unwrap().scope;
+    let revision = raised.minimum;
+    let worker = Worker::new(world, Response::Transcript("maintenance"));
+    let result = restarted
+        .inspect_recording(&mut raised, policy.route(), upload(), &worker, |_| true)
+        .await;
+    assert_eq!(result.err(), Some(Refusal::Unavailable));
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(raised.minimum, revision);
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.tree WHERE classification_incomplete AND untrusted AND sensitive"), "1");
+}
+
+async fn reap_cancelled_conversion(world: &World, db: &mut Authority) {
+    let mut scope = open(db, 14).await;
+    let mut policy = Policy::new();
+    assert!(policy.matrix.allow(DataClass::PersonalData, "eu"));
+    let worker = Worker::new(world, Response::Pending);
+    // Drop the inspection only after the converter saw the committed lease.
+    let started = tokio::select! {
+        () = worker.pending.notified() => true,
+        _ = db.inspect_recording(&mut scope, policy.route(), upload(), &worker, |_| true) => false,
+    };
+    assert!(started, "the recording finished before cancellation");
+    assert_eq!(scope.minimum, 2);
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "1");
+    world.db.sql(super::DATABASE, "UPDATE tatarus_taint.lease SET started = clock_timestamp()-interval '36s', deadline = clock_timestamp()-interval '1s'");
+    let retry = Worker::new(world, Response::Transcript("maintenance"));
+    let result = db
+        .inspect_recording(&mut scope, policy.route(), upload(), &retry, |_| true)
+        .await;
+    assert_eq!(result.err(), Some(Refusal::Unavailable));
+    assert_eq!(retry.calls.load(Ordering::SeqCst), 0);
+    // Query the primary directly. A sink observation would itself reap a
+    // lost lease and hide a rollback of cleanup on the refusal path.
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
+    assert_eq!(scope.minimum, 3);
+    assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.tree WHERE revision=3 AND untrusted AND sensitive AND classification_incomplete"), "1");
+    assert_incomplete_after_raise(world, &scope, &policy).await;
 }
 
 #[tokio::test]
@@ -306,6 +453,7 @@ async fn restricted_and_ambiguous_recordings_persist_mnpi_even_when_withheld() {
 async fn mismatched_late_and_unacknowledged_recordings_never_release() {
     let world = World::new();
     let mut db = world.connect(WRITER).await.unwrap();
+    Box::pin(reap_cancelled_conversion(&world, &mut db)).await;
     let policy = Policy::new();
     for (id, reply) in [
         (15, Response::WrongBytes),

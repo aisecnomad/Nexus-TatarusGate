@@ -11,10 +11,14 @@ use tatarus_inspection::{
     MediaInspector, MediaPayload,
     media::{MAX_CONVERSION_TIME, MAX_MEDIA_BYTES},
 };
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
 use super::{Authority, Exposure, IO_BUDGET, Label, ReadLease, Scope, Unavailable, step};
+
+// The primary includes incomplete classifications in the pending result for
+// recording observations. An older schema refuses this event.
+const OBSERVE_RECORDING: &str = "observe_recording";
 
 /// Fixed, authenticated route configuration. Never read its domain, class
 /// labels, list, compartment or policy digest from the attachment.
@@ -187,15 +191,17 @@ impl Authority {
         let begin = async {
             self.check()?;
             let tx = self.client.transaction().await.map_err(|_| Unavailable)?;
-            let before = step(&tx, scope, "observe", None, 0, &Exposure::default()).await?;
-            // A lost read can leave both flags without a known class.
-            // New input labels cannot resolve that missing authority.
+            let before = step(&tx, scope, OBSERVE_RECORDING, None, 0, &Exposure::default()).await?;
             if before.pending
                 || (before.exposure.flags.sensitive_data
                     && !before.exposure.labels.iter().any(|label| {
                         matches!(label, Label::Class(class) if !matches!(class, DataClass::Public | DataClass::Internal))
                     }))
             {
+                // Observation may have reaped a lost lease. Preserve that
+                // recovery before refusing, without adding the new source.
+                tx.commit().await.map_err(|_| Unavailable)?;
+                scope.minimum = before.scope.minimum;
                 return Err(Refusal::Unavailable);
             }
             let nonce = Secret::random().map_err(|_| Unavailable)?;
@@ -295,6 +301,22 @@ impl Authority {
             || !permit(Stage::Release, scope, &state.exposure)
         {
             return Err(Refusal::Denied);
+        }
+        // The release policy ran after the findings committed. Establish a
+        // final decision point under the tree lock, checking expiry, reads
+        // and the exact revision the policy saw within the same deadline.
+        if Instant::now() >= end {
+            return Err(Refusal::Unavailable);
+        }
+        let current = timeout_at(
+            end,
+            self.change(scope, OBSERVE_RECORDING, None, 0, &Exposure::default()),
+        )
+        .await
+        .map_err(|_| Unavailable)??;
+        scope.minimum = current.scope.minimum;
+        if current.pending || scope.minimum != next {
+            return Err(Refusal::Unavailable);
         }
         list.check_freshness(clock.as_ref())
             .map_err(|_| Unavailable)?;

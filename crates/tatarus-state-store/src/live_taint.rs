@@ -20,7 +20,7 @@ use tokio_postgres::{Client, Config, GenericClient, NoTls, Transaction, config::
 
 pub mod hosted;
 
-/// Apply once with an isolated migration role.
+/// Apply or upgrade with the isolated migration owner before enabling recordings.
 pub const SCHEMA: &str = include_str!("../sql/live_taint.sql");
 /// Default call deadline. The database adds a five-second lease margin.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(30);

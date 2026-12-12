@@ -1,15 +1,15 @@
 -- Apply as a dedicated, non-login schema owner. Runtime roles receive only
 -- schema USAGE and individual function grants. The identity mapping is admin-only.
 BEGIN;
-CREATE SCHEMA tatarus_taint;
+CREATE SCHEMA IF NOT EXISTS tatarus_taint;
 REVOKE ALL ON SCHEMA tatarus_taint FROM PUBLIC;
 
-CREATE TABLE tatarus_taint.binding (
+CREATE TABLE IF NOT EXISTS tatarus_taint.binding (
     principal regrole PRIMARY KEY,
     tenant text NOT NULL CHECK (octet_length(tenant) BETWEEN 1 AND 63)
 );
 
-CREATE TABLE tatarus_taint.tree (
+CREATE TABLE IF NOT EXISTS tatarus_taint.tree (
     tenant text NOT NULL,
     txn text NOT NULL CHECK (txn ~ '^del-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'),
     valid_to timestamptz NOT NULL,
@@ -20,7 +20,19 @@ CREATE TABLE tatarus_taint.tree (
     PRIMARY KEY (tenant, txn)
 );
 
-CREATE TABLE tatarus_taint.lease (
+-- Older rows with both flags may include an abandoned read, even if an
+-- earlier source supplied a known sensitive label. Backfill once and keep
+-- subsequent classifications and revision floors intact on reapplication.
+ALTER TABLE tatarus_taint.tree
+    ADD COLUMN IF NOT EXISTS classification_incomplete boolean;
+UPDATE tatarus_taint.tree
+    SET classification_incomplete = untrusted AND sensitive
+    WHERE classification_incomplete IS NULL;
+ALTER TABLE tatarus_taint.tree
+    ALTER COLUMN classification_incomplete SET DEFAULT false,
+    ALTER COLUMN classification_incomplete SET NOT NULL;
+
+CREATE TABLE IF NOT EXISTS tatarus_taint.lease (
     tenant text NOT NULL,
     txn text NOT NULL,
     nonce bytea NOT NULL CHECK (octet_length(nonce) = 32),
@@ -32,7 +44,7 @@ CREATE TABLE tatarus_taint.lease (
 );
 
 -- Invoked only by the root issuer. Duplicate opens never reset an existing tree.
-CREATE FUNCTION tatarus_taint.open_tree(p_tenant text, p_txn text, p_expiry_ms bigint)
+CREATE OR REPLACE FUNCTION tatarus_taint.open_tree(p_tenant text, p_txn text, p_expiry_ms bigint)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     expiry timestamptz := to_timestamp(p_expiry_ms / 1000.0);
@@ -47,7 +59,7 @@ END $$;
 
 -- Lock the parent row first on every path. At READ COMMITTED each subsequent
 -- command observes the lease changes committed by the previous lock holder.
-CREATE FUNCTION tatarus_taint.step(
+CREATE OR REPLACE FUNCTION tatarus_taint.step(
     p_tenant text, p_txn text, p_min bigint, p_event text, p_nonce bytea,
     p_timeout_ms bigint, p_untrusted boolean, p_sensitive boolean, p_labels text[]
 ) RETURNS TABLE(version bigint, has_untrusted boolean, has_sensitive boolean,
@@ -94,24 +106,31 @@ BEGIN
                 AND issuer = session_user::regrole AND deadline > at_time;
         IF NOT FOUND THEN RAISE EXCEPTION 'read refused'; END IF;
     WHEN 'raise' THEN NULL;
-    WHEN 'observe' THEN
+    WHEN 'observe', 'observe_recording' THEN
         IF p_untrusted OR p_sensitive OR cardinality(p_labels) <> 0 THEN
             RAISE EXCEPTION 'invalid observation';
         END IF;
     ELSE RAISE EXCEPTION 'unsupported event';
     END CASE;
 
-    IF abandoned OR p_event <> 'observe' THEN
+    IF abandoned OR p_event NOT IN ('observe', 'observe_recording') THEN
         UPDATE tatarus_taint.tree SET
             revision = t.revision + 1,
             untrusted = t.untrusted OR p_untrusted OR abandoned,
             sensitive = t.sensitive OR p_sensitive OR abandoned,
+            -- Failed scans report both flags with no labels. A later label
+            -- from a different source cannot classify this missing result.
+            classification_incomplete = t.classification_incomplete OR abandoned
+                OR (p_sensitive AND cardinality(p_labels) = 0),
             labels = ARRAY(SELECT DISTINCT x FROM unnest(t.labels || p_labels) x ORDER BY x)
             WHERE tenant = p_tenant AND txn = p_txn RETURNING * INTO t;
     END IF;
     SELECT count(*) INTO waiting FROM tatarus_taint.lease
         WHERE tenant = p_tenant AND txn = p_txn;
-    RETURN QUERY SELECT t.revision, t.untrusted, t.sensitive, t.labels, waiting > 0;
+    -- A recording needs complete classifications as well as settled leases.
+    -- Keep the existing result shape and lease semantics for other callers.
+    RETURN QUERY SELECT t.revision, t.untrusted, t.sensitive, t.labels,
+        waiting > 0 OR (p_event = 'observe_recording' AND t.classification_incomplete);
 END $$;
 
 REVOKE ALL ON ALL TABLES IN SCHEMA tatarus_taint FROM PUBLIC;
