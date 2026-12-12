@@ -63,3 +63,10 @@ recovery counts, failed verifiers, fencing generation and elapsed time
 through the last verifier's acknowledgement. Report the full duration per
 tenant against the 15-minute target. A local test cannot establish this
 deployment result. Never record subject data or key material.
+
+On 12 December 2026, three local runs of the release-mode test at
+`9aa28f4d` on a shared Linux x86-64 AMD EPYC 9V74 host with Rust 1.100.0
+reported 82,257, 85,476 and 78,180 microseconds for 128 trees per run.
+All original signatures were refused after the persisted revocation.
+Every replacement verified and retained taint. These are process-local
+rehearsal times. Deployment recovery remains unmeasured.

@@ -15,11 +15,30 @@ CREATE TABLE tatarus_memory.hold_reviewer (
     tenant text NOT NULL,
     login oid NOT NULL,
     person text COLLATE "C" NOT NULL CHECK (person ~ '^[a-zA-Z0-9:._-]{1,128}$'),
-    grant_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
-    valid_from timestamptz NOT NULL DEFAULT clock_timestamp(),
+    grant_id uuid NOT NULL UNIQUE,
+    valid_from timestamptz NOT NULL,
     valid_until timestamptz NOT NULL CHECK (valid_until > valid_from),
     PRIMARY KEY (tenant, login)
 );
+
+-- Defaults can be overridden on INSERT. Only the database may issue a grant.
+-- Moving a login or changing its person requires revocation and re-enrolment.
+CREATE FUNCTION tatarus_memory.issue_reviewer_grant() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' OR NEW.grant_id IS NOT NULL OR NEW.valid_from IS NOT NULL THEN
+        RAISE EXCEPTION 'reviewer grant is database managed' USING ERRCODE = '22023';
+    END IF;
+    NEW.grant_id := gen_random_uuid();
+    NEW.valid_from := clock_timestamp();
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION tatarus_memory.issue_reviewer_grant() FROM PUBLIC;
+CREATE TRIGGER issue_reviewer_grant
+    BEFORE INSERT OR UPDATE OF tenant, login, person, grant_id
+    ON tatarus_memory.hold_reviewer
+    FOR EACH ROW EXECUTE FUNCTION tatarus_memory.issue_reviewer_grant();
 
 CREATE TABLE tatarus_memory.hold_receipt (
     sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -28,10 +47,13 @@ CREATE TABLE tatarus_memory.hold_receipt (
     event text NOT NULL CHECK (event IN ('migrated_active', 'migrated_closed', 'placed', 'pending', 'lifted')),
     person text COLLATE "C",
     grant_id uuid,
+    login oid,
     recorded_at timestamptz NOT NULL,
     FOREIGN KEY (tenant, case_id) REFERENCES tatarus_memory.legal_hold (tenant, case_id),
-    CHECK ((event IN ('migrated_active', 'migrated_closed') AND person IS NULL AND grant_id IS NULL)
-        OR (event IN ('placed', 'pending', 'lifted') AND person IS NOT NULL AND grant_id IS NOT NULL))
+    CHECK ((event IN ('migrated_active', 'migrated_closed')
+            AND person IS NULL AND grant_id IS NULL AND login IS NULL)
+        OR (event IN ('placed', 'pending', 'lifted')
+            AND person IS NOT NULL AND grant_id IS NOT NULL AND login IS NOT NULL))
 );
 CREATE INDEX hold_pending ON tatarus_memory.hold_receipt (tenant, case_id, recorded_at)
     WHERE event = 'pending';
@@ -104,7 +126,8 @@ BEGIN
             INTO prior_same_person, prior_until
             FROM tatarus_memory.hold_receipt AS v
             JOIN tatarus_memory.hold_reviewer AS r
-                ON r.tenant = v.tenant AND r.grant_id = v.grant_id AND r.person = v.person
+                ON r.tenant = v.tenant AND r.login = v.login
+                AND r.grant_id = v.grant_id AND r.person = v.person
             JOIN pg_roles AS a ON a.oid = r.login
             WHERE v.tenant = p_tenant AND v.case_id = p_case AND v.event = 'pending'
                 AND a.rolcanlogin AND has_schema_privilege(a.oid, 'tatarus_memory', 'USAGE')
@@ -129,8 +152,8 @@ BEGIN
             decision := 'lifted';
         END IF;
     END IF;
-    INSERT INTO tatarus_memory.hold_receipt (tenant, case_id, event, person, grant_id, recorded_at)
-        VALUES (p_tenant, p_case, decision, actor.person, actor.grant_id, checked_at);
+    INSERT INTO tatarus_memory.hold_receipt (tenant, case_id, event, person, grant_id, login, recorded_at)
+        VALUES (p_tenant, p_case, decision, actor.person, actor.grant_id, actor.login, checked_at);
     RETURN decision;
 END;
 $$;

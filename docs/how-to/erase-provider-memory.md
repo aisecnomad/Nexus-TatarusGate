@@ -14,9 +14,17 @@ adapters operate on one reviewed plan. Native-only deletion using
    team partition requires explicit write IDs. If a key protects a surviving
    write, first move the surviving data to independent custody under a
    separately approved procedure. Never destroy shared keys to clear a queue.
+   Use distinct version IDs across the native database. Before committing
+   tombstones and again before clearing native records, the coordinator
+   rejects a version used by any row outside this operation, including a
+   wiped row that may still exist in backups. A reused ID can therefore
+   block erasure even when the underlying keys differ. On a scope refusal,
+   reconcile the inventory and obtain approval for the corrected plan.
 2. Start with the [native memory migrations](../../crates/tatarus-memory/README.md).
    Apply [erasure-custody.sql](../../crates/tatarus-memory/sql/erasure-custody.sql)
-   once as the migration owner. Give the existing dedicated eraser role
+   once as the migration owner during a write maintenance window. The
+   migration indexes all native key IDs, including those on wiped rows.
+   Give the existing dedicated eraser role
    `SELECT` on `tatarus_memory.tombstone` and `SELECT, INSERT` on
    `tatarus_memory.retirement`. Keep hold administration separate. Deny the
    eraser permission to edit or remove retirement evidence.
@@ -36,9 +44,35 @@ adapters operate on one reviewed plan. Native-only deletion using
    operation to the plan digest and target. The manager must verify exclusive
    ownership across all stores and backups, remove cached or recoverable
    copies, and independently attest irreversible destruction of the entire
-   version set. The coordinator verifies a fixed-width signature over
+   version set. Fence concurrent key assignment through destruction and
+   prohibit reissuance after restore. The native inventory check only sees
+   committed rows at query time. The coordinator verifies a fixed-width signature over
    `Retirement::statement()` with the configured public key. A scheduled
    deletion, disabled key, timeout or unsigned reply cannot prove destruction.
+
+## Upgrade an existing custody installation
+
+If the retirement table already exists and the key ID index is missing,
+keep coordinated erasure paused. Run only the following statement as the
+migration owner outside a transaction. Follow the PostgreSQL guidance on
+[concurrent index builds](https://www.postgresql.org/docs/17/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY).
+
+```sql
+CREATE INDEX CONCURRENTLY memory_by_key_id ON tatarus_memory.entry (key_id);
+```
+
+Verify the index before resuming. The query should return one valid, ready
+index on `key_id` with no predicate. Investigate a missing or invalid index
+with the database owner. A failed concurrent build can leave an invalid
+index behind. Preserve all tombstones and retirement records during repair
+or rollback.
+
+```sql
+SELECT indisvalid, indisready, pg_get_indexdef(indexrelid)
+FROM pg_catalog.pg_index
+WHERE indrelid = 'tatarus_memory.entry'::regclass
+  AND indexrelid = to_regclass('tatarus_memory.memory_by_key_id');
+```
 
 ## Enforce holds and recover interrupted operations
 

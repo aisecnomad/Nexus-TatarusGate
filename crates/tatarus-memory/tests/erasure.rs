@@ -268,5 +268,12 @@ fn key_inventory_is_total_bounded_and_contains_only_approved_partitions() {
         Err(Error::Scope)
     ));
     entries.insert(b, version);
+    // Every target has a valid inventory. Only the extra partition is wrong.
+    let mut surplus = entries.clone();
+    surplus.insert(c, BTreeSet::from([KeyId::parse("other-key").unwrap()]));
+    assert!(matches!(
+        CustodyPlan::new(plan(), surplus),
+        Err(Error::Scope)
+    ));
     assert!(CustodyPlan::new(plan(), entries).is_ok());
 }

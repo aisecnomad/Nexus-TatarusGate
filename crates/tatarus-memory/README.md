@@ -74,8 +74,15 @@ only. A separate directory administrator inserts `hold_reviewer` rows with
 the tenant, login OID, opaque person ID and exclusive expiry. All logins
 for one human must map to the same person ID. Quorum counts person IDs
 that differ only by ASCII case once. Receipts retain the exact directory
-spelling and grant ID. Revoke by deleting the row before dropping or
-replacing a login. Re-enrol with a fresh grant ID.
+spelling, login OID and database-issued grant ID. The quorum check requires
+all three to match the current enrolment. Revoke by deleting the row before
+dropping or replacing a login. Re-enrolment always issues a fresh grant.
+
+Keep the directory writer separate from reviewer logins and the migration
+owner. Grant it schema `USAGE`, roster `SELECT` and `DELETE`, and column-level
+`INSERT (tenant, login, person, valid_until)` only. Withhold `UPDATE`, role
+administration and execution of the hold procedure. The database supplies
+the grant ID and start time and rejects attempts to set them on insert.
 Never grant reviewers direct writes to the tables.
 
 Use a short read-committed transaction with synchronous commit. Submit

@@ -78,6 +78,32 @@ pub(super) fn migrate_and_check(db: &Database) {
         DATABASE,
         "DELETE FROM tatarus_memory.hold_reviewer WHERE login='reviewer_a'::regrole",
     );
+    // Even an insert by the fixture owner cannot choose the grant or its start.
+    // Both attempts must leave the revoked registration absent.
+    db.sql(
+        DATABASE,
+        "DO $$
+        BEGIN
+            BEGIN
+                INSERT INTO tatarus_memory.hold_reviewer
+                    (tenant,login,person,valid_until,grant_id)
+                SELECT tenant,login,person,clock_timestamp()+interval '1 hour',grant_id
+                  FROM tatarus_memory.hold_receipt
+                  WHERE tenant='finance' AND event='pending'
+                    AND case_id='00000000-0000-0000-0000-000000000010';
+                RAISE EXCEPTION 'caller-supplied grant accepted';
+            EXCEPTION WHEN invalid_parameter_value THEN NULL;
+            END;
+            BEGIN
+                INSERT INTO tatarus_memory.hold_reviewer
+                    (tenant,login,person,valid_until,valid_from)
+                VALUES ('finance','reviewer_a'::regrole,'person:a',
+                        clock_timestamp()+interval '1 hour',clock_timestamp());
+                RAISE EXCEPTION 'caller-supplied start accepted';
+            EXCEPTION WHEN invalid_parameter_value THEN NULL;
+            END;
+        END $$;",
+    );
     assert_eq!(decide(db, &other, 10, "reviewer_b", false), "pending");
     db.sql(
         DATABASE,
@@ -87,6 +113,27 @@ pub(super) fn migrate_and_check(db: &Database) {
     assert_eq!(decide(db, &other, 10, "reviewer_b", false), "pending");
     assert_eq!(decide(db, &other, 10, "reviewer_a", false), "lifted");
     assert_eq!(events(db, 10), "placed,pending,pending,lifted");
+    assert_eq!(
+        db.sql(
+            DATABASE,
+            "SELECT string_agg(login::regrole::text,',' ORDER BY sequence),
+                    count(DISTINCT grant_id)
+             FROM tatarus_memory.hold_receipt WHERE tenant='finance'
+             AND case_id='00000000-0000-0000-0000-000000000010'"
+        )
+        .trim(),
+        "reviewer_a,reviewer_a,reviewer_b,reviewer_a|3"
+    );
+    // Distinct sessions for the same person can contribute only one vote.
+    place(db, &other, 16);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| decide(db, &other, 16, "reviewer_a", false));
+        let alias = s.spawn(|| decide(db, &other, 16, "reviewer_alias", false));
+        assert_eq!(first.join().unwrap(), "pending");
+        assert_eq!(alias.join().unwrap(), "pending");
+    });
+    assert_eq!(events(db, 16), "placed,pending");
+    complete_lift(db, &other, 16);
     // Two sessions starting together must produce a single transition.
     place(db, &other, 11);
     std::thread::scope(|s| {
