@@ -52,11 +52,13 @@ release keep running too.
 
 ## Drill
 
-Twice a year on the reference deployment with a fixture tenant (`OPS-099`).
-The drill leaves a receipt for each run (`OPS-084`) and records the measured
-time against the 1-hour target (`OPS-099`). Put who ran it, the start and end
-times and the row counts in the receipt as well. The register does not require
-them.
+Twice a year (`OPS-099`), on the reference deployment with two custodians and
+platform security (`OPS-053`), on a tenant loaded to the reference volume
+(`KEY-143`). The drill leaves a receipt for each run (`OPS-084`). The receipt
+carries the interval from the start to the last data key re-wrapped under the
+new key, and the interval is compared with the 1-hour target (`KEY-143`,
+`OPS-099`). Record who ran it and the row counts in the receipt as well, so
+that the review can check them.
 A missed target changes the procedure or the target in this file; it is never
 left standing (`OPS-047`).
 

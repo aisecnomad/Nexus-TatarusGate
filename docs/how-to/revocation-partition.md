@@ -109,13 +109,13 @@ for partition mode, recorded by two administrators.
 Twice a year (`OPS-100`). The specification asks for a drill that proves the
 degradation ladder, the sustained-partition page and the reconciliation report
 produced when the partition ends, and that includes the declaration of
-partition mode by two administrators on the reference deployment. This
-repository has no such drill. Nothing here sends the page, honours a
-declaration or produces the report, so record the missing drill as a gap
-against `OPS-100`. The nearest evidence is the library tests of the
-partition-mode controller in `tatarus-revocation-global`
-(`tests/partition_freshness.rs`), which run in CI and say nothing about a
-reference deployment.
+partition mode by two administrators. This repository has no such drill.
+Nothing here sends the page, makes an enforcement point honour a declaration
+or produces the report, so record the missing drill as a gap against
+`OPS-100`. The nearest evidence is in-process tests of the ladder
+(`tatarus-revocation`, `tatarus-pep`) and of the partition-mode controller
+(`tatarus-revocation-global`, `tests/partition_freshness.rs`). They run in CI,
+leave no receipt and say nothing about a reference deployment.
 
 ## Not yet automated
 

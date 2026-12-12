@@ -84,7 +84,10 @@ journal or prove that later events were preserved.
 
 Once before Phase 3a exits, on the reference deployment (`RMP-080`), and
 with each adopting deployment before it moves on from adoption step 3
-(`RMP-135`).
+(`RMP-135`). No drill of the whole restore is built here.
+`python3 examples/local_drill.py` runs in CI and exercises the `tatarusctl`
+commands that steps 3, 5 and 7 use, on one host. Nothing in this repository
+exercises steps 4 and 6.
 
 ## Not yet automated
 

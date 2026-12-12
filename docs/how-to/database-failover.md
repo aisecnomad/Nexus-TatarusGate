@@ -15,8 +15,9 @@ cannot establish either guarantee.
 ## Steps
 
 1. Confirm the automatic failover completed: one primary, fenced predecessor,
-   replicas following. The command is the reference deployment's own, not
-   part of this repository.
+   replicas following. The command below assumes a Patroni-managed PostgreSQL
+   in the `tatarus-data` namespace. Nothing in this repository deploys or
+   configures either, so use the deployment's own command if it differs.
 
    ```bash
    kubectl -n tatarus-data exec "$HEALTHY_POSTGRES_POD" -- patronictl list
@@ -76,7 +77,7 @@ missing drill as an outstanding drill gap.
 ## Not yet automated
 
 The fenced failover is the managed database's own behaviour, and the
-`patronictl` command is the reference deployment's. This repository only
+`patronictl` command is the deployment's own. This repository only
 models the failover states: `ClusterDbState` in `tatarus-state-store` is in
 memory and no other crate uses it. No running service here detects a
 failover, holds new trees, approvals or Registry changes for the new primary
