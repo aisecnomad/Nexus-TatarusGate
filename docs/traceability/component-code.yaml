@@ -24,11 +24,14 @@ components:
     - tatarus-net
     - tatarus-schema
     - tatarus-edge-auth
+    - tatarus-trace
     note: 'tatarus-pep provides the typed 8-gate enforcement hook shared by both data planes
       and exercised end-to-end against tatarus-engine in crates/tatarus-engine/tests/eight_gate_slice.rs
       (PR #151), alongside strict MCP mediation, transport, and edge OAuth 2.1 validation
       (tatarus-edge-auth, ADR 0025). The level stays primitives until a running network enforcement
-      point binary closes live proxy execution.'
+      point binary closes live proxy execution. tatarus-trace is the Gate 1 check of W3C trace
+      context and baggage and an OTLP/HTTP exporter to a collector over mutual TLS; no binary calls
+      it yet (TR1).'
   token-service:
     level: library
     crates:

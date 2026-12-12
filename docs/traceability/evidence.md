@@ -10,16 +10,16 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 382 of 3,889 requirements have an entry (336 of 2,757 security-critical): 4 full and 378 partial, over 837 named tests.
+Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 854 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 4 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 11 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
-| Request lifecycle | LIFE | 236 | 0 | 23 |
+| Request lifecycle | LIFE | 236 | 0 | 25 |
 | Identity and trust | IDN | 152 | 0 | 23 |
 | Delegation | DEL | 124 | 3 | 46 |
 | Authorization and policy | POL | 142 | 0 | 49 |
@@ -33,12 +33,12 @@ Branch `main`. 382 of 3,889 requirements have an entry (336 of 2,757 security-cr
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 1 |
-| Observability and audit | OBS | 171 | 0 | 28 |
+| Observability and audit | OBS | 171 | 0 | 32 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 41 |
+| Roadmap | RMP | 171 | 0 | 42 |
 
 ## The entries
 
@@ -82,6 +82,18 @@ Tests:
 - `tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage`
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
+
+### PRIN-120: Capability 8: tracing uses OpenTelemetry and W3C trace context
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** tatarus-trace reads a W3C traceparent and sends the next hop a traceparent of the same trace with the gateway span as parent. Spans are exported as OTLP/HTTP JSON over mutual TLS, carry the trace ID of the inbound traceparent, and name their parent span; spans inside the gateway span are in the same trace under it.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, are ignored without TATARUS_OTELCOL_BIN and were run by hand against the core distribution 0.120.1 (TR9).
+
+Tests:
+- `tatarus-trace::context::a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_hop`
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
 
 ### PRIN-133: The Token Service brokers third-party credentials that agents never read
 
@@ -685,6 +697,21 @@ Tests:
 - `tatarus-edge-auth::suite::proofs::the_header_carries_a_public_key_and_the_type`
 - `tatarus-edge-auth::suite::proofs::the_claims_are_present_once_with_their_types`
 
+### LIFE-016: Gate 1 validates inbound trace context
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** SpanContext::accept, the check Gate 1 is to make, continues a well formed context and starts a new trace for 29 malformed traceparent values, for bytes that are not text and for two traceparent values; none of the received IDs or the tracestate that came with them is in the outbound headers or in an exported span. A tracestate over 512 bytes or 32 members, with a repeated key or outside the grammar is dropped while the trace continues.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). Receipts: the library does not write them, so that no malformed value reaches a receipt is not shown.
+
+Tests:
+- `tatarus-trace::context::a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_hop`
+- `tatarus-trace::context::a_traceparent_that_is_not_version_00_exactly_starts_a_new_trace_and_none_of_it_is_kept`
+- `tatarus-trace::context::two_traceparents_start_a_new_trace_even_when_each_is_well_formed`
+- `tatarus-trace::context::a_tracestate_that_is_not_accepted_is_discarded_and_the_trace_continues`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
 ### LIFE-017: A gate 1 failure refuses the connection or returns 401
 
 Partial; security-critical; components at level primitives.
@@ -820,6 +847,20 @@ Tests:
 - `tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing`
 - `tatarus-token::running_totals::a_store_that_cannot_answer_for_its_totals_reserves_nothing`
 - `tatarus-token::running_totals::an_operation_reserves_once`
+
+### LIFE-112: Gate 8 emits spans
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Spans recorded into the exporter reach the collector under the trace ID of the inbound context. Recording never waits: ten thousand spans into a full queue return at once and are counted as dropped, and recording while an export hangs does not wait for it. A collector that refuses or is late costs only those batches.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The Engine does not emit spans at Gate 8. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, are ignored without TATARUS_OTELCOL_BIN and were run by hand against the core distribution 0.120.1 (TR9).
+
+Tests:
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
+- `tatarus-trace::export::a_full_queue_drops_and_counts_and_never_waits`
+- `tatarus-trace::export::recording_does_not_wait_for_a_collector_that_does_not_answer`
+- `tatarus-trace::export::a_collector_that_refuses_or_is_late_costs_only_those_batches`
 
 ### LIFE-114: A response that fails gate 8 is withheld
 
@@ -3775,6 +3816,17 @@ Tests:
 - `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
 - `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
 
+### OBS-003: By default neither receipts nor traces carry raw personal data out of the boundary
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A span of tatarus-trace has a fixed name and a closed set of typed attributes, none of which takes free text. Seeded tracestate and baggage values, a baggage member holding an e-mail address, and the IDs of a refused traceparent are absent from every byte the collector received.
+
+**Does not show.** Traces only, and only spans made by this library: receipts, metrics, logs and the baggage sent to internal hops are not covered (TR5). The seeded prompt, tool arguments, tool result and user token of the verification are not sent through a gateway, because none calls the library (TR1).
+
+Tests:
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
 ### OBS-008: One receipt is written for every vault injection
 
 Partial; security-critical; components at level library.
@@ -4065,16 +4117,61 @@ Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
 - `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
 
+### OBS-115: Inbound trace headers are validated
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** Malformed, oversized and syntactically invalid traceparent and tracestate values are not propagated as received: a refused traceparent starts a new trace and none of its bytes reaches the outbound headers or an exported span, and a refused tracestate is dropped. A tracestate without a traceparent is dropped.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). Receipts are not written by the library.
+
+Tests:
+- `tatarus-trace::context::a_traceparent_that_is_not_version_00_exactly_starts_a_new_trace_and_none_of_it_is_kept`
+- `tatarus-trace::context::two_traceparents_start_a_new_trace_even_when_each_is_well_formed`
+- `tatarus-trace::context::no_traceparent_starts_a_new_trace_and_a_tracestate_alone_is_discarded`
+- `tatarus-trace::context::a_tracestate_that_is_not_accepted_is_discarded_and_the_trace_continues`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
+### OBS-116: Trace baggage is restricted to an allowlist
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** BaggagePolicy keeps only allowlisted keys, matched exactly, and drops their properties; the other members are absent from the baggage sent on. A list that is malformed, over 8192 bytes or 180 members, with a member over 4096 bytes, or naming an allowed key twice is dropped whole. No baggage member, allowed or not, is in an exported span.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The value of an allowed key is carried as sent and is not checked (TR5).
+
+Tests:
+- `tatarus-trace::baggage::only_the_allowed_keys_are_kept_and_their_properties_are_not`
+- `tatarus-trace::baggage::keys_are_matched_exactly`
+- `tatarus-trace::baggage::a_list_that_does_not_follow_the_format_is_dropped_whole`
+- `tatarus-trace::baggage::an_allowed_key_named_twice_keeps_nothing`
+- `tatarus-trace::baggage::a_list_over_a_limit_is_dropped_whole`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
+### OBS-120: The user attribute on spans is the opaque sub
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The only user attribute a span can carry is user.id, typed as the opaque UserHandle; the collector receives it equal to the handle, and a seeded e-mail address sent as baggage is absent.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). A token with an opaque sub and an e-mail claim is not sent through a gateway, so that the handle is taken from the sub is not shown.
+
+Tests:
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
+- `tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector`
+
 ### OBS-126: Trace baggage is never forwarded to an external destination
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** EgressGateway strips all inbound baggage headers before forwarding requests to external destinations.
+**Shows.** EgressGateway strips all inbound baggage headers before forwarding requests to external destinations. In tatarus-trace, kept baggage and the caller tracestate are given only for a hop marked internal; for an external hop there is no baggage and only traceparent.
 
-**Does not show.** Live HTTP proxy forwarding and OpenTelemetry collector verification.
+**Does not show.** Live HTTP proxy forwarding and OpenTelemetry collector verification. The tracing library is not called by any binary (TR1), and which hops are external is the caller of the library to say (TR4).
 
 Tests:
 - `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+- `tatarus-trace::baggage::baggage_is_never_sent_outside_the_boundary`
+- `tatarus-trace::context::the_callers_tracestate_is_not_sent_outside_the_boundary`
 
 ### OBS-161: Declaring partition mode needs two people
 
@@ -4571,6 +4668,18 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-revocation-api::no_audit_mode::signed_revocation_reader_policy_refuses_every_audit_or_log_only_key`
 - `tatarus-revocation-api::no_audit_mode::revocation_wire_and_kill_schemas_reject_audit_and_log_only_keys`
+
+### RMP-014: Phase 0 delivers tracing
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** Phase 0 has a tracing library: W3C trace context in and out, and spans exported to an OpenTelemetry collector over mutual TLS. A gateway request span and the spans inside it reach the collector in one trace.
+
+**Does not show.** No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The verification, one trace for a request through the Phase 0 deployment retrieved from the trace backend, is not met. The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, are ignored without TATARUS_OTELCOL_BIN and were run by hand against the core distribution 0.120.1 (TR9).
+
+Tests:
+- `tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent`
+- `tatarus-trace::context::a_well_formed_context_is_continued_and_the_gateway_is_the_parent_of_the_next_hop`
 
 ### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
 
