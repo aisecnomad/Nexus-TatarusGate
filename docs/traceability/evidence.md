@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-critical): 4 full and 362 partial, over 773 named tests.
+Branch `main`. 379 of 3,889 requirements have an entry (335 of 2,757 security-critical): 4 full and 375 partial, over 784 named tests.
 
 ## By section
 
@@ -27,9 +27,9 @@ Branch `main`. 366 of 3,889 requirements have an entry (325 of 2,757 security-cr
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
-| Persistent memory | MEM | 144 | 0 | 0 |
+| Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 5 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 1 |
@@ -108,7 +108,7 @@ Tests:
 
 ### ARCH-072: Agents never read third-party credentials
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** A canary credential planted in `InMemoryExternalVault` is released only to `CallerRole::EgressGateway`, refused to `CallerRole::AgentWorkload`, omitted from `Debug` output, and scrubbed from upstream error text before delivery to an agent.
 
@@ -1947,7 +1947,7 @@ Tests:
 
 ### DEL-100: High-assurance mode: DPoP or RFC 9421 proof bound to target, body hash, token hash, time and nonce
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate binding causes a refusal.
 
@@ -2380,7 +2380,7 @@ Tests:
 
 ### POL-079: Code execution through a gateway runs only in a sandbox, whatever the route's mode
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Release 1a ships no sandbox, and the shipped floor refuses every tool in the `code_execution` class outright (`platform::no-code-execution`), whatever approvals the context carries: through this floor no code-execution call is dispatched anywhere. This is the stand that ADR 0027 takes for the release, not the sandbox dispatch the requirement describes.
 
@@ -2930,7 +2930,7 @@ Tests:
 
 ### MED-068: A tool pin is SHA-256 over the RFC 8785 canonical JSON of the whole descriptor a model can see
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered members are the same set; a test that links both crates compares them.
 
@@ -2956,7 +2956,7 @@ Tests:
 
 ### MED-070: The hashing scheme is named rfc8785-jcs-v2 and matches the reference AgentBOM tool
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never current, and the Registry refuses it even when its digest is right.
 
@@ -3134,6 +3134,106 @@ Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
 
+### MEM-036: A personal entry is read only on an exact match on sub
+
+Partial; security-critical; components at level library.
+
+**Shows.** Cross-tenant, cross-domain and different-subject calls reach neither read nor write. The owning subject can read the original entry.
+
+**Does not show.** Enforcement over a deployed framework adapter or memory server.
+
+Tests:
+- `tatarus-memory::guard::tenant_domain_and_personal_scope_are_checked_before_storage`
+
+### MEM-041: A tainted tree writes only to the scratchpad, whatever the agent asked for
+
+Partial; security-critical; components at level library.
+
+**Shows.** A session with unverified taint is refused a curated write. It may write the same text to the authorized scratchpad.
+
+**Does not show.** Authoritative taint leases held through a live provider write.
+
+Tests:
+- `tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint`
+
+### MEM-044: A read from the scratchpad taints the reader
+
+Partial; security-critical; components at level library.
+
+**Shows.** Scratchpad reads call the taint port before exposing spotlighted Zone 3 text. An unavailable taint port withholds the text.
+
+**Does not show.** A committed taint update read back from a deployed Token Service.
+
+Tests:
+- `tatarus-memory::guard::missing_taint_cannot_write_curated_and_scratch_reads_require_committed_taint`
+
+### MEM-048: No agent writes directly to team curated memory
+
+Partial; security-critical; components at level library.
+
+**Shows.** Owning group membership cannot authorize a direct curated write. A member can write the scratchpad and a nonmember cannot read it.
+
+**Does not show.** An independently approved promotion and receipt in a deployed service.
+
+Tests:
+- `tatarus-memory::guard::team_membership_allows_scratch_access_without_direct_curated_writes`
+
+### MEM-062: The guard stops an agent from automatically re-ingesting its own output
+
+Partial; security-critical; components at level library.
+
+**Shows.** Automatic retrieval hides agent output written by the current tree and allows the same authorized entry in a different tree.
+
+**Does not show.** Invocation by a framework's automatic retriever.
+
+Tests:
+- `tatarus-memory::guard::automatic_reads_do_not_reingest_a_trees_own_output`
+
+### MEM-075: Where a store returns what was written, a digest check detects tampering behind the gateway
+
+Partial; security-critical; components at level library.
+
+**Shows.** The guard drops an altered stored value and a missing cross-store entry. The remaining scratchpad record labels the result Zone 3.
+
+**Does not show.** An MCP or vector store response mapped to exact entry IDs on the wire.
+
+Tests:
+- `tatarus-memory::guard::search_drops_altered_and_wrong_store_chunks_and_labels_the_remainder`
+
+### MEM-086: The tombstone is recorded before any delete path is called
+
+Partial; security-critical; components at level library.
+
+**Shows.** The erasure coordinator calls no provider while a legal hold is active or the tombstone journal is unavailable. It commits the tombstone before the first provider call.
+
+**Does not show.** Deletion and evidence from all deployed providers and their backup systems.
+
+Tests:
+- `tatarus-memory::erasure::legal_holds_and_missing_durable_tombstones_prevent_provider_mutation`
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
+
+### MEM-090: No record derived from a write that a tombstone names is served
+
+Partial; security-critical; components at level library.
+
+**Shows.** The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition.
+
+**Does not show.** Provenance read-back from a deployed provider that rewrites or restores memory.
+
+Tests:
+- `tatarus-memory::erasure::derived_records_are_hidden_without_deleting_an_unrelated_team_entry`
+
+### MEM-093: An erasure is reported complete only when a direct read of each provider finds no record
+
+Partial; security-critical; components at level library.
+
+**Shows.** A successful deletion reply does not mark erasure complete while a direct read of that provider still finds the subject's data. Repeating the plan completes after all reads show absence.
+
+**Does not show.** Independent reads from multiple production providers.
+
+Tests:
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
+
 ### SUP-022: Grants carry a version number that only rises
 
 Partial; security-critical; components at level library.
@@ -3147,6 +3247,17 @@ Tests:
 - `tatarus-registry::suite::load::another_file_with_the_same_version_is_refused`
 - `tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### SUP-037: Admission refuses an image whose provenance names an unpinned source repository
+
+Partial; security-critical; components at level none.
+
+**Shows.** A reviewed inventory binds the exact identity and image. A pinned builder signature over the wrong source repository is refused.
+
+**Does not show.** Image admission through a deployed controller using Sigstore and independently issued provenance.
+
+Tests:
+- `tatarus-governance::contracts::compiled_workloads_bind_the_exact_identity_and_image`
 
 ### SUP-056: Remote-server credentials are injected at egress toward the pinned origin only
 
@@ -3165,7 +3276,7 @@ Tests:
 
 ### SUP-062: Per-tool definition digests in an AgentBOM are facts that become the tool pins
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The off-cluster verifier and the two-reviewer Registry load share a three-tool candidate fixture. All three stored pins match the reviewed inventory. Changing one live title hides that tool and the other two remain visible.
 
@@ -3174,9 +3285,42 @@ Partial; security-critical; components at level library, none, primitives.
 Tests:
 - `tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift`
 
+### SUP-084: An automatic hold needs a runtime identity that the mesh itself attested
+
+Partial; not security-critical; components at level none.
+
+**Shows.** A candidate named in a validly signed report receives no hold without an independent mesh observation.
+
+**Does not show.** A fresh SPIRE observation consumed by a deployed findings API.
+
+Tests:
+- `tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities`
+
+### SUP-090: An incomplete scan holds and revokes nothing
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The incomplete fixture freezes promotions and yields zero holds when the report signature and scope verify.
+
+**Does not show.** HTTP intake and an independent read of the deployed hold and revocation state.
+
+Tests:
+- `tatarus-governance::contracts::signed_shadow_scan_contract_uses_the_controller_mesh_as_its_authority`
+
+### SUP-092: Automation budget: at most three automatic holds in 10 minutes
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The first report can produce at most three holds. A later report remains subject to the hourly limit.
+
+**Does not show.** Hold enforcement with a durable scope budget shared by replicas of the deployed findings service.
+
+Tests:
+- `tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities`
+
 ### SUP-107: The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The Registry agrees with the recorded peer descriptor vectors, including the approved live-read restriction for a null description. Three compiled pins pass through signed Registry loading with their original scheme and digest.
 
@@ -3493,7 +3637,7 @@ Tests:
 
 ### KEY-039: A working key is accepted only with its certificate
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** For delegation tokens, the requirement's verification as written. A verifier pins the Token Service's keys from certificates checked against roots pinned by the digest of their file. A token from a key with a valid certificate from the pinned issuer root is accepted and names its key by the key's thumbprint. A token with a valid ES256 signature from a key with no certificate is refused (`UnknownKey`). A certificate is refused from the moment it ends (it is accepted in its last millisecond), and one signed by the issuer root of another key manager verifies under no pinned root (`CertificateError::Dsse`), so neither key is ever pinned. A token from a key used after its certificate ended is refused. Only a token-signing certificate for the Token Service's workload and an ES256 key is pinned; a revocation-entry certificate, one for another workload, an Ed25519 key, one key twice, no key and more than 64 keys are refused. A token carries the weakest custody of its key's chain, and a key pinned with no certificate (`IssuerKeys::uncertified`) gives evaluation custody.
 
@@ -3567,7 +3711,7 @@ Tests:
 
 ### THR-068: Receipts from middleware, tool hooks and cooperative sidecars are labelled lower-assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Middleware, tool-hook and cooperative-sidecar receipts must carry `lower_assurance=true` before they can be signed, appended to an authenticated ledger or recovered from a historical spool. Correctly labelled receipts retain their mode and label through ledger ingestion and evidence export. A contradictory signed historical record is rejected without changing the chain, Merkle root or open gap, while a corrected sequence recovers successfully.
 
@@ -3623,7 +3767,7 @@ Tests:
 
 ### OBS-044: Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Cooperative modes retain the lower-assurance label in signed ledger storage and exported evidence. Gateway and boundary-sidecar receipts may remain unlabelled, while conservative labels on those modes are preserved. Missing cooperative labels fail closed at issuance, ingestion and spool recovery.
 
@@ -4873,7 +5017,7 @@ Tests:
 
 ### RMP-109: Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Authenticated receipt ingestion, node and pod assignments, exact call correlation and countersigned checkpoints compose through the production AuditLedger API. Matching binds the session, principal, actor, trace, backend, tool, pin and keyed argument digest. Repeated calls consume distinct observations. Missing and excess receipts are reported individually. Empty traffic, unfinished windows, open gaps and absent checkpoints cannot establish coverage. Gateway, sidecar, middleware and hook roles cannot overlap in the deployment assignment.
 

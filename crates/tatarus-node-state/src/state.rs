@@ -352,7 +352,10 @@ impl NodeKeyRevocationList {
     /// reads them, so nothing is saved that [`Self::load_from_path`] refuses.
     ///
     /// # Errors
-    /// Refuses symlink destinations, missing parent directories, CSPRNG failures,
+    /// Refuses an update that would drop a persisted key or serial. Reload the
+    /// current list, add the revocation again and retry. Unix writers serialize
+    /// on the private parent directory because the file is replaced on rename.
+    /// Also refuses non-regular destinations, missing parent directories, CSPRNG failures,
     /// canonical encoding failures, bytes that would not load again
     /// ([`NodeStateError::RevocationListFull`]), or I/O errors, including a
     /// failed `fsync` of the parent directory after the rename.
@@ -373,17 +376,23 @@ impl NodeKeyRevocationList {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
+        // Hold this descriptor through the directory sync. Locking the file
+        // itself would leave another writer with a lock on the old inode.
+        #[cfg(unix)]
+        let directory = fs::File::open(parent)?;
+        #[cfg(unix)]
+        directory.lock()?;
         match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.file_type().is_dir() {
-                    return Err(NodeStateError::Persistence(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "refusing to overwrite symlink or directory revocation list target",
-                    )));
+            Ok(_) => {
+                let persisted = Self::load_from_path(path)?;
+                if !self.revoked_keys.is_superset(&persisted.revoked_keys)
+                    || !self.revoked_serials.is_superset(&persisted.revoked_serials)
+                {
+                    return Err(NodeStateError::StateRollback);
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(NodeStateError::Persistence(err)),
+            Err(err) => return Err(err.into()),
         }
 
         let bytes = self.to_canonical_bytes()?;
@@ -416,7 +425,7 @@ impl NodeKeyRevocationList {
             // crash, and the old list (without this revocation) would come
             // back: that is an error, not a success.
             #[cfg(unix)]
-            fs::File::open(parent)?.sync_all()?;
+            directory.sync_all()?;
             Ok(())
         })();
         if let Err(err) = write_and_sync {

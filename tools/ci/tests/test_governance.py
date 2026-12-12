@@ -361,6 +361,30 @@ RUST_GATES = [
         '            | tee "$RUNNER_TEMP/native-postgres-replay.log"',
         "          grep -Fx 'test native_postgres_exchange ... ok' \"$RUNNER_TEMP/native-postgres-replay.log\"",
     ],
+    [
+        "      - name: Enforce memory and discovery persistence against PostgreSQL",
+        "        shell: bash",
+        "        run: |",
+        "          set -euo pipefail",
+        "          image=\"docker.io/library/postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9\"",
+        "          runtime=(docker run --rm --network none --read-only --user postgres --cap-drop ALL",
+        "                   --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777)",
+        "          version=\"$(\"${runtime[@]}\" --entrypoint initdb \"$image\" --version)\"",
+        "          echo \"$version\"",
+        "          [[ \"$version\" =~ ^initdb\\ \\(PostgreSQL\\)\\ ([0-9]+)\\. ]]",
+        "          (( BASH_REMATCH[1] >= 17 ))",
+        "          run_case() {",
+        "            local package=\"$1\" case_name=\"$2\" executable",
+        "            executable=\"$(cargo test --locked -p \"$package\" --test postgres --no-run --message-format=json |",
+        "              jq -ers '[.[] | select(.reason == \"compiler-artifact\" and .target.kind == [\"test\"] and .target.name == \"postgres\") | .executable]",
+        "                       | select(length == 1) | .[0]')\"",
+        "            \"${runtime[@]}\" --mount \"type=bind,source=$executable,target=/usr/local/bin/acceptance,readonly\" \\",
+        "              --entrypoint /usr/local/bin/acceptance \"$image\" --exact --ignored \"$case_name\" | tee \"$RUNNER_TEMP/$package-postgres.log\"",
+        "            grep -Fx \"test $case_name ... ok\" \"$RUNNER_TEMP/$package-postgres.log\"",
+        "          }",
+        "          run_case tatarus-memory tls_store_persists_encrypted_records_and_preserves_tombstones",
+        "          run_case tatarus-governance scope_budget_and_replay_state_survive_new_sessions",
+    ],
 ]
 
 MSRV = (
@@ -802,7 +826,7 @@ class TheGatesRunWhole(unittest.TestCase):
             for name in job_names(self.code)
         }
         expected = {name: [f"if: needs.inventory.outputs.has_{lane} == 'true'"] for name, lane in LANE_OF_JOB.items()}
-        expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
+        expected.update({"inventory": [], "workflows": [], "secrets": [], "middleware": [], "verified-ci": ["if: always()"]})
         expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         self.assertEqual(conditions, expected)
 

@@ -700,7 +700,17 @@ async fn the_pilot_refuses_even_a_team_permitted_write_before_minting() {
 
     // Remove the commitment in a new signed version and repeat the
     // identical request. This refusal must precede even the WAL attempt.
+    // WAL appends return at quorum. Let the third replica finish the
+    // previous intent and outcome before counting attempts for this request.
+    assert!(
+        common::envoy::eventually(|| {
+            world.replicas.holders(&sorted.intents[0].digest()) == 3
+                && world.replicas.holders(&sorted.outcomes[0].digest()) == 3
+        })
+        .await
+    );
     let attempts = world.replicas.appends_attempted();
+    assert_eq!(attempts, 6);
     let mut file = world.registry_file(Some(600));
     file.version = 2;
     file.backends[0] = file.backends[0].clone().without_commit_authorization();

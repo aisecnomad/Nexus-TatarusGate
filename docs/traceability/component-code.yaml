@@ -191,21 +191,66 @@ components:
       Registry admission & quarantine, policy canary rollback & Engine convergence). Held at
       level: none in this Rust crate map until coverage.py indexes Go packages alongside crates.'
   sandbox:
-    level: none
+    level: library
+    crates: [tatarus-sandbox-model]
+    note: 'Domain types and decision logic: profiles (runtime class, quotas, deadline,
+      propagation mode), egress rules (default-deny destination allowlist, DNS resolution
+      control), operation templates (method/host/path-prefix matching for outbound
+      requests), and pod lifecycle state machine (Pending->Running->Terminated, no restart).
+      24 tests. Deployment-level requirements (Kata/gVisor pods, network policies, SPIFFE
+      registration, image verification) need the sandbox controller and sidecar.'
   shim:
-    level: none
+    level: library
+    crates: [tatarus-shim]
+    note: 'Sandbox credential shim: validated configuration (proxy_shim serial
+      enforcement, deadline floor, pool size), per-call handle lifecycle (active/
+      completed/deadline-exceeded/revoked state machine), connection pool state
+      tracking with flush enforcement and audit records, and local admission checks
+      (concurrency, deadline, draining, revocation). 24 tests. Live stdio-to-HTTP
+      proxy, Proxy-Authorization injection, and pool socket management are separate.'
   hook-daemon:
-    level: none
+    level: library
+    crates: [tatarus-hook-daemon]
+    note: 'Hook daemon for coding agents: policy bundle freshness tracking with
+      15-minute staleness limit and offline profile switchover, SO_PEERCRED peer
+      credential verification with UID allowlist, coding session lifecycle with
+      skill digest binding, and hook verdict types (allow/deny/ask/modify) with
+      headless promotion and offline resolution. 23 tests. Live Unix socket
+      listener, Engine integration, and policy evaluation are separate.'
   middleware-adapter:
-    level: none
+    level: library
+    crates: [tatarus-middleware-adapter]
+    note: 'Framework middleware adapter: cooperative enforcement point configuration with
+      boundary/cooperative assurance modes and fail-open prohibition in boundary mode,
+      start-up handshake with Engine registration and session token lifecycle (pending/
+      active/expired state machine), tool call interception with allow/deny/hold/fail-open/
+      fail-closed verdicts, data zone labelling (lower-only invariant), and receipt metadata
+      with automatic assurance downgrade for cooperative mode and fail-open. 29 tests.'
   sidecar:
-    level: none
+    level: library
+    crates: [tatarus-sidecar]
+    note: 'Boundary sidecar enforcement point: three boundary conditions (separate identity,
+      network isolation, exclusive credentials), validated sidecar configuration, and
+      default-deny egress filtering with domain-port rule matching. 14 tests. Live iptables
+      wiring, Engine integration, and pod network policy are separate.'
   memory-guard:
-    level: none
+    level: library
+    crates: [tatarus-memory, tatarus-memory-guard]
+    note: The text guard checks tenant, owner, trust partition, screening, expiry and digest before
+      release. It includes a separately scoped encrypted PostgreSQL store. The independent guard
+      models provenance, write restrictions, scratchpad routing and erasure tombstones. Live
+      policy integration and managed rewriting providers remain open.
   discovery-scanner:
-    level: none
+    level: library
+    crates: [tatarus-discovery, tatarus-governance]
+    note: Traffic classification, hold expiry and automation budgets complement signed findings
+      validation using independent mesh evidence. PostgreSQL serializes scope budgets and replay
+      watermarks across sessions. Deployed intake and runtime enforcement remain open.
   agentbom-compiler:
-    level: none
+    level: library
+    crates: [tatarus-agentbom, tatarus-governance]
+    note: Inventory compilation and indexing, reviewed workload binding and pinned SLSA image
+      statement checks. Registry grant intersection and deployed controller integration remain open.
   console:
     level: none
   release-pipeline:
@@ -242,9 +287,14 @@ components:
       recorder, with the Token Service client failing closed until R1a-4. The service binary and a live
       upstream Envoy are separate.
   sdk:
-    level: none
+    level: library
+    crates: [tatarus-sdk]
   behaviour-detector:
-    level: none
+    level: library
+    crates: [tatarus-behaviour-detector]
+    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition,
+      loop detection, concurrency. Profile with conservative Release 1a defaults (200
+      calls/tree, 20/window, 10s window). Hourly control canary with 5 probes. 6 tests.'
   state-store:
     level: library
     crates:
