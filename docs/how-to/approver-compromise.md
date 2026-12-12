@@ -74,7 +74,10 @@ be in someone else's hands.
    context, so keep the other members. Keep redemption blocked until this
    is confirmed. The shipped `tatarus-tokend` redeems no approval
    ([TD5](../kernel/known-limits.md#tatarus-tokend)), so the redeemer is the
-   deployment's own.
+   deployment's own. No test in this repository calls
+   `set_approval_exclusions`, so this behaviour is read from
+   `Ticket::redeem_at_mint` and not shown by a run. Try it on a test ticket
+   before you rely on it.
 
    If cancellation is unavailable, keep redemption suspended until every
    affected ticket has expired. That is up to 15 minutes for a ticket with
