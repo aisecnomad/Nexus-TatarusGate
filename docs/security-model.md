@@ -1,12 +1,14 @@
 # Security Model & Threat Analysis
 
-This document is for security reviewers. It states what TatarusGate assumes, where the trust boundaries are, what happens when a component is compromised, and what remains as residual risk. Findings are specific to this system. If you are looking for how TatarusGate works, start with [Architecture](architecture.md).
+For security reviewers. What TatarusGate assumes, where the trust boundaries are, what happens when a component is compromised, and what remains as residual risk. For how it works, start with [Architecture](architecture.md).
 
 ---
 
-## Design Assumptions
+## Design assumptions
 
-Three assumptions shape every control in the system:
+**Review each agent as a service account with the privileges of its tools.** An agent that can change production state may act on untrusted content. Check which actions the caller can authorize and which need independent approval.
+
+Three assumptions shape every control:
 
 1. **The model can be talked into anything.** A web page, a tool result, an email, another agent's message — any content that enters the model's context can steer it. No prompt fully prevents that. The controls that hold sit outside the model: the credentials a tool holds, what the resource server authorizes, what the sandbox and egress rules allow, and which actions wait for a person.
 
@@ -156,6 +158,24 @@ A compromised Token Service is **not contained at all, only detected**, which is
 | **ASI10 — Rogue agents** | A named owner and an expiry for every agent, behaviour detection, the kill switch, discovery scans. | Agents that never touch an enforcement point, until discovery. Work that a backend accepted before the kill. |
 
 The specification's control matrix is not yet published in this repository. [Compliance](compliance.md) names the evidence an auditor can ask for under each risk and maps to NIST SP 800-53.
+
+---
+
+## The Supply Chain of Agency
+
+An agent's behaviour is shaped by three supply chains. Any of them can be compromised independently.
+
+| Layer | Attack surface | Target controls |
+|-------|---------------|-----------------|
+| **Data** — training, fine-tuning, RAG corpora, memory files | A poisoned document can steer an agent. | [Data zones](spec/architecture.md#data-zones) classify inputs by origin. Zone 3 content taints the delegation tree. The memory guard checks provenance, scope and expiry on mediated reads and writes. |
+| **Models** — weights, serialization, metadata | Loading an untrusted model can compromise its host. | The [AgentBOM](spec/architecture.md#what-an-agentbom-configures) identifies models in the approved inventory. A digest identifies the artifact. Its loader still needs to handle untrusted input safely. |
+| **Tools & registries** — MCP servers, A2A agents, plugins, package registries | An update can change a tool after approval. | The gateway pins tool definitions and server instructions and checks for drift. A server can still change its behaviour behind an unchanged definition. |
+
+The [gateway incidents](#real-world-context) illustrate two different risks. A compromised build dependency can expose publishing credentials. A published artifact can also differ from the reviewed source. The [build and release controls](spec/architecture.md#build-and-release-integrity) address both risks.
+
+The same reasoning applies to agents in the development environment. Keep issue triage separate from release authority. Include editor extensions and transport libraries in dependency review.
+
+> A signed [AgentBOM](https://github.com/aisecnomad/Nexus-Symbiote) helps operators identify affected agents when a component changes. This is a project design choice. See the [compliance mappings](compliance.md#framework-mappings) for the evidence relevant to each framework.
 
 ---
 
