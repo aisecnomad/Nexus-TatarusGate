@@ -48,6 +48,7 @@ pub mod coverage;
 pub mod enrolment;
 pub mod integrity;
 pub mod merkle;
+pub mod monitor;
 pub mod reconcile_bridge;
 
 pub use chain::{
