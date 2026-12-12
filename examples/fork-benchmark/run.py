@@ -43,9 +43,59 @@ def build(source, destination, env):
     shutil.copyfile(executable, destination)
 
 
-def run(profile, temp):
+WIRE_CASES = {
+    "authorized": 200, "wrong-audience": 401, "other-subject": 403, "other-scope": 403,
+    "wrong-confirmation": 403, "expired": 401, "no-token": 401, "bad-signature": 401,
+    "other-certificate": 403, "forged-forwarded-certificate": 403, "authorized-after-denials": 200,
+}
+
+
+def verify_wire(replay):
+    """Both planes must independently meet every expected outcome."""
+    planes = ("agentgateway_fork", "plain_envoy")
+    if (not isinstance(replay, dict) or set(replay) != {"schema", "phase_2_exit_qualified", *planes}
+            or replay["schema"] != "tatarus.authenticated-wire-replay.v1"
+            or replay["phase_2_exit_qualified"] is not False):
+        raise ValueError("invalid wire replay")
+    for plane in planes:
+        rows = replay[plane]
+        if not isinstance(rows, list) or len(rows) != len(WIRE_CASES):
+            raise ValueError("missing wire observations")
+        for row, (case, status) in zip(rows, WIRE_CASES.items(), strict=True):
+            if (not isinstance(row, dict) or set(row) != {"case", "status", "backend_calls"}
+                    or type(row["status"]) is not int or type(row["backend_calls"]) is not int
+                    or row["case"] != case or row["status"] != status
+                    or row["backend_calls"] != int(status == 200)):
+                raise ValueError(f"invalid wire observation for {plane} {case}")
+
+
+def stage_envoy(source, destination):
+    """Verify the exact private snapshot mounted into the replay container."""
+    pins = (HERE.parent / "envoy-baseline/main.go").read_text()
+    matches = re.findall(r'^\s*envoySHA\s*=\s*"([0-9a-f]{64})"\s*$', pins, flags=re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError("expected exactly one reviewed Envoy executable digest")
+    with source.open("rb") as src, destination.open("xb") as dst:
+        for _ in range(128):
+            chunk = src.read(1 << 20)
+            if not chunk:
+                break
+            dst.write(chunk)
+        if src.read(1):
+            raise ValueError("oversized Envoy executable")
+    if digest(destination) != matches[0]:
+        raise ValueError("Envoy executable differs from the reviewed binary")
+    destination.chmod(0o555)
+    return matches[0]
+
+
+def run(profile, temp, wire_envoy=None):
     context = temp / "image"
     context.mkdir()
+    wire = None
+    if wire_envoy is not None:
+        wire = temp / "envoy"
+        stage_envoy(wire_envoy, wire)
     runner = context / "runner"
     subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", runner, *sorted(HERE.glob("*.go"))],
                    env={**os.environ, "CGO_ENABLED": "0"}, check=True)
@@ -82,10 +132,10 @@ def run(profile, temp):
         "upstream_commit": upstream, "fork_commit": fork, "trees": trees, "cargo_lock_sha256": locks,
         "rustc": versions["stock"], "cargo": output("cargo", "-V", cwd=stock), "go": output("go", "version"),
         "build_command": list(BUILD),
-    })
+    }, wire)
 
 
-def measure(context, profile, host, provenance):
+def measure(context, profile, host, provenance, wire=None):
     hashes = {name: digest(context / name) for name in ("stock", "fork", "runner")}
     if hashes["stock"] == hashes["fork"]:
         raise ValueError("stock and fork executables have the same digest")
@@ -103,6 +153,14 @@ def measure(context, profile, host, provenance):
     report = json.loads(output(*args, image, profile))
     if report["profile"] != profile:
         raise ValueError("unexpected benchmark profile")
+    if wire is not None:
+        if "," in str(wire):
+            raise ValueError("invalid mount path")
+        mount = f"type=bind,source={wire},target=/rig/envoy,readonly"
+        replay = json.loads(output(*args, "--mount", mount, image, "wire"))
+        verify_wire(replay)
+        report["wire_replay"] = replay
+        hashes["envoy"] = digest(wire)
     medians = {}
     for group in ("stock", "fork"):
         rows = [row for row in report["samples"] if row["variant"] == group]
@@ -122,10 +180,11 @@ def measure(context, profile, host, provenance):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("smoke", "reference"), default="smoke")
+    parser.add_argument("--wire-envoy", type=Path, help="also replay the signed requests against the fork and pinned Envoy")
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix="tatarus-fork-benchmark-") as directory:
-            print(json.dumps(run(args.profile, Path(directory)), indent=2))
+            print(json.dumps(run(args.profile, Path(directory), args.wire_envoy), indent=2))
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
         print(f"fork benchmark: {error}", file=sys.stderr)
         return 1

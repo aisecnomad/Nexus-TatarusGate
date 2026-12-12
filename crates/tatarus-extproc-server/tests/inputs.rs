@@ -714,3 +714,61 @@ async fn an_unreachable_authority_lets_the_held_proof_age() {
         Freshness::Unverified
     );
 }
+
+#[test]
+fn gateway_requires_the_previous_revocation_head_before_accepting_freshness() {
+    use std::time::Instant;
+    use tatarus_revocation_state::{
+        revocation::{Authority, Kill, Kind, Selector},
+        signing_key_from_seed,
+    };
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&file), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kills");
+    Authority::initialize(&path).unwrap();
+    let entry = signing_key_from_seed(&[51; 32]).unwrap();
+    let fresh = signing_key_from_seed(&[52; 32]).unwrap();
+    let keys = (entry.public_key(), fresh.public_key());
+    let mut authority = Authority::open(&path, "eu", entry, fresh).unwrap();
+    let time = 1_796_309_511_000;
+    let old = authority.heartbeat(time).unwrap();
+    let kill = authority
+        .kill(Kill::operator(
+            Selector {
+                tenant: "finance".into(),
+                kind: Kind::User,
+                value: "test-user".into(),
+            },
+            "operator",
+            "drill",
+        ))
+        .unwrap();
+    {
+        let (inputs, _) = disk.open().unwrap();
+        let mut replica = inputs
+            .revocation_replica("eu", keys.0.clone(), keys.1.clone())
+            .unwrap();
+        replica.apply_entry(&kill).unwrap();
+    }
+    let (inputs, _) = disk.open().unwrap();
+    assert!(
+        inputs
+            .revocation_replica("us", keys.0.clone(), keys.1.clone())
+            .is_err()
+    );
+    let mut replica = inputs.revocation_replica("eu", keys.0, keys.1).unwrap();
+    let now = Instant::now();
+    assert!(replica.apply_heartbeat(&old, time, now).is_err());
+    assert_eq!(
+        replica.freshness(now),
+        tatarus_revocation::Freshness::Unverified
+    );
+    replica.apply_entry(&kill).unwrap();
+    replica
+        .apply_heartbeat(&authority.heartbeat(time + 1).unwrap(), time + 1, now)
+        .unwrap();
+    assert_eq!(replica.freshness(now), tatarus_revocation::Freshness::Fresh);
+}
