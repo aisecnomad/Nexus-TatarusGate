@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use common::{
-    FakeVault, GLOBEX, GLOBEX_PATH, GLOBEX_REFERENCE, MOUNTS, REFERENCE, Script, Stored, T0,
-    TENANT, VAULT_PATH, World, billing, gateway, globex, globex_reference, reference, spec, spiffe,
+    FakeVault, GLOBEX, GLOBEX_PATH, MOUNTS, REFERENCE, Script, Stored, T0, TENANT, VAULT_PATH,
+    World, billing, gateway, globex, globex_reference, reference, spec, spiffe,
 };
 use http::Method;
 use tatarus_core::{BackendName, Subject, TrustDomain};
@@ -148,16 +148,19 @@ fn a_reference_that_is_not_configured_is_not_asked_about() {
     let world = World::new();
     let fake = FakeVault::start(&world);
     fake.store(GLOBEX_PATH, Stored::Leased { lease_seconds: 240 });
-    // Two tenants, each with a credential of its own.
+    // Two tenants, each with a credential of its own under the same
+    // reference.
     let mut vault = world.vault_at(fake.address, vec![billing(), globex()]);
     vault.probe(PROBE).unwrap();
     for other in [
+        // A reference neither tenant has, under each.
         named("billing/other"),
-        // Each tenant's reference under the other tenant, and under a tenant
-        // that has nothing configured.
-        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, GLOBEX, REFERENCE).unwrap(),
-        named(GLOBEX_REFERENCE),
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, GLOBEX, "billing/other").unwrap(),
+        // The reference under a tenant that has nothing configured, and
+        // under each tenant's ID in another case.
         VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "initech", REFERENCE).unwrap(),
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "Acme", REFERENCE).unwrap(),
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "GLOBEX", REFERENCE).unwrap(),
         // The right tenant and path, in another kind of vault.
         VaultSecretRef::new(ExternalVaultKind::AwsSecretsManager, TENANT, REFERENCE).unwrap(),
         VaultSecretRef::new(ExternalVaultKind::CustomExternal, TENANT, REFERENCE).unwrap(),
@@ -378,6 +381,9 @@ fn what_each_status_means() {
     ] {
         fake.next(Script::status(status, body));
         assert_eq!(refusal(fetch(&mut vault)), expected, "{status}");
+        // A refusal stands for the path until a read of it succeeds: an
+        // outage after a `404` would be not found too.
+        settled(&mut vault).unwrap();
     }
     // No status caused a new login.
     assert_eq!(fake.logins(), 1);
@@ -1187,7 +1193,8 @@ fn refused_behind_a_lease(fake: &FakeVault, broker: &mut VaultBroker, vault: &mu
     );
     fake.admit(&gateway(), false);
     wait_for_logins(fake, 2);
-    std::thread::sleep(Duration::from_millis(150));
+    // The worker takes the refusal in once the stand-in has answered it.
+    std::thread::sleep(Duration::from_millis(300));
 }
 
 #[test]
@@ -1240,6 +1247,92 @@ fn a_refusal_only_the_tokens_replacement_met_is_not_undone_by_an_unreachable_vau
         served(on_model_route(&mut broker, &mut vault)),
         Err(VaultError::SecretNotFound)
     );
+    // No login reached the stand-in after the refused replacement.
+    assert_eq!(fake.logins(), 2);
+}
+
+#[test]
+fn a_path_vault_refused_stays_refused_through_an_outage_for_every_reference_to_it() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    fake.store(
+        "database/creds/other",
+        Stored::Leased { lease_seconds: 240 },
+    );
+    // Two references of the tenant name the billing path: an alias.
+    let mut vault = world.vault_at(
+        fake.address,
+        vec![
+            billing(),
+            spec("billing/alias", VAULT_PATH),
+            spec("billing/other", "database/creds/other"),
+        ],
+    );
+    vault.probe(PROBE).unwrap();
+    settled(&mut vault).unwrap();
+
+    // The policy no longer allows the path: the read's `403` stands after
+    // the login it forces.
+    fake.deny(VAULT_PATH);
+    assert_eq!(refusal(settled(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(fake.logins(), 2);
+
+    // Vault is sealed. The refused path is still not found, under either
+    // reference that names it: Vault's refusal is not undone by an outage,
+    // which a model route's lease would cover (VH16). A path Vault did not
+    // refuse is an outage.
+    fake.login_status(Some(503));
+    fake.hold(Script::status(503, r#"{"errors":["Vault is sealed"]}"#));
+    assert_eq!(refusal(settled(&mut vault)), VaultError::SecretNotFound);
+    assert_eq!(
+        refusal(settled_ref(&mut vault, &named("billing/alias"))),
+        VaultError::SecretNotFound
+    );
+    assert_eq!(
+        refusal(settled_ref(&mut vault, &named("billing/other"))),
+        VaultError::Unavailable
+    );
+
+    // Vault is unsealed and allows the path again: a read succeeds, and an
+    // outage after it is one again.
+    fake.release();
+    fake.login_status(None);
+    fake.allow(VAULT_PATH);
+    settled(&mut vault).unwrap();
+    fake.login_status(Some(503));
+    fake.hold(Script::status(503, r#"{"errors":["Vault is sealed"]}"#));
+    assert_eq!(refusal(settled(&mut vault)), VaultError::Unavailable);
+}
+
+#[test]
+fn a_login_refused_while_vault_holds_a_read_ends_the_read_as_not_found() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    // Tokens that live three seconds are replaced after two.
+    fake.token_life(3);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    let start = Instant::now();
+    vault.probe(PROBE).unwrap();
+    settled(&mut vault).unwrap();
+
+    // Vault stops admitting the gateway, and takes 400 ms over a login.
+    // Every read is held for a second.
+    fake.admit(&gateway(), false);
+    fake.login_delay(Duration::from_millis(400));
+    fake.hold(Script::Silence(Duration::from_secs(1)));
+    // The token's replacement is asked for two seconds in, and refused at
+    // 2.4 s, while a read made at 2.25 s with the token in hand waits on
+    // Vault: the read is ended then, as not found, not left to its deadline.
+    sleep_until(start, Duration::from_millis(2_250));
+    let asked = Instant::now();
+    let outcome = fetch(&mut vault);
+    let elapsed = asked.elapsed();
+    assert_eq!(refusal(outcome), VaultError::SecretNotFound);
+    assert!(elapsed < VAULT_DEADLINE, "{elapsed:?}");
+    assert_eq!(fake.logins(), 2);
+    // The refusal then stands for a read that does not reach Vault.
+    fake.release();
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::SecretNotFound);
 }
 
 #[test]

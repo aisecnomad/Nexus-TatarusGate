@@ -83,11 +83,13 @@ pub(crate) fn billing() -> SecretSpec {
 
 /// A second tenant, with a credential of its own.
 pub(crate) const GLOBEX: &str = "globex";
-pub(crate) const GLOBEX_REFERENCE: &str = "payroll/api-key";
+/// The second tenant names its credential as the first names its own: the
+/// shape two tenants' configurations normally have.
+pub(crate) const GLOBEX_REFERENCE: &str = REFERENCE;
 pub(crate) const GLOBEX_PATH: &str = "database/creds/globex";
 
 /// The second tenant's credential: a leased password from another role of
-/// the database engine, at another path and under another reference.
+/// the database engine, at another Vault path, under the same reference.
 pub(crate) fn globex() -> SecretSpec {
     SecretSpec {
         tenant_id: GLOBEX.to_owned(),
@@ -256,8 +258,9 @@ struct State {
     mount_scripts: Mutex<VecDeque<Script>>,
     held: Mutex<Option<Script>>,
     seen: Mutex<Vec<Seen>>,
-    /// The values it handed out, in order.
-    issued: Mutex<Vec<String>>,
+    /// The values it handed out, in order, each with the path it was read
+    /// from.
+    issued: Mutex<Vec<(String, String)>>,
     counter: AtomicU64,
 }
 
@@ -407,6 +410,11 @@ impl FakeVault {
         self.state.denied.lock().unwrap().insert(path.to_owned());
     }
 
+    /// Makes the token's policy allow `path` again.
+    pub(crate) fn allow(&self, path: &str) {
+        self.state.denied.lock().unwrap().remove(path);
+    }
+
     /// Holds a leased secret at `path`.
     pub(crate) fn store(&self, path: &str, stored: Stored) {
         self.state
@@ -452,7 +460,25 @@ impl FakeVault {
 
     /// The values it handed out, in order.
     pub(crate) fn issued(&self) -> Vec<String> {
-        self.state.issued.lock().unwrap().clone()
+        self.state
+            .issued
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
+    /// The value it handed out last from `vault_path`, if any.
+    pub(crate) fn issued_at(&self, vault_path: &str) -> Option<String> {
+        self.state
+            .issued
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(path, _)| path == vault_path)
+            .map(|(_, value)| value.clone())
     }
 
     /// Stops listening. Connections that are open are closed.
@@ -568,7 +594,11 @@ async fn answer(
         Some(Stored::Leased { lease_seconds }) => {
             let n = state.counter.fetch_add(1, Ordering::SeqCst);
             let value = format!("A1a-stand-in-password-{n:04}");
-            state.issued.lock().unwrap().push(value.clone());
+            state
+                .issued
+                .lock()
+                .unwrap()
+                .push((vault_path.to_owned(), value.clone()));
             json(
                 200,
                 format!(
@@ -581,7 +611,11 @@ async fn answer(
             value,
         }) => {
             let n = state.counter.fetch_add(1, Ordering::SeqCst);
-            state.issued.lock().unwrap().push(value.clone());
+            state
+                .issued
+                .lock()
+                .unwrap()
+                .push((vault_path.to_owned(), value.clone()));
             json(
                 200,
                 format!(

@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    World, billing, gateway, globex, globex_reference, reference, spec, spiffe, vault_id,
+    GLOBEX, World, billing, gateway, globex, globex_reference, reference, spec, spiffe, vault_id,
 };
 use tatarus_core::{BackendName, Clock, ManualClock, SpiffeId, Subject, SystemClock, UnixMillis};
 use tatarus_net::{Address, Destination, ExpectedServer};
@@ -864,17 +864,24 @@ impl ConformanceBackend for Live {
     }
 
     /// Whether the header logs in to PostgreSQL as a role that Vault made
-    /// during the suite.
-    fn issued(&mut self, header_value: &str) -> Option<bool> {
+    /// during the suite from the database role of the tenant asked for:
+    /// Vault's user names carry the role's name (`v-<auth>-<role>-...`).
+    fn issued(&mut self, planted: &Planted, header_value: &str) -> Option<bool> {
+        let role = if planted.reference.tenant_id() == GLOBEX {
+            "-globex-"
+        } else {
+            "-billing-"
+        };
         Some(
             vault_roles(&self.url)
                 .iter()
-                .filter(|role| !self.before.contains(role))
-                .any(|role| logs_in(&self.host, &self.port, role, header_value)),
+                .filter(|made| !self.before.contains(made) && made.contains(role))
+                .any(|made| logs_in(&self.host, &self.port, made, header_value)),
         )
     }
 
-    /// The globex role, for the tenant globex.
+    /// The globex role, for the tenant globex, under the same reference as
+    /// the billing credential.
     fn second_tenant(&mut self) -> Planted {
         Planted {
             reference: globex_reference(),
@@ -958,8 +965,9 @@ fn live_the_broker_conformance_suite_passes() {
         "conformance: {} releases, slowest {:?}",
         report.releases, report.slowest
     );
-    assert_eq!(report.releases, 16);
-    // The released value logged in to PostgreSQL.
+    assert_eq!(report.releases, 17);
+    // The released values logged in to PostgreSQL, each as its tenant's
+    // role.
     assert!(report.value_confirmed);
     // The credentials it was given are gone from PostgreSQL.
     assert!(vault_roles(&url).iter().all(|role| before.contains(role)));

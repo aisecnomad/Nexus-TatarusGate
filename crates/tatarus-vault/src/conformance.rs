@@ -23,11 +23,14 @@
 //!   vault issued ([`ConformanceBackend::issued`]), on a tool route and again
 //!   on a model route. How many requests the adapter makes to its vault for
 //!   one call is for its own tests.
-//! - [`TENANT`]: each of two tenants the vault holds a secret for gets its
-//!   own, and its path asked for under the other tenant, under a tenant the
-//!   vault has nothing for, or under another kind of vault is a secret the
-//!   vault does not have. An adapter that found a secret by its path, once
-//!   it knew the tenant, would release one tenant's secret to the other.
+//! - [`TENANT`]: each of two tenants the vault holds a secret for at one
+//!   path gets its own value ([`ConformanceBackend::issued`], where the
+//!   backend can tell); the path asked for under a tenant the vault has
+//!   nothing for, under either tenant's ID in another case or under another
+//!   kind of vault, and a path only the first tenant has asked for under
+//!   the second, are secrets the vault does not have. An adapter that found
+//!   a secret by its path, once it knew the tenant, or that normalised the
+//!   tenant's ID, would release one tenant's secret to the other.
 //! - [`LONG_LIVED`]: a value the vault stores is refused. Where the vault
 //!   gives it no end, or one more than five minutes away, the broker refuses
 //!   it too, whatever an honest adapter answers, and the check catches an
@@ -166,20 +169,24 @@ pub trait ConformanceBackend {
     fn now(&self) -> UnixMillis;
 
     /// A secret the vault issues as a short-lived credential. The suite asks
-    /// for its path under [`OTHER_TENANT`], under the tenant of
-    /// [`ConformanceBackend::second_tenant`] and under another kind of vault
-    /// too, and the backend plants nothing there.
+    /// for its path under [`OTHER_TENANT`], under its own tenant's ID in
+    /// another case and under another kind of vault too, and the backend
+    /// plants nothing there.
     fn short_lived(&mut self) -> Planted;
 
     /// Whether `header_value`, the header the broker has just released for
-    /// [`ConformanceBackend::short_lived`], carries the value the vault
-    /// issued at the read just made: `None` if the backend cannot tell.
-    fn issued(&mut self, header_value: &str) -> Option<bool>;
+    /// `planted` ([`ConformanceBackend::short_lived`] or
+    /// [`ConformanceBackend::second_tenant`]), carries the value the vault
+    /// issued for that secret at the read just made: `None` if the backend
+    /// cannot tell. A backend that can tell for one secret and not the other
+    /// answers `None` for the other.
+    fn issued(&mut self, planted: &Planted, header_value: &str) -> Option<bool>;
 
     /// A short-lived secret of a second tenant, in the same kind of vault as
-    /// [`ConformanceBackend::short_lived`], at another path. The suite asks
-    /// for its path under the first tenant too, and the backend plants
-    /// nothing there.
+    /// [`ConformanceBackend::short_lived`] and at the same path, with a value
+    /// of its own: the shape two tenants' configurations normally have. The
+    /// suite asks for the path of [`ConformanceBackend::withdrawable`] under
+    /// this tenant too, and the backend plants nothing there.
     fn second_tenant(&mut self) -> Planted;
 
     /// A secret the vault holds as a value that does not end, or ends later
@@ -329,20 +336,35 @@ impl<B: ConformanceBackend> Suite<'_, B> {
             return Err(unexpected(LIFE, &model));
         }
         // The value of a second read is the vault's too.
-        self.confirm_issued(&credential.format_zeroizing_header_value())?;
+        self.confirm_issued(
+            RELEASED,
+            &planted,
+            &credential.format_zeroizing_header_value(),
+        )?;
 
         let missing = self.backend.missing();
         self.expect_outage(MISSING, RouteKind::ToolBackend, &missing, |err| {
             matches!(err, VaultError::SecretNotFound)
         })?;
-        self.check_tenant(&planted)?;
+        let withdrawable = self.backend.withdrawable();
+        check_planted(&withdrawable)?;
+        if withdrawable.reference.tenant_id() != planted.reference.tenant_id()
+            || withdrawable.reference.vault_kind() != planted.reference.vault_kind()
+            || withdrawable.reference.secret_path() == planted.reference.secret_path()
+        {
+            return Err(failed(
+                SETUP,
+                &"the secret to withdraw is not another path of the planted secret's tenant and kind of vault",
+            ));
+        }
+        self.check_tenant(&planted, withdrawable.reference.secret_path())?;
 
         let long_lived = self.backend.long_lived();
         self.expect_outage(LONG_LIVED, RouteKind::ToolBackend, &long_lived, |err| {
             matches!(err, VaultError::NonCompliantCredential(_))
         })?;
 
-        self.check_withdrawn(&planted)?;
+        self.check_withdrawn(&withdrawable)?;
 
         self.backend.silence();
         self.expect_outage(SILENT, RouteKind::ToolBackend, &planted.reference, |err| {
@@ -387,16 +409,22 @@ impl<B: ConformanceBackend> Suite<'_, B> {
         if !released {
             return Err(unexpected(RELEASED, &tool));
         }
-        self.confirm_issued(&value)
+        self.confirm_issued(RELEASED, planted, &value)
     }
 
-    /// Whether `header_value`, just released for the planted secret,
-    /// carries the value the vault issued, where the backend can tell.
-    fn confirm_issued(&mut self, header_value: &str) -> Result<(), Nonconformance> {
-        match self.backend.issued(header_value) {
+    /// Whether `header_value`, just released for `planted` in `check`,
+    /// carries the value the vault issued for it, where the backend can
+    /// tell.
+    fn confirm_issued(
+        &mut self,
+        check: &'static str,
+        planted: &Planted,
+        header_value: &str,
+    ) -> Result<(), Nonconformance> {
+        match self.backend.issued(planted, header_value) {
             Some(false) => Err(failed(
-                RELEASED,
-                &"the released header does not carry the value the vault issued",
+                check,
+                &"the released header does not carry the value the vault issued for the secret",
             )),
             Some(true) => {
                 self.report.value_confirmed = true;
@@ -406,23 +434,28 @@ impl<B: ConformanceBackend> Suite<'_, B> {
         }
     }
 
-    /// A second tenant's secret is released for it. Each tenant's path,
-    /// asked for under the other tenant, is a secret the vault does not
-    /// have, and so is the planted path under a tenant with nothing planted
-    /// and under another kind of vault. The broker binds each reference to
-    /// the backend, so it is the adapter that must refuse them.
-    fn check_tenant(&mut self, planted: &Planted) -> Result<(), Nonconformance> {
+    /// A second tenant's secret, at the planted path, is released for it
+    /// with its own value. The path asked for under a tenant with nothing
+    /// planted, under either tenant's ID in another case or under another
+    /// kind of vault, and the first tenant's other path asked for under the
+    /// second tenant, are secrets the vault does not have. The broker binds
+    /// each reference to the backend, so it is the adapter that must refuse
+    /// them. An adapter that found a secret by its path alone, or that
+    /// normalised the tenant, would release one tenant's secret to the
+    /// other.
+    fn check_tenant(&mut self, planted: &Planted, other_path: &str) -> Result<(), Nonconformance> {
         let second = self.backend.second_tenant();
         check_planted(&second)?;
         let first = &planted.reference;
         let kind = first.vault_kind();
         if second.reference.vault_kind() != kind
             || second.reference.tenant_id() == first.tenant_id()
-            || second.reference.secret_path() == first.secret_path()
+            || second.reference.secret_path() != first.secret_path()
+            || second.reference.secret_path() == other_path
         {
             return Err(failed(
                 SETUP,
-                &"the second tenant's secret is not of another tenant, at another path, in the same kind of vault",
+                &"the second tenant's secret is not of another tenant, at the planted path, in the same kind of vault",
             ));
         }
         let own = self.release(
@@ -431,32 +464,47 @@ impl<B: ConformanceBackend> Suite<'_, B> {
             RouteKind::ToolBackend,
             &second.reference,
         )?;
-        let released = own.calls == 1
-            && matches!(
-                &own.outcome,
-                ReleaseOutcome::Released {
-                    credential,
-                    served_from_model_lease: false,
-                } if credential.header_name() == second.header_name
-            );
-        if !released {
+        let ReleaseOutcome::Released {
+            credential,
+            served_from_model_lease: false,
+        } = &own.outcome
+        else {
+            return Err(unexpected(TENANT, &own));
+        };
+        let value = credential.format_zeroizing_header_value();
+        let prefixed = second.header_prefix.is_empty()
+            || value
+                .strip_prefix(second.header_prefix.as_str())
+                .is_some_and(|rest| rest.starts_with(' '));
+        if own.calls != 1 || credential.header_name() != second.header_name || !prefixed {
             return Err(unexpected(TENANT, &own));
         }
+        // The second tenant's own value, not the first's from the same path.
+        self.confirm_issued(TENANT, &second, &value)?;
 
         let other_kind = if kind == ExternalVaultKind::CustomExternal {
             ExternalVaultKind::AwsSecretsManager
         } else {
             ExternalVaultKind::CustomExternal
         };
-        let foreign = [
-            (kind, second.reference.tenant_id(), first.secret_path()),
-            (kind, first.tenant_id(), second.reference.secret_path()),
-            (kind, OTHER_TENANT, first.secret_path()),
-            (other_kind, first.tenant_id(), first.secret_path()),
+        let first_tenant = first.tenant_id();
+        let second_tenant = second.reference.tenant_id();
+        let path = first.secret_path();
+        let mut foreign = vec![
+            (kind, second_tenant.to_owned(), other_path),
+            (kind, OTHER_TENANT.to_owned(), path),
+            (other_kind, first_tenant.to_owned(), path),
         ];
+        // A tenant's ID in another case is another tenant.
+        for tenant in [first_tenant, second_tenant] {
+            let recased = recase(tenant);
+            if recased != tenant {
+                foreign.push((kind, recased, path));
+            }
+        }
         for (kind, tenant, path) in foreign {
             let mut asked =
-                VaultSecretRef::new(kind, tenant, path).map_err(|err| failed(SETUP, &err))?;
+                VaultSecretRef::new(kind, &tenant, path).map_err(|err| failed(SETUP, &err))?;
             if let Some(bound) = first.bound_backend() {
                 asked = asked.with_bound_backend(bound.clone());
             }
@@ -470,15 +518,7 @@ impl<B: ConformanceBackend> Suite<'_, B> {
     /// A second secret on a model route, before and after the vault
     /// withdraws the adapter's access to it: released, then
     /// `SecretNotFound`, which ends its lease.
-    fn check_withdrawn(&mut self, planted: &Planted) -> Result<(), Nonconformance> {
-        let withdrawable = self.backend.withdrawable();
-        check_planted(&withdrawable)?;
-        if withdrawable.reference == planted.reference {
-            return Err(failed(
-                SETUP,
-                &"the secret to withdraw is the short-lived secret itself",
-            ));
-        }
+    fn check_withdrawn(&mut self, withdrawable: &Planted) -> Result<(), Nonconformance> {
         let before = self.release(
             WITHDRAWN,
             CallerRole::EgressGateway,
@@ -629,6 +669,21 @@ impl<P: ExternalVaultPort + ?Sized> ExternalVaultPort for Counting<'_, P> {
         self.inner
             .fetch_short_lived_credential(secret_ref, deadline)
     }
+}
+
+/// `tenant` with the case of its letters changed: another tenant, if it
+/// has letters.
+fn recase(tenant: &str) -> String {
+    tenant
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 /// A planted secret the suite can use: of a tenant other than

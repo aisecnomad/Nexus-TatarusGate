@@ -13,7 +13,7 @@ adapter, and what each failure does to a call.
 It is evaluation grade, and **no shipped binary fetches a credential yet**:
 nothing outside `tatarus-vault` calls the broker
 ([VH1](../kernel/known-limits.md#tatarus-vault-hashicorp)). What follows is
-for a service you build yourself from the crates. Read `VH1` to `VH14`
+for a service you build yourself from the crates. Read `VH1` to `VH16`
 first.
 
 ## What the adapter sends
@@ -275,10 +275,15 @@ and leaves the login running: the next read uses the token the login
 brings. Not while a refusal stands. A read that Vault refused with `403`,
 and a read while a refused login stands, are answered `SecretNotFound` 50 ms
 before their deadline if the login has not ended by then, and so is a read
-with the new token that ends in an outage or a timeout. Access that Vault
-withdrew is therefore not served from a model route's lease while a slow
-login goes on, except on a host too loaded to answer in those 50 ms
-([VH14](../kernel/known-limits.md#tatarus-vault-hashicorp)).
+with the new token that ends in an outage or a timeout. A path whose last
+answer from Vault was a refusal is `SecretNotFound` through an outage too,
+for every reference that names it, until a read of it succeeds; and a login
+Vault refuses while a read waits on it ends that read as `SecretNotFound` at
+once. Access that Vault withdrew is therefore not served from a model route's
+lease while a slow login goes on or Vault is down, except on a host too
+loaded to hand the answer over in those 50 ms
+([VH14](../kernel/known-limits.md#tatarus-vault-hashicorp),
+[VH16](../kernel/known-limits.md#tatarus-vault-hashicorp)).
 
 ## Run the tests against your Vault or OpenBao
 
@@ -308,9 +313,11 @@ the missing one; a second database role that the gateway's policy then stops
 allowing, for a withdrawal; the server's process paused with `SIGSTOP`, for
 a vault that does not answer; and `operator seal` to stop it. A third
 database role is a second tenant's secret: the suite reads it for that
-tenant, and asks for each tenant's path under the other, under a tenant with
-nothing configured and under another kind of vault, none of which may be
-found. The same suite runs in CI against the in-memory vault and against
+tenant, under the same reference as the billing credential, and checks that
+the password released for each tenant logs in as that tenant's role; it asks
+for the reference under a tenant with nothing configured, under each
+tenant's ID in another case and under another kind of vault, and for the
+reports reference under the second tenant, none of which may be found. The same suite runs in CI against the in-memory vault and against
 this adapter with a scripted Vault, in the shapes of Vault and of OpenBao
 (`tests/conformance.rs`). There a run whose only failures are timeouts is
 made again, up to three times, because a busy machine can miss 250 ms: in

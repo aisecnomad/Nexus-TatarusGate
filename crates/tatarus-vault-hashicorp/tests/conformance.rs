@@ -10,8 +10,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    FakeVault, GLOBEX_PATH, Script, Stored, T0, TENANT, World, billing, globex, globex_reference,
-    reference, spec,
+    FakeVault, GLOBEX, GLOBEX_PATH, Script, Stored, T0, TENANT, VAULT_PATH, World, billing, globex,
+    globex_reference, reference, spec,
 };
 use tatarus_core::UnixMillis;
 use tatarus_vault::conformance::{self, ConformanceBackend, DEADLINE, Planted};
@@ -35,7 +35,7 @@ fn named(reference: &str) -> VaultSecretRef {
 
 /// The adapter and the stand-in, which holds the billing credential: a
 /// password from the database engine under a lease of four minutes, and a
-/// second tenant's from another role.
+/// second tenant's from another role, under the same reference.
 struct Scripted {
     adapter: HashiCorpVault,
     vault: FakeVault,
@@ -101,13 +101,17 @@ impl ConformanceBackend for Scripted {
         }
     }
 
-    /// The billing credential has no prefix: the header is the password the
-    /// stand-in issued last.
-    fn issued(&mut self, header_value: &str) -> Option<bool> {
+    /// The credentials have no prefix: the header is the password the
+    /// stand-in issued last from the role of the tenant asked for.
+    fn issued(&mut self, planted: &Planted, header_value: &str) -> Option<bool> {
+        let role = if planted.reference.tenant_id() == GLOBEX {
+            GLOBEX_PATH
+        } else {
+            VAULT_PATH
+        };
         Some(
             self.vault
-                .issued()
-                .last()
+                .issued_at(role)
                 .is_some_and(|issued| issued == header_value),
         )
     }
@@ -173,13 +177,14 @@ fn conforms(openbao: bool) {
             }
             Err(failure) => panic!("{failure}"),
         };
-        assert_eq!(report.releases, 16);
+        assert_eq!(report.releases, 17);
         assert!(report.value_confirmed);
         // Four credentials were issued, one for each release that got one
         // from the vault: the long-lived value was refused from what is
-        // mounted at its path and never read, a reference of one tenant
-        // asked for under another was not configured and never read, and
-        // the silent vault issued nothing for the reads it held.
+        // mounted at its path and never read, a reference asked for under a
+        // tenant that has it not, or in another case, was not configured
+        // and never read, and the silent vault issued nothing for the reads
+        // it held.
         assert_eq!(backend.vault.issued().len(), 4);
         let passthrough = format!("/v1/{PASSTHROUGH}");
         assert!(

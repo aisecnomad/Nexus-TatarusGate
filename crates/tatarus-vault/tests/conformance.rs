@@ -18,20 +18,29 @@ use tatarus_vault::{
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const LIFE_GIVEN: Duration = Duration::from_secs(120);
 const TENANT_A: &str = "tenant-a";
-/// The second tenant, and the path of its secret.
+/// The second tenant, whose secret is at the same path as tenant A's.
 const TENANT_B: &str = "tenant-b";
-const PAYROLL: &str = "payroll/api-key";
-/// The value the vault holds for the short-lived secret.
+/// The path of the short-lived secret, for each tenant.
+const BILLING: &str = "billing/api-key";
+/// The value the vault holds for the short-lived secret of tenant A, and
+/// for tenant B's at the same path.
 const VALUE: &str = "conformance-secret-0001";
+const VALUE_B: &str = "conformance-secret-0003";
 /// How many releases a run asks the broker for, and how many of them call
 /// the vault: the agent's is refused before.
-const RELEASES: usize = 16;
-const CALLS: usize = 15;
+const RELEASES: usize = 17;
+const CALLS: usize = 16;
 
 type Answer = Result<RawVaultReply, VaultError>;
+/// What an adapter does to the vault's answer.
+type Alter = fn(Answer) -> Answer;
 
 fn reference(path: &str) -> VaultSecretRef {
     VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, TENANT_A, path).unwrap()
+}
+
+fn of(tenant: &str, path: &str) -> VaultSecretRef {
+    VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, tenant, path).unwrap()
 }
 
 fn stored(value: &str, life: Duration) -> StoredVaultSecret {
@@ -50,7 +59,9 @@ fn stored(value: &str, life: Duration) -> StoredVaultSecret {
 struct Altered {
     vault: InMemoryExternalVault,
     ask: fn(&VaultSecretRef) -> VaultSecretRef,
-    alter: fn(Answer) -> Answer,
+    alter: Alter,
+    /// What the adapter does to the answer of one call, counted from one.
+    on_call: Option<(usize, Alter)>,
     /// The secret whose access the vault took away, and what the adapter
     /// answers for it.
     withdrawn: Option<(VaultSecretRef, VaultError)>,
@@ -78,7 +89,11 @@ impl ExternalVaultPort for Altered {
         {
             return (self.alter)(Err(answer.clone()));
         }
-        (self.alter)(self.vault.fetch_short_lived_credential(&asked, deadline))
+        let answer = (self.alter)(self.vault.fetch_short_lived_credential(&asked, deadline));
+        match self.on_call {
+            Some((call, alter)) if call == self.calls => alter(answer),
+            Some(_) | None => answer,
+        }
     }
 }
 
@@ -98,6 +113,7 @@ impl Backend {
                 vault: InMemoryExternalVault::new(),
                 ask: Clone::clone,
                 alter: |answer| answer,
+                on_call: None,
                 withdrawn: None,
                 silent: None,
                 calls: 0,
@@ -108,7 +124,7 @@ impl Backend {
         }
     }
 
-    fn altered(alter: fn(Answer) -> Answer) -> Self {
+    fn altered(alter: Alter) -> Self {
         let mut backend = Self::faithful();
         backend.port.alter = alter;
         backend
@@ -133,7 +149,7 @@ impl ConformanceBackend for Backend {
     }
 
     fn short_lived(&mut self) -> Planted {
-        let reference = reference("billing/api-key");
+        let reference = reference(BILLING);
         self.port
             .vault
             .insert(reference.clone(), stored(VALUE, LIFE_GIVEN));
@@ -145,17 +161,20 @@ impl ConformanceBackend for Backend {
         }
     }
 
-    fn issued(&mut self, header_value: &str) -> Option<bool> {
-        Some(header_value == format!("Bearer {VALUE}"))
+    fn issued(&mut self, planted: &Planted, header_value: &str) -> Option<bool> {
+        let value = if planted.reference.tenant_id() == TENANT_B {
+            VALUE_B
+        } else {
+            VALUE
+        };
+        Some(header_value == format!("Bearer {value}"))
     }
 
     fn second_tenant(&mut self) -> Planted {
-        let reference =
-            VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, TENANT_B, PAYROLL).unwrap();
-        self.port.vault.insert(
-            reference.clone(),
-            stored("conformance-secret-0003", LIFE_GIVEN),
-        );
+        let reference = of(TENANT_B, BILLING);
+        self.port
+            .vault
+            .insert(reference.clone(), stored(VALUE_B, LIFE_GIVEN));
         Planted {
             reference,
             header_name: "authorization".to_owned(),
@@ -238,33 +257,70 @@ fn a_vault_that_answers_in_150_ms_conforms() {
 fn an_adapter_that_ignores_the_tenant_fails() {
     // It finds a secret by its path alone, so another tenant's call gets
     // tenant A's credential.
-    let backend = Backend::asking(|asked| {
-        VaultSecretRef::new(asked.vault_kind(), TENANT_A, asked.secret_path()).unwrap()
-    });
+    let backend = Backend::asking(|asked| of(TENANT_A, asked.secret_path()));
     assert_eq!(failed_check(backend), TENANT);
 }
 
 #[test]
 fn an_adapter_that_finds_a_known_tenants_secret_by_its_path_fails() {
     // It refuses a tenant it holds nothing for, and once it knows the tenant
-    // finds the secret by its path: tenant B's call for tenant A's path gets
-    // tenant A's credential.
+    // finds the first secret at the path: tenant B's call for the path both
+    // tenants have gets tenant A's credential.
     let backend = Backend::asking(|asked| {
         if ![TENANT_A, TENANT_B].contains(&asked.tenant_id()) {
             return asked.clone();
         }
-        let owner = if asked.secret_path() == PAYROLL {
-            TENANT_B
-        } else {
-            TENANT_A
-        };
-        VaultSecretRef::new(asked.vault_kind(), owner, asked.secret_path()).unwrap()
+        of(TENANT_A, asked.secret_path())
     });
-    // Tenant B's own secret is released; tenant A's path under tenant B is
-    // released too, where a secret the vault does not have was expected.
+    // Tenant B's own release carries tenant A's value.
+    let failure = conformance::run(&mut { backend }).unwrap_err();
+    assert_eq!(failure.check, TENANT);
+    assert!(failure.found.contains("value"), "{failure}");
+}
+
+#[test]
+fn an_adapter_that_normalises_the_case_of_the_tenant_fails() {
+    // It lower-cases the tenant's ID before it looks the secret up, so
+    // `TENANT-A` gets tenant A's credential.
+    let backend =
+        Backend::asking(|asked| of(&asked.tenant_id().to_ascii_lowercase(), asked.secret_path()));
     let failure = conformance::run(&mut { backend }).unwrap_err();
     assert_eq!(failure.check, TENANT);
     assert!(failure.found.starts_with("Released"), "{failure}");
+}
+
+#[test]
+fn an_adapter_that_swaps_two_tenants_fails() {
+    // It maps each tenant to the other, so each gets the other's value at
+    // the path they share: caught at the first release, with both planted.
+    let mut backend = Backend::asking(|asked| {
+        let owner = match asked.tenant_id() {
+            TENANT_A => TENANT_B,
+            TENANT_B => TENANT_A,
+            other => other,
+        };
+        of(owner, asked.secret_path())
+    });
+    backend.second_tenant();
+    let failure = conformance::run(&mut backend).unwrap_err();
+    assert_eq!(failure.check, RELEASED);
+    assert!(failure.found.contains("value"), "{failure}");
+}
+
+#[test]
+fn an_adapter_that_releases_another_value_on_a_model_route_fails() {
+    // The second call is the model route's: a cache of the adapter's own,
+    // or another secret, in place of what the vault issues.
+    let mut backend = Backend::faithful();
+    backend.port.on_call = Some((2, |answer| {
+        answer.map(|mut reply| {
+            reply.secret = "conformance-secret-9999".to_owned();
+            reply
+        })
+    }));
+    let failure = conformance::run(&mut backend).unwrap_err();
+    assert_eq!(failure.check, RELEASED);
+    assert!(failure.found.contains("value"), "{failure}");
 }
 
 #[test]
