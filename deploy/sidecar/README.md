@@ -148,7 +148,7 @@ and each has a lifetime and an idle limit.
 
 **Open streams.** The proxy repeats the original Engine request every minute
 for both tunnels and plain HTTP streams (`limits.reauthorize_interval_ms`,
-default 60000, minimum 1000). Each interval starts when the proxy asks.
+default and maximum 60000, minimum 1000). Each interval starts when the proxy asks.
 The initial decision, DNS lookup and connection setup all consume time from
 the first interval. If a check is due when setup finishes, the proxy waits
 for it before sending a tunnel's `200` or forwarding any request bytes.

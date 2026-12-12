@@ -4715,6 +4715,8 @@ evidence:
   - tatarus-sidecar::cli::serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_the_cut
   - tatarus-sidecar::lib::spec::tests::the_reauthorization_interval_defaults_to_sixty_seconds
   - tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_below_the_bound_is_refused
+  - tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_above_the_bound_is_refused
+  - tatarus-sidecar::cli::a_reauthorization_interval_above_a_minute_is_refused_by_every_command
   shows: 'The sidecar puts a stream that stays open to the Engine again. Each interval is counted from the
     start of the previous question, so a slow answer does not stretch the cadence, and the question is the
     one it first asked. A check that falls due while the connection is still being set up is answered
@@ -4723,7 +4725,8 @@ evidence:
     response is still streaming. An error, or an answer that does not come in time (an allow that arrives
     after the authority''s deadline too), cuts the stream as well and is recorded as an outage. A tunnel
     whose every later answer is an allow stays up, and its record counts the questions. The interval
-    is 60 seconds unless the configuration names another, and the configuration refuses less than a second.
+    is 60 seconds unless the configuration names a shorter one. The configuration refuses less than a second
+    and more than a minute, so a typing slip cannot leave the stream of a killed workload open for an hour.
     With the running binary and a stand-in Engine on a Unix socket, a deny cuts a tunnel that was open
     and the log line says so.
 

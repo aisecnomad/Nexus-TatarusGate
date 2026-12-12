@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 8 full and 403 partial, over 853 named tests.
+Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 8 full and 403 partial, over 855 named tests.
 
 ## By section
 
@@ -3683,7 +3683,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** The sidecar puts a stream that stays open to the Engine again. Each interval is counted from the start of the previous question, so a slow answer does not stretch the cadence, and the question is the one it first asked. A check that falls due while the connection is still being set up is answered before the tunnel's 200 or any forwarded byte: a refusal gives 403 and nothing reaches the destination. A refusal cuts both sockets at once and relays nothing more, for a tunnel and for a plain request whose response is still streaming. An error, or an answer that does not come in time (an allow that arrives after the authority's deadline too), cuts the stream as well and is recorded as an outage. A tunnel whose every later answer is an allow stays up, and its record counts the questions. The interval is 60 seconds unless the configuration names another, and the configuration refuses less than a second. With the running binary and a stand-in Engine on a Unix socket, a deny cuts a tunnel that was open and the log line says so.
+**Shows.** The sidecar puts a stream that stays open to the Engine again. Each interval is counted from the start of the previous question, so a slow answer does not stretch the cadence, and the question is the one it first asked. A check that falls due while the connection is still being set up is answered before the tunnel's 200 or any forwarded byte: a refusal gives 403 and nothing reaches the destination. A refusal cuts both sockets at once and relays nothing more, for a tunnel and for a plain request whose response is still streaming. An error, or an answer that does not come in time (an allow that arrives after the authority's deadline too), cuts the stream as well and is recorded as an outage. A tunnel whose every later answer is an allow stays up, and its record counts the questions. The interval is 60 seconds unless the configuration names a shorter one. The configuration refuses less than a second and more than a minute, so a typing slip cannot leave the stream of a killed workload open for an hour. With the running binary and a stand-in Engine on a Unix socket, a deny cuts a tunnel that was open and the log line says so.
 
 **Does not show.** The tests shorten the interval. A stream held for five minutes with about five decisions 60 seconds apart, as the verification text describes, was not run, and the record the proxy writes is not the node's revocation log. The Engine that answers is a stand-in: the real `tatarus-engined` was not in the loop with a stream that was open. Only the sidecar's egress streams are put to the Engine again. Streams through a gateway's inbound path are not, and a policy change does not start an earlier question (`REV-117`). The agent's own sockets are not the proxy's to cut: the kernel ruleset does that.
 
@@ -3701,6 +3701,8 @@ Tests:
 - `tatarus-sidecar::cli::serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_the_cut`
 - `tatarus-sidecar::lib::spec::tests::the_reauthorization_interval_defaults_to_sixty_seconds`
 - `tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_below_the_bound_is_refused`
+- `tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_above_the_bound_is_refused`
+- `tatarus-sidecar::cli::a_reauthorization_interval_above_a_minute_is_refused_by_every_command`
 
 ### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
 

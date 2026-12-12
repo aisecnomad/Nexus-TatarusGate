@@ -219,7 +219,8 @@ decision.
 
 The sidecar repeats the original question for each open stream. It measures
 `limits.reauthorize_interval_ms` from the start of each check (default 60
-seconds, minimum one second). If the first interval elapses during setup,
+seconds, which is also the maximum, and minimum one second). If the first
+interval elapses during setup,
 the sidecar waits for a fresh decision before relaying any bytes. Once the
 Engine loads a kill, the next check denies the stream. A missing or late
 answer also cuts the stream.

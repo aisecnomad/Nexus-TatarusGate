@@ -113,8 +113,10 @@ pub struct ProxyLimits {
     /// before relay. Each check has its own [`authority_timeout`](Self::authority_timeout).
     /// A refusal, an error or a late answer cuts the stream. The configuration
     /// refuses less than [`MIN_REAUTHORIZE_INTERVAL_MS`](crate::MIN_REAUTHORIZE_INTERVAL_MS)
-    /// milliseconds. A shorter value built directly is used as given, down to
-    /// one millisecond, which is for tests.
+    /// milliseconds and more than
+    /// [`MAX_REAUTHORIZE_INTERVAL_MS`](crate::MAX_REAUTHORIZE_INTERVAL_MS). A
+    /// value built directly is used as given, down to one millisecond, which
+    /// is for tests.
     pub reauthorize_interval: Duration,
     /// How long resolving and connecting to the destination may take, all
     /// addresses together.
