@@ -1,6 +1,9 @@
 # Run a deep-path admission queue
 
-Use one serialized `tatarus_inspection::admission::AuditQueue` per shard.
+Use one `tatarus_state_store::live_taint::audit::LiveAudits` per shard with
+the [live taint authority](live-taint.md). The adapter owns the bounded
+`tatarus_inspection::admission::AuditQueue`. Keep raw ticket operations
+inside the trusted service. Do not expose them on a retry endpoint.
 Provision independent workers for high-impact, tainted and other traffic.
 Set a measured service-time estimate per pool, including transport time.
 Configure explicit tenant reservations, weights and limits in each pool.
@@ -27,6 +30,16 @@ Bound worker runtime independently of the ticket lifetime.
    recheck the live token, revocation, policy and taint at gates 2 and 5.
    Supply the authenticated tenant and tree. Dispatch only the stored
    bytes, once. A promoted approval must follow the signed approval flow.
+
+The adapter joins the request floor with live state for routing. It
+commits shedding, timeout and denial taint before returning those outcomes.
+Track a failed commit as an incident, block the tree and reconcile the
+missing update before resuming. An aligned worker result only makes a
+ticket eligible for a single retry. Supply a synchronous, side-effect-free
+authorization function to `redeem`. It sees the original digest, current
+labels and the combined flags. An unknown or assumed request floor voids
+the retry. Unavailable state releases no bytes. Only one concurrent caller
+can claim the retry. Still apply normal commit-time authorization on mint.
 
 This is an in-process queue. Losing the shard loses pending work. Keep
 retries on the same shard, reject unknown tickets and never reconstruct

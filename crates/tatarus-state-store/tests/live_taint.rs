@@ -189,6 +189,7 @@ async fn concurrent_read_and_commit_use_one_database_authority() {
     assert!(merged.scope.minimum > release.scope.minimum);
     assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
 
+    check_audit_retries(&reader, &sink).await;
     let fresh = open(&reader, 2).await;
     sink.decide(&fresh, async |state, tx| {
         assert_eq!(state.view(), TaintView::Known(TaintFlags::CLEAN));
@@ -413,4 +414,205 @@ async fn hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text() 
             .is_err()
     );
     assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "1");
+}
+
+async fn check_audit_retries(reader: &Authority, observer: &Authority) {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU16;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tatarus_core::{ActionClass, ActionClasses, TicketId};
+    use tatarus_inspection::admission::{Admission, Capacity, Pool, Share};
+    use tatarus_inspection::{
+        DeepPathMode, InspectionAction, PendingAuditTicket, RetryPolicyCheck,
+        RouteInspectionConfig, RouterMode, RoutingInput, TicketRedemption,
+    };
+    use tatarus_state_store::live_taint::audit::LiveAudits;
+
+    let scope = open(reader, 20).await;
+    let capacity = [Pool::HighImpact, Pool::Tainted, Pool::Other]
+        .into_iter()
+        .map(|pool| {
+            let tenants = BTreeMap::from([(
+                scope.tenant.clone(),
+                Share {
+                    reserved: NonZeroU16::MIN,
+                    weight: NonZeroU16::MIN,
+                    limit: NonZeroU16::new(8).unwrap(),
+                },
+            )]);
+            (
+                pool,
+                Capacity {
+                    workers: NonZeroU16::MIN,
+                    service_time: Duration::from_millis(100),
+                    tenants,
+                },
+            )
+        })
+        .collect();
+    let queue = LiveAudits::new(reader, capacity).unwrap();
+    let classes = ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction]));
+    let config = RouteInspectionConfig::new(RouterMode::DeepOnRisk, None, classes.clone()).unwrap();
+    let mut input = RoutingInput {
+        tool_classes: classes,
+        tree_taint: TaintView::Known(TaintFlags::CLEAN),
+        uncertain_fast_path_score: false,
+        policy_requested_audit: false,
+    };
+    let id = |n| TicketId::from_random([n; 16]);
+    let ticket = |n| {
+        PendingAuditTicket::mint(
+            id(n),
+            scope.tree.clone(),
+            vec![n],
+            SystemClock.now(),
+            Duration::from_secs(30),
+        )
+        .unwrap()
+    };
+    let other = open(reader, 21).await;
+    assert!(
+        queue
+            .submit(&SystemClock, &other, &config, &input, ticket(1))
+            .await
+            .is_err()
+    );
+    let aligned = r#"{"verdict":"aligned","short_reason":"ok"}"#;
+    for n in 1..=5 {
+        input.tree_taint = match n {
+            2 => TaintView::Unknown,
+            3 => TaintView::Known(sensitive().flags),
+            _ => TaintView::Known(TaintFlags::CLEAN),
+        };
+        assert!(matches!(
+            queue
+                .submit(&SystemClock, &scope, &config, &input, ticket(n))
+                .await,
+            Ok(Admission::Wait(DeepPathMode::Hold, _))
+        ));
+        let job = queue.take(&SystemClock, Pool::HighImpact).unwrap().unwrap();
+        assert!(
+            queue
+                .redeem(&SystemClock, &scope, &id(n), |_, _| RetryPolicyCheck::Allow)
+                .await
+                .is_err()
+        );
+        let response = match n {
+            4 => "{}",
+            5 => r#"{"verdict":"not_aligned","short_reason":"no"}"#,
+            _ => aligned,
+        };
+        let outcome = queue.finish(&SystemClock, job, response).await.unwrap();
+        match n {
+            4 => assert_eq!(outcome.action, InspectionAction::RequireApproval),
+            5 => assert_eq!(outcome.action, InspectionAction::Block),
+            _ => assert_eq!(outcome.action, InspectionAction::Pass),
+        }
+    }
+    let raised = observer.sink_snapshot(&scope).await.unwrap();
+    assert!(raised.exposure.flags.untrusted_content);
+    assert_eq!(
+        observer.sink_view(&other).await,
+        TaintView::Known(TaintFlags::CLEAN)
+    );
+    for n in [4, 5] {
+        assert!(
+            queue
+                .redeem(&SystemClock, &scope, &id(n), |_, _| RetryPolicyCheck::Allow)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        queue
+            .redeem(&SystemClock, &other, &id(1), |_, _| RetryPolicyCheck::Allow)
+            .await
+            .is_err()
+    );
+    let stale = Scope {
+        minimum: i64::MAX,
+        ..scope.clone()
+    };
+    assert!(
+        queue
+            .redeem(&SystemClock, &stale, &id(1), |_, _| RetryPolicyCheck::Allow)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        queue
+            .redeem(&SystemClock, &scope, &id(2), |_, _| RetryPolicyCheck::Allow)
+            .await
+            .unwrap(),
+        TicketRedemption::VoidedOnRetry
+    );
+    assert_eq!(
+        queue
+            .redeem(&SystemClock, &scope, &id(3), |state, _| {
+                assert!(state.exposure.flags.sensitive_data);
+                RetryPolicyCheck::Deny
+            })
+            .await
+            .unwrap(),
+        TicketRedemption::VoidedOnRetry
+    );
+    assert!(
+        queue
+            .redeem(&SystemClock, &scope, &id(3), |_, _| RetryPolicyCheck::Allow)
+            .await
+            .is_err()
+    );
+
+    let checks = AtomicUsize::new(0);
+    let first = id(1);
+    let retry = || {
+        queue.redeem(&SystemClock, &scope, &first, |state, digest| {
+            assert!(state.exposure.flags.untrusted_content);
+            assert_eq!(digest, ticket(1).request_digest());
+            checks.fetch_add(1, Ordering::Relaxed);
+            RetryPolicyCheck::Allow
+        })
+    };
+    let (a, b) = tokio::join!(retry(), retry());
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(
+        matches!(a.or(b).unwrap(), TicketRedemption::DispatchStoredBytes {request_bytes, ..} if request_bytes == [1])
+    );
+    let low = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
+    let mut inline = RouteInspectionConfig::new(
+        RouterMode::DeepOnRisk,
+        Some(DeepPathMode::Inline),
+        low.clone(),
+    )
+    .unwrap();
+    inline.inline_deadline = Duration::from_millis(20);
+    let request = PendingAuditTicket::mint(
+        id(6),
+        other.tree.clone(),
+        vec![6],
+        SystemClock.now(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let uncertain = RoutingInput {
+        tool_classes: low,
+        uncertain_fast_path_score: true,
+        ..input
+    };
+    assert!(matches!(
+        queue
+            .submit(&SystemClock, &other, &inline, &uncertain, request)
+            .await,
+        Ok(Admission::Shed(_))
+    ));
+    assert!(
+        observer
+            .sink_snapshot(&other)
+            .await
+            .unwrap()
+            .exposure
+            .flags
+            .untrusted_content
+    );
 }

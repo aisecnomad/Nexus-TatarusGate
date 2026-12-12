@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::{Client, Config, GenericClient, NoTls, Transaction, config::SslMode};
 
+pub mod audit;
 pub mod hosted;
 
 /// Apply once with an isolated migration role.
