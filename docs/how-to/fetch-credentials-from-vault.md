@@ -271,7 +271,18 @@ TATARUS_VAULT_POSTGRES_URL='postgresql://postgres:<password>@127.0.0.1:5432/post
 `TATARUS_VAULT_POSTGRES_URL` and `psql` are needed by the two tests of a
 database credential, which check that the released password logs in to
 PostgreSQL, that it stops working when Vault ends the lease, and that it
-ends with the token that read it. The others need only Vault.
+ends with the token that read it, and by the broker conformance suite. The
+others need only Vault. The URL is handed to Vault on standard input, and to
+`psql` in its environment, so that it is on no command line.
+
+`live_the_broker_conformance_suite_passes` runs the suite every adapter of
+the broker runs (`tatarus_vault::conformance`, `IDN-113`) against the real
+server: a database credential as the short-lived secret, the value of a key
+value mount with `leased_passthrough` as the long-lived one, a database path
+with no role as the missing one, and `operator seal` to stop it. The same
+suite runs in CI against the in-memory vault and against this adapter with a
+scripted Vault, in the shapes of Vault and of OpenBao
+(`tests/conformance.rs`).
 
 For OpenBao, set `TATARUS_VAULT_BIN` to the `bao` binary. Its command line
 reads `VAULT_ADDR` and `VAULT_TOKEN` when `BAO_ADDR` and `BAO_TOKEN` are not

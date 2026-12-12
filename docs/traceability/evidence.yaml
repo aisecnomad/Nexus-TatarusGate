@@ -1782,6 +1782,60 @@ evidence:
     and header values an HTTP server would pass, and no request crosses a network.
 
     '
+- requirement: IDN-113
+  covers: partial
+  tests:
+  - tatarus-vault::conformance::the_in_memory_vault_conforms
+  - tatarus-vault::conformance::a_vault_that_answers_just_inside_the_deadline_conforms
+  - tatarus-vault::conformance::an_adapter_that_reports_a_stopped_vault_as_a_missing_secret_fails
+  - tatarus-vault::conformance::an_adapter_that_lengthens_a_life_fails
+  - tatarus-vault::conformance::an_adapter_that_shortens_a_long_lived_value_to_pass_it_fails
+  - tatarus-vault::conformance::an_adapter_that_reports_a_missing_secret_as_an_outage_fails
+  - tatarus-vault::conformance::an_adapter_that_changes_the_header_fails
+  - tatarus-vault::conformance::an_adapter_that_keeps_the_caller_waiting_past_the_deadline_fails
+  - tatarus-vault::conformance::an_adapter_that_keeps_serving_a_stopped_vaults_secret_fails
+  - tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_vault
+  - tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_openbao
+  shows: '`tatarus_vault::conformance` is one suite for every adapter of `ExternalVaultPort`: one `VaultBroker`
+    configuration, one set of requests and one set of expected outcomes. Only a backend that plants three
+    secrets and stops the vault changes from one vault to the next. It checks that a request by an agent
+    workload is refused before the vault is asked; that a short-lived credential reaches the egress gateway
+    on a tool route in the header the vault names, after one call to the vault, and lives no longer than
+    the vault gives it; that a missing secret is `SecretNotFound`, a long-lived value `NonCompliantCredential`
+    and a stopped vault `Unavailable` or `Timeout`, each a 503 on a tool route; that a model route continues
+    on its lease while the vault is stopped; and that each release answers within 250 ms plus 100 ms.
+    The in-memory vault and the HashiCorp Vault adapter pass it with no change to the suite or the broker.
+    Seven altered adapters that each break one rule are each stopped by the check for that rule.
+
+    '
+  not_shown: 'That the egress enforcement point and the Token Service reach every vault through the broker:
+    nothing outside tatarus-vault calls the broker yet (VH1), so the swap is shown at the port. Adapters
+    for AWS AgentCore Identity, the Entra token vault and the Auth0 token vault (IDN-115 to IDN-117) do
+    not exist. The native vault is not an `ExternalVaultPort` and is not run through the suite. The suite
+    cannot see whether a vault really ends a credential when it says so: each adapter shows that in its
+    own tests.
+
+    '
+- requirement: IDN-114
+  covers: partial
+  tests:
+  - tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_vault
+  - tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_openbao
+  - tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine
+  shows: '`tatarus-vault-hashicorp` is an adapter of the broker interface for HashiCorp Vault and OpenBao.
+    It passes the broker conformance suite against a scripted server that answers as Vault 1.18.5 does
+    and against one that answers as OpenBao 2.7.3 does, without `mount_type`. In both, the value of a
+    key value mount with `leased_passthrough`, configured as a secret of the database engine, is refused
+    from what is mounted at its path and never read, and a sealed server is an outage during which a
+    model route continues on its lease.
+
+    '
+  not_shown: 'A HashiCorp Vault or OpenBao instance in CI. By hand only (VH12): `live_the_broker_conformance_suite_passes`
+    passed three times against Vault 1.18.5 and twice against OpenBao 2.7.3, on development servers with in-memory storage and PostgreSQL 16.15 on one
+    container. OpenBao was built from its Go module source at v2.7.3 and is not the release binary of
+    the project. Servers with HA storage, namespaces or performance replicas.
+
+    '
 - requirement: IDN-128
   covers: partial
   tests:
@@ -6204,7 +6258,7 @@ evidence:
 
     '
   not_shown: 'The broker on a deployed egress path: no crate outside tatarus-vault calls it, so no tool
-    call through a gateway gets a credential from Vault (VH1). A real Vault or OpenBao in CI: the nine
+    call through a gateway gets a credential from Vault (VH1). A real Vault or OpenBao in CI: the ten
     tests in tests/live_vault.rs are ignored without TATARUS_VAULT_BIN and were run by hand against Vault
     1.18.5 and OpenBao 2.7.3 with PostgreSQL 16.15 (VH12). Adapters for AWS Secrets Manager, GCP Secret
     Manager and Azure Key Vault. Credentials that Vault issues without a lease (VH4). Access taken away

@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use common::{World, billing, gateway, reference, spec, spiffe, vault_id};
 use tatarus_core::{BackendName, Clock, ManualClock, SpiffeId, Subject, SystemClock, UnixMillis};
 use tatarus_net::{Address, Destination, ExpectedServer};
+use tatarus_vault::conformance::{self, ConformanceBackend, Planted};
 use tatarus_vault::{
     CallerRole, CredentialError, CredentialReleaseRequest, DelegationTokenProof, ExternalVaultPort,
     ReleaseOutcome, ReleaseProof, RouteKind, VAULT_DEADLINE, VaultBroker, VaultError,
@@ -431,7 +432,7 @@ fn live_a_passthrough_lease_is_what_it_looks_like() {
     vault.cli(&["lease", "revoke", "-sync", &lease_id]);
     let again = vault.cli(&["read", "-format=json", "lkv/finance/api"]);
     let again: serde_json::Value = serde_json::from_str(&again).unwrap();
-    assert_eq!(again["data"]["password"], "A1a-stored-value");
+    assert!(again["data"]["password"] == "A1a-stored-value");
     // What Vault says is mounted there, to a token of the gateway's policy.
     let token = vault.cli(&[
         "token",
@@ -785,4 +786,78 @@ fn live_a_database_credential_ends_with_the_token_that_read_it() {
         started.elapsed()
     );
     assert!(!logs_in(&host, &port, &made[0], &reply.secret));
+}
+
+/// A real server for the broker conformance suite (`IDN-114`): the database
+/// role for the short-lived secret, the value of the passthrough mount for
+/// the long-lived one, a path of the database engine with no role for the
+/// missing one, and a seal to stop it.
+struct Live {
+    adapter: HashiCorpVault,
+    vault: LiveVault,
+}
+
+impl ConformanceBackend for Live {
+    type Port = HashiCorpVault;
+
+    fn port(&mut self) -> &mut HashiCorpVault {
+        &mut self.adapter
+    }
+
+    fn now(&self) -> UnixMillis {
+        T0
+    }
+
+    fn short_lived(&mut self) -> Planted {
+        Planted {
+            reference: reference(),
+            header_name: "x-api-key".to_owned(),
+            life: Duration::from_secs(240),
+        }
+    }
+
+    fn long_lived(&mut self) -> tatarus_vault::VaultSecretRef {
+        named("finance/passthrough")
+    }
+
+    fn missing(&mut self) -> tatarus_vault::VaultSecretRef {
+        named("finance/missing")
+    }
+
+    fn stop(&mut self) {
+        // The credentials the suite was given end first, so that no role
+        // outlives the test. The broker's lease is its own copy.
+        self.vault.cli(&[
+            "lease",
+            "revoke",
+            "-sync",
+            "-prefix",
+            "database/creds/billing",
+        ]);
+        self.vault.cli(&["operator", "seal"]);
+    }
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN, TATARUS_VAULT_POSTGRES_URL and psql"]
+fn live_the_broker_conformance_suite_passes() {
+    let (url, _, _) = postgres();
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    vault.configure_database(&url);
+    let before = vault_roles(&url);
+    let mut secrets = stored();
+    secrets.push(billing());
+    let mut adapter = vault.adapter(&world, &gateway(), secrets, manual());
+    adapter.probe(Duration::from_secs(5)).unwrap();
+    let mut backend = Live { adapter, vault };
+    let report = conformance::run(&mut backend).unwrap();
+    eprintln!(
+        "conformance: {} releases, slowest {:?}",
+        report.releases, report.slowest
+    );
+    assert_eq!(report.releases, 7);
+    // The two credentials it was given are gone from PostgreSQL.
+    assert!(vault_roles(&url).iter().all(|role| before.contains(role)));
 }

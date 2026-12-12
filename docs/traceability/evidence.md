@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-critical): 4 full and 386 partial, over 874 named tests.
+Branch `main`. 392 of 3,889 requirements have an entry (340 of 2,757 security-critical): 4 full and 388 partial, over 885 named tests.
 
 ## By section
 
@@ -20,7 +20,7 @@ Branch `main`. 390 of 3,889 requirements have an entry (339 of 2,757 security-cr
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 11 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
 | Request lifecycle | LIFE | 236 | 0 | 25 |
-| Identity and trust | IDN | 152 | 0 | 23 |
+| Identity and trust | IDN | 152 | 0 | 25 |
 | Delegation | DEL | 124 | 3 | 46 |
 | Authorization and policy | POL | 142 | 0 | 49 |
 | Human approval | APR | 129 | 1 | 20 |
@@ -1242,6 +1242,40 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-edge-auth::suite::register::idn_101_the_token_must_name_this_resource`
 - `tatarus-edge-auth::suite::access::the_audience_is_this_resource_alone`
+
+### IDN-113: The egress contract is separate from storage: one broker interface in front of every vault
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `tatarus_vault::conformance` is one suite for every adapter of `ExternalVaultPort`: one `VaultBroker` configuration, one set of requests and one set of expected outcomes. Only a backend that plants three secrets and stops the vault changes from one vault to the next. It checks that a request by an agent workload is refused before the vault is asked; that a short-lived credential reaches the egress gateway on a tool route in the header the vault names, after one call to the vault, and lives no longer than the vault gives it; that a missing secret is `SecretNotFound`, a long-lived value `NonCompliantCredential` and a stopped vault `Unavailable` or `Timeout`, each a 503 on a tool route; that a model route continues on its lease while the vault is stopped; and that each release answers within 250 ms plus 100 ms. The in-memory vault and the HashiCorp Vault adapter pass it with no change to the suite or the broker. Seven altered adapters that each break one rule are each stopped by the check for that rule.
+
+**Does not show.** That the egress enforcement point and the Token Service reach every vault through the broker: nothing outside tatarus-vault calls the broker yet (VH1), so the swap is shown at the port. Adapters for AWS AgentCore Identity, the Entra token vault and the Auth0 token vault (IDN-115 to IDN-117) do not exist. The native vault is not an `ExternalVaultPort` and is not run through the suite. The suite cannot see whether a vault really ends a credential when it says so: each adapter shows that in its own tests.
+
+Tests:
+- `tatarus-vault::conformance::the_in_memory_vault_conforms`
+- `tatarus-vault::conformance::a_vault_that_answers_just_inside_the_deadline_conforms`
+- `tatarus-vault::conformance::an_adapter_that_reports_a_stopped_vault_as_a_missing_secret_fails`
+- `tatarus-vault::conformance::an_adapter_that_lengthens_a_life_fails`
+- `tatarus-vault::conformance::an_adapter_that_shortens_a_long_lived_value_to_pass_it_fails`
+- `tatarus-vault::conformance::an_adapter_that_reports_a_missing_secret_as_an_outage_fails`
+- `tatarus-vault::conformance::an_adapter_that_changes_the_header_fails`
+- `tatarus-vault::conformance::an_adapter_that_keeps_the_caller_waiting_past_the_deadline_fails`
+- `tatarus-vault::conformance::an_adapter_that_keeps_serving_a_stopped_vaults_secret_fails`
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_vault`
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_openbao`
+
+### IDN-114: External vault adapter: HashiCorp Vault or OpenBao
+
+Partial; security-critical; components at level library.
+
+**Shows.** `tatarus-vault-hashicorp` is an adapter of the broker interface for HashiCorp Vault and OpenBao. It passes the broker conformance suite against a scripted server that answers as Vault 1.18.5 does and against one that answers as OpenBao 2.7.3 does, without `mount_type`. In both, the value of a key value mount with `leased_passthrough`, configured as a secret of the database engine, is refused from what is mounted at its path and never read, and a sealed server is an outage during which a model route continues on its lease.
+
+**Does not show.** A HashiCorp Vault or OpenBao instance in CI. By hand only (VH12): `live_the_broker_conformance_suite_passes` passed three times against Vault 1.18.5 and twice against OpenBao 2.7.3, on development servers with in-memory storage and PostgreSQL 16.15 on one container. OpenBao was built from its Go module source at v2.7.3 and is not the release binary of the project. Servers with HA storage, namespaces or performance replicas.
+
+Tests:
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_vault`
+- `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_openbao`
+- `tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine`
 
 ### IDN-128: Credential injection runs with redirects disabled
 
@@ -5152,7 +5186,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at the egress boundary while refusing direct agent reads and scrubbing echoed credentials. `tatarus-vault-hashicorp` is the port over the HTTP API of HashiCorp Vault and OpenBao: a login through the certificate auth method with the SVID of the workload, so that no Vault credential is configured, then, once for each token, a question about what is mounted at the path, and a GET of the path the configuration names for the reference, over mutual TLS to a server that proved a configured SPIFFE ID. A reference that is not configured, or not a HashiCorp Vault one, is not asked about, and a server with another identity or from another authority is sent nothing. Only a reply with a lease, from a mount of the configured engine, is released, with the lease as its life. A revoked token is replaced by one new login; a 403 keeps the token in hand and starts at most one login every ten seconds for each path; a login Vault refused is a refusal, not an outage. Through `VaultBroker`, the leased credential goes to the egress gateway in the configured header and is scrubbed from text echoed back, and a request by an agent is refused before Vault is asked. The Vault in these tests is a scripted one that answers in the shapes Vault 1.18.5 answers in.
 
-**Does not show.** The broker on a deployed egress path: no crate outside tatarus-vault calls it, so no tool call through a gateway gets a credential from Vault (VH1). A real Vault or OpenBao in CI: the nine tests in tests/live_vault.rs are ignored without TATARUS_VAULT_BIN and were run by hand against Vault 1.18.5 and OpenBao 2.7.3 with PostgreSQL 16.15 (VH12). Adapters for AWS Secrets Manager, GCP Secret Manager and Azure Key Vault. Credentials that Vault issues without a lease (VH4). Access taken away at the role ends only when the token in hand is replaced or revoked (VH13).
+**Does not show.** The broker on a deployed egress path: no crate outside tatarus-vault calls it, so no tool call through a gateway gets a credential from Vault (VH1). A real Vault or OpenBao in CI: the ten tests in tests/live_vault.rs are ignored without TATARUS_VAULT_BIN and were run by hand against Vault 1.18.5 and OpenBao 2.7.3 with PostgreSQL 16.15 (VH12). Adapters for AWS Secrets Manager, GCP Secret Manager and Azure Key Vault. Credentials that Vault issues without a lease (VH4). Access taken away at the role ends only when the token in hand is replaced or revoked (VH13).
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
