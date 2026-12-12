@@ -272,20 +272,20 @@ fn a_signed_file_that_is_not_in_canonical_form_is_refused_as_a_file() {
     SignedAccess::verify(&envelope, &authority.roots, NOW).unwrap();
     SignedAccess::load(&canonical, &authority.roots, NOW).unwrap();
 
-    let swapped = reordered(&envelope);
-    assert_ne!(swapped, canonical);
-    assert!(matches!(
-        SignedAccess::load(&swapped, &authority.roots, NOW),
-        Err(AccessDocumentError::Envelope)
-    ));
-
-    // A newline at the end, as an editor leaves one.
-    let mut with_newline = canonical;
+    let mut with_newline = canonical.clone();
     with_newline.push(b'\n');
-    assert!(matches!(
-        SignedAccess::load(&with_newline, &authority.roots, NOW),
-        Err(AccessDocumentError::Envelope)
-    ));
+    for file in [reordered(&envelope), with_newline] {
+        // Prove the alternate spelling still parses as the same signed
+        // envelope. A malformed fixture would also yield an Envelope error.
+        assert_ne!(file, canonical);
+        let parsed: Envelope =
+            tatarus_canon::parse_as(&file, &tatarus_canon::Limits::DEFAULT).unwrap();
+        assert!(parsed == envelope);
+        assert!(matches!(
+            SignedAccess::load(&file, &authority.roots, NOW),
+            Err(AccessDocumentError::Envelope)
+        ));
+    }
 }
 
 #[test]
