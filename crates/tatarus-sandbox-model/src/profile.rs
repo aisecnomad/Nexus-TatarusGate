@@ -84,6 +84,9 @@ pub struct SandboxProfile {
 /// Why a profile was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProfileError {
+    /// Signature and build provenance checks are mandatory for every sandbox.
+    #[error("sandbox image verification cannot be disabled")]
+    UnverifiedImage,
     /// A deadline of zero would prevent any work.
     #[error("deadline_ms must be >= 1, got {0}")]
     ZeroDeadline(u64),
@@ -104,6 +107,9 @@ impl SandboxProfile {
     /// # Errors
     /// Returns the first violated constraint.
     pub fn validate(&self) -> Result<(), ProfileError> {
+        if !self.require_sigstore_signature || !self.require_build_provenance {
+            return Err(ProfileError::UnverifiedImage);
+        }
         if self.deadline_ms < 1 {
             return Err(ProfileError::ZeroDeadline(self.deadline_ms));
         }

@@ -1,24 +1,13 @@
 //! Sandbox credential shim for Nexus TatarusGate.
 //!
-//! The shim sits inside a Kata or gVisor sandbox pod alongside an MCP
-//! tool server. It converts stdio-based tool servers to Streamable HTTP
-//! and attaches a per-call handle to outbound requests via
-//! `Proxy-Authorization`. The connection pool is flushed between calls
-//! so two users' calls never share an upstream connection.
+//! The pod uses the admission, handle and pool state machines below. Its
+//! operator must supply the stdio or HTTP transport, enforce one open call
+//! per proxy-shim pod and close its sockets between calls. The pod never
+//! receives an upstream credential.
 //!
-//! # Design principles
-//!
-//! 1. **One call at a time.** Under `ProxyShim` propagation mode (the
-//!    default), the shim enforces serial execution: every outbound
-//!    request from the pod belongs to exactly one call.
-//! 2. **No credentials inside the sandbox.** The shim injects
-//!    credentials at the egress boundary. The tool server never sees a
-//!    real secret.
-//! 3. **Connection pool isolation.** The pool is flushed at call
-//!    boundaries so a leaked connection cannot carry a previous call's
-//!    credentials.
-//! 4. **Deadline enforcement.** A call is killed when the deadline
-//!    expires, regardless of what the tool server does.
+//! On Unix, `egress::ApprovedEgress` belongs on the separate enforcement
+//! point. It checks approved HTTPS operations and durably reserves each use
+//! before handing the exact request to the trusted credential adapter.
 
 mod config;
 mod handle;
@@ -29,3 +18,6 @@ pub use config::{DEFAULT_CONFIG_VALUES, ShimConfig, ShimConfigError};
 pub use handle::{CallHandle, HandleState};
 pub use pool::{PoolFlushRecord, PoolState};
 pub use verdict::{ShimDenyReason, ShimVerdict, check_admission};
+
+#[cfg(unix)]
+pub mod egress;
