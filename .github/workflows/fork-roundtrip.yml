@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/fork-roundtrip.yml'
       - 'examples/fork-benchmark/**'
+      - 'examples/envoy-baseline/main.go'
       - 'tools/ci/agentgateway.lock'
       - 'tools/ci/agentgateway/**'
   push:
@@ -12,6 +13,7 @@ on:
     paths:
       - '.github/workflows/fork-roundtrip.yml'
       - 'examples/fork-benchmark/**'
+      - 'examples/envoy-baseline/main.go'
       - 'tools/ci/agentgateway.lock'
       - 'tools/ci/agentgateway/**'
 permissions:
@@ -42,7 +44,11 @@ jobs:
           set -euo pipefail
           test -z "$(gofmt -l examples/fork-benchmark/*.go)"
           go vet examples/fork-benchmark/*.go
-          python3 examples/fork-benchmark/run.py --profile smoke > "$RUNNER_TEMP/proxy-roundtrip.json"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            --max-filesize 134217728 --output "$RUNNER_TEMP/wire-envoy" \
+            https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          python3 examples/fork-benchmark/run.py --profile smoke --wire-envoy "$RUNNER_TEMP/wire-envoy" \
+            > "$RUNNER_TEMP/proxy-roundtrip.json"
       - name: Retain the numerical result and build identities
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
