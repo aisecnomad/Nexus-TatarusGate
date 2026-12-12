@@ -421,14 +421,15 @@ impl Harness {
         admission: AdmissionLimits,
         catalog: MinimalEntryCatalogDoc,
     ) -> Self {
-        Self::start_configured(request_timeout, admission, catalog, false).await
+        Self::start_configured(request_timeout, admission, catalog, false, None).await
     }
 
-    async fn start_configured(
+    pub(crate) async fn start_configured(
         request_timeout: Duration,
         admission: AdmissionLimits,
         catalog: MinimalEntryCatalogDoc,
         proofs: bool,
+        shared: Option<Arc<tatarus_tokend::MemoryReplayStore>>,
     ) -> Self {
         install_log();
         let dir = TempDir::new().unwrap();
@@ -527,7 +528,9 @@ impl Harness {
             key_manager: km.clone(),
             clock: clock.clone(),
             identity,
-            replay: proofs.then(|| Arc::new(tatarus_tokend::MemoryReplayStore::new(clock.clone()))),
+            replay: shared.or_else(|| {
+                proofs.then(|| Arc::new(tatarus_tokend::MemoryReplayStore::new(clock.clone())))
+            }),
             request_timeout,
             admission,
         }));
@@ -848,6 +851,7 @@ impl World {
                 AdmissionLimits::default(),
                 catalog_doc(),
                 true,
+                None,
             )
             .await,
         )

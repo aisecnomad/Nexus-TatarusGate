@@ -677,6 +677,7 @@ impl EntraAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -838,6 +839,7 @@ impl OktaAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -980,6 +982,12 @@ impl KeycloakAdapter {
         let subject = claims.sub.clone();
         let scopes = parse_scope_str(claims.scope.as_deref())?;
 
+        // Both spellings describe the same grant. Neither may hide a conflicting flow.
+        if let (Some(gty), Some(grant_type)) = (&claims.gty, &claims.grant_type)
+            && gty != grant_type
+        {
+            return Err(FederationError::FlowMismatch);
+        }
         let grant = claims.gty.as_deref().or(claims.grant_type.as_deref());
         let expected_sa_username = format!("service-account-{}", claims.azp);
         let has_sa_marker = grant == Some("client_credentials")
@@ -1045,6 +1053,7 @@ impl KeycloakAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -1203,6 +1212,7 @@ impl AwsStsAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }
@@ -1348,6 +1358,7 @@ impl GcpStsAdapter {
             scopes,
             verified_key_id,
             credential_digest: sha256(compact.as_bytes()),
+            replay_key,
         })
     }
 }

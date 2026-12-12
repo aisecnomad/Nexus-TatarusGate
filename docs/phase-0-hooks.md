@@ -57,8 +57,16 @@ the workspace's existing SHA-256 dependency.
 Each draft must apply alone to upstream `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`.
 The exporter checks exact paths and trees for each, then checks the combined
 tree. If an input changes, inspect all three diffs before reviewing new pins.
-A successful export proves patch composition. Run the Rust tests separately
-on trusted builders with the reviewed toolchain before submission.
+The [hook draft workflow](../.github/workflows/hook-drafts.yml) runs on
+changes to its inputs and can be dispatched manually. Each disposable Linux
+job applies one draft to the pinned upstream base, checks the resulting tree
+and requires every named Rust regression to run. A renamed, filtered or
+ignored case fails the job. Inspect the printed tree and test names before
+updating any pin. The jobs have read access only and submit nothing upstream.
+
+For the broader upstream test suite, run the following on trusted builders
+before submission. Preserve the pinned project's Linux Cargo flags, including
+`--cfg tokio_unstable` for runtime diagnostics.
 
 ```sh
 base=b22a72a024a29699b559ea8df2deb32c7bcb4ccf
@@ -69,7 +77,7 @@ for name in 01-outbound 02-messages; do
     git apply --index --whitespace=error-all "$work/drafts/$name.patch"
     git diff --cached --stat
     git write-tree
-    env -u NETWORK -u RUST_LOG -u LOG_FORMAT cargo +1.100.0 test --locked -p agentgateway
+    env -u NETWORK -u RUST_LOG -u LOG_FORMAT RUSTFLAGS="--cfg tokio_unstable -C force-frame-pointers -D warnings" cargo +1.100.0 test --locked -p agentgateway
   )
 done
 ```
