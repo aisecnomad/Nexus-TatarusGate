@@ -34,7 +34,7 @@ Prompt injection guardrails are theatre. They filter the phrase _"ignore previou
 
 The security boundary cannot live inside the model.
 
-Every agent inherits risk from its [supply chain](docs/security-model.md#the-supply-chain-of-agency) — models, datasets, MCP servers, tool registries and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build process as well as the source.
+Every agent inherits risk from its supply chain of models, datasets, MCP servers, tool registries and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build process as well as the source.
 
 Written policies leave a governance gap when agents can act without a runtime check. TatarusGate puts authorization outside the model so a model response alone cannot grant access.
 
@@ -73,7 +73,7 @@ The **eight-gate lifecycle** runs from authentication through token verification
 
 ### The control plane
 
-The [Agent Control Plane](docs/architecture.md#why-a-control-plane-not-more-guardrails) places the authorization decision outside the model. The [component map](docs/traceability/coverage.md) tracks implementation scope.
+The [Agent Control Plane](docs/architecture.md) places the authorization decision outside the model. The [component map](docs/traceability/coverage.md) tracks implementation scope.
 
 | Layer | What it does | Key components |
 |-------|-------------|----------------|
@@ -118,7 +118,7 @@ Every agent-to-agent or agent-to-tool call uses [RFC 8693](https://www.rfc-edito
 
 ## Supply-chain controls
 
-The repository applies these checks to its own dependencies and build pipeline. The [security model](docs/security-model.md#the-supply-chain-of-agency) covers runtime admission.
+The repository applies these checks to its own dependencies and build pipeline. The [security model](docs/security-model.md) covers runtime admission.
 
 | Control | Enforcement |
 |---------|-------------|
@@ -181,9 +181,11 @@ python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl
 | [Security Model](docs/security-model.md) | Threat model, trust boundaries, component compromise analysis |
 | [Getting Started](docs/getting-started.md) | Installation, onboarding, first deployment |
 | [Policy Guide](docs/policy-guide.md) | Writing Cedar policies, action classes, the platform floor |
-| [Deployment](docs/deployment.md) | Topologies, operations, availability, disaster recovery |
-| [Roadmap](docs/roadmap.md) | Phased delivery, release gates, [implementation status](docs/traceability/acceptance.md) |
-| [Traceability](docs/traceability/README.md) | Requirement register, coverage map, test evidence |
+| [Deployment Guide](docs/deployment.md) | Topologies, operations, availability, disaster recovery |
+| [Roadmap](docs/roadmap.md) | Phased delivery plan, release gates, timelines |
+| [Phase 0](docs/phase-0.md) · [Phase 1](docs/phase-1.md) · [Phase 2](docs/phase-2.md) | Ground-truth per-phase implementation status, local drills, and open exit gates |
+| [Traceability & Coverage](docs/traceability/README.md) | 3,889-requirement register, component coverage map, and test-backed evidence |
+| [ADRs](docs/adr/README.md) · [Kernel Status & Known Limits](docs/kernel/status.md) | Architecture decision records, workspace status, measurements, and open limits |
 | [Compliance](docs/compliance.md) | SOC 2, ISO 27001, EU AI Act, NIST AI RMF mappings |
 
 ## Companion projects

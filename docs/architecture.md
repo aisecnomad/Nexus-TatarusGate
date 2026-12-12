@@ -4,16 +4,6 @@
 
 TatarusGate is a security gateway for AI agents. It sits on the request path between agents and everything they reach — models, tools, other agents, memory, and external systems — and enforces deterministic controls that no prompt can override.
 
-## Why a control plane, not more guardrails
-
-A tool result, a retrieved document or a message from another agent can steer a model. In the [inspection design](spec/architecture.md#inspection), a classifier can restrict an action. Only an explicit policy permit can authorize it.
-
-The governance gap between written policy and runtime enforcement is the defining risk. Organizations deploy agentic AI while governance remains static documents and review boards. Agents act at machine speed; governance committees do not.
-
-TatarusGate implements an **Agent Control Plane (ACP)** — a vendor-neutral infrastructure layer that separates the system that *decides* from the system that *acts*. The LLM proposes; the control plane authorizes. This is the same control-plane / data-plane separation that networking (BGP/MPLS) and container orchestration (Kubernetes) use to govern systems at scale.
-
-The ACP is not a product. It is the aggregate of control surfaces — identity, policy, delegation, inspection, approval, audit, revocation — that together maintain the agent owner's authority over agent behaviour at runtime.
-
 ## Design Principles
 
 1. **The model is not a security boundary.** Anything in the context window can steer the model: a web page, a tool result, an email, another agent's message. Controls that hold sit outside the model.

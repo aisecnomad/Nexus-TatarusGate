@@ -159,24 +159,6 @@ The specification's control matrix is not yet published in this repository. [Com
 
 ---
 
-## The Supply Chain of Agency
-
-An agent's behaviour is shaped by three supply chains. Any of them can be compromised independently.
-
-| Layer | Attack surface | Target controls |
-|-------|---------------|-----------------|
-| **Data** — training, fine-tuning, RAG corpora, memory files | A poisoned document can steer an agent. | [Data zones](spec/architecture.md#data-zones) classify inputs by origin. Zone 3 content taints the delegation tree. The memory guard checks provenance, scope and expiry on mediated reads and writes. |
-| **Models** — weights, serialization, metadata | Loading an untrusted model can compromise its host. | The [AgentBOM](spec/architecture.md#what-an-agentbom-configures) identifies models in the approved inventory. A digest identifies the artifact. Its loader still needs to handle untrusted input safely. |
-| **Tools & registries** — MCP servers, A2A agents, plugins, package registries | An update can change a tool after approval. | The gateway pins tool definitions and server instructions and checks for drift. A server can still change its behaviour behind an unchanged definition. |
-
-The [gateway incidents](#real-world-context) illustrate two different risks. A compromised build dependency can expose publishing credentials. A published artifact can also differ from the reviewed source. The [build and release controls](spec/architecture.md#build-and-release-integrity) address both risks.
-
-The same reasoning applies to agents in the development environment. Keep issue triage separate from release authority. Include editor extensions and transport libraries in dependency review.
-
-> A signed [AgentBOM](https://github.com/aisecnomad/Nexus-Symbiote) helps operators identify affected agents when a component changes. This is a project design choice. See the [compliance mappings](compliance.md#framework-mappings) for the evidence relevant to each framework.
-
----
-
 ## What TatarusGate Does Not Solve
 
 | Gap | Why |
