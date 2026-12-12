@@ -5,7 +5,7 @@
 | Trigger | A pin mismatch: a tool definition or its instructions served by a backend no longer matches the pinned digest in the Registry (`OPS-071`) |
 | Owner | The tool's owner and a security reviewer |
 | Target | Triage within one working day |
-| What stops while it runs | Only the tool whose pin no longer matches. It is hidden from tool listings and calls to it are denied. Other tools of the same server keep working (`OPS-072`) |
+| What stops while it runs | A drifted tool definition stops only that tool, which is hidden from tool listings and denied on call. Other tools of the same server keep working (`OPS-072`). A drifted instruction block hides no tool: the backend's instructions are withheld from the client (`ServerInitialize::verify_instructions`, which no gateway in this repository calls yet) |
 
 First confirm that both listing and dispatch pass through the deployed pin
 gate. If coverage is uncertain, suspend the affected route until containment
@@ -28,21 +28,34 @@ is verified.
      re-pinned under two signatures and reloaded. The tool returns to the
      listing at the next tools-list check.
    - A change the owner did not make: treat the backend as compromised.
-     Quarantine the backend, not only the tool (`drift.rs` records the
-     quarantine time), and start the vulnerable-component sweep for whatever
-     the backend runs.
+     Quarantine the backend, not only the tool, by committing a backend
+     revocation with the command below. The Registry's own quarantine
+     (`backend_quarantined_at` in `drift.rs`) follows the review schedule
+     only, records no time and is not set by this step. Note the time the
+     command returned in the incident record. Then start the
+     vulnerable-component sweep for whatever the backend runs.
 
      ```bash
      tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
        --tenant "$TENANT" --kind backend --value "$BACKEND" --owner "$REVIEWER" --reason-code tool_drift_unexplained
      ```
 
+     Set `$REVIEWER` to an identifier of 1 to 256 characters from letters,
+     digits and `._:/-`, for example `person:7f3a9c`. An email address or a
+     name with spaces is refused. `$BACKEND` must be the backend's registered
+     name: lowercase letters, digits and inner hyphens, up to 63 characters.
+     A kill whose value the Token Service cannot read as a backend name stops
+     every mint. No tool in this repository lifts a committed backend
+     revocation (`REV-059`).
+
 ## Exit check
 
 - The tool is either re-pinned and visible again, or its backend is
   quarantined with an incident open.
-- Time from the first `not_exact` verdict to the triage decision is recorded;
-  the target is one working day.
+- Time from the first drifted verdict (`ToolVerdict::HiddenDrifted`, or
+  `ToolsListVerdict::is_exact()` false) or instruction pin mismatch to the
+  triage decision is recorded from the integration's own timestamps, because
+  the library records none; the target is one working day.
 
 ## Drill
 
@@ -54,4 +67,5 @@ tests a separate sequence of calls. It does not establish drift coverage.
 
 The deployment must integrate the pin gate on both paths and provide
 the Registry publisher and comparison tooling. The CLI can commit a local
-backend revocation. Verify propagation and enforcement before closing.
+backend revocation. Lifting a backend revocation is not built (`REV-059`).
+Verify propagation and enforcement before closing.
