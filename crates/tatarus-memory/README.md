@@ -6,6 +6,44 @@ domain and live taint. It resolves the exact store partition from the Registry.
 Every read checks scope and policy before accessing storage. Every scratchpad read
 commits taint before returning the spotlighted text.
 
+## Bind the access path before serving traffic
+
+Construct `Session::route` from the authenticated enforcement point and
+the current Registry route on each attempt. Resolve `MemoryRoute::store`
+independently of the submitted entry key. Refuse an unresolved route.
+All callers constructing a `Session` must now supply this field.
+
+| Verified mode | Memory access path | Vault release at egress |
+|---|---|---|
+| Gateway | Remote | Eligible |
+| Registered boundary sidecar | Remote | Eligible |
+| Cooperative sidecar | None | Denied |
+| Middleware | In-process or native driver | Denied |
+| Tool hook | None | Denied |
+
+These permissions cover the text store. Hooks can still check skills.
+A middleware or hook request for a remote store needs a fresh boundary
+decision. Never forward the originating session as a boundary session.
+
+For native and external vault calls, derive `CallerRole::from_authenticated_egress`
+from the receiving service's verified egress peer. Confirm the sidecar's
+identity, isolated OS user and enforced egress policy against current
+deployment evidence before using `BoundarySidecar`. On demotion or stale
+evidence, withhold remote memory access and use the cooperative mode or
+`None` at release. Never accept a mode or role from the request body.
+The broker isolates model outage leases by role within a backend and grant.
+Keep each broker in its authenticated peer's trust domain. A role alone
+cannot distinguish two peers of the same kind.
+
+Upgrade the vault and route adapters before enabling sidecar traffic.
+Monitor denials and vault outages by deployment mode. Disable the affected
+route before rolling back. Do not relabel a demoted sidecar as a gateway.
+For local regression checks, run `cargo test --locked -p tatarus-vault` and
+the memory checks below. They use fixture modes and leave CNI qualification
+and production identity verification to the deployment.
+
+## Enforce current policy and taint
+
 Use `LiveEnforcement::new` with an authenticated [live taint authority](../../docs/how-to/live-taint.md),
 the issuer's scope and a policy callback that authorizes the subject, actor,
 store and verb on the exact key. Pass the adapter to `Guard::new`. Never

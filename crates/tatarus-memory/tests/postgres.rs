@@ -35,9 +35,9 @@ use tatarus_memory::erasure::{
     Authorize, Journal, Outcome, Plan, PostgresErasure, Preparation, Selector, Target, erase,
 };
 use tatarus_memory::{
-    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MemoryKeys, Owner, Partition,
-    PartitionTrust, PersonalPromotion, PostgresStore, PromotionBinding, Provenance, Record,
-    Session, Source, Store, Unavailable,
+    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MemoryKeys, MemoryPath,
+    MemoryRoute, Owner, Partition, PartitionTrust, PersonalPromotion, PostgresStore,
+    PromotionBinding, Provenance, Record, Session, Source, Store, Unavailable,
 };
 use tatarus_net::{ExpectedServer, IdentitySource, WorkloadIdentity, client_config};
 use tokio::net::TcpStream;
@@ -320,6 +320,11 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     let spotlight = SpotlightingSeed::from_secret(&Secret::new(&[8; 32]));
     let session = Session {
         tenant: &key.partition.tenant,
+        route: MemoryRoute {
+            mode: tatarus_core::EnforcementMode::Gateway,
+            path: MemoryPath::Remote,
+            store: &key.partition.store,
+        },
         domain: &key.partition.domain,
         subject: &record.provenance.writer,
         groups: &groups,
@@ -605,6 +610,9 @@ async fn check_personal_promotion(
     db: &Database,
     authority: &tatarus_state_store::live_taint::Authority,
 ) {
+    use tatarus_core::EnforcementMode::{
+        BoundarySidecar, CooperativeSidecar, Gateway, Middleware, ToolHook,
+    };
     use tatarus_state_store::live_taint::{CALL_DEADLINE, Exposure};
     let world = TestWorld::new();
     let tenant = Namespace::parse("finance").unwrap();
@@ -646,6 +654,11 @@ async fn check_personal_promotion(
     let spotlight = SpotlightingSeed::from_secret(&Secret::new(&[2; 32]));
     let clean = Session {
         tenant: &tenant,
+        route: MemoryRoute {
+            mode: tatarus_core::EnforcementMode::Gateway,
+            path: MemoryPath::Remote,
+            store: &store,
+        },
         domain: &domain,
         subject: &owner_subject,
         groups: &groups,
@@ -690,11 +703,42 @@ async fn check_personal_promotion(
         agent_output: true,
     };
     let text = "Quarterly maintenance begins next Tuesday.";
-    for key in [&source, &another_source] {
+    // Same subject, tree, Registry store and payload. A cooperative check
+    // cannot be the last step before a remote write, read or promotion.
+    let with_mode = |mode| Session {
+        route: MemoryRoute {
+            mode,
+            ..tainted.route
+        },
+        ..tainted
+    };
+    let lower = [Middleware, ToolHook, CooperativeSidecar];
+    for mode in lower {
+        assert!(matches!(
+            guard
+                .write(
+                    &with_mode(mode),
+                    source.clone(),
+                    browser_output.clone(),
+                    text
+                )
+                .await,
+            Err(Error::Denied)
+        ));
+        assert!(writer.get(&source).await.unwrap().is_none());
+    }
+    for (mode, key) in [(Gateway, &source), (BoundarySidecar, &another_source)] {
         guard
-            .write(&tainted, key.clone(), browser_output.clone(), text)
+            .write(&with_mode(mode), key.clone(), browser_output.clone(), text)
             .await
             .unwrap();
+        assert_eq!(writer.get(key).await.unwrap().unwrap().text.as_str(), text);
+    }
+    for mode in lower {
+        assert!(matches!(
+            guard.read(&with_mode(mode), &source).await,
+            Err(Error::Hidden)
+        ));
     }
     let direct = Source {
         zone: DataZone::Zone2,
@@ -853,7 +897,8 @@ async fn check_personal_promotion(
         taint: TaintView::Unknown,
         ..tainted
     };
-    for session in [&wrong_user, &wrong_tenant, &unavailable_taint] {
+    let demoted = with_mode(CooperativeSidecar);
+    for session in [&wrong_user, &wrong_tenant, &unavailable_taint, &demoted] {
         assert!(matches!(
             guard
                 .promote_personal(
@@ -871,6 +916,7 @@ async fn check_personal_promotion(
             Err(Error::Denied)
         ));
     }
+    assert!(writer.get(&destination).await.unwrap().is_none());
     let other_destination = EntryKey {
         id: OperationId::from_random([46; 16]),
         ..destination.clone()
@@ -1262,8 +1308,14 @@ async fn check_team_promotion(
             compliance_list: None,
         },
     );
+    let store = BackendName::parse("notes").unwrap();
     let session = Session {
         tenant: &tenant,
+        route: MemoryRoute {
+            mode: tatarus_core::EnforcementMode::BoundarySidecar,
+            path: MemoryPath::Remote,
+            store: &store,
+        },
         domain: &domain,
         subject: &Subject::User(world.requester_user.clone()),
         actor: &actor,
@@ -1281,7 +1333,7 @@ async fn check_team_promotion(
         partition: Partition {
             tenant: tenant.clone(),
             domain: domain.clone(),
-            store: BackendName::parse("notes").unwrap(),
+            store: store.clone(),
             owner: Owner::Team(group),
             trust: PartitionTrust::Scratchpad,
         },

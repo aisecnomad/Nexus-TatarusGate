@@ -453,7 +453,8 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
 }
 
 fn in_scope(session: &Session<'_>, key: &EntryKey) -> bool {
-    &key.partition.tenant == session.tenant
+    session.route.covers(&key.partition.store)
+        && &key.partition.tenant == session.tenant
         && &key.partition.domain == session.domain
         && match &key.partition.owner {
             Owner::Personal(owner) => session.subject.as_user() == Some(owner),

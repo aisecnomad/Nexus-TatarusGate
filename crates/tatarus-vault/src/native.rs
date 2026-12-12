@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::credential::DEFAULT_MAX_CREDENTIAL_TTL;
 use crate::{
-    CallerRole, CredentialError, CredentialKind, ExternalVaultKind, ExternalVaultPort,
-    MIN_SECRET_LEN, RawVaultReply, ReleaseOutcome, VaultBroker, VaultError, VaultSecretRef,
+    CredentialError, CredentialKind, ExternalVaultKind, ExternalVaultPort, MIN_SECRET_LEN,
+    RawVaultReply, ReleaseOutcome, VaultBroker, VaultError, VaultSecretRef,
     VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
 };
 
@@ -267,7 +267,7 @@ impl<S: GrantStore, K: KeyCustody> NativeVault<S, K> {
         now: UnixMillis,
     ) -> Result<ReleaseOutcome, Error> {
         let started = Instant::now();
-        if request.caller_role != CallerRole::EgressGateway || request.secret_ref.is_some() {
+        if !request.caller_role.may_release() || request.secret_ref.is_some() {
             return Err(Error::Consent);
         }
         if !request.requires_brokered_credential {

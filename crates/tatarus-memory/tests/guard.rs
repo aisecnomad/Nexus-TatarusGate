@@ -14,8 +14,9 @@ use tatarus_core::{
 use tatarus_crypto::{Secret, sha256};
 use tatarus_inspection::{DetectorPin, SpotlightingSeed};
 use tatarus_memory::{
-    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MAX_SEARCH_ENTRIES, Owner,
-    Partition, PartitionTrust, Record, SCRATCHPAD_LIFETIME, Session, Source, Store, Unavailable,
+    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MAX_SEARCH_ENTRIES,
+    MemoryPath, MemoryRoute, Owner, Partition, PartitionTrust, Record, SCRATCHPAD_LIFETIME,
+    Session, Source, Store, Unavailable,
 };
 use zeroize::Zeroizing;
 
@@ -133,6 +134,11 @@ impl Rig {
 
     fn session(&self) -> Session<'_> {
         Session {
+            route: MemoryRoute {
+                mode: tatarus_core::EnforcementMode::Gateway,
+                path: MemoryPath::Remote,
+                store: &self.key.partition.store,
+            },
             tenant: &self.key.partition.tenant,
             domain: &self.key.partition.domain,
             subject: &self.alice,
@@ -608,4 +614,97 @@ async fn live_sensitive_data_needs_an_explicit_scratchpad_opt_in() {
         .await
         .unwrap();
     assert_eq!(entry.zone, DataZone::Zone3);
+}
+
+#[tokio::test]
+async fn session_cannot_select_another_store_even_with_the_same_tenant_domain_and_owner() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let mut other = rig.key.clone();
+    other.partition.store = BackendName::parse("other-store").unwrap();
+    assert!(matches!(
+        guard
+            .write(&rig.session(), other.clone(), source(), "Quarterly review")
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        guard.read(&rig.session(), &other).await,
+        Err(Error::Hidden)
+    ));
+    assert!(
+        guard
+            .read_search(&rig.session(), &[other])
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(rig.store.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn only_the_enforcement_point_for_this_memory_path_can_reach_storage() {
+    use MemoryPath::{InProcess, NativeDriver, Remote};
+    use tatarus_core::EnforcementMode::{
+        BoundarySidecar, CooperativeSidecar, Gateway, Middleware, ToolHook,
+    };
+    for mode in [
+        Gateway,
+        BoundarySidecar,
+        CooperativeSidecar,
+        Middleware,
+        ToolHook,
+    ] {
+        for path in [Remote, InProcess, NativeDriver] {
+            let rig = Rig::new();
+            let guard = rig.guard();
+            let mut session = rig.session();
+            session.route.mode = mode;
+            session.route.path = path;
+            let key = &rig.key;
+            let write = guard
+                .write(&session, key.clone(), source(), "Quarterly review")
+                .await;
+            let read = guard.read(&session, key).await;
+            let search = guard
+                .read_search(&session, std::slice::from_ref(key))
+                .await
+                .unwrap();
+            let permitted = matches!(
+                (mode, path),
+                (Gateway | BoundarySidecar, Remote) | (Middleware, InProcess | NativeDriver)
+            );
+            if permitted {
+                write.unwrap();
+                assert_eq!(read.unwrap().text.as_str(), "Quarterly review");
+                assert_eq!(search.entries.len(), 1);
+                assert_eq!(
+                    rig.store
+                        .records
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .unwrap()
+                        .text
+                        .as_str(),
+                    "Quarterly review"
+                );
+            } else {
+                assert!(matches!(write, Err(Error::Denied)));
+                assert!(matches!(read, Err(Error::Hidden)));
+                assert!(search.entries.is_empty());
+                assert!(rig.store.records.lock().unwrap().is_empty());
+            }
+            assert_eq!(
+                rig.store.writes.load(Ordering::Relaxed),
+                usize::from(permitted)
+            );
+            assert_eq!(
+                rig.store.reads.load(Ordering::Relaxed),
+                if permitted { 2 } else { 0 }
+            );
+        }
+    }
 }
