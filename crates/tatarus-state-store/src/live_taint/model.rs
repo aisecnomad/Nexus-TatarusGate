@@ -181,6 +181,13 @@ impl Context {
         })
     }
 
+    /// Highest trusted tree revision, including denied and interrupted turns.
+    /// Retain it in independent trusted state before replacing this context.
+    #[must_use]
+    pub fn checkpoint(&self) -> &Scope {
+        &self.scope
+    }
+
     fn render(
         &mut self,
         turn: &Turn<'_>,
@@ -394,9 +401,7 @@ impl Context {
                 scope: self.scope.clone(),
                 nonce,
             },
-            floor: &mut self.scope.minimum,
-            requires_compliance: self.route.requires_compliance,
-            bundle: self.route.bundle,
+            context: self,
             detector: scanner.detector.pin_digest(),
             filter: StreamFilter::new(StreamFilterConfig {
                 streaming_enabled: false,
@@ -412,16 +417,20 @@ impl Context {
 /// conservatively. No partial text or tool-call deltas are released.
 #[must_use]
 pub struct Response<'a> {
-    floor: &'a mut i64,
-    requires_compliance: bool,
+    context: &'a mut Context,
     lease: ReadLease,
-    bundle: Sha256Digest,
     detector: Sha256Digest,
     filter: StreamFilter,
     rejected: bool,
 }
 
 impl Response<'_> {
+    /// Lease revision to retain while the model response is outstanding.
+    #[must_use]
+    pub fn checkpoint(&self) -> &Scope {
+        self.lease.scope()
+    }
+
     /// Feed one decoded plain-text chunk. Any refusal remains terminal.
     pub fn push(&mut self, text: &str) {
         if !self.rejected {
@@ -444,8 +453,9 @@ impl Response<'_> {
         let content = match self.filter.finish() {
             StreamAction::Emit(text)
                 if !self.rejected
-                    && (!self.requires_compliance || scanner.compliance.is_some())
-                    && scanner.bundle == self.bundle
+                    && (!self.context.route.requires_compliance
+                        || scanner.compliance.is_some())
+                    && scanner.bundle == self.context.route.bundle
                     && scanner.detector.pin_digest() == self.detector =>
             {
                 let text = Zeroizing::new(text);
@@ -463,10 +473,23 @@ impl Response<'_> {
             screen.delta.flags = TaintFlags::ALL;
         }
         let state = authority.finish(self.lease, &screen.delta).await?;
-        *self.floor = state.scope.minimum;
+        self.context.scope.minimum = state.scope.minimum;
         if screen.blocked || screen.uncertain || screen.delta.flags.sensitive_data {
             return Err(Unavailable);
         }
-        Ok((content.ok_or(Unavailable)?, state))
+        let text = content.ok_or(Unavailable)?;
+        // A model echo may share a digest with an authenticated user block.
+        // Keep the least trusted origin across turns before releasing text.
+        if !self.context.origins.record_block(
+            &self.context.key,
+            &text,
+            DataZone::Zone3,
+            self.context.turn,
+            "response",
+            false,
+        ) {
+            return Err(Unavailable);
+        }
+        Ok((text, state))
     }
 }

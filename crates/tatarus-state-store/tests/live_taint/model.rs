@@ -310,4 +310,128 @@ pub(super) async fn exercise() {
             .is_err()
     );
     assert_eq!(sent.get(), 1);
+
+    // A failed transport still observes a committed lease. Restoring an older
+    // primary must not let this context retry against the pre-send revision.
+    let lost = open(&db, 65).await;
+    let mut interrupted = Context::new(lost.clone(), route()).unwrap();
+    let leases = || world.query("SELECT count(*) FROM tatarus_taint.lease");
+    assert!(
+        interrupted
+            .send(
+                &mut db,
+                turn(&lost, &matrix, &typed),
+                scanner(),
+                |_, _| Authorization::Permit,
+                |_, _| {
+                    assert_eq!(leases(), "1");
+                    Err(super::Unavailable)
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(leases(), "1");
+    assert_eq!(
+        interrupted.checkpoint().minimum,
+        lost.minimum.saturating_add(2)
+    );
+    world.db.sql(
+        super::DATABASE,
+        "UPDATE tatarus_taint.tree SET revision=revision-1
+            WHERE (tenant, txn) IN (SELECT tenant, txn FROM tatarus_taint.lease);
+         DELETE FROM tatarus_taint.lease",
+    );
+    assert!(
+        interrupted
+            .send(
+                &mut db,
+                turn(&lost, &matrix, &typed),
+                scanner(),
+                |_, _| Authorization::Permit,
+                transmit
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(sent.get(), 1);
+
+    // The model echoes a previously trusted user block. The same digest now
+    // also has a Zone 3 origin, so resubmitted history must use that zone.
+    let echoed = open(&db, 66).await;
+    let mut echo = Context::new(echoed.clone(), route()).unwrap();
+    let mut reply = echo
+        .send(
+            &mut db,
+            turn(&echoed, &matrix, &typed),
+            scanner(),
+            |_, _| Authorization::Permit,
+            transmit,
+        )
+        .await
+        .unwrap();
+    reply.push("Review ");
+    reply.push("schedule");
+    let (text, complete) = reply.finish(&observer, scanner()).await.unwrap();
+    assert!(echo.checkpoint() == &complete.scope);
+    let history = [Block::History(&text)];
+    let pending = {
+        let mut reply = echo
+            .send(
+                &mut db,
+                turn(&echoed, &matrix, &history),
+                scanner(),
+                |state, plan| Authorization::Audited {
+                    body: plan.body,
+                    revision: state.scope.minimum,
+                },
+                |_, bytes| {
+                    let request: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    let block = request
+                        .get("blocks")
+                        .unwrap()
+                        .get(0)
+                        .unwrap()
+                        .as_str()
+                        .unwrap();
+                    assert_eq!(block.split(':').nth(1), Some("Z3"));
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        reply.push("unfinished");
+        reply.checkpoint().clone()
+    };
+    assert!(echo.checkpoint() == &pending);
+    // No authenticated end of stream. A second turn is withheld while the
+    // lease is outstanding, and expiry conservatively raises both flags.
+    assert_eq!(leases(), "1");
+    assert!(
+        echo.send(
+            &mut db,
+            turn(&echoed, &matrix, &history),
+            scanner(),
+            |state, plan| Authorization::Audited {
+                body: plan.body,
+                revision: state.scope.minimum,
+            },
+            transmit,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(sent.get(), 2);
+    assert!(echo.checkpoint().minimum > pending.minimum);
+    world.db.sql(
+        super::DATABASE,
+        "UPDATE tatarus_taint.lease
+         SET started=clock_timestamp() - interval '40 seconds',
+             deadline=clock_timestamp() - interval '1 second'",
+    );
+    assert_eq!(
+        observer.sink_view(&echoed).await.effective(),
+        TaintFlags::ALL
+    );
+    assert_eq!(leases(), "0");
 }

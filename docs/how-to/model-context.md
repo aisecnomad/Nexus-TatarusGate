@@ -31,15 +31,21 @@ non-text responses before adapting them to this profile.
    not splice in other messages. Enforce a 30-second call deadline.
    Call `Response::push` only for decoded text chunks and `finish`
    only on authenticated, complete end of stream. Withhold all bytes
-   until it returns success. Commit the latest revision to trusted
-   state. An incomplete response is dropped and its lease expires
+   until it returns success. Record the lease revision from
+   `Response::checkpoint` in independent trusted state while receiving.
+   Retain `Context::checkpoint` after every turn, including refusals,
+   transport failures and dropped replies, before handing off the tree.
+   An incomplete response is dropped and its lease expires
    conservatively. A lost reply is never permission to send again.
 
 The input ceiling is 256 blocks and 4 MiB including the fixed prompt.
 The rendered body is capped at 16 MiB. The response is buffered to
 4 MiB. A changed route, policy or lost in-memory provenance requires
 a fresh context from current trusted state. Unattributed history then
-starts at Zone 3. Do not reconstruct trust from provider history.
+starts at Zone 3. The context records model replies as Zone 3 before
+release. If a reply repeats a user block, its shared digest retains the
+less trusted zone on later turns. Do not reconstruct trust from provider
+history.
 
 Run the integration test with disposable PostgreSQL 17 or later.
 
