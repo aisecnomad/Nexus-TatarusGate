@@ -6,6 +6,54 @@ profile on the [Phase 1 reference deployment](../phase-1.md). This comparison
 covers that proof path only. The direct agent-to-service path has different
 network costs.
 
+## Disposable endpoint comparison
+
+Run the functional tests first. The timing test is opt-in and uses only
+the local fixture.
+
+```sh
+cargo test --locked -p tatarus-tokend --test forwarded_proof
+cargo test --locked --release -p tatarus-tokend --test forwarded_proof -- --ignored --exact local_paired_exchange_cost --nocapture
+```
+
+In each of five blocks a new test authority issues an actor certificate.
+Four warmup pairs precede 40 measured pairs. The order alternates. Both
+paths use the same actor, pod, scope, gateway and target within each block.
+Each exchange gets a fresh root. Removing the required proof must give 401
+and leave the mint count unchanged. Every success must return the expected
+audience, scope, gateway certificate binding and transaction with a new,
+recorded token ID. Any failed observation aborts publication.
+
+The monotonic interval starts before preparing the exchange and ends once
+the client has read the entire response over loopback mutual TLS. It includes
+proof creation when required. It excludes root minting and test assertions.
+The process uses an in-memory nonce store and mint recorder. The test prints
+only timings and run metadata on its `local_exchange` line.
+
+### Local observations on 12 December 2026
+
+Three release-mode runs on shared Linux x86-64, AMD EPYC 9V74, Rust 1.100.0.
+The [raw pairs](../kernel/paired-exchange-2026-12-12.json) are in nanoseconds
+and identify the base commit and test source digest. The table uses
+nearest-rank microseconds. Rank the signed differences of each pair
+independently of the two per-mode columns.
+
+| Run | Series | p50 µs | p95 µs | p99 µs |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Default | 424.4 | 526.9 | 700.1 |
+| 1 | With proof | 829.5 | 1022.8 | 1350.6 |
+| 1 | Paired difference | 419.6 | 580.5 | 896.0 |
+| 2 | Default | 407.9 | 490.5 | 580.2 |
+| 2 | With proof | 815.8 | 915.3 | 1109.9 |
+| 2 | Paired difference | 410.9 | 476.5 | 678.5 |
+| 3 | Default | 419.8 | 490.6 | 589.5 |
+| 3 | With proof | 820.3 | 974.3 | 1261.9 |
+| 3 | Paired difference | 413.3 | 556.9 | 840.4 |
+
+The extra median time was 411–420 µs. The tail varied between runs.
+Keep this result separate from the replicated deployment figures below.
+No production capacity, latency or cost target follows from this sample.
+
 ## Capture two runs
 
 Use the same candidate, eight-vCPU rig, three availability zones, replication
