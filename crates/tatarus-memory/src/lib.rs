@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    BackendName, DataZone, GroupName, Namespace, OperationId, Sha256Digest, SpiffeId, Subject,
-    TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
+    BackendName, DataZone, EnforcementMode, GroupName, Namespace, OperationId, Sha256Digest,
+    SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_inspection::SpotlightingSeed;
 use zeroize::Zeroizing;
@@ -84,8 +84,45 @@ pub struct EntryKey {
     pub id: OperationId,
 }
 
+/// Registry classification of the access path, independent of the entry key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPath {
+    /// MCP/REST memory server or managed memory API.
+    Remote,
+    /// In-process saves, checkpointing and file memory.
+    InProcess,
+    /// Framework-mediated native driver.
+    NativeDriver,
+}
+
+/// Resolved by the trusted route adapter, never deserialized from a request.
+/// Refuse the session when the current mode or store binding is unavailable.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryRoute<'a> {
+    /// Current enforcement point, after any sidecar demotion.
+    pub mode: EnforcementMode,
+    /// Path used to reach this specific store.
+    pub path: MemoryPath,
+    /// Approved store from the authenticated route.
+    pub store: &'a BackendName,
+}
+
+impl MemoryRoute<'_> {
+    fn covers(self, store: &BackendName) -> bool {
+        self.store == store
+            && match self.path {
+                MemoryPath::Remote => self.mode.is_boundary(),
+                MemoryPath::InProcess | MemoryPath::NativeDriver => {
+                    self.mode == EnforcementMode::Middleware
+                }
+            }
+    }
+}
+
 /// Authenticated facts supplied by the enforcement point for this call.
 pub struct Session<'a> {
+    /// Trusted deployment and store binding for all operations in the session.
+    pub route: MemoryRoute<'a>,
     /// Namespace from verified workload identity and the route.
     pub tenant: &'a Namespace,
     /// Verified processing domain of the route.
