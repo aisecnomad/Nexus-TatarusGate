@@ -50,9 +50,9 @@ release keep running too.
 
 Twice a year on the reference deployment with a fixture tenant (`OPS-099`).
 The drill leaves a receipt that records who ran it, the start and end times,
-the row counts and whether the 1-hour target was met (`KEY-146`). A missed
-target changes the procedure or the target in this file; it is never left
-standing (`OPS-047`).
+the row counts and whether the 1-hour target was met (`OPS-084`, `OPS-099`).
+A missed target changes the procedure or the target in this file; it is never
+left standing (`OPS-047`).
 
 ## Not yet automated
 
