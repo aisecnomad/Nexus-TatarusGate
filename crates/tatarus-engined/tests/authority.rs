@@ -28,7 +28,7 @@ use tatarus_core::{TaintFlags, Txn};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_engined::{
     AUTHORIZE_PATH, Config, Engined, FileEgressState, PROTOCOL_VERSION, StateBody, StateDocument,
-    TaintDoc, TreeEntry,
+    StateError, TaintDoc, TreeEntry,
 };
 use tatarus_net::{PeerCredPolicy, ShutdownReport, UdsClient};
 use tatarus_sidecar::{
@@ -401,10 +401,20 @@ async fn an_unknown_agent_uid_is_denied() {
 async fn a_stale_heartbeat_refuses_external_sinks_and_keeps_internal_reads() {
     with_timeout(async {
         let fixture = Fixture::new();
-        // Ten seconds old: restricted.
-        fixture.write_signed(body_with_heartbeat(now_ms() - 10_000));
+        // Sixteen minutes old: contained. Reads on live trees still run.
+        fixture.write_signed(body_with_heartbeat(now_ms() - 16 * 60 * 1_000));
         let running = start(&fixture);
         let authority = sidecar(&fixture.socket);
+        assert_eq!(
+            authority.authorize(&get(INTERNAL, CLEAN)).await.unwrap(),
+            Decision::Allow
+        );
+        let reason = deny_reason(authority.authorize(&get(EXTERNAL, CLEAN)).await.unwrap());
+        assert!(reason.contains("contained"), "{reason}");
+
+        // Advance the heartbeat to ten seconds old: restricted.
+        fixture.write_signed(body_with_heartbeat(now_ms() - 10_000));
+        running.state.reload().unwrap();
         let reason = deny_reason(authority.authorize(&get(EXTERNAL, CLEAN)).await.unwrap());
         assert!(reason.contains("restricted"), "{reason}");
         assert_eq!(
@@ -414,15 +424,6 @@ async fn a_stale_heartbeat_refuses_external_sinks_and_keeps_internal_reads() {
         let reason = deny_reason(authority.authorize(&post(INTERNAL, CLEAN)).await.unwrap());
         assert!(reason.contains("restricted"), "{reason}");
 
-        // Sixteen minutes old: contained. Reads on live trees still run.
-        fixture.write_signed(body_with_heartbeat(now_ms() - 16 * 60 * 1_000));
-        running.state.reload().unwrap();
-        assert_eq!(
-            authority.authorize(&get(INTERNAL, CLEAN)).await.unwrap(),
-            Decision::Allow
-        );
-        let reason = deny_reason(authority.authorize(&get(EXTERNAL, CLEAN)).await.unwrap());
-        assert!(reason.contains("contained"), "{reason}");
         running.stop().await;
     })
     .await;
@@ -688,6 +689,51 @@ async fn a_reload_picks_up_a_new_document_and_keeps_the_old_one_on_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_heartbeat_cannot_undo_a_kill() {
+    with_timeout(async {
+        let fixture = Fixture::new();
+        let first = now_ms();
+        fixture.write_signed(body_with_heartbeat(first));
+        let running = start(&fixture);
+        let authority = sidecar(&fixture.socket);
+        assert_eq!(
+            authority.authorize(&get(INTERNAL, CLEAN)).await.unwrap(),
+            Decision::Allow
+        );
+
+        // A later document kills the clean tree. Its heartbeat is a little
+        // ahead of the first, inside the tolerance for a clock.
+        let mut kill = body_with_heartbeat(first + 100);
+        kill.trees[0].killed = true;
+        fixture.write_signed(kill);
+        running.state.reload().unwrap();
+        let reason = deny_reason(authority.authorize(&get(INTERNAL, CLEAN)).await.unwrap());
+        assert!(reason.contains("killed"), "{reason}");
+
+        // The first document, still properly signed, is put back in the file.
+        // The node does not go back to it: the tree stays killed.
+        fixture.write_signed(body_with_heartbeat(first));
+        assert!(matches!(
+            running.state.reload(),
+            Err(StateError::OlderHeartbeat)
+        ));
+        let reason = deny_reason(authority.authorize(&get(INTERNAL, CLEAN)).await.unwrap());
+        assert!(reason.contains("killed"), "{reason}");
+
+        // A document that is later than the kill is the writer's word and is
+        // taken, so the rule does not freeze the node on the kill document.
+        fixture.write_signed(body_with_heartbeat(first + 200));
+        running.state.reload().unwrap();
+        assert_eq!(
+            authority.authorize(&get(INTERNAL, CLEAN)).await.unwrap(),
+            Decision::Allow
+        );
+        running.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_that_does_not_verify_is_a_refusal_to_start() {
     with_timeout(async {
         let fixture = Fixture::new();
@@ -717,6 +763,12 @@ async fn an_unsigned_document_is_accepted_only_when_configured_and_private() {
             &serde_json::json!({ "path": fixture.state, "unsigned": true, "refresh_ms": 0 }),
         );
         fixture.write_document(&StateDocument::unsigned(fresh_body()));
+        let mut incomplete = Config::load(&fixture.config).unwrap();
+        incomplete.state.unsigned = false;
+        assert!(incomplete.check().is_err());
+        assert!(Engined::bind(&incomplete).is_err());
+        assert!(!fixture.socket.exists());
+        assert!(incomplete.verifier().is_err());
         let running = start(&fixture);
         assert_eq!(
             sidecar(&fixture.socket)

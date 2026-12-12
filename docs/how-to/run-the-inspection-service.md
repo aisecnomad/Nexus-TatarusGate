@@ -101,7 +101,7 @@ The members that carry a security decision:
 | `audit_callers` | The SPIFFE IDs that may post to `/v1/audit`, each mapped to the tenant whose admission share it is served under. The tenant is a configuration decision, not something the request says: a caller cannot name another tenant's share. Every tenant named here must have a share under `admission.tenants`. |
 | `detector_pin` | The detector bundle the fast path serves. A request whose pin is not exactly this one is refused with `409`, so a gateway configured for another bundle never takes a verdict from this process. |
 | `model_pin`, `proposer_family` | The pin every audit is answered under, and the family of the agents whose actions are audited. The pin's family must be distinct from the proposer's (`INS-153`); the process does not start otherwise. A request that names another pin is `409`. |
-| `upstream_auditor` | Optional. The model service the deep path forwards admitted audits to: its address, the SPIFFE ID it must prove in the handshake, and the pin it must echo. Its family must also be distinct from `proposer_family`. Without it, every admitted audit is answered `unsure`. |
+| `upstream_auditor` | Optional. Give the auditor's address, SPIFFE ID and the pin it must echo. The upstream and served pins must have identical `weights_digest`, `prompt_template_digest` and `model_family`. Each endpoint may use its own `model_id` for that same model. Each client checks the complete pin for its endpoint. Without an upstream, every admitted audit is answered `unsure`. |
 | `admission` | How many audits run at once per pool (`workers`), how long one is estimated to take end to end (`service_time_ms`), and each tenant's share: `reserved` concurrent audits guaranteed when it has work, its `weight` for surplus worker time, and the `limit` on its outstanding audits. The queue sheds an inline audit that would finish after its deadline at this rate, so `service_time_ms` must be well under the callers' inline deadline (1,000 ms by default). See [auditor admission](auditor-admission.md) for how the queue divides the workers. |
 
 Bounds are under `limits`, which may be left out. The values below are the
@@ -123,8 +123,13 @@ defaults:
 ```
 
 `max_windows` and `max_window_bytes` default to the client's own window
-configuration, so a client with default windows is never refused for size. The
-upstream is asked with the caller's deadline less `upstream_margin_ms`, so the
+configuration. The client sends all uncached windows in one request. Overlap
+and JSON encoding count toward the separate 1 MiB body limit, so even a batch
+of valid windows can receive `413`. The client also limits the encoded reply
+to 64 KiB. If either limit is exceeded, it keeps the deterministic result
+and any cached restrictions and adds taint.
+
+The upstream is asked with the caller's deadline less `upstream_margin_ms`, so the
 answer is back before the caller gives up; in hold mode `hold_continuation_ms`
 is added, as the client keeps the exchange open for that long after its hold
 deadline.

@@ -134,15 +134,50 @@ fn check_config_accepts_the_fixture_and_opens_no_socket() {
 fn check_config_accepts_an_upstream_of_a_distinct_family() {
     let fixture = Fixture::new();
     let mut config = fixture.config();
+    let mut upstream_pin = config["model_pin"].clone();
+    upstream_pin["model_id"] = serde_json::json!("upstream-auditor");
     config["upstream_auditor"] = serde_json::json!({
         "host": "auditor.tatarus.internal",
         "port": 8443,
         "spiffe_id": format!("spiffe://{DOMAIN}/ns/tatarus-system/sa/auditor-model"),
-        "pin": pin("upstream-auditor", "ibm"),
+        "pin": upstream_pin,
     });
     let output = check_config(&fixture.write(&config));
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(String::from_utf8_lossy(&output.stdout).contains("upstream auditor upstream-auditor"));
+}
+
+#[test]
+fn check_config_refuses_an_upstream_that_changes_the_served_model() {
+    let fixture = Fixture::new();
+    for (field, replacement) in [
+        (
+            "weights_digest",
+            serde_json::json!(sha256(b"other weights")),
+        ),
+        (
+            "prompt_template_digest",
+            serde_json::json!(sha256(b"other template")),
+        ),
+        ("model_family", serde_json::json!("qwen")),
+    ] {
+        let mut config = fixture.config();
+        let mut upstream_pin = config["model_pin"].clone();
+        upstream_pin[field] = replacement;
+        config["upstream_auditor"] = serde_json::json!({
+            "host": "auditor.tatarus.internal",
+            "port": 8443,
+            "spiffe_id": format!("spiffe://{DOMAIN}/ns/tatarus-system/sa/auditor-model"),
+            "pin": upstream_pin,
+        });
+        let output = check_config(&fixture.write(&config));
+        assert!(!output.status.success(), "accepted different {field}");
+        assert!(
+            stderr(&output).contains("upstream_auditor.pin must match model_pin"),
+            "{}",
+            stderr(&output)
+        );
+    }
 }
 
 #[test]
@@ -273,7 +308,11 @@ fn check_config_reads_a_limit_that_is_not_a_whole_number_as_not_the_schema() {
         serde_json::json!(1.5),
         serde_json::json!(null),
     ] {
-        for member in ["max_deadline_ms", "max_upstream_call_ms", "body_read_timeout_ms"] {
+        for member in [
+            "max_deadline_ms",
+            "max_upstream_call_ms",
+            "body_read_timeout_ms",
+        ] {
             let mut config = fixture.config();
             config["limits"] = serde_json::json!({ member: value.clone() });
             let output = check_config(&fixture.write(&config));
@@ -306,7 +345,10 @@ fn the_limits_reach_the_deep_path_and_the_listener() {
         "max_upstream_call_ms": 4_000,
         "body_read_timeout_ms": 1_500,
     });
-    let checked = Config::load(&fixture.write(&config)).unwrap().check().unwrap();
+    let checked = Config::load(&fixture.write(&config))
+        .unwrap()
+        .check()
+        .unwrap();
     assert_eq!(checked.deep_path.max_deadline, Duration::from_millis(2_500));
     assert_eq!(
         checked.deep_path.max_upstream_call,

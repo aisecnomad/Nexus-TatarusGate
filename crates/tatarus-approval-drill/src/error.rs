@@ -1,9 +1,9 @@
-//! Why a drill could not be minted.
+//! Errors in drill preparation and reporting.
 
 /// The longest group, rota, tenant or backend name accepted.
 pub const MAX_NAME_BYTES: usize = 128;
 
-/// Why [`crate::mint`] refused.
+/// Why a drill ticket, notice or report could not be prepared.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DrillError {
@@ -27,4 +27,22 @@ pub enum DrillError {
     /// The approver count was not 1 or 2.
     #[error("approver count must be 1 or 2")]
     ApproverCount,
+    /// The desk has already delivered the notice.
+    #[error("the desk has already delivered this notice")]
+    AlreadyNotified,
+    /// The desk notice does not match this drill or its receipt.
+    #[error("the desk notice does not match this drill")]
+    NoticeMismatch,
+    /// The configured override would leave the notice unchanged.
+    #[error("the drill requires a visibly different notice")]
+    NoDisagreement,
+    /// The sample contains more than one outcome for a ticket.
+    #[error("duplicate drill identifier")]
+    DuplicateDrill,
+    /// The outcome lacks its identifiers, contradicts the catalogue or has invalid times.
+    #[error("inconsistent drill outcome")]
+    InvalidOutcome,
+    /// The threshold is outside the unit interval or lacks a decision date.
+    #[error("invalid drill threshold")]
+    InvalidThreshold,
 }

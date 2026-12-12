@@ -13,8 +13,9 @@
 # and the identity pilot forbids init containers and these volumes. Its
 # network policy also excludes DNS and this example's destination. Keep
 # those policies intact. CI covers the pilot, not this separate design.
-# Replace the images and ConfigMap and supply the missing Engine before
-# use. The Engine must serve the Unix socket in `engine` as uid 20002.
+# Replace the images and ConfigMap and supply the state writer before
+# use. The Engine must serve the Unix socket in `engine` as uid 20002, and
+# the signed state document it reads is in a volume of its own, `state`.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -83,9 +84,14 @@ spec:
         - name: ruleset
           mountPath: /run/tatarus
           readOnly: true
-        # The Engine's Unix socket. The agent container does not mount it.
+        # The Engine's Unix socket, and nothing else: the signed state
+        # document is in another volume that this container does not mount.
+        # Read-only is enough to connect to a socket, and it keeps this
+        # container (uid 20002, like the Engine) from replacing the socket.
+        # The agent container does not mount it.
         - name: engine
           mountPath: /run/tatarus-engine
+          readOnly: true
         # The sidecar's credentials: /run/tatarus-private/credentials, mode
         # 0700, owned by uid 20002, mounted nowhere else in the Pod. What
         # fills it (a Workload API fetch, a projected token the sidecar
@@ -118,11 +124,23 @@ spec:
     # /v1/egress/authorize on the socket in the `engine` volume as uid 20002,
     # the uid the sidecar's `engine_uid` names. It decides locally from its
     # destination table and from the signed state document at
-    # /run/tatarus-engine/state.json: which tree each agent uid serves, the
+    # /run/tatarus-state/state.json: which tree each agent uid serves, the
     # tree's taint and kill state, and the time of the last revocation
     # heartbeat. What writes that document (the process holding the Engine's
     # revocation replica and taint view) is not in this sample. See
     # docs/how-to/run-the-egress-authority.md.
+    #
+    # The state document sits in its own `state` volume, which only the
+    # writer may change and this container mounts read-only. The sidecar
+    # runs as the same uid as this container, so a volume both of them could
+    # write would let a compromised sidecar put an older, validly signed
+    # document back. The Engine refuses a document whose heartbeat is older
+    # than the one it holds, and it cannot see a replay that repeats the very
+    # latest heartbeat, so the volume is kept out of the sidecar's reach as
+    # well. A deployment adds the writer as a further container in this Pod,
+    # under another uid, that mounts `state` read-write. The sample has none,
+    # so as written nothing creates the first document and `serve` refuses to
+    # start; the kubelet restarts it after a delay that grows to five minutes.
     - name: engine
       image: REPLACE_ME/tatarus-engined:VERSION
       args: ["serve", "--config", "/etc/tatarus/engined.json"]
@@ -139,6 +157,9 @@ spec:
           readOnly: true
         - name: engine
           mountPath: /run/tatarus-engine
+        - name: state
+          mountPath: /run/tatarus-state
+          readOnly: true
       readinessProbe:
         exec:
           command: ["tatarus-engined", "check-config", "--config", "/etc/tatarus/engined.json"]
@@ -160,6 +181,12 @@ spec:
       emptyDir:
         medium: Memory
         sizeLimit: 1Mi
+    # The signed state document: written by the writer container only.
+    - name: state
+      emptyDir:
+        medium: Memory
+        # Allow the active and staged 1 MiB state files during atomic replacement.
+        sizeLimit: 3Mi
     - name: credentials
       emptyDir:
         medium: Memory
@@ -202,7 +229,7 @@ data:
         { "suffix": "api.example.com", "port": 443, "class": "external_sink" }
       ],
       "state": {
-        "path": "/run/tatarus-engine/state.json",
+        "path": "/run/tatarus-state/state.json",
         "verify_key": "REPLACE_ME_WITH_64_HEX_CHARACTERS_OF_THE_ED25519_PUBLIC_KEY"
       }
     }

@@ -206,7 +206,10 @@ mod tests {
         });
         assert_eq!(written.len(), 1, "{written:?}");
         assert!(written[0].contains("caller=\"spiffe://"), "{written:?}");
-        assert!(written[0].contains("code=\"caller_not_allowed\""), "{written:?}");
+        assert!(
+            written[0].contains("code=\"caller_not_allowed\""),
+            "{written:?}"
+        );
         assert_eq!(number(&written[0], "suppressed"), 0);
 
         // The first refusal of the next interval is written, with the count of
@@ -247,8 +250,14 @@ mod tests {
             refusals.flush();
         });
         assert_eq!(written.len(), 2, "{written:?}");
-        assert!(written[0].contains("message=\"request refused\""), "{written:?}");
-        assert!(written[1].contains("message=\"refusals were counted"), "{written:?}");
+        assert!(
+            written[0].contains("message=\"request refused\""),
+            "{written:?}"
+        );
+        assert!(
+            written[1].contains("message=\"refusals were counted"),
+            "{written:?}"
+        );
         assert_eq!(number(&written[1], "suppressed"), 4);
         // The line carries no caller: a summary names a kind, not a peer.
         assert!(!written[1].contains("caller="), "{written:?}");

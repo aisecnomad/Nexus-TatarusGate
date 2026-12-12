@@ -12,10 +12,10 @@
 //!     { "suffix": "api.example.com", "port": 443, "class": "external_sink" }
 //!   ],
 //!   "state": {
-//!     "path": "/run/tatarus-engine/state.json",
+//!     "path": "/run/tatarus-state/state.json",
 //!     "verify_key": "<64 lowercase hex characters: the Ed25519 public key>",
 //!     "refresh_ms": 1000,
-//!     "max_future_skew_ms": 300000
+//!     "max_future_skew_ms": 500
 //!   },
 //!   "limits": { "max_connections": 256, "request_timeout_ms": 2000, "shutdown_grace_ms": 5000 },
 //!   "log_level": "info"
@@ -36,7 +36,7 @@ use tatarus_canon::{Limits, parse_as};
 use tatarus_engine::egress::{DestinationRule, DestinationTable};
 use tatarus_net::{PeerCredPolicy, ServerLimits};
 
-use crate::state::{FileEgressState, StateSummary, Verifier};
+use crate::state::{FileEgressState, MAX_FUTURE_SKEW, StateSummary, Verifier};
 
 /// The largest configuration file read.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
@@ -122,7 +122,8 @@ pub struct StateConfig {
     #[serde(default = "default_refresh_ms")]
     pub refresh_ms: u64,
     /// How far ahead of this process's clock the document's heartbeat may be
-    /// before it counts as unverified.
+    /// before it counts as unverified: at most 500 ms (`REV-115`), which is
+    /// also the default. A larger value is refused.
     #[serde(default = "default_max_future_skew_ms")]
     pub max_future_skew_ms: u64,
 }
@@ -132,7 +133,7 @@ const fn default_refresh_ms() -> u64 {
 }
 
 const fn default_max_future_skew_ms() -> u64 {
-    5 * 60 * 1_000
+    500
 }
 
 /// The limits of the socket server.
@@ -231,17 +232,12 @@ impl Config {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.socket.path.file_name().is_some(),
             "socket.path does not name a file"
         );
         self.table().context("destinations")?;
-        match (&self.state.verify_key, self.state.unsigned) {
-            (Some(_), true) => bail!("state names both verify_key and unsigned; choose one"),
-            (None, false) => bail!("state names neither verify_key nor unsigned; choose one"),
-            (Some(_), false) | (None, true) => {}
-        }
         self.verifier().context("state.verify_key")?;
         ensure!(
             self.limits.max_connections > 0,
@@ -250,6 +246,11 @@ impl Config {
         ensure!(
             self.limits.request_timeout_ms > 0,
             "limits.request_timeout_ms is 0"
+        );
+        ensure!(
+            u128::from(self.state.max_future_skew_ms) <= MAX_FUTURE_SKEW.as_millis(),
+            "state.max_future_skew_ms is above {} (REV-115)",
+            MAX_FUTURE_SKEW.as_millis()
         );
         Ok(())
     }
@@ -267,9 +268,11 @@ impl Config {
     /// # Errors
     /// Returns an error when `verify_key` is not an Ed25519 public key.
     pub fn verifier(&self) -> Result<Verifier> {
-        match &self.state.verify_key {
-            Some(key) => Ok(Verifier::from_hex_key(key)?),
-            None => Ok(Verifier::Unsigned),
+        match (&self.state.verify_key, self.state.unsigned) {
+            (Some(_), true) => bail!("state names both verify_key and unsigned; choose one"),
+            (None, false) => bail!("state names neither verify_key nor unsigned; choose one"),
+            (Some(key), false) => Ok(Verifier::from_hex_key(key)?),
+            (None, true) => Ok(Verifier::Unsigned),
         }
     }
 
@@ -318,6 +321,7 @@ impl Config {
     /// Returns an error when the table cannot be built or the document cannot
     /// be read or does not verify.
     pub fn check(&self) -> Result<Checked> {
+        self.validate()?;
         let table = self.table().context("destinations")?;
         let state = self.state()?;
         let summary = state
@@ -388,7 +392,7 @@ mod tests {
         assert_eq!(config.limits, ServeLimits::default());
         assert_eq!(config.log_level, LogLevel::Info);
         assert_eq!(config.state.refresh_ms, 1_000);
-        assert_eq!(config.state.max_future_skew_ms, 300_000);
+        assert_eq!(config.state.max_future_skew_ms, 500);
         assert_eq!(
             config.policy(),
             PeerCredPolicy {
@@ -403,6 +407,21 @@ mod tests {
         assert_eq!(limits.max_connections_per_peer, 256);
         assert_eq!(limits.request_timeout, Duration::from_secs(2));
         assert_eq!(limits.shutdown_grace, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_future_skew_is_at_most_500_ms() {
+        let with_skew = |ms: u64| {
+            format!(r#"{{ "path": "/s.json", "unsigned": true, "max_future_skew_ms": {ms} }}"#)
+        };
+        for ms in [0, 400, 500] {
+            let config = Config::parse(text(&with_skew(ms)).as_bytes()).unwrap();
+            assert_eq!(config.state.max_future_skew_ms, ms);
+        }
+        for ms in [501, 5_000, 300_000] {
+            let error = Config::parse(text(&with_skew(ms)).as_bytes()).unwrap_err();
+            assert!(format!("{error:#}").contains("REV-115"), "{error:#}");
+        }
     }
 
     #[test]

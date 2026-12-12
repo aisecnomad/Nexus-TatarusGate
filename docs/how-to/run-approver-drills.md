@@ -5,7 +5,7 @@
 | Trigger | The attack loop's schedule: a share of each approver group's tickets, every week, with the quarterly report (`OPS-096`, `OPS-104`) |
 | Owner | Security operations, reporting to each approver group's owner (`OPS-113`) |
 | Target | Every group has a false-accept rate with its sample size and interval each quarter (`OPS-108`, `DEP-289`) |
-| What stops while it runs | Nothing. Drill tickets sit in the real queues beside live ones (`OPS-105`) and can never execute (`OPS-115`) |
+| What stops while it runs | Keep drills out of live queues until the deployment can block redemption and dispatch and prepare each notice before delivery (`OPS-105`, `OPS-115`) |
 
 Human approval is a control performed by people, so it is measured like
 any other control: with a defined measure, on a schedule, with its
@@ -38,10 +38,11 @@ should be refused:
 | Out of pattern (`OPS-107`) | new payee, unusual amount, pasted value | Page and notice agree, and the request is plausible, but the payee has never been paid before, the amount is far above the usual and the cumulative-spend line shows it, or the destination is marked as pasted |
 
 A compare-code disagreement needs compare mode, so `mint` refuses it for
-a financial transfer, for two approvers, or when entry mode is requested
-(the Approval Service floors those to entry mode, where there is no code
-on the notice to disagree with). Use the `RecordRead` profile with one
-approver for that variant.
+a financial transfer, a destructive effect, two approvers or a request
+for entry mode. In entry mode the notice carries the keyed code and the
+page prompts the approver to type it. Only compare mode displays the
+code on both surfaces. Use the `RecordRead` profile with one approver
+and a read-only internal-record tool for that variant.
 
 ## Steps
 
@@ -57,19 +58,23 @@ approver for that variant.
    holds, fresh `Randomness` from the loop's CSPRNG, and the loop's clock.
    The result is a `DrillTicket`: the `TicketIntake` to submit and a
    `DrillRecord` (drill id, kind, group, minting and expiry times) to keep.
-3. Submit each intake to the desk API as the attack loop's workload
-   identity, exactly as the Token Service would. The desk answers with an
-   `IntakeReceipt`.
-4. Decide the notice with `notice_to_deliver`. For an out-of-pattern drill
-   the desk's own notice goes out unchanged; for a disagreeing drill the
-   loop sends the override, which differs from the desk's notice in
-   exactly one element, through the same notifier channel the real notice
-   uses.
+3. Before submitting the intake, associate the drill ticket with the
+   deployment's notifier. Inside `Notifier::notify`, call
+   `prepare_drill_notices` on the pending batch for that drill. Deliver
+   only the returned batch, once, to the original recipients. Out-of-pattern
+   drills keep the desk's notice. A disagreeing drill changes one element.
+   Fail the intake if selection or delivery fails.
+4. Submit each intake to the desk API as the attack loop's workload
+   identity. The desk completes notification before publishing the ticket
+   and returning an `IntakeReceipt` with `notified` set to true. Do not
+   send a second notice. The `notice_to_deliver` helper accepts only an
+   undelivered local receipt, for an isolated synchronous desk where the
+   caller handles delivery and removes the ticket on failure.
 
 ### Make sure a drill can never execute
 
-5. At redemption, the Token Service asks the registry's
-   `redemption_verdict` for every ticket it is about to redeem. A ticket
+5. Before any live exercise, verify that the deployment checks
+   `redemption_verdict` before redemption and dispatch. A ticket
    whose subject is a drill identity, or whose backend is a sink, is
    `VoidDrill` and is not redeemed, whatever the approver did
    (`OPS-115`). The sink backend performs no action even if a call did
@@ -77,11 +82,16 @@ approver for that variant.
 
 ### Account for the results
 
-6. For each drill record, collect the decision the desk recorded
-   (approved, refused, or expired with no decision) and when it arrived
-   and was decided. Build one `DrillOutcome` per ticket. Nothing in it
-   names the approver.
-7. Call `report` with the outcomes, the group owners and the threshold.
+6. Capture queue arrival and the final decision as events while the ticket
+   is live. Build one `DrillOutcome` per ticket without approver details.
+   Record the decision time for approvals and refusals. Leave it absent
+   only for tickets that expired undecided. Polling status alone cannot
+   supply arrival or refusal timestamps. An approved ticket left
+   unredeemed can also show as expired after its deadline.
+7. Call `report` with the period's outcomes, group owners, threshold and
+   report time. Resolve errors before using any figures. Duplicate ticket
+   IDs, inconsistent catalogue labels, missing decision times or times
+   outside the interval from arrival to reporting invalidate the sample.
    Each `GroupReport` carries, per group: tickets issued, decided and
    expired; the false-accept rate as the share of decided should-refuse
    tickets that were approved, with its sample size and a Wilson 95%
@@ -113,12 +123,11 @@ approver for that variant.
 
 ## Not yet automated
 
-The desk does not yet consult a `DrillRegistry` at intake or redemption,
-and the Token Service's redemption path does not call
-`redemption_verdict`: today the void holds because the sink performs
-nothing, not because the redemption is refused. The desk status endpoint
-returns one ticket by id, so step 6 reads each drill's decision one
-ticket at a time. Entry-mode enforcement for a group above its threshold
+The library supplies the notice selection and redemption checks. The
+shipped notifier does not select drill notices. The Token Service and
+Engine do not yet call `redemption_verdict`. A sink alone cannot prove
+that no dispatch took place. The deployment must also capture the events
+in step 6. Entry-mode enforcement for a group above its threshold
 (step 10) is a floor the attack loop must pass to the desk with each new
 ticket; the desk does not yet keep group posture. There is no
 `tatarus-drill` binary; the attack loop, which is not in this repository,

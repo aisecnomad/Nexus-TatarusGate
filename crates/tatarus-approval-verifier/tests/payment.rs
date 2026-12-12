@@ -219,6 +219,81 @@ async fn a_payment_ticket_is_confirmed_by_the_browser_and_recorded_as_such() {
 }
 
 #[tokio::test]
+async fn payment_notices_and_browser_ids_require_eligible_payment_credentials() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock);
+    // Alice and Bob are on the finance rota. The instrument names Alice and
+    // Carol, who is on the audit rota. Only Alice can confirm this ticket.
+    let mut route = payment(&world);
+    route
+        .credential_ids
+        .push(world.credential_of("person:carol"));
+    let (receipt, notices) = desk
+        .intake_payment(intake(&world, TICKET_ID, true), route)
+        .unwrap();
+    assert_eq!(receipt.recipients, ["person:alice"]);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].recipient.as_str(), "person:alice");
+    let shown = desk.page(&ticket()).await.unwrap().payment.unwrap();
+    assert_eq!(shown.credential_ids, [world.credential_of("person:alice")]);
+}
+
+#[test]
+fn two_person_payment_needs_two_eligible_people_before_publication() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock);
+    let two = || {
+        world.intake(
+            TICKET_ID,
+            vec![group_hold_wire(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                2,
+            )],
+            true,
+        )
+    };
+    let mut route = payment(&world);
+    assert!(matches!(
+        desk.intake_payment(two(), route.clone()),
+        Err(IntakeError::NoRecipient(_))
+    ));
+    assert_eq!(desk.held(), 0);
+    route.credential_ids.push(world.credential_of("person:bob"));
+    let (receipt, _) = desk.intake_payment(two(), route).unwrap();
+    assert_eq!(receipt.recipients, ["person:alice", "person:bob"]);
+}
+
+#[test]
+fn payment_approvers_must_cover_distinct_group_rules() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock);
+    let mut request = world.intake(
+        TICKET_ID,
+        vec![
+            group_hold_wire(RULE, "finance-approvers", "finance-oncall", 1),
+            group_hold_wire("finance::limit", "finance-approvers", "finance-oncall", 1),
+        ],
+        true,
+    );
+    request.distinct_person_across_rules = Some(true);
+    assert!(matches!(
+        desk.intake_payment(request.clone(), payment(&world)),
+        Err(IntakeError::Refused(
+            tatarus_approval::ApprovalError::ApproverUnavailable
+        ))
+    ));
+    assert_eq!(desk.held(), 0);
+    request.distinct_person_across_rules = Some(false);
+    let (receipt, _) = desk.intake_payment(request, payment(&world)).unwrap();
+    assert_eq!(receipt.recipients, ["person:alice"]);
+}
+
+#[tokio::test]
 async fn a_plain_assertion_on_a_payment_ticket_is_refused_by_name() {
     let world = TestWorld::new();
     let clock = Arc::new(ManualClock::new(T0));
@@ -228,8 +303,8 @@ async fn a_plain_assertion_on_a_payment_ticket_is_refused_by_name() {
         .unwrap();
     let code = receipt.notice.code.as_str();
 
-    // The browser offered no payment confirmation: the page says so, and the
-    // desk refuses before any signature is looked at (`APR-077`).
+    // The desk still refuses a plain submission from an older page before
+    // inspecting any signature (`APR-077`).
     let refused = decide(&desk, &clock, &world, &ticket(), code, PLAIN, 1)
         .await
         .unwrap_err();
@@ -359,7 +434,7 @@ async fn the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allow
     assert!(!html.contains("javascript:"));
 
     // One script, the one the policy hashes; it runs the browser's payment
-    // confirmation first and reports a fallback as such.
+    // confirmation only on a payment ticket.
     assert!(html.contains(&format!("<script>{SCRIPT}</script>")));
     assert_eq!(html.matches("<script>").count(), 1);
     let csp = content_security_policy();
@@ -376,6 +451,12 @@ async fn the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allow
     assert!(SCRIPT.contains("navigator.credentials.get(options)"));
     assert!(SCRIPT.contains("spc_used:got.spc"));
     assert!(SCRIPT.contains("payment_confirmation_required"));
+    // PaymentResponse only supplies a signature. Even an approved ticket
+    // still needs a separate dispatch and cannot report payment success.
+    assert!(SCRIPT.contains("response.complete('unknown')"));
+    assert!(!SCRIPT.contains("response.complete('success')"));
+    assert!(SCRIPT.contains("if(!payee){return plainAssertion(c);}"));
+    assert_eq!(SCRIPT.matches("return plainAssertion(c)").count(), 1);
 
     // A plain ticket's page has no payment section and no payment data.
     let other = "apr-43434343-4343-4343-8343-434343434343";
@@ -407,7 +488,9 @@ async fn the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allow
     assert!(ENROL_SCRIPT.contains("navigator.credentials.create(options)"));
     assert!(ENROL_SCRIPT.contains("attestation:'none'"));
     assert!(ENROL_SCRIPT.contains("userVerification:'required'"));
-    assert!(ENROL_SCRIPT.contains("residentKey:'preferred'"));
+    // The ordinary page omits allowCredentials and needs a discoverable key.
+    assert!(ENROL_SCRIPT.contains("residentKey:'required'"));
+    assert!(ENROL_SCRIPT.contains("requireResidentKey:true"));
 }
 
 #[test]
@@ -547,7 +630,8 @@ async fn a_payment_route_that_cannot_reach_its_quorum_is_refused_at_intake() {
     assert!(plain.recipients.len() > 2, "{:?}", plain.recipients);
     assert!(plain.recipients.contains(&"person:alice".to_owned()));
     assert!(plain.recipients.contains(&"person:bob".to_owned()));
-    // The page lists the route the browser is asked to use.
+    // The page lists the route's credentials that belong to the people the
+    // ticket went to, which leaves out Carol's.
     let page = desk.page(&ticket()).await.unwrap();
-    assert_eq!(page.payment.unwrap().credential_ids.len(), 3);
+    assert_eq!(page.payment.unwrap().credential_ids.len(), 2);
 }

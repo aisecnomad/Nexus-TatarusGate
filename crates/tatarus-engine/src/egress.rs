@@ -17,11 +17,11 @@
 //!   [`DestinationTable`] of host suffix and port to [`DestinationClass`]. A
 //!   destination the table does not list is `Blocked`: the default is deny.
 //! - **The delegation tree** the request's agent uid maps to, through
-//!   [`EgressState::tree`]. The sidecar's request carries only the uid, so the
+//!   [`EgressState::snapshot`]. The sidecar's request carries only the uid, so the
 //!   daemon that serves this module maps uid to tree from its configuration.
 //!   A uid with no tree is denied; a killed tree is denied.
 //! - **The freshness ladder** ([`Freshness`], shared with the gateway through
-//!   `tatarus-revocation`), through [`EgressState::freshness`]. From
+//!   `tatarus-revocation`), from the same snapshot as the tree. From
 //!   `Restricted` onward an external sink is refused and only internal-record
 //!   reads on live trees run; an `Unverified` node runs nothing.
 //! - **The static taint floor**: a tainted tree reaching an [`ExternalSink`]
@@ -354,17 +354,22 @@ pub struct TreeState {
 /// An implementation that cannot read its source returns `None` for every
 /// uid and [`Freshness::Unverified`]: both end in a deny.
 pub trait EgressState: Send + Sync {
-    /// The tree that `agent_uid` serves, or `None` when no tree is mapped to
-    /// that uid or the mapping cannot be read.
-    fn tree(&self, agent_uid: u32) -> Option<TreeState>;
+    /// Read the tree and the freshness of its heartbeat in one snapshot.
+    /// A reload must never pair an earlier tree with a later heartbeat.
+    fn snapshot(&self, agent_uid: u32) -> (Option<TreeState>, Freshness);
 
-    /// The node's place on the freshness ladder.
+    /// The tree alone, for inspecting a uid outside a decision.
+    fn tree(&self, agent_uid: u32) -> Option<TreeState> {
+        self.snapshot(agent_uid).0
+    }
+
+    /// The node's place on the freshness ladder outside a decision.
     fn freshness(&self) -> Freshness;
 }
 
 impl<S: EgressState + ?Sized> EgressState for &S {
-    fn tree(&self, agent_uid: u32) -> Option<TreeState> {
-        (**self).tree(agent_uid)
+    fn snapshot(&self, agent_uid: u32) -> (Option<TreeState>, Freshness) {
+        (**self).snapshot(agent_uid)
     }
 
     fn freshness(&self) -> Freshness {
@@ -373,8 +378,8 @@ impl<S: EgressState + ?Sized> EgressState for &S {
 }
 
 impl<S: EgressState + ?Sized> EgressState for std::sync::Arc<S> {
-    fn tree(&self, agent_uid: u32) -> Option<TreeState> {
-        (**self).tree(agent_uid)
+    fn snapshot(&self, agent_uid: u32) -> (Option<TreeState>, Freshness) {
+        (**self).snapshot(agent_uid)
     }
 
     fn freshness(&self) -> Freshness {
@@ -543,10 +548,10 @@ impl<S: EgressState> EgressAuthority<S> {
     /// their order.
     #[must_use]
     pub fn decide(&self, query: &EgressQuery) -> Evaluated {
-        let tree = self.state.tree(query.agent_uid);
+        let (tree, freshness) = self.state.snapshot(query.agent_uid);
         let listed = self.table.lookup(&query.host, query.port);
         let class = listed.unwrap_or(DestinationClass::Blocked);
-        let decision = self.rule(query, tree.as_ref(), listed);
+        let decision = Self::rule(query, tree.as_ref(), freshness, listed);
         let record = EgressDecisionRecord {
             host: query.host.clone(),
             port: query.port,
@@ -564,9 +569,9 @@ impl<S: EgressState> EgressAuthority<S> {
     }
 
     fn rule(
-        &self,
         query: &EgressQuery,
         tree: Option<&TreeState>,
+        freshness: Freshness,
         listed: Option<DestinationClass>,
     ) -> EgressDecision {
         // 1. The uid must serve a tree the node knows.
@@ -604,7 +609,6 @@ impl<S: EgressState> EgressAuthority<S> {
         // 4. The freshness ladder. The tree is live: the node knows it and
         //    no kill covers it. Once the heartbeat is stale nothing is
         //    written and nothing leaves; an unverified node runs nothing.
-        let freshness = self.state.freshness();
         let operation = operation_of(class, &query.kind);
         if !freshness.permits_without_stale_writes(operation, true) {
             return EgressDecision::deny(
@@ -694,8 +698,8 @@ mod tests {
     }
 
     impl EgressState for Fixed {
-        fn tree(&self, agent_uid: u32) -> Option<TreeState> {
-            self.trees.get(&agent_uid).cloned()
+        fn snapshot(&self, agent_uid: u32) -> (Option<TreeState>, Freshness) {
+            (self.trees.get(&agent_uid).cloned(), self.freshness)
         }
 
         fn freshness(&self) -> Freshness {
@@ -907,8 +911,7 @@ mod tests {
         for uid in [UNKNOWN_TAINT_UID, ASSUMED_UID] {
             assert_eq!(
                 code(&authority.decide(&post("api.example.com", uid))),
-                ReasonCode::TaintFloor,
-                "uid {uid}"
+                ReasonCode::TaintFloor
             );
         }
     }
@@ -919,13 +922,11 @@ mod tests {
         for uid in [TAINTED_UID, UNKNOWN_TAINT_UID, ASSUMED_UID] {
             assert_eq!(
                 code(&authority.decide(&get("db.records.internal", uid))),
-                ReasonCode::Allowed,
-                "uid {uid}"
+                ReasonCode::Allowed
             );
             assert_eq!(
                 code(&authority.decide(&post("db.records.internal", uid))),
-                ReasonCode::Allowed,
-                "uid {uid}"
+                ReasonCode::Allowed
             );
         }
     }
@@ -935,7 +936,7 @@ mod tests {
         let authority = authority(Freshness::Fresh);
         for uid in [TAINTED_UID, UNKNOWN_TAINT_UID, ASSUMED_UID] {
             let evaluated = authority.decide(&connect("api.example.com", uid));
-            assert_eq!(code(&evaluated), ReasonCode::TunnelTaintFloor, "uid {uid}");
+            assert_eq!(code(&evaluated), ReasonCode::TunnelTaintFloor);
             let EgressDecision::Deny { reason, .. } = &evaluated.decision else {
                 panic!("allowed");
             };
@@ -1230,6 +1231,46 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(authority.decide(&query), first);
         }
+    }
+
+    #[test]
+    fn a_decision_uses_one_snapshot_across_a_reload() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The first read sees a live tree with a stale heartbeat. The next
+        // document has a fresh heartbeat but records a kill for that tree.
+        struct Reloading(AtomicBool);
+
+        impl EgressState for Reloading {
+            fn snapshot(&self, agent_uid: u32) -> (Option<TreeState>, Freshness) {
+                assert_eq!(agent_uid, CLEAN_UID);
+                let killed = self.0.swap(true, Ordering::SeqCst);
+                let freshness = if killed {
+                    Freshness::Fresh
+                } else {
+                    Freshness::Restricted
+                };
+                (
+                    Some(tree(1, TaintView::Known(TaintFlags::CLEAN), killed)),
+                    freshness,
+                )
+            }
+
+            fn freshness(&self) -> Freshness {
+                if self.0.load(Ordering::SeqCst) {
+                    Freshness::Fresh
+                } else {
+                    Freshness::Restricted
+                }
+            }
+        }
+
+        let shared = Arc::new(Reloading(AtomicBool::new(false)));
+        let authority = EgressAuthority::new(table(), &shared);
+        let query = post("api.example.com", CLEAN_UID);
+        assert_eq!(code(&authority.decide(&query)), ReasonCode::StaleFreshness);
+        assert_eq!(code(&authority.decide(&query)), ReasonCode::TreeKilled);
     }
 
     #[test]

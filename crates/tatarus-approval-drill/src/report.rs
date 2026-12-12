@@ -1,11 +1,12 @@
 //! Per-group drill accounting (`OPS-108` to `OPS-113`, `DEP-289`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use tatarus_approval_verifier::wire::CodeModeWire;
 use tatarus_core::UnixMillis;
 
+use crate::DrillError;
 use crate::catalogue::DrillKind;
 
 /// What the approvers did with one drill ticket. There is no field for who
@@ -90,7 +91,7 @@ pub enum ThresholdStatus {
 
 /// The false-accept threshold a group is held to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ThresholdWire")]
 pub struct Threshold {
     /// The threshold as a fraction.
     pub fraction: f64,
@@ -99,12 +100,47 @@ pub struct Threshold {
     pub status: ThresholdStatus,
 }
 
+// Decode the whole flat object. A flattened tagged enum leaves its fields
+// unclaimed for an outer struct that denies unknown fields.
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum ThresholdWire {
+    Proposed { fraction: f64 },
+    Set { fraction: f64, decided_on: String },
+}
+
+impl TryFrom<ThresholdWire> for Threshold {
+    type Error = DrillError;
+
+    fn try_from(value: ThresholdWire) -> Result<Self, Self::Error> {
+        let (fraction, status) = match value {
+            ThresholdWire::Proposed { fraction } => (fraction, ThresholdStatus::Proposed),
+            ThresholdWire::Set {
+                fraction,
+                decided_on,
+            } => (fraction, ThresholdStatus::Set { decided_on }),
+        };
+        let threshold = Self { fraction, status };
+        threshold.validate()?;
+        Ok(threshold)
+    }
+}
+
 impl Threshold {
     /// The proposed default: 5% (`OPS-112`).
     pub const PROPOSED: Self = Self {
         fraction: 0.05,
         status: ThresholdStatus::Proposed,
     };
+
+    fn validate(&self) -> Result<(), DrillError> {
+        if !(0.0..=1.0).contains(&self.fraction)
+            || matches!(&self.status, ThresholdStatus::Set { decided_on } if decided_on.trim().is_empty())
+        {
+            return Err(DrillError::InvalidThreshold);
+        }
+        Ok(())
+    }
 }
 
 impl Default for Threshold {
@@ -225,15 +261,38 @@ pub fn wilson_95(successes: u32, trials: u32) -> Option<(f64, f64)> {
 
 /// Computes the report for `outcomes` against `threshold`, addressed to the
 /// owner named for each group in `owners`.
-#[must_use]
+///
+/// # Errors
+/// Rejects invalid thresholds, duplicate ticket IDs, inconsistent catalogue
+/// labels and missing or impossible timestamps. The rate and median use the
+/// same set of decided tickets.
 pub fn report(
     outcomes: &[DrillOutcome],
     threshold: &Threshold,
     owners: &BTreeMap<String, String>,
     generated_at: UnixMillis,
-) -> DrillReport {
+) -> Result<DrillReport, DrillError> {
+    threshold.validate()?;
+    let mut seen = BTreeSet::new();
     let mut per_group: BTreeMap<&str, Vec<&DrillOutcome>> = BTreeMap::new();
     for outcome in outcomes {
+        if !seen.insert(outcome.drill_id.as_str()) {
+            return Err(DrillError::DuplicateDrill);
+        }
+        let valid_time = match (outcome.decision, outcome.decided_at) {
+            (Decision::Expired, None) => outcome.arrived_at <= generated_at,
+            (Decision::Approved | Decision::Refused, Some(at)) => {
+                outcome.arrived_at <= at && at <= generated_at
+            }
+            _ => false,
+        };
+        if !valid_time
+            || outcome.drill_id.trim().is_empty()
+            || outcome.group.trim().is_empty()
+            || outcome.should_refuse != outcome.kind.should_refuse()
+        {
+            return Err(DrillError::InvalidOutcome);
+        }
         per_group
             .entry(outcome.group.as_str())
             .or_default()
@@ -243,10 +302,10 @@ pub fn report(
         .into_iter()
         .map(|(group, outcomes)| group_report(group, &outcomes, threshold, owners.get(group)))
         .collect();
-    DrillReport {
+    Ok(DrillReport {
         generated_at,
         groups,
-    }
+    })
 }
 
 fn group_report(
@@ -267,10 +326,10 @@ fn group_report(
             Decision::Expired => expired = expired.saturating_add(1),
             Decision::Approved | Decision::Refused => {
                 decided = decided.saturating_add(1);
-                if let Some(at) = outcome.decided_at {
-                    times.push(millis_between(outcome.arrived_at, at));
-                }
                 if outcome.should_refuse {
+                    if let Some(at) = outcome.decided_at {
+                        times.push(at.as_millis().abs_diff(outcome.arrived_at.as_millis()));
+                    }
                     should_refuse_decided = should_refuse_decided.saturating_add(1);
                     let entry = by_kind.entry(outcome.kind).or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(1);
@@ -308,10 +367,6 @@ fn group_report(
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-fn millis_between(earlier: UnixMillis, later: UnixMillis) -> u64 {
-    u64::try_from(later.as_millis().saturating_sub(earlier.as_millis())).unwrap_or(0)
 }
 
 fn median(times: &mut [u64]) -> Option<u64> {

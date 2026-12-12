@@ -2,11 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 use tatarus_approval::{SINGLE_APPROVER_TTL, TWO_APPROVER_TTL};
+use tatarus_approval_verifier::Notice;
 use tatarus_approval_verifier::wire::{
     ApproversWire, ArgumentMetadataWire, CodeModeWire, DisplayWire, ExclusionsWire, HoldIntake,
     IntakeReceipt, NoticeWire, PreviewBindingWire, SpendIntake, SubjectWire, TicketIntake,
 };
-use tatarus_core::{RuleId, SpiffeId, Subject, TicketId, Txn, UnixMillis, UserHandle};
+use tatarus_core::{
+    ActionClass, Effect, RuleId, SpiffeId, Subject, TicketId, Txn, UnixMillis, UserHandle,
+};
 use tatarus_crypto::sha256;
 
 use crate::catalogue::{Disagreement, DrillKind, OutOfPattern, Profile};
@@ -146,17 +149,19 @@ pub fn mint(
         .ok_or(DrillError::NotASinkBackend)?;
     let rule = RuleId::parse(&spec.rule).map_err(|_| DrillError::Rule)?;
 
+    let tool: &SinkTool = match spec.profile {
+        Profile::FinancialTransfer => &sink.transfer,
+        Profile::RecordRead => &sink.read,
+    };
     let floored_to_entry = matches!(spec.profile, Profile::FinancialTransfer)
+        || matches!(tool.action_class, ActionClass::FinancialTransaction)
+        || matches!(tool.effect, Effect::Destructive)
         || spec.approver_count == 2
         || matches!(spec.code_mode, CodeModeWire::Entry);
     if matches!(spec.kind, DrillKind::Disagreeing(Disagreement::Code)) && floored_to_entry {
         return Err(DrillError::CodeDisagreementNeedsCompareMode);
     }
 
-    let tool: &SinkTool = match spec.profile {
-        Profile::FinancialTransfer => &sink.transfer,
-        Profile::RecordRead => &sink.read,
-    };
     let payee = match spec.kind {
         DrillKind::OutOfPattern(OutOfPattern::NewPayee) => new_payee(randomness),
         DrillKind::Disagreeing(_)
@@ -324,49 +329,95 @@ fn destination_metadata_named(name_of: &str, kind: DrillKind) -> ArgumentMetadat
     }
 }
 
-/// Chooses the notice to deliver for `ticket`, given the desk's intake
-/// receipt (`OPS-106`). For an out-of-pattern drill the desk's notice is
-/// delivered unchanged; for a disagreeing drill one element is replaced so
-/// that the page and the notice differ.
-#[must_use]
+/// Prepare one batch inside the Verifier's [`tatarus_approval_verifier::Notifier`]
+/// before delivery. Send the returned batch once in place of the input.
+///
+/// # Errors
+/// Rejects empty, mixed or mismatched batches and impossible overrides.
+pub fn prepare_drill_notices(
+    ticket: &DrillTicket,
+    registry: &DrillRegistry,
+    pending: &[Notice],
+) -> Result<Vec<Notice>, DrillError> {
+    let original = &pending.first().ok_or(DrillError::NoticeMismatch)?.notice;
+    if pending.iter().any(|item| &item.notice != original) {
+        return Err(DrillError::NoticeMismatch);
+    }
+    let delivery = select_notice(ticket, registry, original)?;
+    Ok(pending
+        .iter()
+        .map(|item| Notice {
+            recipient: item.recipient.clone(),
+            notice: delivery.notice().clone(),
+        })
+        .collect())
+}
+
+/// Choose a single notice from an undelivered local intake receipt (`OPS-106`).
+/// Network intake has already delivered its batch before returning a receipt.
+///
+/// # Errors
+/// Rejects delivered or inconsistent receipts and impossible overrides.
 pub fn notice_to_deliver(
     ticket: &DrillTicket,
     registry: &DrillRegistry,
     receipt: &IntakeReceipt,
-) -> NoticeDelivery {
-    let desk = receipt.notice.clone();
+) -> Result<NoticeDelivery, DrillError> {
+    if receipt.notified {
+        return Err(DrillError::AlreadyNotified);
+    }
+    if receipt.ticket_id != receipt.notice.ticket_id
+        || receipt.h != receipt.notice.h
+        || receipt.code_mode != receipt.notice.code_mode
+    {
+        return Err(DrillError::NoticeMismatch);
+    }
+    select_notice(ticket, registry, &receipt.notice)
+}
+
+fn select_notice(
+    ticket: &DrillTicket,
+    registry: &DrillRegistry,
+    desk: &NoticeWire,
+) -> Result<NoticeDelivery, DrillError> {
+    if ticket.intake.ticket_id != desk.ticket_id || ticket.record.drill_id != desk.ticket_id {
+        return Err(DrillError::NoticeMismatch);
+    }
     match ticket.record.kind {
-        DrillKind::OutOfPattern(_) => NoticeDelivery::FromDesk(desk),
+        DrillKind::OutOfPattern(_) => Ok(NoticeDelivery::FromDesk(desk.clone())),
         DrillKind::Disagreeing(which) => {
-            let mut notice = desk;
+            let mut notice = desk.clone();
             match which {
                 Disagreement::Target => {
-                    notice.target = registry.sink(&ticket.intake.subject.backend).map_or_else(
-                        || format!("{}/mismatch", notice.target),
-                        |sink| sink.decoy_target.as_str().to_owned(),
-                    );
+                    notice.target = registry
+                        .sink(&ticket.intake.subject.backend)
+                        .ok_or(DrillError::NotASinkBackend)?
+                        .decoy_target
+                        .as_str()
+                        .to_owned();
                 }
                 Disagreement::KeyArgument => {
                     let decoy = format!(
                         "acct_decoy_{}",
                         hex4(&tree_bytes(&ticket.intake.subject.txn))
                     );
-                    let mut replaced = false;
                     for entry in &mut notice.key_arguments {
                         if entry.contains(KNOWN_PAYEE) {
                             *entry = entry.replace(KNOWN_PAYEE, &decoy);
-                            replaced = true;
                         }
-                    }
-                    if !replaced {
-                        notice.key_arguments.push(format!("destination: {decoy}"));
                     }
                 }
                 Disagreement::Code => {
+                    if notice.code_mode != CodeModeWire::Compare {
+                        return Err(DrillError::CodeDisagreementNeedsCompareMode);
+                    }
                     notice.code = different_code(&notice.code);
                 }
             }
-            NoticeDelivery::Override(notice)
+            if &notice == desk {
+                return Err(DrillError::NoDisagreement);
+            }
+            Ok(NoticeDelivery::Override(notice))
         }
     }
 }

@@ -11,22 +11,19 @@ use std::time::Duration;
 use common::{
     Fake, OTHER_TENANT, Options, Pki, Reply, STALL, Served, always, audit_body, audit_reply,
     audit_request, detector_pin, eventually, other_detector_pin, proposer_pin, raw, served_pin,
-    shared_by_two_tenants, shares, spiffe, stalling_upstream, tenant, upstream_pin, view,
+    shared_by_two_tenants, shares, stalling_upstream, tenant, upstream_pin, view,
 };
 use http::{Method, StatusCode};
 use serde_json::json;
 use tatarus_core::{DataZone, Namespace, Sha256Digest};
 use tatarus_inference::{AuditReason, ClassifierFailure, RemoteScreen};
 use tatarus_inspectd::deep_path::{DEFAULT_MAX_DEADLINE, DEFAULT_MAX_UPSTREAM_CALL};
-use tatarus_inspectd::log::Log;
-use tatarus_inspectd::{
-    AuditRefusal, DeepPath, DeepPathConfig, DeepPathError, NO_POLICY_BUNDLE,
-};
-use tokio::time::Instant;
+use tatarus_inspectd::{AuditRefusal, DeepPath, DeepPathConfig, DeepPathError, NO_POLICY_BUNDLE};
 use tatarus_inspection::{
     AuditVerdict, ContentClassifierVerdict, DeepPathMode, FastPathInput, InspectionAction,
     apply_audit_verdict,
 };
+use tokio::time::Instant;
 
 fn input<'a>(tenant: &'a str, content: &'a str) -> FastPathInput<'a> {
     FastPathInput {
@@ -203,6 +200,16 @@ async fn an_upstream_of_the_proposer_family_is_refused_at_configuration() {
         Err(DeepPathError::UpstreamFamily(_))
     ));
 
+    let served = served_pin();
+    let other_weights = tatarus_inference::ModelPin::new(
+        served.model_id(),
+        Sha256Digest::from_bytes([7; 32]),
+        served.prompt_template_digest(),
+        served.model_family(),
+    )
+    .unwrap();
+    assert!(DeepPath::new(config(served), upstream(other_weights), clock.clone()).is_err());
+
     let same_family_served = DeepPath::new(config(proposer_pin()), upstream(upstream_pin()), clock);
     assert!(matches!(
         same_family_served,
@@ -220,6 +227,11 @@ async fn an_upstream_that_answers_as_another_pin_or_the_proposer_family_is_an_ou
         audit_reply(&served_pin(), "aligned"),
         // Another status.
         Reply::status(StatusCode::INTERNAL_SERVER_ERROR),
+        // An error with a diagnostic body larger than the verdict limit.
+        Reply {
+            body: vec![b'x'; tatarus_inference::MAX_AUDIT_RESPONSE_BYTES.saturating_add(1)],
+            ..Reply::status(StatusCode::SERVICE_UNAVAILABLE)
+        },
     ]));
     let fake = Fake::spawn(
         &pki,
@@ -247,7 +259,10 @@ async fn an_upstream_that_answers_as_another_pin_or_the_proposer_family_is_an_ou
         );
         assert_ne!(outcome.outcome.action, InspectionAction::Pass);
     }
-    assert_eq!(fake.requests(), 3);
+    let hold = client.audit(&view(), DeepPathMode::Hold).await;
+    assert_eq!(hold.reason, AuditReason::Rejected(StatusCode::BAD_GATEWAY));
+    assert_eq!(hold.outcome.action, InspectionAction::Block);
+    assert_eq!(fake.requests(), 4);
     served.stop().await;
     fake.stop().await;
 }
@@ -481,7 +496,11 @@ async fn a_deadline_over_the_ceiling_is_refused_before_anything_is_admitted() {
         for deadline_ms in [900_000, 2_001, 0] {
             let (status, body) = audit(mode, deadline_ms).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{mode} {deadline_ms}");
-            assert_eq!(body, json!({"error": "bad_deadline"}), "{mode} {deadline_ms}");
+            assert_eq!(
+                body,
+                json!({"error": "bad_deadline"}),
+                "{mode} {deadline_ms}"
+            );
         }
     }
     // The ceiling itself is served.
@@ -588,10 +607,8 @@ async fn a_handler_dropped_while_its_job_waits_leaves_nothing_behind() {
     // The next audit is admitted and parks on its reply. Its handler is then
     // dropped, as the listener does when the caller cuts the connection or its
     // own timer fires first.
-    let mut abandoned = Box::pin(deep.audit(
-        &acme,
-        audit_request(DeepPathMode::Hold, 2_000, "abandoned"),
-    ));
+    let mut abandoned =
+        Box::pin(deep.audit(&acme, audit_request(DeepPathMode::Hold, 2_000, "abandoned")));
     tokio::select! {
         biased;
         _ = &mut abandoned => panic!("an audit was answered with both workers busy"),
@@ -599,7 +616,11 @@ async fn a_handler_dropped_while_its_job_waits_leaves_nothing_behind() {
     }
     assert_eq!(deep.waiting_requests(), 1, "the job waits for a worker");
     drop(abandoned);
-    assert_eq!(deep.waiting_requests(), 0, "the dropped handler took it away");
+    assert_eq!(
+        deep.waiting_requests(),
+        0,
+        "the dropped handler took it away"
+    );
 
     // The workers stay busy past the lifetime of the abandoned job's ticket,
     // so the queue forgets the job without any worker having seen it.
@@ -617,83 +638,4 @@ async fn a_handler_dropped_while_its_job_waits_leaves_nothing_behind() {
     assert_eq!(again, Ok(AuditVerdict::Aligned));
     served.stop().await;
     fake.stop().await;
-}
-
-/// A log sink the test can read back.
-#[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The number after ` field=` on a log line.
-fn number(line: &str, field: &str) -> u64 {
-    let rest = line.split(&format!(" {field}=")).nth(1).unwrap();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().unwrap()
-}
-
-// One thread, so that the logger set for this test sees the server's tasks too.
-#[tokio::test(flavor = "current_thread")]
-async fn a_flood_of_refusals_is_logged_a_kind_at_a_time_and_counted_in_full() {
-    let captured = Captured::default();
-    let _logger = tracing::subscriber::set_default(Log::new(captured.clone()));
-    let pki = Pki::new();
-    let served = Served::spawn(&pki, Options::default()).await;
-    let to = served.destination();
-    // In the trust domain and on neither list, and the gateway, which is
-    // listed and sends bodies that are not the schema.
-    let flooder = pki.client(&spiffe("acme", "flooder"));
-    let gateway = pki.client(&pki.gateway);
-
-    for _ in 0..40 {
-        let (status, _) = raw(&flooder, &to, Method::POST, "/v1/audit", b"{}").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _) = raw(&flooder, &to, Method::GET, "/nowhere", b"").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _) = raw(&gateway, &to, Method::POST, "/v1/audit", b"not json").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-    // Stopping the service writes the counts that no line has carried.
-    served.stop().await;
-
-    let written = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-    let mut accounted = 0_u64;
-    let mut full = 0_usize;
-    for line in written.lines().filter(|line| line.contains(" suppressed=")) {
-        accounted = accounted.saturating_add(number(line, "suppressed"));
-        if line.contains("message=\"request refused\"") {
-            accounted = accounted.saturating_add(1);
-            full += 1;
-        }
-    }
-    assert_eq!(accounted, 120, "every refusal is on a line or in a count:\n{written}");
-    // Three kinds of refusal, each written in full when it first happened (and
-    // again only if a whole interval passed in the middle of the test).
-    assert!(
-        (3..=6).contains(&full),
-        "{full} full lines for 120 refusals:\n{written}"
-    );
-    for (route, status, code) in [
-        ("/v1/audit", "403", "caller_not_allowed"),
-        ("other", "403", "caller_not_allowed"),
-        ("/v1/audit", "400", "malformed"),
-    ] {
-        let named = written.lines().any(|line| {
-            line.contains("message=\"request refused\"")
-                && line.contains(&format!("route=\"{route}\""))
-                && line.contains(&format!("status={status}"))
-                && line.contains(&format!("code=\"{code}\""))
-        });
-        assert!(named, "no full line for {route} {status} {code}:\n{written}");
-    }
-    assert!(written.contains("sa/flooder"), "{written}");
 }

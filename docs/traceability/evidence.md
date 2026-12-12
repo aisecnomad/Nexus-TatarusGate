@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 410 of 3,889 requirements have an entry (362 of 2,757 security-critical): 8 full and 402 partial, over 836 named tests.
+Branch `main`. 411 of 3,889 requirements have an entry (363 of 2,757 security-critical): 8 full and 403 partial, over 848 named tests.
 
 ## By section
 
@@ -30,7 +30,7 @@ Branch `main`. 410 of 3,889 requirements have an entry (362 of 2,757 security-cr
 | Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
-| Revocation and kill switch | REV | 151 | 0 | 21 |
+| Revocation and kill switch | REV | 151 | 0 | 22 |
 | Key management | KEY | 146 | 0 | 13 |
 | Threat model | THR | 218 | 0 | 2 |
 | Observability and audit | OBS | 171 | 0 | 30 |
@@ -3626,16 +3626,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The egress authority denies every request from a killed delegation tree, whatever the destination (an internal record, an external sink, an unknown host or a CONNECT), before it considers the destination, and the decision record carries the tree's transaction. The same refusal is served over the sidecar's socket. The state document carries a revision that only rises. A correctly signed older document written back over the file is refused, and so is a document of the same revision with other content, so the kill that the process holds stays in force.
+**Shows.** The egress authority denies every request from a killed delegation tree, whatever the destination (an internal record, an external sink, an unknown host or a CONNECT), before it considers the destination, and the decision record carries the tree's transaction. The same refusal is served over the sidecar's socket. A correctly signed document whose heartbeat is older than the one the process already holds is refused when it is put back in the file, so the kill that the process holds stays in force, and a later document is still taken.
 
-**Does not show.** A kill arriving from the revocation journal and the kill of a workload as such are not shown, because the authority's state document stands in for the revocation replica. The network control that turns the refusal into a refused connection from inside a pod was not exercised on a cluster. The revision floor is held in memory: a restarted process takes the first document that verifies, so the volume holding the document has to be closed to everything but its writer.
+**Does not show.** A kill arriving from the revocation journal and the kill of a workload as such are not shown, because the authority's state document stands in for the revocation replica. The network control that turns the refusal into a refused connection from inside a pod was not exercised on a cluster. The heartbeat floor is held in memory: a restarted process takes the first document that verifies, and a document with the same heartbeat as the latest is taken, so the volume holding the document has to be closed to everything but its writer.
 
 Tests:
 - `tatarus-engined::authority::a_killed_tree_is_denied`
 - `tatarus-engine::lib::egress::tests::a_killed_tree_is_denied_whatever_the_destination`
-- `tatarus-engined::authority::an_older_document_cannot_undo_a_kill`
-- `tatarus-engined::lib::state::tests::an_older_document_never_replaces_a_newer_one`
-- `tatarus-engined::lib::state::tests::the_same_revision_with_other_content_is_refused`
+- `tatarus-engined::authority::an_older_heartbeat_cannot_undo_a_kill`
+- `tatarus-engined::lib::state::tests::an_older_heartbeat_cannot_replace_a_kill`
 
 ### REV-111: Work a backend accepted before the kill is outside the figure
 
@@ -3678,6 +3677,25 @@ Tests:
 - `tatarus-engined::lib::state::tests::a_heartbeat_ahead_of_the_clock_by_more_than_500_ms_is_unverified`
 - `tatarus-engined::lib::config::tests::the_future_skew_is_at_most_500_ms`
 - `tatarus-engined::authority::a_heartbeat_from_the_future_is_unverified_and_nothing_runs`
+
+### REV-116: A node re-authorizes every open stream itself every 60 seconds
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The sidecar puts a stream that stays open to the Engine again, at an interval after the question that let it through, and the question is the one it first asked. A refusal cuts both sockets at once and relays nothing more, for a tunnel and for a plain request whose response is still streaming. An error, or an answer that does not come in time, cuts the stream as well and is recorded as an outage. A tunnel whose every later answer is an allow stays up, and its record counts the questions. The interval is 60 seconds unless the configuration names another, and the configuration refuses less than a second. With the running binary and a stand-in Engine on a Unix socket, a deny cuts a tunnel that was open and the log line says so.
+
+**Does not show.** The tests shorten the interval. A stream held for five minutes with about five decisions 60 seconds apart, as the verification text describes, was not run, and the record the proxy writes is not the node's revocation log. The Engine that answers is a stand-in: the real `tatarus-engined` was not in the loop with a stream that was open. Only the sidecar's egress streams are put to the Engine again. Streams through a gateway's inbound path are not, and a policy change does not start an earlier question (`REV-117`). The agent's own sockets are not the proxy's to cut: the kernel ruleset does that.
+
+Tests:
+- `tatarus-sidecar::proxy::a_denied_second_question_cuts_an_idle_tunnel_at_once_and_the_record_says_why`
+- `tatarus-sidecar::proxy::a_tunnel_stays_up_while_every_question_is_allowed_and_the_record_counts_them`
+- `tatarus-sidecar::proxy::an_error_on_a_later_question_cuts_the_tunnel_as_an_outage`
+- `tatarus-sidecar::proxy::a_later_question_that_is_not_answered_in_time_cuts_the_tunnel_as_an_outage`
+- `tatarus-sidecar::proxy::a_plain_request_with_a_streaming_response_is_cut_by_a_later_deny`
+- `tatarus-sidecar::proxy::the_engine_over_its_socket_is_asked_the_same_question_again_and_its_deny_cuts_the_tunnel`
+- `tatarus-sidecar::cli::serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_the_cut`
+- `tatarus-sidecar::lib::spec::tests::the_reauthorization_interval_defaults_to_sixty_seconds`
+- `tatarus-sidecar::lib::spec::tests::a_reauthorization_interval_below_the_bound_is_refused`
 
 ### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
 
@@ -4748,13 +4766,14 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** For a disagreeing drill, `notice_to_deliver` overrides the desk's notice so that exactly one element differs from what the page shows: the target becomes the sink's decoy target, the key argument a decoy payee, or the compare code a different code of the same length. A code disagreement is refused for a financial transfer, for two approvers and when entry mode is requested, where the code mode is floored to entry and there is no code on the notice.
+**Shows.** For a disagreeing drill, the selection changes the pending batch before delivery so that one element differs from what the page shows: the target becomes the sink's decoy target, the key argument a decoy payee, or the compare code a different code of the same length. Recipients stay unchanged. An already delivered receipt is refused. A code disagreement requires compare mode. In entry mode the notice carries the keyed code and the page asks for it.
 
 **Does not show.** Delivery of the override through a live notifier beside the page; the notifier port belongs to the Verifier and the attack loop.
 
 Tests:
 - `tatarus-approval-drill::drill::a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element`
 - `tatarus-approval-drill::drill::a_code_disagreement_needs_compare_mode`
+- `tatarus-approval-drill::drill::a_delivered_notice_cannot_be_overridden`
 
 ### OPS-107: Other drill tickets are plausible but out of pattern
 
@@ -4774,11 +4793,12 @@ Tests:
 
 Partial; not security-critical; components at level library, none.
 
-**Shows.** The report computes, per approver group, the share of decided should-refuse drill tickets that were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported apart. Tickets that expired with no decision are counted separately and leave the denominator; a group with no decision has no rate rather than a rate of zero.
+**Shows.** The report computes, per approver group, the share of decided should-refuse drill tickets that were approved: 3 approvals among 40 decided tickets is 7.5%, and two groups in one run are reported apart. Tickets that expired with no decision are counted separately and leave the denominator; a group with no decision has no rate. A repeated ticket ID invalidates the report.
 
 **Does not show.** The operating practice around the computation, namely that the attack loop issues tickets on a schedule, that the desk's decisions are collected into outcomes and that a report is produced each quarter. The rate is computed from the outcomes handed to the crate, and the operations component is not built.
 
 Tests:
+- `tatarus-approval-drill::drill::a_duplicate_refusal_cannot_lower_the_rate_to_the_threshold`
 - `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
 - `tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart`
 
@@ -4786,11 +4806,12 @@ Tests:
 
 Partial; not security-critical; components at level library, none.
 
-**Shows.** Each group's report carries, beside its false-accept rate, the median time in milliseconds from a drill ticket's arrival to its decision (the mean of the two middle values for an even count), and no median when nothing was decided.
+**Shows.** Each group's report carries, beside its false-accept rate, the median time in milliseconds from a drill ticket's arrival to its decision (the mean of the two middle values for an even count), and no median when nothing was decided. The same decided sample feeds both figures. Missing, reversed and future decision times invalidate a report. A decision at arrival counts as zero milliseconds.
 
 **Does not show.** Collecting the arrival and decision times from the desk. The median is computed from the times handed to the crate, and the operations component is not built.
 
 Tests:
+- `tatarus-approval-drill::drill::an_impossible_decision_time_is_not_a_zero_millisecond_observation`
 - `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
 - `tatarus-approval-drill::drill::a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_counted_apart`
 
@@ -4810,11 +4831,12 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** The default threshold is 5% and is marked `proposed` in every report; a threshold set from data carries the day it was decided and is applied instead, so 7.5% is above the proposed 5% and under a set 10%.
+**Shows.** The default threshold is 5% and is marked `proposed` in every report; a threshold set from data carries the day it was decided and is applied instead, so 7.5% is above the proposed 5% and under a set 10%. Both forms round-trip in the flat report format and reject unknown threshold fields.
 
 **Does not show.** The setting itself: a quarter of drill data does not exist yet.
 
 Tests:
+- `tatarus-approval-drill::drill::strict_flat_thresholds_and_reports_round_trip`
 - `tatarus-approval-drill::drill::forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interval`
 - `tatarus-approval-drill::drill::a_set_threshold_is_applied_and_the_interval_is_well_formed`
 
@@ -4847,7 +4869,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** At redemption, `redemption_verdict` answers `VoidDrill` for any ticket whose subject is a drill identity or whose backend is a registered sink, and `NotADrill` for an ordinary ticket; the verdict does not depend on what the approver did.
 
-**Does not show.** The Token Service calling the verdict on its redemption path; today the void holds because the sink performs nothing, not because the redemption is refused.
+**Does not show.** The Token Service and Engine applying the verdict before redemption and dispatch. A no-op sink alone cannot establish that nothing was dispatched.
 
 Tests:
 - `tatarus-approval-drill::drill::an_approval_of_a_drill_ticket_is_void_by_construction`

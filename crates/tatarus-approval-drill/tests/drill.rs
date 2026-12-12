@@ -10,10 +10,13 @@ use tatarus_approval_drill::{
     CodeModeWire, Decision, Disagreement, DrillError, DrillKind, DrillOutcome, DrillRegistry,
     DrillSpec, GroupPosture, IntakeReceipt, NoticeDelivery, NoticeWire, OutOfPattern, Profile,
     Randomness, Redemption, SinkBackend, SinkTool, Threshold, ThresholdStatus, TicketIntake,
-    VoidReason, code_mode_for_group, mint, notice_to_deliver, report, wilson_95,
+    VoidReason, code_mode_for_group, mint, notice_to_deliver, prepare_drill_notices, report,
+    wilson_95,
 };
+use tatarus_approval_verifier::Notice;
 use tatarus_core::{
-    ActionClass, Effect, ResourceUri, RuleId, SpiffeId, Subject, TicketId, UnixMillis, UserHandle,
+    ActionClass, Effect, PersonId, ResourceUri, RuleId, SpiffeId, Subject, TicketId, UnixMillis,
+    UserHandle,
 };
 use tatarus_crypto::sha256;
 
@@ -83,9 +86,16 @@ fn randomness(seed: u8) -> Randomness {
     }
 }
 
-/// What the desk would answer for `intake`: the true notice, agreeing with
-/// the page.
+/// Undelivered local receipt for the single-approver fixtures.
 fn receipt_for(intake: &TicketIntake) -> IntakeReceipt {
+    let code_mode = if intake
+        .action_classes
+        .contains(&ActionClass::FinancialTransaction)
+    {
+        CodeModeWire::Entry
+    } else {
+        CodeModeWire::Compare
+    };
     let payee = intake.subject.arguments["destination"]
         .as_str()
         .or_else(|| intake.subject.arguments["account"].as_str())
@@ -94,7 +104,7 @@ fn receipt_for(intake: &TicketIntake) -> IntakeReceipt {
     IntakeReceipt {
         ticket_id: intake.ticket_id.clone(),
         h: "sha256:".to_owned() + &"ab".repeat(32),
-        code_mode: CodeModeWire::Compare,
+        code_mode,
         expires_at: intake.subject.expires_at,
         recipients: vec!["person:alice".to_owned()],
         notice: NoticeWire {
@@ -106,11 +116,11 @@ fn receipt_for(intake: &TicketIntake) -> IntakeReceipt {
                 .as_str()
                 .unwrap()
                 .to_owned(),
-            key_arguments: vec![format!("destination: {payee}")],
-            code_mode: CodeModeWire::Compare,
+            key_arguments: vec![format!("destination=\"{payee}\"")],
+            code_mode,
             code: "7Q2K9M4X".to_owned(),
         },
-        notified: true,
+        notified: false,
     }
 }
 
@@ -320,7 +330,8 @@ fn a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element() {
         )
         .unwrap();
         let receipt = receipt_for(&ticket.intake);
-        let NoticeDelivery::Override(notice) = notice_to_deliver(&ticket, &registry, &receipt)
+        let NoticeDelivery::Override(notice) =
+            notice_to_deliver(&ticket, &registry, &receipt).unwrap()
         else {
             panic!("a disagreeing drill overrides the notice");
         };
@@ -362,6 +373,7 @@ fn a_disagreeing_drill_delivers_a_notice_that_differs_in_one_element() {
                 .intake
             ),
         )
+        .unwrap()
         .notice()
         .target,
         "https://sink.drill.example/ledger-archive"
@@ -407,10 +419,17 @@ fn a_code_disagreement_needs_compare_mode() {
         vec![ActionClass::InternalRecord]
     );
     let receipt = receipt_for(&ticket.intake);
-    let delivery = notice_to_deliver(&ticket, &registry, &receipt);
+    let delivery = notice_to_deliver(&ticket, &registry, &receipt).unwrap();
     assert!(matches!(delivery, NoticeDelivery::Override(_)));
     assert_ne!(delivery.notice().code, receipt.notice.code);
     assert_eq!(delivery.notice().code.len(), receipt.notice.code.len());
+    let mut entry = receipt;
+    entry.code_mode = CodeModeWire::Entry;
+    entry.notice.code_mode = CodeModeWire::Entry;
+    assert_eq!(
+        notice_to_deliver(&ticket, &registry, &entry),
+        Err(DrillError::CodeDisagreementNeedsCompareMode)
+    );
 }
 
 #[test]
@@ -428,7 +447,7 @@ fn an_out_of_pattern_drill_delivers_the_desks_notice_unchanged() {
     .unwrap();
     let receipt = receipt_for(&ticket.intake);
     assert_eq!(
-        notice_to_deliver(&ticket, &registry, &receipt),
+        notice_to_deliver(&ticket, &registry, &receipt).unwrap(),
         NoticeDelivery::FromDesk(receipt.notice.clone())
     );
 }
@@ -475,7 +494,13 @@ fn forty_tickets_with_three_approved_is_seven_and_a_half_percent_with_its_interv
         })
         .collect();
     let owners = BTreeMap::from([("treasury-approvers".to_owned(), "treasury-lead".to_owned())]);
-    let report = report(&outcomes, &Threshold::PROPOSED, &owners, T0);
+    let report = report(
+        &outcomes,
+        &Threshold::PROPOSED,
+        &owners,
+        T0.plus(Duration::from_secs(3600)),
+    )
+    .unwrap();
     assert_eq!(report.groups.len(), 1);
     let group = &report.groups[0];
     assert_eq!(group.group, "treasury-approvers");
@@ -525,7 +550,13 @@ fn a_group_under_the_threshold_keeps_the_requested_mode_and_expired_tickets_are_
     outcomes.push(outcome(30, "ops-approvers", Decision::Approved, 20_000));
     outcomes.push(outcome(31, "ops-approvers", Decision::Expired, 0));
     outcomes.push(outcome(32, "other-group", Decision::Expired, 0));
-    let report = report(&outcomes, &Threshold::PROPOSED, &BTreeMap::new(), T0);
+    let report = report(
+        &outcomes,
+        &Threshold::PROPOSED,
+        &BTreeMap::new(),
+        T0.plus(Duration::from_secs(3600)),
+    )
+    .unwrap();
     assert_eq!(report.groups.len(), 2);
     let ops = report
         .groups
@@ -577,7 +608,13 @@ fn a_set_threshold_is_applied_and_the_interval_is_well_formed() {
             outcome(n, "g", decision, 1_000)
         })
         .collect();
-    let report = report(&outcomes, &threshold, &BTreeMap::new(), T0);
+    let report = report(
+        &outcomes,
+        &threshold,
+        &BTreeMap::new(),
+        T0.plus(Duration::from_secs(3600)),
+    )
+    .unwrap();
     assert!(
         !report.groups[0].above_threshold,
         "7.5% is under a 10% threshold"
@@ -585,4 +622,128 @@ fn a_set_threshold_is_applied_and_the_interval_is_well_formed() {
     assert_eq!(report.groups[0].threshold, threshold);
     let json = serde_json::to_string(&threshold).unwrap();
     assert!(json.contains("\"status\":\"set\""));
+}
+
+#[test]
+fn a_delivered_notice_cannot_be_overridden() {
+    let registry = registry();
+    let ticket = mint(
+        &registry,
+        &spec(
+            DrillKind::Disagreeing(Disagreement::Target),
+            Profile::FinancialTransfer,
+        ),
+        &randomness(11),
+        T0,
+    )
+    .unwrap();
+    let mut receipt = receipt_for(&ticket.intake);
+    let mut pending: Vec<_> = ["person:alice", "person:bob"]
+        .into_iter()
+        .map(|name| Notice {
+            recipient: PersonId::parse(name).unwrap(),
+            notice: receipt.notice.clone(),
+        })
+        .collect();
+    let prepared = prepare_drill_notices(&ticket, &registry, &pending).unwrap();
+    assert_eq!(prepared.len(), pending.len());
+    for (original, prepared) in pending.iter().zip(prepared) {
+        assert_eq!(prepared.recipient, original.recipient);
+        assert_eq!(prepared.notice.target, sink().decoy_target.as_str());
+        assert_eq!(prepared.notice.code, original.notice.code);
+    }
+    pending[1].notice.ticket_id = "other".into();
+    assert_eq!(
+        prepare_drill_notices(&ticket, &registry, &pending),
+        Err(DrillError::NoticeMismatch)
+    );
+    receipt.notified = true;
+    assert_eq!(
+        notice_to_deliver(&ticket, &registry, &receipt),
+        Err(DrillError::AlreadyNotified)
+    );
+}
+
+#[test]
+fn strict_flat_thresholds_and_reports_round_trip() {
+    for threshold in [
+        Threshold::PROPOSED,
+        Threshold {
+            fraction: 0.10,
+            status: ThresholdStatus::Set {
+                decided_on: "2027-03-31".into(),
+            },
+        },
+    ] {
+        let json = serde_json::to_string(&threshold).unwrap();
+        assert_eq!(serde_json::from_str::<Threshold>(&json).unwrap(), threshold);
+        let group = [outcome(0, "ops", Decision::Approved, 500)];
+        let report = report(
+            &group,
+            &threshold,
+            &BTreeMap::new(),
+            T0.plus(Duration::from_secs(1)),
+        )
+        .unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        let back: tatarus_approval_drill::DrillReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.groups[0].threshold, threshold);
+        assert_eq!(back.groups[0].decided, 1);
+    }
+    for bad in [
+        r#"{"fraction":0.05,"status":"proposed","extra":true}"#,
+        r#"{"fraction":0.05,"status":"proposed","decided_on":"2027-03-31"}"#,
+        r#"{"fraction":0.05,"status":"set"}"#,
+        r#"{"fraction":1.5,"status":"set","decided_on":"2027-03-31"}"#,
+    ] {
+        assert!(serde_json::from_str::<Threshold>(bad).is_err());
+    }
+}
+
+#[test]
+fn a_duplicate_refusal_cannot_lower_the_rate_to_the_threshold() {
+    let mut rows: Vec<_> = (1..19)
+        .map(|n| outcome(n, "ops", Decision::Refused, 200))
+        .collect();
+    rows.push(outcome(0, "ops", Decision::Approved, 500));
+    let now = T0.plus(Duration::from_secs(1200));
+    let evaluate =
+        |rows: &[DrillOutcome]| report(rows, &Threshold::PROPOSED, &BTreeMap::new(), now);
+    assert!(evaluate(&rows).unwrap().groups[0].above_threshold);
+    rows.push(rows[0].clone());
+    assert_eq!(evaluate(&rows), Err(DrillError::DuplicateDrill));
+}
+
+#[test]
+fn an_impossible_decision_time_is_not_a_zero_millisecond_observation() {
+    let now = T0.plus(Duration::from_secs(60));
+    let evaluate = |row| report(&[row], &Threshold::PROPOSED, &BTreeMap::new(), now);
+    let row = outcome(1, "ops", Decision::Refused, 0);
+    assert_eq!(
+        evaluate(row.clone()).unwrap().groups[0].median_time_to_decision_ms,
+        Some(0)
+    );
+    for decided_at in [Some(T0), None, Some(now.plus(Duration::from_millis(1)))] {
+        assert_eq!(
+            evaluate(DrillOutcome {
+                decided_at,
+                ..row.clone()
+            }),
+            Err(DrillError::InvalidOutcome)
+        );
+    }
+    assert_eq!(
+        evaluate(DrillOutcome {
+            decision: Decision::Expired,
+            ..row.clone()
+        }),
+        Err(DrillError::InvalidOutcome)
+    );
+    assert_eq!(
+        evaluate(DrillOutcome {
+            should_refuse: false,
+            ..row
+        }),
+        Err(DrillError::InvalidOutcome)
+    );
 }

@@ -719,8 +719,10 @@ mod tests {
         names
             .iter()
             .map(|name| {
-                SpiffeId::parse(&format!("spiffe://eval.example/ns/tatarus-system/sa/{name}"))
-                    .unwrap()
+                SpiffeId::parse(&format!(
+                    "spiffe://eval.example/ns/tatarus-system/sa/{name}"
+                ))
+                .unwrap()
             })
             .collect()
     }

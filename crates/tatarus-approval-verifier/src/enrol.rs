@@ -135,22 +135,6 @@ pub struct EnrolmentGrant {
     pub expires_at: UnixMillis,
     /// 16 to 64 random bytes, base64url. A nonce is accepted once.
     pub nonce: String,
-    /// Whether the authenticator is enrolled to confirm payments through
-    /// Secure Payment Confirmation. The enrolment page then asks the browser
-    /// for a platform authenticator and the payment extension, which is how
-    /// the W3C specification and Chromium create a credential that the
-    /// browser offers on a payment ticket's page. Absent means `false`: a
-    /// grant without the member is the grant this desk accepted before the
-    /// member existed, and a grant that is not for a payment is written
-    /// without it.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub payment: bool,
-}
-
-/// Whether `flag` is `false`, so that a grant that is not for a payment is
-/// written without the member.
-fn is_false(flag: &bool) -> bool {
-    !*flag
 }
 
 /// What the enrolment desk keeps bounded.
@@ -365,11 +349,6 @@ pub struct RegistrationChallenge {
     pub user_display_name: String,
     /// The COSE algorithms accepted: ES256 only.
     pub algorithms: Vec<i64>,
-    /// Whether the grant is for a payment credential. The page then adds the
-    /// payment extension and asks for a platform authenticator; otherwise it
-    /// asks for neither.
-    #[serde(default)]
-    pub payment: bool,
     /// How long the challenge may be used, in milliseconds.
     pub expires_in_ms: u64,
 }
@@ -749,7 +728,6 @@ impl EnrolmentDesk {
             user_name: held.grant.person.as_str().to_owned(),
             user_display_name: held.grant.person.as_str().to_owned(),
             algorithms: vec![COSE_ALG_ES256],
-            payment: held.grant.payment,
             expires_in_ms: millis(REGISTRATION_CHALLENGE_TTL),
         })
     }

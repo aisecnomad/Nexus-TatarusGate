@@ -410,6 +410,7 @@ impl LocalDesk {
         }
 
         let min_read_duration = spec.min_read_duration;
+        let distinct_people = spec.distinct_person_across_rules;
         let ticket = match &route {
             Some(route) => Ticket::register_payment(spec, route, &inner.registry, &exclusions),
             None => Ticket::register(spec, &inner.registry, &exclusions),
@@ -454,6 +455,34 @@ impl LocalDesk {
                 }));
             }
             by_rule.insert(rule.clone(), eligible);
+        }
+        // Registration checked the full rota. A payment instrument can
+        // leave each rule individually staffed but unable to fill all seats
+        // with distinct people. Reuse the library's matching check on the
+        // actual notice recipients without changing live submission checks.
+        if route.is_some() && distinct_people && by_rule.len() > 1 {
+            let mut groups = BTreeMap::<GroupName, BTreeSet<PersonId>>::new();
+            for (rule, hold) in ticket.holds() {
+                if let Approvers::Group { group, .. } = &hold.approvers
+                    && let Some(people) = by_rule.get(rule)
+                {
+                    groups
+                        .entry(group.clone())
+                        .or_default()
+                        .extend(people.iter().cloned());
+                }
+            }
+            let mut available = exclusions.clone();
+            available.live_group_members = Some(groups);
+            tatarus_approval::check_on_duty_availability(
+                &inner.registry,
+                &ticket.holds().values().cloned().collect::<Vec<_>>(),
+                ticket.subject(),
+                &available,
+                distinct_people,
+                now,
+            )
+            .map_err(IntakeError::Refused)?;
         }
         let recipients: BTreeSet<_> = by_rule.values().flatten().cloned().collect();
         let code_mode = match ticket.code_mode() {
@@ -540,12 +569,18 @@ impl LocalDesk {
             .map_err(|_| DeskError::Ticket(ApprovalError::Crypto))?;
         let (view, _) =
             render_views(&held.ticket, &held.display, Some(&key)).map_err(DeskError::Ticket)?;
+        let now = self.clock.now();
+        let payment = held
+            .ticket
+            .payment()
+            .map(|confirmation| payment_wire(confirmation, &inner.registry, &held.recipients, now));
         Ok(page_model(
             &held.ticket,
             view,
             self.rp.rp_id(),
-            self.clock.now(),
+            now,
             held.min_read_duration,
+            payment,
         ))
     }
 
@@ -816,6 +851,7 @@ fn page_model(
     rp_id: &str,
     now: UnixMillis,
     min_read_duration: Duration,
+    payment: Option<PaymentWire>,
 ) -> PageModel {
     let holds = ticket
         .holds()
@@ -899,14 +935,19 @@ fn page_model(
         challenge_ttl_ms: millis(CHALLENGE_TTL),
         sanitized_chars: view.total_sanitized_chars,
         truncated_fields: view.total_truncated_fields,
-        payment: ticket.payment().map(payment_wire),
+        payment,
     }
 }
 
 /// What the browser's dialog shows, read back from the exact payment data the
 /// library requires in the signed client data, so the page and the desk
 /// cannot disagree about it.
-fn payment_wire(payment: &PaymentConfirmation) -> PaymentWire {
+fn payment_wire(
+    payment: &PaymentConfirmation,
+    registry: &Registry,
+    recipients: &BTreeMap<RuleId, BTreeSet<PersonId>>,
+    now: UnixMillis,
+) -> PaymentWire {
     let display = payment.display();
     let text = |path: &[&str]| -> String {
         let mut value: Option<&Value> = Some(display);
@@ -923,6 +964,17 @@ fn payment_wire(payment: &PaymentConfirmation) -> PaymentWire {
         instrument_icon: text(&["instrument", "icon"]),
         credential_ids: payment
             .credential_ids()
+            .filter(|id| {
+                registry
+                    .approver_by_credential_id(id)
+                    .is_some_and(|(person, credential)| {
+                        !person.revoked
+                            && credential.enrolled_at <= now
+                            && recipients
+                                .values()
+                                .any(|people| people.contains(&person.person))
+                    })
+            })
             .map(|id| id.as_str().to_owned())
             .collect(),
     }

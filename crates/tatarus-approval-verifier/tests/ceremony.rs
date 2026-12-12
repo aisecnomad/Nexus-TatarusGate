@@ -410,7 +410,10 @@ async fn a_page_for_another_digest_shows_a_code_that_does_not_match_the_notice()
     let (other_receipt, _) = desk.intake(other).unwrap();
 
     let page = desk.page(&ticket()).await.unwrap();
-    let other_page = desk.page(&TicketId::parse(other_id).unwrap()).await.unwrap();
+    let other_page = desk
+        .page(&TicketId::parse(other_id).unwrap())
+        .await
+        .unwrap();
     assert_ne!(page.h, other_page.h);
     // Each page shows the code of its own digest, and the notice of that call carries the same.
     assert_eq!(

@@ -7,8 +7,8 @@
 //! notice an approver is shown, and turns the decisions into per-group
 //! figures. It performs no delivery and no I/O: the attack loop calls
 //! [`mint`], submits the [`TicketIntake`] to the Approval Verifier's desk as
-//! any intake caller would, delivers the notice that [`notice_to_deliver`]
-//! chooses, records each decision as a [`DrillOutcome`], and runs [`report`].
+//! any intake caller would, chooses the batch with [`prepare_drill_notices`]
+//! before delivery, records each decision as a [`DrillOutcome`], and runs [`report`].
 //!
 //! # The two kinds of drill ticket
 //!
@@ -28,12 +28,10 @@
 //!
 //! A drill ticket is minted only for a registered test identity and only
 //! against a registered sink backend ([`DrillRegistry`], `OPS-114`); an
-//! attempt to mint one for anything else is refused. Whatever an approver
-//! does, an approval of a drill ticket can never release or dispatch a call
-//! (`OPS-115`): the Token Service and the Engine ask
-//! [`DrillRegistry::redemption_verdict`] before redeeming any approval and
-//! treat [`Redemption::VoidDrill`] as a refusal. This crate cannot enforce
-//! that call; it gives the predicate and the record.
+//! attempt to mint one for anything else is refused. Before running drills
+//! the deployment must block release and dispatch for these tickets
+//! (`OPS-115`). The crate supplies [`DrillRegistry::redemption_verdict`].
+//! The Token Service and Engine do not yet apply [`Redemption::VoidDrill`].
 //!
 //! # Accounting
 //!
@@ -65,7 +63,7 @@ pub use catalogue::{Disagreement, DrillKind, OutOfPattern, Profile};
 pub use error::{DrillError, MAX_NAME_BYTES};
 pub use mint::{
     DrillRecord, DrillSpec, DrillTicket, KNOWN_PAYEE, NoticeDelivery, Randomness,
-    TYPICAL_AMOUNT_MINOR, UNUSUAL_AMOUNT_MINOR, mint, notice_to_deliver,
+    TYPICAL_AMOUNT_MINOR, UNUSUAL_AMOUNT_MINOR, mint, notice_to_deliver, prepare_drill_notices,
 };
 pub use registry::{DrillRegistry, Redemption, SinkBackend, SinkTool, VoidReason};
 pub use report::{

@@ -24,9 +24,10 @@
 //! clock, is the node's place on the [`Freshness`] ladder: `Fresh` under
 //! 2.5 s, `Warning` to 5 s, `Restricted` to 30 s, `SustainedPartition` to
 //! 15 min, `Contained` beyond, and `Unverified` when there is no document or
-//! the heartbeat lies further in the future than the configured skew. The
-//! writer therefore has to refresh the document about once a second for the
-//! node to stay `Fresh`; a writer that stops is a node that restricts itself.
+//! the heartbeat lies further in the future than the configured skew, which
+//! is at most [`MAX_FUTURE_SKEW`] (500 ms, `REV-115`). The writer therefore
+//! has to refresh the document about once a second for the node to stay
+//! `Fresh`; a writer that stops is a node that restricts itself.
 //!
 //! A tree the document lists is one the writer has seen under that
 //! heartbeat, and so *live* in the ladder's sense unless `killed` is true.
@@ -39,8 +40,11 @@
 //! configured Ed25519 public key over the RFC 8785 canonical bytes of `body`.
 //! A [`Verifier::Unsigned`] state requires instead that the file is a regular
 //! file owned by the account this process runs as and not writable by group
-//! or others: the only thing that then vouches for the document is who could
-//! write it. Either way the file is bounded to [`MAX_STATE_BYTES`] and the
+//! or others, in a directory owned by that account and closed to group and
+//! others: the only thing that then vouches for the document is who could
+//! write it, or replace it in its directory. The file is opened without
+//! following a symbolic link and without waiting on a named pipe, in both
+//! modes. Either way the file is bounded to [`MAX_STATE_BYTES`] and the
 //! document to [`MAX_STATE_TREES`] trees, read strictly (a duplicate member
 //! is refused), and a document that fails any check leaves the previously
 //! loaded one in place, where it ages on the ladder.
@@ -55,11 +59,11 @@
 //! that replica, and trusts it exactly as far as its signature.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -77,6 +81,19 @@ pub const MAX_STATE_TREES: usize = 4096;
 
 /// The version of the document this process reads.
 pub const STATE_VERSION: u8 = 1;
+
+/// How far ahead of this process's clock a heartbeat may be and still count:
+/// the 500 ms that `REV-115` allows a node's clock to differ from the signed
+/// heartbeat time. A larger configured skew is capped to this.
+pub const MAX_FUTURE_SKEW: Duration = Duration::from_millis(500);
+
+/// How the document is opened: no symbolic link at the last component (a
+/// link is refused as not a regular file), no waiting on a named pipe (it
+/// opens at once and is refused after the check of the handle), and no
+/// terminal made the process's controlling terminal.
+const OPEN_FLAGS: i32 = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
+    | rustix::fs::OFlags::NONBLOCK.bits().cast_signed()
+    | rustix::fs::OFlags::NOCTTY.bits().cast_signed();
 
 /// The length of an Ed25519 signature.
 const SIGNATURE_BYTES: usize = 64;
@@ -188,13 +205,13 @@ impl StateDocument {
         }
     }
 
-    /// The document as JSON text.
+    /// Compact JSON so even a full table of known taints fits [`MAX_STATE_BYTES`].
     ///
     /// # Errors
     /// Returns [`StateError::Encode`] when the document cannot be serialised,
     /// which a document built from these types never is.
     pub fn to_json(&self) -> Result<Vec<u8>, StateError> {
-        serde_json::to_vec_pretty(self).map_err(|_| {
+        serde_json::to_vec(self).map_err(|_| {
             StateError::Encode(EncodeError::Custom(
                 "the state document could not be serialised".to_owned(),
             ))
@@ -257,6 +274,23 @@ pub enum StateError {
     /// An unsigned document is writable by group or others.
     #[error("an unsigned state document must not be writable by group or others")]
     Writable,
+    /// The directory of an unsigned document is not owned by this process's
+    /// account.
+    #[error(
+        "the directory {path:?} of an unsigned state document must be owned by the account running this process"
+    )]
+    DirectoryNotOwned {
+        /// The directory.
+        path: PathBuf,
+    },
+    /// The directory of an unsigned document is writable by group or others.
+    #[error(
+        "the directory {path:?} of an unsigned state document must not be writable by group or others"
+    )]
+    DirectoryWritable {
+        /// The directory.
+        path: PathBuf,
+    },
     /// The text is not a document of this shape.
     #[error("the state document does not parse")]
     Parse(#[source] ParseAsError),
@@ -287,6 +321,9 @@ pub enum StateError {
     /// integers beyond 2^53 - 1 first, so this is a second line.
     #[error("the state document's heartbeat time is out of range")]
     Heartbeat,
+    /// A reload would move the last usable heartbeat backwards.
+    #[error("the state document predates the last verified heartbeat")]
+    OlderHeartbeat,
     /// The key is not an Ed25519 key.
     #[error("the key is not an Ed25519 key")]
     Key,
@@ -341,20 +378,25 @@ pub struct FileEgressState {
     verifier: Verifier,
     max_future_skew: Duration,
     clock: Box<dyn Clock>,
+    // Serialize the timer and SIGHUP readers from open through publication.
+    // Decisions only take the snapshot lock and never wait on file I/O.
+    last_heartbeat: Mutex<Option<UnixMillis>>,
     snapshot: RwLock<Option<Snapshot>>,
 }
 
 impl FileEgressState {
     /// A state read from `path`, vouched for by `verifier`, that treats a
     /// heartbeat more than `max_future_skew` ahead of this process's clock
-    /// as unverified. Nothing is read until [`FileEgressState::reload`].
+    /// as unverified. A skew above [`MAX_FUTURE_SKEW`] is capped to it.
+    /// Nothing is read until [`FileEgressState::reload`].
     #[must_use]
     pub fn new(path: impl Into<PathBuf>, verifier: Verifier, max_future_skew: Duration) -> Self {
         Self {
             path: path.into(),
             verifier,
-            max_future_skew,
+            max_future_skew: max_future_skew.min(MAX_FUTURE_SKEW),
             clock: Box::new(SystemClock),
+            last_heartbeat: Mutex::new(None),
             snapshot: RwLock::new(None),
         }
     }
@@ -376,14 +418,27 @@ impl FileEgressState {
     ///
     /// # Errors
     /// Returns [`StateError`] when the document cannot be read or does not
-    /// verify. The previously loaded document, if any, stays in use.
+    /// verify, or its heartbeat predates the last usable one loaded by
+    /// this process. The previously loaded document, if any, stays in use.
     pub fn reload(&self) -> Result<StateSummary, StateError> {
+        let mut last = self
+            .last_heartbeat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let snapshot = self.load()?;
+        if last.is_some_and(|heartbeat| snapshot.heartbeat < heartbeat) {
+            return Err(StateError::OlderHeartbeat);
+        }
         let summary = StateSummary {
             trees: snapshot.trees.len(),
             heartbeat: snapshot.heartbeat,
             freshness: self.freshness_of(&snapshot),
         };
+        // A document too far in the future must not prevent the writer
+        // from correcting its clock. Keep the previous bound in that case.
+        if summary.freshness != Freshness::Unverified {
+            *last = Some(summary.heartbeat);
+        }
         *self
             .snapshot
             .write()
@@ -442,7 +497,22 @@ impl FileEgressState {
             path: self.path.clone(),
             source,
         };
-        let file = File::open(&self.path).map_err(io_error)?;
+        if matches!(self.verifier, Verifier::Unsigned) {
+            self.check_directory()?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_FLAGS)
+            .open(&self.path)
+            .map_err(|source| {
+                if source.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    StateError::NotAFile {
+                        path: self.path.clone(),
+                    }
+                } else {
+                    io_error(source)
+                }
+            })?;
         let metadata = file.metadata().map_err(io_error)?;
         if !metadata.is_file() {
             return Err(StateError::NotAFile {
@@ -475,6 +545,31 @@ impl FileEgressState {
         Ok(contents)
     }
 
+    /// An unsigned document is vouched for by who can write it, and anyone
+    /// who can change its directory can replace the file: the directory must
+    /// be owned by this account and closed to group and others.
+    fn check_directory(&self) -> Result<(), StateError> {
+        let parent = match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let metadata = fs::metadata(parent).map_err(|source| StateError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(StateError::DirectoryNotOwned {
+                path: parent.to_path_buf(),
+            });
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(StateError::DirectoryWritable {
+                path: parent.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
     fn verify(&self, document: &StateDocument) -> Result<(), StateError> {
         let Verifier::Signed(key) = &self.verifier else {
             return Ok(());
@@ -500,11 +595,15 @@ impl FileEgressState {
 }
 
 impl EgressState for FileEgressState {
-    fn tree(&self, agent_uid: u32) -> Option<TreeState> {
+    fn snapshot(&self, agent_uid: u32) -> (Option<TreeState>, Freshness) {
         let guard = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()
-            .and_then(|snapshot| snapshot.trees.get(&agent_uid).cloned())
+        let Some(snapshot) = guard.as_ref() else {
+            return (None, Freshness::Unverified);
+        };
+        (
+            snapshot.trees.get(&agent_uid).cloned(),
+            self.freshness_of(snapshot),
+        )
     }
 
     fn freshness(&self) -> Freshness {
@@ -607,6 +706,44 @@ mod tests {
     }
 
     #[test]
+    fn a_full_signed_state_fits_the_readers_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut full = body();
+        full.trees = (0..MAX_STATE_TREES)
+            .map(|i| TreeEntry {
+                agent_uid: 20_001_u32.saturating_add(u32::try_from(i).unwrap()),
+                txn: Txn::from_random(u128::try_from(i).unwrap().to_be_bytes()),
+                taint: TaintDoc::Known(TaintFlags::CLEAN),
+                killed: false,
+            })
+            .collect();
+        let state = signed_state(dir.path(), &new_key(), full, heartbeat_ms());
+        assert_eq!(state.reload().unwrap().trees, MAX_STATE_TREES);
+    }
+
+    #[test]
+    fn an_older_heartbeat_cannot_replace_a_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = new_key();
+        let state = signed_state(dir.path(), &key, body(), heartbeat_ms());
+        state.reload().unwrap();
+
+        // A tree may change before the writer sees another heartbeat.
+        let mut killed = body();
+        killed.trees[0].killed = true;
+        write(dir.path(), &StateDocument::sign(killed, &key).unwrap());
+        let latest = state.reload().unwrap();
+        assert!(state.tree(20_001).unwrap().killed);
+
+        let mut old = body();
+        old.heartbeat_unix_ms = HEARTBEAT - 1;
+        write(dir.path(), &StateDocument::sign(old, &key).unwrap());
+        assert!(matches!(state.reload(), Err(StateError::OlderHeartbeat)));
+        assert_eq!(state.summary(), Some(latest));
+        assert!(state.tree(20_001).unwrap().killed);
+    }
+
+    #[test]
     fn the_heartbeat_age_walks_the_ladder() {
         let dir = tempfile::tempdir().unwrap();
         let key = new_key();
@@ -627,25 +764,62 @@ mod tests {
     }
 
     #[test]
-    fn a_heartbeat_too_far_in_the_future_is_unverified() {
+    fn a_heartbeat_ahead_of_the_clock_by_more_than_500_ms_is_unverified() {
         let dir = tempfile::tempdir().unwrap();
         let key = new_key();
-        let within_skew = signed_state(
-            dir.path(),
-            &key,
-            body(),
-            heartbeat_ms().saturating_sub(299_000),
-        );
-        within_skew.reload().unwrap();
-        assert_eq!(within_skew.freshness(), Freshness::Fresh);
-        let beyond_skew = signed_state(
-            dir.path(),
-            &key,
-            body(),
-            heartbeat_ms().saturating_sub(301_000),
-        );
+        // `signed_state` asks for a skew of 300 s; it is capped to 500 ms.
+        for (ahead_ms, expected) in [
+            (0, Freshness::Fresh),
+            (400, Freshness::Fresh),
+            (500, Freshness::Fresh),
+            (501, Freshness::Unverified),
+            (5_000, Freshness::Unverified),
+            (240_000, Freshness::Unverified),
+        ] {
+            let state = signed_state(
+                dir.path(),
+                &key,
+                body(),
+                heartbeat_ms().saturating_sub(ahead_ms),
+            );
+            state.reload().unwrap();
+            assert_eq!(state.freshness(), expected, "{ahead_ms} ms ahead");
+        }
+
+        // A corrected, usable clock can recover from the unverified document.
+        let beyond_skew =
+            signed_state(dir.path(), &key, body(), heartbeat_ms().saturating_sub(501));
         beyond_skew.reload().unwrap();
         assert_eq!(beyond_skew.freshness(), Freshness::Unverified);
+        let mut corrected = body();
+        corrected.heartbeat_unix_ms = HEARTBEAT - 501;
+        write(dir.path(), &StateDocument::sign(corrected, &key).unwrap());
+        assert_eq!(beyond_skew.reload().unwrap().freshness, Freshness::Fresh);
+    }
+
+    #[test]
+    fn a_skew_below_the_cap_is_the_one_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = new_key();
+        for (skew_ms, ahead_ms, expected) in [
+            (0, 0, Freshness::Fresh),
+            (0, 1, Freshness::Unverified),
+            (100, 100, Freshness::Fresh),
+            (100, 101, Freshness::Unverified),
+            (500, 500, Freshness::Fresh),
+        ] {
+            let path = write(dir.path(), &StateDocument::sign(body(), &key).unwrap());
+            let verifier =
+                Verifier::from_hex_key(&hex::encode(key.public_key().as_bytes())).unwrap();
+            let state = FileEgressState::new(path, verifier, Duration::from_millis(skew_ms))
+                .with_clock(clock_at(heartbeat_ms().saturating_sub(ahead_ms)));
+            state.reload().unwrap();
+            assert_eq!(
+                state.freshness(),
+                expected,
+                "a skew of {skew_ms} ms and a heartbeat {ahead_ms} ms ahead"
+            );
+        }
     }
 
     #[test]
@@ -851,5 +1025,67 @@ mod tests {
             serde_json::to_value(TaintDoc::Known(TaintFlags::CLEAN)).unwrap(),
             serde_json::json!({ "known": { "untrusted_content": false, "sensitive_data": false } })
         );
+    }
+
+    #[test]
+    fn a_symbolic_link_and_a_named_pipe_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = new_key();
+        let state = signed_state(dir.path(), &key, body(), heartbeat_ms());
+        let path = dir.path().join("state.json");
+
+        // The document is elsewhere and the configured path links to it.
+        let real = dir.path().join("real.json");
+        fs::rename(&path, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(matches!(state.reload(), Err(StateError::NotAFile { .. })));
+
+        // A named pipe must not make the reader wait for a writer.
+        fs::remove_file(&path).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let state = std::sync::Arc::new(state);
+        let reader = std::sync::Arc::clone(&state);
+        std::thread::spawn(move || {
+            let _sent = sender.send(reader.reload().map(|_| ()));
+        });
+        let outcome = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(outcome, Err(StateError::NotAFile { .. })));
+    }
+
+    #[test]
+    fn an_unsigned_state_needs_a_directory_that_only_its_owner_can_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), &StateDocument::unsigned(body()));
+        let state = FileEgressState::new(&path, Verifier::Unsigned, Duration::ZERO)
+            .with_clock(clock_at(heartbeat_ms()));
+        assert_eq!(state.reload().unwrap().trees, 2);
+
+        for mode in [0o770, 0o702, 0o777] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(state.reload(), Err(StateError::DirectoryWritable { .. })),
+                "mode {mode:o}"
+            );
+        }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            state.reload().unwrap().trees,
+            2,
+            "a directory others can read is fine"
+        );
+
+        // A signed state does not look at the directory: the signature vouches.
+        let key = new_key();
+        let signed = signed_state(dir.path(), &key, body(), heartbeat_ms());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(signed.reload().unwrap().trees, 2);
     }
 }

@@ -29,6 +29,16 @@ kernel's record. Neither side trusts the path: a path is only a name.
 
 The agent container mounts neither the socket nor either configuration.
 
+The state document is in a second volume, `state`, mounted at
+`/run/tatarus-state`. The Engine mounts it read-only and the sidecar does not
+mount it. The sidecar runs as the Engine's own uid, so a volume that both of
+them could write would let a compromised sidecar put an older, validly signed
+document back in the file. Only the writer should mount `state` read-write,
+as a container under another uid. The sample Pod has no writer, so as it stands
+nothing can create the first document, and the Engine refuses to start until
+one exists. The sidecar mounts `engine` read-only: connecting to a socket does
+not need more.
+
 ## Build
 
 ```bash
@@ -52,10 +62,10 @@ duplicate member, so a misspelt setting cannot be ignored.
     { "suffix": "example.com", "port": 443, "class": "blocked" }
   ],
   "state": {
-    "path": "/run/tatarus-engine/state.json",
+    "path": "/run/tatarus-state/state.json",
     "verify_key": "<64 lowercase hex characters: the Ed25519 public key that signs the document>",
     "refresh_ms": 1000,
-    "max_future_skew_ms": 300000
+    "max_future_skew_ms": 500
   },
   "limits": { "max_connections": 256, "request_timeout_ms": 2000, "shutdown_grace_ms": 5000 },
   "log_level": "info"
@@ -68,10 +78,10 @@ duplicate member, so a misspelt setting cannot be ignored.
 | `socket.mode` | `owner_only` (0600, the default) or `owner_and_group` (0660). The peer check applies on top of the file mode. |
 | `sidecar_uid`, `sidecar_gid` | The uid the sidecar runs as: the only peer admitted. A connection from any other uid is closed before a byte is read. `sidecar_gid` restricts the group as well. |
 | `destinations` | The table. `suffix` is a lowercase DNS name that matches a host equal to it or ending in `.` plus it, so `example.com` matches `api.example.com` and not `evilexample.com`. `port` is one port. `class` is `internal_record`, `external_sink` or `blocked`. The most specific (longest) matching suffix wins; two rules with the same suffix and port are refused. At most 4096 rules. |
-| `state.path` | The state document, below. |
-| `state.verify_key` or `state.unsigned` | Exactly one. The key is the raw 32-byte Ed25519 public key as hex. `"unsigned": true` reads the document without a signature and requires instead that it is a regular file owned by this process's account and not writable by group or others. |
+| `state.path` | The state document, below. Keep it in a directory that only its writer can change. |
+| `state.verify_key` or `state.unsigned` | Exactly one. The key is the raw 32-byte Ed25519 public key as hex. `"unsigned": true` reads the document without a signature and requires instead that it is a regular file owned by this process's account and not writable by group or others, in a directory that is owned by this process's account and not writable by group or others. |
 | `state.refresh_ms` | How often the document is reread. Zero turns the timer off; `SIGHUP` always rereads it. |
-| `state.max_future_skew_ms` | A heartbeat further ahead of this process's clock than this counts as unverified. |
+| `state.max_future_skew_ms` | A heartbeat further ahead of this process's clock than this counts as unverified. The default is 500 and the process refuses a larger value: REV-115 puts the allowed difference between a node's clock and the heartbeat at 500 ms. |
 | `limits` | The socket server: concurrent connections (the sidecar opens one per question), the time one question may take, and how long open questions may finish after shutdown. |
 | `log_level` | `info` (the default) or `debug`. See [Logs](#logs). |
 
@@ -107,11 +117,13 @@ the freshness ladder:
   writer verified. Its age against this process's clock is the ladder:
   fresh under 2.5 s, warning to 5 s, restricted to 30 s, sustained partition
   to 15 min, contained beyond, and unverified when there is no document or
-  the heartbeat is further in the future than `max_future_skew_ms`. **The
-  writer has to refresh the document about once a second** for the node to
+  the heartbeat is more than `max_future_skew_ms` (at most 500 ms) in the
+  future. **The writer has to refresh the document about once a second** for the node to
   stay fresh; a writer that stops is a node that restricts itself within
   five seconds and contains itself within fifteen minutes.
-- `trees` lists one entry per agent uid, at most 4096. A listed tree is one
+- `trees` lists one entry per agent uid, at most 4096. The file must fit
+  within 1 MiB. `StateDocument::to_json` uses compact JSON so a full table
+  fits. A listed tree is one
   the writer has seen under that heartbeat and so is live unless `killed`.
   `taint` is `{"known": {...}}`, `"assumed"` or `"unknown"`; the last two
   count as fully tainted.
@@ -124,6 +136,24 @@ that cannot be read or does not verify at a reread leaves the previous one in
 place, where it ages on the ladder, and is logged once per episode at
 `WARN`. At start the document must load and verify, so that a wrong key or a
 wrong path is a refusal to start and not a process that denies everything.
+The file is opened without following a symbolic link and must be a regular
+file. A link, a named pipe or a device is refused, so a pipe put in its place
+cannot make a reread wait. For the same reason the document cannot come from a
+ConfigMap, a Secret or a projected volume: the kubelet publishes the files of
+those as symbolic links. Use a volume that the writer writes into directly, as
+the `state` volume of the sample Pod is.
+
+Each decision reads the tree and its heartbeat from the same document.
+Timer and `SIGHUP` reloads run one at a time. During its lifetime the
+process rejects a heartbeat older than the last usable one it loaded.
+A heartbeat too far in the future does not advance that bound. Changes to
+trees between heartbeats can share a timestamp, so the writer must publish
+them in order. The process keeps no record of past heartbeats after restart.
+The rule narrows what an old copy of the file can do. It does not close it:
+a document with the same heartbeat as the latest one is taken, and so is any
+document right after a restart. Someone who can write the file can still put
+back an earlier tree list in those two cases, which is why the sample Pod
+keeps the volume out of the sidecar's reach.
 
 ## Run
 
@@ -131,6 +161,10 @@ wrong path is a refusal to start and not a process that denies everything.
 tatarus-engined check-config --config /etc/tatarus/engined.json
 tatarus-engined serve --config /etc/tatarus/engined.json
 ```
+
+If the Engine starts before the writer has published, `serve` exits, and the
+kubelet restarts it after a delay that grows to five minutes. Have the writer
+publish its first document before the Engine's first start.
 
 `check-config` reads the configuration, builds the table and loads the
 document once, opening no socket, and prints one line: the number of rules,
@@ -170,6 +204,19 @@ member this process does not know, a body over 4 KiB, another path or
 method) is answered with a status that is not `200`, which the sidecar
 treats as a protocol error: an outage and a `503` on its side, never a
 decision.
+
+### Open streams
+
+The sidecar asks again about a stream that stays open. The default is every
+minute (`limits.reauthorize_interval_ms` in the sidecar's configuration, at
+least one second), and the question is the one it asked first. This process
+decides each question from the document as it stands then, so a tree that a
+later document marks killed is denied at the next question and the sidecar
+cuts the stream at once. The delay from a kill to a cut is at most the
+sidecar's interval, plus the reread interval (`refresh_ms`), plus the time the
+writer takes to publish the kill. A question this process does not answer in
+time cuts the stream too, as an outage refuses a new connection. The
+sidecar's own README says what it records when it cuts a stream.
 
 ### Decided here, and what needs the full Engine
 
@@ -217,7 +264,19 @@ Reason codes: `unknown_agent`, `tree_killed`, `destination_unknown`,
   not consulted, and a read is a read by method alone.
 - **Unsigned mode trusts the file's owner.** With `"unsigned": true` the
   only thing that vouches for the document is that this process's account
-  owns it and nobody else can write it. It is for a pilot on one host.
+  owns it and the directory that holds it, and that nobody else can write
+  either. It is for a pilot on one host.
+- **The readiness probe cannot see a refused document.** `check-config` is a
+  separate process and holds no earlier heartbeat, so it passes while `serve`
+  keeps the document it has and refuses an older one. The refusal is a
+  warning in the log of `serve`.
+- **The heartbeat rule does not stop every replay.** The process keeps the
+  newest usable heartbeat in memory and refuses an older one. It takes a
+  document with the same heartbeat, and it knows nothing of the heartbeats
+  before a restart. A kill that the writer publishes in a document with the
+  same heartbeat as the one before, or a replay straight after a restart, is
+  not protected by this rule. The volume that holds the document is the
+  protection, and the signature only says who wrote a document, not when.
 - **The sample Pod is not exercised in CI.** The integration tests in
   `crates/tatarus-engined/tests/` start the daemon on a temporary socket and
   drive it with the sidecar's own `UdsAuthority`; they do not run the

@@ -32,7 +32,7 @@ use thiserror::Error;
 
 use crate::deep_path::{
     AdmissionShares, DEFAULT_HOLD_CONTINUATION, DEFAULT_MAX_DEADLINE, DEFAULT_MAX_UPSTREAM_CALL,
-    DEFAULT_UPSTREAM_MARGIN, DeepPathConfig, TenantShare,
+    DEFAULT_UPSTREAM_MARGIN, DeepPathConfig, TenantShare, check_upstream_model,
 };
 use crate::fast_path::FastPathLimits;
 use crate::server::BodyLimits;
@@ -169,7 +169,7 @@ pub struct UpstreamConfig {
     pub port: u16,
     /// The SPIFFE ID it must prove.
     pub spiffe_id: SpiffeId,
-    /// The pin it must echo.
+    /// The pin it must echo. Only its model identifier may differ from `model_pin`.
     pub pin: ModelPin,
 }
 
@@ -386,6 +386,8 @@ impl Config {
                         which: "upstream_auditor.pin",
                         source,
                     })?;
+                check_upstream_model(&self.model_pin, &upstream.pin)
+                    .map_err(|error| invalid(error.to_string()))?;
                 Some(UpstreamTarget {
                     destination: Destination {
                         address: Address::new(&upstream.host, upstream.port)

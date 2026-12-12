@@ -23,8 +23,9 @@
 //!
 //! # What the upstream's answer becomes
 //!
-//! The upstream is read exactly as `AuditorClient` would read it, and
-//! re-emitted under this service's own pin:
+//! The two endpoints may name the same auditor differently. Their pins must
+//! agree on the weights, prompt template and family, and each hop checks
+//! the full pin including its local identifier.
 //!
 //! | Upstream | Answer to the caller |
 //! |---|---|
@@ -208,11 +209,28 @@ pub enum DeepPathError {
     /// The upstream pin's family is the proposer's, or unknown.
     #[error("the upstream auditor's model family is not distinct from the proposer's")]
     UpstreamFamily(#[source] RouterError),
+    /// The upstream runs a different model from the one the caller selected.
+    #[error("upstream_auditor.pin must match model_pin in weights, prompt template and family")]
+    UpstreamModelMismatch,
     /// The shares cannot be served: no tenant, a zero service time, a
     /// reservation over the workers, a limit under its reservation, or the
     /// limits together over the pending-ticket capacity.
     #[error("the admission shares cannot be served")]
     Admission(#[source] Unavailable),
+}
+
+/// Only the deployment's local name for the auditor may differ between hops.
+pub(crate) fn check_upstream_model(
+    served: &ModelPin,
+    upstream: &ModelPin,
+) -> Result<(), DeepPathError> {
+    if served.weights_digest() != upstream.weights_digest()
+        || served.prompt_template_digest() != upstream.prompt_template_digest()
+        || served.model_family() != upstream.model_family()
+    {
+        return Err(DeepPathError::UpstreamModelMismatch);
+    }
+    Ok(())
 }
 
 /// Why an audit request got no verdict. The client reads every one of these
@@ -281,27 +299,17 @@ struct Pending {
     reply: oneshot::Sender<Result<AuditorResponse, AuditRefusal>>,
 }
 
-/// A request's place in the pending map, held by the handler that put it
-/// there. Dropping it removes the request, whatever ended the handler: an
-/// answer, a refusal, the deadline, or the framework dropping the handler
-/// while the job still waits for a worker. A worker that has taken the request
-/// has already removed it, and then this removes nothing.
-struct PendingEntry<'a> {
-    map: &'a Mutex<BTreeMap<TicketId, Pending>>,
-    id: TicketId,
+/// A cancelled handler cannot rely on a worker to collect its request:
+/// the queue can expire a ticket before assigning it to anyone.
+struct PendingGuard<'a> {
+    pending: &'a Mutex<BTreeMap<TicketId, Pending>>,
+    ticket_id: TicketId,
 }
 
-impl<'a> PendingEntry<'a> {
-    /// Puts `pending` in `map` under `id`.
-    fn insert(map: &'a Mutex<BTreeMap<TicketId, Pending>>, id: TicketId, pending: Pending) -> Self {
-        lock(map).insert(id.clone(), pending);
-        Self { map, id }
-    }
-}
-
-impl Drop for PendingEntry<'_> {
+impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        lock(self.map).remove(&self.id);
+        // A worker that already took the request owns it until completion.
+        lock(self.pending).remove(&self.ticket_id);
     }
 }
 
@@ -353,8 +361,8 @@ impl DeepPath {
     ///
     /// # Errors
     /// Returns [`DeepPathError`] when the served or the upstream pin's family
-    /// is not distinct from the proposer's (`INS-153`), or when the shares
-    /// cannot be served.
+    /// is not distinct from the proposer's (`INS-153`), the pins identify
+    /// different auditor models, or the shares cannot be served.
     pub fn new(
         config: DeepPathConfig,
         upstream: Option<UpstreamAuditor>,
@@ -365,6 +373,7 @@ impl DeepPath {
         if let Some(upstream) = &upstream {
             verify_distinct_model_family(&config.proposer_family, upstream.pin.model_family())
                 .map_err(DeepPathError::UpstreamFamily)?;
+            check_upstream_model(&config.pin, &upstream.pin)?;
         }
         let queue = AuditQueue::new(pools(&config.admission)).map_err(DeepPathError::Admission)?;
         Ok(Self {
@@ -469,8 +478,8 @@ impl DeepPath {
         let ticket_id =
             TicketId::from_random(random_array().map_err(|_| AuditRefusal::Unavailable)?);
         let txn = Txn::from_random(random_array().map_err(|_| AuditRefusal::Unavailable)?);
-        // The ticket retains no bytes: the request stays with the handler and
-        // is dropped with it. The queue sees identifiers and times only.
+        // The ticket retains no bytes. The handler owns the pending entry
+        // until a worker takes it, even if the transport cancels the handler.
         let ticket =
             PendingAuditTicket::mint(ticket_id.clone(), txn, Vec::new(), self.clock.now(), ttl)
                 .map_err(|_| AuditRefusal::Unavailable)?;
@@ -479,20 +488,18 @@ impl DeepPath {
         let now = Instant::now();
         let hard_deadline = now.checked_add(ttl).unwrap_or(now);
         let (reply, answer) = oneshot::channel();
-        // The entry is this handler's until a worker takes it. Holding it in a
-        // guard removes it on every way out of here, including this future
-        // being dropped while the job waits: the queue forgets an assignment
-        // that expires before any worker takes it, and nothing else would
-        // ever remove the request.
-        let _entry = PendingEntry::insert(
-            &self.pending,
-            ticket_id,
+        lock(&self.pending).insert(
+            ticket_id.clone(),
             Pending {
                 request,
                 hard_deadline,
                 reply,
             },
         );
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            ticket_id,
+        };
         let admission =
             lock(&self.queue).submit(self.clock.as_ref(), tenant, &config, &input, ticket);
         let refusal = match admission {
@@ -789,8 +796,8 @@ enum Fault {
     ResponseTooLarge,
 }
 
-/// One bounded JSON `POST` to the upstream's audit route, head and body read
-/// before `deadline`.
+/// One bounded JSON `POST` to the upstream's audit route. Read the body
+/// before `deadline` only for replies that can carry a verdict.
 async fn exchange(
     client: &Client,
     destination: &Destination,
@@ -823,6 +830,10 @@ async fn exchange(
             }
         })?;
     let status = response.status();
+    if status != StatusCode::OK {
+        // A diagnostic body cannot turn an upstream outage into an unsure verdict.
+        return Ok((status, Bytes::new()));
+    }
     let bytes = read_limited_within(response.into_body(), MAX_AUDIT_RESPONSE_BYTES, deadline)
         .await
         .map_err(|error| match error {
@@ -842,6 +853,69 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_queued_audit_releases_its_view_before_ticket_expiry() {
+        use std::task::{Context, Waker};
+
+        use tatarus_core::{Assurance, ManualClock, ToolName, UnixMillis};
+        use tatarus_crypto::sha256;
+
+        use crate::wire::ViewWire;
+
+        let clock = Arc::new(ManualClock::new(UnixMillis(1_800_000_000_000)));
+        let tenant = Namespace::parse("acme").unwrap();
+        let share = TenantShare {
+            reserved: NonZeroU16::MIN,
+            weight: NonZeroU16::MIN,
+            limit: NonZeroU16::MIN,
+        };
+        let config = DeepPathConfig {
+            pin: ModelPin::new("auditor", sha256(b"weights"), sha256(b"prompt"), "ibm").unwrap(),
+            proposer_family: "cohere".to_owned(),
+            admission: AdmissionShares {
+                workers: NonZeroU16::MIN,
+                service_time: Duration::from_millis(10),
+                tenants: BTreeMap::from([(tenant.clone(), share)]),
+            },
+            upstream_margin: DEFAULT_UPSTREAM_MARGIN,
+            hold_continuation: DEFAULT_HOLD_CONTINUATION,
+            max_deadline: DEFAULT_MAX_DEADLINE,
+            max_upstream_call: DEFAULT_MAX_UPSTREAM_CALL,
+        };
+        let path = DeepPath::new(config, None, clock.clone()).unwrap();
+        let request = AuditRequest {
+            schema: AUDIT_REQUEST_SCHEMA.to_owned(),
+            pin: path.pin().clone(),
+            mode: DeepPathMode::Inline,
+            deadline_ms: 1_000,
+            view: ViewWire {
+                goal_turns: Vec::new(),
+                approved_purpose: Some("Review billing".to_owned()),
+                tool: ToolName::parse("billing.issue-refund.v2").unwrap(),
+                arg_zones: BTreeMap::new(),
+                read_sources: Vec::new(),
+                goal_assurance: Assurance::Boundary,
+            },
+        };
+        // Leave workers stopped. Poll once to enqueue, then cancel the handler
+        // as the transport would on a disconnect or an outer timeout.
+        let mut audit = Box::pin(path.audit(&tenant, request));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(audit.as_mut().poll(&mut context).is_pending());
+        assert_eq!(lock(&path.pending).len(), 1);
+        drop(audit);
+        assert!(lock(&path.pending).is_empty());
+
+        // Once the queue expires the ticket, no worker can ever claim it.
+        clock.advance(Duration::from_secs(1));
+        assert!(
+            lock(&path.queue)
+                .take(clock.as_ref(), Pool::Other)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn every_refusal_is_a_status_the_client_reads_as_an_outage() {

@@ -145,9 +145,16 @@ pub fn served_pin() -> ModelPin {
     model_pin("alignment-auditor", AUDITOR_FAMILY)
 }
 
-/// The upstream auditor model's pin.
+/// The same model under the upstream's local identifier.
 pub fn upstream_pin() -> ModelPin {
-    model_pin("upstream-auditor", AUDITOR_FAMILY)
+    let served = served_pin();
+    ModelPin::new(
+        "upstream-auditor",
+        served.weights_digest(),
+        served.prompt_template_digest(),
+        served.model_family(),
+    )
+    .unwrap()
 }
 
 /// A pin of the proposer's own family: never an auditor.
