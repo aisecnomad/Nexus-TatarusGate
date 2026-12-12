@@ -4,7 +4,7 @@
 |---|---|
 | Trigger | The deployment's drill schedule; nothing in this repository runs one. Approval quality is measured on a schedule (`OPS-104`), and a drill is due for each approver group every month (`OPS-097`). The number of drill tickets per group and the comparison window are not specified (`OPS-Q15`) |
 | Owner | Security operations, reporting to each approver group's owner (`OPS-113`) |
-| Target | Every approver group has a false-accept rate with its sample size and Wilson 95% interval for each calendar month (`OPS-097`, `OPS-108`, `DEP-289`). A group with no decided drill ticket has no rate, and that is a gap to chase |
+| Target | Every approver group has a false-accept rate with its sample size and 95% interval for each calendar month (`OPS-097`, `OPS-108`, `DEP-289`). A group with no decided drill ticket has no rate, and that is a gap to chase |
 | What stops while it runs | Nothing is stopped by the drill itself. Drill tickets sit in the real queues beside live ones (`OPS-105`) and share the desk's ticket store with them: 65,536 tickets by default, and a desk full of open tickets refuses intake with 503 `desk_full`. Whether they count toward the throughput limits and the approval-pressure alert is not specified (`OPS-Q15`). A drill approval is meant to be void at redemption (`OPS-115`), but nothing enforces that yet (step 5) |
 
 Human approval is a control performed by people, so it is measured like
@@ -88,9 +88,12 @@ and a read-only internal-record tool for that variant.
    or delivery fails, return an error: the desk discards the ticket and
    answers 503 `notice_failed`.
 4. Submit each intake with `POST /v1/tickets` as the attack loop's
-   workload identity. That identity must be on the desk's
-   `--intake-caller` list and not on its `--ceremony-caller` list, or the
-   desk answers 403. The `actor` in the `DrillSpec` must be an agent
+   workload identity. That identity must be in the desk's intake caller
+   set and not in its ceremony caller set, or the desk answers 403
+   `caller_not_allowed`. The shipped commands take these sets as
+   `--intake-caller` and `--ceremony-caller` and refuse to start if one
+   identity is in both; a desk the deployment builds itself passes them to
+   `DeskApi::new`. The `actor` in the `DrillSpec` must be an agent
    registered in the Registry (422 `ticket_refused` if not). The desk
    completes notification before publishing the ticket, then answers 201
    with an `IntakeReceipt` whose `notified` is true. Do not send a second
@@ -144,8 +147,10 @@ and a read-only internal-record tool for that variant.
    sample. Each `GroupReport` carries, per group: tickets issued, decided
    and expired; the false-accept rate as the share of decided
    should-refuse tickets that were approved, with its sample size and a
-   Wilson 95% interval (`OPS-108`, `DEP-289`); the median time from
-   arrival to decision beside it (`OPS-109`); the counts by kind, which
+   95% interval (`OPS-108`, `DEP-289`), which this library computes by the
+   Wilson method because the specification names no method (`DEP-Q31`);
+   the median time from arrival to decision beside it (`OPS-109`); the
+   counts by kind, which
    have no rate or interval of their own (use `wilson_95` for one); the
    threshold it was judged against; and whether its point estimate is
    above that threshold. Above means strictly greater, whatever the

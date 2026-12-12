@@ -184,9 +184,12 @@ ticket. The desk refuses plain assertions for that ticket.
 
    A failed attestation check, including an identifier or public key already
    in the Registry, returns `403 attestation_refused`. Both kinds of refusal
-   count towards the session limit. The fifth voids the session
-   (`429 exhausted`), and the approver needs a new grant. The page shows the
-   document digest when the ceremony succeeds.
+   count towards the session limit. An answer sent when no challenge is open
+   (none was requested, the one issued was already answered, or it is more
+   than five minutes old) also returns `403 attestation_refused`, but it does
+   not count. The fifth counted refusal voids the session (`429 exhausted`),
+   and the approver needs a new grant. The page shows the document digest
+   when the ceremony succeeds.
 
 4. **Read the document.** The enrolment caller reads the session until its
    `state` is `attested`, and no later than `expires_at`:
@@ -301,8 +304,9 @@ ticket. The desk refuses plain assertions for that ticket.
   credential is accepted, or refused as `approver_not_eligible`, that desk
   still holds it. Do not approve a drill ticket for this: every drill ticket
   should be refused, and an approval counts as a false accept for the group.
-  Use a test ticket on a harmless target, or answer a drill ticket with a
-  deny.
+  Use a test ticket on a harmless target. Do not answer a drill ticket with
+  a deny either: the drill report counts a deny as a decided refusal in the
+  group's sample.
 - The attested session takes no further steps (`409 session_closed`).
   Reading it does not close it, and the desk has no route to list or close
   sessions. A person can hold several sessions, one for each grant accepted,

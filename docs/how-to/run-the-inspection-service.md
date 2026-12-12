@@ -327,8 +327,8 @@ an `audit` document that has a `verdict` string and fails the schema in any
 other way. So an upstream that adds a member such as `confidence` to the
 `audit` document turns every verdict into `unsure` with no log line. The same
 member beside `pin` and `audit` also turns every verdict into `unsure`, and is
-logged at `INFO` as an answer that is not the envelope. The type is `AuditorResponse` in
-`crates/tatarus-inspection/src/router.rs`.
+logged at `INFO` as an answer that is not the envelope. The type is
+`AuditorResponse` in `crates/tatarus-inspection/src/router.rs`.
 
 ## When it refuses
 
@@ -340,8 +340,8 @@ normaliser's 4 MiB, so not with the default `max_window_bytes`) and
 `unserialisable` (500, not expected). The listener itself refuses some
 requests with an empty body: `503` when a handler passes `request_timeout_ms`
 or the connection is being cut off because a certificate or the trust bundle
-has lapsed, `401` when the caller's certificate has
-lapsed or the trust bundle no longer vouches for it, and `503` when this
+has lapsed, `401` when the caller's certificate has lapsed or the trust
+bundle no longer vouches for it, and `503` when this
 process's own certificate has lapsed. Connections over the connection limits,
 and failed handshakes, are closed with no HTTP response at all. The clients
 read every status other than `200`, and a closed connection, as an outage and
