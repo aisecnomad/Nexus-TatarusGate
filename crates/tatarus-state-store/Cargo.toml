@@ -13,8 +13,17 @@ workspace = true
 
 [dependencies]
 tatarus-core.workspace = true
+tatarus-net.workspace = true
+tatarus-crypto.workspace = true
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
+tokio.workspace = true
+tokio-postgres.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tatarus-devpki.workspace = true
+tempfile.workspace = true
