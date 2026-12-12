@@ -38,7 +38,7 @@ DECLARE
     expiry timestamptz := to_timestamp(p_expiry_ms / 1000.0);
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM tatarus_taint.binding
-        WHERE principal = session_user::regrole AND tenant = p_tenant)
+        WHERE principal = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user) AND tenant = p_tenant)
         OR expiry IS NULL OR expiry <= clock_timestamp() THEN
         RAISE EXCEPTION 'tree refused';
     END IF;
@@ -60,7 +60,7 @@ DECLARE
     waiting bigint;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM tatarus_taint.binding
-        WHERE principal = session_user::regrole AND tenant = p_tenant)
+        WHERE principal = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user) AND tenant = p_tenant)
         OR current_setting('transaction_isolation') <> 'read committed'
         OR current_setting('synchronous_commit') <> 'on'
         OR p_min IS NULL OR p_min < 1 OR p_event IS NULL
@@ -86,12 +86,12 @@ BEGIN
                 WHERE tenant = p_tenant AND txn = p_txn) >= 256
         THEN RAISE EXCEPTION 'read refused'; END IF;
         INSERT INTO tatarus_taint.lease VALUES
-            (p_tenant, p_txn, p_nonce, session_user::regrole, at_time,
+            (p_tenant, p_txn, p_nonce, (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user), at_time,
              at_time + (p_timeout_ms + 5000) * interval '1 millisecond');
     WHEN 'finish' THEN
         DELETE FROM tatarus_taint.lease
             WHERE tenant = p_tenant AND txn = p_txn AND nonce = p_nonce
-                AND issuer = session_user::regrole AND deadline > at_time;
+                AND issuer = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user) AND deadline > at_time;
         IF NOT FOUND THEN RAISE EXCEPTION 'read refused'; END IF;
     WHEN 'raise' THEN NULL;
     WHEN 'observe' THEN

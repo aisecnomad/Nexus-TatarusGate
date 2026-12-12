@@ -44,7 +44,8 @@ impl World {
         db.sql(DATABASE, SCHEMA);
         db.sql(
             DATABASE,
-            "INSERT INTO tatarus_taint.binding VALUES ('tatarus_writer','shop');
+            "INSERT INTO tatarus_taint.binding
+                VALUES ((SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'tatarus_writer'), 'shop');
             GRANT USAGE ON SCHEMA tatarus_taint TO tatarus_writer;
             GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA tatarus_taint TO tatarus_writer;
             CREATE TABLE decision (v bigint); GRANT INSERT ON decision TO tatarus_writer",
@@ -77,6 +78,9 @@ impl World {
         self.db.sql(DATABASE, sql).trim().to_owned()
     }
 }
+
+#[path = "live_taint/login.rs"]
+mod login;
 
 fn zone3() -> Exposure {
     Exposure {
