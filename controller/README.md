@@ -60,13 +60,24 @@ and operational qualification require separate integration evidence.
 ## Governed publication
 
 Use [the Phase 5 admission profile](../docs/how-to/reviewed-workload-admission.md)
-and `NewGovernedReconciler` for signed workload reviews. Distribute routes
-through `SnapshotForPublication`. A failure means stop publishing and retain
-the last accepted configuration. The compatibility method `Snapshot`
-returns no routes and no digest on refusal. Never treat that zero value as
-a withdrawal. A legitimate empty snapshot has a digest. Quarantine release
-for a registered backend checks current authority again. Use independent
-dispatch controls to contain traffic already in flight.
+and `NewGovernedReconciler` for static signed workload reviews. For
+[staged AgentBOM enforcement](../docs/how-to/agentbom-rollout.md), use
+`NewStagedReconciler` on every publisher. A signed removal
+alone requires no reviews of unchanged backends. A new or changed backend
+needs a review at the new digest. Shared authority changes and the first
+version after checkpoint recovery require reviews of all retained backends.
+
+Distribute routes through `SnapshotForPublication`. On error, retain the
+last accepted configuration. The compatibility method `Snapshot` returns
+no routes and no digest on refusal. Never distribute that zero value.
+
+When quarantine, a grant change or a Registry update evicts a route, publish
+the withdrawal promptly. The reconciler omits any remaining routes that
+cannot pass current checks. Loss of the discovery view during withdrawal
+produces a valid empty snapshot with a digest. Retry with fresh evidence
+to recover omitted routes. Evicted routes require fresh admission.
+Quarantine release for a registered backend checks current authority again.
+Use independent dispatch controls to contain traffic already in flight.
 
 ## Differential receipt replay
 

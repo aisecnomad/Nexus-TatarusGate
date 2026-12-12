@@ -122,6 +122,14 @@ func TestPerNamespaceInventoryPromotion(t *testing.T) {
 	store := &stageFixture{modes: map[string]InventoryMode{"billing": initial, "other": initial}}
 	pin := ReviewPin{KeyID: "verifier", PublicKey: public, AuditInventory: true}
 	pins := map[string]ReviewPin{"billing": pin, "other": pin}
+	if _, err := NewGovernedReconciler(time.Minute, reviewers, coverage, read, nil, pins, store); !errors.Is(err, ErrWorkloadReview) {
+		t.Fatalf("static audit silently ignored the inventory journal: %v", err)
+	}
+	strict := ReviewPin{KeyID: pin.KeyID, PublicKey: pin.PublicKey}
+	if _, err := NewGovernedReconciler(time.Minute, reviewers, coverage, read, nil,
+		map[string]ReviewPin{"billing": strict, "other": strict}, store); err != nil {
+		t.Fatalf("strict static fallback refused: %v", err)
+	}
 	init := func(checkpoint *RegistryCheckpoint) *ControlPlaneReconciler {
 		r, err := newStagedReconciler(time.Minute, reviewers, coverage, read, checkpoint, pins, store, func() time.Time { return now })
 		if err != nil {
@@ -179,9 +187,11 @@ func TestPerNamespaceInventoryPromotion(t *testing.T) {
 	if event := store.events[len(store.events)-1]; event.Target != otherTarget || !event.AuditOnly {
 		t.Fatal("wrong audit target")
 	}
-	next := buildSignedRegistrySnapshot(t, 2, snap.PayloadDigestHex, []string{"books"}, map[string]string{"books": "billing"}, signers)
-	nextTarget := target
-	nextTarget.RegistryDigest = next.PayloadDigestHex
+	// A version bump alone confers no new authority. Add a backend so this
+	// signed refusal must be checked before accepting the replacement.
+	next := buildSignedRegistrySnapshot(t, 2, snap.PayloadDigestHex, []string{"books", "sales"},
+		map[string]string{"books": "billing", "sales": "billing"}, signers)
+	nextTarget := WorkloadTarget{RegistryDigest: next.PayloadDigestHex, Namespace: "billing", Backend: "sales"}
 	store.envelope = signReview(t, secret, nextTarget, "inventory_refused", now)
 	if err := r.ApplyRegistrySnapshot(next); !errors.Is(err, ErrWorkloadReview) {
 		t.Fatalf("enforcing Registry promotion: %v", err)

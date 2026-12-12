@@ -16,7 +16,8 @@ import (
 // existing authenticated evidence service. The caller owns the root handle.
 type FileInventoryJournal struct {
 	WorkloadReviews
-	root *os.Root
+	root  *os.Root
+	clock func() time.Time
 }
 
 const maxInventoryHistory = 1 << 20
@@ -37,15 +38,15 @@ func NewFileInventoryJournal(root *os.Root, reviews WorkloadReviews) (*FileInven
 		return nil, ErrWorkloadReview
 	}
 	defer dir.Close()
-	if !owned(dir, true) {
+	info, err := dir.Stat()
+	if err != nil || !owned(info, true) {
 		return nil, ErrWorkloadReview
 	}
-	return &FileInventoryJournal{WorkloadReviews: reviews, root: root}, nil
+	return &FileInventoryJournal{WorkloadReviews: reviews, root: root, clock: time.Now}, nil
 }
 
-func owned(file *os.File, directory bool) bool {
-	info, err := file.Stat()
-	if err != nil || info.Mode().Perm()&0077 != 0 {
+func owned(info os.FileInfo, directory bool) bool {
+	if info.Mode().Perm()&0077 != 0 {
 		return false
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
@@ -62,15 +63,27 @@ func (j *FileInventoryJournal) open(ns string, initial bool) (*os.File, error) {
 	if !isSafeLabel(ns) {
 		return nil, ErrWorkloadReview
 	}
+	name := "agentbom-" + ns + ".jsonl"
 	flags := os.O_RDWR | os.O_APPEND | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	var expected os.FileInfo
 	if initial {
 		flags |= os.O_CREATE | os.O_EXCL
+	} else {
+		// Root.OpenFile can follow links within the root. Check the direct
+		// entry and bind it to the descriptor before reading or appending.
+		var err error
+		expected, err = j.root.Lstat(name)
+		if err != nil || !owned(expected, false) {
+			return nil, ErrWorkloadReview
+		}
 	}
-	f, err := j.root.OpenFile("agentbom-"+ns+".jsonl", flags, 0600)
+	f, err := j.root.OpenFile(name, flags, 0600)
 	if err != nil {
 		return nil, ErrWorkloadReview
 	}
-	if !owned(f, false) || syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	info, err := f.Stat()
+	if err != nil || !owned(info, false) || (expected != nil && !os.SameFile(expected, info)) ||
+		syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		f.Close()
 		return nil, ErrWorkloadReview
 	}
@@ -85,7 +98,7 @@ func (j *FileInventoryJournal) EnrollInventory(namespace string) error {
 		return err
 	}
 	defer f.Close()
-	initial := InventoryMode{Version: 1, Stage: rollout.StageAudit, ChangedAtUnixMillis: time.Now().UnixMilli()}
+	initial := InventoryMode{Version: 1, Stage: rollout.StageAudit, ChangedAtUnixMillis: j.clock().UnixMilli()}
 	if err := appendMode(f, namespace, 0, initial); err != nil {
 		return err
 	}
@@ -166,7 +179,7 @@ func (j *FileInventoryJournal) ChangeInventoryMode(ns string, prev, next Invento
 	}
 	defer f.Close()
 	current, length, err := history(f, ns)
-	if err != nil || prev != current || !validNext(prev, next) || next.ChangedAtUnixMillis > time.Now().UnixMilli() {
+	if err != nil || prev != current || !validNext(prev, next) || next.ChangedAtUnixMillis > j.clock().UnixMilli() {
 		return ErrWorkloadReview
 	}
 	return appendMode(f, ns, length, next)

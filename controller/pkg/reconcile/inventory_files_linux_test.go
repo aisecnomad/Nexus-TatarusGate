@@ -2,11 +2,117 @@ package reconcile
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/aisecnomad/Nexus-TatarusGate/controller/pkg/rollout"
 )
+
+func TestStagedFileJournalRestart(t *testing.T) {
+	// Run both transition paths on the same durable history with a shared
+	// clock, then reopen through the public constructor.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	now := time.Unix(1600000000, 0)
+	clock := func() time.Time { return now }
+	reviewers, _ := discoveryKeys(t)
+	public, _ := deterministicEd25519Key(t, 0x49)
+	pins := map[string]ReviewPin{"billing": {KeyID: "verifier", PublicKey: public, AuditInventory: true}}
+	coverage := map[string]NamespaceCoverage{"billing": {AllBackends: []string{"runtime"}}}
+	read := func(string) (DiscoveryView, error) { return DiscoveryView{}, nil }
+	journal := func() *FileInventoryJournal {
+		j, err := NewFileInventoryJournal(root, &reviewFixture{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.clock = clock
+		return j
+	}
+	j := journal()
+	if err := j.EnrollInventory("billing"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := newStagedReconciler(time.Minute, reviewers, coverage, read, nil, pins, j, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(rollout.MinAuditPeriod)
+	budget := InventoryBudget{MinimumRequests: 100, ErrorBasisPoints: 100}
+	if err := r.PromoteInventory("billing", 1, budget); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := newStagedReconciler(time.Minute, reviewers, coverage, read, nil, pins, journal(), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, err := restarted.CurrentInventoryMode("billing")
+	if err != nil || mode.Version != 2 || mode.Stage != rollout.StageEnforce || mode.Budget != budget {
+		t.Fatalf("lost enforcement on restart: %+v %v", mode, err)
+	}
+	now = now.Add(time.Second)
+	if err := restarted.ObserveInventory("billing", 2, rollout.TelemetrySnapshot{
+		ObservedAt: now, TotalRequests: 100, Errors: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CurrentInventoryMode("billing"); err == nil {
+		t.Fatal("stale controller reported an authoritative mode")
+	}
+	reopen := func() (*ControlPlaneReconciler, error) {
+		return NewStagedReconciler(time.Minute, reviewers, coverage, read, nil, pins, journal())
+	}
+	recovered, err := reopen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, err = recovered.CurrentInventoryMode("billing")
+	if err != nil || mode.Version != 3 || mode.Stage != rollout.StageAudit {
+		t.Fatalf("missing rollback: %+v %v", mode, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "agentbom-billing.jsonl"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopen(); err == nil {
+		t.Fatal("restarted on truncated history")
+	}
+}
+
+func TestInventoryJournalRequiresDirectRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	j, err := NewFileInventoryJournal(root, &reviewFixture{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.EnrollInventory("billing"); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(dir, "agentbom-billing.jsonl")
+	if err := os.Rename(name, filepath.Join(dir, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("moved", name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.InventoryMode("billing"); err == nil {
+		t.Fatal("indirect inventory history accepted")
+	}
+}
 
 func TestInventoryHistoryIsDurableAndScoped(t *testing.T) {
 	dir := t.TempDir()

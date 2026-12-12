@@ -67,7 +67,7 @@ func NewStagedReconciler(window time.Duration, reviewers []RegistryReviewerKey,
 func newStagedReconciler(window time.Duration, reviewers []RegistryReviewerKey,
 	coverage map[string]NamespaceCoverage, read DiscoveryReader, checkpoint *RegistryCheckpoint,
 	pins map[string]ReviewPin, journal InventoryJournal, clock func() time.Time) (*ControlPlaneReconciler, error) {
-	r, err := NewGovernedReconciler(window, reviewers, coverage, read, checkpoint, pins, journal)
+	r, err := newReviewedReconciler(window, reviewers, coverage, read, checkpoint, pins, journal)
 	if err != nil {
 		return nil, err
 	}
@@ -113,12 +113,26 @@ func (l *inventoryRollout) current(namespace string, now time.Time) (InventoryMo
 	return pinned, nil
 }
 
-func (r *ControlPlaneReconciler) inventoryLocked(namespace string, version uint64) (*inventoryRollout, InventoryMode, error) {
+// CurrentInventoryMode serializes operator reads with transitions and
+// refuses an unavailable journal or an epoch different from the local pin.
+func (r *ControlPlaneReconciler) CurrentInventoryMode(namespace string) (InventoryMode, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, mode, err := r.currentInventoryLocked(namespace)
+	return mode, err
+}
+
+func (r *ControlPlaneReconciler) currentInventoryLocked(namespace string) (*inventoryRollout, InventoryMode, error) {
 	if r.discovery == nil || r.discovery.reviews == nil || r.discovery.reviews.live == nil {
 		return nil, InventoryMode{}, ErrWorkloadReview
 	}
 	l := r.discovery.reviews.live
 	current, err := l.current(namespace, r.currentTime())
+	return l, current, err
+}
+
+func (r *ControlPlaneReconciler) inventoryLocked(namespace string, version uint64) (*inventoryRollout, InventoryMode, error) {
+	l, current, err := r.currentInventoryLocked(namespace)
 	if err != nil || version != current.Version || version == math.MaxUint64 {
 		return nil, InventoryMode{}, ErrWorkloadReview
 	}

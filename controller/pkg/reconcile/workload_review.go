@@ -46,11 +46,32 @@ type reviewGuard struct {
 	live  *inventoryRollout
 	pins  map[string]ReviewPin
 	store WorkloadReviews
+
+	// Only actual route evictions permit a filtered publication. Keep the
+	// desired routes so recovery can re-authorize them on a later retry.
+	pendingWithdrawal  bool
+	withdrawalRevision uint64
+	withdrawalDigest   string
 }
 
 // NewGovernedReconciler checks signed Registry, discovery coverage and the
 // platform review service on both snapshot promotion and xDS route emission.
+// Audit pins with an InventoryJournal require NewStagedReconciler.
 func NewGovernedReconciler(window time.Duration, reviewers []RegistryReviewerKey,
+	coverage map[string]NamespaceCoverage, read DiscoveryReader, checkpoint *RegistryCheckpoint,
+	pins map[string]ReviewPin, store WorkloadReviews) (*ControlPlaneReconciler, error) {
+	// Never interpret staged enrollment as unconditional static audit.
+	if _, staged := store.(InventoryJournal); staged {
+		for _, pin := range pins {
+			if pin.AuditInventory {
+				return nil, ErrWorkloadReview
+			}
+		}
+	}
+	return newReviewedReconciler(window, reviewers, coverage, read, checkpoint, pins, store)
+}
+
+func newReviewedReconciler(window time.Duration, reviewers []RegistryReviewerKey,
 	coverage map[string]NamespaceCoverage, read DiscoveryReader, checkpoint *RegistryCheckpoint,
 	pins map[string]ReviewPin, store WorkloadReviews) (*ControlPlaneReconciler, error) {
 	if store == nil || len(coverage) != len(pins) {
@@ -117,14 +138,23 @@ func verifyReview(data []byte, pin ReviewPin, target WorkloadTarget, now time.Ti
 	}
 }
 
-func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[string]string) error {
+func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[string]string, omitted map[promotionTarget]bool) error {
 	guard := r.discovery.reviews
 	if guard == nil {
 		return nil
 	} // Existing discovery-only profile.
 	checked := make(map[string]InventoryMode)
-	var firstExpiry time.Time
+	unavailable := make(map[string]bool)
+	expiries := make(map[promotionTarget]time.Time, len(owners))
 	for backend, namespace := range owners {
+		owner := promotionTarget{namespace, backend}
+		if omitted[owner] {
+			continue
+		}
+		if unavailable[namespace] {
+			omitted[owner] = true
+			continue
+		}
 		target := WorkloadTarget{RegistryDigest: digest, Namespace: namespace, Backend: backend}
 		pin, ok := guard.pins[namespace]
 		status := "missing_review"
@@ -140,7 +170,12 @@ func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[st
 				var err error
 				stage, err = guard.live.current(namespace, r.currentTime())
 				if err != nil {
-					return err
+					if omitted == nil {
+						return err
+					}
+					unavailable[namespace] = true
+					omitted[owner] = true
+					continue
 				}
 				checked[namespace] = stage
 			}
@@ -149,22 +184,34 @@ func (r *ControlPlaneReconciler) checkReviewsLocked(digest string, owners map[st
 		if status != "verified" {
 			audit := status == "inventory_refused" && pin.AuditInventory
 			if err := guard.store.RecordFailure(ReviewFailure{Target: target, Reason: status, AuditOnly: audit}); err != nil || !audit {
-				return ErrWorkloadReview
+				if omitted == nil {
+					return ErrWorkloadReview
+				}
+				omitted[owner] = true
+				continue
 			}
 		}
-		if firstExpiry.IsZero() || expiry.Before(firstExpiry) {
-			firstExpiry = expiry
-		}
+		expiries[owner] = expiry
 	}
 	// The durable failure append or another backend review may have
 	// overlapped a transition on a different controller.
 	for ns := range checked {
 		if _, err := guard.live.current(ns, r.currentTime()); err != nil {
-			return err
+			if omitted == nil {
+				return err
+			}
+			unavailable[ns] = true
 		}
 	}
-	if len(owners) > 0 && !r.currentTime().Before(firstExpiry) {
-		return ErrWorkloadReview
+	// A later backend read or journal append may have outlived a prior review.
+	now := r.currentTime()
+	for owner, expiry := range expiries {
+		if unavailable[owner.namespace] || !now.Before(expiry) {
+			if omitted == nil {
+				return ErrWorkloadReview
+			}
+			omitted[owner] = true
+		}
 	}
 	return nil
 }

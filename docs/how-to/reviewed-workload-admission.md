@@ -106,7 +106,14 @@ inventory rollout. It signs the result for one namespace, backend and exact
 snapshot digest with a lifetime of at most one minute. Refresh the projection
 before expiry and discard cached results on revocation or trust changes.
 
-Construct the controller with `NewGovernedReconciler`. Supply the signed
+The v1 reviewer requires both a SPIFFE identity and an image digest.
+It cannot review `remote_saas_mcp` entries that lack those fields. Keep
+those entries outside this profile. Never synthesize either field or sign
+a verified result to work around a missing workload identity.
+
+Use `NewGovernedReconciler` for static policy. For [staged AgentBOM
+enforcement](agentbom-rollout.md), use `NewStagedReconciler` on every
+publisher and follow the journal recovery procedure. Supply the signed
 Registry reviewers, discovery coverage, a review key pin per namespace and
 a trusted `WorkloadReviews` implementation. The store must supply a bounded
 local read, invalidate stale evidence on feed loss, and durably append
@@ -115,16 +122,37 @@ the refusal journal. Test a lost acknowledgement and check the journal
 before retrying. Use an authenticated checkpoint only for recovery.
 Existing discovery-only constructors do not enforce the inventory check.
 
-Start with `AuditInventory` only in namespaces approved for migration.
+For static policy, set `AuditInventory` only in namespaces approved for migration.
 Only a correctly authenticated inventory refusal can continue under the
 independently signed Registry and discovery checks. Missing or malformed
 reviews, wrong builders, stale evidence and an unavailable refusal journal
-stop publication. Set `AuditInventory` to false for enforcement and replay
+block the affected backend. Set `AuditInventory` to false for enforcement and replay
 the same candidate. Confirm a refusal record and unchanged Registry, route
-state and revision. Every route emission, including an exact retry, rechecks
-the live view. Use `SnapshotForPublication` to recheck all routes before
-redistribution. Its error means no update. Do not distribute a snapshot
-without a digest. Releasing an existing backend from quarantine also requires
-current coverage and review. If checks fail, freeze publication, retain the current signed
-snapshot and reconcile the evidence feed before retry. Existing traffic
-still requires independent revocation at dispatch.
+state and revision.
+
+Registry removals still require signed quorum and the correct parent digest.
+They can proceed without new reviews for unchanged backends. New or changed
+backends and signed routes require fresh evidence at the proposed digest.
+Every route emission, including an exact retry, rechecks the live view.
+Releasing a registered backend from quarantine also requires current coverage
+and review.
+
+Use `SnapshotForPublication` before redistribution. On error, retain the
+last accepted configuration and reconcile the evidence feed before retry.
+Never distribute a snapshot without a digest.
+
+If quarantine, a Registry change or a host or backend grant revocation
+evicts a route, send the resulting withdrawal immediately. The reconciler
+checks each remaining route against the active digest and omits routes with
+unavailable owner or grantee coverage or failed owner reviews. If the whole
+discovery view is unavailable, distribute the empty snapshot with its digest.
+Check the issued routes against the desired set and inspect the refusal
+journal and discovery feed. Retry after evidence recovers. A changed set
+receives a new revision. An evicted route requires fresh admission. Confirm
+the withdrawal reached the proxy and revoke existing traffic at dispatch.
+
+Exercise the withdrawal and recovery paths from the repository root.
+
+```sh
+go -C controller test -race -count=1 ./pkg/reconcile -run '^TestGoverned'
+```
