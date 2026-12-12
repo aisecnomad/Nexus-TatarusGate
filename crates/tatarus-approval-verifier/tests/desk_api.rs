@@ -20,7 +20,9 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use tatarus_approval::RelyingParty;
-use tatarus_approval_verifier::wire::{AssertionSubmission, Decision};
+use tatarus_approval_verifier::wire::{
+    AssertionSubmission, Decision, PaymentIntake, PaymentTicketIntake,
+};
 use tatarus_approval_verifier::{
     BoxFuture, DeskApi, DeskError, DeskLimits, LocalDesk, Notice, Notifier, NotifyError,
     OutcomeKind, RemoteDesk, TicketDesk,
@@ -418,6 +420,130 @@ async fn only_a_delivered_notice_can_publish_a_ticket() {
     );
     assert!(served.desk.page(&ticket).await.is_ok());
     drop(response);
+    served.stop.send(()).ok();
+    served.task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_ticket_is_taken_in_through_the_api_only_after_its_notice_is_delivered() {
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let served = serve_desk(&world, &transport).await;
+    let engine = Client::new(transport.source("engine"));
+    let verifier = Client::new(transport.source("approval-verifier"));
+    let timeout = Duration::from_secs(5);
+    let ticket = TicketId::parse(TICKET_ID).unwrap();
+    let body = PaymentTicketIntake {
+        ticket: world.intake(
+            TICKET_ID,
+            vec![group_hold_wire(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                1,
+            )],
+            true,
+        ),
+        payment: PaymentIntake {
+            instrument: "Treasury card ending 4242".to_owned(),
+            credential_ids: vec![world.credential_of("person:alice")],
+        },
+    };
+
+    // The page's identity may not register a ticket of either kind.
+    let refused = verifier
+        .send(
+            &served.destination,
+            post_json("/v1/payment-tickets", &body),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(served.desk.held(), 0);
+
+    // A notice that cannot be delivered publishes nothing, and frees the id.
+    *served.notifier.fail.lock().unwrap() = true;
+    let failed = engine
+        .send(
+            &served.destination,
+            post_json("/v1/payment-tickets", &body),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(served.desk.held(), 0);
+    assert!(served.desk.status(&ticket).is_none());
+    *served.notifier.fail.lock().unwrap() = false;
+
+    // The same document is taken in once the notice goes out.
+    let taken = engine
+        .send(
+            &served.destination,
+            post_json("/v1/payment-tickets", &body),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(taken.status(), StatusCode::CREATED);
+    let receipt: tatarus_approval_verifier::IntakeReceipt =
+        serde_json::from_slice(&taken.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(receipt.notified);
+    assert_eq!(
+        served.notifier.notices.lock().unwrap().len(),
+        receipt.recipients.len()
+    );
+    assert!(served.desk.status(&ticket).unwrap().spc_used);
+    let page = served.desk.page(&ticket).await.unwrap();
+    assert!(page.payment.is_some());
+
+    // The id is now held.
+    let again = engine
+        .send(
+            &served.destination,
+            post_json("/v1/payment-tickets", &body),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+
+    // The two documents do not pass for each other's routes.
+    let mut other = body.clone();
+    other.ticket.ticket_id = "apr-43434343-4343-4343-8343-434343434343".to_owned();
+    let smuggled = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &other),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(smuggled.status(), StatusCode::BAD_REQUEST);
+    let bare = engine
+        .send(
+            &served.destination,
+            post_json("/v1/payment-tickets", &other.ticket),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), StatusCode::BAD_REQUEST);
+
+    // A credential that does not parse is malformed, and takes nothing in.
+    other.payment.credential_ids = vec!["not a credential".to_owned()];
+    let malformed = engine
+        .send(
+            &served.destination,
+            post_json("/v1/payment-tickets", &other),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(served.desk.held(), 1);
+
     served.stop.send(()).ok();
     served.task.await.unwrap();
 }

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 409 of 3,889 requirements have an entry (361 of 2,757 security-critical): 8 full and 401 partial, over 827 named tests.
+Branch `main`. 409 of 3,889 requirements have an entry (361 of 2,757 security-critical): 8 full and 401 partial, over 828 named tests.
 
 ## By section
 
@@ -2838,7 +2838,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The page script tries the browser's payment confirmation first and reports which path it took. The desk records `spc_used` on the outcome and the ticket, and for a payment ticket it refuses a plain assertion by name (403 `payment_confirmation_required`) before it examines any signature, without counting it as a guessed credential. A plain ticket takes a plain assertion and records no confirmation. Payment intake is refused when the route does not fit, for a tool that is not a financial transaction, a credential that does not parse or is not enrolled, or an instrument label the dialog cannot show.
+**Shows.** The page script tries the browser's payment confirmation first and reports which path it took. The desk records `spc_used` on the outcome and the ticket, and for a payment ticket it refuses a plain assertion by name (403 `payment_confirmation_required`) before it examines any signature, without counting it as a guessed credential. A plain ticket takes a plain assertion and records no confirmation. Payment intake is refused when the route does not fit, for a tool that is not a financial transaction, a credential that does not parse or is not enrolled, or an instrument label the dialog cannot show. The desk API takes a payment ticket on `POST /v1/payment-tickets` from an intake caller only, publishes it only after its notice is delivered (a failed delivery publishes nothing and frees the identifier), and refuses a plain document on that route and a payment document on the plain route.
 
 **Does not show.** This differs from the verification text, which has a browser without the feature fall back to the standard assertion path with entry mode. The library allows no downgrade at recording, so a payment ticket takes the browser's confirmation on every assertion, and a deployment that wants the fallback registers a plain ticket at intake. No browser runs in CI, so the script's feature detection is checked as text, not executed.
 
@@ -2848,6 +2848,7 @@ Tests:
 - `tatarus-approval-verifier::payment::a_plain_ticket_takes_a_plain_assertion_and_records_no_confirmation`
 - `tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows`
 - `tatarus-approval-verifier::payment::payment_intake_is_refused_when_the_route_does_not_fit`
+- `tatarus-approval-verifier::desk_api::a_payment_ticket_is_taken_in_through_the_api_only_after_its_notice_is_delivered`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 
