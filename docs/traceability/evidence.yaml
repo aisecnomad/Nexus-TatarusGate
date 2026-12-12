@@ -522,6 +522,26 @@ evidence:
     Envoy 1.40 instance as a release-pipeline gate.
 
     '
+- requirement: MODE-146
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::coverage::hook_events_cover_only_the_same_session_principal_and_actor
+  - tatarus-audit-ledger::coverage::an_unassigned_pod_cannot_supply_the_missing_observation
+  - tatarus-audit-ledger::coverage::signed_receipt_cannot_promote_its_producer_to_gateway
+  - tatarus-audit-ledger::coverage::shared_historical_audit_keys_cannot_establish_independent_coverage
+  - tatarus-audit-ledger::coverage::model_route_selection_preserves_local_hook_events_and_ignores_other_routes
+  shows: >-
+    AuditLedger::reconcile_coverage reads authenticated ledger receipts and matches hook activity
+    by delegation tree, originating principal and actor. A gateway-observed session with no
+    matching event is listed by its receipt sequence. Deployment assignments pin producer node,
+    pod and mode. Another pod or a producer claiming another mode cannot supply coverage.
+    Current and historical audit keys shared across roles are refused. Explicit model-route
+    selection preserves matching local hook events while excluding unrelated gateway traffic.
+  not_shown: >-
+    Native hook and model traffic collection, signed deployment assignment distribution,
+    scheduled reconciliation and operator alert delivery. A cooperative producer can fabricate
+    observations under its own key. Session matching proves only the presence of a corresponding
+    event. All covered replicas require countersigned checkpoints through the report window.
 - requirement: MODE-153
   covers: partial
   tests:
@@ -5669,6 +5689,28 @@ evidence:
   not_shown: 'A passing run of the Cedar scenarios on the Phase 2 exit commit with the integrated Engine.
 
     '
+- requirement: RMP-109
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::coverage::exact_calls_reconcile_for_each_observer_mode_and_repeated_calls_keep_multiplicity
+  - tatarus-audit-ledger::coverage::one_observation_cannot_cover_two_gateway_calls
+  - tatarus-audit-ledger::coverage::every_call_binding_is_checked_even_under_valid_signatures
+  - tatarus-audit-ledger::coverage::extra_observer_calls_are_reported_and_administrative_receipts_do_not_count
+  - tatarus-audit-ledger::coverage::checkpoint_and_gap_evidence_are_required_even_when_every_call_matches
+  - tatarus-audit-ledger::coverage::empty_traffic_and_invalid_windows_cannot_establish_coverage
+  - tatarus-audit-ledger::coverage::deployment_roles_must_be_disjoint_and_nonempty
+  shows: >-
+    Authenticated receipt ingestion, node and pod assignments, exact call correlation and
+    countersigned checkpoints compose through the production AuditLedger API. Matching binds
+    the session, principal, actor, trace, backend, tool, pin and keyed argument digest. Repeated
+    calls consume distinct observations. Missing and excess receipts are reported individually.
+    Empty traffic, unfinished windows, open gaps and absent checkpoints cannot establish coverage.
+    Gateway, sidecar, middleware and hook roles cannot overlap in the deployment assignment.
+  not_shown: >-
+    A running hook or sidecar deployment, collection and alert delivery, production performance,
+    and common argument-hash key distribution. Use an authenticated deployment assignment and
+    split report windows at deployment changes. The scan is bounded to 100000 stored receipts,
+    1024 assigned replicas and 16 observer groups. Qualification requires measured traffic.
 - requirement: RMP-161
   covers: partial
   tests:

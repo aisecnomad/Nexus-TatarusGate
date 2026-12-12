@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import stat
 import subprocess
@@ -21,7 +22,8 @@ from local_drill import child_process, json_events, run_cli, wait_for_sockets
 
 
 NS = 1_000_000_000
-WINDOW_MS = 30 * 24 * 60 * 60 * 1_000
+MINUTE_MS = 60_000
+WINDOW_MS = 30 * 24 * 60 * MINUTE_MS
 OBSERVATION_NS = 5 * NS
 FRESHNESS_NS = 5 * NS
 SCHEMA = "tatarusgate-local-kill-drill-v1"
@@ -83,6 +85,11 @@ def classify(events, commit_ns, head):
     return {"outcome": before}
 
 
+def valid_head(head):
+    return (isinstance(head, dict) and type(head.get("sequence")) is int and head["sequence"] == 1
+            and isinstance(head.get("hash"), str) and re.fullmatch("[0-9a-f]{64}", head["hash"]) is not None)
+
+
 def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
     run_id = uuid.uuid4().hex
     schema = MTLS_SCHEMA if tls_fixture else SCHEMA
@@ -139,8 +146,7 @@ def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
             reply_ns = time.monotonic_ns()
             head = {"sequence": record["body"]["sequence"], "hash": record["hash"]}
             _, marker = commits.get(timeout=3)
-            if (not isinstance(marker, dict) or marker.get("head") != head
-                    or head["sequence"] != 1):
+            if not valid_head(head) or not isinstance(marker, dict) or marker.get("head") != head:
                 raise RuntimeError("durable commit timing does not match the signed acknowledgment")
             commit_ns = marker.get("monotonic_ns")
             if type(commit_ns) is not int or not submit_ns <= commit_ns <= reply_ns:
@@ -168,6 +174,10 @@ def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
 
 def rolling_summary(samples, now_ms):
     recent = [sample for sample in samples if now_ms - WINDOW_MS <= sample["unix_ms"] <= now_ms]
+    return summarize(recent)
+
+
+def summarize(recent):
     gateways = [gateway for sample in recent for gateway in sample["gateways"]]
     counts = Counter(gateway["outcome"] for gateway in gateways)
     times = sorted(gateway["latency_ns"] for gateway in gateways if gateway["outcome"] == "denied")
@@ -181,31 +191,74 @@ def rolling_summary(samples, now_ms):
     }
 
 
+def window_start(now_ms):
+    # Retain all of the oldest closed minute, even when the next is in progress.
+    return now_ms - now_ms % MINUTE_MS - WINDOW_MS
+
+
+def sustained_summary(samples, now_ms):
+    """Evaluate the last 30 days of closed UTC minutes, including failed rounds."""
+    start = window_start(now_ms)
+    end = start + WINDOW_MS
+    closed = [row for row in samples if start <= row["unix_ms"] < end]
+    minutes = {row["unix_ms"] // MINUTE_MS for row in closed}
+    missing = WINDOW_MS // MINUTE_MS - len(minutes)
+    extra = len(closed) - len(minutes)
+    report = summarize(closed)
+    samples_pass = report.pop("meets_local_target")
+    return {
+        **report,
+        "start_ms": start,
+        "end_exclusive_ms": end,
+        "missing_minutes": missing,
+        "extra_rounds": extra,
+        "meets_sustained_local_target": missing == extra == 0 and samples_pass,
+    }
+
+
 @contextmanager
-def evidence_file(path):
+def evidence_file(path, *, readonly=False):
     if path is None:
         yield None
         return
-    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags, 0o600), "a+", encoding="utf-8") as file:
+    flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_APPEND | os.O_CREAT
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r" if readonly else "a+", encoding="utf-8") as file:
         metadata = os.fstat(file.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-            raise ValueError("evidence must be a regular file with one filesystem link")
-        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+                or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022):
+            raise ValueError("evidence must be an owned, singly linked regular file writable only by its owner")
+        lock = fcntl.LOCK_SH if readonly else fcntl.LOCK_EX
+        fcntl.flock(file, lock | fcntl.LOCK_NB)
         file.seek(0)
         yield file
 
 
-def load_evidence(file, now_ms, schema=SCHEMA):
+def unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate evidence field")
+        result[key] = value
+    return result
+
+
+def load_evidence(file, now_ms, schema=SCHEMA, gateway_count=None):
     recent = []
     identities = set()
+    heads = set()
+    previous_ms = 0
+    start_ms = window_start(now_ms)
+    expected = {f"watcher-{n}" for n in range(1, gateway_count + 1)} if gateway_count else None
     for line in iter(lambda: file.readline(MAX_EVIDENCE_LINE), ""):
         if not line.endswith("\n"):
             raise ValueError("evidence contains an incomplete or oversized row")
-        row = json.loads(line)
-        if (row["schema"] != schema or type(row["unix_ms"]) is not int
-                or not isinstance(row["run"], str) or len(row["run"]) != 32):
+        row = json.loads(line, object_pairs_hook=unique_members)
+        if (not isinstance(row, dict) or row["schema"] != schema or type(row["unix_ms"]) is not int
+                or not previous_ms <= row["unix_ms"] <= now_ms
+                or not isinstance(row["run"], str) or not re.fullmatch("[0-9a-f]{32}", row["run"])):
             raise ValueError("unknown evidence revision or invalid timestamp")
+        previous_ms = row["unix_ms"]
         gateways = row["gateways"]
         if not isinstance(gateways, list) or not 1 <= len(gateways) <= 64:
             raise ValueError("evidence row must list its watcher population")
@@ -223,10 +276,17 @@ def load_evidence(file, now_ms, schema=SCHEMA):
                 if (any(type(value) is not int for value in (start, end, elapsed))
                         or start < 0 or elapsed != end - start or not 0 <= elapsed <= OBSERVATION_NS):
                     raise ValueError("evidence contains invalid denial timing")
-        if row["unix_ms"] >= now_ms - WINDOW_MS:
+        if row["unix_ms"] >= start_ms:
             if row["run"] in identities:
                 raise ValueError("evidence repeats a drill round")
             identities.add(row["run"])
+            if expected is not None and names != expected:
+                raise ValueError("evidence watcher population differs from --gateways")
+            if any(g["outcome"] == "denied" for g in gateways):
+                head = row.get("head")
+                if not valid_head(head) or head["hash"] in heads or "error" in row:
+                    raise ValueError("invalid or repeated commit evidence")
+                heads.add(head["hash"])
             recent.append(row)
     return recent
 
@@ -238,6 +298,8 @@ def main():
     parser.add_argument("--rounds", type=int, help="Stop after this many rounds")
     parser.add_argument("--interval", type=float, default=60, help="Seconds between rounds")
     parser.add_argument("--evidence", type=Path, help="Append round evidence to this JSONL file")
+    parser.add_argument("--check-window", action="store_true",
+                        help="Check the last 30 days of closed UTC minutes without starting a drill")
     parser.add_argument("--tls-fixture", type=Path, help="Use the revocation_fixture executable for SPIFFE mTLS")
     parser.add_argument("--fixture-workload-api", nargs=2, metavar=("SOCKET", "TRUST_DOMAIN"),
                         help="Have the mTLS fixture load enrolled identities from the given local SPIRE agent")
@@ -247,6 +309,9 @@ def main():
         parser.error("use 1–64 gateways, positive rounds, and a finite nonnegative interval")
     if args.fixture_workload_api and not args.tls_fixture:
         parser.error("--fixture-workload-api requires --tls-fixture")
+    if args.check_window and (not args.evidence or args.rounds or args.fixture_workload_api
+                              or args.interval != 60):
+        parser.error("--check-window requires --evidence and does not run rounds")
 
     complete = True
     completed = 0
@@ -254,25 +319,40 @@ def main():
     fixture = str(args.tls_fixture.resolve()) if args.tls_fixture else None
     schema = MTLS_SCHEMA if fixture else SCHEMA
     try:
-        with evidence_file(args.evidence) as evidence:
+        with evidence_file(args.evidence, readonly=args.check_window) as evidence:
             now_ms = time.time_ns() // 1_000_000
-            recent = load_evidence(evidence, now_ms, schema) if evidence is not None else []
+            recent = load_evidence(evidence, now_ms, schema, args.gateways) if evidence is not None else []
+            if args.check_window:
+                report = sustained_summary(recent, now_ms)
+                print(json.dumps(report))
+                return 0 if report["meets_sustained_local_target"] else 1
+
+            # A restart must not double count a minute that already has evidence.
+            if recent and args.interval == 60:
+                next_ms = recent[-1]["unix_ms"] + MINUTE_MS
+                time.sleep(max(0, (next_ms - time.time_ns() // 1_000_000) / 1_000))
+            scheduled = time.monotonic()
             while args.rounds is None or completed < args.rounds:
-                started = time.monotonic()
                 sample = measure(binary, args.gateways, fixture, args.fixture_workload_api)
+                now_ms = time.time_ns() // 1_000_000
+                if not (recent[-1]["unix_ms"] if recent else 0) <= sample["unix_ms"] <= now_ms:
+                    raise ValueError("drill clock moved backwards")
                 if evidence is not None:
                     evidence.write(json.dumps(sample, separators=(",", ":")) + "\n")
                     evidence.flush()
                     os.fsync(evidence.fileno())
-                now_ms = time.time_ns() // 1_000_000
-                recent = [row for row in recent if row["unix_ms"] >= now_ms - WINDOW_MS]
+                start_ms = window_start(now_ms)
+                recent = [row for row in recent if row["unix_ms"] >= start_ms]
                 recent.append(sample)
-                print(json.dumps({"sample": sample, "rolling": rolling_summary(recent, now_ms)}), flush=True)
+                print(json.dumps({"sample": sample, "rolling": rolling_summary(recent, now_ms),
+                                  "sustained": sustained_summary(recent, now_ms)}), flush=True)
                 complete &= all(gateway["outcome"] == "denied" for gateway in sample["gateways"])
                 completed += 1
                 if completed != args.rounds:
-                    time.sleep(max(0, started + args.interval - time.monotonic()))
-    except (OSError, TypeError, ValueError, KeyError) as error:
+                    # Keep a fixed cadence. Never replay missed rounds in a burst.
+                    scheduled = max(scheduled + args.interval, time.monotonic())
+                    time.sleep(max(0, scheduled - time.monotonic()))
+    except (OSError, TypeError, ValueError, KeyError, RecursionError) as error:
         print(f"revocation drill: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
