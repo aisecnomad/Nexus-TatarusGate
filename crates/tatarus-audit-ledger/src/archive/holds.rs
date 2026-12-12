@@ -16,7 +16,7 @@ use super::Refused;
 /// A hold order is never valid as a receipt or approval ticket.
 pub const ORDER_TYPE: &str = "application/vnd.tatarusgate.audit.hold.v1+json";
 const LIMITS: Limits = Limits::new(32_768, 12, 512);
-const MAX_SIGNING_AGE: Duration = Duration::from_secs(300);
+pub(super) const MAX_SIGNING_AGE: Duration = Duration::from_secs(300);
 
 /// Whether the case starts or ends protection of its entire stated scope.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,6 +256,13 @@ impl<'a> Journal<'a> {
         }
         self.last = now;
         Ok(Current { journal: self, now })
+    }
+
+    pub(super) fn covers(&self, case: &OperationId, subject: &Subject, tree: &Txn) -> bool {
+        self.cases
+            .get(case)
+            .and_then(Option::as_ref)
+            .is_some_and(|t| t.subjects.contains(subject) || t.trees.contains(tree))
     }
 
     pub(super) fn matches(&self, subject: &Subject, tree: &Txn) -> bool {

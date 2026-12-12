@@ -63,6 +63,21 @@ when that duration has elapsed. The classifier can also inform approval and
 request-log stores. Each store still needs its own authenticated record
 mapping and transactional integration.
 
+## Inspect a held receipt
+
+A separate custody service may use `Archive::read_held` for a single overdue
+receipt. Resolve the authenticated reader's current `ReaderGrant` from an
+independent case directory. Hold placement and release grant no read access.
+Keep this path disabled without that directory and a durable read journal.
+
+Verify a reader-signed `custody::Request` over the exact tenant, case, grant,
+person, checkpoint, sequence, current hold head, request ID and issue time.
+The indicated case itself must protect that record. In the recording
+transaction, recheck the live head and grant, reject duplicate operation IDs
+and persist the read receipt before returning plaintext to that reader.
+Reconcile any lost acknowledgement with the writer. Never publish held
+content to the ordinary recovery destination.
+
 ## Rollout and recovery
 
 Rehearse with a disposable replica and compare batch counts before granting

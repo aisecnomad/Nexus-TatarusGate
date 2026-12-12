@@ -12,6 +12,7 @@ use tatarus_audit_ledger::{
     NodeInstanceId, SignedCheckpoint, SignedReceipt,
     archive::{
         Archive, Purge, RecordKind, Refused, Replica, Retention,
+        custody::{READ_TYPE, ReadReceipt, ReaderGrant, Request},
         holds::{Action, Journal, ORDER_TYPE, Order, Reviewer, Targets},
     },
 };
@@ -493,12 +494,148 @@ fn recovery_requires_a_complete_authenticated_inventory_and_current_holds() {
         1
     );
     assert_eq!(live.keys().copied().collect::<Vec<_>>(), [1, 2]);
+    // Ordinary recovery has withheld the data. Read the held object only
+    // under a separately enrolled key for the second, subject-only case.
+    let reader = key();
+    let grant = ReaderGrant {
+        id: OperationId::from_random([23; 16]),
+        person: PersonId::parse("person:reader").unwrap(),
+        key: reader.public_key(),
+        tenant: tenant(),
+        case: second.case.clone(),
+        from: after(400),
+        until: after(410),
+    };
+    let request = Request {
+        operation: OperationId::from_random([24; 16]),
+        grant: grant.id.clone(),
+        person: grant.person.clone(),
+        tenant: tenant(),
+        case: grant.case.clone(),
+        head,
+        checkpoint: anchor,
+        sequence: 1,
+        issued_at: after(401),
+    };
+    let sign_read = |request: &Request, signer: &SigningKey| {
+        let bytes = canonical_bytes_of(request).unwrap();
+        canonical_bytes_of(&dsse::sign(READ_TYPE, &bytes, &[signer]).unwrap()).unwrap()
+    };
+    let signed = sign_read(&request, &reader);
+    let mut submitted = false;
+    let mut store_read = |_: &ReadReceipt| {
+        submitted = true;
+        Ok(())
+    };
+    for (seq, msg) in [
+        (1, sign_read(&request, &a)),
+        (
+            1,
+            sign_read(
+                &Request {
+                    tenant: Namespace::parse("other").unwrap(),
+                    ..request.clone()
+                },
+                &reader,
+            ),
+        ),
+        (
+            1,
+            sign_read(
+                &Request {
+                    issued_at: after(400),
+                    ..request.clone()
+                },
+                &reader,
+            ),
+        ),
+        (
+            1,
+            sign_read(
+                &Request {
+                    checkpoint: sha256(b"another checkpoint"),
+                    ..request.clone()
+                },
+                &reader,
+            ),
+        ),
+        (2, signed.clone()),
+        (
+            2,
+            sign_read(
+                &Request {
+                    sequence: 2,
+                    ..request.clone()
+                },
+                &reader,
+            ),
+        ),
+        (
+            3,
+            sign_read(
+                &Request {
+                    sequence: 3,
+                    ..request.clone()
+                },
+                &reader,
+            ),
+        ),
+    ] {
+        assert!(
+            archive
+                .read_held(
+                    &msg,
+                    objects.get(&seq).unwrap(),
+                    &grant,
+                    &current,
+                    &mut store_read
+                )
+                .is_err()
+        );
+    }
+    assert!(!submitted);
+    let first_object = live.get(&1).unwrap();
+    assert!(
+        archive
+            .read_held(&signed, first_object, &grant, &current, |_| Err(Refused))
+            .is_err()
+    );
+    let mut seen = BTreeSet::new();
+    let mut store_read = |event: &ReadReceipt| {
+        assert_eq!(event.at, after(401));
+        assert_eq!(event.request.head, head);
+        assert_eq!(event.evidence, sha256(&signed));
+        assert_eq!(
+            event.receipt_hash,
+            recovered.receipts.get(&1).unwrap().receipt_hash
+        );
+        seen.insert(event.request.operation.clone())
+            .then_some(())
+            .ok_or(Refused)
+    };
+    let held = archive
+        .read_held(&signed, first_object, &grant, &current, &mut store_read)
+        .unwrap();
+    assert_eq!(held.body.seq, 1);
+    assert!(
+        archive
+            .read_held(&signed, first_object, &grant, &current, &mut store_read)
+            .is_err()
+    );
+    assert_eq!(seen.len(), 1);
+
     let head = journal
         .apply(&sign(&close, &[&a, &b]), after(401), &mut persist)
         .unwrap();
     let current = journal.current(Some(head), after(401)).unwrap();
     let found = archive.recover(&expected, &objects, &current).unwrap();
     assert_eq!(found.held, BTreeSet::from([1]));
+    // Approvals over the former head are stale even when the second hold remains.
+    assert!(
+        archive
+            .read_held(&signed, first_object, &grant, &current, |_| Ok(()))
+            .is_err()
+    );
     assert_eq!(found.expired, BTreeSet::from([2, 3]));
     let snapshot = live.clone();
     assert_eq!(

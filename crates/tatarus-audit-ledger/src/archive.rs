@@ -16,6 +16,7 @@ use crate::{
     ReceiptEnvelopePayload, verify_inclusion_proof,
 };
 
+pub mod custody;
 pub mod holds;
 use holds::Current;
 
@@ -239,6 +240,24 @@ impl<'a> Archive<'a> {
         self.key.seal(&aad, &plain).map_err(|_| Refused)
     }
 
+    fn open(
+        &self,
+        seq: u64,
+        ciphertext: &[u8],
+        current: &Current<'_>,
+    ) -> Result<(ReceiptEnvelopePayload, Retention), Refused> {
+        if ciphertext.len() > MAX_OBJECT + 64 {
+            return Err(Refused);
+        }
+        let plain = self
+            .key
+            .open(&self.address(seq)?, ciphertext)
+            .map_err(|_| Refused)?;
+        let leaf = parse_as(&plain, &OBJECT_LIMITS).map_err(|_| Refused)?;
+        let retention = self.verify(seq, &leaf, current)?;
+        Ok((leaf.receipt, retention))
+    }
+
     /// Verify an entire bounded batch before returning any plaintext. Pass
     /// the expected sequence roster from the independent object inventory.
     ///
@@ -255,17 +274,10 @@ impl<'a> Archive<'a> {
         }
         let mut recovery = Recovery::default();
         for (&seq, ciphertext) in objects {
-            if ciphertext.len() > MAX_OBJECT + 64 {
-                return Err(Refused);
-            }
-            let plain = self
-                .key
-                .open(&self.address(seq)?, ciphertext)
-                .map_err(|_| Refused)?;
-            let leaf = parse_as(&plain, &OBJECT_LIMITS).map_err(|_| Refused)?;
-            match self.verify(seq, &leaf, current)? {
+            let (receipt, retention) = self.open(seq, ciphertext, current)?;
+            match retention {
                 Retention::Current => {
-                    recovery.receipts.insert(seq, leaf.receipt);
+                    recovery.receipts.insert(seq, receipt);
                 }
                 Retention::Held => {
                     recovery.held.insert(seq);
