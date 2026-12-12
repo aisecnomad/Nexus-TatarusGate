@@ -31,7 +31,7 @@ Immutable once accepted. To change a decision, add a new record that supersedes 
 | [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server with pinned RFC 9068 tokens and DPoP when offered, key-bound thereafter | Accepted, decision 5 pending and IDN-Q13 open |
 | [0026](0026-phase2-fork-retention.md) | Phase 2: thin fork retention vs unmodified upstream | Accepted |
 | [0027](0027-release-1a-is-one-qualified-path.md) | Release 1a is one qualified path on stock Envoy | Accepted; amends 0026 |
-| [0028](0028-policy-evaluation-target.md) | Policy evaluation p99 ≤ 600 µs for small and typical bundles | Accepted |
+| [0028](0028-policy-evaluation-target.md) | The policy-evaluation release gate is at most 600 µs | Accepted |
 | [0029](0029-irreversible-effects-need-backend-authorization.md) | Highest-assurance irreversible effects need backend authorization | Proposed (V12, issue #240) |
 | [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A signed TaskGrant authorizes work within its recorded scope | Proposed (V13, issue #238) |
 | [0031](0031-payment-confirmation.md) | Require the native payment ceremony at ticket recording and mint | Proposed |

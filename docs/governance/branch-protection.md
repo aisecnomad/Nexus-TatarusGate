@@ -51,5 +51,5 @@ Separate owner actions. This repository does not perform them.
 - **Secret scanning and push protection:** on. Push protection stops a secret before it is pushed.
 - **Private vulnerability reporting:** on.
 - **CodeQL default setup:** on, covering five languages (`actions`, `go`, `javascript-typescript`, `python`, `rust`). No `.github/workflows/codeql.yml` — advanced setup conflicts with default setup.
-- **Tag immutability:** `recommended-tag-ruleset.json` applied as ruleset `release tags`. A `v*` tag cannot be moved, force-pushed, or deleted. The SLSA provenance workflow binds an attestation to the tag and refuses a tag on a commit `main` does not contain.
-- **Agent sessions:** act as the owner's GitHub login. A separate publication identity would separate them (see `SECURITY.md`).
+- **Tag immutability:** `recommended-tag-ruleset.json` applied as ruleset `release tags`. A `v*` tag cannot be moved, force-pushed, or deleted. The SLSA provenance workflow binds an attestation to the tag and refuses a tag on a commit `main` does not contain. It cannot stop a tag that is moved after the attestation was made, and only this ruleset can.
+- **Agent sessions:** act as the owner's GitHub login. No ruleset can tell a session's tag from the maintainer's, so creating a `v*` tag is not restricted here; a separate publication identity is what would separate them (see `SECURITY.md`).

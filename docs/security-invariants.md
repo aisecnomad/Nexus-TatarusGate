@@ -19,9 +19,10 @@ Non-negotiable properties. A single violated invariant is a release blocker.
 
 ## Operational requirements
 
-- A passing test in Verified CI before claiming coverage for any invariant.
-- Latency budgets measured on the reference rig.
-- Independent review before any control is claimed as supported.
+- Record a passing test and its checked revision in Verified CI for each invariant before claiming coverage.
+- Latency budgets are measured on the reference rig and published.
+- Independent review required before any control is claimed as supported.
+- Record the revision, conditions, and result for each release evaluation.
 
 ## Residual risks
 
