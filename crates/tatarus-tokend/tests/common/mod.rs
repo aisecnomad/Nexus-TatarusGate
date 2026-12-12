@@ -413,6 +413,14 @@ impl Harness {
     }
 
     async fn start_with(request_timeout: Duration, admission: AdmissionLimits) -> Self {
+        Self::start_configured(request_timeout, admission, false).await
+    }
+
+    async fn start_configured(
+        request_timeout: Duration,
+        admission: AdmissionLimits,
+        proofs: bool,
+    ) -> Self {
         install_log();
         let dir = TempDir::new().unwrap();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
@@ -510,7 +518,7 @@ impl Harness {
             key_manager: km.clone(),
             clock: clock.clone(),
             identity,
-            replay: None,
+            replay: proofs.then(|| Arc::new(tatarus_tokend::MemoryReplayStore::new(clock.clone()))),
             request_timeout,
             admission,
         }));
@@ -823,6 +831,13 @@ pub(crate) struct World {
 }
 
 impl World {
+    pub(crate) async fn with_replay() -> Self {
+        Self::over(
+            Harness::start_configured(Duration::from_secs(5), AdmissionLimits::default(), true)
+                .await,
+        )
+    }
+
     pub(crate) async fn start() -> Self {
         Self::start_with_timeout(Duration::from_secs(5)).await
     }

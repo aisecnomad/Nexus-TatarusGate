@@ -2953,6 +2953,7 @@ dependencies = [
  "tatarus-extproc",
  "tatarus-net",
  "tatarus-pep",
+ "tatarus-postgres-replay",
  "tatarus-registry",
  "tatarus-revocation",
  "tatarus-revocation-api",
