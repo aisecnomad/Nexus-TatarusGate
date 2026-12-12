@@ -360,8 +360,10 @@ async fn a_request_on_an_open_connection_is_refused_once_the_servers_own_certifi
         .unwrap();
     assert_eq!(first.status(), 200);
 
-    server_clock.advance(HOUR * 2);
-    let second = client
+    // The serving certificate is still valid at notAfter. The next tick
+    // must refuse the same request before it reaches the handler.
+    server_clock.advance(HOUR);
+    let at_not_after = client
         .send(
             &destination(server.addr, &spiffe("backend")),
             get("/two"),
@@ -369,8 +371,20 @@ async fn a_request_on_an_open_connection_is_refused_once_the_servers_own_certifi
         )
         .await
         .unwrap();
-    assert_eq!(second.status(), 503);
-    assert_eq!(server.calls(), 1, "the handler must not see the request");
+    assert_eq!(at_not_after.status(), 200);
+    assert_eq!(server.calls(), 2);
+
+    server_clock.advance(Duration::from_millis(1));
+    let expired = client
+        .send(
+            &destination(server.addr, &spiffe("backend")),
+            get("/two"),
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 503);
+    assert_eq!(server.calls(), 2, "the handler must not see the request");
     server.stop().await;
 }
 

@@ -321,3 +321,32 @@ async fn approval_outage_and_expiry_never_create_a_post_check_permission() {
     assert_eq!(reply.get("decision"), Some(&json!("deny")));
     assert_eq!(server.authority.calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn binds_each_supported_wire_name_to_the_registration_and_rejects_unknowns() {
+    let server = fixture();
+    let txn = Txn::from_random([1; 16]);
+    for name in [
+        "langgraph",
+        "openai_agents",
+        "google_adk",
+        "crewai",
+        "pydantic_ai",
+        "strands",
+        "vercel_ai",
+        "claude_code",
+        "codex_cli",
+        "gemini_cli",
+    ] {
+        let mut frame = register(Txn::from_random([1; 16]));
+        frame["framework"] = json!(name);
+        let (reply, outcome) = request(&server, &frame.to_string()).await;
+        assert!(outcome.is_ok(), "registration failed for {name}");
+        assert!(!reply.is_empty());
+    }
+    let mut frame = register(txn);
+    frame["framework"] = json!("unregistered");
+    let (reply, outcome) = request(&server, &frame.to_string()).await;
+    assert!(reply.is_empty());
+    assert!(outcome.is_err());
+}

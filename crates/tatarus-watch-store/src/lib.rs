@@ -18,6 +18,8 @@ use tokio::time::timeout;
 use tokio_postgres::{Client, Row};
 use zeroize::Zeroizing;
 
+pub mod retirement;
+
 /// Apply to the dedicated control-room database with its migration owner.
 pub const POSTGRES_SCHEMA: &str = include_str!("../sql/watch.sql");
 /// Exact type of a control-room subject-search approval.
@@ -47,7 +49,8 @@ pub enum WatchError {
 pub mod intake;
 
 /// One approved, nonoverlapping key period from the control room's retention plan.
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Period {
     /// Stable identifier of the policy period.
     pub id: ScopeName,
@@ -217,16 +220,27 @@ pub struct SearchGrant {
     pub expires_at: UnixMillis,
 }
 
-fn approved_search(
+fn enrollment(approvers: Vec<Approver>) -> Result<BTreeMap<KeyId, Approver>, WatchError> {
+    let mut roster = BTreeMap::new();
+    for approver in approvers {
+        if roster.insert(approver.key.key_id(), approver).is_some() {
+            return Err(WatchError::Evidence);
+        }
+    }
+    if roster.len() < 2 || roster.len() > 64 {
+        return Err(WatchError::Evidence);
+    }
+    Ok(roster)
+}
+
+fn approved<T: serde::de::DeserializeOwned>(
     roster: &BTreeMap<KeyId, Approver>,
-    schedule: &Schedule,
-    reader: &SpiffeId,
     signed: &[u8],
-    now: UnixMillis,
-) -> Result<SearchGrant, WatchError> {
+    payload_type: &str,
+) -> Result<T, WatchError> {
     let envelope: dsse::Envelope =
         parse_as(signed, &GRANT_LIMITS).map_err(|_| WatchError::Denied)?;
-    if envelope.payload_type != SEARCH_TYPE {
+    if envelope.payload_type != payload_type {
         return Err(WatchError::Denied);
     }
     let evidence = dsse::verify(
@@ -244,8 +258,17 @@ fn approved_search(
     if reviewers.len() < 2 {
         return Err(WatchError::Denied);
     }
-    let grant: SearchGrant =
-        parse_as(evidence.payload(), &GRANT_LIMITS).map_err(|_| WatchError::Denied)?;
+    parse_as(evidence.payload(), &GRANT_LIMITS).map_err(|_| WatchError::Denied)
+}
+
+fn approved_search(
+    roster: &BTreeMap<KeyId, Approver>,
+    schedule: &Schedule,
+    reader: &SpiffeId,
+    signed: &[u8],
+    now: UnixMillis,
+) -> Result<SearchGrant, WatchError> {
+    let grant: SearchGrant = approved(roster, signed, SEARCH_TYPE)?;
     if grant.tenant != schedule.tenant
         || grant.jurisdiction != schedule.jurisdiction
         || &grant.reader != reader
@@ -524,15 +547,7 @@ impl<K: Custody> Reader<K> {
         {
             return Err(WatchError::Denied);
         }
-        let mut roster = BTreeMap::new();
-        for approver in approvers {
-            if roster.insert(approver.key.key_id(), approver).is_some() {
-                return Err(WatchError::Evidence);
-            }
-        }
-        if roster.len() < 2 || roster.len() > 64 {
-            return Err(WatchError::Evidence);
-        }
+        let roster = enrollment(approvers)?;
         check_connection(&client, database, false).await?;
         schedule.check_review(&client, false).await?;
         Ok(Self {

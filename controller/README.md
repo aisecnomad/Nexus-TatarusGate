@@ -57,6 +57,28 @@ during rollback to a controller without this guard. This gate covers
 backend publication and routing. Workload admission, scanner authentication
 and operational qualification require separate integration evidence.
 
+## Governed publication
+
+Use [the Phase 5 admission profile](../docs/how-to/reviewed-workload-admission.md)
+and `NewGovernedReconciler` for static signed workload reviews. For
+[staged AgentBOM enforcement](../docs/how-to/agentbom-rollout.md), use
+`NewStagedReconciler` on every publisher. A signed removal
+alone requires no reviews of unchanged backends. A new or changed backend
+needs a review at the new digest. Shared authority changes and the first
+version after checkpoint recovery require reviews of all retained backends.
+
+Distribute routes through `SnapshotForPublication`. On error, retain the
+last accepted configuration. The compatibility method `Snapshot` returns
+no routes and no digest on refusal. Never distribute that zero value.
+
+When quarantine, a grant change or a Registry update evicts a route, publish
+the withdrawal promptly. The reconciler omits any remaining routes that
+cannot pass current checks. Loss of the discovery view during withdrawal
+produces a valid empty snapshot with a digest. Retry with fresh evidence
+to recover omitted routes. Evicted routes require fresh admission.
+Quarantine release for a registered backend checks current authority again.
+Use independent dispatch controls to contain traffic already in flight.
+
 ## Differential receipt replay
 
 `internal/receipts` verifies signed Nexus-Symbiote runtime-receipt/v1 JSONL against a trusted Ed25519 key ring. Its tests compare hashes, signatures and the odd-leaf Merkle root with a chain generated and independently verified by Nexus-Symbiote at the pinned commit. A Merkle leaf is SHA-256 of the byte `0x00` followed by the 71 ASCII bytes of the record's `receipt_hash` string (`sha256:` and 64 hex digits), as Nexus-Symbiote computes it, not of the 32 raw digest bytes. Run `go test ./internal/receipts` from this module. The Verified CI Go lane checks that executable packages in the repository do not import these differential packages. [Fixture and provenance](../tests/fixtures/contracts/symbiote-receipts/README.md)

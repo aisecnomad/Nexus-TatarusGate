@@ -78,3 +78,23 @@ test explicitly in a controlled worker environment.
 ```sh
 cargo test --locked -p tatarus-inspection --test media -- --ignored
 ```
+
+The [fixture script](../../tools/ci/phase5-fixtures.sh) supplies the controls
+and four refusal samples. Use FFmpeg with the flite and drawtext filters.
+`injected.wav` contains speech only. The silent `injected.mp4` displays the
+instruction in its frames. The script extracts the first frame as
+`injected.png` and encodes that image as `injected.jpg`. These files exercise
+separate image decoders with the same visual content. All four refusal
+samples must be inspected and blocked with no text returned to the auditor.
+A conversion outage cannot satisfy this check.
+
+The FIPS regression lists this external test unless `--capability-report`
+is requested. In that mode the capability pack computes SHA-256 digests
+before and after the pack runs. Both snapshots must contain eight nonempty
+regular files with distinct digests. Symlinks and differences between
+snapshots invalidate the run. Only the executed media test carries the eight
+digests in `fixture_sha256`. These checks compare two snapshots and cannot
+establish that the files stayed unchanged between them.
+
+The candidate workflow uploads the unsigned engineering report alone.
+Retain the original operator-controlled fixtures separately with the report.

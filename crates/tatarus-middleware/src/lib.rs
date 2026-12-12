@@ -94,7 +94,7 @@ impl HookPeer {
     }
 }
 
-/// Supported Phase 4 framework adapters.
+/// Enrolled adapter protocols. Each name is still subject to authority lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Framework {
@@ -103,6 +103,23 @@ pub enum Framework {
     LangGraph,
     /// OpenAI Agents Python SDK.
     OpenaiAgents,
+    /// Google Agent Development Kit.
+    GoogleAdk,
+    /// CrewAI ReAct executor.
+    #[serde(rename = "crewai")]
+    CrewAi,
+    /// Pydantic AI toolset.
+    PydanticAi,
+    /// AWS Strands.
+    Strands,
+    /// Vercel AI SDK local tools.
+    VercelAi,
+    /// Claude Code managed hook.
+    ClaudeCode,
+    /// Codex CLI managed hook.
+    CodexCli,
+    /// Gemini CLI managed hook.
+    GeminiCli,
 }
 
 /// Trusted lookup tuple bound to one registered handle by the transport.
