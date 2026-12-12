@@ -1,0 +1,265 @@
+//! Read all configured Receipt WAL replicas for reconciliation (RMP-035/036).
+//!
+//! A write quorum can miss the only copy of an interrupted write. An audit
+//! therefore needs every replica, and verifies even duplicate copies before
+//! grouping by digest. Each replica has its own inclusive high-water mark.
+//! Appends beyond it are left for the next scan. This is not a distributed
+//! snapshot or a proof that a compromised replica reported its whole log.
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use tatarus_core::{Sha256Digest, SpiffeId, UnixMillis};
+use tatarus_trust::TrustRoots;
+use tokio::time::Instant;
+
+use crate::reconcile::VerifiedRecords;
+use crate::store::MAX_PAGE_RECORDS;
+use crate::wire::{HealthReport, ReadResponse};
+use crate::{
+    Finding, MtlsTransport, ReceiptSummary, Replication, TransportError, UnverifiedRecord,
+    VerifiedRecord, WalAccess, reconcile,
+};
+
+/// A failed scan never returns a partial union. Retry the whole read.
+#[derive(Debug, thiserror::Error)]
+pub enum UnionError {
+    /// The reader could not obtain an authenticated response.
+    #[error("could not read Receipt WAL replica {replica}: {source}")]
+    Transport {
+        /// Expected server SVID.
+        replica: SpiffeId,
+        /// Transport failure or replica refusal.
+        source: TransportError,
+    },
+    /// Positions, the cursor, writer attribution or an envelope were inconsistent.
+    #[error("inconsistent Receipt WAL page from {0}")]
+    Inconsistent(SpiffeId),
+    /// The budget covers all copies, before deduplication.
+    #[error("Receipt WAL scan exceeds its record budget")]
+    Limit,
+    /// One absolute deadline bounds the entire scan.
+    #[error("Receipt WAL scan deadline elapsed")]
+    Deadline,
+}
+
+/// An audit of every configured log through its own reported head.
+/// Inspect recovery and conflict counters as well as the findings.
+#[derive(Debug)]
+pub struct ReplicaUnion {
+    /// Authenticated per-replica head positions and health counters.
+    heads: BTreeMap<SpiffeId, HealthReport>,
+    /// Distinct statements whose signatures, chains and writer grants passed.
+    records: VerifiedRecords,
+    /// Invalid copies and ungranted writes. Never join these to an operation.
+    unverified: Vec<UnverifiedRecord>,
+}
+
+impl ReplicaUnion {
+    /// Inclusive scan heads, including the recovery counters for every server.
+    #[must_use]
+    pub fn heads(&self) -> &BTreeMap<SpiffeId, HealthReport> {
+        &self.heads
+    }
+
+    /// Distinct verified and granted statements in the union.
+    #[must_use]
+    pub fn records(&self) -> &VerifiedRecords {
+        &self.records
+    }
+
+    /// Rejected evidence kept separate from verified statements.
+    #[must_use]
+    pub fn unverified(&self) -> &[UnverifiedRecord] {
+        &self.unverified
+    }
+
+    /// Reconcile both the verified union and all rejected evidence.
+    #[must_use]
+    pub fn reconcile(&self, receipts: &ReceiptSummary, now: UnixMillis) -> Vec<Finding> {
+        reconcile(
+            &self.records.intents,
+            &self.records.outcomes,
+            &self.records.mints,
+            &self.records.approval_uses,
+            receipts,
+            &self.unverified,
+            now,
+        )
+    }
+}
+
+/// Audit configuration from the trusted deployment, independent of returned pages.
+pub struct UnionReader<'a> {
+    replication: Replication,
+    roots: &'a TrustRoots,
+    grants: &'a WalAccess,
+    max_copies: u64,
+}
+
+impl<'a> UnionReader<'a> {
+    /// Choose a finite memory and verification budget, counting every replica copy.
+    #[must_use]
+    pub fn new(
+        replication: Replication,
+        roots: &'a TrustRoots,
+        grants: &'a WalAccess,
+        max_copies: u64,
+    ) -> Self {
+        Self {
+            replication,
+            roots,
+            grants,
+            max_copies,
+        }
+    }
+
+    /// Read every configured replica over mTLS and verify each copy at `as_of`.
+    /// The reader checks grants independently of the replica. A record with a
+    /// bad signature or chain is reported even if another copy is valid.
+    ///
+    /// # Errors
+    /// Returns [`UnionError`] on outage, timeout, malformed pagination,
+    /// unparseable evidence, conflicting attribution or budget exhaustion.
+    pub async fn read(
+        &self,
+        transport: &MtlsTransport,
+        as_of: UnixMillis,
+        deadline: Instant,
+    ) -> Result<ReplicaUnion, UnionError> {
+        let mut heads = BTreeMap::new();
+        let mut remaining = self.max_copies;
+        for replica in self.replication.replicas() {
+            check_time(deadline)?;
+            let head = transport
+                .health(replica, deadline)
+                .await
+                .map_err(|source| UnionError::Transport {
+                    replica: replica.identity.clone(),
+                    source,
+                })?;
+            remaining = remaining
+                .checked_sub(head.last_position)
+                .ok_or(UnionError::Limit)?;
+            heads.insert(replica.identity.clone(), head);
+        }
+
+        let mut verified: BTreeMap<Sha256Digest, VerifiedRecord> = BTreeMap::new();
+        let mut invalid = BTreeMap::new();
+        for replica in self.replication.replicas() {
+            let inconsistent = || UnionError::Inconsistent(replica.identity.clone());
+            let head = heads
+                .get(&replica.identity)
+                .ok_or_else(inconsistent)?
+                .last_position;
+            let mut after = 0;
+            while after < head {
+                check_time(deadline)?;
+                let limit = usize::try_from(head.saturating_sub(after))
+                    .unwrap_or(usize::MAX)
+                    .min(MAX_PAGE_RECORDS);
+                let page = transport
+                    .read_page(replica, after, limit, deadline)
+                    .await
+                    .map_err(|source| UnionError::Transport {
+                        replica: replica.identity.clone(),
+                        source,
+                    })?;
+                if !contiguous(&page, after, head, limit) {
+                    return Err(inconsistent());
+                }
+                for wire in page.records {
+                    check_time(deadline)?;
+                    let record = wire.into_stored().map_err(|_| inconsistent())?.record;
+                    let chain = record.chain().ok_or_else(inconsistent)?;
+                    match record.verify_with_chain(chain, self.roots, as_of) {
+                        Ok(copy) => match verified.entry(copy.digest()) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(copy);
+                            }
+                            Entry::Occupied(slot) if slot.get().writer() != copy.writer() => {
+                                return Err(inconsistent());
+                            }
+                            Entry::Occupied(_) => {}
+                        },
+                        Err(error) => {
+                            invalid
+                                .entry(record.digest())
+                                .or_insert_with(|| UnverifiedRecord::new(&record, error));
+                        }
+                    }
+                }
+                after = page.next_after;
+            }
+        }
+        let (records, mut unverified) =
+            VerifiedRecords::from_verified(verified.into_values(), self.grants);
+        unverified.extend(invalid.into_values());
+        check_time(deadline)?;
+        Ok(ReplicaUnion {
+            heads,
+            records,
+            unverified,
+        })
+    }
+}
+
+fn check_time(deadline: Instant) -> Result<(), UnionError> {
+    if Instant::now() >= deadline {
+        return Err(UnionError::Deadline);
+    }
+    Ok(())
+}
+
+fn contiguous(page: &ReadResponse, after: u64, head: u64, limit: usize) -> bool {
+    valid_positions(
+        after,
+        head,
+        limit,
+        page.last_position,
+        page.next_after,
+        page.records.iter().map(|r| r.position),
+    )
+}
+
+fn valid_positions(
+    after: u64,
+    head: u64,
+    limit: usize,
+    last: u64,
+    next: u64,
+    positions: impl ExactSizeIterator<Item = u64>,
+) -> bool {
+    if last < head || positions.len() == 0 || positions.len() > limit {
+        return false;
+    }
+    let mut cursor = after;
+    for position in positions {
+        if cursor.checked_add(1) != Some(position) || position > head {
+            return false;
+        }
+        cursor = position;
+    }
+    next == cursor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_positions;
+
+    #[test]
+    fn contiguous_prefix_through_the_initial_head_even_if_the_log_grows() {
+        let check = |last, next, positions: &[u64]| {
+            valid_positions(3, 6, 2, last, next, positions.iter().copied())
+        };
+        assert!(check(6, 5, &[4, 5]));
+        assert!(check(7, 4, &[4]));
+        assert!(!check(5, 5, &[4, 5]));
+        assert!(!check(6, 6, &[4, 6]));
+        assert!(!check(6, 5, &[4, 4]));
+        assert!(!check(6, 3, &[]));
+        assert!(!check(6, 3, &[4]));
+        assert!(!check(6, 6, &[4, 5, 6]));
+        assert!(!valid_positions(5, 6, 2, 7, 7, [6, 7].into_iter()));
+    }
+}

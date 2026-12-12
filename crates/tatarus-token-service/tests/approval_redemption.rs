@@ -143,6 +143,7 @@ impl Approved {
         let root = svc
             .mint_root(
                 RootMintRequest {
+                    session: None,
                     edge_caller: world.edge_spiffe.clone(),
                     client_id: "edge-web".to_owned(),
                     sub: Subject::User(user.clone()),
@@ -294,7 +295,13 @@ impl Approved {
 
     /// A pending ticket for `subject`, as the Verifier registers it from policy's hold.
     fn pending_ticket(&self, subject: ApprovalSubject, seed: u8) -> Ticket {
-        let spec = TicketSpec {
+        let spec = Self::ticket_spec(subject, seed);
+        let registry = self.registry_for_approving();
+        Ticket::register(spec, &registry, &ExclusionContext::default()).unwrap()
+    }
+
+    fn ticket_spec(subject: ApprovalSubject, seed: u8) -> TicketSpec {
+        TicketSpec {
             ticket_id: TicketId::from_random([seed; 16]),
             tenant: finance(),
             subject,
@@ -312,9 +319,7 @@ impl Approved {
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
             distinct_person_across_rules: true,
-        };
-        let registry = self.registry_for_approving();
-        Ticket::register(spec, &registry, &ExclusionContext::default()).unwrap()
+        }
     }
 
     /// The Verifier's copy of the Registry, for collecting the signature.
@@ -324,31 +329,38 @@ impl Approved {
 
     /// The ticket after the user signed it with their authenticator and typed the entry code.
     fn approved_ticket(&self, subject: ApprovalSubject, seed: u8) -> Ticket {
+        self.approve(self.pending_ticket(subject, seed))
+    }
+
+    fn approve(&self, mut ticket: Ticket) -> Ticket {
         let registry = self.registry_for_approving();
-        let mut ticket = self.pending_ticket(subject, seed);
         let (challenge_id, _) = ticket.issue_challenge(&rule(), T0).unwrap();
         let entry = registry
             .approver_by_person(&PersonId::parse("person:the-user").unwrap())
             .unwrap();
         let credential = &entry.credentials[0];
-        let built = es256_assertion(&self.rp, &self.user_key, &challenge_id, ticket.h());
-        let verified = verify_assertion(
+        let built = es256_assertion(
             &self.rp,
-            entry,
-            credential,
-            0,
-            &Ceremony {
-                challenge_id,
-                h: ticket.h(),
-                rule_id: &rule(),
-            },
-            &AssertionResponse {
-                credential_id: credential.credential_id.as_str(),
-                authenticator_data: &built.0,
-                client_data_json: &built.1,
-                signature: &built.2,
-            },
-        )
+            &self.user_key,
+            &challenge_id,
+            ticket.h(),
+            ticket.payment().map(|p| p.display()),
+        );
+        let ceremony = Ceremony {
+            challenge_id,
+            h: ticket.h(),
+            rule_id: &rule(),
+        };
+        let response = AssertionResponse {
+            credential_id: credential.credential_id.as_str(),
+            authenticator_data: &built.0,
+            client_data_json: &built.1,
+            signature: &built.2,
+        };
+        let verified = match ticket.payment() {
+            Some(payment) => payment.verify(&registry, 0, &ceremony, &response),
+            None => verify_assertion(&self.rp, entry, credential, 0, &ceremony, &response),
+        }
         .unwrap();
         let entry_key =
             EntryCodeKey::derive(&Secret::new(&[0x44; 32]), &finance(), utc_day_for(T0)).unwrap();
@@ -395,6 +407,7 @@ impl Approved {
     ) -> Result<MintedToken, MintError> {
         self.svc.exchange(
             ExchangeRequest {
+                canonical_request: None,
                 subject_token: self.root.compact_jws.clone(),
                 caller: ExchangeCaller::Direct(self.specialist.clone()),
                 target_backend: name("payments-mcp"),
@@ -424,6 +437,7 @@ fn es256_assertion(
     key: &SigningKey,
     challenge_id: &ChallengeId,
     h: &Sha256Digest,
+    payment: Option<&Value>,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let client_data_json = format!(
         r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
@@ -431,6 +445,14 @@ fn es256_assertion(
         rp.origin()
     )
     .into_bytes();
+    let client_data_json = if let Some(display) = payment {
+        let mut data: serde_json::Value = serde_json::from_slice(&client_data_json).unwrap();
+        data["type"] = "payment.get".into();
+        data["payment"] = tatarus_canon::to_serde_json(display).unwrap();
+        serde_json::to_vec(&data).unwrap()
+    } else {
+        client_data_json
+    };
     let mut auth_data = Vec::with_capacity(37);
     auth_data.extend_from_slice(rp.rp_id_hash());
     auth_data.push(UP_UV);
@@ -721,6 +743,7 @@ fn an_approval_for_another_call_is_refused_before_the_ticket_is_touched() {
     );
     let no_operation = world.svc.exchange(
         ExchangeRequest {
+            canonical_request: None,
             subject_token: world.root.compact_jws.clone(),
             caller: ExchangeCaller::Direct(world.specialist.clone()),
             target_backend: name("payments-mcp"),
@@ -782,4 +805,217 @@ fn a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing()
             .err(),
         Some(refused(ApprovalRefusal::NoRegistry))
     );
+}
+
+fn payment_route(world: &Approved) -> tatarus_approval::payment::PaymentRoute {
+    let registry = world.registry_for_approving();
+    let user = registry
+        .approver_by_person(&PersonId::parse("person:the-user").unwrap())
+        .unwrap();
+    tatarus_approval::payment::PaymentRoute {
+        tenant: finance(),
+        backend: name("payments-mcp"),
+        tool: refund_tool(),
+        tool_pin: pin_tool_definition(&tool_def("refund.create"))
+            .unwrap()
+            .digest,
+        target: payments(),
+        rp: world.rp.clone(),
+        instrument: "Treasury 1234".to_owned(),
+        credential_ids: [user.credentials[0].credential_id.clone()].into(),
+    }
+}
+
+fn transfer(world: &Approved) -> ApprovalSubject {
+    ApprovalSubject {
+        tool_pin: payment_route(world).tool_pin,
+        arguments: parse(br#"{"amount_minor":601,"currency":"USD","destination":"acct_991","idempotencyKey":"refund-7"}"#, &Limits::DEFAULT).unwrap(),
+        idempotency_key: Some("refund-7".to_owned()),
+        ..world.subject()
+    }
+}
+
+#[test]
+fn a_protected_payment_refuses_an_ordinary_approved_ticket_without_charging() {
+    let mut world = Approved::new();
+    let route = payment_route(&world);
+    world.svc = world
+        .svc
+        .with_required_payment(route, ScopeName::parse("payments:refund").unwrap())
+        .unwrap();
+    let subject = transfer(&world);
+    let ticket = world.approved_ticket(subject.clone(), 0x42);
+    let ticket_id = ticket.ticket_id().clone();
+    world.write_intent(1, Some(*ticket.h()));
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    let before = world.charged();
+    for _ in 0..2 {
+        assert_eq!(
+            world
+                .exchange(1, Some(evidence_for(&ticket_id, subject.clone())))
+                .err(),
+            Some(refused(ApprovalRefusal::PaymentRequired))
+        );
+        assert_eq!(world.charged(), before);
+    }
+    assert_eq!(
+        world.exchange(1, None).err(),
+        Some(refused(ApprovalRefusal::PaymentRequired))
+    );
+    assert_eq!(world.charged(), before);
+}
+
+#[test]
+fn payment_approval_is_verified_against_the_service_route_and_redeemed_once() {
+    let mut world = Approved::new();
+    let route = payment_route(&world);
+    world.svc = world
+        .svc
+        .with_required_payment(route, ScopeName::parse("payments:refund").unwrap())
+        .unwrap();
+    let subject = transfer(&world);
+    let before = world.charged();
+    let registry = world.registry_for_approving();
+    // The same H, signer, user and operation. Only the instrument selected at
+    // ticket registration differs. A rejected substitution must leave the
+    // intent spendable by the matching ticket.
+    world.write_intent(1, Some(subject.digest().unwrap()));
+    for (seed, instrument) in [(0x41, "Treasury 9999"), (0x42, "Treasury 1234")] {
+        let mut verification_route = payment_route(&world);
+        verification_route.instrument = instrument.into();
+        let ticket = world.approve(
+            Ticket::register_payment(
+                Approved::ticket_spec(subject.clone(), seed),
+                &verification_route,
+                &registry,
+                &ExclusionContext::default(),
+            )
+            .unwrap(),
+        );
+        let ticket_id = ticket.ticket_id().clone();
+        world.svc.hold_approval_ticket(ticket).unwrap();
+        let evidence = evidence_for(&ticket_id, subject.clone());
+        let result = world.exchange(1, Some(evidence.clone()));
+        if seed == 0x41 {
+            assert_eq!(
+                result.err(),
+                Some(refused(ApprovalRefusal::PaymentRequired))
+            );
+            assert_eq!(world.charged(), before);
+            continue;
+        }
+        let minted = result.unwrap();
+        assert_eq!(minted.claims.approval, Some(subject.digest().unwrap()));
+        let used = minted.approval_use.unwrap();
+        assert_eq!(used.ticket_id, ticket_id);
+        assert_eq!(used.operation_id, op(1));
+        assert_eq!(minted.mint_record.approval_h, Some(used.h));
+        assert_eq!(world.charged(), before + 1);
+        assert!(world.exchange(1, Some(evidence)).is_err());
+        assert_eq!(world.charged(), before + 1);
+    }
+}
+
+#[test]
+fn protected_payment_backend_cannot_be_detached_or_reached_by_root() {
+    let mut world = Approved::new();
+    let route = payment_route(&world);
+    world.svc = world
+        .svc
+        .with_required_payment(route, ScopeName::parse("payments:refund").unwrap())
+        .unwrap();
+    let mut replacement = world.world.default_catalog_doc();
+    let version = world.svc.catalog().version();
+    replacement.version = version.checked_add(1).unwrap();
+    let catalog = world.world.sign_and_load_catalog(&replacement).1;
+    assert_eq!(
+        world.svc.update_catalog(catalog),
+        Err(refused(ApprovalRefusal::PaymentRequired))
+    );
+    assert_eq!(world.svc.catalog().version(), version);
+    let request = support::service_root(
+        &world.world,
+        "specialist-agent",
+        &pod(2),
+        cnf_for(b"specialist"),
+        "payments-mcp",
+        &["payments:refund"],
+    );
+    let result = world
+        .svc
+        .mint_root(request, &world.world.roots, &RevocationSet::new(), T0);
+    assert_eq!(
+        result.err(),
+        Some(refused(ApprovalRefusal::PaymentRequired))
+    );
+}
+
+#[test]
+fn a_token_minted_before_payment_activation_cannot_be_renewed_afterward() {
+    let fixture = Approved::new();
+    let world = &fixture.world;
+    let mut svc = world.new_service();
+    let root = svc
+        .mint_root(
+            support::service_root(
+                world,
+                "planner-agent",
+                &pod(1),
+                cnf_for(b"planner"),
+                "specialist-agent",
+                &["a2a:invoke"],
+            ),
+            &world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+        .unwrap();
+    let current = svc
+        .exchange(
+            ExchangeRequest {
+                canonical_request: None,
+                subject_token: root.compact_jws,
+                caller: ExchangeCaller::Direct(fixture.specialist.clone()),
+                target_backend: name("payments-mcp"),
+                target_tool: None,
+                requested_scopes: scopes(&["payments:refund"]),
+                operation_binding: None,
+                approval: None,
+            },
+            &world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+        .unwrap();
+    let mut next = world.default_catalog_doc();
+    next.version = next.version.checked_add(1).unwrap();
+    next.backends
+        .iter_mut()
+        .find(|entry| entry.name == name("payments-mcp"))
+        .unwrap()
+        .destructive_scopes = scopes(&["payments:refund"]);
+    svc.update_catalog(world.sign_and_load_catalog(&next).1)
+        .unwrap();
+    svc = svc
+        .with_required_payment(
+            payment_route(&fixture),
+            ScopeName::parse("payments:refund").unwrap(),
+        )
+        .unwrap();
+    let before = svc.store_size().lineages;
+    let result = svc.renew(
+        tatarus_token_service::RenewalRequest {
+            current_token: current.compact_jws,
+            target_backend: name("payments-mcp"),
+            caller: fixture.specialist,
+        },
+        &world.roots,
+        &RevocationSet::new(),
+        T0.plus(Duration::from_secs(5)),
+    );
+    assert_eq!(
+        result.err(),
+        Some(refused(ApprovalRefusal::PaymentRequired))
+    );
+    assert_eq!(svc.store_size().lineages, before);
 }
