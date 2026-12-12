@@ -22,6 +22,9 @@ use tatarus_state_store::live_taint::{
     Authority, CALL_DEADLINE, Exposure, Label, SCHEMA, Scope, Unavailable,
 };
 
+#[path = "live_taint/media.rs"]
+mod media;
+
 struct World {
     db: Database,
     source: Arc<IdentitySource>,
