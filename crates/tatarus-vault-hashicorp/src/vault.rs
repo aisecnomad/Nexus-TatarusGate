@@ -721,11 +721,35 @@ impl Session {
     }
 
     fn usable(&self, now: Instant) -> bool {
+        self.life().usable(now)
+    }
+
+    /// What bounds this token's life, copied, so that a read that began with
+    /// this token is bounded by it even if another takes its place.
+    fn life(&self) -> Life {
+        Life {
+            expires_at: self.expires_at,
+            usable_until: self.usable_until,
+        }
+    }
+}
+
+/// When one token stops being used and when Vault ends it.
+#[derive(Clone, Copy)]
+struct Life {
+    /// When Vault ends the token: see [`Session::expires_at`].
+    expires_at: Option<Instant>,
+    /// When the token stops being used for new reads.
+    usable_until: Option<Instant>,
+}
+
+impl Life {
+    fn usable(self, now: Instant) -> bool {
         self.usable_until.is_none_or(|until| now < until)
     }
 
     /// The longest a lease read now with this token can last.
-    fn life_left(&self, now: Instant) -> Option<Duration> {
+    fn left(self, now: Instant) -> Option<Duration> {
         self.expires_at
             .map(|expires_at| expires_at.saturating_duration_since(now))
     }
@@ -1103,7 +1127,14 @@ impl Worker {
         let Some(session) = self.session.as_ref() else {
             return Err(Refusal::Error(VaultError::Unavailable));
         };
+        // The token this read goes out with, what bounds its life and which
+        // token it is, taken together. A replacement login can settle while
+        // Vault is asked about the mount (`ask`): the read still goes out
+        // with this token, so this token's life is the lease's cap, and what
+        // was learned under it is not cached for the replacement.
         let token = session.header.clone();
+        let life = session.life();
+        let generation = self.generation;
         let known = session
             .mounts
             .get(&secret.vault_path)
@@ -1114,7 +1145,9 @@ impl Worker {
             None => {
                 let mount = self.ask(link.mount(&token, secret, deadline)).await??;
                 let serves = mount.serves(&secret.vault_path, &secret.engine);
-                if let Some(session) = self.session.as_mut() {
+                if self.generation == generation
+                    && let Some(session) = self.session.as_mut()
+                {
                     session.mounts.insert(secret.vault_path.clone(), mount);
                 }
                 serves
@@ -1125,14 +1158,13 @@ impl Worker {
         }
         // Mount discovery may have used up the token's usable lifetime.
         // Recheck just before the credential request and cap the lease with
-        // the remaining life of the same token.
+        // the remaining life of the same token, which is the one the request
+        // goes out with, whatever `self.session` holds by now.
         let now = Instant::now();
-        let life_left = self
-            .session
-            .as_ref()
-            .filter(|session| session.usable(now))
-            .ok_or(Refusal::Error(VaultError::Unavailable))?
-            .life_left(now);
+        if !life.usable(now) {
+            return Err(Refusal::Error(VaultError::Unavailable));
+        }
+        let life_left = life.left(now);
         let body = self
             .ask(async {
                 let response = link.get(&token, &secret.request_path, deadline).await?;
