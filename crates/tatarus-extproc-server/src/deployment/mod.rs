@@ -32,6 +32,7 @@
 //!   refused at gate 7. See [`TokenServiceExchange`].
 
 mod exchange;
+mod inventory;
 mod limiter;
 mod ports;
 mod response;
@@ -60,6 +61,7 @@ use tokio::runtime::Handle;
 use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
 pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
+pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
 pub use response::RouteResponse;
@@ -116,6 +118,7 @@ pub(crate) struct Shared {
     engine: Mutex<DecisionEngine>,
     replica: Arc<Mutex<Replica>>,
     recorder: DispatchRecorder,
+    inventory: Arc<dyn ToolInventory>,
     limiter: Mutex<RouteLimiter>,
     zones: ArgZoneIndex,
     zone_key: HmacKey,
@@ -192,7 +195,8 @@ impl<X: ExchangeSource> Deployment<X> {
     /// Builds a deployment. `replica` is the revocation replica the
     /// deployment's feed keeps current; `recorder` writes to the
     /// write-ahead log; `runtime` runs the recorder's futures while a call's
-    /// thread waits.
+    /// thread waits. `inventory` must fetch from the authenticated backend
+    /// on each request. Use [`MtlsInventory`] with the gateway identity.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: DeploymentConfig,
@@ -201,6 +205,7 @@ impl<X: ExchangeSource> Deployment<X> {
         replica: Arc<Mutex<Replica>>,
         recorder: DispatchRecorder,
         exchange: X,
+        inventory: Arc<dyn ToolInventory>,
         clock: Arc<dyn Clock>,
         runtime: Handle,
     ) -> Result<Self, DeploymentError> {
@@ -219,6 +224,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 engine: Mutex::new(engine),
                 replica,
                 recorder,
+                inventory,
                 limiter: Mutex::new(RouteLimiter::new()),
                 zones: ArgZoneIndex::new(WorkloadIsolation::SharedMutable, 0),
                 zone_key,
