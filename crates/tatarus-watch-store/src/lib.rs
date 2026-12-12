@@ -44,6 +44,8 @@ pub enum WatchError {
     Unavailable,
 }
 
+pub mod intake;
+
 /// One approved, nonoverlapping key period from the control room's retention plan.
 #[derive(Clone, Serialize)]
 pub struct Period {
@@ -373,8 +375,24 @@ impl<K: Custody> Recorder<K> {
         clock: &dyn Clock,
         alerts: &[IndexedAlert],
     ) -> Result<(), WatchError> {
+        self.record_before(peer, clock, alerts, clock.now(), peer.not_after())
+            .await
+    }
+
+    async fn record_before(
+        &self,
+        peer: &PeerIdentity,
+        clock: &dyn Clock,
+        alerts: &[IndexedAlert],
+        started: UnixMillis,
+        expires: UnixMillis,
+    ) -> Result<(), WatchError> {
         let now = clock.now();
-        if peer.spiffe_id() != &self.collector || peer.is_expired_at(now) {
+        if now < started
+            || now >= expires
+            || peer.spiffe_id() != &self.collector
+            || peer.is_expired_at(now)
+        {
             return Err(WatchError::Denied);
         }
         if alerts.len() > MAX_BATCH {
@@ -386,7 +404,7 @@ impl<K: Custody> Recorder<K> {
                 .transaction()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
-            let mut deadline = peer.not_after();
+            let mut deadline = peer.not_after().min(expires);
             for event in alerts {
                 let period = self.schedule.period(event.alert.observed_at, now)?;
                 deadline = deadline.min(period.destroy_at);
