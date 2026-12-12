@@ -56,7 +56,7 @@ pub struct PostgresLedger {
 pub struct AdmissionState {
     /// An independently attested, unexpired automatic hold is present.
     pub held: bool,
-    /// A complete scan supports promoting a new configuration in this scope.
+    /// A recently accepted complete scan supports promotion in this scope.
     pub promotions_open: bool,
 }
 
@@ -202,7 +202,9 @@ impl PostgresAdmission {
         };
         Ok(AdmissionState {
             held,
-            promotions_open: last_seen.is_some() && get::<bool>(row, 4)? && !frozen,
+            promotions_open: last_seen.is_some_and(|seen| fresh(seen, now))
+                && get::<bool>(row, 4)?
+                && !frozen,
         })
     }
 }

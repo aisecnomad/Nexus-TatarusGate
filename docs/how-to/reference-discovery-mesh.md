@@ -1,7 +1,7 @@
 # Exercise reference mesh discovery and remediation
 
 Use a disposable Linux account with PostgreSQL 17 or later on PATH, including
-`initdb`, `pg_ctl` and `psql`. Run as a non-root user. The tests create a private
+`initdb`, `pg_basebackup`, `pg_ctl` and `psql`. Run as a non-root user. The tests create a private
 database and loopback mTLS listeners. No deployed mesh or administrator
 credentials are needed.
 
@@ -48,11 +48,19 @@ holds and counts downstream calls separately from HTTP responses.
 3. Supply the controller's separate sample to `Findings` as its `MeshSource`.
    Replace the immutable sample on every sweep or catalog change. Withdraw
    it on observer failure. Old samples expire after five minutes or earlier
-   with the first peer certificate. Empty, foreign or oversized samples
-   fail. Bound collection to 4,096 observations per scope.
+   with the first peer certificate. Bound raw traffic at the listener.
+   A sweep accepts up to 4,096 distinct identities. Repeats count once
+   but every certificate still limits expiry. Separate peers by tenant
+   and trust domain at collection. Empty, mixed-scope, expired or
+   oversized samples fail as a whole. An expired controller sample returns
+   HTTP 503 on a valid findings upload. Refresh the sample before retrying
+   and check report freshness. A scope mismatch remains a refusal.
 4. Pause promotions on feed loss or expiry. The receiver needs independent
    evidence even to record an incomplete scan. A refused upload can leave
-   an earlier completion marker in place. Resume only after a fresh complete
+   an earlier completion marker in place. A completion stops allowing
+   promotion five minutes after the controller accepted the report.
+   This deadline does not shorten an active hold or clear a freeze.
+   Monitor feed health independently during that window. Resume only after a fresh complete
    enforcing scan for the active generation and operator resolution of any
    latched freeze. Check live admission state on the primary at each decision.
 5. Before dispatch, call `PostgresAdmission::hold_for_peer` with the original

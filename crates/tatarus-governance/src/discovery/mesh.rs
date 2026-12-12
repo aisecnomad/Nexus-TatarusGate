@@ -47,6 +47,8 @@ pub struct AttestedMesh<C> {
 impl<C: Clock> AttestedMesh<C> {
     /// Capture a complete sweep from the trusted observer's own listener.
     /// Supply the start time of this sweep, never a scanner's timestamp.
+    /// Bound traffic at collection. This limit counts distinct identities,
+    /// while every observation still contributes to the expiry deadline.
     ///
     /// # Errors
     /// Refuses empty, oversized, expired, foreign or malformed samples.
@@ -64,7 +66,6 @@ impl<C: Clock> AttestedMesh<C> {
         if catalog.generation == 0
             || tatarus_canon::Number::from_u64(catalog.generation).is_err()
             || peers.is_empty()
-            || peers.len() > MAX_SAMPLE
             || !fresh(sampled_at, now)
             || !catalog
                 .approved
@@ -81,7 +82,12 @@ impl<C: Clock> AttestedMesh<C> {
                 return Err(EvidenceError::Scope);
             }
             expires = expires.min(peer.not_after());
-            mesh.insert(peer.spiffe_id().clone());
+            if !mesh.contains(peer.spiffe_id()) {
+                if mesh.len() == MAX_SAMPLE {
+                    return Err(EvidenceError::Scope);
+                }
+                mesh.insert(peer.spiffe_id().clone());
+            }
         }
         Ok(Self {
             catalog,
@@ -165,7 +171,8 @@ impl<C: Clock> MeshSource for AttestedMesh<C> {
         if tenant != &self.catalog.tenant || scope != &self.catalog.scope {
             return Err(EvidenceError::Scope.into());
         }
-        self.current()?;
+        // A matching scanner cannot correct an expired controller sample.
+        self.current().map_err(|_| LedgerError::Unavailable)?;
         Ok(MeshEvidence {
             tenant: tenant.clone(),
             scope: scope.clone(),
@@ -248,5 +255,27 @@ mod tests {
         assert_eq!(exact.findings.len(), MAX_FINDINGS);
         survey.clock.advance(MAX_REPORT_AGE);
         assert!(survey.scan(3, true).is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn stale_observer_is_an_outage_only_for_the_bound_scope() {
+        let survey = overfull_survey();
+        let tenant = &survey.catalog.tenant;
+        let scope = &survey.catalog.scope;
+        assert!(survey.load(tenant, scope).await.is_ok());
+        for time in [survey.sampled_at.minus(MAX_REPORT_AGE), survey.expires] {
+            survey.clock.set(time);
+            assert!(matches!(
+                survey.load(tenant, scope).await,
+                Err(LedgerError::Unavailable)
+            ));
+            assert!(matches!(
+                survey
+                    .load(tenant, &ScopeName::parse("other").unwrap())
+                    .await,
+                Err(LedgerError::Evidence(EvidenceError::Scope))
+            ));
+        }
     }
 }

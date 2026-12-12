@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use http::StatusCode;
-use tatarus_core::{SpiffeId, TrustTier};
+use tatarus_core::{ManualClock, SpiffeId, TrustTier, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_governance::discovery::mesh::{AttestedMesh, MeshCatalog};
 use tatarus_governance::discovery::webhook::{Findings, MeshSource};
@@ -24,7 +24,16 @@ fn scope() -> ScopeName {
     ScopeName::parse("cluster:reference").unwrap()
 }
 
-async fn sample(ca: &DevCa, names: &[&str]) -> AttestedMesh<SystemClock> {
+#[derive(Debug, Clone)]
+struct ObservationClock(Arc<ManualClock>);
+
+impl Clock for ObservationClock {
+    fn now(&self) -> UnixMillis {
+        self.0.now()
+    }
+}
+
+async fn sample(ca: &DevCa, names: &[&str]) -> (AttestedMesh<ObservationClock>, ObservationClock) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let observer = identity("observer");
     let destination = Destination {
@@ -75,7 +84,12 @@ async fn sample(ca: &DevCa, names: &[&str]) -> AttestedMesh<SystemClock> {
         platform: BTreeSet::from([identity("platform"), identity("scanner")]),
         backend_count: 40,
     };
-    AttestedMesh::capture(catalog, started, &peers, SystemClock).unwrap()
+    // A busy registered peer must not crowd out other observations.
+    let repeated = peers.first().unwrap().clone();
+    peers.resize(4097, repeated);
+    let clock = ObservationClock(Arc::new(ManualClock::new(SystemClock.now())));
+    let survey = AttestedMesh::capture(catalog, started, &peers, clock.clone()).unwrap();
+    (survey, clock)
 }
 
 pub(super) async fn exercise(database: &Database, ca: &DevCa, reader: Arc<PostgresAdmission>) {
@@ -92,7 +106,7 @@ pub(super) async fn exercise(database: &Database, ca: &DevCa, reader: Arc<Postgr
             .await
             .is_err()
     );
-    let observer = sample(ca, &names).await;
+    let (observer, observer_clock) = sample(ca, &names).await;
     assert!(
         observer
             .load(&tenant(), &super::discovery_scope())
@@ -100,7 +114,7 @@ pub(super) async fn exercise(database: &Database, ca: &DevCa, reader: Arc<Postgr
             .is_err()
     );
     // The unconfirmed name sorts first. It cannot use one of the two holds.
-    let scanner = sample(
+    let (scanner, scanner_clock) = sample(
         ca,
         &[
             "registered",
@@ -140,6 +154,7 @@ pub(super) async fn exercise(database: &Database, ca: &DevCa, reader: Arc<Postgr
     let (stop, shutdown) = oneshot::channel::<()>();
     let effects = Arc::new(AtomicUsize::new(0));
     let backend = effects.clone();
+    let admission = reader.clone();
     let handle = tokio::spawn(serve(
         listener,
         tls,
@@ -174,6 +189,7 @@ pub(super) async fn exercise(database: &Database, ca: &DevCa, reader: Arc<Postgr
     ));
     let scanner_client = Client::new(m_tls(ca, &identity("scanner"), started));
     let upload = |seq, complete| {
+        scanner_clock.0.set(SystemClock.now());
         let report = scanner.scan(seq, complete).unwrap();
         assert_eq!(report.findings.len(), 4);
         post(
@@ -237,6 +253,71 @@ pub(super) async fn exercise(database: &Database, ca: &DevCa, reader: Arc<Postgr
             .trim(),
         "t"
     );
+    // The controller's sample has expired, while the scanner is still live.
+    // No report is accepted and there is no change to the durable freeze.
+    observer_clock.0.advance(discovery::MAX_REPORT_AGE);
+    assert_eq!(upload(4, true).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        database
+            .sql(
+                DATABASE,
+                "SELECT last_sequence, frozen FROM tatarus_discovery.scope
+             WHERE scope='cluster:reference'",
+            )
+            .trim(),
+        "3|t"
+    );
+    // Simulate an operator resolving the freeze after the complete scan.
+    // Even then a completion marker cannot outlive the freshness window.
+    let accepted = database.sql(
+        DATABASE,
+        "UPDATE tatarus_discovery.scope SET frozen=false
+         WHERE scope='cluster:reference' RETURNING last_seen",
+    );
+    let accepted = UnixMillis(accepted.lines().next().unwrap().trim().parse().unwrap());
+    for (now, open) in [
+        (accepted, true),
+        (accepted.plus(discovery::MAX_REPORT_AGE), false),
+    ] {
+        let state = admission
+            .state(&tenant(), &scope(), 9, &identity("a-shadow"), now)
+            .await
+            .unwrap();
+        assert_eq!(state.promotions_open, open);
+        assert!(state.held);
+    }
+
+    let before = effects.load(Ordering::SeqCst);
+    // The listener accepts this trust domain, but the request belongs to
+    // another tenant. Never let a failed lookup become a clear decision.
+    let outsider = SpiffeId::parse("spiffe://discovery.test/ns/research/sa/registered").unwrap();
+    let client = Client::new(m_tls(ca, &outsider, started));
+    assert_eq!(
+        post(&client, &destination, "/dispatch", vec![]).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(effects.load(Ordering::SeqCst), before);
+    database.sql(
+        DATABASE,
+        "REVOKE SELECT ON tatarus_discovery.hold FROM tatarus_eraser",
+    );
+    assert_eq!(
+        dispatch("registered").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    database.sql(
+        DATABASE,
+        "GRANT SELECT ON tatarus_discovery.hold TO tatarus_eraser",
+    );
+    database.sql(
+        DATABASE,
+        "UPDATE tatarus_discovery.scope SET generation=10 WHERE scope='cluster:reference'",
+    );
+    assert_eq!(
+        dispatch("registered").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(effects.load(Ordering::SeqCst), before);
     stop.send(()).unwrap();
     handle.await.unwrap();
 }
