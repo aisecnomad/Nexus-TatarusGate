@@ -4,12 +4,14 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -71,7 +73,7 @@ def classify(events, commit_ns, head):
             before = status
             last_clear = stamp if status == "clear" else None
         elif status == "revoked":
-            if stamp < commit_ns or event.get("head") != head:
+            if stamp < commit_ns or not valid_head(event.get("head")) or event["head"] != head:
                 return {"outcome": "invalid"}
             if before == "clear" and commit_ns - last_clear < FRESHNESS_NS:
                 latency = stamp - commit_ns
@@ -146,7 +148,8 @@ def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
             reply_ns = time.monotonic_ns()
             head = {"sequence": record["body"]["sequence"], "hash": record["hash"]}
             _, marker = commits.get(timeout=3)
-            if not valid_head(head) or not isinstance(marker, dict) or marker.get("head") != head:
+            if (not valid_head(head) or not isinstance(marker, dict)
+                    or not valid_head(marker.get("head")) or marker["head"] != head):
                 raise RuntimeError("durable commit timing does not match the signed acknowledgment")
             commit_ns = marker.get("monotonic_ns")
             if type(commit_ns) is not int or not submit_ns <= commit_ns <= reply_ns:
@@ -208,6 +211,7 @@ def sustained_summary(samples, now_ms):
     samples_pass = report.pop("meets_local_target")
     return {
         **report,
+        "binaries": closed[0].get("binaries") if closed else None,
         "start_ms": start,
         "end_exclusive_ms": end,
         "missing_minutes": missing,
@@ -241,6 +245,26 @@ def unique_members(pairs):
             raise ValueError("duplicate evidence field")
         result[key] = value
     return result
+
+
+def stage_programs(directory, binary, fixture):
+    """Hash and execute the same private copies, even if a build replaces the originals."""
+    digests = {}
+    for name, source in (("tatarusctl", binary), ("revocation_fixture", fixture)):
+        if source is None:
+            continue
+        dest = directory / name
+        try:
+            if not stat.S_ISREG(os.stat(source).st_mode):
+                raise ValueError("expected a regular drill executable")
+            shutil.copyfile(source, dest)
+        except FileNotFoundError:
+            # The absent private path yields a recorded failed round, never a fallback.
+            return None
+        with dest.open("rb") as stream:
+            digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        dest.chmod(0o500)
+    return digests
 
 
 def load_evidence(file, now_ms, schema=SCHEMA, gateway_count=None):
@@ -287,6 +311,23 @@ def load_evidence(file, now_ms, schema=SCHEMA, gateway_count=None):
                 if not valid_head(head) or head["hash"] in heads or "error" in row:
                     raise ValueError("invalid or repeated commit evidence")
                 heads.add(head["hash"])
+            if "binaries" in row:
+                pins = row["binaries"]
+                required = {"tatarusctl"}
+                if schema == MTLS_SCHEMA:
+                    required.add("revocation_fixture")
+                if (not isinstance(pins, dict) or pins.keys() != required
+                        or not all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d)
+                                   for d in pins.values())):
+                    raise ValueError("invalid drill binary digests")
+            if recent and recent[0].get("binaries") != row.get("binaries"):
+                raise ValueError("different drill binaries in the same window")
+            denials = (g for g in gateways if g["outcome"] == "denied")
+            slowest = max(denials, key=lambda g: g["latency_ns"], default=None)
+            if (("binaries" in row and "slowest" not in row)
+                    or ("slowest" in row and json.dumps(row["slowest"], sort_keys=True)
+                        != json.dumps(slowest, sort_keys=True))):
+                raise ValueError("incorrect slowest gateway evidence")
             recent.append(row)
     return recent
 
@@ -303,7 +344,17 @@ def main():
     parser.add_argument("--tls-fixture", type=Path, help="Use the revocation_fixture executable for SPIFFE mTLS")
     parser.add_argument("--fixture-workload-api", nargs=2, metavar=("SOCKET", "TRUST_DOMAIN"),
                         help="Have the mTLS fixture load enrolled identities from the given local SPIRE agent")
+    parser.add_argument("--binary-sha256", help="required tatarusctl digest for collection or replay")
+    parser.add_argument("--fixture-sha256", help="required companion digest for mTLS drills")
     args = parser.parse_args()
+    expected = None
+    if args.binary_sha256 is not None or args.fixture_sha256 is not None:
+        expected = {"tatarusctl": args.binary_sha256}
+        if args.tls_fixture:
+            expected["revocation_fixture"] = args.fixture_sha256
+        if ((args.fixture_sha256 is not None and not args.tls_fixture)
+                or not all(pin and re.fullmatch("[0-9a-f]{64}", pin) for pin in expected.values())):
+            parser.error("supply each required executable digest as lower-case SHA-256")
     if (not 1 <= args.gateways <= 64 or (args.rounds is not None and args.rounds <= 0)
             or not math.isfinite(args.interval) or args.interval < 0):
         parser.error("use 1–64 gateways, positive rounds, and a finite nonnegative interval")
@@ -319,14 +370,25 @@ def main():
     fixture = str(args.tls_fixture.resolve()) if args.tls_fixture else None
     schema = MTLS_SCHEMA if fixture else SCHEMA
     try:
-        with evidence_file(args.evidence, readonly=args.check_window) as evidence:
+        with ExitStack() as stack:
+            evidence = stack.enter_context(evidence_file(args.evidence, readonly=args.check_window))
             now_ms = time.time_ns() // 1_000_000
             recent = load_evidence(evidence, now_ms, schema, args.gateways) if evidence is not None else []
             if args.check_window:
                 report = sustained_summary(recent, now_ms)
+                if expected is not None and report["binaries"] != expected:
+                    raise ValueError("the window does not match the required drill binaries")
                 print(json.dumps(report))
                 return 0 if report["meets_sustained_local_target"] else 1
 
+            private = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="tatarus-drill-")))
+            binaries = stage_programs(private, binary, fixture)
+            if expected is not None and binaries != expected:
+                raise ValueError("unexpected drill binary digest")
+            if recent and recent[0].get("binaries") != binaries:
+                raise ValueError("changed drill binaries or legacy evidence, use a fresh history")
+            binary = str(private / "tatarusctl")
+            fixture = str(private / "revocation_fixture") if fixture else None
             # A restart must not double count a minute that already has evidence.
             if recent and args.interval == 60:
                 next_ms = recent[-1]["unix_ms"] + MINUTE_MS
@@ -334,6 +396,8 @@ def main():
             scheduled = time.monotonic()
             while args.rounds is None or completed < args.rounds:
                 sample = measure(binary, args.gateways, fixture, args.fixture_workload_api)
+                if binaries is not None:
+                    sample["binaries"] = binaries
                 now_ms = time.time_ns() // 1_000_000
                 if not (recent[-1]["unix_ms"] if recent else 0) <= sample["unix_ms"] <= now_ms:
                     raise ValueError("drill clock moved backwards")

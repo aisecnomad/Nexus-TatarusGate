@@ -1,4 +1,5 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -201,3 +202,74 @@ class SustainedDrillTests(unittest.TestCase):
             path.chmod(0o660)
             with self.assertRaises(ValueError), drill.evidence_file(path, readonly=True):
                 pass
+
+    def test_check_rejects_mixed_binary_history_and_inconsistent_slowest(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(drill, "WINDOW_MS", 2 * self.MINUTE):
+            path = Path(folder) / "history"
+            argv = ["drill", "--check-window", "--gateways", "1", "--evidence", str(path)]
+            rows = [dict(self.sample(i), binaries={"tatarusctl": "a" * 64}) for i in (1, 2)]
+
+            def verify():
+                raw = "".join(json.dumps(row) + "\n" for row in rows)
+                path.write_text(raw)
+                with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
+                        redirect_stderr(io.StringIO()), patch.object(drill.time, "time_ns", return_value=3 * self.MINUTE * 1_000_000):
+                    status = drill.main()
+                self.assertEqual(path.read_text(), raw)
+                return status
+
+            self.assertEqual(verify(), 0)
+            rows[1]["binaries"]["tatarusctl"] = "b" * 64
+            self.assertEqual(verify(), 1)
+            rows[1].pop("binaries")
+            self.assertEqual(verify(), 1)
+            rows[1]["binaries"] = rows[0]["binaries"]
+            rows[1]["slowest"] = dict(rows[1]["slowest"], latency_ns=0)
+            self.assertEqual(verify(), 1)
+
+    def test_bool_sequence_is_not_a_matching_signed_head(self):
+        denial = observation("revoked", COMMIT + 1, dict(HEAD, sequence=True))
+        events = [observation("clear", COMMIT - 1), denial]
+        self.assertEqual(drill.classify(events, COMMIT, HEAD), {"outcome": "invalid"})
+
+    def test_wrong_program_never_runs_or_appends_and_snapshot_survives_rebuild(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            cli, tls = base / "cli", base / "tls"
+            cli.write_bytes(b"cli")
+            tls.write_bytes(b"tls")
+            staged = base / "private"
+            staged.mkdir()
+            pins = drill.stage_programs(staged, cli, tls)
+            cli.write_bytes(b"rebuild")
+            self.assertEqual((staged / "tatarusctl").read_bytes(), b"cli")
+            self.assertEqual(pins, {"tatarusctl": hashlib.sha256(b"cli").hexdigest(),
+                                    "revocation_fixture": hashlib.sha256(b"tls").hexdigest()})
+            history = base / "history"
+            history.touch(mode=0o600)
+            args = ["drill", str(cli), "--tls-fixture", str(tls), "--evidence", str(history),
+                    "--rounds", "1", "--binary-sha256", pins["tatarusctl"],
+                    "--fixture-sha256", pins["revocation_fixture"]]
+            err = io.StringIO()
+            with patch.object(sys, "argv", args), redirect_stderr(err):
+                self.assertEqual(drill.main(), 1)
+            self.assertIn("unexpected drill binary", err.getvalue())
+            self.assertEqual(history.read_bytes(), b"")
+
+    def test_replay_requires_the_exact_expected_build_without_executing_it(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(drill, "WINDOW_MS", self.MINUTE):
+            path = Path(folder) / "history"
+            row = dict(self.sample(1), binaries={"tatarusctl": "a" * 64})
+            args = ["drill", "absent", "--check-window", "--gateways", "1", "--evidence", str(path),
+                    "--binary-sha256", "a" * 64]
+            for pins, expected in ((row["binaries"], 0), ({"tatarusctl": "b" * 64}, 1),
+                                   ({"tatarusctl": 42}, 1), (None, 1)):
+                if pins is None:
+                    row.pop("binaries")
+                else:
+                    row["binaries"] = pins
+                path.write_text(json.dumps(row) + "\n")
+                with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), \
+                        redirect_stderr(io.StringIO()), patch.object(drill.time, "time_ns",
+                                                                    return_value=2 * self.MINUTE * 1_000_000):
+                    self.assertEqual(drill.main(), expected)
