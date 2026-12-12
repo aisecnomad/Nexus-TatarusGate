@@ -30,11 +30,45 @@ blocked_notes := {"chargeback-dispute"}
 # Refunds of 500.00 or more need two people from the finance group.
 large_refund_cents := 50000
 
+# Require exactly one spelling, even when a second value is null or false.
+refund_field := key if {
+	args := input.context.input
+	is_object(args)
+	keys := object.keys(args) & {"amount_cents", "amount_usd_cents", "amount_usd"}
+	count(keys) == 1
+	some key in keys
+}
+
+# The Engine projects a USD number as a Cedar Decimal4 extension. Preserve
+# all four places through the comparison, including sub-cent amounts.
+refund_cents := cents if {
+	key := refund_field
+	key != "amount_usd"
+	cents := input.context.input[key]
+	is_number(cents)
+	cents >= 0
+	cents <= 9007199254740991
+	floor(cents) == cents
+} else := cents if {
+	refund_field == "amount_usd"
+	usd := input.context.input.amount_usd
+	arg := usd.__extn.arg
+	usd == {"__extn": {"fn": "decimal", "arg": arg}}
+	is_string(arg)
+	regex.match(`^(0|[1-9][0-9]{0,14})[.][0-9]{4}$`, arg)
+	value := to_number(arg)
+	value <= 922337203685477.5807
+	cents := value * 100
+}
+
 decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 	not input.format == "tatarus-policy/decision-input/1"
 } else := {"decision": "deny", "rule": "opa::blocked-note"} if {
 	input.resource.name == "issue_refund"
 	input.context.input.note in blocked_notes
+} else := {"decision": "deny", "rule": "opa::invalid-refund-amount"} if {
+	input.resource.name == "issue_refund"
+	not refund_cents
 } else := {
 	"decision": "require_approval",
 	"rule": "opa::large-refund",
@@ -44,5 +78,5 @@ decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
 	"approver_count": 2,
 } if {
 	input.resource.name == "issue_refund"
-	input.context.input.amount_cents >= large_refund_cents
+	refund_cents >= large_refund_cents
 } else := {"decision": "allow"}

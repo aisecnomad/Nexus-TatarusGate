@@ -12,6 +12,8 @@
 #![cfg(test)]
 
 mod common;
+#[path = "common/engine.rs"]
+mod engine;
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 use common::{me, owner, refund};
 use tatarus_advisor_opa::{DecisionPath, MAX_DEADLINE, OpaAdvisor, OpaConfig};
 use tatarus_core::{GroupName, RuleId};
-use tatarus_engine::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
+use tatarus_engine::{AdvisorFailure, AdvisorVerdict, EngineDecision, PolicyAdvisorPort};
 use tatarus_policy::{ApproverCount, Approvers};
 use tempfile::TempDir;
 
@@ -116,23 +118,70 @@ fn a_real_opa_answers_each_of_the_three_decisions_and_a_stopped_one_is_an_outage
     let mut advisor = opa.advisor("/v1/data/tatarus/advisor/decision");
     warm(&mut advisor);
 
-    // A small refund: no objection.
-    assert_eq!(
-        advisor.consult(&refund(12_500)),
-        Ok(AdvisorVerdict::NoObjection)
-    );
-    // A large one: the policy's hold, with the group it names.
-    assert_eq!(
-        advisor.consult(&refund(50_000)),
-        Ok(AdvisorVerdict::RestrictHold {
-            rule_id: RuleId::parse("opa::large-refund").unwrap(),
-            approvers: Approvers::Group {
-                group: GroupName::parse("finance-approvers").unwrap(),
-                rota: GroupName::parse("finance-oncall").unwrap(),
-            },
-            approver_count: ApproverCount::Two,
-        })
-    );
+    // The real Engine projects the decimal argument before it asks OPA.
+    // Cedar alone permits 500 USD and holds 1500 USD.
+    assert!(matches!(
+        engine::refund(&mut advisor, "499.9999").decision,
+        EngineDecision::Allow(_)
+    ));
+    for amount in ["500.00", "1500.00"] {
+        let EngineDecision::Hold {
+            advisor_hold: Some(hold),
+            ..
+        } = engine::refund(&mut advisor, amount).decision
+        else {
+            panic!("missing OPA hold on an Engine refund of {amount} USD");
+        };
+        assert_eq!(hold.rule_id, RuleId::parse("opa::large-refund").unwrap());
+        assert_eq!(hold.approver_count, ApproverCount::Two);
+    }
+
+    for key in ["amount_usd_cents", "amount_cents"] {
+        let mut input = refund(1);
+        input.context.arg_zones = serde_json::json!({(key): 2});
+        input.context.input = serde_json::json!({(key): 49_999});
+        assert_eq!(advisor.consult(&input), Ok(AdvisorVerdict::NoObjection));
+        input.context.input = serde_json::json!({(key): 50_000});
+        assert_eq!(
+            advisor.consult(&input),
+            Ok(AdvisorVerdict::RestrictHold {
+                rule_id: RuleId::parse("opa::large-refund").unwrap(),
+                approvers: Approvers::Group {
+                    group: GroupName::parse("finance-approvers").unwrap(),
+                    rota: GroupName::parse("finance-oncall").unwrap(),
+                },
+                approver_count: ApproverCount::Two,
+            })
+        );
+    }
+    for args in [
+        serde_json::json!({}),
+        serde_json::json!({"amount_usd_cents": "50000"}),
+        serde_json::json!({"amount_cents": -1}),
+        serde_json::json!({"amount_usd": 500}),
+        serde_json::json!({"amount_usd": {"__extn": {"fn": "decimal", "arg": "0.0000"}}, "amount_cents": 1}),
+        serde_json::json!({"amount_usd": {"__extn": {"fn": "decimal", "arg": "5e2"}}}),
+        serde_json::json!({"amount_usd": {"__extn": {"fn": "other", "arg": "1.0000"}}}),
+        serde_json::json!({"amount_usd_cents": 50_000, "amount_cents": 1}),
+        serde_json::json!({"amount_usd": null, "amount_cents": 1}),
+    ] {
+        let mut input = refund(1);
+        input.context.input = args;
+        input.context.arg_zones = serde_json::json!({});
+        assert_eq!(
+            advisor.consult(&input),
+            Ok(AdvisorVerdict::RestrictDeny {
+                rule_id: RuleId::parse("opa::invalid-refund-amount").unwrap()
+            })
+        );
+    }
+
+    let mut unrelated = refund(0);
+    unrelated.resource.name = tatarus_core::ToolName::parse("list_refunds").unwrap();
+    unrelated.context.input = serde_json::json!({});
+    unrelated.context.arg_zones = serde_json::json!({});
+    assert_eq!(advisor.consult(&unrelated), Ok(AdvisorVerdict::NoObjection));
+
     // A blocked note: the policy's deny, which comes before the hold.
     let mut blocked = refund(90_000);
     blocked.context.input = serde_json::json!({

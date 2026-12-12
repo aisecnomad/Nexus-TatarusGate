@@ -2,6 +2,7 @@
 //! and deletes the segments the ledger holds.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use tatarus_crypto::aead::SealingKey;
@@ -290,10 +291,10 @@ impl Shipper {
         })
     }
 
-    /// Closes the stream as flushed, unless a receipt was lost. Returns
-    /// whether the shipper is done.
+    /// A failed writer may have lost receipts or the final checkpoint.
+    /// In either case the stream must stay unflushed.
     fn close(&mut self) -> bool {
-        if self.shared.read(|published| published.lost) > 0 {
+        if self.shared.failed.load(Ordering::SeqCst) {
             return true;
         }
         match self.link.close_flushed() {

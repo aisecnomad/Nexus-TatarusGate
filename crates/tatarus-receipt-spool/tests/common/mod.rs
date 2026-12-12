@@ -438,6 +438,7 @@ pub(crate) struct HeldSigner {
     inner: SigningKey,
     held: Mutex<bool>,
     released: Condvar,
+    panic_on_sign: AtomicBool,
 }
 
 impl HeldSigner {
@@ -446,12 +447,18 @@ impl HeldSigner {
             inner,
             held: Mutex::new(false),
             released: Condvar::new(),
+            panic_on_sign: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn hold(&self, hold: bool) {
         *self.held.lock().unwrap() = hold;
         self.released.notify_all();
+    }
+
+    pub(crate) fn panic_on_release(&self) {
+        self.panic_on_sign.store(true, Ordering::SeqCst);
+        self.hold(false);
     }
 }
 
@@ -471,6 +478,7 @@ impl Signer for HeldSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         let held = self.held.lock().unwrap();
         drop(self.released.wait_while(held, |held| *held).unwrap());
+        assert!(!self.panic_on_sign.load(Ordering::SeqCst), "signer panic");
         self.inner.sign(message)
     }
 }
