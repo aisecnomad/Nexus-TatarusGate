@@ -52,3 +52,169 @@ def governed_function_tool(tool: Any, session: EngineSession) -> Any:
         _use_default_failure_error_function=False,
         _failure_error_function=None,
     )
+
+
+class GovernedHistory:
+    """Runner session protocol for a host-bound conversation history.
+
+    The store instance and opaque history identifier come from trusted setup.
+    The Engine is responsible for validating ownership and use on each call.
+    """
+
+    def __init__(self, history: Any, session: EngineSession, *, route: str) -> None:
+        self._history = history
+        self._session = session
+        self._route = route
+        self._identifier = history.session_id
+        if type(self._identifier) is not str or not self._identifier:
+            raise ValueError("invalid_history_id")
+
+    @property
+    def session_id(self) -> str:
+        return self._identifier
+
+    async def get_items(self, limit: int | None = None) -> list[Any]:
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ProtocolError("invalid_history_limit")
+        return await self._check("read", {"limit": limit})
+
+    async def add_items(self, items: list[Any]) -> None:
+        if type(items) is not list or any(type(item) is not dict for item in items):
+            raise ProtocolError("invalid_history_items")
+        await self._check("append", {"items": items})
+
+    async def pop_item(self) -> None:
+        raise ProtocolError("history_removal_unsupported")
+
+    async def clear_session(self) -> None:
+        raise ProtocolError("history_removal_unsupported")
+
+    async def _check(self, operation: str, fields: dict[str, Any]) -> Any:
+        async def run(args: Any) -> Any:
+            if self._history.session_id != args["history_id"]:
+                raise ProtocolError("changed_history")
+            try:
+                if args["operation"] == "append":
+                    await self._history.add_items(args["items"])
+                    return None
+                items = await self._history.get_items(limit=args["limit"])
+                if (
+                    self._history.session_id == args["history_id"]
+                    and type(items) is list
+                    and all(type(item) is dict for item in items)
+                ):
+                    return items
+            except Exception:
+                pass
+            raise ProtocolError("history_unavailable")
+
+        return await self._session.invoke(
+            kind="memory",
+            name=self._route,
+            arguments={"operation": operation, "history_id": self.session_id, **fields},
+            execute=run,
+        )
+
+
+def governed_model(model: Any, session: EngineSession, *, route: str) -> Any:
+    """Buffer non-streaming model requests, text and function calls for Runner.
+
+    The host configures a gateway-bound provider. Provider-side histories,
+    handoffs and overrides that could add hidden inputs are excluded.
+    """
+    from copy import deepcopy
+    from dataclasses import asdict
+
+    from agents import FunctionTool, Model, ModelResponse
+    from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
+
+    if not isinstance(model, Model):
+        raise TypeError("agents_model_required")
+
+    class BufferedModel(Model):
+        async def get_response(
+            self, system_instructions, input, model_settings, tools, output_schema,
+            handoffs, tracing, *, previous_response_id=None, conversation_id=None,
+            prompt=None,
+        ):
+            if (
+                any(x is not None for x in (
+                    previous_response_id, conversation_id, prompt, output_schema,
+                    model_settings.extra_body, model_settings.extra_query,
+                    model_settings.extra_headers, model_settings.extra_args,
+                    model_settings.retry,
+                ))
+                or handoffs
+                or any(type(item) is not FunctionTool for item in tools)
+            ):
+                raise ProtocolError("unsupported_model_request")
+
+            settings = deepcopy(model_settings)
+            request = {
+                "instructions": system_instructions,
+                "input": input,
+                "settings": asdict(settings),
+                "tools": [
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "params_json_schema": t.params_json_schema,
+                        "strict_json_schema": t.strict_json_schema,
+                    }
+                    for t in tools
+                ],
+            }
+            usage = None
+
+            async def no_direct_execution(*args, **kwargs):
+                raise ProtocolError("runner_tool_execution_required")
+
+            async def run(args):
+                nonlocal usage
+                try:
+                    result = await model.get_response(
+                        system_instructions=args["instructions"],
+                        input=args["input"],
+                        model_settings=settings,
+                        tools=[
+                            FunctionTool(**spec, on_invoke_tool=no_direct_execution)
+                            for spec in args["tools"]
+                        ],
+                        output_schema=None,
+                        handoffs=[],
+                        tracing=tracing,
+                        previous_response_id=None,
+                        conversation_id=None,
+                        prompt=None,
+                    )
+                    usage = deepcopy(result.usage)
+                    if all(type(item) in (ResponseOutputMessage, ResponseFunctionToolCall)
+                           for item in result.output):
+                        return [item.model_dump(mode="json") for item in result.output]
+                except Exception:
+                    pass
+                raise ProtocolError("model_response_unavailable")
+
+            output = await session.invoke(
+                kind="model", name=route, arguments=request, execute=run
+            )
+            constructors = {
+                "message": ResponseOutputMessage,
+                "function_call": ResponseFunctionToolCall,
+            }
+            return ModelResponse(
+                output=[constructors[item["type"]].model_validate(item) for item in output],
+                usage=usage,
+                response_id=None,
+            )
+
+        async def close(self):
+            await model.close()
+
+        async def _cleanup_on_run_end(self, owner):
+            await model._cleanup_on_run_end(owner)
+
+        def stream_response(self, *args, **kwargs):
+            raise ProtocolError("model_streaming_unsupported")
+
+    return BufferedModel()

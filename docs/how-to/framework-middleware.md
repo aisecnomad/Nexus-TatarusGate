@@ -210,9 +210,10 @@ not relax revocation, freshness or policy checks on any call.
 `decision` is exactly `allow`, `deny`, `require_approval` or `outage`. `reason`
 is a lowercase identifier matching `[a-z][a-z0-9_]{0,63}`; neither tool content
 nor secret-bearing diagnostic strings belong in it. `kind` is `tool`, `model`
-or `memory`; the native adapters here use `tool`. The generic `session.invoke`
-method is available to hosts with JSON model or memory operations, but does not
-automatically intercept a framework's model or memory APIs.
+or `memory`. The buffered adapters below opt into model and memory checks
+for LangGraph and OpenAI Agents. Every other invocation still needs explicit
+integration. The generic `session.invoke` method alone cannot intercept
+framework calls.
 
 Recognised registration framework names are `langgraph`, `openai_agents`,
 `pydantic_ai` and `strands`. The daemon must explicitly admit the corresponding
@@ -224,6 +225,73 @@ apply the current taint watermark, record cooperative assurance, and maintain
 the before/after correlation. It must record an unfinished call conservatively
 when the adapter crashes or is cancelled. A completion check cannot undo an
 action which already executed.
+
+## Buffered model and memory operations
+
+Use one registered session for tools, model calls and memory operations on a
+single tree. The operator provisions each route and authenticates both the
+storage identity and the gateway-bound model. Keep administration, credentials,
+provider selection and namespace ownership outside the graph. The daemon must
+check read and write scope, enforce partition rules, and commit read taint
+before allowing output. Route names, history IDs and labels sent by the client
+are lookup hints. A cooperative check cannot substitute for storage access
+control or authorize bypassing the gateway.
+
+In LangGraph, add the following explicit steps to a `MessagesState` graph
+alongside the governed tool node. Use async `ainvoke` with no streaming
+callbacks, persistence of unchecked messages or alternate model routes.
+
+```python
+from tatarusgate_middleware.langgraph import GovernedStore, governed_model_node
+
+notes = GovernedStore(store, session, route="notes", namespace=bound_namespace)
+graph.add_node("chat", governed_model_node(model, session, route="chat"))
+# Inside the host's async graph nodes
+previous = await notes.read("note")
+await notes.write("note", {"text": approved_text})
+```
+
+The store wrapper supports single-key JSON object reads and writes. It
+disables implicit embedding and refresh-on-read. Keep the raw store out of
+the graph. The model node uses a buffered copy of a native `BaseChatModel`.
+It accepts ordinary human, system, AI and tool messages and only returns a
+checked AI message. Provider-side callbacks,
+implicit checkpointing and streams are outside this profile.
+
+For OpenAI Agents, use the named model and history wrappers together with
+`governed_function_tool`. Bind the underlying session to one owner and one
+history ID for its lifetime.
+
+```python
+from agents import Agent, Runner, RunConfig
+from tatarusgate_middleware.openai_agents import GovernedHistory, governed_model
+
+history = GovernedHistory(owner_store, session, route="notes")
+agent = Agent(name="worker", tools=[checked],
+              model=governed_model(model, session, route="chat"))
+result = await Runner.run(agent, user_input, session=history,
+                          run_config=RunConfig(tracing_disabled=True))
+```
+
+The model wrapper checks the buffered request, including local function
+schemas, and checks text and function-call outputs. It refuses provider
+history references, uninspected request overrides, hosted tools, handoffs
+and streaming. Only the Runner should invoke tools. The history wrapper
+checks reads and appends and refuses destructive operations. OpenAI Agents
+0.27.0 can append an independently approved user message **before** its
+model request. A later model refusal leaves that message in history.
+
+If an after decision fails, withhold the result. Reconcile the operation
+against the backing store before any retry. Neither wrapper retries a call
+or rolls back an already committed write. Monitor incomplete checks, refusal
+rates and first-party gateway receipts. Disable the affected route before
+rolling back an adapter. Keep unchecked stores and raw providers inaccessible.
+
+`sdk/python/framework_tests/test_model_memory.py` exercises the compiled
+LangGraph and OpenAI Agents Runner, including denied reads, writes and model
+requests, blocked output, changed history bindings and provider errors. Its
+daemon returns test decisions over kernel socket pairs. Production daemon,
+gateway and storage qualification remain separate.
 
 ## Coverage limits
 
