@@ -110,8 +110,9 @@ components:
       trees, a retention sweep under the 400-day/30-day default policy that keeps held records past their
       period and deletes them at the next sweep after the hold is lifted, RFC 8785 canonical SHA-256
       digested receipts for placing and lifting, is_held queries for callers to apply during erasure, and
-      authorisation as a port because OBS-Q16 leaves the role open. No network server or
-      external database is built here.
+      tenant compliance review (OBS-Q16). One enrolled person may place a hold. Two distinct
+      people must approve its release. The embedding service supplies authenticated identities
+      and durable storage.
   egress:
     level: library
     crates:
