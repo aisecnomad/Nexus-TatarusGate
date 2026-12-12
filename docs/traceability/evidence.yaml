@@ -1847,7 +1847,7 @@ evidence:
 
     '
   not_shown: 'A HashiCorp Vault or OpenBao instance in CI. By hand only (VH12): `live_the_broker_conformance_suite_passes`
-    passed once against Vault 1.18.5 and once against OpenBao 2.7.3, on development servers with in-memory
+    passed three times against Vault 1.18.5 and three times against OpenBao 2.7.3, on development servers with in-memory
     storage and PostgreSQL 16.15 on one container, with the released password logging in to PostgreSQL,
     the reports role withdrawn from the policy, and the server paused with SIGSTOP. OpenBao was built
     from its Go module source at v2.7.3 and is not the release binary of the project. Servers with HA
@@ -5412,9 +5412,9 @@ evidence:
 
     '
   not_shown: 'The 240 ms and 260 ms delays of the verification against a real vault: the delay here is
-    a scripted one. By hand only, against Vault 1.18.5 and OpenBao 2.7.3 on one container (VH12), three runs against each: a database credential in a median of 4.6 to 5.1 ms (slowest
-    9.3 ms) and a read of a transit key in a median of 0.96 to 1.41 ms (99th percentile 1.9 to 4.5 ms,
-    slowest 5.8 ms).
+    a scripted one. By hand only, against Vault 1.18.5 and OpenBao 2.7.3 on one container (VH12), three runs against each: a database credential in a median of 4.8 to 5.8 ms (slowest
+    12.4 ms) and a read of a transit key in a median of 0.98 to 1.42 ms (99th percentile 2.2 to 3.2 ms,
+    slowest 6.0 ms).
 
     '
 - requirement: DEP-121

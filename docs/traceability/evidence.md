@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 392 of 3,889 requirements have an entry (340 of 2,757 security-critical): 4 full and 388 partial, over 885 named tests.
+Branch `main`. 392 of 3,889 requirements have an entry (340 of 2,757 security-critical): 4 full and 388 partial, over 894 named tests.
 
 ## By section
 
@@ -1247,13 +1247,19 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `tatarus_vault::conformance` is one suite for every adapter of `ExternalVaultPort`: one `VaultBroker` configuration, one set of requests and one set of expected outcomes. Only a backend that plants three secrets and stops the vault changes from one vault to the next. It checks that a request by an agent workload is refused before the vault is asked; that a short-lived credential reaches the egress gateway on a tool route in the header the vault names, after one call to the vault, and lives no longer than the vault gives it; that a missing secret is `SecretNotFound`, a long-lived value `NonCompliantCredential` and a stopped vault `Unavailable` or `Timeout`, each a 503 on a tool route; that a model route continues on its lease while the vault is stopped; and that each release answers within 250 ms plus 100 ms. The in-memory vault and the HashiCorp Vault adapter pass it with no change to the suite or the broker. Seven altered adapters that each break one rule are each stopped by the check for that rule.
+**Shows.** `tatarus_vault::conformance` is one suite for every adapter of `ExternalVaultPort`: one `VaultBroker` configuration, one set of requests and one set of expected outcomes. Only a backend that plants four secrets, withdraws the gateway's access to one, silences the vault and stops it changes from one vault to the next. It checks that a request by an agent workload is refused before the vault is asked; that a short-lived credential reaches the egress gateway on a tool route in the header and with the prefix the vault names, after one call to the vault, is the value the vault issued when the backend can tell, and lives no longer than the vault gives it; that the same path under another tenant or another kind of vault is `SecretNotFound`; that a missing secret is `SecretNotFound` and a long-lived value `NonCompliantCredential`; that access the vault withdrew is `SecretNotFound`, which ends a model route's lease; that a vault that does not answer, and a stopped one, is `Unavailable` or `Timeout`, each a 503 on a tool route, while a model route continues on its lease; and that each release answers within 250 ms plus 100 ms. The in-memory vault and the HashiCorp Vault adapter pass it with no change to the suite or the broker. Thirteen altered adapters that each break one rule are each stopped by the check for that rule. Which checks bind the adapter and which only the broker is written in the module's documentation.
 
-**Does not show.** That the egress enforcement point and the Token Service reach every vault through the broker: nothing outside tatarus-vault calls the broker yet (VH1), so the swap is shown at the port. Adapters for AWS AgentCore Identity, the Entra token vault and the Auth0 token vault (IDN-115 to IDN-117) do not exist. The native vault is not an `ExternalVaultPort` and is not run through the suite. The suite cannot see whether a vault really ends a credential when it says so: each adapter shows that in its own tests.
+**Does not show.** That the egress enforcement point and the Token Service reach every vault through the broker: nothing outside tatarus-vault calls the broker yet (VH1), so the swap is shown at the port. Adapters for AWS AgentCore Identity, the Entra token vault and the Auth0 token vault (IDN-115 to IDN-117) do not exist. The native vault is not an `ExternalVaultPort` and is not run through the suite. The suite cannot see whether a vault really ends a credential when it says so: each adapter shows that in its own tests. An adapter that shortens the life it reports passes the check of the life, and only the adapter's own tests show that a credential does not outlive what reads it.
 
 Tests:
 - `tatarus-vault::conformance::the_in_memory_vault_conforms`
-- `tatarus-vault::conformance::a_vault_that_answers_just_inside_the_deadline_conforms`
+- `tatarus-vault::conformance::a_vault_that_answers_in_150_ms_conforms`
+- `tatarus-vault::conformance::an_adapter_that_ignores_the_tenant_fails`
+- `tatarus-vault::conformance::an_adapter_that_ignores_the_kind_of_vault_fails`
+- `tatarus-vault::conformance::an_adapter_that_releases_another_value_fails`
+- `tatarus-vault::conformance::an_adapter_that_drops_the_prefix_fails`
+- `tatarus-vault::conformance::an_adapter_that_reports_a_withdrawal_as_an_outage_fails`
+- `tatarus-vault::conformance::an_adapter_that_waits_for_a_silent_vault_past_the_deadline_fails`
 - `tatarus-vault::conformance::an_adapter_that_reports_a_stopped_vault_as_a_missing_secret_fails`
 - `tatarus-vault::conformance::an_adapter_that_lengthens_a_life_fails`
 - `tatarus-vault::conformance::an_adapter_that_shortens_a_long_lived_value_to_pass_it_fails`
@@ -1268,14 +1274,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `tatarus-vault-hashicorp` is an adapter of the broker interface for HashiCorp Vault and OpenBao. It passes the broker conformance suite against a scripted server that answers as Vault 1.18.5 does and against one that answers as OpenBao 2.7.3 does, without `mount_type`. In both, the value of a key value mount with `leased_passthrough`, configured as a secret of the database engine, is refused from what is mounted at its path and never read, and a sealed server is an outage during which a model route continues on its lease.
+**Shows.** `tatarus-vault-hashicorp` is an adapter of the broker interface for HashiCorp Vault and OpenBao. It passes the broker conformance suite against a scripted server that answers as Vault 1.18.5 does and against one that answers as OpenBao 2.7.3 does, without `mount_type`. In both, the released header is the password the server issued; the value of a key value mount with `leased_passthrough`, configured as a secret of the database engine, is refused from what is mounted at its path and never read; a path the policy stops allowing is not found after one new login, and the model route's lease ends; a server that holds every read is a timeout within the deadline and a sealed one an outage, during which a model route continues on its lease. A configuration that names one Vault path for two tenants is refused before anything starts.
 
-**Does not show.** A HashiCorp Vault or OpenBao instance in CI. By hand only (VH12): `live_the_broker_conformance_suite_passes` passed three times against Vault 1.18.5 and twice against OpenBao 2.7.3, on development servers with in-memory storage and PostgreSQL 16.15 on one container. OpenBao was built from its Go module source at v2.7.3 and is not the release binary of the project. Servers with HA storage, namespaces or performance replicas.
+**Does not show.** A HashiCorp Vault or OpenBao instance in CI. By hand only (VH12): `live_the_broker_conformance_suite_passes` passed three times against Vault 1.18.5 and three times against OpenBao 2.7.3, on development servers with in-memory storage and PostgreSQL 16.15 on one container, with the released password logging in to PostgreSQL, the reports role withdrawn from the policy, and the server paused with SIGSTOP. OpenBao was built from its Go module source at v2.7.3 and is not the release binary of the project. Servers with HA storage, namespaces or performance replicas.
 
 Tests:
 - `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_vault`
 - `tatarus-vault-hashicorp::conformance::the_adapter_conforms_against_a_scripted_openbao`
 - `tatarus-vault-hashicorp::vault::nothing_is_read_from_a_mount_of_another_engine`
+- `tatarus-vault-hashicorp::vault::a_configuration_is_checked_before_anything_starts`
 
 ### IDN-128: Credential injection runs with redirects disabled
 
@@ -4386,7 +4393,7 @@ Partial; not security-critical; components at level library.
 
 **Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503). The HashiCorp Vault adapter waits at most the shorter of the deadline of the caller and 250 ms, also when the caller offers more, and a Vault that answers in 400 ms is a timeout at about 250 ms. A value Vault issued and answered after the deadline is not used: the next read gets another. Logins run beside the reads: a read during a 700 ms replacement of the token is answered at once with the token in hand, and a login slower than the deadline of a read goes on and serves the next read, with no second login.
 
-**Does not show.** The 240 ms and 260 ms delays of the verification against a real vault: the delay here is a scripted one. By hand only, against Vault 1.18.5 and OpenBao 2.7.3 on one container (VH12), three runs against each: a database credential in a median of 4.6 to 5.1 ms (slowest 9.3 ms) and a read of a transit key in a median of 0.96 to 1.41 ms (99th percentile 1.9 to 4.5 ms, slowest 5.8 ms).
+**Does not show.** The 240 ms and 260 ms delays of the verification against a real vault: the delay here is a scripted one. By hand only, against Vault 1.18.5 and OpenBao 2.7.3 on one container (VH12), three runs against each: a database credential in a median of 4.8 to 5.8 ms (slowest 12.4 ms) and a read of a transit key in a median of 0.98 to 1.42 ms (99th percentile 2.2 to 3.2 ms, slowest 6.0 ms).
 
 Tests:
 - `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
@@ -4413,7 +4420,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** While the vault is unavailable, a `ModelProvider` route continues on its existing provider credential lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE` (60,000 ms), and strictly returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease). With the HashiCorp Vault adapter as the port, a sealed Vault is an outage that the lease covers, and a Vault that no longer admits the gateway is not: the refused login ends the lease, and a later outage finds none to serve.
+**Shows.** While the vault is unavailable, a `ModelProvider` route continues on its existing provider credential lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE` (60,000 ms), and strictly returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease). With the HashiCorp Vault adapter as the port, a sealed Vault is an outage that the lease covers, and a Vault that no longer admits the gateway is not: the refused login ends the lease, and a later outage finds none to serve. A path the policy stops allowing is not an outage either while the login its `403` started takes longer than the read may wait (700 ms): the read is `SecretNotFound` and the lease ends. After a refused login, a read whose login has not ended in time is `SecretNotFound` too.
 
 **Does not show.** Wall-clock lease expiry against a live LLM provider proxy.
 
@@ -4421,6 +4428,8 @@ Tests:
 - `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
 - `tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease`
 - `tatarus-vault-hashicorp::vault::a_model_routes_lease_covers_an_outage_and_not_a_withdrawal`
+- `tatarus-vault-hashicorp::vault::a_withdrawal_stands_while_the_login_it_started_goes_on`
+- `tatarus-vault-hashicorp::vault::after_a_refused_login_one_that_has_not_ended_is_not_an_outage`
 
 ### DEP-126: The relationship store's deadline is 50 ms
 
