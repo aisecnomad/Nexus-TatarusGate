@@ -38,13 +38,15 @@ pub(super) fn migrate_and_check(db: &Database) {
         "
         CREATE ROLE reviewer_b LOGIN;
         CREATE ROLE reviewer_alias LOGIN;
+        CREATE ROLE reviewer_mixed LOGIN;
         CREATE ROLE reviewer_ops LOGIN;
-        GRANT USAGE ON SCHEMA tatarus_memory TO reviewer_b,reviewer_alias,reviewer_ops;
+        GRANT USAGE ON SCHEMA tatarus_memory TO reviewer_b,reviewer_alias,reviewer_mixed,reviewer_ops;
         GRANT EXECUTE ON FUNCTION tatarus_memory.set_legal_hold(text,text,uuid,boolean)
-            TO reviewer_a,reviewer_b,reviewer_alias,reviewer_ops;
+            TO reviewer_a,reviewer_b,reviewer_alias,reviewer_mixed,reviewer_ops;
         INSERT INTO tatarus_memory.hold_reviewer (tenant,login,person,valid_until) VALUES
             ('finance','reviewer_a'::regrole,'person:a',clock_timestamp()+interval '1 hour'),
             ('finance','reviewer_alias'::regrole,'person:a',clock_timestamp()+interval '1 hour'),
+            ('finance','reviewer_mixed'::regrole,'PeRsOn:A',clock_timestamp()+interval '1 hour'),
             ('finance','reviewer_b'::regrole,'person:b',clock_timestamp()+interval '1 hour'),
             ('ops','reviewer_ops'::regrole,'person:c',clock_timestamp()+interval '1 hour');
     ",
@@ -114,6 +116,28 @@ pub(super) fn migrate_and_check(db: &Database) {
     assert_eq!(decide(db, &other, 12, "reviewer_b", false), "pending");
     assert_eq!(decide(db, &other, 12, "reviewer_a", false), "lifted");
     assert_eq!(events(db, 12), "placed,pending,pending,lifted");
+    // A distinct login and different ASCII case still identify one person.
+    place(db, &other, 13);
+    assert_eq!(decide(db, &other, 13, "reviewer_mixed", false), "pending");
+    assert_eq!(decide(db, &other, 13, "reviewer_a", false), "pending");
+    assert_eq!(events(db, 13), "placed,pending");
+    complete_lift(db, &other, 13);
+
+    // During a clock rollback, B's earlier vote is temporarily in the future.
+    // Once it is valid again, prefer it to the newer alias of A.
+    place(db, &other, 15);
+    assert_eq!(decide(db, &other, 15, "reviewer_b", false), "pending");
+    db.sql(DATABASE, "UPDATE tatarus_memory.hold_receipt SET recorded_at=recorded_at+interval '1 minute'
+        WHERE event='pending' AND tenant='finance' AND case_id='00000000-0000-0000-0000-000000000015'");
+    assert_eq!(decide(db, &other, 15, "reviewer_mixed", false), "pending");
+    db.sql(
+        DATABASE,
+        "UPDATE tatarus_memory.hold_receipt SET recorded_at=recorded_at-interval '1 minute'
+        WHERE person='person:b' AND event='pending' AND tenant='finance'
+        AND case_id='00000000-0000-0000-0000-000000000015'",
+    );
+    assert_eq!(decide(db, &other, 15, "reviewer_a", false), "lifted");
+    assert_eq!(events(db, 15), "placed,pending,pending,lifted");
     expire_while_waiting(db, &other);
 }
 

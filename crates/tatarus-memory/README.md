@@ -72,8 +72,10 @@ logins cannot represent different people. Grant reviewers schema `USAGE`
 and `EXECUTE` on `tatarus_memory.set_legal_hold(text,text,uuid,boolean)`
 only. A separate directory administrator inserts `hold_reviewer` rows with
 the tenant, login OID, opaque person ID and exclusive expiry. All logins
-for one human must map to the same person ID. Revoke by deleting the row
-before dropping or replacing a login. Re-enrol with a fresh grant ID.
+for one human must map to the same person ID. Quorum counts person IDs
+that differ only by ASCII case once. Receipts retain the exact directory
+spelling and grant ID. Revoke by deleting the row before dropping or
+replacing a login. Re-enrol with a fresh grant ID.
 Never grant reviewers direct writes to the tables.
 
 Use a short read-committed transaction with synchronous commit. Submit

@@ -49,7 +49,7 @@ DECLARE
     existing tatarus_memory.legal_hold%ROWTYPE;
     decision text;
     checked_at timestamptz;
-    prior_person text;
+    prior_same_person boolean;
     prior_until timestamptz;
     locked_at timestamptz;
 BEGIN
@@ -97,8 +97,11 @@ BEGIN
 
         -- Only an unexpired vote by a still-authorized person can count.
         -- The subject lock serializes concurrent votes with erasure.
-        SELECT v.person, LEAST(r.valid_until, v.recorded_at + interval '5 minutes')
-            INTO prior_person, prior_until
+        -- Fold ASCII case only for quorum (TG-AUD-098). A receipt must still
+        -- match the exact directory entry. Prefer a different person first.
+        SELECT lower(v.person COLLATE "C") = lower(actor.person COLLATE "C") AS same_person,
+               LEAST(r.valid_until, v.recorded_at + interval '5 minutes')
+            INTO prior_same_person, prior_until
             FROM tatarus_memory.hold_receipt AS v
             JOIN tatarus_memory.hold_reviewer AS r
                 ON r.tenant = v.tenant AND r.grant_id = v.grant_id AND r.person = v.person
@@ -108,7 +111,7 @@ BEGIN
                 AND has_function_privilege(a.oid, 'tatarus_memory.set_legal_hold(text,text,uuid,boolean)', 'EXECUTE')
                 AND r.valid_from <= v.recorded_at AND checked_at < r.valid_until
                 AND v.recorded_at <= checked_at AND v.recorded_at > checked_at - interval '5 minutes'
-            ORDER BY (v.person <> actor.person) DESC, v.sequence DESC LIMIT 1 FOR SHARE OF r;
+            ORDER BY same_person ASC, v.sequence DESC LIMIT 1 FOR SHARE OF r;
         -- A directory transaction may have held the prior enrolment lock.
         -- Neither person nor the vote may expire while we wait for it.
         locked_at := clock_timestamp();
@@ -116,10 +119,10 @@ BEGIN
             RAISE EXCEPTION 'hold reviewer unavailable' USING ERRCODE = '42501';
         END IF;
         checked_at := locked_at;
-        IF checked_at >= prior_until THEN prior_person := NULL; END IF;
-        IF prior_person = actor.person THEN RETURN 'pending'; END IF;
-        IF prior_person IS NULL THEN
+        IF prior_same_person IS NULL OR checked_at >= prior_until THEN
             decision := 'pending';
+        ELSIF prior_same_person THEN
+            RETURN 'pending';
         ELSE
             UPDATE tatarus_memory.legal_hold SET active = false
                 WHERE tenant = p_tenant AND case_id = p_case;
