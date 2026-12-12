@@ -202,7 +202,7 @@ impl<K: Custody> Intake<K> {
         }
         let events: Vec<_> = self
             .list
-            .match_copy(clock, grant.copy_id, text)
+            .match_copy_at(matching, grant.copy_id, text)
             .map_err(|_| WatchError::Unavailable)?
             .into_iter()
             .map(|alert| IndexedAlert {

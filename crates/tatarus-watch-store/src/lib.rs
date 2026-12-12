@@ -391,6 +391,7 @@ impl<K: Custody> Recorder<K> {
         if now < started
             || now >= expires
             || peer.spiffe_id() != &self.collector
+            || now < peer.not_before()
             || peer.is_expired_at(now)
         {
             return Err(WatchError::Denied);

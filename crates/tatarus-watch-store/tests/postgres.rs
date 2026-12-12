@@ -314,7 +314,7 @@ async fn exercise_copy_route(
             .is_err()
     );
     assert_eq!(count(), "1");
-    // The fifth clock sample is after the insert, immediately before commit.
+    // The fourth clock sample is after the insert, immediately before commit.
     #[derive(Debug)]
     struct Expires {
         samples: std::sync::atomic::AtomicUsize,
@@ -326,7 +326,7 @@ async fn exercise_copy_route(
             if self
                 .samples
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                < 4
+                < 3
             {
                 self.valid
             } else {
@@ -346,6 +346,29 @@ async fn exercise_copy_route(
         Err(WatchError::Denied)
     ));
     assert_eq!(count(), "1");
+    // A transient clock rollback between authorization and storage must
+    // not move the copy into a retention period before the grant began.
+    #[derive(Debug)]
+    struct Rollback(std::sync::atomic::AtomicUsize, UnixMillis);
+    impl Clock for Rollback {
+        fn now(&self) -> UnixMillis {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                self.1.minus(Duration::from_secs(2))
+            } else {
+                self.1
+            }
+        }
+    }
+    let rollback = Rollback(0.into(), now);
+    let result = intake
+        .consume(&sender, &rollback, &matrix, &proof, &copy)
+        .await;
+    assert_eq!(
+        count(),
+        "1",
+        "committed a record with a pre-grant timestamp"
+    );
+    assert!(matches!(result, Err(WatchError::Denied)));
     let (first, retry) = tokio::join!(
         intake.consume(&sender, &clock, &matrix, &proof, &copy),
         intake.consume(&sender, &clock, &matrix, &proof, &copy)
@@ -477,6 +500,20 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
             .map(|alert| IndexedAlert { subject, alert })
             .collect::<Vec<_>>()
     };
+    // The certified connection was established at a valid time. If the
+    // recorder clock goes back before notBefore, the peer is not valid.
+    let newer = authenticate(&ca, &id("collector"), now.plus(Duration::from_secs(30))).await;
+    clock.set(newer.not_before().minus(Duration::from_millis(1)));
+    let premature = events(b"premature copy", subject);
+    let result = writer.record(&newer, &clock, &premature).await;
+    assert_eq!(
+        database
+            .sql(DATABASE, "SELECT count(*) FROM tatarus_watch.event")
+            .trim(),
+        "0"
+    );
+    assert!(matches!(result, Err(WatchError::Denied)));
+    clock.set(now);
     let early = events(b"early copy", subject);
     assert!(matches!(
         writer.record(&analyst, &clock, &early).await,

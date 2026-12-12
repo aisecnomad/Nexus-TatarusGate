@@ -23,7 +23,9 @@ Install `intake::Intake` inside the control room with its own route,
 workload identity, current matrix, watch list and insert-only recorder.
 Call `consume` with the authenticated sender. The worker rechecks the
 signed grant, jurisdiction, all classes and content before matching.
-The transaction checks expiry again before commit. Only opaque matches
+The worker uses one trusted matching timestamp for the grant, watch-list
+freshness and retention period. A clock rollback or expiry at the final
+transaction check prevents commit. Only opaque matches
 reach the encrypted event table. Do not expose the lower-level recorder
 as an RPC. Repeated copy and rule pairs preserve the first committed event.
 
