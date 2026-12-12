@@ -148,6 +148,22 @@ pub(crate) struct RecordingLog {
     /// How long a record takes to be acknowledged. A record is kept only when it has been
     /// acknowledged, so a request that gave up on a slow log leaves nothing here.
     pub(crate) delay: Mutex<Duration>,
+    gate: Mutex<Option<AckGate>>,
+}
+
+struct AckGate {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+impl RecordingLog {
+    /// Signal when the next record arrives and wait for the test to allow its acknowledgement.
+    pub(crate) fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrival) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        *self.gate.lock().unwrap() = Some(AckGate { entered, release });
+        (arrival, resume)
+    }
 }
 
 impl MintLog for RecordingLog {
@@ -156,6 +172,11 @@ impl MintLog for RecordingLog {
         record: &'a MintRecord,
     ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
         Box::pin(async move {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).unwrap();
+                gate.release.await.unwrap();
+            }
             let delay = *self.delay.lock().unwrap();
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -242,7 +263,7 @@ pub(crate) fn trace_of(body: &Bytes) -> String {
 
 /// A Key Manager that can be made to refuse, as one that cannot be reached does.
 pub(crate) struct FlakyKeys {
-    inner: Arc<SoftwareKeyStore>,
+    pub(crate) inner: Arc<SoftwareKeyStore>,
     pub(crate) down: AtomicBool,
     /// How long a call takes. The Key Manager is a synchronous call that the service makes
     /// holding its lock, so a slow one stalls every request that is waiting for it.
@@ -316,7 +337,12 @@ impl Harness {
     pub(crate) fn workload(&self, id: &SpiffeId, pod: PodUid) -> Workload {
         let issued = self
             .ca
-            .issue_workload(id, Some(&pod), SVID_LIFETIME, T0)
+            .issue_workload(
+                id,
+                Some(&pod),
+                SVID_LIFETIME,
+                tatarus_core::Clock::now(self.clock.as_ref()),
+            )
             .unwrap();
         let identity = WorkloadIdentity::from_pem(
             issued.cert_chain_pem().as_bytes(),
@@ -431,11 +457,33 @@ impl Harness {
         proofs: bool,
         shared: Option<Arc<tatarus_tokend::MemoryReplayStore>>,
     ) -> Self {
+        Self::start_at(
+            request_timeout,
+            admission,
+            catalog,
+            proofs,
+            shared,
+            T0,
+            |endpoint| endpoint,
+        )
+        .await
+    }
+
+    /// A real database and the mTLS fixture must agree on token time.
+    pub(crate) async fn start_at(
+        request_timeout: Duration,
+        admission: AdmissionLimits,
+        catalog: MinimalEntryCatalogDoc,
+        proofs: bool,
+        shared: Option<Arc<tatarus_tokend::MemoryReplayStore>>,
+        now: UnixMillis,
+        attach: impl FnOnce(TokenEndpoint) -> TokenEndpoint,
+    ) -> Self {
         install_log();
         let dir = TempDir::new().unwrap();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
         let ca = DevCa::generate(&domain).unwrap();
-        let clock = Arc::new(ManualClock::new(T0));
+        let clock = Arc::new(ManualClock::new(now));
         let server_id = spiffe("tatarus-system", "token-service");
 
         // Keys and trust roots, as the deployment's signed files would hold them.
@@ -476,8 +524,8 @@ impl Harness {
                 .map(|class| TrustRoot {
                     class,
                     key: km.root_public_key(class).unwrap(),
-                    not_before: T0,
-                    not_after: T0.plus(lifetime),
+                    not_before: now,
+                    not_after: now.plus(lifetime),
                 })
                 .collect(),
             signers: [
@@ -489,7 +537,7 @@ impl Harness {
                 subject: PersonId::parse(person).unwrap(),
                 key: key.public_key(),
                 roles: BTreeSet::from([Role::RegistryReviewer]),
-                not_after: T0.plus(lifetime),
+                not_after: now.plus(lifetime),
             })
             .collect(),
         };
@@ -497,15 +545,15 @@ impl Harness {
         let roots = Arc::new(TrustRoots::load(&bytes, &sha256(&bytes)).unwrap());
 
         let signers: [&dyn tatarus_crypto::Signer; 2] = [&reviewer_a, &reviewer_b];
-        let signed = sign_minimal_entry_catalog(&catalog, &roots, &signers, 2, T0).unwrap();
-        let catalog = SignedEntryCatalog::load_from_bytes(&signed, &roots, 2, T0).unwrap();
+        let signed = sign_minimal_entry_catalog(&catalog, &roots, &signers, 2, now).unwrap();
+        let catalog = SignedEntryCatalog::load_from_bytes(&signed, &roots, 2, now).unwrap();
         let service = TokenService::new(
             server_id.clone(),
             ResourceUri::parse("https://tokens.tatarus.internal").unwrap(),
             SignatureAlgorithm::Es256,
             km.as_ref(),
             catalog,
-            T0,
+            now,
         )
         .unwrap();
 
@@ -520,7 +568,7 @@ impl Harness {
             gate: Mutex::new(None),
         });
         let log = Arc::new(RecordingLog::default());
-        let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
+        let endpoint = Arc::new(attach(TokenEndpoint::new(EndpointParts {
             service,
             roots: roots.clone(),
             revocation: revocation.clone(),
@@ -533,7 +581,7 @@ impl Harness {
             }),
             request_timeout,
             admission,
-        }));
+        })));
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(tatarus_tokend::serve(
             listener,
@@ -574,7 +622,14 @@ pub(crate) fn server_side(
     clock: &Arc<ManualClock>,
     id: &SpiffeId,
 ) -> (Arc<IdentitySource>, ServerTls) {
-    let issued = ca.issue_workload(id, None, SVID_LIFETIME, T0).unwrap();
+    let issued = ca
+        .issue_workload(
+            id,
+            None,
+            SVID_LIFETIME,
+            tatarus_core::Clock::now(clock.as_ref()),
+        )
+        .unwrap();
     let identity = IdentitySource::fixed(
         WorkloadIdentity::from_pem(
             issued.cert_chain_pem().as_bytes(),
@@ -871,7 +926,7 @@ impl World {
         Self::over(Harness::start_with_admission(admission).await)
     }
 
-    fn over(harness: Harness) -> Self {
+    pub(crate) fn over(harness: Harness) -> Self {
         let edge = harness.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
         let egress = harness.workload(&spiffe("tatarus-system", "gateway-egress"), pod(91));
         let specialist = harness.workload(&spiffe("finance", "specialist-agent"), pod(2));

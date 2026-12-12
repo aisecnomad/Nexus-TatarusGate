@@ -22,6 +22,10 @@
 //! messages and a client without this crate; the endpoints are in [`server`]; [`config`] reads the
 //! process's signed and pinned inputs.
 
+// Reuse the ordinary loopback integration harness for native writer tests.
+#[cfg(all(test, unix))]
+extern crate self as tatarus_tokend;
+
 pub mod admission;
 pub mod config;
 pub mod feed;

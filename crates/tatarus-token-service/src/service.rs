@@ -35,7 +35,7 @@ use tatarus_core::{
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
 use tatarus_crypto::{
-    KeyManager, RandomError, RootKeyClass, SignatureAlgorithm, SigningKey, sha256,
+    KeyManager, RandomError, RootKeyClass, SignatureAlgorithm, SigningKey, frame_fields, sha256,
 };
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ProofError, ReplayStore, verify_and_consume,
@@ -803,6 +803,68 @@ pub struct MintedToken {
     pub approval_use: Option<ApprovalUse>,
     /// What it would take to take the mint back ([`TokenService::withdraw`]).
     takeback: Takeback,
+    charge: Option<Box<CumulativeCharge>>,
+}
+
+/// A tool's two running totals for this exact exchange. The signed catalog
+/// supplies the limit and the canonical request supplies the spend. No
+/// counter key or amount comes from an independent caller assertion.
+#[derive(Clone)]
+pub struct CumulativeCharge {
+    // Local correlation only. Neither the wire request nor a mutable copy
+    // of the public mint record chooses which reservation can be removed.
+    operation_id: OperationId,
+    /// Operation identity, independent of token re-signing.
+    pub operation: Sha256Digest,
+    /// Namespace, backend, tool and originating subject.
+    pub user: Sha256Digest,
+    /// Namespace, backend, tool and authenticated agent entry.
+    pub agent: Sha256Digest,
+    /// Minor units bound to the request digest in the intent.
+    pub amount: u64,
+    /// Maximum per holder.
+    pub ceiling: u64,
+    /// Sliding interval for both holders.
+    pub window: Duration,
+}
+
+impl CumulativeCharge {
+    fn from_exchange(
+        limit: &Limit,
+        spend: Spend<'_>,
+        subject: &Subject,
+        agent: &BackendName,
+    ) -> Self {
+        let key = |kind: &[u8], holder: &str| {
+            sha256(&frame_fields(&[
+                b"tatarus.mint.total.v1",
+                limit.id().as_str().as_bytes(),
+                kind,
+                holder.as_bytes(),
+            ]))
+        };
+        Self {
+            operation_id: spend.operation.clone(),
+            operation: sha256(&frame_fields(&[
+                b"tatarus.mint.operation.v1",
+                spend.operation.as_str().as_bytes(),
+            ])),
+            user: key(b"user", subject.as_str()),
+            agent: key(b"agent", agent.as_str()),
+            amount: spend.amount,
+            ceiling: limit.ceiling(),
+            window: limit.window(),
+        }
+    }
+}
+
+impl MintedToken {
+    /// A network host must durably reserve this charge before releasing the
+    /// token. Roots, renewals and exchanges outside cumulative policy have none.
+    #[must_use]
+    pub fn cumulative_charge(&self) -> Option<&CumulativeCharge> {
+        self.charge.as_deref()
+    }
 }
 
 /// What it takes to take a mint back, noted when the mint is made.
@@ -1982,6 +2044,50 @@ impl TokenService {
         dropped.len()
     }
 
+    /// Check the original operation again after asynchronous storage work.
+    /// A conflicting record invalidates the intent even if its mint started
+    /// before the conflicting page arrived.
+    #[must_use]
+    pub fn cumulative_intent_current(&self, minted: &MintedToken, now: UnixMillis) -> bool {
+        minted.cumulative_charge().is_some_and(|charge| {
+            self.store
+                .intent_for(&charge.operation_id)
+                .is_some_and(|held| held.minted && held.intent.call_deadline > now)
+        })
+    }
+
+    /// Discard a provisional local debit only after the shared writer has
+    /// definitively declined this unpublished mint. Keep the operation spent
+    /// and the tree charged. Never call this for timeouts, lost acknowledgements
+    /// or Receipt WAL failures, where the shared debit might have committed.
+    pub fn discard_declined_charge(&mut self, minted: &MintedToken) {
+        let Some(charge) = minted.cumulative_charge() else {
+            return;
+        };
+        let id = &charge.operation_id;
+        let Some(keys) = self.store.reserved_ops.get(id) else {
+            return;
+        };
+        // Both reservations must still be provisional. An attested outcome
+        // received during the database wait takes precedence over cleanup.
+        if keys.len() != 2
+            || !keys.iter().all(|key| {
+                self.store.totals.get(key).is_some_and(|(rows, _)| {
+                    rows.iter()
+                        .any(|r| r.operation == *id && r.standing == Standing::Reserved)
+                })
+            })
+        {
+            return;
+        }
+        for key in keys {
+            if let Some((rows, version)) = self.store.totals.get_mut(key) {
+                rows.retain(|r| r.operation != *id);
+                *version = Version(version.0.saturating_add(1));
+            }
+        }
+    }
+
     /// Takes back a mint whose record could not be made durable, so that a token that was never
     /// handed out leaves nothing behind that would refuse the next honest request.
     ///
@@ -2949,6 +3055,7 @@ impl TokenService {
             compact_jws,
             claims,
             mint_record,
+            charge: None,
             takeback: Takeback::Root {
                 pod: bound_to_this_tree,
             },
@@ -3540,6 +3647,31 @@ impl TokenService {
             (Some(_), None) | (None, _) => (Vec::new(), None),
         };
 
+        // Use the same pair and spend that core_mint checks and commits. A
+        // future change to the policy shape must not silently omit a counter.
+        let charge = match (limits.as_slice(), spend) {
+            ([], None) => None,
+            ([user, agent], Some(spend))
+                if user.counter() == tatarus_token::Counter::User
+                    && agent.counter() == tatarus_token::Counter::Agent
+                    && user.id() == agent.id()
+                    && user.ceiling() == agent.ceiling()
+                    && user.window() == agent.window() =>
+            {
+                Some(Box::new(CumulativeCharge::from_exchange(
+                    user,
+                    spend,
+                    &parent.sub,
+                    &caller_agent.name,
+                )))
+            }
+            _ => {
+                return Err(MintError::InvalidParameter(
+                    "unsupported cumulative limit shape",
+                ));
+            }
+        };
+
         let caller_isolation = caller_agent.effective_isolation();
         self.enforce_pod_state_isolation(
             actor_spiffe,
@@ -3795,6 +3927,7 @@ impl TokenService {
             compact_jws: issued.token,
             claims: issued.claims,
             mint_record,
+            charge,
             takeback: Takeback::Exchange,
             approval_use: redemption.map(|redemption| redemption.approval_use),
         })
@@ -4093,6 +4226,7 @@ impl TokenService {
             compact_jws,
             claims,
             mint_record,
+            charge: None,
             takeback: Takeback::Renewal { replaced: prev.jti },
             approval_use: None,
         })

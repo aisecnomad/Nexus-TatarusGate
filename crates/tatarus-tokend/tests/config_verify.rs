@@ -226,7 +226,10 @@ impl Deployment {
 
     /// The catalog at `version`, signed by the first `signers` reviewers.
     fn write_catalog(&self, version: u64, signers: usize) {
-        let doc = self.catalog_doc(version);
+        self.write_doc(self.catalog_doc(version), signers);
+    }
+
+    fn write_doc(&self, doc: MinimalEntryCatalogDoc, signers: usize) {
         let signers: Vec<&dyn tatarus_crypto::Signer> = self
             .reviewers
             .iter()
@@ -945,4 +948,39 @@ fn rejected_upgrade_does_not_pin_a_new_revocation_stream() {
     let corrected = deployment.load(&deployment.config()).unwrap();
     corrected.check().unwrap();
     corrected.verify().unwrap();
+}
+
+#[test]
+fn signed_cumulative_limits_cannot_boot_with_process_local_totals() {
+    let deployment = Deployment::new();
+    let mut doc = deployment.catalog_doc(2);
+    doc.backends.first_mut().unwrap().cumulative_limits.insert(
+        tatarus_core::ToolName::parse("refund.create").unwrap(),
+        tatarus_token_service::CumulativeLimit {
+            argument: "amount_minor".to_owned(),
+            window_secs: 3600,
+            max_minor_units: 500,
+        },
+    );
+    deployment.write_doc(doc, 2);
+    let mut cfg = deployment.config();
+    for mode in [json!("none"), json!("single_replica_memory")] {
+        cfg["replay"] = mode;
+        let checked = deployment.load(&cfg).unwrap();
+        assert!(refused(checked.check()).contains("cumulative"));
+        assert!(refused(checked.verify()).contains("cumulative"));
+    }
+    cfg["replay"] = json!({"postgres":{
+        "address":"127.0.0.1:5432", "identity":spiffe("tatarus-system","postgres"),
+        "database":"tatarus", "writer":"proof_writer"
+    }});
+    assert_eq!(
+        deployment
+            .load(&cfg)
+            .unwrap()
+            .check()
+            .unwrap()
+            .catalog_version(),
+        2
+    );
 }
