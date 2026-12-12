@@ -138,13 +138,14 @@ use tatarus_relationship_openfga::{Mapping, ModelId, OpenFgaConfig, OpenFgaStore
 
 // `identity` is the workload's own identity source, and `openfga_id` the
 // SPIFFE ID of the listener in front of OpenFGA.
+let store_id = StoreId::parse("01M9MSQ4B71XJGJ63AEMMV57YH")?;
 let mut store = OpenFgaStore::start(
     OpenFgaConfig {
         server: Destination {
             address: Address::from(openfga_address),
             expected: ExpectedServer::Exact(openfga_id),
         },
-        store_id: StoreId::parse("01M9MSQ4B71XJGJ63AEMMV57YH")?,
+        store_id: store_id.clone(),
         model_id: ModelId::parse("01M9MSQ4CP1ESCJFZ3RQET91XX")?,
         mapping: Mapping::standard()?,
     },
@@ -155,13 +156,25 @@ let mut store = OpenFgaStore::start(
 // makes the connection, so that the first check does not pay for it.
 store.probe(Duration::from_secs(5))?;
 
-let mut gate = RelationshipAdapter::default();
+// Derive verified_tenant from the authenticated caller.
+let mut gate = RelationshipAdapter::default().bind_scope(verified_tenant, store_id);
 let outcome = gate.evaluate(&query, &mut store, now);
 ```
 
 `OpenFgaStore::start` refuses a store id or a model id that is not one
 OpenFGA issues (26 characters of `0-9` and `A-Z` without `I`, `L`, `O` and
 `U`).
+
+Keep one adapter per verified tenant and store. Replace the adapter
+when the authorization model or mapping changes so cached decisions
+from the previous configuration cannot carry over.
+
+At startup, `probe` reads at most 1 MiB of model JSON and requires
+`authorization_model.id` to match the configured ID. A missing or different
+ID, malformed JSON, or an oversized response fails the probe. Check the
+encoded response size when deploying large models. The server's storage
+limit and the size of the JSON returned over HTTP can differ. The probe
+does not review model logic or permissions.
 
 A check blocks the calling thread until the answer or the deadline, and one
 adapter asks one question at a time
@@ -179,12 +192,16 @@ never for more.
 | --- | --- | --- |
 | No answer inside the deadline | `Timeout` | `503`. A read-only tool may be answered from an answer at most 5 s old (`DEP-128`, `DEP-129`). |
 | Nothing listens, the handshake fails, the server proves another SPIFFE ID, the connection ends before the answer does | `Unavailable` | As above. |
-| `429` or any `5xx`, or OpenFGA reports an internal error for a question | `Unavailable` | As above. |
+| `429` or any `5xx`, or internal errors with no negative or invalid result | `Unavailable` | As above. |
+| One question returns `false` and the other reports an internal error | `MalformedReply` | `503` even for a read-only tool. |
 | OpenFGA reports that a question ran into its resolution limit | `TraversalLimitExceeded` | `503`, for a read-only tool too. |
 | Any other status, an answer under another model or with no model header, a body that is not the contract's, a member that is `null`, a question OpenFGA calls invalid | `MalformedReply` | `503`, for a read-only tool too. |
 | Both booleans, one of them `false` | The two booleans | `403`. |
 
-Nothing turns a failure into "allowed".
+A malformed reply or a traversal limit invalidates the cached answer for
+that query. If the store then becomes unavailable, a read of that record
+under the same task needs a fresh answer. Other cached queries keep their
+original expiry.
 
 ## Run the tests against your OpenFGA
 

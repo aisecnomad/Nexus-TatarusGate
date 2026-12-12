@@ -33,6 +33,7 @@ use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::Full;
+use tatarus_canon::{Limits, Value, parse};
 use tatarus_core::Subject;
 use tatarus_net::{AfterSendError, BodyError, Client, ClientError, Destination};
 use tatarus_relationship::{
@@ -49,7 +50,7 @@ pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The header in which OpenFGA names the model it evaluated a check under.
 const MODEL_HEADER: &str = "openfga-authorization-model-id";
-/// How much of the pinned model a probe reads before it stops caring.
+/// Maximum size of the JSON response to a model probe.
 const MAX_MODEL_BYTES: usize = 1 << 20;
 
 /// Where the store is and what is asked of it.
@@ -190,13 +191,13 @@ impl OpenFgaStore {
     /// Reads the pinned model from the store, inside `timeout` or
     /// [`MAX_PROBE_TIMEOUT`] if that is shorter.
     ///
-    /// Success means that the server proved its identity and that the store
-    /// and the model the configuration names exist. It also leaves a
-    /// connection open for the checks that follow.
+    /// Success means the server proved its identity and returned the pinned
+    /// model ID. A probe does not interpret the model rules.
     ///
     /// # Errors
     /// As [`RelationshipStorePort::check`]: [`StoreError::MalformedReply`]
-    /// when OpenFGA answers and the store or the model is not there.
+    /// for an unknown store or model, a response larger than 1 MiB, invalid
+    /// JSON or a missing or different model ID.
     pub fn probe(&mut self, timeout: Duration) -> Result<(), StoreError> {
         let timeout = timeout.min(MAX_PROBE_TIMEOUT);
         let deadline = Instant::now()
@@ -366,15 +367,27 @@ impl Worker {
         if response.status() != StatusCode::OK {
             return Err(failure_of_status(response.status()));
         }
-        // The model is read to its end so that the connection can carry the
-        // next request. What it says is not checked here: OpenFGA found it
-        // under the pinned id, and every check names that id again.
-        match tatarus_net::read_limited_within(response.into_body(), MAX_MODEL_BYTES, deadline)
-            .await
+        let body =
+            tatarus_net::read_limited_within(response.into_body(), MAX_MODEL_BYTES, deadline)
+                .await
+                .map_err(|error| match error {
+                    BodyError::DeadlineExceeded => StoreError::Timeout,
+                    BodyError::TooLarge { .. } => StoreError::MalformedReply,
+                    BodyError::Read(error) if error.is_parse() => StoreError::MalformedReply,
+                    BodyError::Read(_) => StoreError::Unavailable,
+                })?;
+        let limits = Limits {
+            max_bytes: MAX_MODEL_BYTES,
+            ..Limits::DEFAULT
+        };
+        let model = parse(&body, &limits).map_err(|_| StoreError::MalformedReply)?;
+        if model
+            .pointer("/authorization_model/id")
+            .and_then(Value::as_str)
+            != Some(self.model_id.as_str())
         {
-            Ok(_) | Err(BodyError::TooLarge { .. }) => Ok(()),
-            Err(BodyError::DeadlineExceeded) => Err(StoreError::Timeout),
-            Err(BodyError::Read(_)) => Err(StoreError::Unavailable),
+            return Err(StoreError::MalformedReply);
         }
+        Ok(())
     }
 }

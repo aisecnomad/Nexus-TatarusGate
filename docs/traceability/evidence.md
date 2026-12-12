@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 382 of 3,889 requirements have an entry (336 of 2,757 security-critical): 4 full and 378 partial, over 835 named tests.
+Branch `main`. 382 of 3,889 requirements have an entry (336 of 2,757 security-critical): 4 full and 378 partial, over 837 named tests.
 
 ## By section
 
@@ -183,7 +183,7 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** The relationship store is reached as an external OpenFGA server through its HTTP API: `POST /stores/<store>/batch-check` under a pinned authorization model, and an answer counts only when OpenFGA names that model in `Openfga-Authorization-Model-Id`. The workspace holds no relationship evaluator behind this port. The server in these tests is a scripted one that answers in the shape OpenFGA 1.23.0 answers in.
+**Shows.** The relationship store is reached as an external OpenFGA server through its HTTP API: `POST /stores/<store>/batch-check` under a pinned authorization model, and an answer counts only when OpenFGA names that model in `Openfga-Authorization-Model-Id`. The startup probe checks the model ID in the JSON response and rejects responses over 1 MiB. The scripted server in these tests uses the response format of OpenFGA 1.23.0.
 
 **Does not show.** A real OpenFGA in CI: the four tests in `tests/live_openfga.rs` are ignored without `TATARUS_OPENFGA_BIN` and were run by hand against OpenFGA 1.23.0. A deployment that runs OpenFGA beside an Engine (RS1).
 
@@ -191,6 +191,7 @@ Tests:
 - `tatarus-relationship-openfga::store::both_questions_go_out_as_one_batch_check_under_the_pinned_model`
 - `tatarus-relationship-openfga::store::an_answer_under_another_model_is_refused`
 - `tatarus-relationship-openfga::store::a_probe_finds_a_store_or_a_model_that_is_not_there`
+- `tatarus-relationship-openfga::store::probe_requires_the_pinned_model_in_a_bounded_response`
 
 ### ARCH-183: The relationship store is optional per route
 
@@ -4293,7 +4294,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive` or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never allowing the call. With the OpenFGA client as the port and its server stopped, a call to a tool that is not read-only gets that 503, and so does every call when the store answers with something that is not an answer.
+**Shows.** When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive` or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never allowing the call. With the OpenFGA client as the port and its server stopped, a call to a tool that is not read-only gets that 503, and so does every call when the store answers with something that is not an answer. If one answer is negative and the other is an internal error or hits the traversal limit, the matching cached decision is discarded. A later outage leaves a separate task eligible for fallback.
 
 **Does not show.** Verifying the HTTP `Retry-After` header at the gateway edge, and that the backend receives nothing: no Engine or binary runs Gate 5 (RS1). Stopping a real OpenFGA in CI: that test is ignored without `TATARUS_OPENFGA_BIN` and was run by hand.
 
@@ -4302,6 +4303,7 @@ Tests:
 - `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
 - `tatarus-relationship-openfga::adapter::a_store_that_is_gone_refuses_the_call_and_a_read_is_served_for_five_seconds_at_most`
 - `tatarus-relationship-openfga::adapter::an_answer_that_cannot_be_used_is_not_covered_by_an_earlier_one`
+- `tatarus-relationship-openfga::adapter::a_partial_denial_invalidates_only_the_matching_cached_answer`
 - `tatarus-relationship-openfga::store::a_store_that_is_not_there_is_an_outage`
 
 ### DEP-128: Cached relationship answers are used only for read-only tools

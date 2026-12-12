@@ -364,8 +364,8 @@ fn string_of(member: Option<&Value>) -> Result<Option<&str>, StoreError> {
 /// has the relationship, and whether the record is in the task's record set.
 ///
 /// # Errors
-/// Returns [`StoreError::Unavailable`] when OpenFGA reports an internal
-/// error for a question, [`StoreError::TraversalLimitExceeded`] when it
+/// Returns [`StoreError::Unavailable`] for an internal error unless the
+/// other item denies the check. Returns [`StoreError::TraversalLimitExceeded`] when it
 /// reports that a question ran into its resolution limit, and
 /// [`StoreError::MalformedReply`] for every other body that is not an
 /// answer of the [contract](self).
@@ -385,9 +385,13 @@ pub fn read_reply(body: &[u8]) -> Result<(bool, bool), StoreError> {
     // used must not be.
     match (answer_of(relationship), answer_of(task_scope)) {
         (Ok(relationship), Ok(task_scope)) => Ok((relationship, task_scope)),
-        (Err(StoreError::MalformedReply), _) | (_, Err(StoreError::MalformedReply)) => {
-            Err(StoreError::MalformedReply)
-        }
+        // An explicit negative invalidates any cached affirmative even if
+        // the other check failed. The port needs both booleans for a complete
+        // decision, so report the incomplete decision without guessing one.
+        (Ok(false), Err(StoreError::Unavailable))
+        | (Err(StoreError::Unavailable), Ok(false))
+        | (Err(StoreError::MalformedReply), _)
+        | (_, Err(StoreError::MalformedReply)) => Err(StoreError::MalformedReply),
         (Err(StoreError::TraversalLimitExceeded), _)
         | (_, Err(StoreError::TraversalLimitExceeded)) => Err(StoreError::TraversalLimitExceeded),
         (Err(error), _) | (_, Err(error)) => Err(error),

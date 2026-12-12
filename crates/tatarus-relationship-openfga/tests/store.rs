@@ -35,6 +35,39 @@ fn connected(world: &World, fake: &FakeOpenFga) -> OpenFgaStore {
 }
 
 #[test]
+fn probe_requires_the_pinned_model_in_a_bounded_response() {
+    let world = World::new();
+    let fake = FakeOpenFga::start(&world);
+    let mut store = connected(&world, &fake);
+    let wrong = format!(r#"{{"authorization_model":{{"id":"{OTHER_MODEL}"}}}}"#);
+    let repeated = format!(r#"{{"authorization_model":{{"id":"{MODEL}","id":"{MODEL}"}}}}"#);
+    let oversized = format!(
+        r#"{{"authorization_model":{{"id":"{MODEL}","padding":"{}"}}}}"#,
+        "x".repeat(1 << 20)
+    );
+    for body in [
+        "",
+        "not JSON",
+        "{}",
+        r#"{"authorization_model":{}}"#,
+        r#"{"authorization_model":{"id":null}}"#,
+        &wrong,
+        &repeated,
+        &oversized,
+    ] {
+        fake.next(Script::ok(body));
+        assert_eq!(
+            store.probe(Duration::from_secs(5)),
+            Err(StoreError::MalformedReply),
+            "unexpected model response of {} bytes",
+            body.len()
+        );
+    }
+    // The normal OpenFGA model response remains usable after all refusals.
+    store.probe(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
 fn both_questions_go_out_as_one_batch_check_under_the_pinned_model() {
     let world = World::new();
     let fake = FakeOpenFga::start(&world);

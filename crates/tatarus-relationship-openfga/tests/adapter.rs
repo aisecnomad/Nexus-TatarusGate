@@ -13,7 +13,7 @@ use common::{FakeOpenFga, STORE, Script, World, customer, person, task, viewer};
 use tatarus_core::{Effect, Namespace, Reason, UnixMillis};
 use tatarus_relationship::{
     RelationshipAdapter, RelationshipDenyReason, RelationshipOutcome, RelationshipQuery,
-    StoreError, StoreId,
+    StoreError, StoreId, TaskId,
 };
 use tatarus_relationship_openfga::OpenFgaStore;
 
@@ -26,6 +26,16 @@ fn call(
     effect: Effect,
     now: UnixMillis,
 ) -> RelationshipOutcome {
+    call_for_task(adapter, store, effect, now, &task())
+}
+
+fn call_for_task(
+    adapter: &mut RelationshipAdapter,
+    store: &mut OpenFgaStore,
+    effect: Effect,
+    now: UnixMillis,
+    task_id: &TaskId,
+) -> RelationshipOutcome {
     let tenant = Namespace::parse("finance").unwrap();
     let store_id = StoreId::parse(STORE).unwrap();
     adapter.evaluate(
@@ -36,7 +46,7 @@ fn call(
             subject: &person(),
             relation: &viewer(),
             record: Some(&customer()),
-            task_id: &task(),
+            task_id,
             token_task_scope: None,
             tool_effect: effect,
         },
@@ -56,7 +66,17 @@ fn settled(
     effect: Effect,
     now: UnixMillis,
 ) -> RelationshipOutcome {
-    let mut last = call(adapter, store, effect, now);
+    settled_for_task(adapter, store, effect, now, &task())
+}
+
+fn settled_for_task(
+    adapter: &mut RelationshipAdapter,
+    store: &mut OpenFgaStore,
+    effect: Effect,
+    now: UnixMillis,
+    task_id: &TaskId,
+) -> RelationshipOutcome {
+    let mut last = call_for_task(adapter, store, effect, now, task_id);
     for _ in 0..7 {
         let slow = match &last {
             RelationshipOutcome::Outage(outage) => outage.detail == StoreError::Timeout,
@@ -68,7 +88,7 @@ fn settled(
         if !slow {
             break;
         }
-        last = call(adapter, store, effect, now);
+        last = call_for_task(adapter, store, effect, now, task_id);
     }
     last
 }
@@ -261,6 +281,14 @@ fn an_answer_that_cannot_be_used_is_not_covered_by_an_earlier_one() {
         assert_eq!(outage_of(&refused), &StoreError::MalformedReply);
     }
 
+    // The unusable answers invalidated the first cached decision. Obtain
+    // a fresh affirmative for the independent timeout case.
+    assert_eq!(adapter.cache_len(), 0);
+    assert_eq!(
+        settled(&mut adapter, &mut store, Effect::ReadOnly, later),
+        ALLOWED
+    );
+
     // A slow store is a timeout, which a read of the last five seconds may
     // be served through and a write may not.
     fake.hold(Script::Silence(Duration::from_millis(300)));
@@ -274,4 +302,58 @@ fn an_answer_that_cannot_be_used_is_not_covered_by_an_earlier_one() {
     let refused = call(&mut adapter, &mut store, Effect::Additive, later);
     assert_eq!(outage_of(&refused), &StoreError::Timeout);
     fake.release();
+}
+
+#[test]
+fn a_partial_denial_invalidates_only_the_matching_cached_answer() {
+    let world = World::new();
+    let fake = FakeOpenFga::start(&world);
+    fake.grant_both();
+    fake.grant("customer:cust_42", "record", "task:other");
+    let other = TaskId::parse("other").unwrap();
+    let mut store = connected(&world, &fake);
+    let read = Effect::ReadOnly;
+    let later = T0.plus(Duration::from_secs(1));
+
+    for (body, failure) in [
+        (
+            r#"{"result":{"relationship":{"allowed":false},"task-scope":{"error":{"internal_error":"internal_error"}}}}"#,
+            StoreError::MalformedReply,
+        ),
+        (
+            r#"{"result":{"relationship":{"error":{"internal_error":"deadline_exceeded"}},"task-scope":{"allowed":false}}}"#,
+            StoreError::MalformedReply,
+        ),
+        (
+            r#"{"result":{"relationship":{"allowed":false},"task-scope":{"error":{"input_error":"authorization_model_resolution_too_complex"}}}}"#,
+            StoreError::TraversalLimitExceeded,
+        ),
+    ] {
+        let mut adapter = RelationshipAdapter::default();
+        assert_eq!(settled(&mut adapter, &mut store, read, T0), ALLOWED);
+        assert_eq!(
+            settled_for_task(&mut adapter, &mut store, read, T0, &other),
+            ALLOWED
+        );
+        assert_eq!(adapter.cache_len(), 2);
+        fake.hold(Script::ok(body));
+        let refused = settled(&mut adapter, &mut store, read, later);
+        fake.release();
+        assert_eq!(outage_of(&refused), &failure, "{body}");
+        assert_eq!(adapter.cache_len(), 1);
+
+        // A later outage cannot bring back the older affirmative. The
+        // independent task still has its own usable cached answer.
+        fake.hold(Script::status(503, ""));
+        let outage = settled(&mut adapter, &mut store, read, later);
+        assert_eq!(outage_of(&outage), &StoreError::Unavailable);
+        assert_eq!(
+            call_for_task(&mut adapter, &mut store, read, later, &other),
+            RelationshipOutcome::Allowed {
+                record_in_task_scope: true,
+                served_from_cache: true,
+            }
+        );
+        fake.release();
+    }
 }
