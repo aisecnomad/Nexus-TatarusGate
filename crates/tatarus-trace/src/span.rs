@@ -6,7 +6,7 @@
 //! By default no trace carries raw personal data out of the boundary
 //! (`OBS-003`). A span here takes no free text: its name is one of a fixed
 //! list, and each attribute is a value of a type whose constructor checked
-//! it. There is no attribute that takes a string, so no header, argument,
+//! it. There is no attribute that takes free text, so no header, argument,
 //! prompt or token claim can be written into one as it is, and a span has
 //! no place for baggage or a `tracestate` at all. The user is the opaque
 //! handle and nothing else (`OBS-120`).
