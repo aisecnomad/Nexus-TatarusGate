@@ -3276,12 +3276,14 @@ dependencies = [
  "serde_json",
  "tatarus-canon",
  "tatarus-core",
+ "tatarus-crypto",
  "tatarus-devpki",
  "tatarus-net",
  "tatarus-vault",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-postgres",
  "zeroize",
 ]
 

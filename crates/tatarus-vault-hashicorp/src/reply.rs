@@ -57,10 +57,10 @@ fn absent(member: Option<&Value>) -> bool {
     member.is_none_or(Value::is_null)
 }
 
-/// Takes the string at `pointer` out of `document`, leaving an empty one,
-/// so that the value is moved and not copied.
-fn take_string(document: &mut Value, pointer: &str) -> Option<String> {
-    match document.pointer_mut(pointer) {
+/// Move the string out of a named member without copying it. Both levels
+/// are objects, including when the field name is a string of digits.
+fn take_string(document: &mut Value, group: &str, field: &str) -> Option<String> {
+    match document.get_mut(group)?.get_mut(field) {
         Some(Value::String(value)) => Some(std::mem::take(value)),
         Some(
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_),
@@ -102,9 +102,7 @@ pub(crate) fn read_lease(body: &[u8], field: &str) -> Result<Lease, VaultError> 
     if lease_id.len() > MAX_LEASE_ID_BYTES {
         return Err(unusable());
     }
-    // The field has only letters, digits, `-`, `_` and `.`: it is one
-    // token of a JSON pointer as written.
-    let value = take_string(&mut reply, &format!("/data/{field}")).ok_or_else(unusable)?;
+    let value = take_string(&mut reply, "data", field).ok_or_else(unusable)?;
     let value = Zeroizing::new(value);
     if value.is_empty() || value.len() > MAX_SECRET_BYTES {
         return Err(unusable());
@@ -132,7 +130,7 @@ pub(crate) fn read_login(body: &[u8]) -> Option<Login> {
     let seconds = reply
         .pointer("/auth/lease_duration")
         .and_then(Value::as_u64)?;
-    let token = Zeroizing::new(take_string(&mut reply, "/auth/client_token")?);
+    let token = Zeroizing::new(take_string(&mut reply, "auth", "client_token")?);
     if token.is_empty()
         || token.len() > MAX_TOKEN_BYTES
         || !token.bytes().all(|b| b.is_ascii_graphic())
@@ -154,6 +152,19 @@ mod tests {
     fn lease(body: &str) -> Result<(String, u64), VaultError> {
         read_lease(body.as_bytes(), "password")
             .map(|lease| (lease.value.as_str().to_owned(), lease.duration.as_secs()))
+    }
+
+    #[test]
+    fn numeric_fields_are_object_members_not_array_offsets() {
+        let object = br#"{"lease_id":"x","lease_duration":60,"data":{"0":"example"}}"#;
+        let array = br#"{"lease_id":"x","lease_duration":60,"data":["example"]}"#;
+        assert!(read_lease(object, "0").is_ok());
+        assert!(matches!(
+            read_lease(array, "0"),
+            Err(VaultError::NonCompliantCredential(
+                CredentialError::InvalidSecretValue
+            ))
+        ));
     }
 
     #[test]

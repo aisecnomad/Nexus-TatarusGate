@@ -203,8 +203,9 @@ for `Unavailable` and `Timeout` only (`DEP-122`); the other errors drop it.
 
 Vault answers `403` both for a token it revoked or forgot and for a path the
 policy does not allow. One new login tells them apart; after that a `403` is
-read as the policy's answer for ten seconds. A login that failed is not
-tried again by a read for one second.
+read as the policy's answer for ten seconds. A login failure other than a
+timeout prevents another login from a read for one second. A timeout uses
+the caller's deadline and does not start that backoff.
 
 ## Run the tests against your Vault
 
