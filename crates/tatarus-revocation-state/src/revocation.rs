@@ -4,11 +4,14 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use tatarus_core::Sha256Digest;
 use tatarus_crypto::{PublicKey, SigningKey};
+use tatarus_trust::{ObservedVersions, VersionGuard};
 
 use crate::local_file;
 pub use crate::signed::{Head, Record, monotonic_ns};
@@ -18,6 +21,9 @@ use crate::signed::{
 };
 pub use tatarus_revocation::{Freshness, Operation, RevocationView};
 
+// One authority stream per service state directory. A change of cluster must not
+// select an unused checkpoint and silently make an older authority look fresh.
+const STREAM: &str = "revocation-stream-v1";
 const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
 const ACK_DOMAIN: &str = "nexus-tatarusgate/revocation-ack/v1";
@@ -1034,6 +1040,8 @@ pub struct Replica {
     last_signed_time: u64,
     accepted: Option<AcceptedHeartbeat>,
     pending_checkpoint: Option<Head>,
+    retention: Option<Arc<VersionGuard>>,
+    retain_failed: bool,
 }
 
 impl Replica {
@@ -1067,7 +1075,61 @@ impl Replica {
             last_signed_time: 0,
             accepted: None,
             pending_checkpoint: checkpoint,
+            retention: None,
+            retain_failed: false,
         })
+    }
+
+    /// Check the stream against the node's version file without locking or advancing it.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid cluster, changed stream or invalid retained head.
+    pub fn check_stream(cluster: &str, observed: &ObservedVersions) -> Result<()> {
+        validate_id(cluster)?;
+        observed.would_accept(
+            STREAM,
+            "cluster",
+            1,
+            &tatarus_crypto::sha256(cluster.as_bytes()),
+        )?;
+        Self::checkpoint(observed.highest(STREAM, "head")?)?;
+        Ok(())
+    }
+
+    fn checkpoint(value: Option<(u64, Sha256Digest)>) -> Result<Option<Head>> {
+        let head = value.map(|(sequence, digest)| Head {
+            sequence,
+            hash: Some(digest.to_hex()),
+        });
+        ensure!(
+            head.as_ref().is_none_or(|h| h.is_checkpoint(MAX_ENTRIES)),
+            "invalid retained head"
+        );
+        Ok(head)
+    }
+
+    /// Replay from zero and withhold freshness until the signed chain reaches the
+    /// last head stored with this service's other rollback guards. The disk stores
+    /// only digests and sequence numbers. It never supplies selectors or authority.
+    ///
+    /// # Errors
+    /// Returns an error on invalid keys, changed cluster, corrupt or unavailable state.
+    pub fn retained(
+        cluster: &str,
+        entry_key: PublicKey,
+        freshness_key: PublicKey,
+        versions: Arc<VersionGuard>,
+    ) -> Result<Self> {
+        let checkpoint = Self::checkpoint(versions.highest(STREAM, "head")?)?;
+        let mut replica = Self::with_checkpoint(cluster, entry_key, freshness_key, checkpoint)?;
+        versions.accept(
+            STREAM,
+            "cluster",
+            1,
+            &tatarus_crypto::sha256(cluster.as_bytes()),
+        )?;
+        replica.retention = Some(versions);
+        Ok(replica)
     }
 
     /// Read the last cursor verified by this replica.
@@ -1097,6 +1159,7 @@ impl Replica {
     /// Authenticate and apply the next contiguous kill record.
     pub fn apply_entry(&mut self, record: &Record<Kill>) -> Result<()> {
         self.accepted = None;
+        ensure!(!self.retain_failed, "revocation checkpoint write failed");
         ensure!(
             self.history.len() < MAX_ENTRIES,
             "replica record limit reached"
@@ -1114,6 +1177,18 @@ impl Replica {
                 "entry differs from the retained revocation checkpoint"
             );
             self.pending_checkpoint = None;
+        }
+        // Do not advance the visible head until durable. No disk writes while
+        // replaying the prefix. The guard checks the digest on the matching head.
+        if let Some(guard) = &self.retention
+            && self.pending_checkpoint.is_none()
+        {
+            let digest = Sha256Digest::from_hex(&record.hash)?;
+            // A failed rename or sync has an indeterminate result. Reconnecting
+            // to the stream must never restore freshness on the previous head.
+            self.retain_failed = true;
+            guard.accept(STREAM, "head", next.sequence, &digest)?;
+            self.retain_failed = false;
         }
         self.head = next;
         self.history.push(record.hash.clone());
@@ -1151,6 +1226,7 @@ impl Replica {
     ) -> Result<()> {
         // Nothing is changed until the signature is verified: a heartbeat anyone can forge or
         // replay must not be able to discard the proof this replica already holds.
+        ensure!(!self.retain_failed, "revocation checkpoint write failed");
         ensure!(
             self.pending_checkpoint.is_none(),
             "replay has not reached the retained revocation checkpoint"

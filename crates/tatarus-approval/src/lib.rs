@@ -87,6 +87,7 @@ pub use throughput::{
     MAX_PENDING_TICKETS, MAX_TRACKED_KEYS, PressureKind, ResolutionKind, SWEEP_INTERVAL,
     TREE_STATE_TTL, ThroughputGovernor, ThroughputLimits, ThroughputRefusal,
 };
+pub use ticket::verifier;
 pub use ticket::{
     CHALLENGE_TTL, ChallengeId, DEFAULT_DISTINCT_PERSON_ACROSS_RULES, DEFAULT_MIN_READ_DURATION,
     DEFAULT_POLL_AFTER_MS, ExclusionContext, HoldingRule, MAX_ASYNC_TTL, MAX_WRONG_CODE_ATTEMPTS,
