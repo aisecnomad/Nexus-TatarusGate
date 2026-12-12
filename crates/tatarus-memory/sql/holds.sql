@@ -50,6 +50,8 @@ DECLARE
     decision text;
     checked_at timestamptz;
     prior_person text;
+    prior_until timestamptz;
+    locked_at timestamptz;
 BEGIN
     IF p_tenant IS NULL OR p_tenant COLLATE "C" !~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
         OR p_subject IS NULL OR p_subject COLLATE "C" !~ '^usr_[0-9a-f]{16}$'
@@ -95,7 +97,9 @@ BEGIN
 
         -- Only an unexpired vote by a still-authorized person can count.
         -- The subject lock serializes concurrent votes with erasure.
-        SELECT v.person INTO prior_person FROM tatarus_memory.hold_receipt AS v
+        SELECT v.person, LEAST(r.valid_until, v.recorded_at + interval '5 minutes')
+            INTO prior_person, prior_until
+            FROM tatarus_memory.hold_receipt AS v
             JOIN tatarus_memory.hold_reviewer AS r
                 ON r.tenant = v.tenant AND r.grant_id = v.grant_id AND r.person = v.person
             JOIN pg_roles AS a ON a.oid = r.login
@@ -105,6 +109,14 @@ BEGIN
                 AND r.valid_from <= v.recorded_at AND checked_at < r.valid_until
                 AND v.recorded_at <= checked_at AND v.recorded_at > checked_at - interval '5 minutes'
             ORDER BY (v.person <> actor.person) DESC, v.sequence DESC LIMIT 1 FOR SHARE OF r;
+        -- A directory transaction may have held the prior enrolment lock.
+        -- Neither person nor the vote may expire while we wait for it.
+        locked_at := clock_timestamp();
+        IF locked_at < checked_at OR locked_at >= actor.valid_until THEN
+            RAISE EXCEPTION 'hold reviewer unavailable' USING ERRCODE = '42501';
+        END IF;
+        checked_at := locked_at;
+        IF checked_at >= prior_until THEN prior_person := NULL; END IF;
         IF prior_person = actor.person THEN RETURN 'pending'; END IF;
         IF prior_person IS NULL THEN
             decision := 'pending';

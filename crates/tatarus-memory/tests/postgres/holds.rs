@@ -114,6 +114,54 @@ pub(super) fn migrate_and_check(db: &Database) {
     assert_eq!(decide(db, &other, 12, "reviewer_b", false), "pending");
     assert_eq!(decide(db, &other, 12, "reviewer_a", false), "lifted");
     assert_eq!(events(db, 12), "placed,pending,pending,lifted");
+    expire_while_waiting(db, &other);
+}
+
+// Hold the first reviewer's enrolment until the second session is actually
+// waiting for its share lock. Expire it before the waiter can proceed.
+fn expire_while_waiting(db: &Database, owner: &UserHandle) {
+    place(db, owner, 14);
+    request_lift(db, owner, 14);
+    std::thread::scope(|s| {
+        let holder = s.spawn(|| db.sql(DATABASE, "
+        BEGIN;
+        SELECT FROM tatarus_memory.hold_reviewer WHERE login='reviewer_a'::regrole FOR UPDATE;
+        SELECT pg_advisory_xact_lock(366, 14);
+        DO $$
+        DECLARE
+            deadline timestamptz := clock_timestamp() + interval '5 seconds';
+        BEGIN
+            WHILE NOT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) LOOP
+                IF clock_timestamp() >= deadline THEN RAISE EXCEPTION 'missing waiting reviewer'; END IF;
+                PERFORM pg_sleep(0.01);
+            END LOOP;
+            UPDATE tatarus_memory.hold_reviewer SET valid_until=clock_timestamp()
+                WHERE login='reviewer_a'::regrole;
+        END $$;
+        COMMIT;"));
+        let start = std::time::Instant::now();
+        while db
+            .sql(DATABASE, "SELECT pg_try_advisory_xact_lock(366,14)")
+            .trim()
+            == "t"
+        {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let vote = decide(db, owner, 14, "reviewer_b", false);
+        holder.join().unwrap();
+        assert_eq!(vote, "pending");
+    });
+    assert_eq!(events(db, 14), "placed,pending,pending");
+    db.sql(
+        DATABASE,
+        "
+        DELETE FROM tatarus_memory.hold_reviewer WHERE login='reviewer_a'::regrole;
+        INSERT INTO tatarus_memory.hold_reviewer (tenant,login,person,valid_until)
+        VALUES ('finance','reviewer_a'::regrole,'person:a',clock_timestamp()+interval '1 hour')",
+    );
+    assert_eq!(decide(db, owner, 14, "reviewer_a", false), "lifted");
 }
 
 fn decide(db: &Database, owner: &UserHandle, id: u8, login: &str, active: bool) -> String {

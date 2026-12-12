@@ -83,7 +83,9 @@ bound parameters. Confirm the transaction before reporting success.
 - One tenant reviewer places a case with `true`. The result is `placed`.
 - A call with `false` returns `pending` until a second distinct, currently
   enrolled person confirms the same case within five minutes. An expired
-  or revoked vote cannot count. A valid second vote returns `lifted`.
+  or revoked vote cannot count. The procedure rechecks both enrolments
+  and the five-minute window after waiting on the reviewer lock. A valid
+  second vote returns `lifted`.
 - After a lost response, repeat the same case, action and identity. A
   retry cannot count as another person. A closed case cannot be reopened.
   A subject with overlapping cases stays protected until all are closed.
