@@ -3051,8 +3051,17 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
+ "serde_json",
  "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-inspection",
+ "tatarus-net",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
 ]
 
 [[package]]
