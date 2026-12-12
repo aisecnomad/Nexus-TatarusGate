@@ -66,7 +66,7 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 /// The largest key file: a PKCS#8 Ed25519 key is under 100 bytes, a raw public key is 32.
 const MAX_KEY_FILE_BYTES: u64 = 4096;
-/// Where the highest accepted catalog version is kept, under `state_dir`.
+/// The catalog and revocation stream checkpoints under `state_dir`.
 const VERSION_STATE: &str = "token-service-versions.json";
 const CATALOG_KIND: &str = "entry-catalog";
 const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
@@ -368,7 +368,7 @@ pub struct Verified {
     catalog: SignedEntryCatalog,
     keys: SoftwareKeyStore,
     node: NodeSigner,
-    versions: VersionGuard,
+    replica: Replica,
 }
 
 impl std::fmt::Debug for Verified {
@@ -396,9 +396,6 @@ impl Verified {
 
 /// The running pieces of the process.
 pub struct Running {
-    /// Held until the process ends: it keeps the version file locked, so no second process
-    /// can accept a lower catalog version behind this one's back.
-    _versions: VersionGuard,
     listener: TcpListener,
     tls: ServerTls,
     limits: ServerLimits,
@@ -529,6 +526,23 @@ impl Config {
         Ok((roots, catalog))
     }
 
+    fn check_versions(&self, roots: &TrustRoots, catalog: &SignedEntryCatalog) -> Result<()> {
+        let observed = VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
+            .context("read the durable version state")?;
+        Replica::check_stream(&self.revocation.cluster, &observed)?;
+        observed
+            .would_accept(
+                CATALOG_KIND,
+                roots.trust_domain().as_str(),
+                catalog.version(),
+                catalog.digest(),
+            )
+            .context(
+                "the entry catalog is older than one this node accepted, or conflicts with it",
+            )?;
+        Ok(())
+    }
+
     /// Everything `serve` checks before it opens a socket, with nothing recorded and nothing
     /// locked: what `check-config` runs.
     ///
@@ -543,17 +557,12 @@ impl Config {
     pub fn check(&self) -> Result<Checked> {
         let now = SystemClock.now();
         let (roots, catalog) = self.signed_inputs(now)?;
-        VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
-            .context("read the durable version state")?
-            .would_accept(
-                CATALOG_KIND,
-                roots.trust_domain().as_str(),
-                catalog.version(),
-                catalog.digest(),
-            )
-            .context(
-                "the entry catalog is older than one this node accepted, or conflicts with it",
-            )?;
+        self.check_versions(&roots, &catalog)?;
+        Replica::new(
+            &self.revocation.cluster,
+            read_public_key(&self.revocation.entry_key)?,
+            read_public_key(&self.revocation.freshness_key)?,
+        )?;
         SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
         let node = self.node_signer(&roots, now)?;
         Ok(Checked {
@@ -575,6 +584,19 @@ impl Config {
         let (roots, catalog) = self.signed_inputs(now)?;
         let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
             .context("open the durable version state")?;
+        // Check both records under the guard's lock before either can advance.
+        // An older deployment may have a catalog but no stream binding yet.
+        self.check_versions(&roots, &catalog)?;
+        let keys = SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
+        let node = self.node_signer(&roots, now)?;
+        let versions = Arc::new(versions);
+        let replica = Replica::retained(
+            &self.revocation.cluster,
+            read_public_key(&self.revocation.entry_key)?,
+            read_public_key(&self.revocation.freshness_key)?,
+            Arc::clone(&versions),
+        )
+        .context("start the revocation replica")?;
         versions
             .accept(
                 CATALOG_KIND,
@@ -585,14 +607,12 @@ impl Config {
             .context(
                 "the entry catalog is older than one this node accepted, or conflicts with it",
             )?;
-        let keys = SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
-        let node = self.node_signer(&roots, now)?;
         Ok(Verified {
             roots: Arc::new(roots),
             catalog,
             keys,
             node,
-            versions,
+            replica,
         })
     }
 
@@ -648,13 +668,8 @@ impl Config {
         let wal = self.receipt_wal.client(transport.clone())?;
         let log = Arc::new(WalMintLog::new(node, wal, clock.clone()));
 
-        let replica = Replica::new(
-            &self.revocation.cluster,
-            read_public_key(&self.revocation.entry_key)?,
-            read_public_key(&self.revocation.freshness_key)?,
-        )
-        .context("start the revocation replica")?;
-        let view = Arc::new(ReplicaView::new(replica));
+        // The replica keeps the version lock through the lifetime of the endpoint.
+        let view = Arc::new(ReplicaView::new(verified.replica));
         let follower = RevocationFollower::new(
             DistributionClient::new(
                 client,
@@ -718,7 +733,6 @@ impl Config {
             Some(feed) => Some(feed.pump(&verified.roots, transport, endpoint.clone(), clock)?),
         };
         Ok(Running {
-            _versions: verified.versions,
             listener,
             tls,
             limits: transport_limits(timeout),
