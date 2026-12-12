@@ -124,9 +124,12 @@ func credentials() (*identity, error) {
 }
 
 func (id *identity) token(scope, thumbprint string) (string, error) {
-	now := time.Now().Unix()
+	return id.issue(actor, audience, scope, thumbprint, time.Now().Unix())
+}
+
+func (id *identity) issue(subject, resource, scope, thumbprint string, now int64) (string, error) {
 	header := encoded([]byte(`{"typ":"at+jwt","alg":"ES256","kid":"rig"}`))
-	claims, err := json.Marshal(map[string]any{"iss": issuer, "aud": audience, "sub": actor, "scope": scope, "iat": now, "exp": now + 60, "cnf": map[string]string{"x5t#S256": thumbprint}})
+	claims, err := json.Marshal(map[string]any{"iss": issuer, "aud": resource, "sub": subject, "scope": scope, "iat": now, "exp": now + 60, "cnf": map[string]string{"x5t#S256": thumbprint}})
 	if err != nil {
 		return "", err
 	}
