@@ -12,6 +12,8 @@ use super::Writer;
 use crate::wire::{EXCHANGE_PATH, OperationBody, TokenResponse};
 #[path = "../../tests/common/mod.rs"]
 mod common;
+#[path = "../../tests/common/provider.rs"]
+mod provider;
 
 use common::{DOMAIN, Harness, T0, World, spiffe};
 struct Phase1World {
@@ -234,4 +236,53 @@ pub(super) async fn exchange_again(
             assert_eq!(records.len(), before);
         }
     }
+}
+
+// Reissue a signed credential with the same provider JTI after promotion.
+// A fresh endpoint must refuse it before recording a root, yet still accept
+// the same signed route with a new credential ID.
+pub(super) async fn federated_root(
+    writer: Writer,
+    key: &tatarus_crypto::SigningKey,
+    after_promotion: bool,
+) {
+    use crate::wire::{FEDERATED_ROOT_PATH, ProviderBody};
+    use http::StatusCode;
+    let now = SystemClock.now();
+    let mut catalog = common::catalog_doc();
+    let provider = ProviderBody::Keycloak;
+    catalog
+        .federation
+        .push(provider::binding(provider, provider::REALM, key));
+    let h = Harness::start_at(
+        Duration::from_secs(3),
+        Default::default(),
+        catalog,
+        false,
+        None,
+        now,
+        |endpoint| endpoint.with_writer(writer),
+    )
+    .await;
+    let edge = h.workload(&spiffe("tatarus-system", "gateway-edge"), common::pod(90));
+    let mut claims = provider::claims(provider::REALM, now);
+    if after_promotion {
+        let duplicate = provider::request(provider, key, &claims, "at+jwt");
+        let (status, body) = h.post(&edge, FEDERATED_ROOT_PATH, &duplicate).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        common::assert_fixed_refusal(&body);
+        assert_eq!(
+            common::refusal(&body).reason,
+            tatarus_core::Reason::Unauthenticated
+        );
+        assert!(h.records().is_empty());
+        *claims.get_mut("jti").unwrap() = serde_json::json!("new-after-promotion");
+    }
+    let request = provider::request(provider, key, &claims, "at+jwt");
+    let (status, body) = h.post(&edge, FEDERATED_ROOT_PATH, &request).await;
+    assert_eq!(status, StatusCode::OK);
+    let token: TokenResponse = serde_json::from_slice(&body).unwrap();
+    let records = h.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records.last().unwrap().jti, token.jti);
 }

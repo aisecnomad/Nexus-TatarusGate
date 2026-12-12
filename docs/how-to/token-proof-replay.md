@@ -3,7 +3,9 @@
 For the [Token Service](run-the-token-service.md) use one durable nonce
 authority for every process that can admit the same agent proof. The
 PostgreSQL mode addresses [TD7](../kernel/known-limits.md#tatarus-tokend).
-It does not replicate tree state, budgets, or approval tickets.
+Tree state, per-tree call budgets and approval tickets remain outside the
+replay store. Signed [cumulative tool limits](run-the-token-service.md#cumulative-limits)
+share this writer through a separate migration.
 
 ## Roll out
 
@@ -71,8 +73,9 @@ protection. Retain the additive SQL function and the database history.
 ## Reproduce
 
 Run as an unprivileged user with PostgreSQL 17+ server and client binaries
-on PATH. The last test creates a disposable primary and one physical standby
-on loopback. It exercises the writer under the local replication setup.
+on PATH. The last test exercises [writer recovery](run-the-token-service.md#recover-a-limited-writer)
+with a disposable primary, a promoted physical standby and a replacement
+on loopback.
 Qualification still requires the deployment's fenced, multi-zone store.
 
 ```sh
