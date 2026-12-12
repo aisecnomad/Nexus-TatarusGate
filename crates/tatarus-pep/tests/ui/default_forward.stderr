@@ -1,0 +1,5 @@
+error[E0277]: the trait bound `tatarus_pep::Forward<()>: Default` is not satisfied
+ --> tests/ui/default_forward.rs:4:5
+  |
+4 |     Default::default()
+  |     ^^^^^^^^^^^^^^^^^^ the trait `Default` is not implemented for `tatarus_pep::Forward<()>`

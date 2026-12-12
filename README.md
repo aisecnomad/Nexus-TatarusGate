@@ -18,7 +18,7 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 [![Dependency Review][dep-review-badge]][dep-review-url]
 
 [![License: MIT][license-badge]][license-url]
-[![Tests: 2,990+][tests-badge]](#current-implementation-status)
+[![Release evidence][tests-badge]](docs/traceability/acceptance.md)
 
 <br/>
 
@@ -58,7 +58,7 @@ Principles: deterministic policy evaluation, cryptographic delegation, hardware-
 
 ## Current Implementation Status
 
-> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **40 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, a TypeScript conformance suite under `conformance/`, five `cargo-fuzz` parse targets under `fuzz/`, and **2,990+ automated checks** (`2,549` passed, `7` ignored across `170` Rust workspace test/doctest suites, `114` Go `-race` test runs, `25` TypeScript conformance tests, `123` Python reference tests, `158` CI Python tests, and `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
+> **Release 1a is in engineering.** The [acceptance dashboard](docs/traceability/acceptance.md) separates deployed claims, roadmap exit gates and named tests. Check the [component map](docs/traceability/coverage.md) for implementation scope and [test evidence](docs/traceability/evidence.md) for the requirements exercised on this revision.
 
 | Phase | Scope | Code / Library Status | Operational Exit Gate | Details |
 |-------|-------|-----------------------|-----------------------|---------|
@@ -97,7 +97,7 @@ Target capabilities from the [Architecture Specification](docs/spec/architecture
 | 8 | **Kill Switch** | <1 s p99 in-cluster, 5 s cross-cluster. Push path over authenticated streams plus mint-time check. Revoke a tree, a workload, a user, a tool, or an entire tenant. | **Library + local/kind drill** — journal, mTLS stream/pull, freshness ladder, global tier, V22/V23 isolation (`tatarus-revocation*`, `tatarusctl`); live 30-day & multi-region drills open |
 | 9 | **Identity & Delegation** | SPIFFE/SPIRE workload identity. RFC 8693 token exchange at every hop. 60 s max token lifetime, single audience, key-bound. Hop budgets enforce delegation depth. | **Library (Phase 1)** — `tatarus-net`, `tatarus-edge-auth`, `tatarus-token`, `tatarus-token-service`, `tatarus-exchange-proof`, `tatarus-federation`; networked service binary open |
 | 10 | **Protocol Mediation** | MCP (revisions 2025-06-18 through 2026-07-28), A2A v1.0, and model provider APIs. Tool definitions pinned, server instructions pinned, hosted tools stripped. | **Library (MCP + Envoy + egress)** — `tatarus-mcp`, `tatarus-envoy`, `tatarus-egress`; full A2A & hosted-tool result handling planned |
-| 11 | **Policy Engine** | Cedar policy with formal verification via SMT solver. Platform floor (forbid-only, two signers) + team policy. OPA/Rego as external advisor (restrict-only). Errors always deny. | **Library (Phase 2)** — Cedar floor/team eval, publish-time proofs, OPA advisor port, `tatarusctl policy` (`tatarus-policy`, `tatarus-engine`, `tatarus-pap`); `<= 600 µs` reference-rig measurement open |
+| 11 | **Policy Engine** | Cedar policy with publication probes and structural subsumption checks. Platform floor (forbid-only, two signers) + team policy. OPA/Rego as external advisor (restrict-only). Errors always deny. | **Library (Phase 2)** — Cedar floor/team eval, publish-time proofs, OPA advisor port, `tatarusctl policy` (`tatarus-policy`, `tatarus-engine`, `tatarus-pap`); `<= 600 µs` reference-rig measurement open |
 | 12 | **Observability** | Signed, hash-chained receipts per decision. Receipt WAL for high-impact actions. OpenTelemetry traces across LLM/MCP/A2A hops. Behaviour detection. No personal data in telemetry by default. | **Library (partial)** — Receipt WAL, dispatch records, Audit Ledger, OTel baseline (`tatarus-wal`, `tatarus-dispatch-record`, `tatarus-audit-ledger`); behaviour detector planned (Phase 3a) |
 | 13 | **Multi-Tenancy** | Namespace-scoped policies, budgets, caches, taint state, keys, vault entries, and audit partitions. Separate enforcement pools per trust tier. | **Library (Phase 1–2)** — tenant-scoped budgets, state store, revocation caps, egress pools; Kubernetes deployment manifests planned |
 
@@ -280,4 +280,4 @@ TatarusGate's own code is released under the [MIT License](LICENSE). Dependencie
 [dep-review-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/dependency-review.yml
 [license-badge]: https://img.shields.io/badge/License-MIT-blue.svg
 [license-url]: LICENSE
-[tests-badge]: https://img.shields.io/badge/tests-2%2C990%2B-brightgreen
+[tests-badge]: https://img.shields.io/badge/release-evidence-blue

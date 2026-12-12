@@ -161,14 +161,19 @@ func decodeBase64Strict(encoded string) ([]byte, bool) {
 }
 
 // Verify checks env against trustedKeys and returns the decoded payload and the
-// sorted key IDs that verified. Signatures are checked in envelope order until
-// minSigners distinct public keys have verified; the entries after that are not
-// examined, so the returned list is the signers that met the threshold, not
-// every valid signature in the envelope. A public key counts once across all of
-// its trusted aliases, and minSigners must be at least 1: a verifier that
-// accepts zero signers accepts unsigned payloads. Callers expecting a specific
-// payload type should use VerifyWithPayloadType.
-func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners int) ([]byte, []string, error) {
+// sorted key IDs that verified. expectedPayloadType is required: a caller that
+// does not bind the type can be handed another validly signed type from the
+// same signers. Signatures are checked in envelope order until minSigners
+// distinct public keys have verified; the entries after that are not examined,
+// so the returned list is the signers that met the threshold, not every valid
+// signature in the envelope. A public key counts once across all of its trusted
+// aliases, and minSigners must be at least 1.
+func Verify(env *Envelope, expectedPayloadType string, trustedKeys map[string]ed25519.PublicKey, minSigners int) ([]byte, []string, error) {
+	return VerifyWithPayloadType(env, expectedPayloadType, trustedKeys, minSigners)
+}
+
+// verify checks signatures without binding payloadType. Verify is the entry point.
+func verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners int) ([]byte, []string, error) {
 	if minSigners < 1 {
 		return nil, nil, fmt.Errorf("%w: minSigners must be at least 1", ErrInvalid)
 	}
@@ -233,5 +238,5 @@ func VerifyWithPayloadType(env *Envelope, expectedPayloadType string, trustedKey
 	if env == nil || env.PayloadType != expectedPayloadType {
 		return nil, nil, fmt.Errorf("%w: payloadType mismatch", ErrInvalid)
 	}
-	return Verify(env, trustedKeys, minSigners)
+	return verify(env, trustedKeys, minSigners)
 }

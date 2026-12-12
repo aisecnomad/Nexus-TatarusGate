@@ -555,6 +555,7 @@ CONTRACTS_GATES = [
         '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
         '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
         '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+        '          "$peer/bin/python" -I -m unittest discover -s tools/agentbom -v',
     ],
 ]
 
@@ -661,6 +662,11 @@ REFERENCE = (
             "          python -m pip install --only-binary=:all: --require-hashes -r requirements.txt",
         ],
         ["      - run: python -m unittest discover -s tests -v"],
+        [
+            "      - name: Verify cooperative SDK skill activation",
+            "        working-directory: sdk/python",
+            "        run: python -m unittest discover -s tests -v",
+        ],
         [
             "      - name: OAuth discovery on the pinned agentgateway release",
             "        run: |",
@@ -798,7 +804,7 @@ CONTROLLER = (
 # when inventory reports its lane, and the three repository-wide jobs always run.
 LANE_OF_JOB = {
     "reference": "reference", "rust": "cargo", "deny": "cargo", "msrv": "cargo", "controller": "controller",
-    "contracts": "contracts", "conformance": "conformance", "traceability": "traceability",
+    "contracts": "contracts", "conformance": "conformance", "traceability": "traceability", "sidecar": "sidecar",
 }
 
 
@@ -820,9 +826,21 @@ class TheGatesRunWhole(unittest.TestCase):
             for name in job_names(self.code)
         }
         expected = {name: [f"if: needs.inventory.outputs.has_{lane} == 'true'"] for name, lane in LANE_OF_JOB.items()}
-        expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
+        expected.update({"inventory": [], "workflows": [], "secrets": [], "middleware": [], "verified-ci": ["if: always()"]})
         expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         self.assertEqual(conditions, expected)
+
+    def test_sidecar_lane_calls_the_api_and_packet_rehearsal(self):
+        header, steps = job_parts(self.code, "sidecar")
+        self.assertEqual(header, [
+            "    name: Sidecar namespace admission and packet isolation",
+            "    needs: inventory",
+            "    if: needs.inventory.outputs.has_sidecar == 'true'",
+            "    runs-on: ubuntu-24.04",
+            "    timeout-minutes: 15",
+        ])
+        for script in ("check_admission.py", "check_traffic.py", "check_identity.py"):
+            self.assertIn(f'          python3 -I deploy/sidecar/{script} "$config" "kind-$name"', steps[-1])
 
     def test_the_workflow_environment_is_exactly_this(self):
         top = self.code[: self.code.index("jobs:")]
@@ -900,6 +918,7 @@ class TheGatesRunWhole(unittest.TestCase):
             '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
             '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
             '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+            '          "$peer/bin/python" -I -m unittest discover -s tools/agentbom -v',
         ]
         self.assertIn((checkout, replay), list(zip(steps, steps[1:])))
 

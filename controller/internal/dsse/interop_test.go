@@ -60,7 +60,7 @@ func TestVerifiesNexusSymbioteEnvelopes(t *testing.T) {
 		if tampered.Payload == env.Payload {
 			tampered.Payload = tampered.Payload[:10] + "B" + tampered.Payload[11:]
 		}
-		if _, _, err := Verify(&tampered, keys, 1); err == nil {
+		if _, _, err := Verify(&tampered, tampered.PayloadType, keys, 1); err == nil {
 			t.Fatalf("%s: tampered payload accepted", name)
 		}
 	}

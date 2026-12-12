@@ -51,6 +51,7 @@
 
 pub mod advisor;
 pub mod bundle;
+pub mod floor;
 pub mod proofs;
 pub mod rollout;
 pub mod schema_gen;
@@ -69,6 +70,7 @@ pub use bundle::{
     rollback_platform_bundle, rollback_platform_bundle_with_inventory, sign_platform_bundle,
     sign_team_bundle, team_version_scope, verify_policy_bundle_envelope,
 };
+pub use floor::RELEASE_1A_FLOOR;
 pub use proofs::{
     ConfinementAxis, ConfinementCounterexample, FloorCounterexample, OutcomeSummary,
     PapLintFinding, PapLintKind, ProofError, ProofReport, TeamInventory, lint_bundle,
@@ -76,9 +78,10 @@ pub use proofs::{
 };
 pub use rollout::{
     CanaryOutcome, CanaryThresholds, DecisionDiff, EngineBundleFreshness, EngineNodeStatus,
-    FreshnessTimestampBundle, PublishedBundleRecord, ROLLOUT_ALERT_HALF_WINDOW_MS,
-    ROLLOUT_WINDOW_MS, RecordedRequest, RolloutError, RolloutPipeline, RolloutStage, ShadowReport,
-    TrafficWindow, check_engine_bundle_freshness, check_fleet_rollout_lag, shadow_evaluate,
+    FreshnessTimestampBundle, MAX_FRESHNESS_STATEMENT_AGE_MS, PublishedBundleRecord,
+    ROLLOUT_ALERT_HALF_WINDOW_MS, ROLLOUT_WINDOW_MS, RecordedRequest, RolloutError,
+    RolloutPipeline, RolloutStage, ShadowReport, TrafficWindow, check_engine_bundle_freshness,
+    check_fleet_rollout_lag, shadow_evaluate,
 };
 pub use schema_gen::{
     CedarAttrType, DeclaredToolArgument, SchemaGenError, generate_policy_schema,

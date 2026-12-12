@@ -141,7 +141,10 @@ unless { context.approved_rules.contains("demo::financial-needs-approval") };
 # verify signed bundles with `tatarusctl policy verify`)
 cedar validate --schema tatarusgate-schema.cedarschema --policies team-policy.cedar
 
-# Implemented today: verify a signed DSSE policy bundle against pinned trust roots
+# Verify a signed DSSE policy bundle against pinned trust roots.
+# Verification reads an existing guard by default. To initialize the guard or
+# advance it after verification, replace --read-only-version-state with
+# --advance-version-state.
 tatarusctl policy verify \
   --trust-roots trust-roots.json \
   --trust-roots-digest "sha256:<64-hex-digest>" \

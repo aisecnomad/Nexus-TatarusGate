@@ -2,6 +2,7 @@
 """Compare paired measurements of the Phase 0 in-process reference path."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -23,11 +24,13 @@ def object_members(pairs):
     return result
 
 
-def load_report(path):
+def load_report(path, expected_sha256=None):
     with path.open("rb") as report:
         data = report.read(MAX_REPORT_BYTES + 1)
     if len(data) > MAX_REPORT_BYTES:
         raise ValueError("measurement report exceeds 32 MiB")
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("measurement report differs from the reviewed digest")
     return json.loads(data, object_pairs_hook=object_members)
 
 
