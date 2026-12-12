@@ -209,6 +209,8 @@ async fn inspected_media_uses_the_real_conversion_executable() {
     // The WAV is speech only. The silent MP4 carries the instruction only
     // in its frames. A successful conversion alone cannot satisfy this case.
     for (format, file) in [
+        (MediaFormat::Png, "injected.png"),
+        (MediaFormat::Jpeg, "injected.jpg"),
         (MediaFormat::Wav, "injected.wav"),
         (MediaFormat::Mp4, "injected.mp4"),
     ] {
