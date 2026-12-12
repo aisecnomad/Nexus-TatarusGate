@@ -99,6 +99,81 @@ async fn denied(h: &Harness, who: &Workload, req: &FederatedRootBody, expected: 
     assert_eq!(h.records(), before);
 }
 
+async fn with_replay(
+    key: &SigningKey,
+    store: std::sync::Arc<tatarus_tokend::MemoryReplayStore>,
+) -> (Harness, Workload) {
+    let mut catalog = catalog_doc();
+    catalog
+        .federation
+        .push(binding(ProviderBody::Keycloak, REALM, key));
+    let h = Harness::start_configured(
+        Duration::from_secs(5),
+        AdmissionLimits::default(),
+        catalog,
+        false,
+        Some(store),
+    )
+    .await;
+    let edge = h.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
+    (h, edge)
+}
+
+#[tokio::test]
+async fn one_provider_jti_can_open_only_one_tree_across_independent_endpoints() {
+    use std::sync::Arc;
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let store = Arc::new(tatarus_tokend::MemoryReplayStore::new(Arc::new(
+        tatarus_core::ManualClock::new(T0),
+    )));
+    let (a, first) = with_replay(&key, store.clone()).await;
+    let (b, other) = with_replay(&key, store.clone()).await;
+    let mut jwt = claims(REALM);
+    let req = request(ProviderBody::Keycloak, &key, &jwt, "at+jwt");
+    let (left, right) = tokio::join!(
+        a.post(&first, FEDERATED_ROOT_PATH, &req),
+        b.post(&other, FEDERATED_ROOT_PATH, &req)
+    );
+    let (winner, loser, refused) = match (left.0, right.0) {
+        (StatusCode::OK, StatusCode::UNAUTHORIZED) => (&a, &b, right.1),
+        (StatusCode::UNAUTHORIZED, StatusCode::OK) => (&b, &a, left.1),
+        pair => panic!("unexpected statuses {pair:?}"),
+    };
+    assert_eq!(winner.records().len(), 1);
+    assert!(loser.records().is_empty());
+    assert_eq!(refusal(&refused).reason, Reason::Unauthenticated);
+    drop((a, b));
+    let (c, client) = with_replay(&key, store).await;
+    // A new signature and changed claims do not change the replay identity.
+    jwt["sid"] = json!("another-session");
+    let again = request(ProviderBody::Keycloak, &key, &jwt, "at+jwt");
+    assert_ne!(req.credential, again.credential);
+    denied(&c, &client, &again, Reason::Unauthenticated).await;
+    jwt["jti"] = json!("fresh");
+    let fresh = request(ProviderBody::Keycloak, &key, &jwt, "at+jwt");
+    assert_eq!(
+        c.post(&client, FEDERATED_ROOT_PATH, &fresh).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(c.records().len(), 1);
+}
+
+#[tokio::test]
+async fn a_full_shared_replay_authority_cannot_fall_back_to_a_new_local_cache() {
+    use std::sync::Arc;
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let store = Arc::new(tatarus_tokend::MemoryReplayStore::with_capacity(
+        Arc::new(tatarus_core::ManualClock::new(T0)),
+        0,
+    ));
+    let (h, edge) = with_replay(&key, store).await;
+    let req = request(ProviderBody::Keycloak, &key, &claims(REALM), "at+jwt");
+    let (status, answer) = h.post(&edge, FEDERATED_ROOT_PATH, &req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal(&answer).reason, Reason::DependencyUnavailable);
+    assert!(h.records().is_empty());
+}
+
 #[tokio::test]
 async fn each_provider_opens_one_expiry_bounded_user_tree_and_replay_mints_nothing() {
     let entra = format!("https://login.microsoftonline.com/{DIRECTORY}/v2.0");

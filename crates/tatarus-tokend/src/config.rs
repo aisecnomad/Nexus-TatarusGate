@@ -698,7 +698,7 @@ impl Config {
             ReplayMode::Postgres(db) => (
                 None,
                 Some(
-                    db.open(identity.clone())
+                    db.open(identity.clone(), service.has_federation_routes())
                         .await
                         .context("connect to PostgreSQL proof writer")?,
                 ),
