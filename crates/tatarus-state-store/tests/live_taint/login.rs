@@ -8,7 +8,13 @@ use super::World;
 const TREE: &str = "del-00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "del-00000000-0000-4000-8000-000000000002";
 const EXPIRY: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint + 240000";
-const NONCE: &str = "decode(repeat('01', 32), 'hex')";
+/// A fresh SQL expression for a 32-byte nonce. Each call is random, so no
+/// nonce value is written into the test.
+fn fresh_nonce() -> String {
+    let bytes: [u8; 32] = tatarus_crypto::random::random_array().unwrap();
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("decode('{hex}', 'hex')")
+}
 
 fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -74,6 +80,7 @@ fn refused(world: &World, login: &str, call: &str, message: &str) {
 #[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
 fn the_binding_admits_only_the_exact_login() {
     let world = World::new();
+    let nonce = fresh_nonce();
     as_login(&world, "tatarus_writer", &open("shop", TREE));
     let oid: u32 = world
         .query("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'tatarus_writer'")
@@ -103,7 +110,7 @@ fn the_binding_admits_only_the_exact_login() {
         }
         let observe = step("shop", "observe", "NULL", "NULL");
         refused(&world, &login, &observe, "taint request refused");
-        let begin = step("shop", "begin", NONCE, "60000");
+        let begin = step("shop", "begin", &nonce, "60000");
         refused(&world, &login, &begin, "taint request refused");
         refused(&world, &login, &open("shop", OTHER), "tree refused");
     }
@@ -125,26 +132,23 @@ fn the_binding_admits_only_the_exact_login() {
         VALUES ((SELECT oid FROM pg_catalog.pg_roles WHERE rolname = {}), 'shop')",
         literal(twin)
     ));
-    let (first, second) = (
-        "decode(repeat('0a', 32), 'hex')",
-        "decode(repeat('0b', 32), 'hex')",
-    );
+    let (first, second) = (fresh_nonce(), fresh_nonce());
     as_login(
         &world,
         "tatarus_writer",
-        &step("shop", "begin", first, "60000"),
+        &step("shop", "begin", &first, "60000"),
     );
-    as_login(&world, twin, &step("shop", "begin", second, "60000"));
+    as_login(&world, twin, &step("shop", "begin", &second, "60000"));
     assert_eq!(
         world.query(
-            "SELECT string_agg(r.rolname, ',' ORDER BY l.nonce)
+            "SELECT string_agg(r.rolname, ',' ORDER BY r.rolname COLLATE \"C\")
             FROM tatarus_taint.lease l JOIN pg_catalog.pg_roles r ON r.oid = l.issuer
             WHERE l.tenant = 'shop'"
         ),
-        "tatarus_writer,Tatarus_Writer"
+        "Tatarus_Writer,tatarus_writer"
     );
-    let finish_first = step("shop", "finish", first, "NULL");
-    let finish_second = step("shop", "finish", second, "NULL");
+    let finish_first = step("shop", "finish", &first, "NULL");
+    let finish_second = step("shop", "finish", &second, "NULL");
     refused(&world, twin, &finish_first, "read refused");
     refused(&world, "tatarus_writer", &finish_second, "read refused");
     as_login(&world, twin, &finish_second);
@@ -173,7 +177,7 @@ fn the_binding_admits_only_the_exact_login() {
                 SELECT pending FROM {}",
                 ident(login),
                 open(tenant, TREE),
-                step(tenant, "begin", NONCE, "60000")
+                step(tenant, "begin", &nonce, "60000")
             )),
             "t"
         );
@@ -191,7 +195,7 @@ fn the_binding_admits_only_the_exact_login() {
                 "SET SESSION AUTHORIZATION {};
                 SELECT pending FROM {}",
                 ident(login),
-                step(tenant, "finish", NONCE, "NULL")
+                step(tenant, "finish", &nonce, "NULL")
             )),
             "f"
         );
