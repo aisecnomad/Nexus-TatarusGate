@@ -54,8 +54,15 @@ revocation availability independently.
 
 On every release a fault-injection drill is required to fail the key manager
 dependency once and prove the row of the dependency table that describes it
-(`OPS-087`). No such test exists yet (see Dependency Failure Behaviour in
+(`OPS-087`). No release-pipeline test fails the key manager yet (see
+Dependency Failure Behaviour in
 [docs/deployment.md](../deployment.md#dependency-failure-behaviour)). The
+nearest are two in-process tests in `tatarus-tokend`:
+`a_replacement_the_key_manager_refuses_changes_nothing_and_is_tried_again`
+(the key in use is unchanged, minting and health continue, and the
+replacement is tried again) and
+`a_service_that_is_never_given_a_new_key_stops_minting_when_the_first_ends_and_health_warns_first`.
+They cover the signing half of the key manager row, not a failover. The
 yearly key ceremony rehearsal (`OPS-103`) proves that the custodian quorum can
 assemble and that the ceremony script works. It does not rehearse the
 failover, and no drill in this repository does, so record the absent failover
@@ -66,4 +73,4 @@ rehearsal as a gap against `OPS-087`.
 Remote key manager integration, failover and provider telemetry require
 deployment-specific controls (`RMP-017`). The software store supports
 local evaluation. It cannot exercise a regional failover, and no
-fault-injection drill for the key manager exists yet.
+release-pipeline fault-injection drill for the key manager exists yet.

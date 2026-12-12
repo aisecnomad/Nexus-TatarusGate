@@ -54,8 +54,14 @@ for partition mode, recorded by two administrators.
      an in-process library model with no transport, and no enforcement point
      or service in this repository consults a declaration. Choose it only on a
      deployment that has built and qualified an integration that makes its
-     enforcement points honour a declaration. Otherwise the choices are repair
-     or fail over, and the cluster stays restricted.
+     enforcement points honour a declaration and gives the Token Service a
+     partition mode too. `tatarus-tokend` refuses every mint once its last
+     verified heartbeat is 5 seconds old
+     ([TD11](../kernel/known-limits.md#tatarus-tokend)), and the calls that
+     partition mode admits need a token that lasts 60 seconds at most, so an
+     integration that changes only the enforcement points would still stop at
+     the Token Service. Otherwise the choices are repair or fail over, and the
+     cluster stays restricted.
 
      Where such an integration exists, partition mode is for when the cluster
      is healthy, the global tier is unreachable, and the business cost of
@@ -100,10 +106,16 @@ for partition mode, recorded by two administrators.
 
 ## Drill
 
-Twice a year (`OPS-100`). The drill proves the degradation ladder, the
-sustained-partition page and the reconciliation report produced when the
-partition ends. It includes the declaration of partition mode by two
-administrators on the reference deployment.
+Twice a year (`OPS-100`). The specification asks for a drill that proves the
+degradation ladder, the sustained-partition page and the reconciliation report
+produced when the partition ends, and that includes the declaration of
+partition mode by two administrators on the reference deployment. This
+repository has no such drill. Nothing here sends the page, honours a
+declaration or produces the report, so record the missing drill as a gap
+against `OPS-100`. The nearest evidence is the library tests of the
+partition-mode controller in `tatarus-revocation-global`
+(`tests/partition_freshness.rs`), which run in CI and say nothing about a
+reference deployment.
 
 ## Not yet automated
 
@@ -115,8 +127,9 @@ returned (`end_partition_mode`), and a cluster stops honouring it once it
 completes a full sync with the global tier. The review that follows needs the
 incident commander and a security reviewer, who must not be among the
 declarers. The library carries the two-administrator record; this repository
-has no command to collect and publish a declaration, and nothing that makes an
-enforcement point honour one (step 2). Use only a qualified administrative
+has no command to collect and publish a declaration, nothing that makes an
+enforcement point honour one, and no partition mode in the Token Service
+(step 2, [TD11](../kernel/known-limits.md#tatarus-tokend)). Use only a qualified administrative
 integration that verifies both signatures. Without it, keep restrictions in
 force.
 

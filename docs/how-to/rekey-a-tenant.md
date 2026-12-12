@@ -25,14 +25,18 @@ release keep running too.
    cannot narrow its effect.
 
 4. Generate the new key-encryption key in the key manager under the two
-   custodians, then re-wrap every data key of the tenant. The re-wrap reads
-   each wrapped data key, unwraps under the old key, wraps under the new one
-   and writes the new ciphertext in the same row with the old generation as
-   the condition. A row whose generation moved is retried, never overwritten.
+   custodians, then re-wrap every data key of the tenant with the tenant's own
+   procedure. This repository has no re-wrap code, and the specification says
+   only "re-wrapping of data keys", so what follows is a suggested procedure
+   and not a requirement. Read each wrapped data key, unwrap it under the old
+   key, wrap it under the new one and write the new ciphertext in the same row
+   with the old generation as the condition. A row whose generation moved is
+   retried, never overwritten.
 
-5. Confirm every data key decrypts under the replacement key, verify
-   generation and row counts and reconcile every backup and hold that
-   depends on the old key. Preserve access to retained evidence.
+5. Confirm every data key decrypts under the replacement key, verify the
+   generation of each row if the tenant's store keeps one, check the row counts
+   and reconcile every backup and hold that depends on the old key. Preserve
+   access to retained evidence.
 6. Retire the old key under the key custodians' procedure only when all
    dependencies have been cleared. Record its destruction receipt.
 7. Resume releases only for continuing tenants and only after verification.
@@ -49,8 +53,10 @@ release keep running too.
 ## Drill
 
 Twice a year on the reference deployment with a fixture tenant (`OPS-099`).
-The drill leaves a receipt that records who ran it, the start and end times,
-the row counts and whether the 1-hour target was met (`OPS-084`, `OPS-099`).
+The drill leaves a receipt for each run (`OPS-084`) and records the measured
+time against the 1-hour target (`OPS-099`). Put who ran it, the start and end
+times and the row counts in the receipt as well. The register does not require
+them.
 A missed target changes the procedure or the target in this file; it is never
 left standing (`OPS-047`).
 
