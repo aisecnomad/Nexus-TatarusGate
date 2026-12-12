@@ -368,7 +368,8 @@ jobs:
             --entrypoint /usr/local/bin/acceptance "$image" --ignored --test-threads=1 | tee "$RUNNER_TEMP/live-taint.log"
           for case_name in concurrent_read_and_commit_use_one_database_authority \
                            unresolved_or_abandoned_reads_never_clear_the_tree \
-                           hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text; do
+                           hosted_reads_bind_policy_and_commit_zone_three_before_releasing_text \
+                           login::the_binding_admits_only_the_exact_login; do
             grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/live-taint.log"
           done
       - name: Authenticate the native replay client and wait for PostgreSQL replication

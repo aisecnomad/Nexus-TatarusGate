@@ -10,10 +10,28 @@ operator may change the binding table. For example, for a pre-provisioned
 service login and tenant use the following grants.
 
 ```sql
-INSERT INTO tatarus_taint.binding VALUES ('shop_service'::regrole, 'shop');
+INSERT INTO tatarus_taint.binding
+    VALUES ((SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'shop_service'), 'shop');
 GRANT USAGE ON SCHEMA tatarus_taint TO shop_service;
 GRANT EXECUTE ON FUNCTION tatarus_taint.step(text,text,bigint,text,bytea,bigint,boolean,boolean,text[]) TO shop_service;
 ```
+
+Look the login up by its exact name, as above. If no role has that name, the
+insert fails. A `'shop_service'::regrole` cast parses the name as an SQL
+identifier instead: it folds unquoted letters to lower case, treats double
+quotes as identifier quoting, strips surrounding spaces, and reads a name made
+of digits as an OID, so it can bind the wrong role or one that does not exist.
+The functions match the session login by its exact name in the same way, so
+the schema owner, and `PUBLIC` for the client's connection check, need the
+default `SELECT` on `pg_catalog.pg_roles`. The `GRANT` statements take an SQL
+identifier too: double-quote a login whose name has upper-case letters, starts
+with a digit or has other special characters, for example `"Shop_Service"`.
+
+An existing installation keeps the functions it was created with. To adopt
+the exact match there, apply the current `step` and `open_tree` definitions
+with `CREATE OR REPLACE FUNCTION` in one transaction. Then list
+`SELECT principal::oid, principal::text, tenant FROM tatarus_taint.binding`
+and check each row against the intended login before re-enabling the client.
 
 Grant `EXECUTE` on `tatarus_taint.open_tree(text,text,bigint)` **only** to
 the root issuer. Bind that role to the same namespace and allow its
