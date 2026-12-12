@@ -262,10 +262,12 @@ ticket. The desk refuses plain assertions for that ticket.
    a local desk; a Verifier started with `--desk-address` has none to
    reload. The loop assumes the Verifier is PID 1 in its container. Read each
    log for a new `registry reloaded` line. A desk logs
-   `registry not reloaded` and keeps the old Registry unless the file's
-   `version` is higher than the highest that desk has accepted (a different
-   file at an accepted version is refused too), it carries two distinct
-   `registry_reviewer` signatures and it passes `validate`.
+   `registry not reloaded` and keeps the old Registry if the file's `version`
+   is lower than the highest that desk has accepted, or equal to it with a
+   different digest, or if the file lacks two distinct `registry_reviewer`
+   signatures or fails `validate`. The same file at the same version is
+   accepted again and logs `registry reloaded` too, so that line does not show
+   which version the desk holds: check the installed file separately.
 
    Until the desks hold the new file, the new key approves nothing: a desk
    knows credentials from its Registry alone. Until the old identifiers are

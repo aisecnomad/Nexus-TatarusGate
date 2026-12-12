@@ -244,9 +244,11 @@ impl LocalDesk {
         &self.rp
     }
 
-    /// Replaces the Registry. Tickets already held are checked against the
-    /// new one from the next assertion on: an approver who lost standing, or a
-    /// credential that was re-enrolled under another person, no longer counts.
+    /// Replaces the Registry. An assertion on a ticket already held is checked
+    /// against the new one, so a credential that is no longer in it, or an
+    /// approver who lost standing, is refused from then on. Approvals a held
+    /// ticket has already recorded stay on it: whoever redeems the ticket
+    /// withdraws a revoked approver's approval against the Registry it holds.
     pub fn replace_registry(&self, registry: Registry) {
         let mut inner = self.lock();
         inner

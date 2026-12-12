@@ -29,9 +29,10 @@ not the last, because a flood is how an attacker buys a tired approver.
    logical agent with `--kind logical-agent`. A logical-agent kill stops the
    trees carrying that label but is advisory, because the label is the
    runtime's word (`REV-023`). Record the reason code `approval_flood`. Then
-   void the pending tickets of those trees at the authoritative approval
-   store. If cancellation is unavailable, block redemption until the
-   affected tickets have expired.
+   cancel the pending tickets of those trees through the deployment's own
+   control: the ticket desk in this repository has no cancel or void route.
+   If cancellation is unavailable, block redemption until the affected
+   tickets have expired.
 
    ```bash
    tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \
