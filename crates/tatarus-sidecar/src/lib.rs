@@ -17,7 +17,9 @@
 //!   decides each with the compiled allowlist ([`EgressVerdict`]) and then
 //!   an [`Authority`], records every decision through a [`Recorder`], and
 //!   fails closed: a refusal is `403`, an outage is `503`, and nothing is
-//!   connected in either case.
+//!   connected in either case. A stream that stays open is put to the
+//!   authority again every minute by default, and a refusal or an outage cuts
+//!   it.
 //! - [`render_ruleset`]: the deterministic nftables ruleset an init container
 //!   applies so that the agent's user can reach the proxy and nothing else.
 //!   The proxy is user space; the ruleset is what the kernel enforces.
@@ -46,11 +48,11 @@ pub use boundary::{
 pub use config::{SIDECAR_DEFAULT_LISTEN_PORT, SidecarConfig, SidecarConfigError};
 pub use netfilter::{EgressRule, EgressVerdict};
 pub use proxy::{
-    DEFAULT_MAX_CONNECTIONS, MAX_HEADERS, MAX_HOST_BYTES, Proxy, ProxyLimits, ShutdownReport,
-    is_public,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_REAUTHORIZE_INTERVAL, MAX_HEADERS, MAX_HOST_BYTES, Proxy,
+    ProxyLimits, ShutdownReport, is_public,
 };
 pub use recorder::{DecisionRecord, MemoryRecorder, Outcome, Recorder, TracingRecorder};
 pub use ruleset::{
     RulesetError, RulesetSpec, TABLE_NAME, digest as ruleset_digest, render as render_ruleset,
 };
-pub use spec::{MAX_SPEC_BYTES, SidecarSpec, SpecError};
+pub use spec::{MAX_SPEC_BYTES, MIN_REAUTHORIZE_INTERVAL_MS, SidecarSpec, SpecError};

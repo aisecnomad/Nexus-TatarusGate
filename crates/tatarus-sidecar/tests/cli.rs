@@ -1,6 +1,7 @@
 //! The binary's three subcommands: `ruleset` prints the rendered ruleset and
 //! its digest, `check-boundary` exits by the verdict, and `serve` refuses to
-//! start when a condition fails.
+//! start when a condition fails. A served stream that the Engine stops
+//! allowing is cut, and the decision line says so without the Engine's words.
 
 #![cfg(test)]
 #![allow(
@@ -14,7 +15,17 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use tatarus_net::{
+    PeerCredPolicy, ServerLimits, SocketMode, UdsListener, UdsPeer, json_response, read_limited,
+    serve_uds,
+};
 use tatarus_sidecar::{EgressRule, RulesetSpec, SidecarSpec, render_ruleset, ruleset_digest};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tatarus-sidecar");
@@ -196,4 +207,193 @@ async fn serve_records_a_refusal_without_logging_request_headers() {
     .await
     .expect("the service should emit the decision without a tracing subscriber");
     child.kill().await.unwrap();
+}
+
+/// A fixture whose one rule names `localhost` on `port` as an internal
+/// destination, and whose `limits` member is `limits`, so that a served
+/// stream can reach a listener of the test's.
+fn fixture_to_localhost(
+    listen_port: u16,
+    port: u16,
+    limits: &serde_json::Value,
+) -> (Fixture, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let me = fs::metadata(dir.path()).unwrap().uid();
+    let agent = me.wrapping_add(1);
+    let credentials = dir.path().join("credentials");
+    fs::create_dir(&credentials).unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
+    let ruleset = dir.path().join("ruleset.nft");
+    let rules = vec![EgressRule::new("localhost".to_owned(), Some(port)).with_internal(true)];
+    let expected_text = render_ruleset(&RulesetSpec {
+        agent_uid: agent,
+        sidecar_uid: me,
+        listen_port,
+        rules: &rules,
+    })
+    .unwrap();
+    fs::write(&ruleset, &expected_text).unwrap();
+    let socket = dir.path().join("engine.sock");
+    let config = dir.path().join("sidecar.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "listen_port": listen_port,
+            "engine_socket": socket,
+            "sidecar_identity": "spiffe://example.org/ns/agents/sa/sidecar",
+            "exclusive_credentials": true,
+            "agent_uid": agent,
+            "sidecar_uid": me,
+            "credential_dir": credentials,
+            "ruleset_path": ruleset,
+            "rules": [{"domain": "localhost", "port": port, "internal": true}],
+            "limits": limits
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (
+        Fixture {
+            _dir: dir,
+            config,
+            ruleset,
+            expected_text,
+        },
+        socket,
+    )
+}
+
+/// An Engine on `socket` that allows the first question it is asked and
+/// refuses every later one, with a reason the decision line must not carry.
+fn engine_that_allows_once(socket: &Path) -> tokio::sync::oneshot::Sender<()> {
+    let listener = UdsListener::bind(socket, SocketMode::OwnerOnly).unwrap();
+    let policy = PeerCredPolicy::current_process().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handler = move |request: Request<Incoming>, _peer: UdsPeer| {
+        let asked = Arc::clone(&asked);
+        async move {
+            read_limited(request.into_body(), 4096).await.unwrap();
+            let reply: Response<Full<Bytes>> = if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                json_response(StatusCode::OK, r#"{"v":1,"decision":"allow"}"#)
+            } else {
+                json_response(
+                    StatusCode::OK,
+                    r#"{"v":1,"decision":"deny","reason":"operator-killed-the-workload"}"#,
+                )
+            };
+            reply
+        }
+    };
+    tokio::spawn(serve_uds(
+        listener,
+        policy,
+        ServerLimits::default(),
+        handler,
+        async {
+            stopped.await.ok();
+        },
+    ));
+    stop
+}
+
+#[tokio::test]
+async fn serve_cuts_an_open_tunnel_when_the_engine_stops_allowing_it_and_logs_the_cut() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = destination.local_addr().unwrap().port();
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    // The smallest interval the configuration accepts.
+    let (fixture, socket) = fixture_to_localhost(
+        address.port(),
+        port,
+        &serde_json::json!({"reauthorize_interval_ms": 1000}),
+    );
+    let _engine = engine_that_allows_once(&socket);
+    let mut child = tokio::process::Command::new(BIN)
+        .args(["serve", "--config"])
+        .arg(&fixture.config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut diagnostics = BufReader::new(child.stderr.take().unwrap()).lines();
+        let ready = diagnostics.next_line().await.unwrap().unwrap();
+        assert!(ready.contains("serving"), "{ready}");
+
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let (mut far, _) = destination.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(client.read(&mut byte).await.unwrap(), 1);
+            head.push(byte[0]);
+        }
+        assert!(
+            head.starts_with(b"HTTP/1.1 200 "),
+            "{:?}",
+            String::from_utf8_lossy(&head)
+        );
+        // Quiet in both directions from here on. The cut comes from the
+        // question asked again, and from nothing else: the idle limit is five
+        // minutes.
+        let started = std::time::Instant::now();
+        assert_eq!(client.read(&mut byte).await.unwrap_or(0), 0);
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "cut before the interval: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(far.read(&mut byte).await.unwrap_or(0), 0);
+
+        let mut records = BufReader::new(child.stdout.take().unwrap()).lines();
+        let line = records.next_line().await.unwrap().unwrap();
+        assert!(!line.contains("operator-killed-the-workload"), "{line}");
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["outcome"], "reauthorization_denied", "{line}");
+        assert_eq!(event["status"], 200);
+        assert_eq!(event["reauthorizations"], 1);
+        assert_eq!(event["request"]["host"], "localhost");
+        assert_eq!(event["request"]["port"], port);
+        assert!(event.get("reason").is_none(), "{line}");
+        assert!(event.get("detail").is_none(), "{line}");
+    })
+    .await
+    .expect("the service should cut the tunnel and emit the decision");
+    child.kill().await.unwrap();
+}
+
+#[test]
+fn a_reauthorization_interval_below_one_second_is_refused_by_every_command() {
+    let fixture = fixture();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+    document["limits"] = serde_json::json!({"reauthorize_interval_ms": 999});
+    let config = fixture.config.with_file_name("short-interval.json");
+    fs::write(&config, document.to_string()).unwrap();
+    for command in ["ruleset", "check-boundary", "serve"] {
+        let output = run(&[command], &config);
+        assert!(!output.status.success(), "{command}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("limits.reauthorize_interval_ms must be at least 1000"),
+            "{command}: {stderr}"
+        );
+    }
+    // The same document with a valid value is served as usual by `ruleset`.
+    document["limits"] = serde_json::json!({"reauthorize_interval_ms": 1000});
+    fs::write(&config, document.to_string()).unwrap();
+    assert!(run(&["ruleset"], &config).status.success());
 }
