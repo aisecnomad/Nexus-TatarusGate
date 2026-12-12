@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use http::Method;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use tatarus_approval::{ExclusionContext, Ticket};
+use tatarus_approval::{ExclusionContext, Ticket, payment::PaymentRoute};
 use tatarus_core::limits::delegation::{
     CALLS_PER_TREE, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW, TOKEN_MAX_TTL, TREE_DEFAULT_TTL,
     TREE_MAX_TTL,
@@ -1607,6 +1607,25 @@ fn check_tool_binding(
     }
 }
 
+struct RequiredPayment {
+    route: PaymentRoute,
+    scope: ScopeName,
+    workload: SpiffeId,
+}
+
+impl RequiredPayment {
+    fn matches_catalog(&self, catalog: &SignedEntryCatalog) -> bool {
+        catalog
+            .backend_by_name(&self.route.backend)
+            .is_some_and(|entry| {
+                entry.namespace == self.route.tenant
+                    && entry.resource_uri == self.route.target
+                    && entry.spiffe_id == self.workload
+                    && entry.destructive_scopes.contains(&self.scope)
+            })
+    }
+}
+
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
 pub struct TokenService {
     service_spiffe: SpiffeId,
@@ -1639,6 +1658,7 @@ pub struct TokenService {
     /// The approval tickets held for redemption at the mint, and the Registry their approvers
     /// are checked against.
     approvals: ApprovalDesk,
+    required_payments: BTreeMap<BackendName, RequiredPayment>,
 }
 
 impl TokenService {
@@ -1706,6 +1726,7 @@ impl TokenService {
             edge_sessions_required: false,
             federation: None,
             approvals: ApprovalDesk::new(),
+            required_payments: BTreeMap::new(),
         })
     }
 
@@ -1813,6 +1834,37 @@ impl TokenService {
         &self.catalog
     }
 
+    /// Require the pinned native payment ceremony for a dedicated payment backend.
+    /// Install from trusted policy before serving traffic. A protected backend
+    /// admits one tool and one destructive scope, only by approved exchange.
+    ///
+    /// # Errors
+    /// Consumes the service on duplicate or incompatible policy so an invalid
+    /// configuration cannot leave a usable service with a weaker requirement.
+    pub fn with_required_payment(
+        mut self,
+        route: PaymentRoute,
+        scope: ScopeName,
+    ) -> Result<Self, MintError> {
+        let backend = self
+            .catalog
+            .backend_by_name(&route.backend)
+            .ok_or(ApprovalRefusal::PaymentRequired)?;
+        let required = RequiredPayment {
+            route,
+            scope,
+            workload: backend.spiffe_id.clone(),
+        };
+        if !required.matches_catalog(&self.catalog)
+            || self.required_payments.contains_key(&required.route.backend)
+        {
+            return Err(ApprovalRefusal::PaymentRequired.into());
+        }
+        self.required_payments
+            .insert(required.route.backend.clone(), required);
+        Ok(self)
+    }
+
     /// Atomically replaces the loaded [`SignedEntryCatalog`] only when the new catalog has a
     /// strictly higher `version` (`RMP-043` anti-rollback).
     ///
@@ -1820,6 +1872,7 @@ impl TokenService {
     /// Returns [`MintError::InvalidParameter`] if the version does not increase
     /// or the federation bindings change. Restart to change a binding, after
     /// draining credentials as described in the federation runbook.
+    /// Rejects a replacement that detaches a protected payment backend from its policy.
     pub fn update_catalog(&mut self, next: SignedEntryCatalog) -> Result<(), MintError> {
         if next.version() <= self.catalog.version() {
             return Err(MintError::InvalidParameter(
@@ -1831,6 +1884,13 @@ impl TokenService {
             return Err(MintError::InvalidParameter(
                 "changing federation bindings requires restart",
             ));
+        }
+        if self
+            .required_payments
+            .values()
+            .any(|p| !p.matches_catalog(&next))
+        {
+            return Err(ApprovalRefusal::PaymentRequired.into());
         }
         self.catalog = next;
         Ok(())
@@ -2673,6 +2733,9 @@ impl TokenService {
         // A root carries no approval and bypasses the exchange rules. Apply rule 11 here too:
         // neither a destructive scope nor a target whose taint cannot be read may gain
         // authority through this entry point when the same exchange would require approval.
+        if self.required_payments.contains_key(&req.target_backend) {
+            return Err(ApprovalRefusal::PaymentRequired.into());
+        }
         let backend_entry = self.catalog.backend_by_name(&req.target_backend);
         if let Some(backend) = backend_entry
             && (backend.external_sink
@@ -2944,6 +3007,9 @@ impl TokenService {
             .ok_or_else(|| MintError::UnregisteredEntry(req.target_backend.as_str().to_owned()))?;
 
         // Reject an impossible root before the adapter consumes a one-use credential.
+        if self.required_payments.contains_key(&req.target_backend) {
+            return Err(ApprovalRefusal::PaymentRequired.into());
+        }
         check_tool_binding(
             self.catalog.backend_by_name(&req.target_backend),
             req.target_tool.as_ref(),
@@ -3462,6 +3528,21 @@ impl TokenService {
         // and this tool, and the call's dispatch intent, checked below, must have been written
         // under the same digest. `H` is computed here from the subject; no digest is taken from
         // the request, and the ticket itself recomputes and compares at redemption.
+        if let Some(required) = self.required_payments.get(&req.target_backend) {
+            if req.target_tool.as_ref() != Some(&required.route.tool)
+                || req.requested_scopes.len() != 1
+                || !req.requested_scopes.contains(&required.scope)
+            {
+                return Err(ApprovalRefusal::PaymentRequired.into());
+            }
+            self.approvals.check_payment(
+                &required.route,
+                &required.scope,
+                &required.workload,
+                req.approval.as_ref(),
+                now,
+            )?;
+        }
         let approval_h = match &req.approval {
             Some(evidence) => {
                 if req.operation_binding.is_none() {
@@ -3736,6 +3817,9 @@ impl TokenService {
             ));
         }
 
+        if self.required_payments.contains_key(&req.target_backend) {
+            return Err(ApprovalRefusal::PaymentRequired.into());
+        }
         let is_self_entry = prev.act.is_none() && req.target_backend == actor_agent.name;
         if !is_self_entry {
             let allowed_scopes = actor_agent

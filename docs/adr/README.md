@@ -39,6 +39,7 @@ that supersedes the old one and link the two.
 | [0028](0028-policy-evaluation-target.md) | The policy-evaluation release gate is at most 600 µs | Accepted (maintainer decision, 2026-12-10; revises one performance target and the Phase 2 exit gate) |
 | [0029](0029-irreversible-effects-need-backend-authorization.md) | Under the highest-assurance profile, an irreversible effect is dispatched only to a backend that verifies the approval, checks the approved version, orders revocation with commit and atomically records the operation and approval | Proposed (vote V12 on issue #240; the maintainer accepts or rejects) |
 | [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A task is authorized by a signed `TaskGrant` from a trusted workflow or a human approval, recorded in the Receipt WAL; the platform floor holds any argument outside it for approval | Proposed (vote V13 on issue #238; the maintainer accepts or rejects) |
+| [0031](0031-payment-confirmation.md) | Require the native payment ceremony at ticket recording and mint | Proposed |
 
 ## ADR-M001 — Language follows the plane
 

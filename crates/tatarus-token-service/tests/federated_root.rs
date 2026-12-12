@@ -229,6 +229,54 @@ fn a_persons_credential_opens_a_tree_for_their_handle_under_their_session() {
 }
 
 #[test]
+fn a_payment_root_refusal_preserves_the_one_use_federated_credential() {
+    use tatarus_approval::{RelyingParty, payment::PaymentRoute};
+    use tatarus_core::ScopeName;
+    use tatarus_registry::CredentialId;
+    use tatarus_token_service::ApprovalRefusal;
+
+    let mut fed = Federated::new();
+    let mut catalog = fed.world.default_catalog_doc();
+    catalog.version = catalog.version.checked_add(1).unwrap();
+    let backend = catalog
+        .backends
+        .iter_mut()
+        .find(|entry| entry.name == name("payments-mcp"))
+        .unwrap();
+    let scope = ScopeName::parse("payments:refund").unwrap();
+    backend.destructive_scopes.insert(scope.clone());
+    let route = PaymentRoute {
+        tenant: ns("finance"),
+        backend: backend.name.clone(),
+        tool: ToolName::parse("refund.create").unwrap(),
+        tool_pin: sha256(b"payment-tool"),
+        target: backend.resource_uri.clone(),
+        rp: RelyingParty::new("https://approve.example", "approve.example").unwrap(),
+        instrument: "Treasury".to_owned(),
+        credential_ids: [CredentialId::parse("AAAAAAAAAAAAAAAAAAAAAA").unwrap()].into(),
+    };
+    fed.svc
+        .update_catalog(fed.world.sign_and_load_catalog(&catalog).1)
+        .unwrap();
+    fed.svc = fed.svc.with_required_payment(route, scope).unwrap();
+
+    let credential = user_credential(&fed.key, "jti-payment");
+    let mut req = fed.request(credential.clone());
+    req.entry_agent = name("specialist-agent");
+    req.target_backend = name("payments-mcp");
+    req.target_tool = Some(ToolName::parse("refund.create").unwrap());
+    req.requested_scopes = scopes(&["payments:refund"]);
+    let before = fed.svc.store_size();
+    assert_eq!(
+        fed.mint(req).err(),
+        Some(MintError::Approval(ApprovalRefusal::PaymentRequired))
+    );
+    assert_eq!(fed.svc.store_size(), before);
+    // The refusal must precede bootstrap, which would consume this credential.
+    fed.mint(fed.request(credential)).unwrap();
+}
+
+#[test]
 fn a_federated_root_cannot_open_a_tree_for_a_marked_tool() {
     let mut fed = Federated::new();
     let mut catalog = fed.world.default_catalog_doc();

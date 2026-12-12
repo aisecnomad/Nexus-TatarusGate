@@ -22,6 +22,7 @@ use crate::code::{
 };
 use crate::digest::{ApprovalSubject, PreviewBinding};
 use crate::display::MAX_DISPLAY_ARGUMENTS;
+use crate::payment::{PaymentConfirmation, PaymentRoute};
 use crate::webauthn::{VerifiedAssertion, encoded_webauthn_challenge};
 
 /// Default ticket lifetime for a single-approver hold (`15 minutes`, `APR-085`).
@@ -492,6 +493,7 @@ pub struct Ticket {
     ticket_id: TicketId,
     tenant: Namespace,
     subject: ApprovalSubject,
+    payment: Option<PaymentConfirmation>,
     h: Sha256Digest,
     code_mode: CodeMode,
     holds: BTreeMap<RuleId, HoldingRule>,
@@ -535,6 +537,30 @@ pub struct RetryCaller<'a> {
 }
 
 impl Ticket {
+    /// Register a financial ticket that requires Secure Payment Confirmation on
+    /// every assertion. The Token Service selects the route before issuing any
+    /// challenge. Never retry a rejected payment with the ordinary constructor.
+    ///
+    /// # Errors
+    /// Rejects route or payment mismatches in addition to [`Self::register`] errors.
+    pub fn register_payment(
+        spec: TicketSpec,
+        route: &PaymentRoute,
+        registry: &Registry,
+        exclusions: &ExclusionContext,
+    ) -> Result<Self, ApprovalError> {
+        let payment = PaymentConfirmation::bind(&spec, route, registry)?;
+        let mut ticket = Self::register(spec, registry, exclusions)?;
+        ticket.payment = Some(payment);
+        Ok(ticket)
+    }
+
+    /// The immutable payment policy, if this ticket requires native confirmation.
+    #[must_use]
+    pub const fn payment(&self) -> Option<&PaymentConfirmation> {
+        self.payment.as_ref()
+    }
+
     /// Registers a new pending [`Ticket`] after validating `H`, TTL, separation-of-duties
     /// actors in `&Registry`, and on-duty rota availability (`APR-115`, `APR-116`).
     ///
@@ -606,6 +632,7 @@ impl Ticket {
             ticket_id: spec.ticket_id,
             tenant: spec.tenant,
             subject: spec.subject,
+            payment: None,
             h,
             code_mode,
             holds: holds_map,
@@ -855,6 +882,15 @@ impl Ticket {
         if !constant_time_eq(verified.h().as_bytes(), self.h.as_bytes()) {
             self.state = TicketState::Void(VoidReason::DigestMismatch);
             return Err(ApprovalError::DigestMismatch);
+        }
+        // Both entry-key paths reach this check. An assertion verified through
+        // another endpoint must never change the ceremony selected at registration.
+        if verified.payment_binding != self.payment().map(PaymentConfirmation::binding)
+            || self
+                .payment()
+                .is_some_and(|payment| !payment.accepts(&verified))
+        {
+            return Err(ApprovalError::ChallengeInvalid);
         }
         let Some(hold) = self.holds.get(verified.rule_id()).cloned() else {
             return Err(ApprovalError::UnknownHoldingRule);
