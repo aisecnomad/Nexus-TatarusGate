@@ -215,6 +215,59 @@ async fn strict_frame_and_phase_errors_leave_authority_untouched() {
 }
 
 #[tokio::test]
+async fn canonical_hook_results_match_the_managed_dialect() {
+    let server = fixture();
+    let post = |agent: &str, result: Value| {
+        json!({
+            "v":1, "op":"hook", "request_id":CHECK_ID,
+            "event":{"agent":agent, "session":"registered", "call":"call_1",
+                     "cwd":"/workspace", "tool":"Read", "input":{}, "stage":{"after":result}}
+        })
+    };
+
+    // Valid events reach the default authority, which answers deny.
+    for (agent, output) in [
+        ("claude_code", Value::Null),
+        ("codex_cli", json!({"result":"ok"})),
+        ("grok_build", Value::Null),
+        ("grok_build", json!(["ok"])),
+        ("cursor", json!("")),
+        (
+            "antigravity",
+            json!({"output_available":false,"failed":false}),
+        ),
+        (
+            "antigravity",
+            json!({"output_available":false,"failed":true}),
+        ),
+    ] {
+        let reply = json_exchange(&server, &post(agent, output)).await;
+        assert_eq!(reply.get("decision"), Some(&json!("deny")));
+    }
+
+    // Invalid canonical shapes are transport errors, before any decision.
+    for (agent, output) in [
+        ("cursor", Value::Null),
+        ("cursor", json!({"redacted":true})),
+        ("antigravity", json!("output")),
+        ("antigravity", json!({"failed":false})),
+        (
+            "antigravity",
+            json!({"output_available":true,"failed":false}),
+        ),
+        ("antigravity", json!({"output_available":false,"failed":0})),
+        (
+            "antigravity",
+            json!({"output_available":false,"failed":false,"error":"extra"}),
+        ),
+    ] {
+        let (bytes, outcome) = request(&server, &post(agent, output).to_string()).await;
+        assert!(matches!(outcome, Err(ServerError::Request)), "{agent}");
+        assert!(bytes.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn approval_outage_and_expiry_never_create_a_post_check_permission() {
     let server = fixture();
     let handle = registration(&server).await;

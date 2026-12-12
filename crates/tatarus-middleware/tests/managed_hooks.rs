@@ -46,7 +46,14 @@ impl Authority for Engine {
             (_, Stage::Before, "Bash") => Decision::Allow,
             (Agent::CodexCli, Stage::Before, "apply_patch") => Decision::RequireApproval,
             (Agent::ClaudeCode, Stage::Before, "Edit") => Decision::Outage,
+            (_, Stage::Before, "Ask") => Decision::RequireApproval,
+            (_, Stage::Before, "Outage") => Decision::Outage,
             (_, Stage::Before, "Slow") => std::future::pending().await,
+            (Agent::Antigravity, Stage::After(v), "Bash")
+                if *v == json!({"output_available":false,"failed":false}) =>
+            {
+                Decision::Allow
+            }
             (_, Stage::After(v), "Bash") if v == "safe" => Decision::Allow,
             _ => Decision::Deny,
         }
@@ -244,11 +251,12 @@ async fn cli_routes_native_events_to_the_peer_and_blocks_without_a_fresh_allow()
         )
         .serve(listener),
     );
-    for (host, event, field, mut value) in [
+    for (host, event, field, tool_path, mut value) in [
         (
             "cursor",
             "preToolUse",
             "permission",
+            "/tool_name",
             json!({"hook_event_name":"preToolUse","conversation_id":"registered",
             "tool_use_id":"call_1","cwd":"/workspace","tool_name":"Bash","tool_input":{"command":"test-input"}}),
         ),
@@ -256,6 +264,7 @@ async fn cli_routes_native_events_to_the_peer_and_blocks_without_a_fresh_allow()
             "antigravity",
             "PreToolUse",
             "decision",
+            "/toolCall/name",
             json!({"hookEventName":"PreToolUse","conversationId":"registered",
             "cwd":"/workspace","toolCall":{"id":"call_1","name":"Bash","args":{"command":"test-input"}}}),
         ),
@@ -263,11 +272,20 @@ async fn cli_routes_native_events_to_the_peer_and_blocks_without_a_fresh_allow()
             "grok-build",
             "PreToolUse",
             "decision",
+            "/toolName",
             json!({"hookEventName":"pre_tool_use","sessionId":"registered",
             "toolUseId":"call_1","cwd":"/workspace","toolName":"Bash","toolInput":{"command":"test-input"},"toolInputTruncated":false}),
         ),
     ] {
         let before = calls.load(Ordering::SeqCst);
+        // A valid event, unlike malformed stdin, must try to reach the daemon.
+        let missing = socket.0.with_extension("absent");
+        let out = invoke(&missing, uid, host, event, &value.to_string()).await;
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            json!({(field):"deny"})
+        );
         for (index, (directory, peer, decision)) in [
             ("/workspace", uid, "allow"),
             ("/other", uid, "deny"),
@@ -291,6 +309,74 @@ async fn cli_routes_native_events_to_the_peer_and_blocks_without_a_fresh_allow()
                 before.saturating_add(index.saturating_add(1).min(2))
             );
         }
+
+        for tool in ["Ask", "Outage", "Slow"] {
+            let count = calls.load(Ordering::SeqCst);
+            *value.pointer_mut(tool_path).unwrap() = json!(tool);
+            let out = invoke(&socket.0, uid, host, event, &value.to_string()).await;
+            assert_eq!(out.status.code(), Some(0), "{host} {tool}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+                json!({(field):"deny"})
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), count.saturating_add(1));
+        }
+    }
+    daemon.abort();
+    let _stopped = daemon.await;
+}
+
+#[tokio::test]
+async fn native_post_hooks_return_an_empty_object_only_after_a_fresh_allow() {
+    let (socket, listener, uid) = socket();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = Engine {
+        calls: calls.clone(),
+        user: uid,
+    };
+    let daemon = tokio::spawn(
+        Arc::new(Server::new(engine, Duration::from_millis(500)).unwrap()).serve(listener),
+    );
+    for (host, stage, output_field, mut value) in [
+        (
+            "cursor",
+            "postToolUse",
+            "tool_output",
+            json!({"hook_event_name":"postToolUse","conversation_id":"registered",
+                "tool_use_id":"call_1","cwd":"/workspace","tool_name":"Bash",
+                "tool_input":{"command":"test-input"},"tool_output":"safe"}),
+        ),
+        (
+            "grok-build",
+            "PostToolUse",
+            "toolResult",
+            json!({"hookEventName":"post_tool_use","sessionId":"registered",
+                "toolUseId":"call_1","cwd":"/workspace","toolName":"Bash",
+                "toolInput":{"command":"test-input"},"toolInputTruncated":false,
+                "toolResult":"safe","toolResultTruncated":false}),
+        ),
+        (
+            "antigravity",
+            "PostToolUse",
+            "error",
+            json!({"hookEventName":"PostToolUse","conversationId":"registered",
+                "cwd":"/workspace","toolCall":{"id":"call_1","name":"Bash",
+                "args":{"command":"test-input"}}}),
+        ),
+    ] {
+        let count = calls.load(Ordering::SeqCst);
+        let out = invoke(&socket.0, uid, host, stage, &value.to_string()).await;
+        assert_eq!(out.status.code(), Some(0), "{host}");
+        assert_eq!(out.stdout, b"{}");
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert(output_field.into(), json!("test-input"));
+        assert_eq!(
+            run(&socket.0, uid, host, stage, &value.to_string()).await,
+            2
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), count.saturating_add(2));
     }
     daemon.abort();
     let _stopped = daemon.await;

@@ -160,6 +160,17 @@ impl Event {
             && Path::new(&self.cwd).is_absolute()
             && !self.cwd.chars().any(char::is_control)
             && self.input.is_object()
+            // Both the native translator and the daemon validate this wire shape.
+            && match (&self.stage, self.agent) {
+                (Stage::Before, _) => true,
+                (Stage::After(output), Agent::Cursor) => output.is_string(),
+                (Stage::After(output), Agent::Antigravity) => output.as_object().is_some_and(|status| {
+                    status.len() == 2
+                        && status.get("output_available") == Some(&Value::Bool(false))
+                        && status.get("failed").is_some_and(Value::is_boolean)
+                }),
+                (Stage::After(_), Agent::ClaudeCode | Agent::CodexCli | Agent::GrokBuild) => true,
+            }
     }
 
     fn parse(agent: Agent, expected: &str, raw: &[u8]) -> Option<Self> {
@@ -198,14 +209,9 @@ impl Event {
                     };
                     Stage::After(json!({"output_available":false, "failed":failed}))
                 }
-                Agent::Cursor => {
-                    let output = result?;
-                    if !output.is_string() {
-                        return None;
-                    }
-                    Stage::After(output)
+                Agent::ClaudeCode | Agent::CodexCli | Agent::Cursor | Agent::GrokBuild => {
+                    Stage::After(result?)
                 }
-                Agent::ClaudeCode | Agent::CodexCli | Agent::GrokBuild => Stage::After(result?),
             }
         } else {
             return None;
