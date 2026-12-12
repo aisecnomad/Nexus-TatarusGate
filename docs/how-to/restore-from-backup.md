@@ -16,13 +16,17 @@ journal or prove that later events were preserved.
 1. Restore the newest verified database backup in isolation. Record its
    point in time as `$BACKUP_AT`. Reconcile expired data and legal holds
    against current independent inventories before releasing records. Follow
-   [the hold procedure](legal-holds.md). Never roll back a hold head or a
-   trusted clock high-water mark with the database.
+   [the hold procedure](legal-holds.md). Never restore legal-hold records or
+   the last accepted trusted time from the backup. Take holds from the
+   current independent inventories and the time from wherever the deployment
+   retains it outside the database, and keep deletion suspended until both
+   are reconciled.
 2. Obtain the last independently confirmed revocation head for this
-   cluster and its pinned keys from the protected retention service.
-   Select by verified sequence and history, never file modification time.
-   Recover the complete revocation journal from its own durable replica.
-   If history is missing or inconsistent, keep the affected service fenced.
+   cluster and its pinned keys from the deployment's independent retention
+   store. Select by verified sequence and history, never file modification
+   time. Recover the complete revocation journal from the deployment's
+   replica of the journal. If history is missing or inconsistent, keep the
+   affected service fenced.
 3. Only for a torn final line, stop the authority, preserve an untouched
    copy and repair the existing journal against the retained head.
    `$REVOCATION_JOURNAL` is the journal file configured at startup.
@@ -42,7 +46,8 @@ journal or prove that later events were preserved.
    ```
 
 4. Apply every revocation recorded after `$BACKUP_AT` to the restored
-   database (`REV-147`). Reconcile the latest authoritative global and
+   database (`REV-147`). Nothing in this repository does this; use the
+   deployment's own tooling. Reconcile the latest authoritative global and
    local histories. Escalate any gap before lifting restrictions.
 5. Reconcile the receipt WAL and mints as [the replica
    procedure](reconcile-replicas.md) describes. Separately, for a local
@@ -54,7 +59,8 @@ journal or prove that later events were preserved.
    ```
 
 6. Rebuild the running totals for high-impact limits from receipts before the
-   first high-impact call (`DEP-081`).
+   first high-impact call (`DEP-081`). Nothing in this repository does
+   this; use the deployment's own tooling.
 7. Before lifting restrictions, watch a known unrevoked drill transaction.
    Require `"status":"clear"` at a verified head in the restored history.
    This continuous command checks one synthetic selector. Confirm the
@@ -71,19 +77,26 @@ journal or prove that later events were preserved.
 - The receipt spool verifies against the retained receipt head, and the
   mint-to-receipt reconciliation has no unresolved discrepancies.
 - The watch gate passes for the drill transaction.
-- A high-impact call on the reference workload is served only after the
-  gate passed, never before.
+- A high-impact call on the reference deployment is served only after steps 4
+  and 6 are verified and the watch gate has passed, never before.
 
 ## Drill
 
 Once before Phase 3a exits, on the reference deployment (`RMP-080`), and
-with each adopting deployment before adoption step 3.
+with each adopting deployment before it moves on from adoption step 3
+(`RMP-135`).
 
 ## Not yet automated
 
-Steps 4 and 6, applying the replayed revocations to the restored database
-and rebuilding the running totals from receipts, are Token Service
-operations tracked against `REV-147` and `DEP-081`. The CLI checks do
-not perform those operations. Keep both high-impact calls and new
-delegations blocked until steps 4 and 6 are verified. Serve ordinary calls
-only where the deployment independently satisfies its recovery gates.
+Steps 4 and 6 are not built here. Nothing applies the replayed revocations
+to the restored database or rebuilds the running totals from receipts
+(`REV-147`, `DEP-081`), and the CLI checks do not perform those operations.
+Keep both high-impact calls and new delegations blocked until steps 4 and 6
+are verified. Serve ordinary calls only where the deployment independently
+satisfies its recovery gates.
+
+Steps 2, 3, 5 and 7 need heads retained outside the journal and the spool,
+and step 2 needs a durable second copy of the revocation journal. This
+repository provides neither an independent store for those heads nor a
+second copy. `tatarusctl revocation-checkpoint` only prints a head for you to
+retain. If either is missing, keep the affected service fenced.

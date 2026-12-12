@@ -209,5 +209,7 @@ connection on loopback carries no peer credentials. Plain `http://` requests
 with `Transfer-Encoding` are refused rather than relayed, and the destination's
 response is relayed unparsed. The CNI matrix for production clusters, the
 Workload API delivery of the sidecar's SVID, the devcontainer proxy for coding
-agents, and the Engine's egress endpoint itself remain open; until a
-deployment records them, the sidecar is cooperative.
+agents, and the writer of the state document that the Engine's egress
+service reads remain open. `tatarus-engined` serves the egress endpoint, and
+[its how-to](../../docs/how-to/run-the-egress-authority.md) says what a writer
+must do. Until a deployment records these, the sidecar is cooperative.

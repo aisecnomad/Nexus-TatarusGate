@@ -77,11 +77,11 @@ duplicate member, so a misspelt setting cannot be ignored.
 | `socket.path` | Where the socket is created. The directory must exist and be writable by this process, and by nobody who is not trusted to replace the socket. A socket already there is replaced only if nothing answers on it. |
 | `socket.mode` | `owner_only` (0600, the default) or `owner_and_group` (0660). The peer check applies on top of the file mode. |
 | `sidecar_uid`, `sidecar_gid` | The uid the sidecar runs as: the only peer admitted. A connection from any other uid is closed before a byte is read. `sidecar_gid` restricts the group as well. |
-| `destinations` | The table. `suffix` is a lowercase DNS name that matches a host equal to it or ending in `.` plus it, so `example.com` matches `api.example.com` and not `evilexample.com`. `port` is one port. `class` is `internal_record`, `external_sink` or `blocked`. The most specific (longest) matching suffix wins; two rules with the same suffix and port are refused. At most 4096 rules. |
+| `destinations` | The table. `suffix` is a lowercase DNS name that matches a host equal to it or ending in `.` plus it, so `example.com` matches `api.example.com` and not `evilexample.com`. `port` is one port. `class` is `internal_record`, `external_sink` or `blocked`. The most specific (longest) matching suffix wins; two rules with the same suffix and port are refused. At most 4096 rules, and the configuration file may be at most 256 KiB (262144 bytes): the layout above fills that at about 3,500 rules. A larger file is refused and the process does not start. |
 | `state.path` | The state document, below. Keep it in a directory that only its writer can change. |
 | `state.verify_key` or `state.unsigned` | Exactly one. The key is the raw 32-byte Ed25519 public key as hex. `"unsigned": true` reads the document without a signature and requires instead that it is a regular file owned by this process's account and not writable by group or others, in a directory that is owned by this process's account and not writable by group or others. |
 | `state.refresh_ms` | How often the document is reread. Zero turns the timer off; `SIGHUP` always rereads it. |
-| `state.max_future_skew_ms` | A heartbeat further ahead of this process's clock than this counts as unverified. The default is 500 and the process refuses a larger value: REV-115 puts the allowed difference between a node's clock and the heartbeat at 500 ms. |
+| `state.max_future_skew_ms` | How far ahead of this process's clock a heartbeat may be dated. A heartbeat dated ahead by no more than this is read as age zero. One dated further ahead counts as unverified, and nothing runs. Only a heartbeat ahead of the clock is checked this way: one behind it simply ages. The default is 500, which is the most `REV-115` allows, and the process refuses a larger value. |
 | `limits` | The socket server: concurrent connections (the sidecar opens one per question), the time one question may take, and how long open questions may finish after shutdown. |
 | `log_level` | `info` (the default) or `debug`. See [Logs](#logs). |
 
@@ -116,15 +116,20 @@ the freshness ladder:
 - `heartbeat_unix_ms` is the signed time of the last revocation heartbeat the
   writer verified. Its age against this process's clock is the ladder:
   fresh under 2.5 s, warning to 5 s, restricted to 30 s, sustained partition
-  to 15 min, contained beyond, and unverified when there is no document or
-  the heartbeat is more than `max_future_skew_ms` (at most 500 ms) in the
-  future. **The writer has to refresh the document about once a second** for the node to
-  stay fresh; a writer that stops is a node that restricts itself within
-  five seconds and contains itself within fifteen minutes.
+  to 15 min, contained beyond, and unverified when the heartbeat is dated
+  more than `max_future_skew_ms` (at most 500 ms) ahead of the clock.
+  **The writer has to refresh the document about once a second** for the node
+  to stay fresh. A writer that stops is a node that restricts itself five
+  seconds after the last heartbeat's signed time and contains itself fifteen
+  minutes after it. A heartbeat dated ahead of the clock by no more than
+  `max_future_skew_ms` is read as age zero, so the node stays fresh until the
+  clock has passed the heartbeat's time by 2.5 s.
 - `trees` lists one entry per agent uid, at most 4096. The file must fit
-  within 1 MiB. `StateDocument::to_json` uses compact JSON so a full table
-  fits. A listed tree is one
-  the writer has seen under that heartbeat and so is live unless `killed`.
+  within 1 MiB (1048576 bytes); a larger file is refused.
+  `StateDocument::to_json` writes compact JSON, about 150 bytes a tree, so a
+  full table fits. Pretty-printed with a two-space indent, a tree takes about
+  270 bytes, and about 3,900 trees fill the file. A listed tree is one the
+  writer has seen under that heartbeat and so is live unless `killed`.
   `taint` is `{"known": {...}}`, `"assumed"` or `"unknown"`; the last two
   count as fully tainted.
 - `signature` is Ed25519 over the RFC 8785 canonical bytes of `body`. The
@@ -133,9 +138,10 @@ the freshness ladder:
 
 Replace the file atomically (write beside it and rename over it): a document
 that cannot be read or does not verify at a reread leaves the previous one in
-place, where it ages on the ladder, and is logged once per episode at
-`WARN`. At start the document must load and verify, so that a wrong key or a
-wrong path is a refusal to start and not a process that denies everything.
+place, where it ages on the ladder. The timer logs that at `WARN` once, and
+again only if the failure changes. At start the document must load and
+verify, so that a wrong key or a wrong path is a refusal to start and not a
+process that denies everything.
 The file is opened without following a symbolic link and must be a regular
 file. A link, a named pipe or a device is refused, so a pipe put in its place
 cannot make a reread wait. For the same reason the document cannot come from a
@@ -194,7 +200,11 @@ For each question, in this order, and every error on the way is a deny:
    a tunnel are never inspected, so the tunnel is named in the reason.
 6. Any request to an external sink from a tainted tree: deny, with a reason
    that names the static taint floor. A tree whose taint is `assumed` or
-   `unknown` is tainted.
+   `unknown` is tainted. A `known` tree is tainted when either
+   `untrusted_content` or `sensitive_data` is set. That is wider than the
+   Cedar rule `tainted-sink-needs-approval` (`POL-102`), which acts on a
+   `known` tree only when both are set, and then holds the call for approval.
+   This process has no approval step: it denies.
 7. Otherwise allow.
 
 The sidecar receives `{"v":1,"decision":"allow"}` or
@@ -234,10 +244,15 @@ the document is trusted exactly as far as its signature.
 
 One line per event on standard error. At `info`: each denial with its reason
 code, destination class, request kind and port, never the reason text and
-never the destination host; refused peers and malformed questions by uid;
-document reloads; start and stop. The destination host of any request, and
-every allowed request, are written at `debug` only. Values a peer could have
-chosen are escaped so that they cannot end a line.
+never the destination host; a question whose body is oversized or is not a
+question, by uid; refused peers only as a count, in a `WARN` line written
+at most every ten seconds while serving; the first load of the document,
+each `SIGHUP` reload, and the recovery after a failed reread (a routine
+reread on the timer writes nothing); start and stop. The destination host of
+any request, every allowed request, a request to another path or with another
+method, and the uid, gid and pid of each refused peer are written at `debug`
+only. Values a peer could have chosen are escaped so that they cannot end a
+line.
 
 Reason codes: `unknown_agent`, `tree_killed`, `destination_unknown`,
 `destination_blocked`, `stale_freshness`, `tunnel_taint_floor`,
