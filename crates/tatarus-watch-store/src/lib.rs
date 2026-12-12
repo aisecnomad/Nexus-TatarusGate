@@ -66,6 +66,7 @@ pub struct Schedule {
     tenant: Namespace,
     jurisdiction: Namespace,
     periods: Vec<Period>,
+    review: Option<review::Verified>,
 }
 
 impl Schedule {
@@ -105,6 +106,7 @@ impl Schedule {
             tenant,
             jurisdiction,
             periods,
+            review: None,
         })
     }
 
@@ -170,6 +172,8 @@ pub trait Custody: Send + Sync {
     /// Separate key for the encrypted append-only access ledger.
     fn audit(&self) -> impl Future<Output = Result<(KeyId, Arc<SealingKey>), WatchError>> + Send;
 }
+
+pub mod review;
 
 /// A match with its previously authorized opaque subject association.
 /// The control-room intake supplies the subject; copied content is excluded.
@@ -375,6 +379,7 @@ impl<K: Custody> Recorder<K> {
         keys: K,
     ) -> Result<Self, WatchError> {
         check_connection(&client, database, true).await?;
+        schedule.check_review(&client, true).await?;
         Ok(Self {
             client: Mutex::new(client),
             schedule,
@@ -385,6 +390,7 @@ impl<K: Custody> Recorder<K> {
 
     /// Commits an entire minimized match batch atomically. The first committed
     /// association for an opaque copy/entry pair is preserved across retries.
+    /// Reviewed deployments accept only [authorized copies](intake::Intake::consume).
     ///
     /// # Errors
     /// Refuses more than 64 events, unauthorized collectors, invalid event
@@ -395,11 +401,25 @@ impl<K: Custody> Recorder<K> {
         clock: &dyn Clock,
         alerts: &[IndexedAlert],
     ) -> Result<(), WatchError> {
+        if self.schedule.review.is_some() {
+            return Err(WatchError::Denied);
+        }
         if alerts.len() > MAX_BATCH {
             return Err(WatchError::Evidence);
         }
         self.record_before(peer, clock, alerts, clock.now(), peer.not_after())
             .await
+    }
+
+    async fn check_before_match(&self) -> Result<(), WatchError> {
+        // This implicit transaction releases its shared lock immediately.
+        // Bound both queueing for the client and the review check.
+        timeout(DB_DEADLINE, async {
+            let client = self.client.lock().await;
+            self.schedule.check_review(&*client, true).await
+        })
+        .await
+        .map_err(|_| WatchError::Unavailable)?
     }
 
     async fn record_before(
@@ -410,12 +430,9 @@ impl<K: Custody> Recorder<K> {
         started: UnixMillis,
         expires: UnixMillis,
     ) -> Result<(), WatchError> {
-        let now = clock.now();
-        if now < started
-            || now >= expires
-            || peer.spiffe_id() != &self.collector
-            || now < peer.not_before()
-            || peer.is_expired_at(now)
+        if peer.spiffe_id() != &self.collector
+            || started < peer.not_before()
+            || peer.is_expired_at(started)
         {
             return Err(WatchError::Denied);
         }
@@ -425,7 +442,14 @@ impl<K: Custody> Recorder<K> {
                 .transaction()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
+            // Revalidate after matching, before any custody call or write.
+            // Keep the review row locked through the final check and commit.
+            self.schedule.check_review(&transaction, true).await?;
             let mut deadline = peer.not_after().min(expires);
+            let now = clock.now();
+            if now < started || now >= deadline {
+                return Err(WatchError::Denied);
+            }
             // Share at most MAX_PERIODS lookups across chunks in this transaction.
             // Every retry must consult current custody again.
             let mut resolved = BTreeMap::new();
@@ -468,6 +492,7 @@ impl<K: Custody> Recorder<K> {
                       &addresses, &periods, &subjects, &ciphertexts],
                 ).await.map_err(|_| WatchError::Unavailable)?;
             }
+            self.schedule.check_review(&transaction, true).await?;
             let completed = clock.now();
             if completed < now || completed >= deadline {
                 return Err(WatchError::Denied);
@@ -504,6 +529,11 @@ impl<K: Custody> Reader<K> {
         approvers: Vec<Approver>,
         keys: K,
     ) -> Result<Self, WatchError> {
+        if let Some(approved) = &schedule.review
+            && approved.review.search_roster != review::roster_commitment(&approvers)?
+        {
+            return Err(WatchError::Denied);
+        }
         let mut roster = BTreeMap::new();
         for approver in approvers {
             if roster.insert(approver.key.key_id(), approver).is_some() {
@@ -514,6 +544,7 @@ impl<K: Custody> Reader<K> {
             return Err(WatchError::Evidence);
         }
         check_connection(&client, database, false).await?;
+        schedule.check_review(&client, false).await?;
         Ok(Self {
             client: Mutex::new(client),
             schedule,
@@ -545,6 +576,7 @@ impl<K: Custody> Reader<K> {
                 .transaction()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
+            self.schedule.check_review(&transaction, false).await?;
             let (key_id, audit_key) = self.keys.audit().await?;
             let audit = Zeroizing::new(
                 canonical_bytes_of(&(&grant, now)).map_err(|_| WatchError::Evidence)?,
@@ -625,6 +657,7 @@ impl<K: Custody> Reader<K> {
                 .commit()
                 .await
                 .map_err(|_| WatchError::Unavailable)?;
+            self.schedule.check_review(&*client, false).await?;
             let completed = clock.now();
             if completed < now || completed >= deadline || peer.is_expired_at(completed) {
                 return Err(WatchError::Denied);

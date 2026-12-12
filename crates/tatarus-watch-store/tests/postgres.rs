@@ -33,6 +33,9 @@ use tatarus_watch_store::{
 use tokio::net::{TcpListener, TcpStream};
 use tokio_postgres::{Config, NoTls, config::SslMode};
 
+#[path = "postgres/review.rs"]
+mod review;
+
 const TTL: Duration = Duration::from_secs(180);
 
 #[derive(Clone)]
@@ -121,6 +124,14 @@ async fn authenticate(ca: &DevCa, device: &SpiffeId, now: UnixMillis) -> PeerIde
 }
 
 async fn connection(source: Arc<IdentitySource>, database: &Database) -> tokio_postgres::Client {
+    connection_as(source, database, WRITER).await
+}
+
+async fn connection_as(
+    source: Arc<IdentitySource>,
+    database: &Database,
+    role: &str,
+) -> tokio_postgres::Client {
     let config = client_config(source, ExpectedServer::Exact(id("postgres"))).unwrap();
     let (stream, _) = config
         .connect_with_alpn(
@@ -131,7 +142,7 @@ async fn connection(source: Arc<IdentitySource>, database: &Database) -> tokio_p
         .unwrap();
     let (client, connection) = Config::new()
         .dbname(DATABASE)
-        .user(WRITER)
+        .user(role)
         .ssl_mode(SslMode::Disable)
         .connect_raw(stream, NoTls)
         .await
@@ -420,7 +431,7 @@ async fn exercise_copy_route(
             .is_err()
     );
     assert_eq!(count(), "1");
-    // The fourth clock sample is after the insert, immediately before commit.
+    // The fifth clock sample is after the insert, immediately before commit.
     #[derive(Debug)]
     struct Expires {
         samples: std::sync::atomic::AtomicUsize,
@@ -432,7 +443,7 @@ async fn exercise_copy_route(
             if self
                 .samples
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                < 3
+                < 4
             {
                 self.valid
             } else {
@@ -576,6 +587,7 @@ fn postgres_tool(program: &str, database: &Database) -> Command {
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17+ initdb, pg_ctl, psql, pg_dump and pg_restore on PATH"]
 async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
+    Box::pin(review::exercise()).await;
     let now = SystemClock.now();
     let ca = DevCa::generate(&domain()).unwrap();
     let postgres = ca.issue_workload(&id("postgres"), None, TTL, now).unwrap();

@@ -183,6 +183,11 @@ impl<K: Custody> Intake<K> {
         {
             return Err(WatchError::Denied);
         }
+        if let Some(approved) = &recorder.schedule.review
+            && approved.review.copy_route != route.commitment()?
+        {
+            return Err(WatchError::Denied);
+        }
         Ok(Self {
             route,
             recorder,
@@ -213,8 +218,16 @@ impl<K: Custody> Intake<K> {
             return Err(WatchError::Denied);
         }
         let grant = self.route.verify(matrix, signed, text, now)?;
+        let verified = clock.now();
+        if verified < now || verified >= grant.expires_at || source.is_expired_at(verified) {
+            return Err(WatchError::Denied);
+        }
+        // The short review query must finish before matching. Do not keep
+        // the recorder mutex, a review row lock or a DB timeout across the
+        // scan. A replacement review can take effect while the scan runs.
+        self.recorder.check_before_match().await?;
         let matching = clock.now();
-        if matching < now || matching >= grant.expires_at || source.is_expired_at(matching) {
+        if matching < verified || matching >= grant.expires_at || source.is_expired_at(matching) {
             return Err(WatchError::Denied);
         }
         let events: Vec<_> = self
