@@ -4,8 +4,9 @@
 //! four verdicts. In headless/CI sessions, `Ask` is promoted to `Deny`
 //! because there is no human to answer.
 
+use crate::{BundleState, PeerCredential, SessionState, verify_peer};
 use serde::{Deserialize, Serialize};
-use tatarus_core::{Sha256Digest, SpiffeId, ToolName};
+use tatarus_core::{Sha256Digest, SpiffeId, ToolName, UnixMillis};
 
 /// Which phase of the tool lifecycle this hook fires at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,24 +81,74 @@ pub enum HookDenyReason {
 #[must_use]
 pub fn resolve_headless(verdict: HookVerdict) -> HookVerdict {
     match verdict {
-        HookVerdict::Ask { question } => HookVerdict::Deny(HookDenyReason::PolicyDenied {
-            rule_id: format!("headless_promotion:{question}"),
+        HookVerdict::Ask { .. } => HookVerdict::Deny(HookDenyReason::PolicyDenied {
+            rule_id: "headless_promotion".to_owned(),
         }),
         other @ (HookVerdict::Allow | HookVerdict::Deny(_) | HookVerdict::Modify { .. }) => other,
     }
 }
 
-/// Resolves a verdict in the offline profile.
-///
-/// When the policy bundle is stale, the offline profile allows local
-/// (non-networked) operations but denies anything that would use the
-/// network.
+/// An untrusted tool request alone has no offline authority. Use
+/// [`resolve_managed_offline`] with verified daemon state for local work.
 #[must_use]
 pub fn resolve_offline(request: &ToolRequest) -> HookVerdict {
     if request.is_networked {
         HookVerdict::Deny(HookDenyReason::OfflineNetworkDenied)
     } else {
+        HookVerdict::Deny(HookDenyReason::PolicyDenied {
+            rule_id: "offline_profile_required".to_owned(),
+        })
+    }
+}
+
+/// Supplied by the administrator-owned daemon. Never decode from an event.
+pub struct OfflineContext<'a> {
+    /// Obtained from the connected socket.
+    pub peer: PeerCredential,
+    /// Session resolved from the authenticated connection.
+    pub session: &'a SessionState,
+    /// Last verified policy and revocation synchronization.
+    pub bundle: &'a BundleState,
+    /// Protected current time.
+    pub now: UnixMillis,
+}
+
+/// Independent local Engine. There is no default permit implementation.
+pub trait OfflineAuthority {
+    /// Validate the signed profile, protected clock, tree, user, skill and
+    /// device bindings against this session. Resolve the actual operation
+    /// from the pinned tool and arguments. Only a confined edit or sandboxed
+    /// test without credentials, network or remote MCP is eligible. Commit
+    /// local inspection, taint and receipt before returning true. A missing
+    /// check, approval prompt or storage failure must return false.
+    fn authorize_and_record(&self, context: &OfflineContext<'_>, request: &ToolRequest) -> bool;
+}
+
+/// Check daemon-owned prerequisites before asking the signed offline
+/// authority to commit an exact operation. The caller records early denials.
+#[must_use]
+pub fn resolve_managed_offline(
+    context: &OfflineContext<'_>,
+    request: &ToolRequest,
+    authority: &impl OfflineAuthority,
+) -> HookVerdict {
+    let session = context.session;
+    if verify_peer(&context.peer, session.config().allowed_uids()).is_err() {
+        return HookVerdict::Deny(HookDenyReason::PeerNotVerified);
+    }
+    if !session.is_active()
+        || context.now < session.created_at()
+        || session.skill_digest().is_none()
+    {
+        return HookVerdict::Deny(HookDenyReason::NoTransaction);
+    }
+    if request.is_networked || !context.bundle.offline_window(context.now) {
+        return resolve_offline(request);
+    }
+    if authority.authorize_and_record(context, request) {
         HookVerdict::Allow
+    } else {
+        resolve_offline(request)
     }
 }
 
@@ -162,10 +213,61 @@ mod tests {
     }
 
     #[test]
-    fn offline_allows_local() {
+    fn offline_allows_authorized_local_only_in_the_session_window() {
+        use crate::{DEFAULT_PULL_INTERVAL_MS, SessionConfig};
+        use std::cell::Cell;
+        struct Policy(Cell<u32>);
+        impl OfflineAuthority for Policy {
+            fn authorize_and_record(&self, _: &OfflineContext<'_>, req: &ToolRequest) -> bool {
+                self.0.set(self.0.get().saturating_add(1));
+                req.argument_digest == digest() && req.tool_name == tool() && req.tree_id == tree()
+            }
+        }
+        let mut session =
+            SessionState::new(SessionConfig::new(tree(), vec![7], true), UnixMillis(0));
+        let mut bundle = BundleState::new(DEFAULT_PULL_INTERVAL_MS);
+        let policy = Policy(Cell::new(0));
+        let check = |session: &SessionState, bundle: &BundleState, uid, now, req: &ToolRequest| {
+            resolve_managed_offline(
+                &OfflineContext {
+                    peer: PeerCredential {
+                        pid: 1,
+                        uid,
+                        gid: 7,
+                    },
+                    session,
+                    bundle,
+                    now: UnixMillis(now),
+                },
+                req,
+                &policy,
+            )
+        };
         let req = request(false);
-        let v = resolve_offline(&req);
-        assert_eq!(v, HookVerdict::Allow);
+        let denied = |v| matches!(v, HookVerdict::Deny(_));
+        assert!(denied(check(&session, &bundle, 7, 900_000, &req)));
+        session.set_skill_digest(digest());
+        assert!(denied(check(&session, &bundle, 7, 900_000, &req)));
+        bundle.record_pull(digest(), UnixMillis(0));
+        assert!(denied(check(&session, &bundle, 7, 899_999, &req)));
+        assert!(denied(check(&session, &bundle, 7, 260_100_000, &req)));
+        assert!(denied(check(&session, &bundle, 8, 900_000, &req)));
+        assert!(denied(check(&session, &bundle, 7, 900_000, &request(true))));
+        assert_eq!(policy.0.get(), 0);
+        assert_eq!(
+            check(&session, &bundle, 7, 900_000, &req),
+            HookVerdict::Allow
+        );
+        assert_eq!(
+            check(&session, &bundle, 7, 260_099_999, &req),
+            HookVerdict::Allow
+        );
+        let mut changed = request(false);
+        changed.argument_digest = Sha256Digest::from_bytes([3; 32]);
+        assert!(denied(check(&session, &bundle, 7, 900_000, &changed)));
+        session.end();
+        assert!(denied(check(&session, &bundle, 7, 900_000, &req)));
+        assert_eq!(policy.0.get(), 3);
     }
 
     #[test]
@@ -173,5 +275,36 @@ mod tests {
         let mut req = request(false);
         req.phase = ToolPhase::Post;
         assert_eq!(req.phase, ToolPhase::Post);
+    }
+}
+
+#[cfg(test)]
+mod offline_regression {
+    use super::*;
+
+    #[test]
+    fn local_claim_alone_never_grants_execution() {
+        let mut request = ToolRequest {
+            phase: ToolPhase::Pre,
+            tool_name: ToolName::parse("read_config").expect("valid"),
+            tree_id: SpiffeId::parse("spiffe://test.example/tree/t1").expect("valid"),
+            argument_digest: Sha256Digest::from_bytes([2; 32]),
+            is_networked: false,
+        };
+        for phase in [ToolPhase::Pre, ToolPhase::Post] {
+            request.phase = phase;
+            assert!(matches!(resolve_offline(&request), HookVerdict::Deny(_)));
+        }
+    }
+
+    #[test]
+    fn denial_does_not_embed_untrusted_question() {
+        let verdict = resolve_headless(HookVerdict::Ask {
+            question: "untrusted content".into(),
+        });
+        assert!(
+            matches!(verdict, HookVerdict::Deny(HookDenyReason::PolicyDenied { rule_id })
+            if rule_id == "headless_promotion")
+        );
     }
 }
