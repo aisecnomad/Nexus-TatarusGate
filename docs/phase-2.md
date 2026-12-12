@@ -51,6 +51,8 @@ Per Coordination Merge Ledger rule 5, no release gate is marked closed until mea
 
 The Phase 2 deterministic path (Gates 1–5 + Gate 7 token mint + Gate 8 settlement, without ML fast/deep inspection) is designed so every security decision runs deterministically in CPU/memory with bounded I/O.
 
+See the [12 December local measurements](kernel/deterministic-cost-2026-12-12.md) for hook CPU, policy latency, receipt sizes and observed backend calls. The dedicated rig and full-path measurements remain open.
+
 ### 3.1 Per-Call Work Breakdown (Deterministic Path)
 
 | Stage | Operations Performed | External Network Hops | Latency Budget (`docs/ci-gates.md` / Spec) |
