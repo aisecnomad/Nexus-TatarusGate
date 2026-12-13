@@ -37,7 +37,7 @@ Agents can retain memory, call tools and delegate work to other agents. Three ki
 - **Model guardrails.** A filter may catch a direct instruction and miss one embedded in a tool result, a pull request, a PDF or another agent's message. The model may treat that content as a command.
 - **Identity and access management.** A shared service account may identify the application without identifying the person who authorized a call. Each delegation needs a verifiable caller, a limited scope and a record of the decision.
 
-The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). It reports no results for TatarusGate.
+The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). Those suites have no reported TatarusGate results. The [deterministic benchmark](docs/benchmark-results-deterministic.md) separately reports eleven library checks and one in-process timing run under two load conditions.
 
 ## The What
 
@@ -161,7 +161,7 @@ The demo checks a catalog read (HTTP 200), revokes the transaction, repeats the 
 
 ### Build and test the workspace
 
-Use a Unix system with Rust installed via rustup (pinned toolchain `1.100.0`). The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.24 or newer, cgo and a C compiler.
+Use a Unix system with Rust installed via rustup (pinned toolchain `1.100.0`). The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.26.11 or newer, cgo and a C compiler.
 
 ```bash
 cargo build --workspace --locked

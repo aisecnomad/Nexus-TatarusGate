@@ -117,6 +117,24 @@ impl PolicyStore {
     pub fn team_version(&self, namespace: &Namespace) -> Option<BundleVersion> {
         self.teams.get(namespace).map(TeamPolicy::version)
     }
+
+    /// Whether the floor and every evaluated team bundle in `team_versions`
+    /// still match the versions currently loaded in this store.
+    ///
+    /// Used by [`Permit::redeem`](crate::Permit::redeem) so a permit issued
+    /// under an older policy snapshot cannot authorize dispatch after a floor
+    /// or team policy update (`P1`).
+    #[must_use]
+    pub fn matches_versions(
+        &self,
+        floor: BundleVersion,
+        team_versions: &[(Namespace, BundleVersion)],
+    ) -> bool {
+        self.floor.version() == floor
+            && team_versions
+                .iter()
+                .all(|(namespace, version)| self.team_version(namespace) == Some(*version))
+    }
 }
 
 impl fmt::Debug for PolicyStore {

@@ -21,7 +21,7 @@ use http::Method;
 use tatarus_devpki::DevCa;
 use tatarus_relationship::{RELATIONSHIP_DEADLINE, RelationshipStorePort, StoreError, StoreId};
 use tatarus_relationship_openfga::{
-    InvalidModelId, InvalidTypeName, ModelId, OpenFgaError, OpenFgaStore, TypeName,
+    BearerToken, InvalidModelId, InvalidTypeName, ModelId, OpenFgaError, OpenFgaStore, TypeName,
 };
 
 const BOTH: &str = r#"{"result":{"relationship":{"allowed":true}, "task-scope":{"allowed":true}}}"#;
@@ -32,6 +32,35 @@ fn connected(world: &World, fake: &FakeOpenFga) -> OpenFgaStore {
     let mut store = world.store_at(fake.address);
     store.probe(Duration::from_secs(10)).unwrap();
     store
+}
+
+#[test]
+fn cloned_handles_overlap_probes_and_authenticate_probes_and_checks() {
+    let world = World::new();
+    let fake = FakeOpenFga::start(&world);
+    let mut store = OpenFgaStore::start_authenticated(
+        config(fake.address),
+        world.client(&spiffe("engine")),
+        BearerToken::new("test-only").unwrap(),
+    )
+    .unwrap();
+    // A serial worker cannot finish either probe before its deadline.
+    let pair = Script::Rendezvous(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
+    fake.next(pair.clone());
+    fake.next(pair);
+    let mut other = store.clone();
+    let timeout = Duration::from_secs(5);
+    let probe = std::thread::spawn(move || other.probe(timeout));
+    assert_eq!(store.probe(timeout), Ok(()));
+    assert_eq!(probe.join().unwrap(), Ok(()));
+
+    // Dropping the other handle leaves this one able to use the same worker.
+    fake.grant_both();
+    assert_eq!(ask(&mut store), Ok((true, true)));
+    let seen = fake.seen();
+    assert_eq!(seen.iter().filter(|r| r.method == Method::GET).count(), 2);
+    assert!(seen.iter().any(|r| r.method == Method::POST));
+    assert!(seen.iter().all(|r| r.has_test_bearer));
 }
 
 #[test]

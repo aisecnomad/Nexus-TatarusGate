@@ -52,4 +52,7 @@ pub use contract::{
     Contract, InvalidModelId, InvalidTypeName, MAX_REPLY_BYTES, Mapping, ModelId, TypeName,
     read_reply,
 };
-pub use store::{MAX_PROBE_TIMEOUT, OpenFgaConfig, OpenFgaError, OpenFgaStore};
+pub use store::{
+    BearerToken, MAX_BEARER_TOKEN_BYTES, MAX_IN_FLIGHT, MAX_PROBE_TIMEOUT, OpenFgaConfig,
+    OpenFgaError, OpenFgaStore,
+};

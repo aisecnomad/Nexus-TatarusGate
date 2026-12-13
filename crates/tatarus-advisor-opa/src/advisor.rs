@@ -22,7 +22,8 @@
 //! local advisor is five milliseconds.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -33,12 +34,22 @@ use tatarus_core::Namespace;
 use tatarus_engine::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
 use tatarus_net::{AfterSendError, BodyError, ClientError, PeerCredPolicy, UdsClient};
 use tatarus_policy::DecisionInput;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
 
 use crate::contract::{
     DEFAULT_DEADLINE, DEFAULT_MAX_INPUT_BYTES, DecisionPath, MAX_ANSWER_BYTES, MAX_DEADLINE,
     MAX_INPUT_BYTES, read_answer, request_body,
 };
+
+/// Maximum concurrent in-flight consultations served by one [`OpaAdvisor`]
+/// worker runtime. Bounds file descriptors and memory while eliminating
+/// single-slot head-of-line blocking under gateway concurrency.
+pub const MAX_IN_FLIGHT: usize = 32;
+
+/// Bounded queue depth ahead of the concurrency semaphore.
+const QUEUE_CAPACITY: usize = MAX_IN_FLIGHT * 2;
 
 /// Where the advisor is and what is expected of it.
 #[derive(Debug, Clone)]
@@ -111,10 +122,12 @@ struct Job {
 
 /// The policy advisor port over a local OPA.
 ///
-/// The worker thread ends when the adapter is dropped.
-#[derive(Debug)]
+/// The worker thread ends when the adapter is dropped. Multiple callers may
+/// consult concurrently via [`OpaAdvisor::consult_concurrent`] up to
+/// [`MAX_IN_FLIGHT`] simultaneous in-flight UDS requests.
+#[derive(Debug, Clone)]
 pub struct OpaAdvisor {
-    jobs: SyncSender<Job>,
+    jobs: tokio::sync::mpsc::Sender<Job>,
     deadline: Duration,
     max_input_bytes: usize,
 }
@@ -146,14 +159,13 @@ impl OpaAdvisor {
         if config.max_input_bytes == 0 || config.max_input_bytes > MAX_INPUT_BYTES {
             return Err(OpaAdvisorError::InputLimit);
         }
-        // One request may wait while the worker finishes the one before it.
-        let (jobs, queue) = mpsc::sync_channel::<Job>(1);
+        let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(QUEUE_CAPACITY);
         let (started, ready) = mpsc::sync_channel::<std::io::Result<()>>(1);
-        let worker = Worker {
+        let worker = Arc::new(Worker {
             client: UdsClient::new(config.socket, config.server),
             target: config.decision_path.request_target(),
             rule_owner: config.rule_owner,
-        };
+        });
         std::thread::Builder::new()
             .name("tatarus-opa-advisor".to_owned())
             .spawn(move || {
@@ -172,11 +184,41 @@ impl OpaAdvisor {
                     }
                 };
                 drop(started.try_send(Ok(())));
-                // Ends when the adapter, which holds the only sender, is dropped.
-                for job in queue {
-                    let answer = runtime.block_on(worker.ask(job.body, job.deadline));
-                    send_reply(&job.reply, job.deadline, answer);
-                }
+                let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+                runtime.block_on(async move {
+                    while let Some(job) = queue.recv().await {
+                        if Instant::now() >= job.deadline {
+                            send_reply(&job.reply, job.deadline, Err(AdvisorFailure::Timeout));
+                            continue;
+                        }
+                        let permit = match tokio::time::timeout_at(
+                            job.deadline,
+                            Arc::clone(&permits).acquire_owned(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(permit)) => permit,
+                            Ok(Err(_)) => {
+                                send_reply(
+                                    &job.reply,
+                                    job.deadline,
+                                    Err(AdvisorFailure::Unavailable),
+                                );
+                                continue;
+                            }
+                            Err(_) => {
+                                send_reply(&job.reply, job.deadline, Err(AdvisorFailure::Timeout));
+                                continue;
+                            }
+                        };
+                        let worker = Arc::clone(&worker);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let answer = worker.ask(job.body, job.deadline).await;
+                            send_reply(&job.reply, job.deadline, answer);
+                        });
+                    }
+                });
             })
             .map_err(OpaAdvisorError::Worker)?;
         match ready.recv() {
@@ -199,6 +241,45 @@ impl OpaAdvisor {
     #[must_use]
     pub const fn deadline(&self) -> Duration {
         self.deadline
+    }
+
+    /// Consults OPA through a shared reference (`&self`), enabling concurrent
+    /// consultations across gateway worker threads up to [`MAX_IN_FLIGHT`].
+    ///
+    /// # Errors
+    /// Returns [`AdvisorFailure`] on malformed input/reply, timeout, or
+    /// unavailability (fail closed).
+    pub fn consult_concurrent(
+        &self,
+        input: &DecisionInput,
+    ) -> Result<AdvisorVerdict, AdvisorFailure> {
+        let document = input
+            .canonical_document()
+            .ok_or(AdvisorFailure::Malformed)?;
+        if document.len() > self.max_input_bytes {
+            return Err(AdvisorFailure::Malformed);
+        }
+        let body = Bytes::from(request_body(&document));
+        let deadline = Instant::now()
+            .checked_add(self.deadline)
+            .ok_or(AdvisorFailure::Unavailable)?;
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.jobs
+            .try_send(Job {
+                body,
+                deadline,
+                reply,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => AdvisorFailure::Timeout,
+                TrySendError::Closed(_) => AdvisorFailure::Unavailable,
+            })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match answer.recv_timeout(remaining) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Timeout) => Err(AdvisorFailure::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(AdvisorFailure::Unavailable),
+        }
     }
 }
 
@@ -283,42 +364,7 @@ impl Worker {
 
 impl PolicyAdvisorPort for OpaAdvisor {
     fn consult(&mut self, input: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure> {
-        // An input with no canonical form is one that Cedar denies, so the
-        // Engine does not ask about it. If it is asked, nothing is sent and
-        // the call is denied: there is no document that says what was asked.
-        let document = input
-            .canonical_document()
-            .ok_or(AdvisorFailure::Malformed)?;
-        // Too large to ask about is not an outage: the same call would be
-        // too large again. It is denied.
-        if document.len() > self.max_input_bytes {
-            return Err(AdvisorFailure::Malformed);
-        }
-        let body = Bytes::from(request_body(&document));
-        // The advisor's time starts now that there is something to send.
-        let deadline = Instant::now()
-            .checked_add(self.deadline)
-            .ok_or(AdvisorFailure::Unavailable)?;
-        let (reply, answer) = mpsc::sync_channel(1);
-        self.jobs
-            .try_send(Job {
-                body,
-                deadline,
-                reply,
-            })
-            .map_err(|error| match error {
-                // The worker is still on an earlier consultation and another
-                // already waits. Each ends by its own deadline, so this one
-                // could not start before its own had passed.
-                TrySendError::Full(_) => AdvisorFailure::Timeout,
-                TrySendError::Disconnected(_) => AdvisorFailure::Unavailable,
-            })?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match answer.recv_timeout(remaining) {
-            Ok(answer) => answer,
-            Err(RecvTimeoutError::Timeout) => Err(AdvisorFailure::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(AdvisorFailure::Unavailable),
-        }
+        self.consult_concurrent(input)
     }
 }
 
