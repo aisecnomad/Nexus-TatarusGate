@@ -52,7 +52,8 @@ pub struct AdvisorHold {
     pub approver_count: ApproverCount,
 }
 
-/// Failure modes of an external policy advisor call (fail closed to `503`).
+/// Timeouts and unavailable advisors cause a `503`. A malformed reply causes
+/// a policy error (`403`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvisorFailure {
     /// Advisor did not respond within its deadline.
@@ -65,7 +66,7 @@ pub enum AdvisorFailure {
 
 /// Port implemented by external policy advisor adapters.
 pub trait PolicyAdvisorPort {
-    /// Consults the external advisor strictly to narrow an allowed call.
+    /// Consults the external advisor to narrow a permitted or held call.
     ///
     /// # Errors
     /// Returns [`AdvisorFailure`] on timeout, outage, or malformed response.
