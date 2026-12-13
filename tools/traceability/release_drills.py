@@ -1,0 +1,131 @@
+"""Recompute RC-6 from the full connected population and account for every other gateway."""
+
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+from reference_rig import hex_value, percentiles, require  # noqa: E402
+from route_latency import count, fields, identifier  # noqa: E402
+
+DAYS = 30
+MINUTES = 24 * 60
+MINUTE_MS = 60_000
+SECOND_NS = 1_000_000_000
+
+
+def population(names):
+    require(isinstance(names, list) and names and all(identifier(n) for n in names)
+            and len(names) == len(set(names)), "invalid gateway inventory")
+    return set(names)
+
+
+def last_event(row, name):
+    # Null is explicit evidence of no event in the observation interval.
+    value = row[name]
+    require(value is None or (type(value) is int and -(2**63) < value < 2**63),
+            "expected signed offset from durable revocation or null")
+    return value
+
+
+def disconnected(row):
+    fields(row, {"state", "age_ms", "writes", "high_impact", "delegations",
+                 "new_trees", "existing_reads"})
+    age = row["age_ms"]
+    if row["state"] == "unverified":
+        require(age is None and count(row["existing_reads"], 0) and row["existing_reads"] == 0,
+                "unverified gateway admitted work")
+    else:
+        require(row["state"] == "stale" and count(age, 5000)
+                and count(row["existing_reads"], 0), "invalid stale-heartbeat read observation")
+    for field in ("writes", "high_impact", "delegations", "new_trees"):
+        require(count(row[field], 0) and row[field] == 0, "disconnected node admitted new work")
+
+
+def evaluate(manifest, candidate, load_day, *, include_series=False):
+    """Use actual last dispatch for RC-6. First denial is an additional REV-097 measure."""
+    fields(manifest, {"start_ms", "deadline_ns", "days", "boundary"})
+    start, deadline = manifest["start_ms"], manifest["deadline_ns"]
+    days = manifest["days"]
+    require(count(start) and count(deadline) and isinstance(days, list)
+            and len(days) == DAYS and all(hex_value(d, 64) for d in days)
+            and len(set(days)) == DAYS, "missing or duplicate drill day")
+    now = time.time_ns() // 1_000_000
+    require(start + DAYS * MINUTES * MINUTE_MS <= now, "incomplete drill window")
+    # Exercise the two boundaries separately, even if all nodes stayed connected.
+    boundary = manifest["boundary"]
+    fields(boundary, {"stale", "unverified"})
+    for state, case in boundary.items():
+        disconnected(case)
+        require(case["state"] == state, "missing heartbeat boundary")
+    require(boundary["stale"]["age_ms"] == 5000 and boundary["stale"]["existing_reads"] > 0,
+            "missing positive read at the five-second boundary")
+
+    dispatches, denials, slowest = [], [], []
+    other = Counter()
+    maxima = {"last_mint_ns": None, "last_dispatch_ns": None, "last_arrival_ns": None}
+    for day_index, pin in enumerate(days):
+        day = load_day(day_index, pin)
+        fields(day, {"schema", "candidate", "scope", "rosters", "drills"})
+        require(day["schema"] == "tatarus.drill-day.v1" and day["candidate"] == candidate
+                and day["scope"] == "measured", "drill day differs from deployment")
+        require(isinstance(day["rosters"], dict) and day["rosters"]
+                and all(identifier(key) for key in day["rosters"]), "invalid inventory")
+        rosters = {key: population(nodes) for key, nodes in day["rosters"].items()}
+        rows = day["drills"]
+        require(isinstance(rows, list) and len(rows) == MINUTES, "missing drill minutes")
+        for minute, row in enumerate(rows):
+            fields(row, {"commit_ms", "roster", "last_mint_ns", "gateways"})
+            slot = start + (day_index * MINUTES + minute) * MINUTE_MS
+            commit = row["commit_ms"]
+            require(count(commit) and slot <= commit < slot + MINUTE_MS,
+                    "missing, repeated or misplaced drill")
+            mint = last_event(row, "last_mint_ns")
+            require(mint is None or mint <= 0, "mint after durable revocation")
+            if mint is not None and (maxima["last_mint_ns"] is None or mint > maxima["last_mint_ns"]):
+                maxima["last_mint_ns"] = mint
+            require(identifier(row["roster"]) and row["roster"] in rosters, "unknown roster")
+            nodes = row["gateways"]
+            fields(nodes, rosters[row["roster"]])
+            connected = {}
+            for name, sample in nodes.items():
+                require(isinstance(sample, dict), "missing gateway observation")
+                if sample.get("state") != "connected":
+                    disconnected(sample)
+                    other[sample["state"]] += 1
+                    continue
+                fields(sample, {"state", "first_deny_ns", "last_dispatch_ns", "last_arrival_ns"})
+                deny = sample["first_deny_ns"]
+                last = last_event(sample, "last_dispatch_ns")
+                arrival = last_event(sample, "last_arrival_ns")
+                require(count(deny, 0) and commit * 1_000_000 + deny <= now * 1_000_000,
+                        "invalid first denial")
+                # An observed absence after commit contributes zero, never a dropped pair.
+                require(last is None or last <= deny, "dispatch after first denial")
+                # The last arrival can be for an earlier request if the final dispatch timed out.
+                require(arrival is None or (last is not None and arrival <= last + deadline
+                        and commit * 1_000_000 + arrival <= now * 1_000_000),
+                        "arrival outside the route deadline")
+                for field, value in (("last_dispatch_ns", last), ("last_arrival_ns", arrival)):
+                    if value is not None and (maxima[field] is None or value > maxima[field]):
+                        maxima[field] = value
+                connected[name] = max(0, last or 0)
+                dispatches.append(connected[name])
+                denials.append(deny)
+            require(connected, "no connected gateway in drill minute")
+            if include_series:
+                worst = max(sorted(connected), key=connected.get)
+                slowest.append({"commit_ms": commit, "gateway": worst,
+                                "dispatch_ns": connected[worst]})
+    require(dispatches, "no connected gateway measurements")
+    result = {"drills": DAYS * MINUTES, "connected_pairs": len(dispatches),
+              "other_pairs": dict(other), "last_dispatch": percentiles(dispatches),
+              "first_deny": percentiles(denials), "maxima": maxima,
+              "deadline_ns": deadline, "start_ms": start}
+    if include_series:
+        result["slowest_by_drill"] = slowest
+    require(result["last_dispatch"]["p99_ns"] < SECOND_NS, "RC-6 p99 misses one second")
+    return result

@@ -35,6 +35,7 @@ pub mod access;
 pub mod client;
 mod crc32;
 pub mod framed;
+pub mod outbox;
 pub mod reconcile;
 pub mod record;
 pub mod server;

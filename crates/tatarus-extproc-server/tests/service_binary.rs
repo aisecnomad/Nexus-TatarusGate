@@ -248,6 +248,14 @@ impl Running {
         }
     }
 
+    /// Returns an already-seen line containing `text`, or waits for a new one.
+    fn wait_until_seen(&mut self, text: &str) -> String {
+        if let Some(line) = self.seen.iter().find(|line| line.contains(text)) {
+            return line.clone();
+        }
+        self.wait_for(text)
+    }
+
     /// Waits for a line that contains `text`, and returns it.
     fn wait_for(&mut self, text: &str) -> String {
         let deadline = Instant::now().checked_add(PATIENCE).unwrap();
@@ -373,9 +381,9 @@ async fn the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm() {
     let files = Files::new();
     let authority = serve_authority(&files.ca).await;
     let mut node = Running::start(files.serve(&authority.address.to_string()));
-    node.wait_for("registry version 1, policy bundle version 1");
-    let address = served_address(&node.wait_for("serving on "));
-    node.wait_for("revocation replica fresh at sequence 0");
+    node.wait_until_seen("registry version 1, policy bundle version 1");
+    let address = served_address(&node.wait_until_seen("serving on "));
+    node.wait_until_seen("revocation replica fresh at sequence 0");
 
     // Envoy, in its pod, is answered.
     let mut envoy_client = connect(

@@ -70,12 +70,11 @@ OpenSSH Ed25519 key. Never read these pins from the artifact bundle. Check
 that the two reviewers are different people and the independent builder
 has separate administrators. Key inequality alone cannot establish either.
 
-For each dashboard link, independently authenticate the evidence and save
-the exact linked report or signed evidence index in `PROOFS` under its claim
-ID, from `RC-1` to `RC-10`, without extensions. Each file must be nonempty,
-regular and no larger than 32 MiB. A signed index should bind larger files
-by digest. Verify the index and its contents before review. The preflight
-binds the local file hashes to the review and never fetches a URL.
+For each dashboard link, authenticate the [observation index and its
+captures](qualify-release-1a.md). Stage them under `PROOFS`. The preflight
+recomputes all ten checks and binds each index digest to the review. It
+requires the index result to equal the dashboard row. A dashboard pass or
+an opaque report alone cannot enter the signing flow. No URL is fetched.
 
 Each reviewer uses the **primary** builder's `BINARIES` and the immutable
 deployment manifest `DEPLOYMENT` (up to 32 MiB). The command verifies the

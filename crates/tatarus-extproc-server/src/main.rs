@@ -86,6 +86,7 @@ use tatarus_net::{
     server_config,
 };
 use tatarus_revocation_api::DistributionClient;
+use tatarus_wal::outbox::OutcomeJournal;
 use tatarus_wal::{MtlsTransport, ReplicaSpec, Replication, WalClient};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -174,7 +175,7 @@ struct ServeArgs {
     #[arg(long)]
     policy_bundle: PathBuf,
     /// A directory that only this user can write and that survives a
-    /// restart. The version guards and the policy floor record are kept here.
+    /// restart. Holds the version guards, policy floor and outcome journal.
     #[arg(long)]
     state_dir: PathBuf,
     /// The revocation authority's distribution service, as host:port.
@@ -313,6 +314,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     let authority_id =
         SpiffeId::parse(&args.revocation_authority_id).context("--revocation-authority-id")?;
     let replication = replication(&args.wal_replicas, args.wal_quorum)?;
+    let journal_dir = args.state_dir.join("dispatch-outcomes");
     let paths = InputPaths {
         trust_roots: args.trust_roots,
         trust_roots_sha256: Sha256Digest::from_hex(&args.trust_roots_sha256)
@@ -365,6 +367,13 @@ async fn run(args: ServeArgs) -> Result<()> {
     .context("node audit key")?;
     check_node_identity(&signer, &identity.current()).context("node audit key")?;
     let node = signer.subject().clone();
+    // Validate local outcome storage before starting background network tasks.
+    let journal = OutcomeJournal::open(
+        &journal_dir,
+        signer.writer().clone(),
+        loaded.trust.roots.clone(),
+    )
+    .context("signed outcome journal")?;
 
     // Without this the identity would be read once and served until it
     // expired, whatever was renewed on disk.
@@ -389,7 +398,13 @@ async fn run(args: ServeArgs) -> Result<()> {
         Arc::new(MtlsTransport::new(client)),
         Duration::from_millis(args.wal_deadline_ms),
     );
-    let recorder = DispatchRecorder::new(wal, signer, clock.clone(), RecorderConfig::default());
+    let recorder = DispatchRecorder::new(
+        wal.clone(),
+        signer,
+        clock.clone(),
+        RecorderConfig::default(),
+    )
+    .with_outcome_journal(journal.clone());
 
     let engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
     // The client presents this server's identity, so the token is bound to
@@ -450,6 +465,7 @@ async fn run(args: ServeArgs) -> Result<()> {
 
     let reloads = {
         let clock = clock.clone();
+        let reload_journal = journal.clone();
         async move {
             while hangup.recv().await.is_some() {
                 match inputs
@@ -457,7 +473,9 @@ async fn run(args: ServeArgs) -> Result<()> {
                     .map_err(anyhow::Error::from)
                     .and_then(|trust| {
                         let version = trust.registry.version();
+                        let next_roots = trust.roots.clone();
                         deployment.replace_trust(trust)?;
+                        reload_journal.replace_roots(next_roots);
                         Ok(version)
                     }) {
                     Ok(version) => eprintln!(
@@ -489,6 +507,30 @@ async fn run(args: ServeArgs) -> Result<()> {
             }
         }
     };
+    // Start at once on restart. Recovery can outlive a caller but does not
+    // own the connector or any means of repeating the business operation.
+    let recovery = async move {
+        loop {
+            match journal.recover(&wal).await {
+                Ok(remaining) => {
+                    if remaining > 0 {
+                        tracing::warn!(remaining, "signed outcomes awaiting WAL quorum");
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => {
+                    // Compaction failure already closed journal capacity so new
+                    // admissions stop. Keep serving so active streams can finish
+                    // Gate 8 and keep retrying WAL appends for in-memory outcomes.
+                    tracing::error!(
+                        %error,
+                        "outcome journal compaction failed; admission stopped, continuing WAL retries"
+                    );
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    };
     let report = tokio::select! {
         report = serve(
             listener,
@@ -498,6 +540,7 @@ async fn run(args: ServeArgs) -> Result<()> {
             stopped(terminate, interrupt),
         ) => report,
         () = reloads => bail!("the SIGHUP stream ended"),
+        () = recovery => bail!("outcome journal recovery ended"),
     };
     feed.abort();
     identity_reloader.abort();
