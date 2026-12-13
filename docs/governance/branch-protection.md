@@ -4,7 +4,7 @@ What the repository's rulesets enforce and what they do not. Rulesets are owner 
 
 ## Active rulesets
 
-Read from the API on 7 December 2026. Two rulesets.
+The GitHub API returned two active rulesets on 13 December 2026. This snapshot predates activation of the proposed review requirement.
 
 ### Ruleset `main` (28669761), applied 2026-12-07
 
@@ -13,7 +13,7 @@ Read from the API on 7 December 2026. Two rulesets.
 | Targets | `~DEFAULT_BRANCH` and `refs/heads/main`; no excludes |
 | Enforcement | active, no bypass actors |
 | Deletion and force-push | blocked |
-| Pull request | required; 0 approving reviews; review threads must be resolved; stale reviews are dismissed on push; merge, squash and rebase allowed |
+| Pull request | required; 0 approving reviews; review threads must be resolved; stale reviews are dismissed on push; extra approval required for unattributed changes; merge, squash and rebase allowed |
 | Code scanning | CodeQL results required; a security alert of high or higher, or an error, blocks |
 | Code quality | errors block |
 | Copilot code review | requested on pull requests, including drafts; not on push |
@@ -21,7 +21,7 @@ Read from the API on 7 December 2026. Two rulesets.
 
 **Enforces:** no direct push to `main`, no force-push, no merge without green `Verified CI` on an up-to-date head, no merge with unresolved review threads, no merge that CodeQL or code quality fails.
 
-**Does not enforce:** 0 approving reviews required — a PR can be merged by its author. Stays this way until a second maintainer exists.
+At this snapshot GitHub required zero reviews and did not require a fresh approval from someone other than the last pusher. The policy below requires both settings to change.
 
 ### Ruleset `release tags` (28939859), applied 2026-12-07
 
@@ -29,7 +29,7 @@ Targets `refs/tags/v*`. This ruleset permits creating new tags. **Deletion, non-
 
 ## The recommended files
 
-`recommended-ruleset.json` is the source for the `main` rules (the applied ruleset adds CodeQL, code-quality, and Copilot rules). `Verified CI` is the aggregate job of `.github/workflows/verified-ci.yml` — no path filter, runs on every PR, merge group and push to `main`, pinned to the GitHub Actions app (`integration_id` 15368).
+The [recommended baseline](recommended-ruleset.json) retains the observed targets, CodeQL, code quality, Copilot, history protections and status checks. It adds an independent review for every PR. `Verified CI` is the aggregate job of `.github/workflows/verified-ci.yml` — no path filter, runs on every PR, merge group and push to `main`, pinned to the GitHub Actions app (`integration_id` 15368).
 
 `tools/ci/tests/test_governance.py` keeps this file honest:
 
@@ -42,27 +42,52 @@ Targets `refs/tags/v*`. This ruleset permits creating new tags. **Deletion, non-
 
 `tools/ci/tests/test_aggregate_gate.py` runs the aggregate script against each combination of job results.
 
-**Not yet enforced:** required approving reviews (zero until a second maintainer exists), signed commits (until maintainers publish signing keys), code-owner review (`CODEOWNERS` names paths for when it is turned on).
-
 ## Enabling independent review
 
-The [independent review ruleset](independent-review.json) is a proposed
-additional rule for `main`. It has no effect until an owner applies it.
-Keep the existing rulesets, including Verified CI and CodeQL. Replacing
-them with this file would drop their other checks.
+Keep the existing ruleset and its checks. Applying these settings requires an owner.
+CI validates the committed recommendation on every PR. It cannot change or prove live settings.
 
-Before activation, add a second eligible code owner for every protected
-path in [CODEOWNERS](../../CODEOWNERS) and check that both can review
-changes. Test the rule in a staging repository. A pull request by either
-maintainer must remain blocked until another eligible owner approves the
-current revision. Push a new commit, confirm the old approval no longer
-counts and have someone other than the last pusher approve again. Check
-unresolved threads and failed required checks still block the merge.
+1. Confirm a second trusted maintainer has accepted write access and can review the
+   owner's PRs. Sessions using the same GitHub login cannot approve each other's
+   work. With only two maintainers, have the author push all revisions so the other
+   maintainer can approve the latest push.
+2. Rehearse in a staging repository. In the [existing main ruleset](https://github.com/aisecnomad/Nexus-TatarusGate/rules/28669761),
+   require **at least one approving review** and **approval of the most recent
+   reviewable push**. Keep dismissal of stale reviews, resolution of all threads,
+   extra approval for unattributed changes, the existing scan thresholds and
+   strict Verified CI. Keep the bypass list empty.
+   Apply only these two review changes in the live settings once the rehearsal passes.
+   Do not replace the live ruleset with a static copy or lower a stronger review count.
+3. Obtain a fresh export with an identity that can read the bypass list. In a
+   separately reviewed checkout, run the following from the repository root.
 
-After activation, retain the effective ruleset export and the review
-test results here. If the owner needs to withdraw the overlay, remove
-only the additional rule and verify the original protections. Review of
-a pull request does not satisfy the separate two-maintainer release policy.
+```sh
+set -eu
+out="$(mktemp -d)"
+gh api repos/aisecnomad/Nexus-TatarusGate/rulesets/28669761 > "$out/main.json"
+python3 -I tools/ci/check_main_ruleset.py "$out/main.json"
+```
+
+The checker exits nonzero for the December 13 snapshot, a template without the
+repository identity, a missing bypass list or an unmet protection. It checks the
+supplied export offline. The owner must verify the export's source and freshness
+and keep it with the rehearsal results. If GitHub reports a changed policy, review
+the difference before acting. Preserve all stronger protections.
+
+4. On a test PR from each maintainer, confirm an unapproved change is blocked.
+   Push a new revision after approval and confirm another eligible approval is
+   needed. Verify unresolved threads and failed required checks still block the
+   merge. Record the PR links, revisions, reviewer identities and timestamp before
+   updating the snapshot above.
+
+The optional [code owner overlay](independent-review.json) adds a separate
+restriction. Enable it only after a second eligible code owner is listed for
+every protected path in [CODEOWNERS](../../CODEOWNERS) and tested. Removing
+this overlay must leave the baseline independent review in place. Signed
+commits remain pending publication of signing keys. Approval of a pull request
+does not satisfy the separate two-maintainer release policy.
+
+[GitHub ruleset reference](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 
 ## Settings outside rulesets
 

@@ -10,7 +10,7 @@ use support::{build_policy_store, make_request, refund_schema, single_class};
 use tatarus_core::{ActionClass, Effect, GroupName, Reason, RuleId, TraceId, Txn, UnixMillis};
 use tatarus_engine::{
     AdvisorFailure, AdvisorHold, AdvisorVerdict, BudgetLedger, DecisionEngine, EngineDecision,
-    PolicyAdvisorPort,
+    PolicyAdvisorPort, RecordedOutcome,
 };
 use tatarus_policy::{ApproverCount, Approvers, DecisionInput, VerifiedApprovals};
 
@@ -138,4 +138,50 @@ fn advisor_self_hold_stays_a_self_approval_pause() {
     };
     assert_eq!(refusal.reason, Reason::ApprovalRequired);
     assert_eq!(advisor_hold.map(|h| h.approvers), Some(Approvers::SelfUser));
+}
+
+#[test]
+fn advisor_outage_records_a_digest_only_if_cedar_issued_a_permit() {
+    let schema = refund_schema();
+    let mut engine = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default())
+        .with_advisor(true);
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000203").unwrap();
+    let mut advisor = ScriptedAdvisor {
+        next: Err(AdvisorFailure::Timeout),
+    };
+    for (amount, permitted) in [("50.00", true), ("2500.00", false)] {
+        let args = format!(r#"{{"amount_usd": {amount}}}"#);
+        let req = make_request(
+            &schema,
+            &trace,
+            &txn,
+            "usr_0000000000000001",
+            "tenant-a",
+            args.as_bytes(),
+            single_class(ActionClass::FinancialTransaction),
+            Effect::Additive,
+            false,
+        );
+        let out = engine.evaluate_call(&req, &mut advisor, T0);
+        let EngineDecision::Outage { refusal, failure } = out.decision else {
+            panic!("expected advisor outage");
+        };
+        assert_eq!(failure, AdvisorFailure::Timeout);
+        assert_eq!(refusal.reason, Reason::DependencyUnavailable);
+        assert_eq!(refusal.trace_id.as_ref(), Some(&trace));
+        assert_eq!(refusal.retry_after_secs, Some(1));
+        assert_eq!(out.record.outcome, RecordedOutcome::Outage);
+        assert_eq!(out.record.tenant_id, req.tenant_id);
+        assert_eq!(out.record.action_classes, req.tool.classes);
+        assert_eq!(out.record.effect, req.tool.effect);
+        assert_eq!(out.record.input_digest.is_some(), permitted);
+        assert_eq!(
+            out.record.task_grant_digest,
+            req.task_grant.as_ref().map(|g| g.digest())
+        );
+        assert_eq!(out.record.anomaly, None);
+    }
+    assert!(engine.behaviour().counters(&txn).is_none());
+    assert_eq!(engine.budgets().txn_call_count("tenant-a", &txn), 0);
 }

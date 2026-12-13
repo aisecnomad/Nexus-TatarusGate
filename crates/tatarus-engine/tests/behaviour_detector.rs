@@ -713,3 +713,61 @@ fn evicting_history_never_resets_open_call_limits() {
     ));
     assert!(engine.release_rejected_call(next.reservation()));
 }
+
+#[test]
+fn grant_denial_keeps_attempt_history_and_releases_the_slot_and_budget() {
+    let mut engine = engine_with(Profile {
+        max_concurrent_calls: 1,
+        ..OPEN
+    });
+    engine.set_require_task_grants(true);
+    let tree = txn(57);
+    // Reuse the same signed grant and Registry snapshot for both evaluations.
+    let schema = refund_schema();
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let req = make_request(
+        &schema,
+        &trace,
+        &tree,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 1.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let denied = engine.evaluate_call(&req, &mut NoOpAdvisor, T0);
+
+    let EngineDecision::Deny {
+        refusal,
+        policy_denial,
+    } = denied.decision
+    else {
+        panic!("expected task-grant denial");
+    };
+    assert_eq!(refusal.reason, Reason::PolicyDenied);
+    assert_eq!(refusal.stage, Stage::Authorize);
+    assert!(policy_denial.is_none());
+    assert_eq!(denied.record.outcome, RecordedOutcome::Deny);
+    assert_eq!(denied.record.anomaly, None);
+    assert!(denied.record.input_digest.is_some());
+    let counters = engine.behaviour().counters(&tree).unwrap();
+    assert_eq!(counters.total_calls, 1);
+    assert_eq!(counters.in_flight, 0);
+    assert_eq!(engine.budgets().total_used(&key()), 0);
+    assert_eq!(engine.budgets().txn_call_count("tenant-a", &tree), 0);
+    assert!(!engine.close_operation(&req.operation_id, Outcome::NotSent, None));
+
+    // No operation was opened. The same ID and sole slot are still available.
+    engine.set_require_task_grants(false);
+    let retry = engine.evaluate_call(&req, &mut NoOpAdvisor, T0);
+    assert_eq!(denied.record.input_digest, retry.record.input_digest);
+    let accepted = allowed(retry);
+    assert_eq!(
+        denied.record.task_grant_digest,
+        accepted.task_grant_digest()
+    );
+    assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
+    assert!(engine.close_operation(accepted.operation(), Outcome::NotSent, None));
+    assert_eq!(engine.budgets().total_used(&key()), 0);
+}

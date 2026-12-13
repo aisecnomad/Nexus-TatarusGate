@@ -18,9 +18,9 @@ class RulesetRecommendation(unittest.TestCase):
         ruleset = json.loads(
             (ROOT / "docs" / "governance" / "recommended-ruleset.json").read_text()
         )
-        self.assertEqual(
+        self.assertCountEqual(
             ruleset["conditions"]["ref_name"]["include"],
-            ["refs/heads/main"],
+            ["~DEFAULT_BRANCH", "refs/heads/main"],
         )
         contexts = [
             check["context"]

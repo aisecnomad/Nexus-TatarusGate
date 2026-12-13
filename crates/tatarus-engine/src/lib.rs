@@ -30,6 +30,8 @@
 //! task authority and record checks, Gate 5a (Cedar), Gate 5b (advisor), holds,
 //! Gate 5c (budget reservation), permit coverage, Gate 5d (behaviour detector),
 //! Gate 5e (registered tree limits), durable grant debit, then `Allow`.
+//! A post-detector grant denial releases the budget and in-flight slot while
+//! preserving detector history.
 
 pub mod advisor;
 pub mod behaviour;
