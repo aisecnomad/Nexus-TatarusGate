@@ -449,13 +449,24 @@ fn payload_matches(req: &EngineCallRequest<'_>, arguments: &tatarus_canon::Value
     else {
         return false;
     };
-    let Some(params) = message.get("params") else {
+    let Some(top) = message.as_object() else {
         return false;
     };
-    message
-        .get("jsonrpc")
-        .and_then(tatarus_canon::Value::as_str)
-        == Some("2.0")
+    let Some(params) = message
+        .get("params")
+        .and_then(tatarus_canon::Value::as_object)
+    else {
+        return false;
+    };
+    top.iter()
+        .all(|(k, _)| matches!(k, "jsonrpc" | "method" | "params" | "id"))
+        && params
+            .iter()
+            .all(|(k, _)| matches!(k, "name" | "arguments"))
+        && message
+            .get("jsonrpc")
+            .and_then(tatarus_canon::Value::as_str)
+            == Some("2.0")
         && message.get("method").and_then(tatarus_canon::Value::as_str) == Some("tools/call")
         && params.get("name").and_then(tatarus_canon::Value::as_str) == Some(req.tool.name.as_str())
         && params.get("arguments") == Some(arguments)

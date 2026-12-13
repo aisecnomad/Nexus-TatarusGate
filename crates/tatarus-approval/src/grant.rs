@@ -184,7 +184,19 @@ fn check_subject(
     {
         return Err(GrantError::Registry);
     }
-    if grant.issued_at > now || now >= grant.expires_at {
+    // Bound grant lifetime so a compromised issuer or misconfigured ceremony
+    // cannot mint an effectively immortal task grant.
+    const MAX_TASK_GRANT_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+    let ttl_ms = grant
+        .expires_at
+        .as_millis()
+        .checked_sub(grant.issued_at.as_millis())
+        .ok_or(GrantError::Time)?;
+    if grant.issued_at > now
+        || now >= grant.expires_at
+        || ttl_ms <= 0
+        || ttl_ms > MAX_TASK_GRANT_TTL_MS
+    {
         return Err(GrantError::Time);
     }
     if grant.clauses.len() > MAX_DISPLAY_ARGUMENTS {

@@ -714,6 +714,8 @@ impl TokenEndpoint {
     ) -> Result<(), Failure> {
         loop {
             let changed = self.intent_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             if self
                 .with_service(|service| service.holds_intent(operation, digest))
                 .map_err(|ServiceUnavailable| Failure::Unavailable)?

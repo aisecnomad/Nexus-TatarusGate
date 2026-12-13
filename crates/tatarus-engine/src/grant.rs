@@ -83,14 +83,26 @@ impl GrantJournal {
         now: UnixMillis,
     ) -> Option<()> {
         const LIMIT: u64 = 4 * 1024 * 1024;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(self.0.join(grant.to_hex()))
-            .ok()?;
-        file.try_lock().ok()?;
-        let size = file.metadata().ok()?.len();
+        let path = self.0.join(grant.to_hex());
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && (!meta.file_type().is_file() || meta.file_type().is_symlink())
+        {
+            return None;
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).ok()?;
+        file.lock().ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let size = meta.len();
         if size > LIMIT {
             return None;
         }

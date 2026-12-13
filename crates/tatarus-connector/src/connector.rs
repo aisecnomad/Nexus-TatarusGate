@@ -299,7 +299,7 @@ impl Connector {
         peer: &PeerIdentity,
         headers: &HeaderMap,
         body: &[u8],
-    ) -> Result<WriteContext, Refusal> {
+    ) -> Result<(WriteContext, Option<VerifiedOperationEnvelope>), Refusal> {
         let mut context = authorized
             .write
             .take()
@@ -328,10 +328,12 @@ impl Connector {
                 context.0.expires_at = context.0.expires_at.min(task.expires);
             }
         }
-        if let Some(guard) = &self.commit_guard {
-            self.verify_commit_guard(guard, headers, body, authorized, &mut context)?;
-        }
-        Ok(context)
+        let verified_envelope = if let Some(guard) = &self.commit_guard {
+            Some(self.verify_commit_guard(guard, headers, body, authorized, &mut context)?)
+        } else {
+            None
+        };
+        Ok((context, verified_envelope))
     }
 
     async fn tools_call(
@@ -351,14 +353,15 @@ impl Connector {
         };
         // The credential is checked before the arguments are read: an
         // unauthenticated caller learns nothing about what the tool accepts.
-        let mut authorized =
-            match self
-                .authorizer
-                .authorize(headers, peer, tool, body, self.clock.now())
-            {
-                Ok(authorized) => authorized,
-                Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
-            };
+        // Single-use jti replay spend happens only after pre-commit checks pass
+        // so a pre-commit refusal cannot poison jti into resolve-only mode.
+        let mut pending = match self
+            .authorizer
+            .verify(headers, peer, tool, body, self.clock.now())
+        {
+            Ok(pending) => pending,
+            Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
+        };
         let bindings = match HeaderBindings::from_input_schema(
             &tatarus_canon::from_serde_json(&tool.definition())
                 .ok()
@@ -380,7 +383,7 @@ impl Connector {
         let arguments = verified.call().arguments();
         tracing::debug!(
             tool = tool.name(),
-            txn = %authorized.txn,
+            txn = %pending.authorized.txn,
             peer = %peer.spiffe_id(),
             "tool call authorised"
         );
@@ -392,6 +395,10 @@ impl Connector {
                 if arguments.len() != 1 {
                     return invalid_arguments(&id);
                 }
+                let authorized = match self.authorizer.spend(pending, self.clock.now()) {
+                    Ok(authorized) => authorized,
+                    Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
+                };
                 match self.backend.read(&record_id).await {
                     Ok(record) => tool_result(&id, &record, false),
                     Err(error) => backend_failure(&id, error, authorized.operation),
@@ -407,10 +414,35 @@ impl Connector {
                 if arguments.len() != 3 {
                     return invalid_arguments(&id);
                 }
-                let context = match self.write_context(&mut authorized, peer, headers, body) {
-                    Ok(context) => context,
-                    Err(refusal) => return refusal_reply(Some(&id), &refusal),
+                let (context, verified_envelope) =
+                    match self.write_context(&mut pending.authorized, peer, headers, body) {
+                        Ok(parts) => parts,
+                        Err(refusal) => return refusal_reply(Some(&id), &refusal),
+                    };
+                let authorized = match self.authorizer.spend(pending, self.clock.now()) {
+                    Ok(authorized) => authorized,
+                    Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
                 };
+                if !authorized.resolve_only
+                    && let (Some(guard), Some(envelope)) = (&self.commit_guard, &verified_envelope)
+                {
+                    let mut cache = match guard.replay.lock() {
+                        Ok(cache) => cache,
+                        Err(_) => {
+                            return refusal_reply(
+                                Some(&id),
+                                &Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                                    .with_retry_after_secs(1),
+                            );
+                        }
+                    };
+                    if cache.consume(envelope, self.clock.now()).is_err() {
+                        return refusal_reply(
+                            Some(&id),
+                            &Refusal::new(Reason::PolicyDenied, Stage::Authorize),
+                        );
+                    }
+                }
                 // A retry cannot dispatch again, including after a lost reply.
                 // No matching commit may still mean that the first call is in flight.
                 let result = if authorized.resolve_only {
@@ -437,7 +469,7 @@ impl Connector {
         body: &[u8],
         authorized: &Authorized,
         context: &mut WriteContext,
-    ) -> Result<(), Refusal> {
+    ) -> Result<VerifiedOperationEnvelope, Refusal> {
         let denied = || Refusal::new(Reason::PolicyDenied, Stage::Authorize);
         let mut values = headers.get_all(OPERATION_ENVELOPE_HEADER).iter();
         let encoded = values
@@ -481,16 +513,7 @@ impl Connector {
         // A committed note already changed the preview. Only the resource
         // can compare it atomically with a write or resolve a journal entry.
         context.0.expires_at = context.0.expires_at.min(envelope.expires_at());
-        if !authorized.resolve_only {
-            let mut cache = guard.replay.lock().map_err(|_| {
-                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                    .with_retry_after_secs(1)
-            })?;
-            cache
-                .consume(&verified, self.clock.now())
-                .map_err(|_| denied())?;
-        }
-        Ok(())
+        Ok(verified)
     }
 }
 

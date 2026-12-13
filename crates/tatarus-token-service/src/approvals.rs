@@ -276,11 +276,22 @@ impl ApprovalDesk {
             return Err(ApprovalRefusal::OtherCall);
         }
         let request = parse(bytes, &Limits::DEFAULT).map_err(|_| ApprovalRefusal::OtherCall)?;
-        if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        let Some(top) = request.as_object() else {
+            return Err(ApprovalRefusal::OtherCall);
+        };
+        let Some(params) = request.get("params").and_then(Value::as_object) else {
+            return Err(ApprovalRefusal::OtherCall);
+        };
+        if !top
+            .iter()
+            .all(|(k, _)| matches!(k, "jsonrpc" | "method" | "params" | "id"))
+            || !params
+                .iter()
+                .all(|(k, _)| matches!(k, "name" | "arguments"))
+            || request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || request.get("method").and_then(Value::as_str) != Some("tools/call")
-            || request.pointer("/params/name").and_then(Value::as_str)
-                != Some(subject.tool.as_str())
-            || request.pointer("/params/arguments") != Some(&subject.arguments)
+            || params.get("name").and_then(Value::as_str) != Some(subject.tool.as_str())
+            || params.get("arguments") != Some(&subject.arguments)
         {
             return Err(ApprovalRefusal::OtherCall);
         }

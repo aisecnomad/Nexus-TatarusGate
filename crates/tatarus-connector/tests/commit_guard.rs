@@ -416,3 +416,53 @@ async fn commit_guard_rechecks_expiry_at_the_resource_before_writing() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert!(inner.journal().is_empty());
 }
+
+#[tokio::test]
+async fn pre_commit_guard_refusal_does_not_poison_jti_for_valid_retry() {
+    let world = World::new();
+    let mut svc = world.token_service();
+    let mem_backend = backend(world.clock.clone());
+    let record = mem_backend
+        .read(&RecordId::parse(RECORD).unwrap())
+        .await
+        .unwrap();
+    let gateway_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let connector = tatarus_connector::Connector::new(
+        world.authorizer(&svc),
+        mem_backend.clone(),
+        world.clock.clone(),
+    )
+    .unwrap()
+    .with_commit_guard(Arc::new(CommitGuard::new(
+        vec![gateway_key.public_key()],
+        true,
+    )));
+    let gateway = world.gateway_peer().await;
+    let agent = world.agent_peer().await;
+    let body = annotate(5, RECORD, "retry after missing header", "k-0005");
+    let token = world.bound(
+        &mut svc,
+        &gateway,
+        &agent,
+        &body,
+        Some(record.preview_digest().unwrap()),
+    );
+
+    // First presentation omits the signed operation envelope header -> refused before commit.
+    let refused = connector
+        .handle(mcp(&body, Some(&token.compact_jws)), &gateway)
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(mem_backend.journal().is_empty());
+
+    // Presenting the same valid token WITH the signed envelope must commit cleanly
+    // instead of failing with OutcomeUnknown from a poisoned ReplayCache entry.
+    let header = mint_signed_envelope_header(&world, &gateway_key, &body, &token.claims);
+    let committed = connector
+        .handle(guarded(&body, &token.compact_jws, &header), &gateway)
+        .await;
+    assert_eq!(committed.status(), StatusCode::OK);
+    let parsed = body_json(committed).await;
+    assert_eq!(parsed["result"]["structuredContent"]["replayed"], false);
+    assert_eq!(mem_backend.journal().len(), 1);
+}

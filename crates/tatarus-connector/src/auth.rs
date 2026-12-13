@@ -388,6 +388,18 @@ impl Authorizer {
         body: &[u8],
         now: UnixMillis,
     ) -> Result<Authorized, AuthFailure> {
+        let pending = self.verify(headers, peer, tool, body, now)?;
+        self.spend(pending, now)
+    }
+
+    pub(crate) fn verify(
+        &self,
+        headers: &HeaderMap,
+        peer: &PeerIdentity,
+        tool: Tool,
+        body: &[u8],
+        now: UnixMillis,
+    ) -> Result<PendingAuth, AuthFailure> {
         let scope = tool.scope().map_err(|_| AuthFailure::InvalidToken)?;
         let token = bearer(headers).ok_or(AuthFailure::Unauthenticated)?;
         let loaded = self
@@ -439,21 +451,50 @@ impl Authorizer {
             return Err(AuthFailure::InvalidToken);
         }
         let body = sha256(body);
-        let mut authorized = loaded.trust.check_operation(claims, tool, &scope, body)?;
+        let authorized = loaded.trust.check_operation(claims, tool, &scope, body)?;
+        let is_write = authorized.write.is_some();
         let until = UnixMillis::from_secs(claims.exp.saturating_add(REPLAY_GRACE_SECS));
+        Ok(PendingAuth {
+            authorized,
+            is_write,
+            jti: claims.jti.clone(),
+            body,
+            until,
+        })
+    }
+
+    pub(crate) fn spend(
+        &self,
+        mut pending: PendingAuth,
+        now: UnixMillis,
+    ) -> Result<Authorized, AuthFailure> {
         let spend = self
             .replay
             .lock()
             .map_err(|_| AuthFailure::Overloaded)?
-            .spend(&claims.jti, body, until, now, self.replay_capacity)?;
+            .spend(
+                &pending.jti,
+                pending.body,
+                pending.until,
+                now,
+                self.replay_capacity,
+            )?;
         if spend == Spend::Repeat {
-            if authorized.write.is_none() {
+            if !pending.is_write {
                 return Err(AuthFailure::InvalidToken);
             }
-            authorized.resolve_only = true;
+            pending.authorized.resolve_only = true;
         }
-        Ok(authorized)
+        Ok(pending.authorized)
     }
+}
+
+pub(crate) struct PendingAuth {
+    pub(crate) authorized: Authorized,
+    is_write: bool,
+    jti: Jti,
+    body: Sha256Digest,
+    until: UnixMillis,
 }
 
 /// The bearer token in `Authorization`, if the header is exactly one
