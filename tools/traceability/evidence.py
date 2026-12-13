@@ -174,12 +174,13 @@ def check_exist(groups: dict[tuple[str, str], list[str]], lister=listed, ignored
 
 def passed_exactly(stdout: str, paths: list[str]) -> bool:
     """Require every expected name exactly once in a successful Rust test harness."""
-    names = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\. ok$", stdout, re.M)
-    totals = re.findall(
-        r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;",
-        stdout, re.M,
-    )
-    return bool(paths) and totals == [str(len(paths))] and Counter(names) == Counter(paths)
+    summaries = re.findall(r"^test result: (.*)$", stdout, re.M)
+    if not paths or len(summaries) != 1:
+        return False
+    if not re.match(rf"ok\. {len(paths)} passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;", summaries[0]):
+        return False
+    results = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\. (.*)$", stdout, re.M)
+    return Counter(results) == Counter((path, "ok") for path in paths)
 
 
 def manifest_digest(groups: dict[tuple[str, str], list[str]]) -> str:

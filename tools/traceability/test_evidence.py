@@ -178,6 +178,10 @@ class ExactRun(unittest.TestCase):
             self.GOOD.replace("2 passed", "3 passed"),
             self.GOOD.replace("0 ignored", "1 ignored"),
             self.GOOD * 2,
+            self.GOOD + "test first ... ignored, duplicate case\n",
+            self.GOOD + ("running 1 test\ntest other ... ignored\n\n"
+                         "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"),
+            self.GOOD + "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n",
         ):
             with self.subTest(output=output):
                 self.assertFalse(evidence.passed_exactly(output, self.NAMES))
