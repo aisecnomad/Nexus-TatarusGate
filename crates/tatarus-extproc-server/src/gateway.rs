@@ -187,7 +187,7 @@ pub trait Gateway: Send + Sync + 'static {
     fn settle(&self, orphan: Orphan);
 
     /// Takes the outcome record of a sent call. A record that is
-    /// [`OutcomeRecord::Unrecorded`] is the only copy of a signed outcome
-    /// no quorum acknowledged; the gateway retries or reports it.
+    /// [`OutcomeRecord::Unrecorded`] needs operator visibility even if a
+    /// durable journal is also retrying the signed outcome.
     fn outcome_recorded(&self, record: OutcomeRecord);
 }

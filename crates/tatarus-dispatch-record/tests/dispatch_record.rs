@@ -866,3 +866,106 @@ async fn a_key_renewed_for_the_same_pod_closes_a_call_past_the_old_keys_expiry()
     assert_eq!(stored.len(), 2);
     assert!(stored.iter().all(Result::is_ok), "{stored:?}");
 }
+
+#[tokio::test]
+async fn a_restart_retries_the_signed_outcome_without_repeating_the_effect() {
+    use tatarus_wal::outbox::{JournalError, OutcomeJournal};
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcomes");
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let roots = rig.pki.roots.as_ref();
+    let reopen = || OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+    let wal = rig.replicas.client(2, GENEROUS);
+
+    {
+        let journal = reopen();
+        let recorder = rig.recorder.clone().with_outcome_journal(journal.clone());
+        let req = call(dangerous_tool());
+        let fwd = forward(&req, dangerous_tool(), None);
+        let (payload, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+        rig.replicas
+            .timeline
+            .lock()
+            .unwrap()
+            .push(Event::PayloadSent(payload));
+
+        rig.replicas.set_all(Mode::Refuse);
+        let answered = open.answered();
+        let reply = Ok(ResponseReply {
+            tag: echo(answered.tag()),
+            operation: operation(),
+            answer: ResponseAnswer::Release(b"done".to_vec()),
+        });
+        let result = BackendResult {
+            outcome: BackendOutcome::Committed,
+            reference: Some(BackendReference::parse("pay_991").unwrap()),
+        };
+        let (completion, record) = answered.record(result, reply).await.into_parts();
+        assert!(matches!(completion, Completion::Deliver(_)));
+        assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
+        assert_eq!(journal.recover(&wal).await.unwrap(), 1);
+        // Drop even the in-memory copy. Only the on-disk journal survives.
+    }
+
+    let other = rig.pki.signer(&rig.pki.node(&engine()));
+    assert!(matches!(
+        OutcomeJournal::open(&path, other.writer().clone(), roots.clone()),
+        Err(JournalError::Invalid)
+    ));
+    let journal = reopen();
+    assert!(journal.reserve(other.writer()).is_none());
+    rig.replicas.set_all(Mode::Ack);
+    assert_eq!(journal.recover(&wal).await.unwrap(), 0);
+    drop(journal);
+    rig.replicas.set_all(Mode::Refuse);
+    assert_eq!(reopen().recover(&wal).await.unwrap(), 0);
+
+    let sorted = rig.replicas.sorted(roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let recorded = sorted.outcomes[0].statement();
+    assert_eq!(recorded.operation_id, operation());
+    assert_eq!(recorded.outcome, Outcome::Committed);
+    assert_eq!(recorded.time, NOW);
+    assert_eq!(
+        recorded.backend_reference.as_ref().map(|r| r.as_str()),
+        Some("pay_991")
+    );
+    let events = rig.replicas.timeline.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::PayloadSent(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn exhausted_outcome_capacity_stops_dispatch_before_the_intent() {
+    use tatarus_wal::outbox::OutcomeJournal;
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let journal = OutcomeJournal::open(
+        &dir.path().join("outcomes"),
+        writer.clone(),
+        rig.pki.roots.as_ref().clone(),
+    )
+    .unwrap();
+    let slots: Vec<_> = std::iter::from_fn(|| journal.reserve(&writer))
+        .take(4097)
+        .collect();
+    assert_eq!(slots.len(), 4096);
+    let recorder = rig.recorder.clone().with_outcome_journal(journal.clone());
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let refused = recorder.dispatch(fwd, facts()).await.unwrap_err();
+    assert_eq!(refused.refusal().reason, Reason::RecordUnavailable);
+    assert_eq!(rig.replicas.appends_attempted(), 0);
+    drop(slots);
+    assert!(journal.reserve(&writer).is_some());
+}

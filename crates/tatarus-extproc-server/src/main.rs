@@ -86,6 +86,7 @@ use tatarus_net::{
     server_config,
 };
 use tatarus_revocation_api::DistributionClient;
+use tatarus_wal::outbox::OutcomeJournal;
 use tatarus_wal::{MtlsTransport, ReplicaSpec, Replication, WalClient};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -174,7 +175,7 @@ struct ServeArgs {
     #[arg(long)]
     policy_bundle: PathBuf,
     /// A directory that only this user can write and that survives a
-    /// restart. The version guards and the policy floor record are kept here.
+    /// restart. Holds the version guards, policy floor and outcome journal.
     #[arg(long)]
     state_dir: PathBuf,
     /// The revocation authority's distribution service, as host:port.
@@ -313,6 +314,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     let authority_id =
         SpiffeId::parse(&args.revocation_authority_id).context("--revocation-authority-id")?;
     let replication = replication(&args.wal_replicas, args.wal_quorum)?;
+    let journal_dir = args.state_dir.join("dispatch-outcomes");
     let paths = InputPaths {
         trust_roots: args.trust_roots,
         trust_roots_sha256: Sha256Digest::from_hex(&args.trust_roots_sha256)
@@ -389,7 +391,19 @@ async fn run(args: ServeArgs) -> Result<()> {
         Arc::new(MtlsTransport::new(client)),
         Duration::from_millis(args.wal_deadline_ms),
     );
-    let recorder = DispatchRecorder::new(wal, signer, clock.clone(), RecorderConfig::default());
+    let journal = OutcomeJournal::open(
+        &journal_dir,
+        signer.writer().clone(),
+        loaded.trust.roots.clone(),
+    )
+    .context("signed outcome journal")?;
+    let recorder = DispatchRecorder::new(
+        wal.clone(),
+        signer,
+        clock.clone(),
+        RecorderConfig::default(),
+    )
+    .with_outcome_journal(journal.clone());
 
     let engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
     // The client presents this server's identity, so the token is bound to
@@ -489,6 +503,20 @@ async fn run(args: ServeArgs) -> Result<()> {
             }
         }
     };
+    // Start at once on restart. Recovery can outlive a caller but does not
+    // own the connector or any means of repeating the business operation.
+    let recovery = async move {
+        loop {
+            let remaining = match journal.recover(&wal).await {
+                Ok(remaining) => remaining,
+                Err(error) => break Err::<(), _>(error),
+            };
+            if remaining > 0 {
+                tracing::warn!(remaining, "signed outcomes awaiting WAL quorum");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
     let report = tokio::select! {
         report = serve(
             listener,
@@ -498,6 +526,7 @@ async fn run(args: ServeArgs) -> Result<()> {
             stopped(terminate, interrupt),
         ) => report,
         () = reloads => bail!("the SIGHUP stream ended"),
+        result = recovery => return result.context("outcome journal recovery"),
     };
     feed.abort();
     identity_reloader.abort();

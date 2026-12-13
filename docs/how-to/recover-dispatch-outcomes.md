@@ -1,0 +1,52 @@
+# Recover signed outcomes on the Release 1a gateway
+
+The processing server opens `dispatch-outcomes` under its existing `--state-dir`.
+Give each writer its own private persistent volume. Keep the same volume,
+trust roots and writer identity across a process restart. The writer is
+the workload and pod UID, or the workload and key if the certificate omits
+the pod. A writer change needs a separate, planned handover after draining.
+Reserve space for 4,096 frames of up to 64 KiB each plus a full replacement
+generation and filesystem overhead. Monitor free space and the backlog.
+
+Before dispatch, the recorder reserves one journal slot. Exhaustion stops
+new recorded calls before the intent. After the backend responds, the
+recorder signs the outcome and appends it and its certificate chain to the
+local framed log before requesting WAL acknowledgement. Only a WAL quorum
+counts as durable for the caller. Compaction reclaims capacity after quorum.
+The service starts recovery on restart and waits one second between passes.
+A pass resubmits each outstanding signed envelope to the WAL. An interrupted
+pass can resend an acknowledged envelope. Replicas deduplicate by digest.
+
+## Respond to an unrecorded outcome
+
+1. Preserve the business response and the `x-tatarus-operation` value when
+   `x-tatarus-outcome-record` is `unrecorded`. Gate 8 can still withhold the
+   response. This signal concerns recording alone. Never repeat a tool
+   action based on it. A disconnected caller may receive no signal.
+2. Restore WAL connectivity and monitor `signed outcomes awaiting WAL quorum`
+   on stderr. Inspect the operation in the [replica union](reconcile-replicas.md)
+   and independently check the connector's backend. Continue reconciliation
+   until the observed effect and the signed records agree.
+3. If signing failed, the process stopped before staging, storage failed, a
+   tail was repaired, or a replica refuses an expired chain, preserve the
+   journal and investigate the outstanding intent. A storage failure stops
+   new admissions. A malformed complete entry or a different writer blocks
+   startup. Do not erase the directory, replace a signature or infer success
+   from an empty backlog.
+
+## Check before qualifying RC-7
+
+Run `cargo test --locked -p tatarus-dispatch-record --test dispatch_record`
+and `cargo test --locked -p tatarus-extproc-server --test server_path`.
+These exercise local recovery and the processing protocol with fixtures.
+The service binary enables the journal. Library embedders must attach it
+and schedule recovery explicitly.
+
+On the selected deployment, capture the immutable candidate identity and
+the client, connector, WAL and backend observations for one reversible
+annotation. Observe both restored quorum and a process restart using the
+same volume. Confirm one backend effect, unchanged operation and digest,
+the caller signal through stock Envoy, and a closed reconciliation record.
+Measure the added local sync cost under representative load. Record the
+results and limitations under RC-7 and RC-10. This procedure grants no
+deployment qualification.

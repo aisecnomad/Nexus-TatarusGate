@@ -11,6 +11,7 @@ use tatarus_pep::{
     Answered, Budget, CallTag, Completion, Dispatched, Forward, Orphan, Port, Refused,
     ResponseReply, Target,
 };
+use tatarus_wal::outbox::{OutcomeJournal, OutcomeSlot};
 use tatarus_wal::statement::{BackendReference, DispatchIntent, DispatchOutcome};
 use tatarus_wal::{Durable, NodeSigner, SignerError, Statement, WalClient, WalError, WalRecord};
 
@@ -34,6 +35,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct DispatchRecorder {
     inner: Arc<Inner>,
+    journal: Option<Arc<OutcomeJournal>>,
 }
 
 impl fmt::Debug for DispatchRecorder {
@@ -65,7 +67,17 @@ impl DispatchRecorder {
                 clock,
                 config,
             }),
+            journal: None,
         }
+    }
+
+    /// Reserve durable retry space before each recorded dispatch. All
+    /// subsequent clones share this journal. The owner must run recovery
+    /// periodically with the same WAL client.
+    #[must_use]
+    pub fn with_outcome_journal(mut self, journal: Arc<OutcomeJournal>) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     /// The enforcement point whose key signs the records.
@@ -90,7 +102,8 @@ impl DispatchRecorder {
     /// [`OutcomeRecord::Unrecorded`], and reconciliation reports the intent.
     ///
     /// # Errors
-    /// Returns [`SignerError::NodeMismatch`] if `next` belongs to a different node identity, or
+    /// Returns [`SignerError::NodeMismatch`] if `next` belongs to a different node identity,
+    /// changes the writer bound to an attached outcome journal, or
     /// [`SignerError::KeyNotInForce`] if `next` is not valid at the current clock or does not
     /// extend key validity relative to the current signer.
     pub fn rotate_signer(&self, next: NodeSigner) -> Result<(), SignerError> {
@@ -106,6 +119,9 @@ impl DispatchRecorder {
             .signer
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.journal.is_some() && next.writer() != guard.writer() {
+            return Err(SignerError::NodeMismatch);
+        }
         if next.not_after() < guard.not_after() {
             return Err(SignerError::KeyNotInForce);
         }
@@ -266,6 +282,15 @@ impl DispatchRecorder {
             .intent(operation, target, facts, request_digest, now)
             .map_err(IntentFailure::unsigned)?;
         let signer = self.current_signer();
+        let slot = self
+            .journal
+            .as_ref()
+            .map(|journal| {
+                journal
+                    .reserve(signer.writer())
+                    .ok_or_else(|| IntentFailure::unsigned(Reason::RecordUnavailable))
+            })
+            .transpose()?;
         let record = signer
             .sign(&Statement::Intent(intent), self.inner.clock.as_ref())
             .map_err(|error| IntentFailure::unsigned(error.reason()))?;
@@ -274,6 +299,7 @@ impl DispatchRecorder {
                 time: now,
                 durable,
                 signer,
+                slot,
             }),
             Err(error) => {
                 // The intent may be on a minority of replicas. A signed
@@ -403,7 +429,7 @@ impl DispatchRecorder {
     async fn close(
         &self,
         operation: &OperationId,
-        written: Option<&Written>,
+        written: Option<Written>,
         outcome: Outcome,
         backend_reference: Option<BackendReference>,
         response_withheld: bool,
@@ -422,7 +448,11 @@ impl DispatchRecorder {
         let Some(record) = pending.record.as_ref() else {
             return OutcomeRecord::Unrecorded(pending);
         };
-        match self.inner.wal.append(record).await {
+        let result = match written.slot {
+            Some(slot) => slot.append(&self.inner.wal, record).await,
+            None => self.inner.wal.append(record).await,
+        };
+        match result {
             Ok(durable) => OutcomeRecord::Durable(durable),
             Err(error) => {
                 pending.cause = UnrecordedCause::NoQuorum(error);
@@ -453,6 +483,7 @@ impl IntentFailure {
 
 #[derive(Debug)]
 struct Written {
+    slot: Option<OutcomeSlot>,
     time: UnixMillis,
     durable: Durable,
     /// The signer of the intent, which is the instance of the node the
@@ -552,7 +583,7 @@ impl OpenIntent {
         } = self;
         let refused = dispatched.not_sent();
         let record = recorder
-            .close(&operation, written.as_ref(), Outcome::NotSent, None, false)
+            .close(&operation, written, Outcome::NotSent, None, false)
             .await;
         Closed {
             value: refused,
@@ -572,7 +603,7 @@ impl OpenIntent {
         } = self;
         let refused = dispatched.no_answer();
         let record = recorder
-            .close(&operation, written.as_ref(), Outcome::Unknown, None, false)
+            .close(&operation, written, Outcome::Unknown, None, false)
             .await;
         Closed {
             value: refused,
@@ -679,7 +710,7 @@ impl AnsweredIntent {
         let record = recorder
             .close(
                 &operation,
-                written.as_ref(),
+                written,
                 backend.outcome.into(),
                 backend.reference,
                 withheld,
@@ -782,7 +813,7 @@ impl IntentByDigest {
         self.recorder
             .close(
                 &self.operation,
-                self.written.as_ref(),
+                self.written,
                 outcome,
                 backend_reference,
                 response_withheld,
