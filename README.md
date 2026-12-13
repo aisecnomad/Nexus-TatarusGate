@@ -144,14 +144,24 @@ The repository applies these checks to its own dependencies and build pipeline. 
 
 ## Quick start
 
-Use a Unix system with Rust installed via rustup. The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.24 or newer, cgo and a C compiler.
-
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
 cd Nexus-TatarusGate
 ```
 
-**Build and test** (pinned Rust `1.100.0` toolchain):
+### Try a governed MCP call
+
+On Unix with Python 3.12, `venv` and access to the pinned wheels, run the [reference gateway](reference/README.md) from the repository root.
+
+```bash
+python3.12 -I reference/demo.py
+```
+
+The demo checks a catalog read (HTTP 200), revokes the transaction, repeats the call (HTTP 401) and verifies seven signed records. It removes the temporary environment and keys on exit. This single-tenant, read-only demo runs on loopback. [Release 1a](docs/release-contract.md) has a separate deployment contract.
+
+### Build and test the workspace
+
+Use a Unix system with Rust installed via rustup (pinned toolchain `1.100.0`). The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.24 or newer, cgo and a C compiler.
 
 ```bash
 cargo build --workspace --locked
