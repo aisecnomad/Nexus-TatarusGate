@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
+from test_qualify_1a import stage, write, read
 import release_candidate as candidate
 
 
@@ -27,8 +28,6 @@ class Review(unittest.TestCase):
             (self.binaries / name).write_bytes(name.encode())
         self.manifest = self.root / "deployment"
         self.manifest.write_bytes(b"manifest")
-        for gate in acceptance.RELEASE_1A:
-            (self.root / gate).write_bytes(gate.encode())
         self.git("init", "--quiet", "--initial-branch=main")
         self.git("remote", "add", "origin", "https://github.com/aisecnomad/Nexus-TatarusGate.git")
         self.git("commit", "-q", "--allow-empty", "-m", "test")
@@ -51,6 +50,9 @@ class Review(unittest.TestCase):
             ] + [{"id": "RMP-112", "phase": "4", "result": None}],
         }
         self.enterContext(patch.object(acceptance, "load", return_value=self.observations))
+        self.enterContext(patch("release_drills.DAYS", 1))
+        self.enterContext(patch("release_drills.MINUTES", 2))
+        stage(self.root, self.observations)
 
     def git(self, *args):
         return subprocess.run(
@@ -91,7 +93,7 @@ class Review(unittest.TestCase):
             "tatarus-wald", "tatarusctl",
         })
         self.observations["gates"][0]["result"]["conditions"] = "different workload"
-        with self.assertRaisesRegex(ValueError, "signature"):
+        with self.assertRaisesRegex(ValueError, "RC-1"):
             candidate.check(self.args)
 
     def test_no_repeated_key_even_under_another_comment(self):
@@ -105,7 +107,7 @@ class Review(unittest.TestCase):
         record = self.prepare()
         self.sign("maintainer-2", record, candidate.REVIEW)
         report = self.root / "RC-10"
-        report.write_bytes(b"another report")
+        report.write_bytes(report.read_bytes() + b"\n")
         with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
             candidate.check(self.args)
         report.unlink()
@@ -168,6 +170,8 @@ class Review(unittest.TestCase):
     def test_acceptance_report_supplies_only_release_claims_to_review(self):
         results = {row["id"]: row["result"] for row in self.observations["gates"][:-1]}
         results["RC-9"]["level"] = "independent"
+        index = self.root / "RC-9"
+        write(index, read(index) | {"result": results["RC-9"]})
         matrix = {
             "schema_version": 1, "route": "pilot",
             "claims": {key: ["team", "check"] for key in results},

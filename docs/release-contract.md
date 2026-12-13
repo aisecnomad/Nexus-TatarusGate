@@ -32,7 +32,8 @@ Each claim has one of three states.
 
 **Progress is the number of claims shown on the path. Today that number is 0 of 10.**
 The [acceptance matrix](traceability/acceptance.json) has no deployment candidate or recorded
-results. The [evidence guide](traceability/acceptance.md) describes how to register a run.
+results. [Check the measured observations](how-to/qualify-release-1a.md) before
+[registering a run](traceability/acceptance.md).
 
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
 Token Service and first-party connector over loopback. The default route reads a record. With a
@@ -202,11 +203,12 @@ the record is written.
   [journals signed outcomes](how-to/recover-dispatch-outcomes.md) before the WAL attempt
   and retries the same records after restart. The [server tests](../crates/tatarus-extproc-server/tests/server_path.rs)
   check that delivered and withheld replies signal an unrecorded outcome.
+  A crash before staging or a signing or storage failure can leave an intent open.
   Reconcile an unknown result with the backend before retrying an action.
 - State: **Shown in a library** for the intent, signed-record recovery and the processing server's
-  reply. Caller notification through stock Envoy and recovery on persistent deployment
-  storage still need deployment evidence. A crash before staging or a signing or storage
-  failure can leave an intent open.
+  reply. A deployment must still demonstrate the caller signal through stock Envoy,
+  recovery with the same writer identity and persistent volume after restart, and a
+  single backend effect.
 
 ### RC-8. The floor check is probes and structural subsumption
 

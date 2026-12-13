@@ -24,7 +24,10 @@ A release reviewer must verify the linked evidence, signatures, conditions and e
 
 ## Candidate review
 
-For a Release 1a review, follow the [binary comparison and review procedure](../how-to/review-release-candidate.md).
+For Release 1a, [check the observations](../how-to/qualify-release-1a.md)
+before submitting the candidate and results for review. The
+[binary comparison and review procedure](../how-to/review-release-candidate.md)
+repeats the checks against the registered rows.
 It requires the complete set of ten deployed passes for the selected
 commit, manifest and environment. The dashboard remains available for
 partial records during engineering. Phase 4 and 5 operational exercises
