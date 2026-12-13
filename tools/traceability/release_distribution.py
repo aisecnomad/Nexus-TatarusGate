@@ -153,6 +153,14 @@ def check(args: argparse.Namespace) -> bytes:
         review_digest = args.review_sha256
         if not gate.SHA256_RE.fullmatch(review_digest):
             raise ValueError("expected the approved candidate review SHA-256")
+        # Keep private candidate reports out of the public package. The role
+        # checks below require each of the three permitted signatures.
+        for directory, allowed in (
+            (args.proofs, {"builder.sig", "distribution"}),
+            (args.proofs / "distribution", {"maintainer-1.sig", "maintainer-2.sig"}),
+        ):
+            if directory.is_symlink() or any(p.name not in allowed for p in directory.iterdir()):
+                raise ValueError("unexpected contents in public proofs")
         build = candidate.inventory(args.binaries, args.tag, args.commit)
         builder = candidate.verify_role("builder", args.trust, args.proofs,
                                         candidate.encode(build), candidate.BUILD)

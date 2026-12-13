@@ -155,6 +155,18 @@ class Distribution(unittest.TestCase):
             dist.check(self.args)
         self.assertFalse(self.external)
 
+    def test_public_proofs_exclude_private_review_files(self):
+        report = self.args.proofs / "RC-1"
+        report.write_bytes(b"private deployment report")
+        self.approve()
+        self.external.clear()
+        with self.assertRaisesRegex(ValueError, "public proofs"):
+            dist.check(self.args)
+        report.rename(self.args.proofs / "distribution" / "RC-1")
+        with self.assertRaisesRegex(ValueError, "public proofs"):
+            dist.check(self.args)
+        self.assertFalse(self.external)
+
     def test_candidate_and_every_attachment_are_signed(self):
         self.approve()
         self.args.review_sha256 = "4" * 64
