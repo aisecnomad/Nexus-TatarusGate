@@ -1,347 +1,340 @@
 # Deployment, Operations & Availability
 
-> **Pre-Release 1a.** No Helm chart or production runbook bundle published yet. See [Kernel Status](kernel/status.md). These are target topologies. The [Release 1a contract](release-contract.md) covers only the stock Envoy path on one cluster. The fork and sidecar remain experimental.
+> **Scope: Pre-Release 1a.** No Helm chart or production runbook bundle has been published yet. The [Release 1a contract](release-contract.md) qualifies **one path only**: stock Envoy on a single cluster handling buffered MCP `tools/call`. The `agentgateway` fork, sidecar, middleware, hooks, and global revocation tier are experimental; see [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
 
-For the engineer who deploys, operates, and gets paged for TatarusGate. See also [Architecture](architecture.md) and [Roadmap](roadmap.md).
+This guide is for platform engineers and SREs who deploy, size, and get paged for TatarusGate. For component design, see [Architecture](architecture.md); for compromise analysis, see [Security Model](security-model.md).
 
 ---
 
-## Deployment Topologies
+## Deployment topologies
 
-| Topology | Where It Runs | Shape | Use Case |
-|----------|--------------|-------|----------|
-| **Kubernetes, explicit gateway** | Production default | agentgateway fork at ingress, a gateway between services, and an egress enforcement point. SPIFFE mTLS. Configured via Kubernetes Gateway API resources, updated over xDS without dropping streams. | Production Kubernetes clusters |
-| **Kubernetes + Istio ambient** | Preview until qualified | A waypoint per namespace. Upstream takes workload certs from Istio's CA; Istio's built-in waypoint class does not apply TatarusGate policy. Qualified after first release. | Organisations already on Istio ambient |
-| **Existing Envoy estate** | Beside the Envoy fleet | TatarusGate's external authorization and external processing servers, with the same Engine and trust services | Organisations running Envoy, Envoy Gateway, or Agent Router |
-| **Sidecar** | VMs, batch, other clusters | One enforcement point and Engine beside the agent, with policy pulled from the administration point | Agents outside Kubernetes |
-| **Developer machines / CI** | Workstations, CI runners | Hook program + local Engine daemon, installed and locked through device management | Coding agents (Claude Code and Codex CLI first; others follow) |
-| **Standalone** | Air-gapped, edge, evaluation | One static binary + a YAML file, a local signed policy bundle, and only the services the site needs. Each release is specified to ship a parity table for Kubernetes and file-configured modes. | Air-gapped sites, edge deployments, evaluation |
+```mermaid
+flowchart TB
+    subgraph AgentNS["Agent & Sandbox Namespace (Default-Deny Egress · No Ambient Creds)"]
+        AG["Agent Pod (SPIFFE SVID)"]
+        SB["MCP Sandbox Pod (Egress Locked)"]
+    end
+
+    subgraph EdgePool["Enforcement Pool (3 AZs · Separate Pools by Trust Tier)"]
+        PEP["Envoy / Gateway + Engine"]
+    end
+
+    subgraph TrustPool["Trust & Inspection Services (3 AZs)"]
+        TS["Token Service (3+ replicas)"]
+        RS["Revocation Service (3+ replicas · Reserved)"]
+        TV["Token Vault"]
+        FP["Fast-Path GPU Pool / Deep-Path Auditor"]
+    end
+
+    subgraph Stores["State Stores (3 AZs)"]
+        PG["PostgreSQL Primary + 2 Sync Replicas"]
+        VS["Valkey Security (Signed · No Evict)"]
+        VV["Valkey Volatile (Cache)"]
+        WAL["Receipt WAL (3-AZ Quorum)"]
+    end
+
+    subgraph SeparateDomain["Separate Administrative Domain"]
+        OLS["Object-Lock Storage (Receipts & Checkpoints)"]
+        KMS["FIPS 140-3 L3 HSM / KMS"]
+    end
+
+    AG -->|"mTLS"| PEP
+    PEP --> TS
+    PEP --> RS
+    PEP --> TV
+    PEP --> FP
+    PEP --> WAL
+    PEP --> SB
+    TS --> PG
+    PEP --> VS
+    PEP --> VV
+    WAL --> OLS
+    TS --> KMS
+```
+
+| Topology | Maturity | Shape | Best for |
+|----------|----------|-------|----------|
+| **Existing Envoy estate** | **Release 1a path** | TatarusGate `ext_authz` + `ext_proc` servers beside Envoy, Envoy Gateway, or Agent Router | Production Envoy estates; Release 1a qualification |
+| **Kubernetes, explicit gateway** | Target default (fork experimental) | Thin `agentgateway` fork at ingress/east-west/egress with SPIFFE mTLS, Gateway API, zero-drop xDS | Dedicated Kubernetes AI clusters |
+| **Kubernetes + Istio ambient** | Preview (post-R1a) | Waypoint per namespace using Istio CA workload certs (Istio's built-in waypoint does not run TatarusGate policy) | Estates already standardized on Istio ambient |
+| **Sidecar** | Experimental | PEP + Engine beside each agent, pulling signed policy from PAP | VMs, batch jobs, non-Kubernetes clusters |
+| **Workstations / CI** | Planned (Phase 4) | Local hook program + locked Engine daemon via MDM | Coding agents (Claude Code, Codex CLI) |
+| **Standalone** | Planned | Single static binary + YAML + signed local policy bundle (ships with Kubernetes parity table) | Air-gapped sites, edge, evaluation |
 
 ### Topology by agent archetype
 
-Different agent architectures present different control surfaces. The topology maps to four common archetypes:
+Every production agent requires four invariant controls — **Agent Identity with RFC 8693 OBO**, **Context Guardrails**, **Default-Deny Egress**, and **Observability** — plus archetype-specific enforcement tailored to its threat surface:
 
-| Archetype | Primary enforcement | Key controls | Why |
-|-----------|-------------------|--------------|-----|
-| **RAG assistant** | Gateway | Data zones, spotlighting, taint, fast-path inspection | Use the verified source and signed grant to assign a zone. Treat content without a valid source grant as Zone 3. Spotlighting and taint tracking limit how the agent can use it. |
-| **Browser / computer-use agent** | Gateway + boundary sidecar | Sandbox, egress enforcement, action classes, human approval | The agent can reach arbitrary URLs and interact with live systems. Egress default-deny and sandbox isolation bound the blast radius. |
-| **Coding agent (IDE / CI)** | Advisory hook + gateway or boundary sidecar | Tool pins, code-execution action class, hop budget, kill switch | A hook can advise and record. Require remote high-impact actions to cross a gateway or a sidecar that meets the boundary conditions in the [specification](spec/architecture.md). |
-| **Multi-agent orchestrator** | Gateway | Delegation tokens, hop budget, per-tree taint, kill by tree | Each delegation narrows authority. The [hop budget](spec/architecture.md#what-spends-a-hop) has a default of 2 hops and a ceiling of 3. Calls to agents and agentic tool servers spend a hop. |
+| Archetype | Primary enforcement | Key controls | Operational specifics |
+|-----------|-------------------|--------------|-----------------------|
+| **RAG assistant** | Gateway | RFC 8693 OBO retrieval, data zones, spotlighting, taint, L7 egress | Closes the vector-store **Confused Deputy** by querying with the caller's delegated identity (never a broad index service account); use L7 tenant-restriction egress (`s3:ResourceAccount` / TLS SNI) and strict UI CSP against client-side Markdown image exfiltration; no execution sandbox needed while strictly read-only |
+| **Browser / computer-use agent** | Browser harness (CDP PEP) + boundary sidecar / microVM | Ephemeral microVM sandbox, default-deny egress, origin/verb/field policy, human approval, kill switch | Raw `click(x, y)` carries no tool schema, so the PEP moves into the browser harness (unless wrapped as a managed browser tool); enforce ephemeral per-task profiles (zero persistent user sessions), block credential/payment autofill, and redact DOM/screenshots **before** they enter model context |
+| **Coding agent (IDE / CI)** | Centrally managed hook + gateway or boundary sidecar | Tool pins, `code_execution` class, disposable sandbox, hop budget, kill switch | **IDE-resident:** push signed hooks via MDM (never trust repo-editable `.clauderc`/`.cursorrules`) and strip ambient developer SSH/env secrets. **CI-resident:** forbid write access to `.github/workflows/*` and enforce per-job short-lived OIDC only. Remote high-impact calls must cross a non-bypassable gateway or boundary sidecar ([Specification](spec/architecture.md)) |
+| **Multi-agent orchestrator** | Gateway (full 10-component ACP) | Delegation tokens, hop budget, per-tree taint, signed shared memory, AgentBOM, kill by tree | Authority narrows per hop; [hop budget](spec/architecture.md#what-spends-a-hop) has a default of 2 hops and a ceiling of 3 (agents and `agentic: true` tool servers spend a hop). Treat shared vector/graph memory as an untrusted boundary (scan on read and write; sign entries with producing SVID) |
 
----
+**Archetype drift triggers (mandatory Agent Card & Registry re-review):**
 
-## Network Security
-
-Bypass is closed at the network layer, not by convention.
-
-- **Default-deny egress.** Agent and sandbox namespaces get a default-deny network policy with the enforcement point as the only allowed destination.
-- **No ambient credentials.** Provider and SaaS credentials exist only in the Token Vault. A workload that bypasses the gateway has nothing to authenticate with.
-- **Privileged pods refused.** Agent and sandbox namespaces refuse privileged, host-network, and host-path pods — network policy cannot confine these.
-- **CNI tested.** The deployment record names the CNI that was tested to enforce egress policy. Discovery scans verify the control; they do not replace it.
+- **Orchestration change** that raises effective autonomy even without adding tools.
+- **RAG assistant gains a write tool, code interpreter, or shell** → moves at minimum to Coding profile; sandbox becomes mandatory.
+- **Agent gains browser or computer-use control** → ephemeral browser-session and CDP-level policy rules apply.
+- **Agent gains sub-agent spawning or A2A invocation** → moves to Multi-Agent Orchestrator; full control plane applies.
 
 ---
 
-## Multi-Tenancy
+## Network security
 
-A tenant is a Kubernetes namespace. Everything is scoped per tenant:
+Bypass must be closed at the network layer, never by convention. These prerequisites are **Assumed** environmental controls owned by the cluster operator:
 
-- Policies, budgets, caches, taint state
-- Keys, vault entries, audit partitions
-- Registry entries and AgentBOM inventory
-
-The **platform floor** sits above all tenants — forbid-only rules that no team policy can override, signed by two platform signers.
-
-**Trust tier separation.** Enforcement points serving internal, partner, and untrusted traffic are separate deployments with their own identities and network policies. An untrusted-tier pool cannot reach an internal backend.
+- **Default-deny egress:** Agent and sandbox namespaces allow egress **only** to the enforcement point.
+- **Zero ambient credentials:** Model provider and SaaS credentials live solely in the Token Vault; a workload bypassing the gateway holds nothing to authenticate with.
+- **No privileged pods:** Admission denies `privileged`, `hostNetwork`, and `hostPath` in agent/sandbox namespaces (network policy cannot confine them).
+- **Verified CNI:** The deployment record names the CNI tested to enforce egress policy. Discovery scans detect drift; they do not replace network enforcement.
 
 ---
 
-## Scale and Placement
+## Multi-tenancy and placement
 
-- **Enforcement points** scale horizontally on active streams and CPU, across availability zones.
-- **Trust services** (Token Service, Revocation service) run at least 3 replicas across 3 availability zones.
-- **Fast-path and deep-path** inspection services scale on their own dedicated hardware (GPUs for fast-path classifiers).
-
----
-
-## State Stores
-
-| Store | Holds | Resilience |
-|-------|-------|------------|
-| **PostgreSQL, primary** | Registry, pins, AgentBOM index, delegation records with taint watermark, tickets, approvals, running totals for high-impact limits, revocation list copy, audit index | Synchronous replicas in 3 zones. Auto failover <60 s with no data loss. Old primary fenced before new one accepts writes. Record reads served by sync replica. |
-| **PostgreSQL, memory** | Memory provenance index | Same as above, separate database |
-| **Valkey, security instance** | Taint flags, budget counters, read leases | Replicated. Records are signed by the writing node and never evicted. After failover, every live tree counts as tainted until confirmed against the watermark. |
-| **Valkey, volatile instance** | Rate counters, replay caches, fast-path window cache, block digests, argument index | Replicated. Loss costs performance, never safety. |
-| **Receipt WAL** | Dispatch intents and outcomes of high-impact calls, approvals, mints | Replicated log across 3 zones. Writes acknowledged by quorum. An intent is written before dispatch. |
-| **Object-lock storage** | Decision receipts and checkpoints | Multi-zone, under a **different administrative domain** from the gateway |
-| **Kubernetes API** | Gateway API resources, TatarusGate CRDs | Cluster's own etcd |
-
-> Valkey is used instead of Redis for its BSD licence. Security state (Valkey security) is kept apart from caches (Valkey volatile). Engines in middleware, hook daemons, and cooperative sidecars write no security state themselves — they report to a gateway or boundary sidecar, which writes the record.
+- **Namespace isolation:** One Kubernetes namespace = one tenant. Policies, budgets, caches, taint state, keys, vault entries, audit partitions, and AgentBOM inventories are strictly namespace-scoped.
+- **Platform floor:** Forbid-only rules signed by two platform signers sit above all tenants and cannot be relaxed by any team bundle.
+- **Trust-tier pools:** Separate enforcement pools (distinct SPIFFE identities and network policies) serve internal (Tiers 0–1), partner (Tier 2), and untrusted (Tier 3) traffic so an untrusted pool cannot reach internal backends.
+- **Zone redundancy:** Run enforcement points horizontally across AZs; run Token Service and Revocation Service with ≥ 3 replicas across 3 AZs; place fast-path classifiers on dedicated GPU nodes.
 
 ---
 
-## Availability Model
+## State stores
 
-Availability is **derived from dependencies**, not asserted. A call succeeds only if every fail-closed dependency on its path answers.
+| Store | Data held | Resilience & failover behavior |
+|-------|-----------|-------------------------------|
+| **PostgreSQL (primary)** | Registry, pins, AgentBOMs, delegation records + taint watermark, tickets, approvals, cumulative totals, revocation copy, audit index | 3-AZ sync replicas; fenced auto-failover < 60 s (zero RPO). During failover live trees count as tainted; new trees/approvals wait. |
+| **PostgreSQL (memory)** | Memory provenance index | 3-AZ sync replicas (separate DB). Down = reads become Zone 3, writes return `503`. |
+| **Valkey (security)** | Signed taint flags, budget counters, read leases (never evicted) | Replicated. After failover every live tree counts as tainted until watermark confirmation. |
+| **Valkey (volatile)** | Rate counters, replay caches, fast-path window cache | Replicated. Loss degrades performance only, never safety. |
+| **Receipt WAL** | High-impact dispatch intents, outcomes, approvals, mints | 3-AZ quorum log; intent written before dispatch. Down = `503`. |
+| **Object-lock storage** | Decision receipts and Merkle checkpoints | Multi-zone under a **separate administrative domain** from the gateway. |
+| **Kubernetes API** | Gateway API resources and TatarusGate CRDs | Cluster etcd. |
 
-### Dependency Budgets
+> **Note:** Valkey is used over Redis for its BSD licence. Security state and volatile caches must never share an instance. Advisory engines (middleware, hooks, cooperative sidecars) never write security state directly — gateways write authoritative records.
+
+---
+
+## Availability model
+
+TatarusGate derives availability mathematically from fail-closed dependencies instead of asserting arbitrary nines. A request succeeds only if every fail-closed dependency on its path answers within deadline.
+
+### Dependency budgets (targets)
 
 | Dependency | Budget | Model / Read-Only | Governed Tools | High-Impact |
-|-----------|--------|-------------------|----------------|-------------|
+|-----------|:------:|:-----------------:|:--------------:|:-----------:|
 | Enforcement point + Engine | 99.99% | Yes | Yes | Yes |
 | Token Service (incl. record reads) | 99.99% | Yes | Yes | Yes |
 | PostgreSQL write path | 99.99% | Yes | Yes | Yes |
 | Fast-path service | 99.98% | Yes | Yes | Yes |
-| Vault / vault adapter | 99.99% | Within a 60 s lease (excluded from product) | Yes | Yes |
+| Vault / vault adapter | 99.99% | Rides 60 s lease | Yes | Yes |
 | Relationship store | 99.99% | No | Yes | Yes |
 | Revocation freshness | 99.99% | No | No | Yes |
 | Receipt WAL | 99.99% | No | No | Yes |
 | Deep-path service | 99.95% | No | No | Yes |
 
-### Derived Availability
+### Derived route availability
 
-| Route Class | Product Formula (Independent) | Derived | Target SLA | Allowed Downtime per 30 Days (from Target SLA, 43,200 min) |
-|------------|-------------------------------|---------|------------|------------------------------------------------------------|
-| Model / read-only | `0.9999^3 * 0.9998` (Vault rides 60 s lease) | 99.95% (`99.9500%`) | **99.95%** | ~22 minutes (exact: 21.6 min) |
-| Governed tool calls | `0.9999^5 * 0.9998` | 99.93% (`99.9300%`) | **99.9%** | ~43 minutes (exact: 43.2 min; Derived = 30.2 min) |
-| High-impact calls | `0.9999^7 * 0.9998 * 0.9995` | 99.86% (`99.8600%`) | **99.85%** | ~65 minutes (exact: 64.8 min; Derived = 60.5 min) |
+| Route class | Independent product formula | Derived | Target SLA | Monthly error budget (30 d = 43,200 min) |
+|------------|-----------------------------|:-------:|:----------:|------------------------------------------|
+| **Model / read-only** | `0.9999^3 * 0.9998` | 99.9500% | **99.95%** | ~22 min (21.6 min) |
+| **Governed tool calls** | `0.9999^5 * 0.9998` | 99.9300% | **99.9%** | ~43 min (43.2 min; derived 30.2 min) |
+| **High-impact calls** | `0.9999^7 * 0.9998 * 0.9995` | 99.8600% | **99.85%** | ~65 min (64.8 min; derived 60.5 min) |
 
-**Notes:**
-- Model / read-only excludes Vault lease outages — model routes ride a 60 s cached lease.
-- Allowed downtime is from the rounded Target SLA, not the raw product — this leaves operational headroom.
-- External providers (model, SaaS, IdP, key manager, SPIRE) are excluded — they have their own SLAs or tolerate outages beyond recovery time.
-- Deep path is counted at its worst. Hold mode and the approval fallback absorb slowness.
-- 99.99% is not promised per call. A chain of fail-closed services cannot reach four nines.
-- Each budget has an **owner**, a **burn-rate alert**, and a **fault-injection test**.
+- **99.99% is never promised per call:** A serial chain of fail-closed dependencies cannot reach four nines.
+- External providers (models, SaaS, IdP, HSM/KMS, SPIRE) are excluded because they carry independent SLAs or ride cached leases.
+- Every dependency budget is specified to have an owner, a burn-rate alert, and a per-release fault-injection test (fault-injection suite not built yet).
 
 ---
 
-## Dependency Failure Behaviour
+## Dependency failure behaviour
 
-Every dependency has a deadline and a defined behaviour when it misses it. Each row is specified to have a fault-injection test that runs on every release. None exists yet.
+Every dependency defines a strict deadline and explicit failure mode. *(Fault-injection verification per row is planned for release qualification; none runs yet.)*
 
-| Dependency | Deadline | When Down |
-|-----------|----------|-----------|
-| **Administration** (controller, Registry, policy admin) | None on request path | Enforcement continues on last signed config and policy. New routes and policy changes wait. |
-| **Engine** | 20 ms | Shares a pod with its enforcement point — both fail together. Governed calls get 503. |
-| **External policy advisor** | 5 ms local, 50 ms remote | Routes that consult it get 503. Other routes unaffected. |
-| **SPIRE** | None on request path | At start-up, the node refuses to serve. While running, continues until SVID expires (1-hour SVID rides through 30-min outage), then fails closed. |
-| **Enterprise IdP** | None on request path | Existing sessions run until tokens expire. Cached signing keys used for 1 hour (high-impact) or 24 hours (elsewhere). New sign-ins fail. |
-| **Token Service** | 250 ms | Calls needing a new token get 503. Already-minted tokens work until they expire. |
-| **Token Vault / adapter** | 250 ms | Calls needing a third-party credential get 503. Model routes continue for one 60 s lease. |
-| **Key manager** | None on request path | Nothing, for up to 12 hours (signing) or 15 minutes (data keys). See [Key Management](architecture.md). |
-| **Relationship store** | 50 ms | Calls needing a relationship check get 503. Cached answers used for read-only tools only, up to 5 s. |
-| **Compliance lists** | None on request path | Matching continues on last copy until max age. After that, MNPI-governed routes get 503. |
-| **Fast-path service** | 250 ms each direction | High-impact, external egress, model routes, memory writes, trust tier 2/3, and MNPI routes get 503. Other routes: 503 unless `inspection.fastPathOnMiss: pass_tainted` — then uninspected content passes and the tree takes taint flags. Circuit breaker at 50% failures over 10 s. |
-| **Deep-path service** | 1,000 ms inline, 2,000 ms hold | Slow: pending ticket. Down: high-impact goes to approval while approver queue is under limit, otherwise 503. Never waved through. |
-| **Approval Broker** | None on request path | Tickets not routed or reminded. Approvers can still open a ticket from the Token Service's notice. |
-| **Approval Verifier** | None on request path | Nothing can be signed. Calls needing approval stay pending, then expire as denied. Everything else unaffected. |
-| **Revocation service** | Heartbeat every 1 s | **Degradation ladder** (see below). High-impact calls and new delegations stop after 5 s, writes after 15 min. |
-| **Valkey, security** | 10 ms | Rate limits and budgets fall to per-node limits (shares sum to cap). Running totals for high-impact limits unaffected (kept in PostgreSQL). Unknown taint counts as tainted. |
-| **Receipt WAL** | 15 ms | High-impact calls, approvals, and mints get 503. |
-| **Audit Ledger** | None on request path | Receipts and checkpoints spool to local disk. Late checkpoints are marked. High-impact calls get 503 once spool is full. |
-| **PostgreSQL, primary** | 50 ms | During failover: live trees continue on replica reads, count as tainted; new trees, approvals, and Registry changes wait. Kills still accepted (written to Receipt WAL). Full region loss: trees end within 60 s, governed traffic stops until restored. |
-| **PostgreSQL, memory** | 50 ms | Reads from managed memory count as Zone 3. Memory writes get 503. |
-
-### Revocation Freshness and the Degradation Ladder
-
-A node that cannot hear the Revocation service does not know what has been killed. Stopping everything would turn a network fault into a full outage. Carrying on unchanged would make the kill switch optional. The node gives up capability in steps, most dangerous first.
-
-| Staleness | State | What Still Runs | What Is Refused |
-|-----------|-------|----------------|----------------|
-| < 2.5 s | **Fresh** | Everything | Nothing |
-| 2.5 s | **Warning** (alert fires) | Everything | Nothing |
-| 5 s | **Restricted** | Internal reads and additive internal writes on already-live trees, including eligible model routes | High-impact calls, destructive writes, new trees and new delegations |
-| 30 s | **Sustained partition** (on-call paged) | As above | As above |
-| 15 min | **Contained** | Internal reads on already-live trees, until each tree's record expires | High-impact calls, every write, new trees and new delegations |
-
-The gateway uses the Registry's recorded action classes and effects for tools and models. Only targets whose sole class is `internal_record` are eligible in restricted, sustained-partition and contained states. An external model route is high-impact even if its recorded effect is read-only. [Ledger decision V17](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449374896)
-
-**Staleness budgets by enforcement mode:**
-
-| Mode | How It Learns of a Kill | Budget | Alert At |
-|------|------------------------|--------|----------|
-| Gateway / boundary sidecar | Push + pull every 1 s | 5 s | 2.5 s |
-| Sidecar (pull) | Pull every 10 s | 60 s | 30 s |
-| Middleware / hook daemon | Pull every 10 s | 15 min | 7.5 min |
+| Dependency | Deadline | Mode | Caller observes / system behavior when down |
+|-----------|----------|------|---------------------------------------------|
+| **Admin plane** (Controller, Registry, PAP) | Off path | Cached | Continues on last signed config/policy; updates wait |
+| **Engine** | 20 ms | **Fail-closed** | Co-located with PEP; governed calls return `503` |
+| **External OPA advisor** | 5 ms local / 50 ms remote | **Fail-closed** | Consulted routes return `503`; other routes unaffected |
+| **SPIRE** | Off path | Cached → **Fail-closed** | Refuses startup; running nodes ride 1 h SVID (~30 min outage), then fail closed |
+| **Enterprise IdP** | Off path | Cached → **Fail-closed** | Active sessions finish; cached JWKs hold 1 h (high-impact) or 24 h (other); new sign-ins fail |
+| **Token Service** | 250 ms | **Fail-closed** | New mints/exchanges return `503`; already-minted tokens run to expiry (≤ 60 s) |
+| **Token Vault / adapter** | 250 ms | **Fail-closed** | Credentialed tool calls return `503`; model routes ride 60 s lease |
+| **Key manager (HSM/KMS)** | Off path | Cached → **Fail-closed** | Rides up to 12 h (signing keys) or 15 min (data keys) ([Key Management](architecture.md#key-management)) |
+| **Relationship store (OpenFGA)** | 50 ms | **Fail-closed** | Relationship-checked calls return `503`; read-only tools may use ≤ 5 s cache |
+| **Compliance / MNPI lists** | Off path | Cached → **Fail-closed** | Uses last copy until max age, then MNPI routes return `503` |
+| **Fast-path service** | 250 ms/dir | **Fail-closed** *(opt-in taint)* | Protected routes (high-impact, external egress, models, memory writes, tier 2–3, MNPI) return `503`. Other routes return `503` unless `inspection.fastPathOnMiss: pass_tainted` (sets `untrusted_content` + `sensitive_data`). Circuit breaker: 50% errors over 10 s |
+| **Deep-path service** | 1,000 ms inline / 2,000 ms hold | **Fail-closed** | Slow → pending ticket. Down → high-impact routes fall back to human approval while queue permits, else `503`. Never waved through |
+| **Approval Broker** | Off path | Degrades | No routing/reminders; approvers open tickets directly from Token Service notice |
+| **Approval Verifier** | Off path | **Fail-closed** | Approvals cannot be signed → pending calls expire denied; other calls unaffected |
+| **Revocation service** | 1 s heartbeat | **Degradation ladder** | Writes and high-impact calls stop at 5 s (see below) |
+| **Valkey (security)** | 10 ms | Degrades safe | Falls back to per-node rate shares; high-impact totals safe in PostgreSQL; unknown taint = tainted |
+| **Receipt WAL** | 15 ms | **Fail-closed** | High-impact calls, approvals, and mints return `503` |
+| **Audit Ledger** | Off path | Spool → **Fail-closed** | Spools locally; late checkpoints flagged; high-impact returns `503` when spool fills |
+| **PostgreSQL (primary)** | 50 ms | Degrades → **Fail-closed** | Failover: live trees read sync replica and count as tainted; kills still accepted into WAL; new trees/approvals wait. Region loss: trees end in ≤ 60 s |
+| **PostgreSQL (memory)** | 50 ms | **Fail-closed** | Managed memory reads downgraded to Zone 3; memory writes return `503` |
 
 ---
 
-## Performance Targets
+## Revocation freshness and the degradation ladder
 
-| Measure | Target |
-|---------|--------|
-| Added latency, in-process path (gates 1-3, warm caches) | < 1 ms at p99 |
-| Added latency, governed tool call (gates 1-5, no inspection) | < 5 ms at p99 |
-| Token mint | Adds up to 15 ms |
-| Synchronous receipt (high-impact calls) | +5 ms at p99, 15 ms deadline |
-| Fast path | 50-100 ms per uncached check on reference GPU; few ms on cache hit |
-| Deep path | 1,000 ms inline deadline; 2,000 ms hold, then pending ticket |
-| Kill propagation | < 1 s at p99 in-cluster (goal 500 ms); within 5 s cross-cluster |
-| Configuration change | No dropped streams |
+When a node loses the signed 1 s heartbeat from the Revocation Service, it cannot tell what was killed. Rather than failing wide open or halting all reads immediately, it sheds risk in steps:
 
-**Reference rig:** 8 vCPU, 10,000 requests/second, 2 KB bodies. A release fails if the in-process path is more than 15% slower than unmodified upstream on this rig.
+```mermaid
+stateDiagram-v2
+    [*] --> Fresh: Heartbeat < 2.5 s
+    Fresh --> Warning: 2.5 s (Alert fires)
+    Warning --> Restricted: 5 s (Stop writes / high-impact / new trees)
+    Restricted --> SustainedPartition: 30 s (Page on-call)
+    SustainedPartition --> Contained: 15 min (Reads on live trees only)
+    Contained --> Fresh: Verified heartbeat restored
+    Restricted --> Fresh: Verified heartbeat restored
+    Warning --> Fresh: Verified heartbeat restored
+```
 
-**End-to-end latency budgets:**
+> **Warning: Release 1a strict rule ([D16](kernel/deviations.md)).** In `tatarus-pep` today (`Freshness::permits_without_stale_writes`, verified in [`fail_closed.rs`](../crates/tatarus-pep/tests/fail_closed.rs)), **no write of any kind** is forwarded once a node reaches **5 s staleness** — only internal reads on already-live trees continue. The specification target below (`Freshness::permits`, pinned in [`freshness.rs`](../crates/tatarus-revocation/tests/freshness.rs)) allows additive internal writes on live trees until 15 minutes; Release 1a has no partition mode and no override.
 
-| Route Profile | Components on Path | Budget |
-|--------------|-------------------|--------|
-| Model call / read-only tool, no inspection | Gates 1-5 + token mint | ~20 ms |
-| Governed tool with fast path | Above + fast-path check each direction | ~120-220 ms uncached, ~25 ms on cache hit |
-| High-impact, no approval | Above + Receipt WAL + deep path | ~1.2 s at deep-path inline deadline |
-| High-impact, with approval | Above + a human | Person's time dominates |
+| Staleness | State | Specification target: allowed | Specification target: refused |
+|-----------|-------|-------------------------------|-------------------------------|
+| `< 2.5 s` | **Fresh** | Everything | Nothing |
+| `2.5 s` | **Warning** *(alert)* | Everything | Nothing |
+| `5 s` | **Restricted** | Internal reads & additive `internal_record` writes on live trees *(Release 1a `D16`: reads only)* | High-impact calls, destructive writes, new trees, new delegations |
+| `30 s` | **Sustained partition** *(page)* | Same as Restricted | Same as Restricted |
+| `15 min` | **Contained** | `internal_record` reads on live trees until token expiry | High-impact calls, every write, new trees, new delegations |
+
+Only targets whose sole Registry class is `internal_record` remain eligible while degraded; external model routes are high-impact even when read-only ([ledger decision V17](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449374896)).
+
+**Staleness budgets by mode:**
+
+| Enforcement mode | Delivery | Staleness budget | Alert at |
+|------------------|----------|------------------|----------|
+| **Gateway / boundary sidecar** | Push + 1 s pull | `5 s` | `2.5 s` |
+| **Sidecar (pull-only)** | 10 s pull | `60 s` | `30 s` |
+| **Middleware / hook daemon** | 10 s pull | `15 min` | `7.5 min` |
 
 ---
 
-## Cost Model
+## Performance targets and sizing
 
-No unit cost is quoted before measurement. Drivers and sizing formulas let a deployment be sized from its own traffic.
+> **Unmeasured on reference rig ([RC-10](release-contract.md#rc-10-latency-is-gated-on-the-deployed-route)).** All numbers below are **design targets** for an 8-vCPU, 10,000 req/s, 2 KB body reference rig (release gate: in-process path ≤ 15% slower than unmodified upstream). Shared-runner component timings are in [Measurements](kernel/measurements.md).
 
-### Cost Drivers
+| Stage / route profile | Target budget |
+|----------------------|---------------|
+| **In-process path (Gates 1–3, warm cache)** | `< 1 ms` p99 |
+| **Governed tool call (Gates 1–5, no inspection)** | `< 5 ms` p99 |
+| **Token mint** | `≤ 15 ms` |
+| **Synchronous Receipt WAL write** | `+5 ms` p99 (`15 ms` deadline) |
+| **Fast-path inspection** | `50–100 ms` uncached on reference GPU; few ms cached |
+| **Deep-path inspection** | `1,000 ms` inline; `2,000 ms` hold → pending ticket |
+| **Kill propagation** | `< 1 s` p99 in-cluster (goal `500 ms`); `≤ 5 s` cross-cluster |
+| **End-to-end: model / read-only (no inspection)** | `~20 ms` |
+| **End-to-end: governed tool + fast path** | `~120–220 ms` uncached / `~25 ms` cached |
+| **End-to-end: high-impact + WAL + deep path** | `~1.2 s` (inline deadline) |
+| **End-to-end: high-impact + human approval** | Human response time dominates |
 
-| Driver | Unit | Scales With | Fixed Floor |
-|--------|------|-------------|-------------|
-| Enforcement + policy | CPU-seconds / call | Call rate | Replicas for zone redundancy |
-| Token mints + receipts | Mints + WAL writes / call | Share crossing a hop or high-impact | 3 replicas of each trust service + databases |
-| Fast path | GPU-seconds / window | Inspected tokens, less cache hit rate | One pool per cluster per processing domain |
-| Deep path | Auditor-seconds / audit | Share of calls escalated | Reserved concurrency per tenant per reason |
-| Sandboxes | Pod-seconds / call | Concurrent calls to servers behind the shim | One warm pod per server |
-| Human approval | Approver-minutes / approval | Share of calls held | A rota covering the route's hours |
-| Audit storage | Bytes / receipt for 400 days | Call rate | None |
+### Cost drivers and sizing formulas
 
-### Sizing Formulas
+Where `lambda` is call rate (calls/sec):
 
-Where **lambda** is the call rate:
+- **Fast-path GPUs:** `lambda * share_inspected * mean_windows_per_call * (1 - cache_hit_rate) * seconds_per_window / windows_per_GPU` *(fixed floor: 1 pool per cluster per processing domain)*
+- **Deep-path concurrency:** `lambda * share_escalated * mean_audit_seconds` *(fixed floor: reserved per-tenant concurrency)*
+- **Sandbox pods (behind shim):** `peak_call_rate_to_server * mean_call_seconds` *(1 call at a time per pod; 1 warm pod/server)*
+- **Approvers on duty:** `lambda * share_held * mean_minutes_to_decide / approver_minutes_available` *(fixed floor: active rota covering route hours)*
+- **Audit storage:** `bytes_per_receipt * call_rate * 400 days`
 
-- **Fast-path GPUs** = lambda x share_inspected x mean_windows_per_call x (1 - cache_hit_rate) x seconds_per_window / windows_per_GPU
-- **Deep-path concurrency** = lambda x share_escalated x mean_audit_seconds
-- **Sandbox pods (behind shim)** = peak_call_rate_to_server x mean_call_seconds (one call at a time per pod)
-- **Approvers on duty** = lambda x share_held x mean_minutes_to_decide / approver_minutes_available
-
-> Two costs that a price list hides: inspection has a fixed floor per processing domain (many small domains cost more than few large ones), and every approval rule spends a person's attention — the scarcest resource in the design.
+> **Hidden costs:** Splitting traffic into many small processing domains multiplies GPU pool floors, and every new approval rule spends human attention — the scarcest resource in the system.
 
 ---
 
 ## Operations
 
-### Routine Change
+### Routine change and guardrails
 
-| Procedure | Detail |
-|-----------|--------|
-| **Graceful drain** | On shutdown, a node stops taking new streams, tells clients to reconnect, drains for up to 10 minutes, then resets remaining with a retryable error. |
-| **Upgrade order** | Resource definitions → controller → trust services + Engines → enforcement points at **5% → 25% → 100%**, with a 30-minute bake at each step and automatic halt when an availability budget is burning. The controller serves enforcement points one version behind. A rollback test runs on each release. |
-| **Envoy configuration audit** | On an existing Envoy estate, audit each Envoy's running configuration (`tatarus_envoy::audit_envoy_config`) after every change to it, and before its first governed request. It is the only check on the `ext_proc` header and trailer processing modes: Envoy reports only the body modes on a stream, so the per-stream audit takes the other two on the adapter's word. |
-| **Staged enforcement** | A new tunable control ships off → audit mode for 2 weeks → enforces. Tunable: inspection verdicts, taint rules, team policy, AgentBOM verification. **Foundations have no audit mode:** authentication, token checks, default deny, pins, revocation, receipts, and the Receipt WAL enforce from the first request. |
-| **Break-glass** | Two platform administrators. Expires within 60 minutes. Pages security. Can set aside team policy and inspection verdicts on named routes. **Cannot:** lift a revocation, skip authentication or token check, switch off receipts or the Receipt WAL, approve on anyone's behalf, release a credential outside its pinned origin, or change the platform floor. Alert at 50 minutes. |
+| Procedure | Rule |
+|-----------|------|
+| **Graceful drain** | Stop accepting new streams → signal reconnect → drain ≤ 10 min → reset remainder with retryable error |
+| **Upgrade order** | CRDs → Controller → Trust services + Engines → Enforcement points at **5% → 25% → 100%** (30 min bake each; auto-halt on error-budget burn; controller serves N-1 PEPs) |
+| **Envoy config audit** | Run `tatarus_envoy::audit_envoy_config` after every Envoy config change and before first governed traffic (only check on `ext_proc` header/trailer modes, since per-stream metadata reports body modes only) |
+| **Staged rollout** | Tunable controls (inspection verdicts, taint rules, team policy, AgentBOM verification) roll `off → 2-week audit → enforce`. **Foundations have no audit mode:** auth, token checks, default deny, pins, revocation, receipts, and Receipt WAL enforce from request 1. |
 
-### Roles
+### Break-glass boundaries
 
-| Role | Responsibility | Separation |
-|------|---------------|-----------|
-| **Platform on-call** | Availability of data plane and trust services | Cannot be a key custodian |
-| **Platform security on-call** | Compromise response, wide kills, re-signing | Cannot be a policy author for the same change |
-| **Incident commander** | Wide kills, emergency re-key, regional failover | Cannot be second signer on own action |
-| **Key custodian** (5 people, quorum of 3) | Key manager operations | Cannot be a platform administrator |
-| **Approver rota lead** (per group) | Rota coverage, pressure alert response | Cannot be a requester on that group's routes |
-| **Compliance control room** | MNPI lists, watch-list store | Cannot be a platform operator of that store |
+> **Warning: Strict two-admin break-glass (max 60 min, pages security, alerts at 50 min).**
+> - **Permitted:** Temporarily bypass team policy or inspection verdicts on named routes.
+> - **Impossible (hard-blocked):** Lifting a revocation, skipping auth or token checks, disabling receipts or the Receipt WAL, approving on someone's behalf, releasing credentials off pinned origins, or altering the platform floor.
+
+### Separation of duties
+
+| Role | Responsibility | Cannot also hold |
+|------|---------------|------------------|
+| **Platform on-call** | Data plane & trust-service availability | Key custodian |
+| **Platform security on-call** | Compromise response, wide kills, re-signing | Policy author for same change |
+| **Incident commander** | Wide kills, emergency re-key, regional failover | Second signer on own action |
+| **Key custodian** (5 total, quorum 3) | HSM/KMS ceremonies | Platform administrator |
+| **Approver rota lead** | Rota coverage, pressure-alert response | Requester on that group's routes |
+| **Compliance control room** | MNPI lists, watch-list store | Platform operator of that store |
 
 ---
 
 ## Runbooks
 
-Each runbook is a versioned document in `docs/how-to` (the index is [`runbooks.md`](how-to/runbooks.md)) with its trigger, owner, steps as commands, and exit check. None has been run on a reference deployment yet. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing.
+All runbooks live under `docs/how-to/` (master index: [`docs/how-to/runbooks.md`](how-to/runbooks.md)). Target times below are unverified on a reference deployment until drilled. The final column answers the 03:00 question: **what breaks if I execute this now.**
 
-| Runbook | Trigger | Owner | Target | What Stops |
-|---------|---------|-------|--------|-----------|
-| **Suspected node compromise** | Integrity alert, reconciliation mismatch, abnormal exchange pattern | Platform security | Contained in 5 min (SVID + audit key revoked, node drained). State re-signed in 15 min/tenant. | Trees the node served count as tainted. Trees it could renew in last 15 min are killed. |
-| **Tenant re-key** | Suspected key exposure, offboarding | 2 key custodians + platform security | 1 hour | Tenant's vault releases and stored content pause during re-wrap. Third-party grants revoked. |
-| **Emergency issuer re-key** | Suspected Token Service key exposure | 2 key custodians + incident commander | 1 hour | Every outstanding token dies within 60 s. Brief 503s until workloads re-exchange. |
-| **Revocation partition** | Sustained-partition page (30 s staleness) | Platform on-call | Decision in 15 min: repair, failover, or partition mode (requires 2 admins) | High-impact calls and new delegations in affected cluster |
-| **Key manager outage** | Failed renewal of any working key | Platform on-call + key custodian | Service from second region's replica within 15 min | Nothing for 15 min, then vault releases and stored-content reads |
-| **Database failover** | Loss of primary | Automatic → platform on-call | 60 seconds | New trees, approvals, Registry changes. Live trees count as tainted. |
-| **Regional failover** | Loss of a region | Incident commander | Traffic moved in 15 min; stores restored in 30 min | Lost cluster's trees and pending approvals. Residency-pinned tenants wait. |
-| **Approval flood** | Approval-pressure alert | Security ops + rota lead | Source identified and quarantined in 10 min | Source agent's trees. Approvers told to pause that queue. |
-| **Approver compromise / lost authenticator** | Report or drill failure pattern | Platform security | Pending approvals voided in 5 min | That approver's approvals. Recent ones reviewed. |
-| **Tool drift** | Pin mismatch | Tool owner + security reviewer | Triage within 1 working day | Only the changed tool (hidden and denied) |
-| **Vulnerable component sweep** | Advisory naming a component version | Supply-chain security | Every affected backend listed and quarantined in 30 min | Quarantined backends |
-| **Release-pipeline compromise** | Advisory or provenance mismatch | Release engineering + platform security | Running fleet verified against known-good digests in 1 hour | Promotions frozen. Credentials reachable from affected artifact rotated. |
-| **Deep-path outage** | Deep-path availability alert | Platform on-call | Capacity restored or auditor swapped in 30 min | High-impact calls beyond the approval fallback |
-| **Clock fault** | Node reports skew > 500 ms | Platform on-call | Node drained in 5 min | That node (already stale) |
-
-The last column answers the 3 AM question: what breaks if I do this now.
-
----
-
-## Drills
-
-Untested procedures decay.
-
-| Drill | Frequency | What It Proves |
-|-------|-----------|---------------|
-| **Kill** (in-cluster + cross-cluster) | Every 60 seconds, automated | Kill figures as a rolling 30-day percentile |
-| **Fault injection** (one per dependency) | Every release | Every row of the dependency table, and the availability budgets |
-| **Rollback** | Every release | An upgrade can be undone |
-| **Adaptive attack loop** | Every release | Attack success beside task success, for the release gate |
-| **Control canary** | Hourly per cluster (proposed), automated | A drill identity reads Zone 3 content, then tries a fixture external sink and a fixture high-impact tool. Both must be held or denied by the expected rule. Getting through for any other reason pages security. |
-| **Node compromise + re-signing** | Quarterly | The 5-minute and 15-minute targets |
-| **Approval flood** | Quarterly | Rate limits, lanes, and the pressure alert |
-| **Approval phishing** | Monthly per approver group | The group's false-accept rate |
-| **Emergency issuer re-key + tenant re-key** | Twice a year | The 1-hour targets |
-| **Revocation partition + partition mode** | Twice a year | The ladder, the page, and the reconciliation report |
-| **Regional failover** | Twice a year | The recovery objectives |
-| **Release-pipeline compromise** | Twice a year | A build from the wrong source is refused at release and at admission |
-| **Key ceremony rehearsal** | Yearly | The quorum can assemble and the script works |
-
-### Testing the Humans
-
-Approval is a human control. Its quality is measured like any other.
-
-- **Drill tickets** are synthetic, issued on real queues. Some show a signing page that disagrees with the notice. Others have plausible but out-of-pattern requests.
-- **False-accept rate** per group: share of drill tickets that should have been refused and were approved. Median time-to-decision recorded.
-- **Threshold:** proposed 5%, set from first quarter of data. Groups above threshold move to entry mode and repeat training.
-- **A drill can never execute.** Drill tickets target a test identity against a sink backend; approvals are void by construction.
+| Runbook | Trigger | Owner | Target | What stops while running |
+|---------|---------|-------|--------|--------------------------|
+| [Node compromise](how-to/recover-node-state.md) | Integrity alert, reconciliation mismatch, abnormal exchanges | Platform security | Contain 5 min; re-sign 15 min/tenant | Affected trees tainted; trees renewable in last 15 min killed |
+| [Tenant re-key](how-to/rekey-a-tenant.md) | Suspected key exposure, offboarding | 2 custodians + platform security | 1 h | Tenant vault releases & stored content pause; third-party grants revoked |
+| [Emergency issuer re-key](how-to/emergency-issuer-rekey.md) | Token Service key exposure | 2 custodians + IC | 1 h | All tokens under old key die ≤ 60 s; brief `503`s during re-exchange |
+| [Revocation partition](how-to/revocation-partition.md) | 30 s staleness page | Platform on-call | 15 min decision (repair / failover / 2-admin partition mode) | Writes, high-impact calls, and new delegations in affected cluster |
+| [Key manager outage](how-to/key-manager-outage.md) | Failed working-key renewal | Platform on-call + custodian | 15 min failover to 2nd region | None for 15 min, then vault releases & stored-content reads |
+| [Database failover](how-to/database-failover.md) | Primary loss | Auto → platform on-call | 60 s | New trees, approvals, Registry changes; live trees tainted |
+| [Regional failover](how-to/regional-failover.md) | Region loss | Incident commander | 15 min traffic / 30 min stores | Lost cluster's trees & pending approvals; residency-pinned tenants wait |
+| [Restore from backup](how-to/restore-from-backup.md) | Primary + replicas lost | Platform on-call + IC | Replay + totals rebuild | High-impact calls halted until revocation replay & cumulative totals rebuild |
+| [Approval flood](how-to/approval-flood.md) | Pressure alert | Security ops + rota lead | 10 min quarantine | Source agent's trees; approvers pause that queue |
+| [Approver compromise](how-to/approver-compromise.md) | Report or drill anomaly | Platform security | 5 min void pending | That approver's pending approvals; recent ones audited |
+| [Tool drift](how-to/tool-drift.md) | Pin mismatch | Tool owner + reviewer | 1 working day | Changed tool hidden and denied |
+| [Vulnerable component sweep](how-to/vulnerable-component-sweep.md) | CVE / advisory | Supply-chain security | 30 min quarantine | Affected backends quarantined |
+| [Release-pipeline compromise](how-to/release-pipeline-compromise.md) | Advisory or provenance mismatch | Release eng + platform security | 1 h fleet digest check | Promotions frozen; reachable credentials rotated |
+| [Deep-path outage](how-to/deep-path-outage.md) | Deep-path availability alert | Platform on-call | 30 min restore/swap | High-impact calls beyond approval fallback |
+| [Clock fault](how-to/clock-fault.md) | Node skew > 500 ms | Platform on-call | 5 min drain | Affected node (already stale) |
+| [Legal holds](how-to/legal-holds.md) | Legal hold request/lift | Platform security | Before next retention run | Retention deletion for named subjects/trees |
 
 ---
 
-## Disaster Recovery
+## Drills (planned cadence)
 
-Each cluster has its own controller, Token Service keys, and policy bundles. No request crosses regions. Active-active is deferred. A lost cluster's trees die, and its users start elsewhere.
-
-### Cross-Region Replication
-
-| State | Across Regions | Data That Can Be Lost | Time to Restore |
-|-------|---------------|----------------------|----------------|
-| **Revocation list** | Global tier in 3+ regions | None | None — keeps serving |
-| **Root keys** | Replicated by key manager to second region | None | Minutes |
-| **Policy bundles, Registry, config** | Signed artifacts in source repo; re-applied to another cluster | None | 30 minutes |
-| **PostgreSQL** (both databases) | Async replica in second region + point-in-time backups | Up to 5 minutes | 30 minutes |
-| **Receipts** | WAL drains continuously to object-lock storage, which replicates across regions | Acknowledged high-impact receipts survive zone loss. Region loss: up to replication lag, marked as gap. | Read access from second region |
-| **Token Vault** | With its database, or by external vault's own replication | Up to 5 min of new grants | 30 minutes |
-| **Valkey** | Not replicated across regions | All of it | Minutes (rebuilt) |
-
-### What a Lost Cluster Takes With It
-
-- **Live trees end.** Tokens cannot be renewed. Users sign in at another cluster and start new trees.
-- **Pending approvals are void.** Tickets are regional; calls are requested again.
-- **Calls in flight have unknown outcome.** Intents are in the Receipt WAL or ledger. Calls with an idempotency key can be retried safely; others are resolved from receipts.
-- **Kills survive.** A kill already forwarded to the global tier is in the global list. One not yet global was flagged as such to the operator.
-- **Cumulative limits restart conservatively.** Each surviving cluster rebuilds running totals from receipts in object-lock storage before serving high-impact calls under a cumulative limit.
-- **Residency can forbid failover.** A tenant whose data may be processed only in the lost region waits for that region. The processing-domain matrix decides, never the load balancer.
-
-The planned regional failover drill runs twice a year.
+| Drill | Cadence | What it validates |
+|-------|---------|-------------------|
+| **Kill latency** (in-cluster + cross-cluster) | Every 60 s (automated) | Rolling 30-day p99 kill figures |
+| **Control canary** ([guide](how-to/control-canary.md)) | Hourly/cluster (proposed) | Drill identity ingests Zone 3 → attempts external sink & high-impact tool → must be held/denied by expected rule |
+| **Fault injection / Rollback / Adaptive attack** | Every release | Every failure-matrix row, clean rollback, attack vs. task success gate |
+| **Approval phishing** ([guide](how-to/run-approver-drills.md)) | Monthly / approver group | Synthetic non-executing tickets measure false-accept rate (proposed 5% threshold → triggers entry mode + retraining) |
+| **Node compromise / Approval flood** | Quarterly | 5 min / 15 min containment targets; rate limits & pressure alert |
+| **Re-keys / Revocation partition / Regional failover / Pipeline compromise** | Twice yearly | 1 h re-key, degradation ladder, RPO/RTO, provenance refusal |
+| **Key ceremony** ([guide](key-ceremony.md)) | Yearly | 3-of-5 custodian quorum & scripts |
 
 ---
 
-## Overload Protection
+## Disaster recovery and overload protection
 
-| Control | Detail |
-|---------|--------|
-| **Bulkheads** | Each tenant has a concurrency cap and rate limit, enforced in memory before any call leaves the node. Each dependency has a cap on calls in flight; it sheds load when reached (no queuing). |
-| **Call budget per tree** | One txn may make 200 calls by default. Stops loops and fan-out storms. |
-| **Trust service self-protection** | Token Service: 50 tokens/second per caller, 500 delegations/hour per root (defaults). |
-| **Size limits** | Tiered by protocol. A window that cannot be scanned is an inspection failure. Where uninspected content is allowed through, the tree takes taint. |
-| **Reserved capacity** | For health checks, metrics, revocation traffic, and each tenant's deep-path reservation. |
-| **Labelled shed** | A shed request gets `429` or `503` with `Retry-After`. |
+Each cluster runs its own controller, Token Service keys, and signed policy bundles. Requests never cross regions (active-active deferred).
+
+| State | Cross-region posture | Potential loss | Recovery |
+|-------|---------------------|----------------|----------|
+| **Revocation list** | Global tier (3+ regions) | None | Keeps serving |
+| **Root keys** | Replicated by HSM/KMS | None | Minutes |
+| **Bundles, Registry, config** | Signed artifacts in Git | None | Re-apply (~30 min) |
+| **PostgreSQL (both DBs)** | Async replica + PITR backups | ≤ 5 min | ~30 min |
+| **Receipts** | WAL → multi-region object-lock | Replication lag (marked as gap) | Readable in 2nd region |
+| **Token Vault** | DB or external vault replication | ≤ 5 min new grants | ~30 min |
+| **Valkey** | Regional only | All cached state | Minutes (rebuilt) |
+
+**When a cluster is lost:** Live trees end (users re-authenticate elsewhere); pending approvals void; in-flight calls resolve via idempotency keys or Receipt WAL; global kills survive; surviving clusters rebuild cumulative limits conservatively from object-lock receipts before serving high-impact calls; residency-pinned tenants wait rather than failing over out of region.
+
+**Overload controls:** Per-tenant in-memory concurrency/rate bulkheads (shed immediately with `429`/`503` + `Retry-After`, no unbounded queuing); default **200 calls/tree** cap; Token Service defaults (`50 tokens/s/caller`, `500 delegations/h/root`); tiered protocol size caps (oversize = inspection failure); reserved capacity for health checks, revocation, and per-tenant deep-path reservations.
 
 ---
 
-*See also: [Architecture](architecture.md) | [Security Model](security-model.md) | [Roadmap](roadmap.md)*
+*Related: [Architecture](architecture.md) · [Security Model](security-model.md) · [Runbooks Index](how-to/runbooks.md) · [Roadmap](roadmap.md)*
