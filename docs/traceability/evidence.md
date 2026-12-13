@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 468 of 3,889 requirements have an entry (410 of 2,757 security-critical): 6 full and 462 partial, over 1041 named tests.
+Branch `main`. 483 of 3,889 requirements have an entry (425 of 2,757 security-critical): 6 full and 477 partial, over 1042 named tests.
 
 ## By section
 
@@ -19,7 +19,7 @@ Branch `main`. 468 of 3,889 requirements have an entry (410 of 2,757 security-cr
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 9 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 14 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
-| Request lifecycle | LIFE | 236 | 0 | 34 |
+| Request lifecycle | LIFE | 236 | 0 | 44 |
 | Identity and trust | IDN | 152 | 0 | 25 |
 | Delegation | DEL | 124 | 3 | 47 |
 | Authorization and policy | POL | 142 | 0 | 49 |
@@ -33,10 +33,10 @@ Branch `main`. 468 of 3,889 requirements have an entry (410 of 2,757 security-cr
 | Revocation and kill switch | REV | 151 | 0 | 22 |
 | Key management | KEY | 146 | 0 | 14 |
 | Threat model | THR | 218 | 0 | 2 |
-| Observability and audit | OBS | 171 | 0 | 46 |
+| Observability and audit | OBS | 171 | 0 | 50 |
 | Deployment, availability and performance | DEP | 310 | 0 | 39 |
 | Operations | OPS | 122 | 0 | 14 |
-| Build and release integrity | REL | 99 | 0 | 0 |
+| Build and release integrity | REL | 99 | 0 | 1 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
 | Roadmap | RMP | 171 | 0 | 45 |
 
@@ -786,6 +786,31 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
 
+### LIFE-005: A high-impact action is recorded as an intent before it is dispatched
+
+Partial; security-critical; components at level library.
+
+**Shows.** Two replica acknowledgements of the intent precede the simulated payload send. The processor compares the stored digest with the bytes released for forwarding.
+
+**Does not show.** The deployment still needs independent backend timestamps for the specified 1,000 calls under load.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile`
+- `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
+
+### LIFE-006: Every dispatch intent is closed by an outcome
+
+Partial; security-critical; components at level library.
+
+**Shows.** After a committed action loses its outcome acknowledgement, reconciliation reports an open intent. A byte-identical retry clears it. Late intent acknowledgement and a failed token exchange close as NotSent.
+
+**Does not show.** Process loss before staging, sustained mixed traffic and eventual closure across a deployed fleet remain unmeasured.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_it_and_rejects_other_node`
+- `tatarus-extproc::wal_intent::an_intent_that_becomes_durable_after_the_port_gave_up_is_closed_not_sent`
+- `tatarus-extproc::wal_intent::a_token_service_outage_after_the_intent_closes_the_intent_as_not_sent`
+
 ### LIFE-014: Gate 1 validates a DPoP proof when one is offered
 
 Partial; security-critical; components at level primitives.
@@ -941,6 +966,29 @@ Tests:
 - `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
 - `tatarus-relationship::rebac_conformance::optional_route_and_recordless_call_never_query_store`
 
+### LIFE-054: Gate 5 yields allow, deny or require approval
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Engine allows a small refund, holds a larger refund for approval and denies a refund above the floor limit. Each recorded decision matches the returned result.
+
+**Does not show.** These fixed examples do not exhaust generated policies, error variants or the distinction between an authorization decision and a dependency outage.
+
+Tests:
+- `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
+
+### LIFE-082: The dispatch steps of gate 7 run in a fixed order for every governed call
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The simulated exchange sees a quorum acknowledgement for the same digest before it issues a credential. A quorum shortfall leaves the exchange count at zero.
+
+**Does not show.** The test covers the intent and exchange ordering. It does not order all six steps on a route that uses the vault and records source taint.
+
+Tests:
+- `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
+- `tatarus-extproc::wal_intent::a_wal_without_quorum_stops_the_call_and_no_credential_is_asked_for`
+
 ### LIFE-083: Gate 7 confirms the route, Registry entry and policy bundle the decision used
 
 Partial; security-critical; components at level library.
@@ -992,6 +1040,18 @@ Tests:
 - `tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing`
 - `tatarus-token::running_totals::a_store_that_cannot_answer_for_its_totals_reserves_nothing`
 - `tatarus-token::running_totals::an_operation_reserves_once`
+
+### LIFE-096: Gate 7 returns 503 when a trust service or the Receipt WAL is down
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The processor returns 503 on a quorum shortfall without asking for a credential. On exchange failure it returns 503 and records NotSent for the matching operation.
+
+**Does not show.** The live vault outage, retry header and independent backend observations are outside this fixture.
+
+Tests:
+- `tatarus-extproc::wal_intent::a_wal_without_quorum_stops_the_call_and_no_credential_is_asked_for`
+- `tatarus-extproc::wal_intent::a_token_service_outage_after_the_intent_closes_the_intent_as_not_sent`
 
 ### LIFE-097: An intent whose dispatch fails at gate 7 is closed as not sent
 
@@ -1059,6 +1119,18 @@ Tests:
 - `tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered`
 - `tatarus-pep::fail_closed::a_response_is_delivered_exactly_on_a_release_for_this_call_and_operation`
 - `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
+
+### LIFE-116: A committed action is recorded as committed even when its response is withheld
+
+Partial; security-critical; components at level library.
+
+**Shows.** The processor withholds the response and the recorder persists Committed for the same call. The recorder retains the backend reference when the response is withheld.
+
+**Does not show.** A client on a deployed route and an independent backend journal must confirm the same result.
+
+Tests:
+- `tatarus-extproc::wal_intent::a_committed_action_whose_response_gate_8_withholds_is_recorded_as_both`
+- `tatarus-dispatch-record::dispatch_record::withheld_response_on_committed_action_records_both_committed_and_withheld`
 
 ### LIFE-117: A dependency that is down or late is reported as 503 with Retry-After
 
@@ -1134,6 +1206,17 @@ Tests:
 - `tatarus-token-service::phase1_attack_matrix::operation_bound_exchange_rejects_every_intent_field_mismatch`
 - `tatarus-token-service::attested_intent::a_root_mint_that_names_an_operation_is_refused_and_opens_no_tree`
 
+### LIFE-137: A dispatch intent holds eight fields
+
+Partial; security-critical; components at level library.
+
+**Shows.** The verified intent contains the expected operation ID, tool pin and digest of the exact canonical bytes released to the proxy.
+
+**Does not show.** The test does not assert all eight fields against the live Registry, policy and revocation versions at dispatch.
+
+Tests:
+- `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
+
 ### LIFE-138: The mint log and the receipt carry the intent's operation ID, so the three records join
 
 Partial; security-critical; components at level library.
@@ -1146,6 +1229,17 @@ Tests:
 - `tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names`
 - `tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent`
 - `tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from`
+
+### LIFE-141: An intent that does not verify raises an alert
+
+Partial; security-critical; components at level library.
+
+**Shows.** An intent signed by a different key from the one certified in the supplied chain produces an InvalidRecordSignature alert with the operation ID.
+
+**Does not show.** This case does not exercise every field change or verify delivery of the alert to a deployed operator.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
 
 ### LIFE-142: Gate 8 closes each intent with one of four outcomes
 
@@ -1161,6 +1255,18 @@ Tests:
 - `tatarus-extproc::wal_intent::a_token_service_outage_after_the_intent_closes_the_intent_as_not_sent`
 - `tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry`
 
+### LIFE-145: A committed action with a withheld response is recorded as both
+
+Partial; security-critical; components at level library.
+
+**Shows.** The durable outcome for the withheld response carries both Committed and the response-withheld flag.
+
+**Does not show.** The WAL outcome is checked here. The one final execution receipt and client observation still require a separate comparison.
+
+Tests:
+- `tatarus-extproc::wal_intent::a_committed_action_whose_response_gate_8_withholds_is_recorded_as_both`
+- `tatarus-dispatch-record::dispatch_record::withheld_response_on_committed_action_records_both_committed_and_withheld`
+
 ### LIFE-147: A rejected outcome releases budget and spend reservations
 
 Partial; not security-critical; components at level library.
@@ -1172,6 +1278,17 @@ Partial; not security-critical; components at level library.
 Tests:
 - `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 - `tatarus-engine::property_invariants::release_restores_exact_usage_and_is_idempotent`
+
+### LIFE-152: An unknown outcome is not retried automatically
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After a sent call gets no answer, the processor returns OutcomeUnknown and records Unknown for the same operation.
+
+**Does not show.** The fixture ends at classification. Only an independent backend count with transport retries configured can show a single request.
+
+Tests:
+- `tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry`
 
 ### LIFE-173: The Audit Ledger reports every intent with no outcome 5 minutes after its deadline (proposed)
 
@@ -4512,6 +4629,18 @@ Tests:
 - `tatarus-audit-ledger::receipt_assurance::mode_and_assurance_survive_signed_ledger_ingestion_and_export`
 - `tatarus-audit-ledger::receipt_assurance::missing_cooperative_label_refuses_signing_append_and_recovery_atomically`
 
+### OBS-046: The dispatch intent of a high-impact call is durable before the call runs
+
+Partial; security-critical; components at level library.
+
+**Shows.** A quorum acknowledges the intent before the simulated send. When acknowledgement arrives after the wait deadline, no exchange occurs and the eventual outcome is NotSent.
+
+**Does not show.** No wire measurement compares arrival of the first backend byte with the durable commit in a deployment.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile`
+- `tatarus-extproc::wal_intent::an_intent_that_becomes_durable_after_the_port_gave_up_is_closed_not_sent`
+
 ### OBS-048: The receipt of a token mint is durable before the action runs
 
 Partial; security-critical; components at level library.
@@ -4524,6 +4653,29 @@ Tests:
 - `tatarus-extproc-server::token_exchange::the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it`
 - `tatarus-extproc-server::token_exchange::a_durable_intent_does_not_replace_the_mint_quorum`
 - `tatarus-tokend::mint_log::a_replica_that_does_not_acknowledge_means_the_record_is_not_durable`
+
+### OBS-049: The outcome of a high-impact call is recorded after the call
+
+Partial; security-critical; components at level library.
+
+**Shows.** The recorder closes the intent with a matching committed outcome 250 ms later on a manual clock. It retains the effect reference when delivery is withheld.
+
+**Does not show.** The fixture supplies a receipt summary. It does not compare the issued receipt with both committed and refused outcomes on a live route.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile`
+- `tatarus-dispatch-record::dispatch_record::withheld_response_on_committed_action_records_both_committed_and_withheld`
+
+### OBS-050: A node killed mid-call leaves no action without a record
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Dropping an open call leaves the recorded intent visible. The orphan sink reports Unknown and reconciliation identifies the missing outcome.
+
+**Does not show.** A Rust drop is orderly. Process termination at each dispatch boundary and independent observation of backend effects still need testing.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::dropped_open_intent_notifies_orphan_sink_and_reconcile_detects_missing_outcome`
 
 ### OBS-051: A node killed mid-call leaves no mint that reconciliation cannot explain
 
@@ -4561,6 +4713,18 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::a_replica_that_restarts_keeps_what_it_acknowledged`
+
+### OBS-057: A failed Receipt WAL write returns 503 and nothing runs unrecorded
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** All replicas refusing the intent stops dispatch. With a minority acknowledgement, the processor returns 503 before credential exchange and the signed close reconciles after recovery.
+
+**Does not show.** The tests do not cover every approval and mint write failure with an independently observed backend.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches`
+- `tatarus-extproc::wal_intent::a_wal_without_quorum_stops_the_call_and_no_credential_is_asked_for`
 
 ### OBS-058: All other receipts are written first to a local spool on the node
 
@@ -5650,6 +5814,18 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::partition_mode_cannot_end_before_it_was_activated`
 - `tatarus-revocation-global::audit_regressions::a_review_that_cites_no_reconciliation_report_is_refused`
 - `tatarus-revocation-global::lib::partition::tests::a_review_dated_before_the_activation_is_refused`
+
+### REL-046: The regression pack covers policy-merge weakening
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A team permit leaves the platform approval hold in force and a team hold can add a second constraint. The Engine also denies an above-limit call under a team permit.
+
+**Does not show.** These are in-process policy and Engine checks. Publication on a deployment and a comparison build without the floor remain outside their scope.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
+- `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
 
 ### CMP-067: The map from sub to a person is a single record that can be erased
 
