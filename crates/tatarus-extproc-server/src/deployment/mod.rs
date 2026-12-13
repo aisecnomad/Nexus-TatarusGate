@@ -272,9 +272,10 @@ impl<X: ExchangeSource> Deployment<X> {
         self
     }
 
-    /// Attaches a [`NodeStateVerifier`] with its persisted
-    /// `NodeKeyRevocationList` so compromised node-key state is actively
-    /// rejected on the gateway (`M-144-1`).
+    /// Stores a [`NodeStateVerifier`] for the embedding application (`M-144-1`).
+    ///
+    /// The gateway does not consult it on requests or persist its revocation
+    /// list. The application must verify node state before relying on it.
     pub fn with_node_state_verifier(self, verifier: Arc<Mutex<NodeStateVerifier>>) -> Self {
         if let Ok(mut slot) = self.shared.node_state.write() {
             *slot = Some(verifier);
@@ -282,7 +283,7 @@ impl<X: ExchangeSource> Deployment<X> {
         self
     }
 
-    /// Accesses the wired [`NodeStateVerifier`], if configured (`M-144-1`).
+    /// Returns the stored verifier, or `None` if absent or its slot was poisoned.
     #[must_use]
     pub fn node_state_verifier(&self) -> Option<Arc<Mutex<NodeStateVerifier>>> {
         self.shared.node_state.read().ok().and_then(|g| g.clone())
@@ -332,14 +333,18 @@ impl<X: ExchangeSource> Deployment<X> {
 
     /// Reads the Decision Engine, for instance its budget ledger.
     ///
-    /// # Panics
-    /// Does not panic on normal operation; returns `None` if the internal
-    /// engine mutex was poisoned.
+    /// Returns `None` without calling `f` if the engine mutex was poisoned.
+    /// Use this when the result has no `Default` or when an unavailable
+    /// engine must be distinguished from a valid result.
     pub fn try_with_engine<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> Option<T> {
         self.shared.with_engine(|engine| f(engine)).ok()
     }
 
     /// Reads the Decision Engine, for instance its budget ledger.
+    ///
+    /// Requires `T: Default`. If the engine mutex was poisoned, this returns
+    /// `T::default()` without calling `f`. Use [`Self::try_with_engine`] when
+    /// a default could be mistaken for a real reading.
     pub fn with_engine<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> T
     where
         T: Default,

@@ -198,7 +198,9 @@ enum Job {
 
 /// The relationship store port over an OpenFGA server.
 ///
-/// The worker thread ends when the adapter is dropped.
+/// Clones share one worker and its [`MAX_IN_FLIGHT`] limit. The worker
+/// ends when the last handle is dropped.
+#[derive(Clone)]
 pub struct OpenFgaStore {
     jobs: tokio::sync::mpsc::Sender<Job>,
     contract: Contract,
