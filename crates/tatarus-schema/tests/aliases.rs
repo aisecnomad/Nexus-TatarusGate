@@ -841,3 +841,18 @@ fn s7_const_and_enum_case_folded_object_keys_are_refused_under_not() {
     .unwrap();
     assert!(compile(&colliding, &Limits::DEFAULT).is_err());
 }
+
+#[test]
+fn array_patterns_check_nested_member_names_under_not() {
+    for pattern in [
+        json!({"const": [{"name": "one"}]}),
+        json!({"enum": [[{"name": "one"}]]}),
+    ] {
+        let schema = compiled(json!({"not": pattern}));
+        assert!(accepts(&schema, json!([{"name": "two"}])));
+        assert_eq!(
+            violations(&schema, json!([{"Name": "two"}])),
+            aliased("/0/Name")
+        );
+    }
+}
