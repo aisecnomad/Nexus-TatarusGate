@@ -367,6 +367,13 @@ async fn run(args: ServeArgs) -> Result<()> {
     .context("node audit key")?;
     check_node_identity(&signer, &identity.current()).context("node audit key")?;
     let node = signer.subject().clone();
+    // Validate local outcome storage before starting background network tasks.
+    let journal = OutcomeJournal::open(
+        &journal_dir,
+        signer.writer().clone(),
+        loaded.trust.roots.clone(),
+    )
+    .context("signed outcome journal")?;
 
     // Without this the identity would be read once and served until it
     // expired, whatever was renewed on disk.
@@ -391,12 +398,6 @@ async fn run(args: ServeArgs) -> Result<()> {
         Arc::new(MtlsTransport::new(client)),
         Duration::from_millis(args.wal_deadline_ms),
     );
-    let journal = OutcomeJournal::open(
-        &journal_dir,
-        signer.writer().clone(),
-        loaded.trust.roots.clone(),
-    )
-    .context("signed outcome journal")?;
     let recorder = DispatchRecorder::new(
         wal.clone(),
         signer,
