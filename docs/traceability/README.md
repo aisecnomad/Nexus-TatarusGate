@@ -25,3 +25,25 @@ Add an entry only for a test you have read. Mark `partial` when in doubt. Say wh
   when a crate does not exist, or when a `none` component lists a crate.
 - Regenerate the report with `python3 tools/traceability/coverage.py --write`. A stale report fails
   `--check` and the unit tests (`python3 -m unittest discover -s tools/traceability`).
+
+## Reproduce the named Rust cases
+
+The Verified CI Rust job runs `python3 tools/traceability/evidence.py --check --run`
+after the workspace tests. It lists the selected targets, checks ignored tests,
+and runs the exact names in each package and target. Both the passing names and
+the harness summary must agree with the register. Each distinct case runs once
+in this additional pass, even when several requirements cite it.
+
+To compare two runs, use independent clean checkouts of the same full Git
+revision and the pinned Rust and Python dependencies. Retain the checked-out
+commit, job URLs, runner provenance, exit status and both printed SHA-256 values.
+For a pull request the checked-out commit can be a test merge. Compare that
+revision directly. The test manifest hashes the sorted, fully qualified ASCII
+names, each followed by LF. The second digest covers the exact evidence file,
+including its limitations. Verify the generated page is current and the entire
+job passed before using either digest.
+
+A repeated pass in one job is an engineering check. A second reviewer must
+independently run the cases on that revision, inspect the assertions and record
+the scope in the ledger before reporting reproduction. Neither run establishes
+that a deployed route satisfies a claim.

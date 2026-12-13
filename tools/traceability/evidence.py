@@ -21,6 +21,7 @@ and why a requirement is `qualified` only when a second session has reproduced i
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import sys
@@ -171,18 +172,35 @@ def check_exist(groups: dict[tuple[str, str], list[str]], lister=listed, ignored
     return errors
 
 
+def passed_exactly(stdout: str, paths: list[str]) -> bool:
+    """Require every expected name exactly once in a successful Rust test harness."""
+    names = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\. ok$", stdout, re.M)
+    totals = re.findall(
+        r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;",
+        stdout, re.M,
+    )
+    return bool(paths) and totals == [str(len(paths))] and Counter(names) == Counter(paths)
+
+
+def manifest_digest(groups: dict[tuple[str, str], list[str]]) -> str:
+    names = sorted(f"{package}::{target}::{name}\n"
+                   for (package, target), paths in groups.items() for name in paths)
+    return hashlib.sha256("".join(names).encode("ascii")).hexdigest()
+
+
 def run_groups(groups: dict[tuple[str, str], list[str]]) -> list[str]:
     errors = []
+    if not groups:
+        return ["empty evidence register"]
     for (package, target), paths in sorted(groups.items()):
         run = subprocess.run(
-            [*cargo_args(package, target), "--", "--exact", *paths],
+            [*cargo_args(package, target), "--", "--exact", "--color", "never", *paths],
             cwd=REPO_ROOT, capture_output=True, text=True, check=False,
         )
-        out = run.stdout + run.stderr
-        passed = sum(int(m.group(1)) for m in re.finditer(r"^test result: ok\. (\d+) passed", out, re.M))
-        if run.returncode != 0 or passed != len(paths):
+        if run.returncode != 0 or not passed_exactly(run.stdout, paths):
             errors.append(
-                f"{package}::{target}: ran {len(paths)} named tests, {passed} passed, exit {run.returncode}"
+                f"{package}::{target}: expected {len(paths)} exact named passes, "
+                f"exit {run.returncode}. Re-run this target with cargo test --locked."
             )
     return errors
 
@@ -270,6 +288,8 @@ def main(argv: list[str]) -> int:
             errors += run_groups(groups)
             if not errors:
                 print(f"ran {sum(len(v) for v in groups.values())} named tests in {len(groups)} groups: all passed")
+                print(f"named tests sha256: {manifest_digest(groups)}")
+                print(f"evidence.yaml sha256: {hashlib.sha256(EVIDENCE.read_bytes()).hexdigest()}")
     if errors:
         for error in errors:
             print(f"error: {error}", file=sys.stderr)

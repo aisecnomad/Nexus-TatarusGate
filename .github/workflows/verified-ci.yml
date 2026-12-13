@@ -320,13 +320,14 @@ jobs:
         if: needs.inventory.outputs.has_traceability == 'true'
         with:
           python-version: "3.12"
-      - name: Every test named as evidence exists and the evidence page is current
+      - name: Reproduce every named evidence test and check the generated report
         if: needs.inventory.outputs.has_traceability == 'true'
         run: |
           test -f tools/traceability/evidence.py || { echo "::error::tools/traceability/evidence.py is missing"; exit 1; }
           python -m venv "$RUNNER_TEMP/traceability"
           "$RUNNER_TEMP/traceability/bin/python" -m pip install --require-hashes --only-binary=':all:' -r tools/ci/requirements-traceability.txt
-          "$RUNNER_TEMP/traceability/bin/python" tools/traceability/evidence.py --check
+          git rev-parse HEAD
+          "$RUNNER_TEMP/traceability/bin/python" tools/traceability/evidence.py --check --run
       - name: Documentation builds with warnings denied
         env:
           RUSTDOCFLAGS: -D warnings
