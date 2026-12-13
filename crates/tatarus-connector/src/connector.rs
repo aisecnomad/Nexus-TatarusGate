@@ -469,8 +469,9 @@ impl Connector {
         let mut cache = guard.replay.lock().map_err(|_| {
             Refusal::new(Reason::DependencyUnavailable, Stage::Authorize).with_retry_after_secs(1)
         })?;
+        // The preview read may have reached the signed deadline.
         cache
-            .consume(&verified, now)
+            .consume(&verified, self.clock.now())
             .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
         Ok(())
     }

@@ -324,3 +324,83 @@ async fn commit_guard_refuses_write_when_approval_evidence_is_required_and_absen
     let resp = connector.handle(req, &gateway).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn commit_guard_rechecks_expiry_after_preview_before_writing() {
+    use tatarus_connector::{
+        Annotation, BackendFuture, BackendPort, Connector, IdempotencyKey, MemoryBackend, NoteText,
+        Record,
+    };
+    use tatarus_core::{Clock, ManualClock};
+
+    struct DelayedPreview {
+        inner: Arc<MemoryBackend>,
+        clock: Arc<ManualClock>,
+    }
+
+    impl BackendPort for DelayedPreview {
+        fn read(&self, id: &RecordId) -> BackendFuture<'_, Record> {
+            let preview = self.inner.read(id);
+            Box::pin(async move {
+                let record = preview.await?;
+                self.clock.advance(std::time::Duration::from_secs(30));
+                Ok(record)
+            })
+        }
+
+        fn annotate(
+            &self,
+            id: &RecordId,
+            text: NoteText,
+            key: IdempotencyKey,
+        ) -> BackendFuture<'_, Annotation> {
+            self.inner.annotate(id, text, key)
+        }
+    }
+
+    let world = World::new();
+    let mut svc = world.token_service();
+    let inner = backend();
+    let record = inner
+        .read(&RecordId::parse("inv-2026-001").unwrap())
+        .await
+        .unwrap();
+    let gateway_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let connector = Connector::new(
+        world.authorizer(&svc),
+        Arc::new(DelayedPreview {
+            inner: inner.clone(),
+            clock: world.clock.clone(),
+        }),
+        world.clock.clone(),
+    )
+    .unwrap()
+    .with_commit_guard(Arc::new(CommitGuard::new(
+        vec![gateway_key.public_key()],
+        false,
+    )));
+    let gateway = world.gateway_peer().await;
+    let agent = world.agent_peer().await;
+    let token = world
+        .credential(&mut svc, &gateway, &agent, &["records:write"], T0)
+        .compact_jws;
+    let body = annotate(1, "inv-2026-001", "paid in full", "k-0001");
+    let header = mint_signed_envelope_header(
+        &gateway_key,
+        CONNECTOR_RESOURCE,
+        body.as_bytes(),
+        "op-00000000-0000-4000-8000-000000000005",
+        None,
+        Some(record_preview_digest(&record).unwrap()),
+        T0,
+    );
+    let mut req = mcp(&body, Some(&token));
+    req.headers_mut().insert(
+        HeaderName::from_static(OPERATION_ENVELOPE_HEADER),
+        HeaderValue::from_str(&header).unwrap(),
+    );
+    let response = connector.handle(req, &gateway).await;
+    assert_eq!(world.clock.now(), UnixMillis(T0.0.saturating_add(30_000)));
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(inner.journal().is_empty());
+}
