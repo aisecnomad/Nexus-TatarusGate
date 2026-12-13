@@ -11,7 +11,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+for folder in (HERE, HERE.parent / "ci"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 import release_candidate as candidate  # noqa: E402
 import acceptance  # noqa: E402
 import release_gate as gate  # noqa: E402

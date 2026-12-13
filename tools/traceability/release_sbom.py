@@ -11,7 +11,9 @@ from tempfile import TemporaryDirectory
 import tomllib
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+for folder in (HERE, HERE.parent / "ci"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 import release_distribution as distribution  # noqa: E402
 import release_candidate as candidate  # noqa: E402
 import acceptance  # noqa: E402
@@ -21,6 +23,10 @@ import release_gate as gate  # noqa: E402
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
+def _reject_constant(_: str) -> None:
+    raise ValueError("invalid JSON number")
+
+
 def observed(messages: Path, executable: Path) -> tuple[str, dict[str, set[str]]]:
     """Read a single cargo build --bin stream, including build-only inputs."""
     finished = False
@@ -28,7 +34,11 @@ def observed(messages: Path, executable: Path) -> tuple[str, dict[str, set[str]]
     units = defaultdict(set)
     with messages.open(encoding="utf-8") as stream:
         for line in stream:
-            event = json.loads(line, object_pairs_hook=acceptance.unique)
+            event = json.loads(
+                line,
+                object_pairs_hook=acceptance.unique,
+                parse_constant=_reject_constant,
+            )
             if finished or not isinstance(event, dict):
                 raise ValueError("unexpected Cargo message")
             reason = event["reason"]
@@ -60,6 +70,8 @@ def observed(messages: Path, executable: Path) -> tuple[str, dict[str, set[str]]
 
 def component(package: dict, kinds: set[str], locked: dict, workspace: set[str]) -> dict:
     name, version, source = package["name"], package["version"], package["source"]
+    if not isinstance(name, str) or not name.strip() or not isinstance(version, str) or not version.strip():
+        raise ValueError("invalid Cargo package name or version")
     key = name, version, source
     if key not in locked or (source is None and package["id"] not in workspace):
         raise ValueError("package absent from the tagged lock or workspace")
@@ -78,13 +90,18 @@ def component(package: dict, kinds: set[str], locked: dict, workspace: set[str])
     else:
         result["properties"].append({"name": "tatarus:cargo:workspace", "value": "true"})
     # Cargo license declarations need separate SPDX and policy review.
-    if package.get("license"):
-        result["properties"].append({"name": "tatarus:cargo:license", "value": package["license"]})
+    license_text = package.get("license")
+    if license_text is not None:
+        if not isinstance(license_text, str):
+            raise ValueError("invalid Cargo package license")
+        if license_text:
+            result["properties"].append({"name": "tatarus:cargo:license", "value": license_text})
     return result
 
 
 def inventory(metadata: dict, messages: Path, executable: Path, lock: dict, commit: str) -> dict:
-    if (metadata["version"] != 1 or metadata["target_directory"] != str(executable.parents[1])
+    if (type(metadata["version"]) is not int or metadata["version"] != 1
+            or metadata["target_directory"] != str(executable.parents[1])
             or metadata["workspace_root"] != str(Path.cwd())):
         raise ValueError("wrong metadata version, workspace or target directory")
     primary, units = observed(messages, executable)
@@ -113,7 +130,7 @@ def inventory(metadata: dict, messages: Path, executable: Path, lock: dict, comm
             {"name": "tatarus:commit", "value": commit},
             {"name": "tatarus:scope", "value": "Cargo compiler artifacts including build dependencies"},
         ]},
-        "components": sorted(parts, key=lambda p: (p["name"], p["version"])),
+        "components": sorted(parts, key=lambda p: (p["name"], p["version"], p.get("purl", ""))),
         "compositions": [{"aggregate": "incomplete"}],
     }
 
@@ -124,6 +141,8 @@ def prepare(args: argparse.Namespace) -> bytes:
     if rebuild.run("checkout", "git", "rev-parse", "HEAD").strip() != args.commit.encode("ascii"):
         raise ValueError("checkout differs from the protected release request")
     rebuild.run("clean tracked files", "git", "diff", "--quiet", "--no-ext-diff", "HEAD", "--")
+    if rebuild.run("clean Cargo configuration", "git", "status", "--porcelain", "--untracked-files=all", "--", ".cargo"):
+        raise ValueError("untracked or modified .cargo configuration in checkout")
     raw = rebuild.run("committed lock", "git", "show", args.commit + ":Cargo.lock")
     lock = tomllib.loads(raw.decode("utf-8"))
     executable = args.target_dir.resolve() / "release" / args.service

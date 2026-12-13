@@ -91,6 +91,17 @@ class Inventory(unittest.TestCase):
         Path("Cargo.lock").write_text("changed")
         with self.assertRaisesRegex(ValueError, "clean tracked files"):
             self.prepare("tatarusctl")
+        self.git("checkout", "--", "Cargo.lock")
+        Path(".cargo").mkdir()
+        Path(".cargo/config.toml").write_text("[build]\n")
+        with self.assertRaisesRegex(ValueError, "cargo configuration"):
+            self.prepare("tatarusctl")
+        shutil.rmtree(".cargo")
+        metadata = json.loads(self.metadata.read_bytes())
+        metadata["version"] = True
+        self.metadata.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "metadata version"):
+            self.prepare("tatarusctl")
 
     def test_missing_inputs_and_wrong_build_refused(self):
         self.seed()
