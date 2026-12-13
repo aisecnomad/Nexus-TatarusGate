@@ -105,7 +105,7 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
                         "invalid first denial")
                 # An observed absence after commit contributes zero, never a dropped pair.
                 require(last is None or last <= deny, "dispatch after first denial")
-                require(arrival is None or (last is not None and arrival <= last + deadline
+                require(arrival is None or (last is not None and last <= arrival <= last + deadline
                         and commit * 1_000_000 + arrival <= now * 1_000_000),
                         "arrival outside the route deadline")
                 for field, value in (("last_dispatch_ns", last), ("last_arrival_ns", arrival)):
@@ -114,10 +114,11 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
                 connected[name] = max(0, last or 0)
                 dispatches.append(connected[name])
                 denials.append(deny)
+            require(connected, "no connected gateway in drill minute")
             if include_series:
-                worst = max(sorted(connected), key=connected.get, default=None)
+                worst = max(sorted(connected), key=connected.get)
                 slowest.append({"commit_ms": commit, "gateway": worst,
-                                "dispatch_ns": connected.get(worst)})
+                                "dispatch_ns": connected[worst]})
     require(dispatches, "no connected gateway measurements")
     result = {"drills": DAYS * MINUTES, "connected_pairs": len(dispatches),
               "other_pairs": dict(other), "last_dispatch": percentiles(dispatches),

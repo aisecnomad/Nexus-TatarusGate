@@ -94,7 +94,7 @@ def check_static(data: dict, register: dict[str, dict]) -> list[str]:
         if len(set(tests)) != len(tests):
             errors.append(f"{where}: a test is named twice")
         for test in tests:
-            if not isinstance(test, str) or not TEST_ID.match(test):
+            if not isinstance(test, str) or not TEST_ID.fullmatch(test):
                 errors.append(f"{where}: {test!r} is not <package>::<target>::<path>")
     return errors
 
@@ -109,7 +109,7 @@ PREFIX_ORDER: dict[str, int] = {}
 
 
 def split_test(test: str) -> tuple[str, str, str]:
-    match = TEST_ID.match(test)
+    match = TEST_ID.fullmatch(test)
     assert match, test
     return match.group(1), match.group(2), match.group(3)
 
@@ -177,9 +177,12 @@ def passed_exactly(stdout: str, paths: list[str]) -> bool:
     summaries = re.findall(r"^test result: (.*)$", stdout, re.M)
     if not paths or len(summaries) != 1:
         return False
-    if not re.match(rf"ok\. {len(paths)} passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;", summaries[0]):
+    if not re.fullmatch(
+        rf"ok\. {len(paths)} passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;(?: finished in \d+\.\d+s)?",
+        summaries[0],
+    ):
         return False
-    results = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\. (.*)$", stdout, re.M)
+    results = re.findall(r"^test ([A-Za-z0-9_:]+)(?: - should panic)? \.\.\. (.*)$", stdout, re.M)
     return Counter(results) == Counter((path, "ok") for path in paths)
 
 

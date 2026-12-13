@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 
@@ -125,31 +127,72 @@ def count(value):
     return value
 
 
+def _reject_constant(_):
+    raise ValueError("invalid JSON number")
+
+
 class Sources:
     """Read only the content-addressed objects referenced by the reviewed record."""
 
-    def __init__(self, directory, record):
-        require(directory.is_dir() and not directory.is_symlink(), "expected evidence directory")
+    def __init__(self, directory, record, *, record_pin=None):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            self._dir_fd = os.open(directory, dir_flags)
+        except OSError as error:
+            raise ValueError("expected evidence directory") from error
         self.directory = directory
         self.binding = {key: record[key] for key in ("candidate", "scope", "requirement")}
+        self.record_pin = record_pin
         self.verified = set()
         self.remaining = 512 * 1024 * 1024
 
+    def close(self):
+        if self._dir_fd is not None:
+            os.close(self._dir_fd)
+            self._dir_fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
     def _read(self, pin):
-        require(hex_value(pin, 64) and pin not in self.verified, "invalid or reused source digest")
-        path = self.directory / pin
-        require(path.is_file() and not path.is_symlink(), "missing regular evidence file")
-        with path.open("rb") as source:
-            raw = source.read(min(self.remaining, MAX_REPORT_BYTES) + 1)
-        require(len(raw) <= min(self.remaining, MAX_REPORT_BYTES) and raw.strip(),
-                "empty or oversized evidence")
+        require(
+            hex_value(pin, 64) and pin not in self.verified and pin != self.record_pin,
+            "invalid or reused source digest",
+        )
+        open_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOCTTY", 0)
+        )
+        try:
+            fd = os.open(pin, open_flags, dir_fd=self._dir_fd)
+        except OSError as error:
+            raise ValueError("missing regular evidence file") from error
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode), "missing regular evidence file")
+        except Exception:
+            os.close(fd)
+            raise
+        limit = min(self.remaining, MAX_REPORT_BYTES)
+        with os.fdopen(fd, "rb") as source:
+            raw = source.read(limit + 1)
+        require(len(raw) <= limit and raw.strip(), "empty or oversized evidence")
         require(hashlib.sha256(raw).hexdigest() == pin, "source digest mismatch")
         self.verified.add(pin)
         self.remaining -= len(raw)
         return raw
 
     def observation(self, pin, kind):
-        source = json.loads(self._read(pin).decode("utf-8"), object_pairs_hook=object_members)
+        source = json.loads(
+            self._read(pin).decode("utf-8"),
+            object_pairs_hook=object_members,
+            parse_constant=_reject_constant,
+        )
         keys = {"schema", "kind", "data", *self.binding}
         fields(source, keys if kind == "plan" else keys | {"source_sha256"})
         require(source["schema"] == "tatarus.operations-source.v1" and source["kind"] == kind
@@ -308,7 +351,7 @@ def verify_soak(sources, data, summary, plan_pin, now):
 CHECKS = {"RMP-080": drills, "RMP-112": recovery, "RMP-120": soak}
 
 
-def check(record, expected, requirement, scope, now, *, evidence_dir=None, plan_pin=None):
+def check(record, expected, requirement, scope, now, *, evidence_dir=None, plan_pin=None, record_pin=None):
     fields(record, {"schema", "candidate", "scope", "requirement", "data"})
     require(record["schema"] == "tatarus.operations.v1" and requirement in CHECKS
             and record["requirement"] == requirement
@@ -323,14 +366,14 @@ def check(record, expected, requirement, scope, now, *, evidence_dir=None, plan_
     require(plan_pin is None or (requirement == "RMP-120" and evidence_dir is not None),
             "unexpected plan digest")
     if evidence_dir is not None:
-        sources = Sources(evidence_dir, record)
-        if requirement == "RMP-080":
-            verify_drills(sources, record["data"], summary)
-        elif requirement == "RMP-112":
-            verify_recovery(sources, record["data"], summary, now)
-        else:
-            verify_soak(sources, record["data"], summary, plan_pin, now)
-        summary["verified_files"] = len(sources.verified)
+        with Sources(evidence_dir, record, record_pin=record_pin) as sources:
+            if requirement == "RMP-080":
+                verify_drills(sources, record["data"], summary)
+            elif requirement == "RMP-112":
+                verify_recovery(sources, record["data"], summary, now)
+            else:
+                verify_soak(sources, record["data"], summary, plan_pin, now)
+            summary["verified_files"] = len(sources.verified)
     return {"schema": "tatarus.operations-report.v1", "candidate": expected, "scope": scope,
             "requirement": requirement, "release_authorized": False, **summary}
 
@@ -351,7 +394,7 @@ def main():
     try:
         record, pin = read_measurement(args.record, args.sha256)
         result = check(record, candidate, args.requirement, args.scope, time.time_ns() // 1_000_000,
-                       evidence_dir=args.evidence_dir, plan_pin=args.plan_sha256)
+                       evidence_dir=args.evidence_dir, plan_pin=args.plan_sha256, record_pin=pin)
     except (OSError, ValueError, RecursionError) as error:
         reason = str(error) if type(error) is ValueError else "unreadable evidence"
         print(f"Operational evidence refused ({reason})", file=sys.stderr)

@@ -464,6 +464,7 @@ async fn run(args: ServeArgs) -> Result<()> {
 
     let reloads = {
         let clock = clock.clone();
+        let reload_journal = journal.clone();
         async move {
             while hangup.recv().await.is_some() {
                 match inputs
@@ -471,7 +472,9 @@ async fn run(args: ServeArgs) -> Result<()> {
                     .map_err(anyhow::Error::from)
                     .and_then(|trust| {
                         let version = trust.registry.version();
+                        let next_roots = trust.roots.clone();
                         deployment.replace_trust(trust)?;
+                        reload_journal.replace_roots(next_roots);
                         Ok(version)
                     }) {
                     Ok(version) => eprintln!(
@@ -507,14 +510,24 @@ async fn run(args: ServeArgs) -> Result<()> {
     // own the connector or any means of repeating the business operation.
     let recovery = async move {
         loop {
-            let remaining = match journal.recover(&wal).await {
-                Ok(remaining) => remaining,
-                Err(error) => break Err::<(), _>(error),
-            };
-            if remaining > 0 {
-                tracing::warn!(remaining, "signed outcomes awaiting WAL quorum");
+            match journal.recover(&wal).await {
+                Ok(remaining) => {
+                    if remaining > 0 {
+                        tracing::warn!(remaining, "signed outcomes awaiting WAL quorum");
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => {
+                    // Compaction failure already closed journal capacity so new
+                    // admissions stop. Keep serving so active streams can finish
+                    // Gate 8 and keep retrying WAL appends for in-memory outcomes.
+                    tracing::error!(
+                        %error,
+                        "outcome journal compaction failed; admission stopped, continuing WAL retries"
+                    );
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
     let report = tokio::select! {
@@ -526,7 +539,7 @@ async fn run(args: ServeArgs) -> Result<()> {
             stopped(terminate, interrupt),
         ) => report,
         () = reloads => bail!("the SIGHUP stream ended"),
-        result = recovery => return result.context("outcome journal recovery"),
+        () = recovery => bail!("outcome journal recovery ended"),
     };
     feed.abort();
     identity_reloader.abort();

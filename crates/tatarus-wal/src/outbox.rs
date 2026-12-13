@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
 use tatarus_core::Sha256Digest;
 use tatarus_trust::TrustRoots;
@@ -17,14 +17,23 @@ use crate::{Durable, FramedLog, LogError, Statement, StoreError, WalClient, WalR
 /// One permit belongs to each open call or uncompacted frame.
 const CAPACITY: usize = 4096;
 
-type Pending = BTreeMap<Sha256Digest, WalRecord>;
+/// Stop a single recovery pass after this many consecutive WAL append failures
+/// so a prolonged WAL outage cannot stall compaction or backlog reporting.
+const MAX_CONSECUTIVE_WAL_FAILURES: usize = 4;
+
+struct PendingEntry {
+    record: WalRecord,
+    encoded: Vec<u8>,
+}
+
+type Pending = BTreeMap<Sha256Digest, PendingEntry>;
 
 /// A node-local journal. The service must run [`Self::recover`] periodically.
 /// One process holds the directory lock for the lifetime of this value.
 pub struct OutcomeJournal {
     log: FramedLog,
     writer: Writer,
-    roots: TrustRoots,
+    roots: StdRwLock<TrustRoots>,
     capacity: Arc<Semaphore>,
     pending: Mutex<Pending>,
     // Concurrent appends share a group commit. Compaction excludes every
@@ -86,28 +95,28 @@ fn encode(record: &WalRecord) -> Result<Vec<u8>, JournalError> {
 
 impl OutcomeJournal {
     /// Open before serving. Verify every retained envelope and certificate
-    /// chain against this instance and the pinned roots.
+    /// chain against this instance and the pinned roots before modifying any
+    /// segment on disk.
     ///
     /// # Errors
     /// Refuses an invalid record, a second opener or a storage error.
     pub fn open(dir: &Path, writer: Writer, roots: TrustRoots) -> Result<Arc<Self>, JournalError> {
         let mut pending = Pending::new();
-        let mut result = Ok(());
-        let (log, report) = FramedLog::open(dir, default_log_options(), &mut |seq, bytes| {
-            if result.is_err() {
-                return;
+        let (log, report) = FramedLog::open_checked(dir, default_log_options(), |seq, bytes| {
+            if usize::try_from(seq).unwrap_or(usize::MAX) > CAPACITY {
+                return Err(JournalError::Capacity);
             }
-            result = (|| {
-                if usize::try_from(seq).unwrap_or(usize::MAX) > CAPACITY {
-                    return Err(JournalError::Capacity);
-                }
-                let (record, _) = decode_entry(seq, bytes)?;
-                verify(&record, &roots, &writer)?;
-                pending.insert(record.digest(), record);
-                Ok(())
-            })();
+            let (record, _) = decode_entry(seq, bytes)?;
+            verify(&record, &roots, &writer)?;
+            pending.insert(
+                record.digest(),
+                PendingEntry {
+                    record,
+                    encoded: bytes.to_vec(),
+                },
+            );
+            Ok(())
         })?;
-        result?;
         if report.dropped_bytes != 0 {
             tracing::error!(
                 bytes = report.dropped_bytes,
@@ -118,11 +127,19 @@ impl OutcomeJournal {
         Ok(Arc::new(Self {
             log,
             writer,
-            roots,
+            roots: StdRwLock::new(roots),
             capacity: Arc::new(Semaphore::new(CAPACITY.saturating_sub(used))),
             pending: Mutex::new(pending),
             generation: RwLock::new(()),
         }))
+    }
+
+    /// Replace the trust roots used to verify newly staged outcomes after a CA
+    /// bundle reload. Already-staged outcomes stay verified against the roots
+    /// that were active when they were staged.
+    pub fn replace_roots(&self, roots: TrustRoots) {
+        let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = roots;
     }
 
     /// Refuse new dispatch when the journal is full, unavailable or for a
@@ -145,12 +162,32 @@ impl OutcomeJournal {
     /// # Errors
     /// On compaction failure keep all remaining records and stop admission.
     pub async fn recover(self: &Arc<Self>, wal: &WalClient) -> Result<usize, JournalError> {
-        let records: Vec<_> = self.pending.lock().await.values().cloned().collect();
+        // Reclaim permits from already-acknowledged frames before starting
+        // remote WAL retries so an outage does not starve admission.
+        let _ = self.compact_detached().await?;
+        let records: Vec<_> = self
+            .pending
+            .lock()
+            .await
+            .values()
+            .map(|entry| entry.record.clone())
+            .collect();
+        let mut consecutive_failures = 0usize;
         for record in records {
             if let Ok(ack) = wal.append(&record).await {
+                consecutive_failures = 0;
                 self.acknowledge(&ack).await;
+            } else {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= MAX_CONSECUTIVE_WAL_FAILURES {
+                    break;
+                }
             }
         }
+        self.compact_detached().await
+    }
+
+    async fn compact_detached(self: &Arc<Self>) -> Result<usize, JournalError> {
         let journal = self.clone();
         // Cancellation must not return permits before the new generation
         // commits, nor leave a queued replace racing the next append.
@@ -177,8 +214,8 @@ impl OutcomeJournal {
         if freed != 0 {
             let keep = pending
                 .values()
-                .map(encode)
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|entry| entry.encoded.clone())
+                .collect();
             self.log.replace_with(keep).await?;
             self.capacity.add_permits(freed);
         }
@@ -190,13 +227,19 @@ impl OutcomeJournal {
         permit: OwnedSemaphorePermit,
         record: WalRecord,
     ) -> Result<(), JournalError> {
-        verify(&record, &self.roots, &self.writer)?;
-        let bytes = encode(&record)?;
+        {
+            let roots = self.roots.read().map_err(|_| JournalError::Invalid)?;
+            verify(&record, &roots, &self.writer)?;
+        }
+        let encoded = encode(&record)?;
         let _generation = self.generation.read().await;
-        self.log.append(bytes).await?;
+        self.log.append(encoded.clone()).await?;
         // The frame now owns the permit, including across a restart.
         permit.forget();
-        self.pending.lock().await.insert(record.digest(), record);
+        self.pending
+            .lock()
+            .await
+            .insert(record.digest(), PendingEntry { record, encoded });
         Ok(())
     }
 }

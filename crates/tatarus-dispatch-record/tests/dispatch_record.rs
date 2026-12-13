@@ -1080,3 +1080,53 @@ async fn a_crash_after_quorum_before_compaction_replays_the_exact_same_digest() 
     assert!(only_copy.iter().any(|record| record.digest() == digest));
     assert_eq!(rig.replicas.sorted(roots).outcomes.len(), 1);
 }
+
+#[tokio::test]
+async fn a_wrong_writer_open_leaves_a_partial_tail_untouched_on_disk() {
+    use std::io::Write;
+    use tatarus_wal::outbox::{JournalError, OutcomeJournal};
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcomes");
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let roots = rig.pki.roots.as_ref();
+
+    {
+        let journal = OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+        let recorder = rig.recorder.clone().with_outcome_journal(journal);
+        let req = call(dangerous_tool());
+        let fwd = forward(&req, dangerous_tool(), None);
+        let (_, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+        let (_, record) = open.no_answer().await.into_parts();
+        assert!(matches!(record, OutcomeRecord::Durable(_)));
+    }
+
+    let segment = std::fs::read_dir(&path)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|p| p.is_file())
+        .expect("segment file exists");
+    let before_tail = std::fs::metadata(&segment).unwrap().len();
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .unwrap();
+        file.write_all(b"partial-tail").unwrap();
+        file.sync_all().unwrap();
+    }
+    let with_tail = std::fs::metadata(&segment).unwrap().len();
+    assert_eq!(with_tail, before_tail.saturating_add(12));
+
+    let other = rig.pki.signer(&rig.pki.node(&engine()));
+    assert!(matches!(
+        OutcomeJournal::open(&path, other.writer().clone(), roots.clone()),
+        Err(JournalError::Invalid)
+    ));
+    assert_eq!(std::fs::metadata(&segment).unwrap().len(), with_tail);
+
+    let _journal = OutcomeJournal::open(&path, writer, roots.clone()).unwrap();
+    assert_eq!(std::fs::metadata(&segment).unwrap().len(), before_tail);
+}

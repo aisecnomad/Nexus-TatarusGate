@@ -1157,12 +1157,15 @@ impl<G: Gateway> Stream<G> {
                 // counts the drop. The backend may have acted: the caller
                 // is told the outcome is unknown, not to retry.
                 tracing::error!(%error, operation = %operation, "recording a call's outcome failed");
-                return Step::Last(immediate(
-                    &EnvoyImmediateResponse::from_refusal(Refusal::new(
-                        Reason::OutcomeUnknown,
-                        Stage::InspectAndRecord,
-                    )),
-                    self.request_id.as_ref(),
+                return Step::Last(reported(
+                    immediate(
+                        &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                            Reason::OutcomeUnknown,
+                            Stage::InspectAndRecord,
+                        )),
+                        self.request_id.as_ref(),
+                    ),
+                    Some(&operation),
                 ));
             }
         };

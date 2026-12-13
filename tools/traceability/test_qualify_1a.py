@@ -276,7 +276,8 @@ class Series(unittest.TestCase):
             data = day({}, 1000 + 86_400_000 * index, 1440)
             data["drills"][0]["gateways"]["west"] = boundary()["stale"]
             data["drills"][1]["gateways"]["west"].update(
-                last_dispatch_ns=2_000_000_000, first_deny_ns=2_000_000_100)
+                last_dispatch_ns=2_000_000_000, first_deny_ns=2_000_000_100,
+                last_arrival_ns=2_000_000_050)
             return data
 
         result = release_drills.evaluate(manifest, {}, load, include_series=True)
@@ -296,8 +297,12 @@ class Series(unittest.TestCase):
                 lambda d: d["drills"][1].update(last_mint_ns=1),
                 lambda d: d["drills"][1]["gateways"].pop("west"),
                 lambda d: d["drills"][1]["gateways"]["west"].update(last_arrival_ns=282),
+                lambda d: d["drills"][1]["gateways"]["west"].update(last_arrival_ns=80),
+                lambda d: d["drills"][1]["gateways"].update(
+                    east=boundary()["stale"], west=boundary()["stale"]),
                 lambda d: d["drills"][1]["gateways"]["west"].update(
-                    last_dispatch_ns=10**9, first_deny_ns=10**9 + 1),
+                    last_dispatch_ns=10**9, first_deny_ns=10**9 + 1,
+                    last_arrival_ns=10**9 + 10),
                 lambda d: d.update(scope="fixture"),
             ):
                 data = day({}, 1000, 2)

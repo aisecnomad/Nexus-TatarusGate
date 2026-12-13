@@ -480,19 +480,52 @@ impl FramedLog {
         opener: Arc<dyn SegmentOpener>,
         visit: &mut dyn FnMut(u64, &[u8]),
     ) -> Result<(Self, OpenReport), LogError> {
-        options.check()?;
-        prepare_directory(dir)?;
+        Self::open_with_checked(dir, options, opener, |seq, bytes| {
+            visit(seq, bytes);
+            Ok::<(), LogError>(())
+        })
+    }
+
+    pub(crate) fn open_checked<E, F>(
+        dir: &Path,
+        options: FramedLogOptions,
+        visit: F,
+    ) -> Result<(Self, OpenReport), E>
+    where
+        E: From<LogError>,
+        F: FnMut(u64, &[u8]) -> Result<(), E>,
+    {
+        Self::open_with_checked(dir, options, Arc::new(OsSegments), visit)
+    }
+
+    fn open_with_checked<E, F>(
+        dir: &Path,
+        options: FramedLogOptions,
+        opener: Arc<dyn SegmentOpener>,
+        mut visit: F,
+    ) -> Result<(Self, OpenReport), E>
+    where
+        E: From<LogError>,
+        F: FnMut(u64, &[u8]) -> Result<(), E>,
+    {
+        options.check().map_err(E::from)?;
+        prepare_directory(dir).map_err(E::from)?;
         // The lock comes before anything is read: recovery may truncate the
         // last segment, which is only safe when nobody else is appending.
-        let directory_lock = lock_directory(dir)?;
-        let recovered = recover(dir, &options, opener.as_ref(), visit)?;
+        let directory_lock = lock_directory(dir).map_err(E::from)?;
+        let recovered = recover(dir, &options, opener.as_ref(), &mut visit)?;
         let report = OpenReport {
             records: recovered.records,
             segments: recovered.segments.len(),
             dropped_bytes: recovered.dropped_bytes,
             generation: recovered.generation,
         };
-        let active = recovered.segments.last().cloned().ok_or(LogError::Gap)?;
+        let active = recovered
+            .segments
+            .last()
+            .cloned()
+            .ok_or(LogError::Gap)
+            .map_err(E::from)?;
         let file = opener
             .append(&active.path)
             .map_err(io_error("opening the last segment"))?;
@@ -719,13 +752,18 @@ fn lock_directory(dir: &Path) -> Result<File, LogError> {
     }
 }
 
-fn recover(
+fn recover<E, F>(
     dir: &Path,
     options: &FramedLogOptions,
     opener: &dyn SegmentOpener,
-    visit: &mut dyn FnMut(u64, &[u8]),
-) -> Result<Recovered, LogError> {
+    visit: &mut F,
+) -> Result<Recovered, E>
+where
+    E: From<LogError>,
+    F: FnMut(u64, &[u8]) -> Result<(), E>,
+{
     let mut found: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut temp_paths: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(dir).map_err(io_error("listing the log directory"))? {
         let entry = entry.map_err(io_error("listing the log directory"))?;
         let name = entry.file_name();
@@ -735,7 +773,7 @@ fn recover(
             // A temporary file is an unfinished replacement. Its rename never
             // happened, so the log it was meant to replace is the log.
             if parse_segment_name(stem).is_some() {
-                fs::remove_file(&path).map_err(io_error("removing an unfinished replacement"))?;
+                temp_paths.push(path);
             }
             continue;
         }
@@ -746,6 +784,9 @@ fn recover(
     }
 
     if found.is_empty() {
+        for path in temp_paths.drain(..) {
+            fs::remove_file(&path).map_err(io_error("removing an unfinished replacement"))?;
+        }
         let path = dir.join(segment_name(0, 1));
         drop(
             opener
@@ -757,29 +798,24 @@ fn recover(
     }
 
     let generation = found.iter().map(|(g, _, _)| *g).max().unwrap_or(0);
-    let mut stale = false;
+    let mut stale_paths: Vec<PathBuf> = Vec::new();
     found.retain(|(g, _, path)| {
         if *g == generation {
             return true;
         }
-        // The replacement that wrote the higher generation was committed
-        // before the crash; what it was meant to remove is removed now.
-        stale = true;
-        drop(fs::remove_file(path));
+        stale_paths.push(path.clone());
         false
     });
-    if stale {
-        sync_directory(dir).map_err(io_error("syncing the log directory"))?;
-    }
     found.sort_by_key(|(_, first_seq, _)| *first_seq);
 
     let mut segments: Vec<SegmentInfo> = Vec::with_capacity(found.len());
     let mut expected = 1u64;
     let mut dropped_bytes = 0u64;
+    let mut truncate_tail: Option<(PathBuf, u64)> = None;
     let last_index = found.len().saturating_sub(1);
     for (index, (_, first_seq, path)) in found.into_iter().enumerate() {
         if first_seq != expected {
-            return Err(LogError::Gap);
+            return Err(LogError::Gap.into());
         }
         let is_last = index == last_index;
         let scan = scan_segment(&path, first_seq, options.max_record_bytes, visit)?;
@@ -788,9 +824,10 @@ fn recover(
                 return Err(LogError::Corrupt {
                     first_seq,
                     offset: scan.valid_len,
-                });
+                }
+                .into());
             }
-            truncate(&path, scan.valid_len)?;
+            truncate_tail = Some((path.clone(), scan.valid_len));
             dropped_bytes = scan.file_len.saturating_sub(scan.valid_len);
         }
         expected = first_seq
@@ -804,6 +841,27 @@ fn recover(
             offsets: scan.offsets,
         });
     }
+
+    // Mutate disk state only after every segment and visitor check succeeded so
+    // an invalid or wrong-writer open leaves forensic files untouched.
+    let mut dir_changed = false;
+    for path in temp_paths {
+        fs::remove_file(&path).map_err(io_error("removing an unfinished replacement"))?;
+        dir_changed = true;
+    }
+    for path in stale_paths {
+        // The replacement that wrote the higher generation was committed
+        // before the crash; what it was meant to remove is removed now.
+        drop(fs::remove_file(path));
+        dir_changed = true;
+    }
+    if dir_changed {
+        sync_directory(dir).map_err(io_error("syncing the log directory"))?;
+    }
+    if let Some((path, valid_len)) = truncate_tail {
+        truncate(&path, valid_len)?;
+    }
+
     Ok(Recovered {
         generation,
         segments,
@@ -928,12 +986,16 @@ fn read_frame(
     Ok(Frame::Good(total))
 }
 
-fn scan_segment(
+fn scan_segment<E, F>(
     path: &Path,
     first_seq: u64,
     max_record: usize,
-    visit: &mut dyn FnMut(u64, &[u8]),
-) -> Result<Scan, LogError> {
+    visit: &mut F,
+) -> Result<Scan, E>
+where
+    E: From<LogError>,
+    F: FnMut(u64, &[u8]) -> Result<(), E>,
+{
     let file = File::open(path).map_err(io_error("opening a segment"))?;
     let file_len = file
         .metadata()
@@ -952,14 +1014,14 @@ fn scan_segment(
         {
             Frame::End | Frame::Bad => break,
             Frame::ValidOverLimit => {
-                return Err(LogError::RecordTooLarge { max: max_record });
+                return Err(LogError::RecordTooLarge { max: max_record }.into());
             }
             Frame::Good(total) => {
                 let seq = first_seq
                     .checked_add(info.count)
                     .ok_or(LogError::Exhausted)?;
                 info.note_frame(total).ok_or(LogError::Exhausted)?;
-                visit(seq, &buffer);
+                visit(seq, &buffer)?;
             }
         }
     }

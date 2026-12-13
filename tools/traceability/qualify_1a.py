@@ -32,9 +32,20 @@ def read(path, pin=None):
     return data, digest
 
 
+def _reject_constant(_):
+    raise ValueError("invalid JSON number")
+
+
 def document(path, pin=None):
     data, digest = read(path, pin)
-    return json.loads(data.decode("utf-8"), object_pairs_hook=acceptance.unique), digest
+    return (
+        json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=acceptance.unique,
+            parse_constant=_reject_constant,
+        ),
+        digest,
+    )
 
 
 def cases(data, *, allowed=(), refused=()):
@@ -61,7 +72,7 @@ def delegation(data):
             "invalid root grants")
     grants = {name: scopes(values) for name, values in root.items()}
     hops = data["hops"]
-    require(isinstance(hops, list) and hops, "missing exchange observations")
+    require(isinstance(hops, list) and 1 <= len(hops) <= 3, "invalid exchange hop count")
     lineage = {}
     for index, hop in enumerate(hops):
         fields(hop, {"id", "parent_scopes", "parent_audience", "audiences", "expected_audience", "caller_key_sha256",
