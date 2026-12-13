@@ -24,7 +24,84 @@ with one-based ranks 500, 950 and 990. Raw samples were not
 provided, so the historical numbers below retain their original convention.
 BM-12 has no pass threshold.
 
-## Reported environment
+## Retain and reproduce a measurement
+
+Use a clean Linux clone with Python 3.11 or later and the repository's
+pinned Rust toolchain. Run from the repository root on a worker where
+you can describe competing workloads. Keep the output outside the clone.
+The runner refuses edits, untracked files and ignored build products.
+
+```bash
+out="$(mktemp -d)"
+revision="$(git rev-parse HEAD)"
+python3 -B tools/ci/deterministic_benchmark.py run "$out/engine-benchmark.json" \
+  --revision "$revision"
+```
+
+Retain the printed SHA-256 and revision in a separate trusted record. To
+verify a report, check out that revision in a clean clone and supply the
+recorded values as `REVISION` and `SHA256`. Set `REPORT` to the downloaded
+JSON file outside the clone.
+
+```bash
+python3 -B tools/ci/deterministic_benchmark.py verify "$REPORT" \
+  --revision "$REVISION" --sha256 "$SHA256"
+```
+
+The [engineering workflow](../.github/workflows/engine-benchmark.yml)
+records the measured revision and JSON digest in its job summary and
+retains the unsigned report for 30 days. A pull request run measures
+GitHub's merge commit. Preserve that commit before the merge ref expires.
+The ZIP archive has a different digest from the enclosed report.
+
+The runner builds into a fresh directory with `--release --locked`. It
+records the commit, tree, lockfile and executable digests, compiler
+versions, CPU model, CPU affinity count, kernel and UTC start. The
+binary's `--json` mode keeps all 1,000 serial BM-12 samples in collection
+order, in nanoseconds. No warm-up calls are discarded. Each interval ends
+after local envelope verification. Wall time also includes request setup
+and settlement. Throughput is the whole call count divided by wall time,
+rounded down. The Markdown view truncates timings to microseconds.
+
+Verification checks the file digest, source identity and all eleven
+functional results, then recomputes nearest-rank percentiles, maximum
+and throughput. It cannot authenticate the host or certify that a timing
+is representative. Repeat the run on the same rig and retain each
+report separately. These results do not qualify RC-10.
+
+## Archived engineering run, 13 December 2026
+
+[Run 49106825061](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/49106825061)
+executed on GitHub's temporary merge of PR #422 at 12:11:52 UTC.
+The [retained JSON](benchmark-results/engine-cb601e92aadbc62badf594e58bd11b56a82fca97.json)
+contains the original bytes of `engine-benchmark.json` from
+[artifact 16673712429](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/49106825061/artifacts/16673712429).
+This unsigned report covers the in-process engineering harness only.
+
+| Evidence | Value |
+|---|---|
+| Measured merge commit | `cb601e92aadbc62badf594e58bd11b56a82fca97` |
+| Source tree | `6734bed78f0f145529918b563c96f7faa54d8919` |
+| Same tree on the [original PR head](https://github.com/aisecnomad/Nexus-TatarusGate/commit/ca69af2355ca81431b0a8b41b7dbc6bc82343ac8) | `ca69af2355ca81431b0a8b41b7dbc6bc82343ac8` |
+| JSON SHA-256 | `993f401d014ddaac430d2e992b60dc9118e60fcd3de1809ed52d4272131ad603` |
+| Original ZIP SHA-256 | `1969eb7988ae4f2a185bfe7d3ee610b9a2e2246a322b3cb15f65c5b90bd1067d` |
+| Host | AMD EPYC 7763, four logical CPUs available, Linux 7.0.0-1020-azure, Rust 1.100.0 |
+| BM-01 through BM-11 | All eleven passed |
+| BM-12, 1,000 calls | p50 219.984 µs, p95 244.119 µs, p99 266.932 µs, maximum 305.564 µs, 4,391 calls/s |
+
+To recheck the archived bytes against the pinned digest and recalculate the
+summary after the temporary merge ref expires, run the following command
+on the revision containing this archive.
+
+```bash
+python3 -B -m unittest discover -s tools/ci/tests -p test_deterministic_benchmark.py
+```
+
+Use the original PR head above to repeat the experiment on the same source
+tree. The host and percentiles differ from the historical PR #419 runs.
+The observations do not establish a speedup.
+
+## Historical PR #419 environment
 
 | Property | Value |
 |---|---|
@@ -34,7 +111,7 @@ BM-12 has no pass threshold.
 | Toolchain | `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0` |
 | Profile | Workspace `--release` (thin LTO, overflow checks enabled, `--locked`) |
 
-## Reported observations
+## Historical PR #419 observations
 
 | ID | Benchmark | Status | Measured Result |
 |---|---|:---:|---|
