@@ -192,6 +192,8 @@ pub(crate) enum Script {
     },
     /// Nothing for this long, and then the answer from the tuples.
     Silence(Duration),
+    /// Withhold both responses until both requests have reached the server.
+    Rendezvous(Arc<tokio::sync::Barrier>),
 }
 
 impl Script {
@@ -215,6 +217,7 @@ pub(crate) struct Seen {
     pub(crate) method: Method,
     pub(crate) path: String,
     pub(crate) content_type: Option<String>,
+    pub(crate) has_test_bearer: bool,
     pub(crate) body: Vec<u8>,
     pub(crate) caller: SpiffeId,
 }
@@ -580,6 +583,10 @@ async fn answer(
             .headers
             .get(http::header::CONTENT_TYPE)
             .map(|value| value.to_str().unwrap().to_owned()),
+        has_test_bearer: head
+            .headers
+            .get(http::header::AUTHORIZATION)
+            .is_some_and(|value| value == "Bearer test-only"),
         body: body.clone(),
         caller,
     });
@@ -597,6 +604,9 @@ async fn answer(
             );
         }
         Some(Script::Silence(pause)) => tokio::time::sleep(pause).await,
+        Some(Script::Rendezvous(barrier)) => {
+            barrier.wait().await;
+        }
         None => {}
     }
     let not_found = |what: &str| {

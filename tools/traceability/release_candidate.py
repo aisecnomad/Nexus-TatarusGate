@@ -1,0 +1,122 @@
+"""Compare rebuilt Release 1a binaries and verify review of the exact deployment evidence."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
+import acceptance  # noqa: E402
+import release_gate  # noqa: E402
+import release_rebuild as rebuild  # noqa: E402
+
+BUILD = "binary-rebuild-v1@tatarusgate"
+REVIEW = "candidate-review-v1@tatarusgate"
+BINARIES = (
+    "tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl",
+)
+
+
+def encode(record: dict) -> bytes:
+    return (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            + "\n").encode("ascii")
+
+
+def digest(source: Path, limit: int) -> str:
+    with TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "input"
+        rebuild.snapshot(source, copy, limit)
+        return release_gate.sha256_file(copy)
+
+
+def inventory(directory: Path, tag: str, commit: str) -> dict:
+    """Both builders derive this statement from their local tag and their own outputs."""
+    lock = release_gate.read_lock(rebuild.HERE / "release.lock")
+    tag_oid = rebuild.validate_source(lock, tag, commit)
+    if directory.is_symlink() or {p.name for p in directory.iterdir()} != set(BINARIES):
+        raise ValueError("stage exactly the five Release 1a service binaries")
+    return {
+        "schema": BUILD,
+        "repository": lock["RELEASE_SOURCE_REPOSITORY"],
+        "repository_id": lock["RELEASE_SOURCE_REPOSITORY_ID"],
+        "owner_id": lock["RELEASE_SOURCE_OWNER_ID"],
+        "tag": tag, "tag_oid": tag_oid, "commit": commit,
+        "sha256": {name: digest(directory / name, 1 << 30) for name in BINARIES},
+    }
+
+
+def verify_role(role: str, trusted: Path, proofs: Path, record: bytes, namespace: str) -> bytes:
+    with TemporaryDirectory() as tmp:
+        try:
+            return rebuild.verify_detached(
+                trusted / f"{role}.pub", proofs / f"{role}.sig", Path(tmp), record, namespace
+            )
+        except ValueError as error:
+            raise ValueError(f"{role} signature check failed") from error
+
+
+def review_record(build: dict, dashboard: dict, deployment: Path, environment: str, proofs: Path) -> bytes:
+    candidate = {
+        "commit": build["commit"],
+        "deployment_sha256": digest(deployment, 32 << 20),
+        "environment": environment,
+    }
+    claims = acceptance.release_observations(dashboard, candidate)
+    # A stable reference can still serve different bytes after review. Sign
+    # the exact report or signed evidence index for each claim as well.
+    reports = {key: digest(proofs / key, 32 << 20) for key in acceptance.RELEASE_1A}
+    return encode({
+        "schema": REVIEW, "build": build, "candidate": candidate,
+        "claims": claims, "reports_sha256": reports,
+    })
+
+
+def check(args: argparse.Namespace) -> bytes:
+    build = inventory(args.binaries, args.tag, args.commit)
+    if args.action == "inventory":
+        return encode(build)
+    reviewer_input = review_record(build, acceptance.load(), args.deployment, args.environment, args.proofs)
+    builder = verify_role("builder", args.trust, args.proofs, encode(build), BUILD)
+    if args.action == "review":
+        return reviewer_input
+    keys = {builder}
+    for role in ("maintainer-1", "maintainer-2"):
+        key = verify_role(role, args.trust, args.proofs, reviewer_input, REVIEW)
+        if key in keys:
+            raise ValueError("builder and maintainer keys must all be distinct")
+        keys.add(key)
+    return encode({
+        "gate": "binary-rebuild-and-review-only",
+        "record_sha256": hashlib.sha256(reviewer_input).hexdigest(),
+        "build": build,
+    })
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("inventory", "review", "verify"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--tag", required=True)
+        sub.add_argument("--commit", required=True)
+        sub.add_argument("--binaries", type=Path, required=True)
+        if name != "inventory":
+            sub.add_argument("--environment", required=True)
+            sub.add_argument("--deployment", type=Path, required=True)
+            sub.add_argument("--trust", type=Path, required=True)
+            sub.add_argument("--proofs", type=Path, required=True)
+    try:
+        sys.stdout.buffer.write(check(parser.parse_args()))
+    except (ValueError, OSError) as error:
+        print("candidate check refused:", error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -26,11 +26,12 @@
 //! model with a longer timeout, which both shows that the store and the
 //! model exist and leaves a connection for the checks that follow.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::CONTENT_TYPE;
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::Full;
 use tatarus_canon::{Limits, Value, parse};
@@ -40,18 +41,117 @@ use tatarus_relationship::{
     RELATIONSHIP_DEADLINE, RecordRef, Relation, RelationshipStorePort, StoreCheckReply, StoreError,
     StoreId, TaskId,
 };
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use crate::contract::{Contract, InvalidModelId, MAX_REPLY_BYTES, Mapping, ModelId, read_reply};
 
 /// The longest a [probe](OpenFgaStore::probe) may take.
 pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum concurrent in-flight OpenFGA batch checks per [`OpenFgaStore`].
+pub const MAX_IN_FLIGHT: usize = 32;
+
+/// Bounded queue depth ahead of the concurrency semaphore.
+const QUEUE_CAPACITY: usize = MAX_IN_FLIGHT * 2;
+
+/// Maximum byte length accepted for a [`BearerToken`].
+pub const MAX_BEARER_TOKEN_BYTES: usize = 4 * 1024;
+
 /// The header in which OpenFGA names the model it evaluated a check under.
 const MODEL_HEADER: &str = "openfga-authorization-model-id";
 /// Maximum size of the JSON response to a model probe.
 const MAX_MODEL_BYTES: usize = 1 << 20;
+
+/// Preshared key or OIDC bearer token sent to OpenFGA (`RS2`).
+///
+/// The token is stored in zeroizing memory, never logged or formatted by
+/// `Debug`, and validated against header injection (printable ASCII only, no
+/// whitespace or control characters).
+#[derive(Clone)]
+pub struct BearerToken {
+    header_value: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BearerToken(<redacted>)")
+    }
+}
+
+impl BearerToken {
+    /// Validates and wraps a raw bearer token string.
+    ///
+    /// # Errors
+    /// Returns [`OpenFgaError::InvalidToken`] when empty, oversized, or
+    /// containing whitespace or non-printable ASCII.
+    pub fn new(token: impl Into<String>) -> Result<Self, OpenFgaError> {
+        let raw = Zeroizing::new(token.into());
+        if raw.is_empty()
+            || raw.len() > MAX_BEARER_TOKEN_BYTES
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+        {
+            return Err(OpenFgaError::InvalidToken);
+        }
+        let header_str = Zeroizing::new(format!("Bearer {}", raw.as_str()));
+        if HeaderValue::from_str(header_str.as_str()).is_err() {
+            return Err(OpenFgaError::InvalidToken);
+        }
+        Ok(Self {
+            header_value: header_str,
+        })
+    }
+
+    /// Reads a bearer token from an owner-only (`0600` / `0400`) file (`RS2`).
+    ///
+    /// Refuses files readable or writable by group or others (`mode & 0o077 != 0`).
+    ///
+    /// # Errors
+    /// Returns [`OpenFgaError::TokenFile`] on I/O or permission violations,
+    /// and [`OpenFgaError::InvalidToken`] if the trimmed token is malformed.
+    #[cfg(unix)]
+    pub fn from_private_file(path: &std::path::Path) -> Result<Self, OpenFgaError> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let file = std::fs::File::open(path).map_err(OpenFgaError::TokenFile)?;
+        let meta = file.metadata().map_err(OpenFgaError::TokenFile)?;
+        if !meta.is_file() {
+            return Err(OpenFgaError::TokenFile(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "token path is not a regular file",
+            )));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(OpenFgaError::TokenFile(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "openfga bearer token file must not be accessible to group or others",
+            )));
+        }
+        if meta.len() > u64::try_from(MAX_BEARER_TOKEN_BYTES.saturating_add(2)).unwrap_or(u64::MAX)
+        {
+            return Err(OpenFgaError::InvalidToken);
+        }
+        let mut buf = Zeroizing::new(String::new());
+        let cap = u64::try_from(MAX_BEARER_TOKEN_BYTES.saturating_add(4)).unwrap_or(u64::MAX);
+        file.take(cap)
+            .read_to_string(&mut buf)
+            .map_err(OpenFgaError::TokenFile)?;
+        let trimmed = buf.trim_end_matches(['\r', '\n']).to_owned();
+        Self::new(trimmed)
+    }
+
+    fn to_header_value(&self) -> Result<HeaderValue, StoreError> {
+        let mut val = HeaderValue::from_str(self.header_value.as_str())
+            .map_err(|_| StoreError::MalformedReply)?;
+        val.set_sensitive(true);
+        Ok(val)
+    }
+}
 
 /// Where the store is and what is asked of it.
 #[derive(Debug, Clone)]
@@ -76,6 +176,12 @@ pub enum OpenFgaError {
     /// The worker thread or its runtime could not be started.
     #[error("the relationship store's worker could not be started")]
     Worker(#[source] std::io::Error),
+    /// The configured bearer token was empty, oversized, or contained invalid characters.
+    #[error("invalid OpenFGA bearer token")]
+    InvalidToken,
+    /// The bearer token file could not be opened or failed permission checks.
+    #[error("could not load OpenFGA bearer token file")]
+    TokenFile(#[source] std::io::Error),
 }
 
 enum Job {
@@ -92,7 +198,9 @@ enum Job {
 
 /// The relationship store port over an OpenFGA server.
 ///
-/// The worker thread ends when the adapter is dropped.
+/// Clones share one worker and its [`MAX_IN_FLIGHT`] limit. The worker
+/// ends when the last handle is dropped.
+#[derive(Clone)]
 pub struct OpenFgaStore {
     jobs: tokio::sync::mpsc::Sender<Job>,
     contract: Contract,
@@ -107,35 +215,52 @@ impl std::fmt::Debug for OpenFgaStore {
 }
 
 impl OpenFgaStore {
-    /// Starts the adapter. It does not connect: a store that is not there is
-    /// found by [`OpenFgaStore::probe`], or by the first call that needs it,
-    /// which is then refused.
-    ///
-    /// `client` presents the workload's identity and verifies the server
-    /// against its trust bundle.
+    /// Starts the adapter without an application-level bearer token (relying
+    /// strictly on a mutual-TLS sidecar in front of OpenFGA). For OpenFGA
+    /// deployments with preshared-key or OIDC authentication enabled (`RS2`),
+    /// prefer [`OpenFgaStore::start_authenticated`].
     ///
     /// # Errors
     /// Returns [`OpenFgaError`] for a store id OpenFGA would not issue, and
     /// when the worker cannot be started.
     pub fn start(config: OpenFgaConfig, client: Client) -> Result<Self, OpenFgaError> {
+        Self::start_inner(config, client, None)
+    }
+
+    /// Starts the adapter sending `auth` as `Authorization: Bearer <token>` on
+    /// every check and model probe (`RS2`), in addition to mTLS 1.3 SPIFFE
+    /// verification of the server.
+    ///
+    /// # Errors
+    /// Returns [`OpenFgaError`] for an invalid store ID or worker startup error.
+    pub fn start_authenticated(
+        config: OpenFgaConfig,
+        client: Client,
+        auth: BearerToken,
+    ) -> Result<Self, OpenFgaError> {
+        Self::start_inner(config, client, Some(auth))
+    }
+
+    fn start_inner(
+        config: OpenFgaConfig,
+        client: Client,
+        auth: Option<BearerToken>,
+    ) -> Result<Self, OpenFgaError> {
         let contract = Contract::new(config.store_id, config.model_id, config.mapping)
             .map_err(OpenFgaError::StoreId)?;
-        // One request may wait while the worker finishes the one before it.
-        let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(1);
+        let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(QUEUE_CAPACITY);
         let (started, ready) = mpsc::sync_channel::<std::io::Result<()>>(1);
-        let worker = Worker {
+        let worker = Arc::new(Worker {
             client,
             server: config.server,
             check_path: contract.check_path(),
             model_path: contract.model_path(),
             model_id: contract.model_id().clone(),
-        };
+            auth,
+        });
         std::thread::Builder::new()
             .name("tatarus-openfga".to_owned())
             .spawn(move || {
-                // The runtime is made and dropped on this thread. Dropped on
-                // the caller's, inside a runtime of the caller's, it would
-                // panic.
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_io()
                     .enable_time()
@@ -148,24 +273,67 @@ impl OpenFgaStore {
                     }
                 };
                 drop(started.try_send(Ok(())));
-                // The runtime runs for as long as the adapter lives, and not
-                // only while a question is open, so that the connection is
-                // served between questions. It ends when the adapter, which
-                // holds the only sender, is dropped.
+                let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
                 runtime.block_on(async move {
                     while let Some(job) = queue.recv().await {
-                        // The caller may have stopped waiting. Its answer was
-                        // a timeout, and this one is dropped.
-                        match job {
-                            Job::Check {
-                                body,
-                                deadline,
-                                reply,
-                            } => drop(reply.try_send(worker.check(body, deadline).await)),
-                            Job::Probe { deadline, reply } => {
-                                drop(reply.try_send(worker.probe(deadline).await));
+                        let deadline = match &job {
+                            Job::Check { deadline, .. } | Job::Probe { deadline, .. } => *deadline,
+                        };
+                        if Instant::now() >= deadline {
+                            match job {
+                                Job::Check { reply, .. } => {
+                                    drop(reply.try_send(Err(StoreError::Timeout)));
+                                }
+                                Job::Probe { reply, .. } => {
+                                    drop(reply.try_send(Err(StoreError::Timeout)));
+                                }
                             }
+                            continue;
                         }
+                        let permit = match tokio::time::timeout_at(
+                            deadline,
+                            Arc::clone(&permits).acquire_owned(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(permit)) => permit,
+                            Ok(Err(_)) => {
+                                match job {
+                                    Job::Check { reply, .. } => {
+                                        drop(reply.try_send(Err(StoreError::Unavailable)));
+                                    }
+                                    Job::Probe { reply, .. } => {
+                                        drop(reply.try_send(Err(StoreError::Unavailable)));
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(_) => {
+                                match job {
+                                    Job::Check { reply, .. } => {
+                                        drop(reply.try_send(Err(StoreError::Timeout)));
+                                    }
+                                    Job::Probe { reply, .. } => {
+                                        drop(reply.try_send(Err(StoreError::Timeout)));
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        let worker = Arc::clone(&worker);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            match job {
+                                Job::Check {
+                                    body,
+                                    deadline,
+                                    reply,
+                                } => drop(reply.try_send(worker.check(body, deadline).await)),
+                                Job::Probe { deadline, reply } => {
+                                    drop(reply.try_send(worker.probe(deadline).await));
+                                }
+                            }
+                        });
                     }
                 });
             })
@@ -210,12 +378,6 @@ impl OpenFgaStore {
 
     /// Hands `job` to the worker, waiting for a place in its queue until
     /// `deadline`.
-    ///
-    /// The worker may still be on an earlier question, with another already
-    /// waiting: one that a caller gave up on, which the worker drops as soon
-    /// as it sees that its deadline has passed. A question is therefore only
-    /// refused as a timeout once its own deadline has passed, and never
-    /// unasked with time left.
     fn hand_over(&self, mut job: Job, deadline: Instant) -> Result<(), StoreError> {
         loop {
             match self.jobs.try_send(job) {
@@ -329,6 +491,7 @@ struct Worker {
     check_path: String,
     model_path: String,
     model_id: ModelId,
+    auth: Option<BearerToken>,
 }
 
 impl Worker {
@@ -337,10 +500,14 @@ impl Worker {
         if Instant::now() >= deadline {
             return Err(StoreError::Timeout);
         }
-        let request = Request::builder()
+        let mut builder = Request::builder()
             .method(Method::POST)
             .uri(self.check_path.as_str())
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(auth) = &self.auth {
+            builder = builder.header(AUTHORIZATION, auth.to_header_value()?);
+        }
+        let request = builder
             .body(Full::new(body))
             .map_err(|_| StoreError::MalformedReply)?;
         let response = self
@@ -375,9 +542,13 @@ impl Worker {
         if Instant::now() >= deadline {
             return Err(StoreError::Timeout);
         }
-        let request = Request::builder()
+        let mut builder = Request::builder()
             .method(Method::GET)
-            .uri(self.model_path.as_str())
+            .uri(self.model_path.as_str());
+        if let Some(auth) = &self.auth {
+            builder = builder.header(AUTHORIZATION, auth.to_header_value()?);
+        }
+        let request = builder
             .body(Full::new(Bytes::new()))
             .map_err(|_| StoreError::MalformedReply)?;
         let response = self
@@ -410,5 +581,57 @@ impl Worker {
             return Err(StoreError::MalformedReply);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bearer_tests {
+    use super::*;
+
+    #[test]
+    fn bearer_token_validates_redacts_and_blocks_header_injection() {
+        let token = BearerToken::new("fga_secret_token_12345").unwrap();
+        assert_eq!(format!("{token:?}"), "BearerToken(<redacted>)");
+        let hv = token.to_header_value().unwrap();
+        assert!(hv.is_sensitive());
+        assert_eq!(hv.to_str().unwrap(), "Bearer fga_secret_token_12345");
+
+        assert!(matches!(
+            BearerToken::new(""),
+            Err(OpenFgaError::InvalidToken)
+        ));
+        assert!(matches!(
+            BearerToken::new("tok\r\nX-Injected: 1"),
+            Err(OpenFgaError::InvalidToken)
+        ));
+        assert!(matches!(
+            BearerToken::new("tok with space"),
+            Err(OpenFgaError::InvalidToken)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bearer_token_from_private_file_enforces_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("openfga.tok");
+        std::fs::write(&path, "fga_preshared_secret\n").unwrap();
+
+        // Group/world-readable file must be refused.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            BearerToken::from_private_file(&path),
+            Err(OpenFgaError::TokenFile(_))
+        ));
+
+        // Owner-only 0600 file succeeds and strips trailing newline.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = BearerToken::from_private_file(&path).unwrap();
+        assert_eq!(
+            token.to_header_value().unwrap().to_str().unwrap(),
+            "Bearer fga_preshared_secret"
+        );
     }
 }

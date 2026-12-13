@@ -47,11 +47,12 @@ go -C controller vet ./... && go -C controller test -race -count=1 ./...
 # Decision conformance vectors (TypeScript; zero dependencies, no package-lock.json)
 (cd conformance && npm test --ignore-scripts)
 
-# Reference gateway (Python oracle; see reference/README.md for venv setup)
-(cd reference && .venv/bin/python -m pytest tests/)
+# Reference gateway (see reference/README.md for venv setup)
+(cd reference && .venv/bin/python -m unittest discover -s tests -v)
 
 # Local Phase 0 revocation drill & contract fixtures
-python3 examples/local_drill.py
+cargo build --locked -p tatarusctl
+python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
 python3 tests/check_contracts.py
 
 # Traceability register, component coverage, and evidence checks (requires PyYAML)

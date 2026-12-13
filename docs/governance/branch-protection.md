@@ -44,6 +44,26 @@ Targets `refs/tags/v*`. This ruleset permits creating new tags. **Deletion, non-
 
 **Not yet enforced:** required approving reviews (zero until a second maintainer exists), signed commits (until maintainers publish signing keys), code-owner review (`CODEOWNERS` names paths for when it is turned on).
 
+## Enabling independent review
+
+The [independent review ruleset](independent-review.json) is a proposed
+additional rule for `main`. It has no effect until an owner applies it.
+Keep the existing rulesets, including Verified CI and CodeQL. Replacing
+them with this file would drop their other checks.
+
+Before activation, add a second eligible code owner for every protected
+path in [CODEOWNERS](../../CODEOWNERS) and check that both can review
+changes. Test the rule in a staging repository. A pull request by either
+maintainer must remain blocked until another eligible owner approves the
+current revision. Push a new commit, confirm the old approval no longer
+counts and have someone other than the last pusher approve again. Check
+unresolved threads and failed required checks still block the merge.
+
+After activation, retain the effective ruleset export and the review
+test results here. If the owner needs to withdraw the overlay, remove
+only the additional rule and verify the original protections. Review of
+a pull request does not satisfy the separate two-maintainer release policy.
+
 ## Settings outside rulesets
 
 Separate owner actions. This repository does not perform them.

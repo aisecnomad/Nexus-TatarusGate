@@ -62,6 +62,12 @@ The hosted rehearsal authenticated the genuine branch archive and required both 
 
 The commit under release supplies the lock, gate code and verifier pin. The trust root requires a ruleset that prevents updates and deletion of release tags and a separate publishing identity. The generator call grants `contents: write` because its reusable workflow declares it for an optional job. TatarusGate sets `upload-assets: false` and relies on repository rulesets to constrain that grant. Protected-tag release verification, the independent second builder, two-maintainer publication, signed binaries and customer-side release verification remain open.
 
+The [binary rebuild and review preflight](docs/how-to/review-release-candidate.md)
+compares five Release 1a services and checks two detached reviews of the
+tag object, artifact hashes and deployed claim records. It runs separately
+from the source checks and cannot publish. All outstanding release
+conditions above still apply.
+
 ## Dependencies and workflow permissions
 
 - Python dependencies of the reference gateway are pinned by hash in `reference/requirements.txt`

@@ -1,0 +1,187 @@
+"""Exercise the candidate preflight with a throwaway clone and real SSH signatures."""
+
+from contextlib import chdir
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import acceptance
+import release_candidate as candidate
+
+
+class Review(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.enterContext(chdir(self.root))
+        self.binaries = self.root / "outputs"
+        self.binaries.mkdir()
+        for name in candidate.BINARIES:
+            (self.binaries / name).write_bytes(name.encode())
+        self.manifest = self.root / "deployment"
+        self.manifest.write_bytes(b"manifest")
+        for gate in acceptance.RELEASE_1A:
+            (self.root / gate).write_bytes(gate.encode())
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.git("remote", "add", "origin", "https://github.com/aisecnomad/Nexus-TatarusGate.git")
+        self.git("commit", "-q", "--allow-empty", "-m", "test")
+        commit = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", commit)
+        self.git("tag", "-a", "v1.2.3", "-m", "candidate")
+        self.args = argparse.Namespace(
+            action="inventory", binaries=self.binaries, commit=commit, tag="v1.2.3",
+            environment="lab", deployment=self.manifest, trust=self.root, proofs=self.root,
+        )
+        identity = {"commit": commit, "environment": "lab",
+                    "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}
+        self.observations = {
+            "candidate": identity,
+            "gates": [
+                {"id": gate, "state": "Shown on the path", "result": {
+                    "candidate": dict(identity), "level": "deployed", "conditions": "lab",
+                    "evidence": f"https://example.org/{gate}", "outcome": "pass",
+                }} for gate in acceptance.RELEASE_1A
+            ] + [{"id": "RMP-112", "phase": "4", "result": None}],
+        }
+        self.enterContext(patch.object(acceptance, "load", return_value=self.observations))
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@invalid", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def sign(self, role, record, namespace, *, key=None):
+        if key is None:
+            key = role
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key],
+                           check=True, capture_output=True)
+        else:
+            public = Path(f"{key}.pub").read_bytes().split()
+            Path(f"{role}.pub").write_bytes(b" ".join(public[:2]) + b" other-comment\n")
+        result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", namespace],
+                                input=record, check=True, capture_output=True)
+        Path(f"{role}.sig").write_bytes(result.stdout)
+
+    def prepare(self):
+        self.sign("builder", candidate.check(self.args), candidate.BUILD)
+        self.args.action = "review"
+        record = candidate.check(self.args)
+        self.sign("maintainer-1", record, candidate.REVIEW)
+        self.args.action = "verify"
+        return record
+
+    def test_exact_approval_and_evidence(self):
+        record = self.prepare()
+        with self.assertRaises(FileNotFoundError):
+            candidate.check(self.args)
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        result = json.loads(candidate.check(self.args))
+        self.assertEqual(result["record_sha256"], hashlib.sha256(record).hexdigest())
+        self.assertEqual(result["gate"], "binary-rebuild-and-review-only")
+        self.assertEqual(set(result["build"]["sha256"]), {
+            "tatarus-connector", "tatarus-extproc-server", "tatarus-tokend",
+            "tatarus-wald", "tatarusctl",
+        })
+        self.observations["gates"][0]["result"]["conditions"] = "different workload"
+        with self.assertRaisesRegex(ValueError, "signature"):
+            candidate.check(self.args)
+
+    def test_no_repeated_key_even_under_another_comment(self):
+        record = self.prepare()
+        for key in ("maintainer-1", "builder"):
+            self.sign("maintainer-2", record, candidate.REVIEW, key=key)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "distinct"):
+                candidate.check(self.args)
+
+    def test_changed_report_at_the_same_url_requires_fresh_reviews(self):
+        record = self.prepare()
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        report = self.root / "RC-10"
+        report.write_bytes(b"another report")
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            candidate.check(self.args)
+        report.unlink()
+        with self.assertRaises(FileNotFoundError):
+            candidate.check(self.args)
+
+    def test_exact_binary_set_and_bytes(self):
+        self.prepare()
+        self.args.action = "review"
+        path = self.binaries / candidate.BINARIES[0]
+        path.write_bytes(path.read_bytes() + b"x")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            candidate.check(self.args)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            candidate.check(self.args)
+        path.symlink_to(self.manifest)
+        with self.assertRaises(OSError):
+            candidate.check(self.args)
+        shutil.copyfile(self.manifest, self.binaries / "extra")
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            candidate.check(self.args)
+
+    def test_tag_object_is_part_of_what_was_signed(self):
+        self.prepare()
+        self.args.action = "review"
+        self.git("tag", "-a", "-f", "v1.2.3", "-m", "different tag, same commit")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            candidate.check(self.args)
+
+    def test_wrong_deployment_or_environment(self):
+        self.args.action = "review"
+        self.args.environment = "other"
+        with self.assertRaisesRegex(ValueError, "deployment candidate"):
+            candidate.check(self.args)
+        self.args.environment = "lab"
+        self.manifest.write_bytes(b"manifest 2")
+        with self.assertRaisesRegex(ValueError, "deployment candidate"):
+            candidate.check(self.args)
+
+    def test_no_incomplete_or_failed_results(self):
+        self.args.action = "review"
+        row = self.observations["gates"][0]
+        passed = row["result"]
+        for result in (None, passed | {"outcome": "fail"}, passed | {"outcome": "inconclusive"},
+                       passed | {"level": "integrated"}, passed | {"level": "library"}):
+            row["result"] = result
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "RC-1"):
+                candidate.check(self.args)
+        self.observations["gates"].pop(0)
+        with self.assertRaisesRegex(ValueError, "ten Release"):
+            candidate.check(self.args)
+
+    def test_empty_register_cannot_pass(self):
+        self.observations["candidate"] = None
+        self.args.action = "review"
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            candidate.check(self.args)
+
+    def test_acceptance_report_supplies_only_release_claims_to_review(self):
+        results = {row["id"]: row["result"] for row in self.observations["gates"][:-1]}
+        results["RC-9"]["level"] = "independent"
+        matrix = {
+            "schema_version": 1, "route": "pilot",
+            "claims": {key: ["team", "check"] for key in results},
+            "candidate": self.observations["candidate"], "results": results,
+            "phases": {"4": ["operations", "recovery", 112, 112]},
+        }
+        states = {key: ("Shown on the path", "failure condition") for key in results}
+        requirements = [{
+            "id": "RMP-112", "phase": "4", "spec_ref": "Phase 4 > Exit gate",
+            "verification": "exercise", "statement": "recovery", "security_critical": True,
+        }]
+        dashboard = acceptance.report(matrix, states, requirements, [])
+        with patch.object(acceptance, "load", return_value=dashboard):
+            claims = json.loads(self.prepare())["claims"]
+        self.assertEqual([row["id"] for row in claims], list(acceptance.RELEASE_1A))
+        self.assertEqual(claims[8]["result"]["level"], "independent")
+        self.assertTrue(all(row["route"] == "pilot" for row in claims))
