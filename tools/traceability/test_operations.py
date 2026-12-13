@@ -47,6 +47,18 @@ class OperationalEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             ops.drills(records, NOW)
 
+    def test_shortened_runbook_table_cannot_reduce_required_coverage(self):
+        source = ops.ROOT / "docs/how-to"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for page in ops.runbooks():
+                (root / page).write_bytes((source / page).read_bytes())
+            rows = (source / "runbooks.md").read_text(encoding="utf-8").splitlines()
+            rows = [line for line in rows if "(database-failover.md)" not in line]
+            (root / "runbooks.md").write_text("\n".join(rows), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ops.runbooks(root)
+
     def test_regional_limits_are_inclusive_and_do_not_average_databases(self):
         data = regional()["data"]
         result = ops.recovery(data, NOW)

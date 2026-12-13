@@ -46,7 +46,8 @@ def runbooks(directory=ROOT / "docs/how-to"):
         link = re.match(r"^\| \[[^]]+\]\(([a-z0-9-]+\.md)\) \|", line)
         require(link and link[1] not in inventory, "invalid or duplicate runbook")
         inventory[link[1]] = hashlib.sha256((directory / link[1]).read_bytes()).hexdigest()
-    require(inventory, "empty runbook index")
+    # Review changes to the 16-row RMP-080 contract before accepting a new index.
+    require(len(inventory) == 16, "expected exactly 16 indexed runbooks")
     return inventory
 
 
