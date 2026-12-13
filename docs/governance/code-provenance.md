@@ -19,7 +19,7 @@ Generation speed is not the control. The controls below are.
 ## What this does not prove
 
 - AI-generated code is held to the same gates as human code, but the gates are a floor, not a ceiling. Known gaps are listed in `docs/kernel/known-limits.md`.
-- Required approving reviews are zero until a second maintainer exists (`docs/governance/branch-protection.md`). One person's review process — however adversarial — is not multi-party review. The project treats this as its top governance gap and says so openly.
+- The [branch protection record](branch-protection.md) distinguishes the observed settings from the independent approval policy. Review by another agent using the same account cannot establish independent approval.
 - Commit authorship records which identity a session acted under, not which human approved the intent. That binding is the maintainer's responsibility.
 
 ## Rules a session must follow
