@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,10 @@ def validate(report, expected):
             and all(isinstance(rig[k], str) and 0 < len(rig[k].strip()) <= 1024 for k in fields)
             and type(rig["logical_cpus"]) is int and rig["logical_cpus"] > 0,
             "incomplete runtime")
+    require(
+        re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", rig["start_utc"]),
+        "invalid UTC timestamp",
+    )
     datetime.strptime(rig["start_utc"], "%Y-%m-%dT%H:%M:%SZ")
     summary = summarize(report["raw"])
     require(report["summary"] == summary and all(type(x) is int for x in report["summary"].values()),
@@ -132,7 +137,11 @@ def main(argv=None):
     try:
         if args.mode == "run":
             require(not args.report.resolve().is_relative_to(ROOT), "write outside the checkout")
-            require(not args.report.exists(), "refusing to replace a previous report")
+            require(args.report.parent.is_dir(), "report parent directory does not exist")
+            require(
+                not args.report.exists() and not args.report.is_symlink(),
+                "refusing to replace a previous report",
+            )
             report = capture(args.revision)
             sha = save(report, args.report)
         else:
