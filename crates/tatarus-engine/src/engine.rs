@@ -652,7 +652,8 @@ impl DecisionEngine {
         if !validate_arg_zones(&req.arg_zones, &projected) {
             return Err(Reason::PolicyError);
         }
-        let target = validate_and_merge_target(&req.tool, &req.target).ok_or(Reason::PolicyError)?;
+        let target =
+            validate_and_merge_target(&req.tool, &req.target).ok_or(Reason::PolicyError)?;
 
         // One live reservation per operation ID (CCA-044). Refuse duplicates
         // before policy evaluation so an existing mapping cannot be replaced.
