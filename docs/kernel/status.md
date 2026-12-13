@@ -197,8 +197,13 @@ The table lists the 38 crates at `202b2b2`. The Go reconciler under
 By `b06a5eb5`, the [workspace](../../crates/) had 58 crates. Additions
 included `tatarus-extproc`, the `tatarus-extproc-server` binary, the
 `tatarus-token-api` client, `tatarus-tokend` and `tatarus-connector`.
-The processing server exchanges only low-impact reads on plain backends.
-The [Release 1a contract](../release-contract.md) tracks qualification.
+
+The [stock Envoy pilot](../how-to/qualify-the-read-pilot.md) reads a record by default.
+An optional signed task enables one exact reversible annotation. The
+[wire workflow](../../.github/workflows/envoy-wire-server.yml) exercises
+the processing server, token exchange, connector and local WAL recovery.
+The backend journal is in memory. The [Release 1a contract](../release-contract.md)
+tracks qualification on an identified deployment.
 
 ## What is not built yet
 
