@@ -27,7 +27,9 @@ def check_policy(policy):
     require(policy.get("name") == "main" and policy.get("target") == "branch", "branch")
     require(policy.get("enforcement") == "active", "enforcement")
     require(policy.get("bypass_actors") == [], "empty bypass list")
-    refs = policy["conditions"]["ref_name"]
+    conditions = policy["conditions"]
+    require(isinstance(conditions, dict) and set(conditions.keys()) == {"ref_name"}, "conditions")
+    refs = conditions["ref_name"]
     require(refs["exclude"] == [], "branch exclusions")
     targets = refs["include"]
     require(
@@ -60,9 +62,11 @@ def check_policy(policy):
         "Verified CI from GitHub Actions",
     )
     scanners = indexed["code_scanning"]["parameters"]["code_scanning_tools"]
+    require(isinstance(scanners, list), "CodeQL")
+    tool_names = [tool["tool"] for tool in scanners]
+    require(len(set(tool_names)) == len(tool_names), "duplicate code scanning tool")
     require(
-        isinstance(scanners, list)
-        and any(
+        any(
             tool["tool"] == "CodeQL"
             and tool["security_alerts_threshold"] in ("high_or_higher", "medium_or_higher", "all")
             and tool["alerts_threshold"] in ("errors", "errors_and_warnings", "all")
@@ -70,13 +74,20 @@ def check_policy(policy):
         ),
         "CodeQL",
     )
-    require(indexed["code_quality"]["parameters"]["severity"] == "errors", "code quality")
+    require(
+        indexed["code_quality"]["parameters"]["severity"] in ("errors", "errors_and_warnings", "all"),
+        "code quality",
+    )
     copilot = indexed["copilot_code_review"]["parameters"]
     require(copilot["review_draft_pull_requests"] is True, "draft review request")
 
 
+def _reject_constant(_):
+    raise ValueError("invalid JSON number")
+
+
 def check_export(text):
-    ruleset = json.loads(text, object_pairs_hook=unique_object)
+    ruleset = json.loads(text, object_pairs_hook=unique_object, parse_constant=_reject_constant)
     require(isinstance(ruleset, dict), "export")
     require(
         ruleset.get("source_type") == "Repository"

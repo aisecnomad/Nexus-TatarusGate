@@ -13,7 +13,7 @@ The GitHub API returned two active rulesets on 13 December 2026. This snapshot p
 | Targets | `~DEFAULT_BRANCH` and `refs/heads/main`; no excludes |
 | Enforcement | active, no bypass actors |
 | Deletion and force-push | blocked |
-| Pull request | required; 0 approving reviews; review threads must be resolved; stale reviews are dismissed on push; merge, squash and rebase allowed |
+| Pull request | required; 0 approving reviews; review threads must be resolved; stale reviews are dismissed on push; extra approval required for unattributed changes; merge, squash and rebase allowed |
 | Code scanning | CodeQL results required; a security alert of high or higher, or an error, blocks |
 | Code quality | errors block |
 | Copilot code review | requested on pull requests, including drafts; not on push |
@@ -54,7 +54,8 @@ CI validates the committed recommendation on every PR. It cannot change or prove
 2. Rehearse in a staging repository. In the [existing main ruleset](https://github.com/aisecnomad/Nexus-TatarusGate/rules/28669761),
    require **at least one approving review** and **approval of the most recent
    reviewable push**. Keep dismissal of stale reviews, resolution of all threads,
-   the existing scan thresholds and strict Verified CI. Keep the bypass list empty.
+   extra approval for unattributed changes, the existing scan thresholds and
+   strict Verified CI. Keep the bypass list empty.
    Apply only these two review changes in the live settings once the rehearsal passes.
    Do not replace the live ruleset with a static copy or lower a stronger review count.
 3. Obtain a fresh export with an identity that can read the bypass list. In a
