@@ -493,14 +493,13 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
         match record {
             OutcomeRecord::NotRequired | OutcomeRecord::Durable(_) => {}
             OutcomeRecord::Unrecorded(pending) => {
-                // The signed outcome no quorum acknowledged. Release 1a has
-                // no retry queue; the record is reported so an operator can
-                // reconcile the log against the backend.
+                // The service journals signed outcomes before append. A
+                // signing or storage failure still requires reconciliation.
                 tracing::error!(
                     operation = %pending.operation(),
                     outcome = ?pending.outcome(),
                     cause = ?pending.cause(),
-                    "outcome not durable: no WAL quorum acknowledged it"
+                    "outcome unrecorded by WAL quorum; reconcile before any action"
                 );
             }
         }
