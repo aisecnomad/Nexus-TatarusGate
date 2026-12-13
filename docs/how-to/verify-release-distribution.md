@@ -35,6 +35,59 @@ the largest binary. The [SLSA verifier installer](../../tools/ci/fetch_slsa_veri
 uses the existing reviewed checksum and needs network access. A failed
 download or missing tool stops verification.
 
+## Prepare unsigned inventories in the builder
+
+For a new candidate, both isolated builders should use the following
+per-service recipe from the start. Use the same toolchain, cache, linker
+and absolute paths on both builders. Single-package builds can resolve
+different features from a joint build. Qualify the exact binaries obtained
+here, then use those same bytes for the [independent comparison and
+reviews](review-release-candidate.md#rebuild-and-review). Never substitute
+a fresh build for a previously qualified service.
+
+Start in a clean Linux amd64 checkout of the protected tag. The target
+must be the native host. Use a preloaded dependency cache and an empty
+private `OUT` outside the checkout. These steps require no signing identity.
+
+```sh
+set -eu
+umask 077
+test "$(git rev-parse HEAD)" = "$COMMIT"
+test -z "$(git status --porcelain --untracked-files=all)"
+export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$COMMIT")"
+mkdir "$OUT/binaries" "$OUT/attachments" "$OUT/captures"
+for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl
+do
+  export CARGO_TARGET_DIR="$OUT/target-$service"
+  mkdir "$CARGO_TARGET_DIR"
+  prefix="$OUT/captures/$service"
+  cargo metadata --format-version 1 --frozen --filter-platform x86_64-unknown-linux-gnu \
+    > "$prefix.metadata.json"
+  cargo build --frozen --release -p "$service" --bin "$service" \
+    --message-format=json-render-diagnostics > "$prefix.messages.jsonl"
+  python3 -I "$POLICY/tools/traceability/release_sbom.py" \
+    --tag "$TAG" --commit "$COMMIT" --service "$service" \
+    --target-dir "$CARGO_TARGET_DIR" --metadata "$prefix.metadata.json" \
+    --messages "$prefix.messages.jsonl" > "$OUT/attachments/$service.cdx.json"
+  install -m 0755 "$CARGO_TARGET_DIR/release/$service" "$OUT/binaries/$service"
+done
+```
+
+Retain the captures privately with the build logs. They include local paths.
+The producer joins [Cargo compiler messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#artifact-messages)
+to package metadata and the tagged lock. It includes build-time crates and
+uses the crate archive checksums for registry packages. It binds the
+application to the actual executable digest. Local workspace packages have
+no registry checksum. No capture authenticates itself.
+
+Treat this output as an **incomplete** inventory. Check the captured package
+set against the build, review the Cargo licence declarations, account for
+native libraries, generated code and system dependencies, and validate each
+final document against the [CycloneDX schema](https://cyclonedx.org/docs/1.6/json/).
+Transfer the reviewed documents and executables by digest to the separate
+protected attestation and signing process. Keep the recorded binary subject
+and digest unchanged. No private inputs belong in the signed inventory.
+
 ## Stage immutable inputs
 
 Put exactly the five service executables in `BINARIES`, up to 1 GiB each.
