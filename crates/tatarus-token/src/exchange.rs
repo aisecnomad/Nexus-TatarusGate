@@ -178,6 +178,8 @@ pub struct ExchangeContext<'a> {
     /// destructive scope, or mint toward an external sink for a tree that holds
     /// both untrusted content and sensitive data.
     pub approval: Option<Sha256Digest>,
+    /// The dispatch the service bound to an attested intent, if any.
+    pub operation: Option<&'a crate::OperationEnvelope>,
 }
 
 /// The result of an exchange that every rule allowed.
@@ -390,6 +392,7 @@ pub fn exchange(
         cnf,
         act: Some(act),
         approval: ctx.approval,
+        operation: ctx.operation.cloned(),
     };
     // Checked before the call is charged: a token that no reader would
     // accept is never minted, so the tree never pays for one.
@@ -435,6 +438,10 @@ pub(crate) fn admit<'a>(
     let Some(client_id) = caller.entry.as_ref() else {
         return Err(ExchangeError::CallerNotRegistered);
     };
+    // A one-call credential cannot be turned back into delegation authority.
+    if parent.operation.is_some() {
+        return Err(ExchangeError::ParentOutOfBounds);
+    }
     if too_short(parent.exp, now) {
         return Err(ExchangeError::ParentExpired);
     }
@@ -487,6 +494,7 @@ mod tests {
 
     fn parent() -> DelegationClaims {
         DelegationClaims {
+            operation: None,
             iss: ResourceUri::parse(ISSUER).unwrap(),
             sub: Subject::User(UserHandle::parse("usr_7c1f3a9e5b2d4f08").unwrap()),
             client_id: BackendName::parse("edge-gateway").unwrap(),

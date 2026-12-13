@@ -19,7 +19,7 @@
 //! the body `{"input":<document>}`. The document is
 //! [`DecisionInput::canonical_document`](tatarus_policy::DecisionInput::canonical_document):
 //! the bytes whose SHA-256 is the permit's input digest, in the layout
-//! `tatarus-policy/decision-input/1`. The advisor is sent what the Engine
+//! `tatarus-policy/decision-input/2`. The advisor is sent what the Engine
 //! evaluated, and nothing else (`POL-029`).
 //!
 //! The advisor answers `allow`, `deny` or `require_approval` (`POL-030`), as

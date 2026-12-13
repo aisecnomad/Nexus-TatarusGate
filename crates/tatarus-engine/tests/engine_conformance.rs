@@ -5,182 +5,24 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
+mod support;
 
 use serde_json::json;
+use support::{authority, build_policy_store, make_request, refund_schema, single_class};
 use tatarus_core::{
-    ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
-    Namespace, OperationId, Reason, RuleId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView,
-    TicketId, ToolName, TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
+    ActionClass, ActionClasses, Effect, Reason, RuleId, SpiffeId, Subject, TraceId, Txn, UnixMillis,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_engine::{
     AdvisorFailure, AdvisorVerdict, BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy,
-    BudgetStateError, DEFAULT_TXN_CALL_CAP, DecisionEngine, EngineCallRequest, EngineDecision,
-    NoOpAdvisor, OutageShare, PolicyAdvisorPort, RecordedOutcome, StreamBudgetVerdict,
-    sign_consume_event, sign_window_reset_event,
+    BudgetStateError, DEFAULT_TXN_CALL_CAP, DecisionEngine, EngineDecision, NoOpAdvisor,
+    OutageShare, PolicyAdvisorPort, RecordedOutcome, StreamBudgetVerdict, sign_consume_event,
+    sign_window_reset_event,
 };
 use tatarus_pep::{Target, TargetKind};
-use tatarus_policy::{
-    ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion, DecisionInput,
-    PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
-    VerifiedApprovals, compile_rules,
-};
-use tatarus_schema::{CompiledSchema, Limits as SchemaLimits, compile, policy_type, to_cedar_type};
+use tatarus_policy::DecisionInput;
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
-
-fn refund_schema() -> CompiledSchema {
-    let raw = br#"{
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["amount_usd"],
-        "properties": {
-            "amount_usd": { "type": "number", "minimum": 0 }
-        }
-    }"#;
-    let val = tatarus_canon::parse(raw, &tatarus_canon::Limits::DEFAULT).unwrap();
-    compile(&val, &SchemaLimits::DEFAULT).unwrap()
-}
-
-fn build_policy_store(schema: &CompiledSchema) -> PolicyStore {
-    let ptype = policy_type(schema);
-    let cedar_type = to_cedar_type(&ptype);
-    let schema_text = BASE_SCHEMA
-        .replace("input: {},", &format!("input: {cedar_type},"))
-        .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },");
-    let pschema = PolicySchema::parse(&schema_text).unwrap();
-    let ns = Namespace::parse("payments").unwrap();
-
-    // Platform floor forbids any refund over 10,000 USD unconditionally (`RMP-048`).
-    let floor_text = r#"
-@id("platform.floor-max-refund")
-forbid (
-    principal is Tatarus::Agent,
-    action == Tatarus::Action::"tools/call",
-    resource is Tatarus::Tool
-)
-when {
-    resource.classes.contains("financial_transaction") &&
-    context.input.amount_usd.greaterThan(decimal("10000.0000"))
-};
-"#;
-    let floor = PlatformFloor::load(&BundleSource {
-        policies: floor_text,
-        version: BundleVersion(1),
-        schema: &pschema,
-        annotation_semantics: ANNOTATION_SEMANTICS,
-    })
-    .unwrap();
-
-    // Team policy combines Cedar rules AND JSON rules compiled by `compile_rules` (`RMP-048`).
-    let json_rules_text = r#"[
-        {
-            "id": "team-json-hold-large",
-            "action_class": "financial_transaction",
-            "match": { "tool": "issue_refund" },
-            "when": { "arguments.amount_usd": { "gt": 1000 } },
-            "effect": "require_approval",
-            "approvers": { "group": "finance-leads", "rota": "finance-oncall" }
-        }
-    ]"#;
-    let compiled_json_cedar =
-        compile_rules(&BundleOwner::Team(ns.clone()), json_rules_text).unwrap();
-
-    let team_cedar = format!(
-        r#"
-@id("payments.team-permit-refund")
-permit (
-    principal is Tatarus::Agent,
-    action == Tatarus::Action::"tools/call",
-    resource is Tatarus::Tool
-)
-when {{
-    context.scope.contains("payments:write")
-}};
-
-{compiled_json_cedar}
-"#
-    );
-    let team_policy = TeamPolicy::load(
-        ns,
-        &BundleSource {
-            policies: &team_cedar,
-            version: BundleVersion(1),
-            schema: &pschema,
-            annotation_semantics: ANNOTATION_SEMANTICS,
-        },
-    )
-    .unwrap();
-
-    let td = TrustDomain::parse("corp.example").unwrap();
-    PolicyStore::new(td, floor, [team_policy]).unwrap()
-}
-
-fn single_class(class: ActionClass) -> ActionClasses {
-    ActionClasses::from_recorded(Some(&[class]))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_request<'a>(
-    schema: &'a CompiledSchema,
-    trace: &'a TraceId,
-    txn: &'a Txn,
-    sub: &str,
-    tenant: &'a str,
-    raw_args: &'a [u8],
-    classes: ActionClasses,
-    effect: Effect,
-    consult_advisor: bool,
-) -> EngineCallRequest<'a> {
-    let mut scope = BTreeSet::new();
-    scope.insert(ScopeName::parse("payments:write").unwrap());
-    EngineCallRequest {
-        tenant_id: tenant,
-        trace_id: trace,
-        txn,
-        principal: Principal {
-            id: SpiffeId::parse("spiffe://corp.example/ns/payments/sa/billing-agent").unwrap(),
-            entry: BackendName::parse("billing-agent").unwrap(),
-            trust_tier: TrustTier::new(1).unwrap(),
-            autonomy_level: AutonomyLevel::L3,
-        },
-        action: PolicyAction::ToolsCall,
-        tool: Tool {
-            namespace: Namespace::parse("payments").unwrap(),
-            backend: BackendName::parse("stripe-mcp").unwrap(),
-            name: ToolName::parse("issue_refund").unwrap(),
-            classes: classes.clone(),
-            effect,
-            server_trust_tier: TrustTier::new(1).unwrap(),
-            agentic: false,
-        },
-        schema,
-        raw_arguments_json: raw_args,
-        arg_zones: json!({"amount_usd": 1}),
-        sub: Subject::parse(sub).unwrap(),
-        pod: None,
-        scope,
-        tree_taint: TaintView::Known(TaintFlags::CLEAN),
-        record_in_task_scope: true,
-        mode: EnforcementMode::Gateway,
-        high_assurance: false,
-        hops_left: 2,
-        key_custody: KeyCustody::Hardware,
-        approved_rules: VerifiedApprovals::none(),
-        estimated_budget_units: 100,
-        outage_share: OutageShare::CONNECTED,
-        consult_advisor,
-        operation_id: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
-        target: Target {
-            kind: TargetKind::Tool,
-            classes,
-            effect,
-        },
-        hold_ticket_id: Some(TicketId::parse("apr-00000000-0000-4000-8000-000000000001").unwrap()),
-    }
-}
 
 struct ScriptedAdvisor {
     next: Result<AdvisorVerdict, AdvisorFailure>,
@@ -222,8 +64,8 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
     );
     match out.decision {
         EngineDecision::Allow(allowed) => {
-            assert!(allowed.permit.covers(&allowed.decision_input));
-            assert!(engine.settle_call(allowed.reservation, 90));
+            assert!(allowed.covers(&req_ok));
+            assert!(engine.settle_call(allowed.reservation(), 90));
         }
         EngineDecision::Deny { .. }
         | EngineDecision::Hold { .. }
@@ -545,7 +387,7 @@ fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
     for _ in 0..10 {
         let out = engine.evaluate_call(&req, &mut noop, T0);
         if let EngineDecision::Allow(a) = out.decision {
-            let _ = engine.release_rejected_call(a.reservation);
+            let _ = engine.release_rejected_call(a.reservation());
         }
     }
     let mut samples_us = Vec::with_capacity(100);
@@ -553,7 +395,7 @@ fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
         let out = engine.evaluate_call(&req, &mut noop, T0);
         samples_us.push(out.record.policy_eval_micros);
         if let EngineDecision::Allow(a) = out.decision {
-            let _ = engine.release_rejected_call(a.reservation);
+            let _ = engine.release_rejected_call(a.reservation());
         }
     }
     samples_us.sort_unstable();
@@ -960,6 +802,7 @@ fn engine_validates_target_against_registry_tool_and_requires_complete_arg_zones
         false,
     );
     req_under_class.target = Target {
+        audience: Some(authority::audience()),
         kind: TargetKind::Tool,
         classes: single_class(ActionClass::InternalRecord),
         effect: Effect::ReadOnly,
@@ -1046,6 +889,7 @@ fn engine_validates_target_against_registry_tool_and_requires_complete_arg_zones
         false,
     );
     req_superset.target = Target {
+        audience: Some(authority::audience()),
         kind: TargetKind::Agent,
         classes: ActionClasses::from_recorded(Some(&[
             ActionClass::FinancialTransaction,

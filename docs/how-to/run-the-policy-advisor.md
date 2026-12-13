@@ -31,15 +31,26 @@ built-in function that fails as an undefined value, and a deny rule that
 could not be evaluated would fall through to `allow`.
 
 The decision input is the document the Engine evaluated, in the layout
-`tatarus-policy/decision-input/1`. Its SHA-256 is the `input_digest` of the
-permit, so a policy sees exactly what the permit binds:
+`tatarus-policy/decision-input/2`. Its SHA-256 is the `input_digest` of the
+permit. The following fields are part of that digest.
 
 | In Rego | What it is |
 | --- | --- |
+| `input.dispatch` | The tree, operation, audience, Registry version and digest, policy version digest and final request digest. A policy simulation without a dispatch carries `null`. |
 | `input.principal` | The workload: `id`, `entry`, `trust_tier`, `autonomy_level` |
 | `input.action` | The kind of call |
 | `input.resource` | The tool: `namespace`, `backend`, `name`, `classes`, `effect`, `agentic`, `server_trust_tier` |
 | `input.context` | The user (`sub`), the call's arguments (`input`), the task scope, the tree's taint, the mode and the rules already approved |
+
+The Engine sets `input.context.task_grant` from the verified grant. The object
+contains the subject digest, matching clauses as canonical JSON strings and
+a `covered` flag. Absence of a grant gives a null digest, an empty clause
+set and `covered: false`. The Engine still enforces the task floor even when
+the advisor allows the call.
+
+Deploy the example Rego policy and matching Engine together. The policy
+denies a request in an unknown format. Review the new fields before sending
+them to an advisor because a clause can contain sensitive values.
 
 The rule at the path must have one of these values:
 

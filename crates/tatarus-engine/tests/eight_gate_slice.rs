@@ -8,6 +8,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/authority.rs"]
+mod authority;
+
 use std::collections::BTreeSet;
 
 use tatarus_core::{
@@ -140,6 +143,7 @@ fn tool() -> Tool {
 
 fn target() -> Target {
     Target {
+        audience: Some(authority::audience()),
         kind: TargetKind::Tool,
         classes: classes(),
         effect: Effect::Additive,
@@ -173,7 +177,12 @@ fn request<'a>(
     scope.insert(ScopeName::parse("payments:write").unwrap());
     let arg_zones =
         derive_arg_zones(arguments, zone_index, zone_key).unwrap_or_else(|_| serde_json::json!({}));
+    let (grant, registry) =
+        authority::fixture(txn, "usr_0000000000000001", &classes(), Effect::Additive);
     EngineCallRequest {
+        registry,
+        request_payload: arguments,
+        task_grant: Some(grant),
         tenant_id: "tenant-a",
         trace_id: trace,
         txn,
@@ -192,7 +201,6 @@ fn request<'a>(
         pod: None,
         scope,
         tree_taint: TaintView::Known(TaintFlags::CLEAN),
-        record_in_task_scope: true,
         mode: EnforcementMode::Gateway,
         high_assurance: false,
         hops_left: 2,
@@ -351,9 +359,18 @@ fn drive_call(call: &Call<'_>, slice: &mut Slice<'_>, expect: Expect) {
                 panic!("forwarded, expected a refusal or a pause");
             };
             let (allowed, dispatched) = forward.dispatch();
-            assert!(allowed.permit.covers(&allowed.decision_input));
+            assert_eq!(allowed.payload(), slice.arguments);
+            assert_eq!(allowed.audience(), &authority::audience());
+            assert_eq!(
+                allowed.payload_digest(),
+                tatarus_crypto::sha256(slice.arguments)
+            );
             assert_eq!(slice.outcome, Some(RecordedOutcome::Allow));
-            assert!(slice.engine.settle_call(allowed.reservation, 90));
+            assert!(slice.engine.close_operation(
+                allowed.operation(),
+                tatarus_core::Outcome::Committed,
+                Some(90)
+            ));
             let answered = dispatched.answered();
             let reply = ResponseReply {
                 tag: EchoedTag::from_wire(answered.tag().wire()),
@@ -686,6 +703,7 @@ fn under_classified_target_refuses_before_restricted_freshness_dispatch_cc_swarm
     // which previously let a spoofed benign `EngineCallRequest.target` slip
     // past Gate 7 for a FinancialTransaction/Additive Registry tool.
     let benign_target = Target {
+        audience: Some(authority::audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::ReadOnly,

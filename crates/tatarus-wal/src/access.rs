@@ -110,7 +110,8 @@ impl WalAccess {
             Statement::Outcome(outcome) if outcome.is_persons_decision() => {
                 self.resolvers.contains(workload)
             }
-            Statement::Intent(_)
+            Statement::TaskGrant(_)
+            | Statement::Intent(_)
             | Statement::Outcome(_)
             | Statement::Mint(_)
             | Statement::ApprovalUse(_)

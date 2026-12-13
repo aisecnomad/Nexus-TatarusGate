@@ -1,5 +1,4 @@
 #![allow(dead_code)]
-#![cfg(test)]
 
 //! Shared deterministic test world for `tatarus-approval`: a two-reviewer-signed
 //! `Registry` loaded through `VersionGuard`, real ES256 and Ed25519 keys, and a
@@ -488,8 +487,9 @@ pub(crate) fn self_hold(rule: &str, mode: CodeMode) -> HoldingRule {
 /// Converts a 64-byte fixed `r || s` ECDSA P-256 signature into minimal ASN.1 DER `ECDSA-Sig-Value`.
 pub(crate) fn fixed_es256_to_der(fixed: &[u8]) -> Vec<u8> {
     assert_eq!(fixed.len(), 64);
-    let r = encode_der_int(&fixed[..32]);
-    let s = encode_der_int(&fixed[32..]);
+    let (r, s) = fixed.split_at(32);
+    let r = encode_der_int(r);
+    let s = encode_der_int(s);
     let seq_len = u8::try_from(r.len().saturating_add(s.len())).unwrap();
     let mut out = Vec::with_capacity(2_usize.saturating_add(r.len()).saturating_add(s.len()));
     out.push(0x30);
@@ -501,8 +501,8 @@ pub(crate) fn fixed_es256_to_der(fixed: &[u8]) -> Vec<u8> {
 
 fn encode_der_int(raw_32: &[u8]) -> Vec<u8> {
     let first_non_zero = raw_32.iter().position(|&b| b != 0).unwrap_or(31);
-    let trimmed = &raw_32[first_non_zero..];
-    let needs_pad = (trimmed[0] & 0x80) != 0;
+    let trimmed = raw_32.get(first_non_zero..).unwrap();
+    let needs_pad = (trimmed.first().unwrap() & 0x80) != 0;
     let len = u8::try_from(trimmed.len().saturating_add(usize::from(needs_pad))).unwrap();
     let mut out = Vec::with_capacity(2_usize.saturating_add(usize::from(len)));
     out.push(0x02);

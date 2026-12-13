@@ -106,7 +106,7 @@ fn a_call_that_every_step_allows_is_forwarded() {
     assert_eq!(forward.target(), &harmless_tool());
     assert_eq!(asked, ORDER);
     let (payload, dispatched) = forward.dispatch();
-    assert_eq!(payload, PAYLOAD);
+    assert_eq!(payload.payload(), PAYLOAD.as_bytes());
     assert_eq!(dispatched.operation(), &operation());
     let _closed = dispatched.not_sent();
 }
@@ -282,6 +282,7 @@ fn a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage() {
 /// runs on a live tree while the node is partitioned.
 fn internal_note() -> Target {
     Target {
+        audience: Some(common::audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::Additive,
@@ -1328,11 +1329,13 @@ fn the_ladder_rows_read_as_the_specification_words_them() {
     // mistake shared by `permits` and the helper above still shows.
     let internal = || ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
     let tool = |effect: Effect, classes: ActionClasses| Target {
+        audience: Some(common::audience()),
         kind: TargetKind::Tool,
         classes,
         effect,
     };
     let agent = Target {
+        audience: Some(common::audience()),
         kind: TargetKind::Agent,
         classes: internal(),
         effect: Effect::ReadOnly,
@@ -1346,6 +1349,7 @@ fn the_ladder_rows_read_as_the_specification_words_them() {
     let lookup = tool(Effect::ReadOnly, internal());
     let internal_model = internal_model();
     let external_model = Target {
+        audience: Some(common::audience()),
         kind: TargetKind::Model,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::ExternalSink])),
         effect: Effect::ReadOnly,

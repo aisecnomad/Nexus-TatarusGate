@@ -105,6 +105,7 @@ fn digest(n: u8) -> Sha256Digest {
 
 fn refund_tool() -> Target {
     Target {
+        audience: Some(audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction])),
         effect: Effect::Destructive,
@@ -123,6 +124,7 @@ fn facts() -> IntentFacts {
         idempotency_key_digest: Some(digest(9)),
         tool_pin: digest(50),
         registry_version: 3,
+        task_grant: None,
         policy_bundle_versions: BundleVersions::new(std::iter::once((platform, 4)).collect())
             .unwrap(),
         revocation_seq: 12,
@@ -282,6 +284,9 @@ impl Ports<Vec<u8>> for Gates {
         Ok(EngineReply {
             tag: EchoedTag::from_wire(admitted.tag().wire()),
             answer: EngineAnswer::Allow(Allowed {
+                request_digest: tatarus_crypto::sha256(CANONICAL_BODY),
+                policy_version: facts().policy_bundle_versions.digest().unwrap(),
+                registry_version: facts().registry_version,
                 operation: operation(),
                 target: refund_tool(),
                 payload: CANONICAL_BODY.to_vec(),
@@ -336,16 +341,16 @@ pub struct Hooks {
 }
 
 impl ResponseHooks for Hooks {
-    fn backend_result(&mut self, response: &BackendResponse) -> BackendResult {
+    fn backend_result(&mut self, response: &BackendResponse) -> Option<BackendResult> {
         self.seen.lock().unwrap().responses.push(response.clone());
-        BackendResult {
+        Some(BackendResult {
             outcome: if (200..300).contains(&response.status) {
                 BackendOutcome::Committed
             } else {
                 BackendOutcome::Rejected
             },
             reference: None,
-        }
+        })
     }
 
     fn response_reply(

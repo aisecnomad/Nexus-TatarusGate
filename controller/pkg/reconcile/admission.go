@@ -101,6 +101,7 @@ const (
 var UntrustedHeadersStrippedAtEdge = []string{
 	"authorization",
 	"proxy-authorization",
+	"dpop",
 	"baggage",
 	"forwarded",
 	"x-forwarded",
@@ -184,7 +185,7 @@ func IsUntrustedEdgeHeader(name string) bool {
 		return false
 	}
 	compact := strings.ReplaceAll(folded, "-", "")
-	if compact == "authorization" || compact == "proxyauthorization" {
+	if compact == "authorization" || compact == "proxyauthorization" || compact == "dpop" {
 		return true
 	}
 	for _, h := range UntrustedHeadersStrippedAtEdge {

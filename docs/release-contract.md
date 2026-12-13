@@ -36,7 +36,8 @@ results. The [evidence guide](traceability/acceptance.md) describes how to regis
 
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
 Token Service and first-party connector over loopback. The default route reads a record. With a
-separately signed task it can add a note that an operator can retract. The
+verified task grant, three-party annotation, agent proof and separate approval the embedded
+processor can add a note that an operator can retract. The
 [wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
 the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
 an in-memory backend. The service binary startup and Unix socket tests run separately. These checks leave
@@ -101,21 +102,25 @@ widens it.
   such action is dispatched, or if a verdict turns a deny into an allow.
 - The [advisor interface](../crates/tatarus-engine/src/advisor.rs) can add a restriction or leave a
   decision unchanged. The [gateway](../crates/tatarus-extproc-server/src/deployment/ports.rs)
-  supplies unknown taint and no approved rules. It does not run the separate
-  [Token Service approval ceremony](how-to/service-approval-ceremony.md).
+  supplies unknown taint. A trusted host stages approved rules for the exact request with the
+  [gateway](../crates/tatarus-extproc-server/src/deployment/authority.rs). The standalone processor
+  cannot stage approvals. A service that runs its own [approval ceremony](how-to/service-approval-ceremony.md)
+  refuses imported tickets.
 - The [annotation grant](../crates/tatarus-token-service/src/annotation.rs) requires three distinct
   signatures on one exact request and lasts at most 60 seconds. The processor and connector each
   verify their own copy. The [pilot](how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
   covers this one reversible operation.
-- The [Engine](../crates/tatarus-engine/src/engine.rs) checks registered
-  [task grants](../crates/tatarus-engine/src/task_grant.rs) against the caller, tool, pinned
-  arguments, expiry, call count and cumulative amount. Requiring a grant on every call is opt-in.
-  The [library tests](../crates/tatarus-engine/tests/security_hardening.rs) exercise the grant
-  and the [benchmark](benchmark-results-deterministic.md) reports the comparison. Issuing and
-  propagating general grants through the deployed workflow remains open under
-  [issue 238](https://github.com/aisecnomad/Nexus-TatarusGate/issues/238) and
-  [ADR 0030](adr/0030-a-task-is-authorized-by-a-signed-grant.md).
-- State: **Shown in a library.** The pilot covers only the annotation grant.
+- The [Engine](../crates/tatarus-engine/src/grant.rs) checks the task against its signed
+  Registry, caller, tree, expiry and all relevant arguments. It checks the relationship to a
+  named record and charges cumulative limits before releasing authority. An owner or a reviewed,
+  registered workflow signs the grant. See [ADR 0030](adr/0030-a-task-is-authorized-by-a-signed-grant.md)
+  and the [grant tests](../crates/tatarus-engine/tests/task_grants.rs). A deployed system must
+  provide its own relationship lookup and a shared transactional counter across hosts.
+- The [registered grant tracker](../crates/tatarus-engine/src/task_grant.rs) can further restrict
+  the caller, tool, arguments, audience, expiry, call count and cumulative amount. Its
+  [tests](../crates/tatarus-engine/tests/security_hardening.rs) and
+  [benchmark](benchmark-results-deterministic.md) exercise those additional limits.
+- State: **Shown in a library.** The pilot covers one approved annotation over loopback.
 
 ### RC-5. What was authorised is what is dispatched
 
@@ -124,30 +129,23 @@ made on.
 
 - Falsified by: a dispatch whose body or audience differs from the decision's, made by any
   component after the decision, that the connector acts on.
-- The [processor](../crates/tatarus-extproc-server/src/deployment/ports.rs) compares the prepared
-  call with the verified arguments and the Engine decision. It checks the operation, target and
-  `Permit::covers`, then binds the body and target with `FactsSlot::put_bound`.
-  The [intent port](../crates/tatarus-extproc/src/intent.rs) releases those facts for one exchange
-  after a matching WAL quorum acknowledgement. The [server binary](../crates/tatarus-extproc-server/src/main.rs)
-  installs `TokenServiceExchange`, which calls the [Token Service](../crates/tatarus-extproc/src/exchange.rs)
-  over mutual TLS.
-- [Stock Envoy tests](../crates/tatarus-extproc-server/tests/token_exchange/live.rs) check that a
-  mismatched annotation task leaves the backend unchanged and that two successful submissions of
-  the same annotation create one note. [WAL tests](../crates/tatarus-extproc/tests/wal_intent.rs)
-  compare the signed intent digest with the bytes released to Envoy. A default read still uses an
-  ordinary delegated token without an operation binding. The [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery)
-  and [policy API limit P1](kernel/known-limits.md#tatarus-policy) apply. The deployed comparison of
-  decision, dispatch and independently observed backend effect remains open.
-- Separately, [permit redemption](../crates/tatarus-policy/src/decision.rs) checks the input
-  and active policy versions. The [dispatch API](../crates/tatarus-engine/src/envelope.rs)
-  seals the bytes and audience supplied by its caller. A registered grant also constrains the
-  final audience and expiry. The dispatch can be consumed once.
-  The optional [connector guard](../crates/tatarus-connector/tests/commit_guard.rs) checks
-  the signed envelope, replay state and configured approval and preview requirements.
-  General adapter migration and atomic enforcement at the resource remain open under
-  [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239),
-  [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244) and
-  [245](https://github.com/aisecnomad/Nexus-TatarusGate/issues/245).
+- The [processor](../crates/tatarus-extproc-server/src/deployment/ports.rs) checks the final
+  request against the Engine decision. The [transport](../crates/tatarus-pep/src/verdict.rs)
+  consumes a single dispatch carrying the authorised bytes, audience, operation ID and decision
+  versions. The [intent port](../crates/tatarus-extproc/src/intent.rs) releases the matching facts
+  for one exchange after WAL quorum. The [Token Service](../crates/tatarus-token-service/src/service.rs)
+  checks the signed intent and signs the operation for reads and writes.
+- The [connector](../crates/tatarus-connector/src/auth.rs) verifies the authenticated caller,
+  destination, expiry, request digest and independently pinned versions. The optional
+  [connector guard](../crates/tatarus-connector/tests/commit_guard.rs) adds a separate signed
+  envelope check. See also the [Engine dispatch API](../crates/tatarus-engine/src/envelope.rs)
+  and [permit redemption](../crates/tatarus-policy/src/decision.rs).
+- The [approved write tests](../crates/tatarus-extproc-server/tests/token_exchange/approved.rs)
+  check that the approved version, operation and approval are consumed together with the effect at
+  the [resource](../crates/tatarus-connector/src/backend.rs). A mismatched task leaves the backend
+  unchanged. A repeated call cannot add another note. A lost reply leaves an unknown outcome
+  until the matching resource commitment is confirmed. See the
+  [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery).
 - State: **Shown in a library.** The deployed route still needs the end-to-end comparison.
 
 ### RC-6. New authority can be stopped, and an effect is bounded at the resource
@@ -194,7 +192,7 @@ the record is written.
   and that neither the caller nor reconciliation is told about.
 - [Recorder tests](../crates/tatarus-dispatch-record/tests/dispatch_record.rs) cover high-impact
   calls and recovery of a missing outcome by retrying the signed record. The
-  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange/live.rs) covers a
+  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange.rs) covers a
   low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
   reopens local WAL stores to check acknowledged records. High-impact calls are outside this pilot.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
@@ -237,6 +235,9 @@ or acts differently from what it reports, is not found by it.
   [Audit Ledger](../crates/tatarus-audit-ledger/src/reconcile_bridge.rs) exposes
   `reconcile_replica_union`. Its [tests](../crates/tatarus-audit-ledger/tests/reconciliation.rs)
   check the signing identity and pinned tool on execution receipts.
+- For a pilot write, [resource recovery](../crates/tatarus-connector/README.md#approval-and-recovery-contract)
+  looks up the original operation in the backend journal. The journal can confirm a committed
+  effect even when the gateway recorded an unreadable reply. An absent match remains unresolved.
 - The [reconciliation procedure](how-to/reconcile-replicas.md) requires an independent checkpoint
   store and an operator-scheduled scan. A local WAL recovery check cannot establish a complete join
   with deployed receipts or confirm what changed at the backend.

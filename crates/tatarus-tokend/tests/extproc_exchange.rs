@@ -46,7 +46,7 @@ fn payments() -> ResourceUri {
 }
 
 fn tool() -> ToolName {
-    ToolName::parse("pay.refund").unwrap()
+    ToolName::parse("pay.lookup").unwrap()
 }
 
 fn trace() -> TraceId {
@@ -54,7 +54,7 @@ fn trace() -> TraceId {
 }
 
 /// What the Registry says, as the Token Service's own catalog (`catalog_doc`) has it: the payments
-/// backend is the one at `payments`, and its tool `pay.refund` is in the `payments:refund` scope.
+/// backend is the one at `payments`, and its tool `pay.lookup` is in the `payments:refund` scope.
 #[derive(Clone)]
 struct Routes {
     backend: Option<BackendName>,
@@ -102,6 +102,8 @@ impl Call {
         let request = TokenExchangeRequest {
             operation: &self.operation,
             request_digest: &self.digest,
+            registry_version: 1,
+            policy_version: sha256(br#"{"platform":4}"#),
             target: &self.target,
             audience: &self.audience,
             caller: self.caller.as_ref(),
@@ -121,6 +123,7 @@ fn operation() -> OperationId {
 
 fn read_tool() -> Target {
     Target {
+        audience: Some(payments()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::ReadOnly,
@@ -139,6 +142,7 @@ fn intent_facts(world_root: &TokenResponse, agent: &common::Workload) -> IntentF
         idempotency_key_digest: None,
         tool_pin: sha256(b"pin"),
         registry_version: 1,
+        task_grant: None,
         policy_bundle_versions: BundleVersions::new(
             std::iter::once((Namespace::parse("platform").unwrap(), 4)).collect(),
         )
@@ -151,22 +155,27 @@ fn intent_facts(world_root: &TokenResponse, agent: &common::Workload) -> IntentF
 
 // Exercise the real recorder. Fabricating a slot with matching operation
 // and payload is insufficient to authorise even a read.
-async fn recorded(root: &TokenResponse, agent: &common::Workload, call: &Call) -> FactsSlot {
+async fn recorded(
+    root: &TokenResponse,
+    agent: &common::Workload,
+    call: &Call,
+    endpoint: Option<std::sync::Arc<tatarus_tokend::TokenEndpoint>>,
+) -> FactsSlot {
     use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
     use tatarus_envoy::{DispatchIntentPort, DispatchIntentRequest};
     use tatarus_extproc::WalIntentPort;
     let mut facts = intent_facts(root, agent);
-    facts.call_deadline = wal::NOW.plus(Duration::from_secs(30));
+    facts.call_deadline = T0.plus(Duration::from_secs(30));
     let call = call.clone();
     let runtime = Handle::current();
     tokio::task::spawn_blocking(move || {
-        let pki = wal::Pki::new(tatarus_core::KeyCustody::Hardware);
-        let node = pki.node(&wal::engine());
+        let pki = wal::Pki::new_at(tatarus_core::KeyCustody::Hardware, T0);
+        let node = pki.node_with_window(&wal::engine(), T0.minus(wal::HOUR), T0.plus(wal::HOUR));
         let replicas = wal::Replicas::new(vec![wal::Mode::Ack; 3]);
         let recorder = DispatchRecorder::new(
             replicas.client(2, DEADLINE),
-            pki.signer(&node),
-            std::sync::Arc::new(tatarus_core::ManualClock::new(wal::NOW)),
+            pki.signer_at(&node, T0),
+            std::sync::Arc::new(tatarus_core::ManualClock::new(T0)),
             RecorderConfig::default(),
         );
         let slot = FactsSlot::new();
@@ -176,6 +185,8 @@ async fn recorded(root: &TokenResponse, agent: &common::Workload, call: &Call) -
         port.record_intent(&DispatchIntentRequest {
             operation: &call.operation,
             request_digest: &call.digest,
+            registry_version: 1,
+            policy_version: sha256(br#"{"platform":4}"#),
             target: &call.target,
             audience: &call.audience,
             caller: call.caller.as_ref(),
@@ -183,6 +194,14 @@ async fn recorded(root: &TokenResponse, agent: &common::Workload, call: &Call) -
             trace_id: &trace(),
         })
         .unwrap();
+        if let Some(endpoint) = endpoint {
+            let mut feed =
+                tatarus_token_service::IntentFeed::new((*pki.roots).clone(), wal::writers());
+            let report = endpoint
+                .apply_intent_page(&mut feed, replicas.quorum_page(0), T0)
+                .unwrap();
+            assert_eq!(report.intents_stored, 1);
+        }
         slot
     })
     .await
@@ -200,7 +219,10 @@ struct Setup {
 
 impl Setup {
     async fn new() -> Self {
-        let world = World::start().await;
+        Self::in_world(World::start().await).await
+    }
+
+    async fn in_world(world: World) -> Self {
         let root = world.self_root().await;
         let call = Call {
             operation: operation(),
@@ -218,7 +240,13 @@ impl Setup {
             )),
             sender: world.egress.thumbprint,
         };
-        let slot = recorded(&root, &world.specialist, &call).await;
+        let slot = recorded(
+            &root,
+            &world.specialist,
+            &call,
+            Some(world.harness.endpoint.clone()),
+        )
+        .await;
         Self {
             world,
             root,
@@ -343,11 +371,10 @@ async fn the_port_asks_for_the_backend_the_tool_and_the_scope_the_registry_gives
         BTreeSet::from([ScopeName::parse("payments:refund").unwrap()])
     );
     assert_eq!(asked.subject_token, setup.root.access_token);
-    assert_eq!(
-        asked.operation, None,
-        "a call that is not high-impact is not exchanged under an operation: that would make it \
-         a high-assurance exchange, which a gateway's word cannot satisfy"
-    );
+    let operation = asked.operation.unwrap();
+    assert_eq!(operation.operation_id, setup.call.operation);
+    assert_eq!(operation.request_digest, setup.call.digest);
+    assert!(operation.intent_digest.is_some());
     assert_eq!(asked.canonical_request, None);
     let actor = asked.actor.unwrap();
     assert_eq!(actor.spiffe_id, setup.world.specialist.id);
@@ -633,6 +660,23 @@ async fn a_call_the_port_cannot_stand_behind_is_refused_before_the_service_is_as
 }
 
 #[tokio::test]
+async fn a_different_quorum_record_for_the_same_operation_cannot_release_a_mint() {
+    let mut setup =
+        Setup::in_world(World::start_with_timeout(Duration::from_millis(500)).await).await;
+    // A second recorder has its own signing key. Only the first record has
+    // been verified on the issuer's receipt feed, despite identical call facts.
+    setup.slot = recorded(&setup.root, &setup.world.specialist, &setup.call, None).await;
+    let (result, failure) = exchange(setup.real_port(), setup.call.clone()).await;
+    assert!(result.is_err());
+    assert!(matches!(failure, Some(ExchangeFailure::Service(_))));
+    assert_eq!(
+        setup.world.harness.records().len(),
+        1,
+        "only the root was minted"
+    );
+}
+
+#[tokio::test]
 async fn an_unrecorded_decision_never_reaches_the_exchange_endpoint() {
     let mut setup = Setup::new().await;
     setup.slot = FactsSlot::new();
@@ -858,7 +902,7 @@ async fn a_token_for_another_audience_tree_or_key_is_not_a_credential() {
     ));
     // The facts slot is drawn once per call, so each call gets a fresh one.
     {
-        let slot = recorded(&setup.root, &setup.world.specialist, &setup.call).await;
+        let slot = recorded(&setup.root, &setup.world.specialist, &setup.call, None).await;
         let port = TokenServicePort::new(
             client(),
             Routes::registered(),
@@ -872,7 +916,7 @@ async fn a_token_for_another_audience_tree_or_key_is_not_a_credential() {
     }
     for (label, body, expected) in cases {
         scripted.say(Canned::json(StatusCode::OK, body));
-        let slot = recorded(&setup.root, &setup.world.specialist, &setup.call).await;
+        let slot = recorded(&setup.root, &setup.world.specialist, &setup.call, None).await;
         let port = TokenServicePort::new(
             client(),
             Routes::registered(),

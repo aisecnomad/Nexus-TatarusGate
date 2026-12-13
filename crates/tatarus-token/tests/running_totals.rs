@@ -537,6 +537,7 @@ impl World {
             };
             let tree = TreeRecord::open(spec, NOW).unwrap();
             let root = DelegationClaims {
+                operation: None,
                 iss: uri(ISSUER),
                 sub: subject(handle),
                 client_id: BackendName::parse("edge-gateway").unwrap(),
@@ -673,6 +674,7 @@ impl World {
             lifetime: None,
         };
         let inputs = MintInputs {
+            operation: None,
             issuer: &self.issuer,
             caller,
             audience_identity: self
@@ -1329,6 +1331,7 @@ fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
     let coordinator = world.caller(COORDINATOR);
     world.write(world.intent(ALICE_1, Agent::Coordinator, &op(1), &payment(600), NOW));
     let inputs = MintInputs {
+        operation: None,
         issuer: &world.issuer,
         caller: &coordinator,
         audience_identity: Some(&coordinator.spiffe_id),

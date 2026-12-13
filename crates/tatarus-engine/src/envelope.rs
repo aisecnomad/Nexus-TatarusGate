@@ -88,10 +88,6 @@ pub enum EnvelopeError {
 /// an immutable [`AuthorizedDispatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchSeal {
-    /// Canonical destination audience URI from the signed Registry.
-    pub audience: ResourceUri,
-    /// Registry version under which `audience` and tool definitions were read.
-    pub registry_version: u64,
     /// Hard expiry timestamp for this authorized dispatch.
     pub expires_at: UnixMillis,
     /// Optional commit-time approval digest `H` (`#245`).
@@ -468,8 +464,8 @@ pub struct AuthorizedDispatch {
 }
 
 impl AuthorizedDispatch {
-    /// Redeems `allowed.permit` against `store` (`P1`) and seals the exact
-    /// `payload` bytes and [`DispatchSeal`] into one immutable, single-use
+    /// Redeems the Engine's permit against `store` (`P1`) and seals its exact
+    /// bytes, Registry route and [`DispatchSeal`] into a single-use
     /// [`AuthorizedDispatch`] (`#239`, `#244`).
     ///
     /// # Errors
@@ -479,35 +475,49 @@ impl AuthorizedDispatch {
     pub fn seal_from_allowed(
         allowed: EngineAllowed,
         store: &PolicyStore,
-        payload: Vec<u8>,
         seal: DispatchSeal,
         now: UnixMillis,
     ) -> Result<Self, EnvelopeError> {
         if now >= seal.expires_at {
             return Err(EnvelopeError::Expired);
         }
-        if let Some(verified) = &allowed.dispatch_grant {
-            let grant = verified.grant();
-            if !grant.allowed_audiences.contains(&seal.audience) {
-                return Err(EnvelopeError::AudienceMismatch);
-            }
-            if seal.expires_at > grant.expires_at {
-                return Err(EnvelopeError::Invalid("dispatch outlives task grant"));
-            }
+        if allowed
+            .grant_deadline()
+            .is_some_and(|deadline| seal.expires_at > deadline)
+        {
+            return Err(EnvelopeError::Invalid("dispatch outlives task grant"));
         }
         let authorized = allowed.permit.redeem(allowed.decision_input, store)?;
-        let payload_digest = sha256(&payload);
+        let binding = authorized
+            .input()
+            .dispatch
+            .as_ref()
+            .ok_or(EnvelopeError::Invalid("missing dispatch binding"))?;
+        if sha256(&allowed.payload) != binding.request_digest {
+            return Err(EnvelopeError::PayloadDigestMismatch);
+        }
+        if allowed.target.audience.as_ref() != Some(&binding.audience) {
+            return Err(EnvelopeError::AudienceMismatch);
+        }
+        if let Some(verified) = &allowed.dispatch_grant
+            && !verified
+                .grant()
+                .allowed_audiences
+                .contains(&binding.audience)
+        {
+            return Err(EnvelopeError::AudienceMismatch);
+        }
         let mut envelope = OperationEnvelope {
-            operation_id: allowed.operation,
-            payload_digest,
-            audience: seal.audience,
+            operation_id: binding.operation.clone(),
+            payload_digest: binding.request_digest,
+            audience: binding.audience.clone(),
             principal: authorized.principal().clone(),
             backend: authorized.backend().clone(),
             tool: authorized.tool().clone(),
             input_digest: authorized.input_digest(),
             floor_version: authorized.floor_version(),
             team_versions: authorized.team_versions().to_vec(),
-            registry_version: seal.registry_version,
+            registry_version: binding.registry_version,
             expires_at: seal.expires_at,
             approval_digest: seal.approval_digest,
             expected_preview_digest: seal.expected_preview_digest,
@@ -516,7 +526,7 @@ impl AuthorizedDispatch {
         envelope.envelope_digest = envelope.compute_digest()?;
         Ok(Self {
             authorized,
-            payload,
+            payload: allowed.payload,
             envelope,
             reservation: allowed.reservation,
             target: allowed.target,

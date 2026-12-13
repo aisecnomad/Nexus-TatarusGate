@@ -74,6 +74,7 @@ pub fn writers() -> WalAccess {
         .allow_writer(
             engine(),
             [
+                StatementKind::TaskGrant,
                 StatementKind::DispatchIntent,
                 StatementKind::DispatchOutcome,
             ],
@@ -522,6 +523,7 @@ pub fn operation() -> OperationId {
 /// A tool in every high-impact class that deletes things.
 pub fn dangerous_tool() -> Target {
     Target {
+        audience: Some(facts().target),
         kind: TargetKind::Tool,
         classes: ActionClasses::most_dangerous(),
         effect: Effect::Destructive,
@@ -531,6 +533,7 @@ pub fn dangerous_tool() -> Target {
 /// A read-only tool outside every high-impact class.
 pub fn harmless_tool() -> Target {
     Target {
+        audience: Some(facts().target),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::ReadOnly,
@@ -563,7 +566,7 @@ fn echo(tag: CallTag) -> EchoedTag {
 }
 
 /// A forward for `target`, through every gate, optionally watched by `sink`.
-pub fn forward(call: &Call<'_>, target: Target, sink: Option<OrphanSink>) -> Forward<Vec<u8>> {
+pub fn forward(call: &Call<'_>, target: Target, sink: Option<OrphanSink>) -> Forward {
     forward_with_op(call, target, operation(), sink)
 }
 
@@ -573,7 +576,7 @@ pub fn forward_with_op(
     target: Target,
     op_id: OperationId,
     sink: Option<OrphanSink>,
-) -> Forward<Vec<u8>> {
+) -> Forward {
     let reserved = authenticate(call)
         .unwrap()
         .token(Some(Ok(TokenAnswer::Valid(TokenFacts::new(
@@ -593,6 +596,9 @@ pub fn forward_with_op(
     let reply = Ok(EngineReply {
         tag: echo(admitted.tag()),
         answer: EngineAnswer::Allow(Allowed {
+            request_digest: tatarus_crypto::sha256(PAYLOAD),
+            policy_version: facts().policy_bundle_versions.digest().unwrap(),
+            registry_version: facts().registry_version,
             operation: op_id,
             target,
             payload: PAYLOAD.to_vec(),
@@ -621,11 +627,20 @@ pub fn facts() -> IntentFacts {
         idempotency_key_digest: Some(digest(9)),
         tool_pin: digest(50),
         registry_version: 3,
+        task_grant: None,
         policy_bundle_versions: BundleVersions::new(std::iter::once((platform, 4)).collect())
             .unwrap(),
         revocation_seq: 12,
         call_deadline: NOW.plus(Duration::from_secs(60)),
         approval_h: Some(digest(200)),
+    }
+}
+
+/// A low-impact call without independently issued authority.
+pub fn unapproved() -> IntentFacts {
+    IntentFacts {
+        approval_h: None,
+        ..facts()
     }
 }
 

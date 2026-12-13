@@ -36,8 +36,12 @@ pub mod payload_type {
     /// A revocation entry the Revocation service accepted.
     pub const REVOCATION_ACCEPTED: &str = "application/vnd.tatarusgate.revocation-accepted.v1+json";
 
+    /// The issuer-signed grant used to authorize an operation.
+    pub const TASK_GRANT: &str = "application/vnd.tatarusgate.task-grant.v1+json";
+
     /// Every payload type the WAL stores.
-    pub const ALL: [&str; 5] = [
+    pub const ALL: [&str; 6] = [
+        TASK_GRANT,
         DISPATCH_INTENT,
         DISPATCH_OUTCOME,
         MINT_RECORD,
@@ -68,6 +72,8 @@ const PAYLOAD_LIMITS: Limits = Limits::new(MAX_PAYLOAD_BYTES, 8, 4096);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatementKind {
+    /// The signed grant for an operation.
+    TaskGrant,
     /// A [`DispatchIntent`].
     DispatchIntent,
     /// A [`DispatchOutcome`].
@@ -82,7 +88,8 @@ pub enum StatementKind {
 
 impl StatementKind {
     /// Every kind, for code that must cover all of them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::TaskGrant,
         Self::DispatchIntent,
         Self::DispatchOutcome,
         Self::MintRecord,
@@ -94,6 +101,7 @@ impl StatementKind {
     #[must_use]
     pub const fn payload_type(self) -> &'static str {
         match self {
+            Self::TaskGrant => payload_type::TASK_GRANT,
             Self::DispatchIntent => payload_type::DISPATCH_INTENT,
             Self::DispatchOutcome => payload_type::DISPATCH_OUTCOME,
             Self::MintRecord => payload_type::MINT_RECORD,
@@ -115,6 +123,7 @@ impl StatementKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::TaskGrant => "task_grant",
             Self::DispatchIntent => "dispatch_intent",
             Self::DispatchOutcome => "dispatch_outcome",
             Self::MintRecord => "mint_record",
@@ -315,6 +324,14 @@ impl BundleVersions {
         Ok(Self(versions))
     }
 
+    /// Digest of the exact policy snapshot in the dispatch decision.
+    #[must_use]
+    pub fn digest(&self) -> Option<Sha256Digest> {
+        canonical_bytes_of(self)
+            .ok()
+            .map(|bytes| tatarus_crypto::sha256(&bytes))
+    }
+
     /// The versions.
     #[must_use]
     pub fn as_map(&self) -> &BTreeMap<Namespace, u64> {
@@ -336,6 +353,49 @@ impl From<BundleVersions> for BTreeMap<Namespace, u64> {
 }
 
 // ---- The statements ------------------------------------------------------
+
+/// The authority presented to the Engine for a single operation.
+/// The node attests to the evidence it used. The original issuer's proof
+/// stays intact for independent verification against the signed Registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantRecord {
+    /// Operation this grant was used for.
+    pub operation_id: OperationId,
+    /// Gateway that verified the issuer.
+    pub node: SpiffeId,
+    /// When the grant was recorded.
+    pub time: UnixMillis,
+    /// Signed subject and issuer evidence.
+    pub grant: tatarus_core::SignedTaskGrant,
+}
+
+impl GrantRecord {
+    /// The same canonical subject digest that the Engine decided on.
+    #[must_use]
+    pub fn subject_digest(&self) -> Option<Sha256Digest> {
+        canonical_bytes_of(&self.grant.subject)
+            .ok()
+            .map(|bytes| tatarus_crypto::sha256(&bytes))
+    }
+
+    /// Whether this record explains the grant on this exact intent.
+    /// This join checks consistency. Issuer verification is independent.
+    #[must_use]
+    pub fn covers(&self, intent: &DispatchIntent) -> bool {
+        let subject = &self.grant.subject;
+        self.operation_id == intent.operation_id
+            && self.node == intent.node
+            && subject.txn == intent.txn
+            && subject.sub == intent.sub
+            && subject.actor == intent.actor
+            && subject.issued_at <= self.time
+            && self.time <= intent.time
+            && intent.time < subject.expires_at
+            && intent.task_grant_digest.is_some()
+            && intent.task_grant_digest == self.subject_digest()
+    }
+}
 
 /// What a gateway is about to do, written before the call leaves it.
 ///
@@ -382,6 +442,9 @@ pub struct DispatchIntent {
     pub call_deadline: UnixMillis,
     /// Whether the call is high-impact.
     pub high_impact: bool,
+    /// Canonical digest of the signed grant recorded before this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_grant_digest: Option<Sha256Digest>,
     /// The digest H of the approved request, if the call was approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_h: Option<Sha256Digest>,
@@ -567,6 +630,8 @@ pub struct RevocationAccepted {
 /// bytes and so the same digest, which is not a contradiction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StatementKey {
+    /// The signed grant for an operation.
+    TaskGrant(OperationId),
     /// The dispatch intent of an operation.
     Intent(OperationId),
     /// An outcome of an operation: the one its dispatch ended with, or one
@@ -613,6 +678,8 @@ pub enum StatementError {
 /// A statement of any kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
+    /// The signed grant for an operation.
+    TaskGrant(Box<GrantRecord>),
     /// See [`DispatchIntent`].
     Intent(DispatchIntent),
     /// See [`DispatchOutcome`].
@@ -642,6 +709,7 @@ impl Statement {
     /// kind's shape, has an unknown member, or is not in canonical form.
     pub fn parse(kind: StatementKind, payload: &[u8]) -> Result<Self, StatementError> {
         Ok(match kind {
+            StatementKind::TaskGrant => Self::TaskGrant(parse_exact(payload)?),
             StatementKind::DispatchIntent => Self::Intent(parse_exact(payload)?),
             StatementKind::DispatchOutcome => Self::Outcome(parse_exact(payload)?),
             StatementKind::MintRecord => Self::Mint(parse_exact(payload)?),
@@ -661,6 +729,7 @@ impl Statement {
     /// would read.
     pub fn canonical_payload(&self) -> Result<Vec<u8>, StatementError> {
         let bytes = match self {
+            Self::TaskGrant(s) => canonical_bytes_of(s),
             Self::Intent(s) => canonical_bytes_of(s),
             Self::Outcome(s) => canonical_bytes_of(s),
             Self::Mint(s) => canonical_bytes_of(s),
@@ -668,7 +737,10 @@ impl Statement {
             Self::RevocationAccepted(s) => canonical_bytes_of(s),
         }
         .map_err(|_| StatementError::Encode)?;
-        if bytes.len() > MAX_PAYLOAD_BYTES {
+        if bytes.len() > MAX_PAYLOAD_BYTES
+            || (matches!(self, Self::TaskGrant(_))
+                && tatarus_canon::parse(&bytes, &PAYLOAD_LIMITS).is_err())
+        {
             return Err(StatementError::NotCanonical);
         }
         Ok(bytes)
@@ -678,6 +750,7 @@ impl Statement {
     #[must_use]
     pub const fn kind(&self) -> StatementKind {
         match self {
+            Self::TaskGrant(_) => StatementKind::TaskGrant,
             Self::Intent(_) => StatementKind::DispatchIntent,
             Self::Outcome(_) => StatementKind::DispatchOutcome,
             Self::Mint(_) => StatementKind::MintRecord,
@@ -690,6 +763,7 @@ impl Statement {
     #[must_use]
     pub fn operation_id(&self) -> Option<&OperationId> {
         match self {
+            Self::TaskGrant(s) => Some(&s.operation_id),
             Self::Intent(s) => Some(&s.operation_id),
             Self::Outcome(s) => Some(&s.operation_id),
             Self::Mint(s) => s.operation_id.as_ref(),
@@ -702,6 +776,7 @@ impl Statement {
     #[must_use]
     pub fn key(&self) -> StatementKey {
         match self {
+            Self::TaskGrant(s) => StatementKey::TaskGrant(s.operation_id.clone()),
             Self::Intent(s) => StatementKey::Intent(s.operation_id.clone()),
             Self::Outcome(s) => StatementKey::Outcome {
                 operation_id: s.operation_id.clone(),
@@ -721,7 +796,8 @@ impl Statement {
     pub fn jti(&self) -> Option<&Jti> {
         match self {
             Self::Mint(s) => Some(&s.jti),
-            Self::Intent(_)
+            Self::TaskGrant(_)
+            | Self::Intent(_)
             | Self::Outcome(_)
             | Self::ApprovalUse(_)
             | Self::RevocationAccepted(_) => None,
@@ -732,6 +808,7 @@ impl Statement {
     #[must_use]
     pub const fn time(&self) -> UnixMillis {
         match self {
+            Self::TaskGrant(s) => s.time,
             Self::Intent(s) => s.time,
             Self::Outcome(s) => s.time,
             Self::Mint(s) => s.time,
@@ -745,6 +822,7 @@ impl Statement {
     #[must_use]
     pub fn node(&self) -> Option<&SpiffeId> {
         match self {
+            Self::TaskGrant(s) => Some(&s.node),
             Self::Intent(s) => Some(&s.node),
             Self::Outcome(s) => Some(&s.node),
             Self::Mint(s) => Some(&s.node),
@@ -765,7 +843,7 @@ impl Statement {
     pub fn is_high_impact(&self) -> bool {
         match self {
             Self::Intent(s) => s.high_impact,
-            Self::ApprovalUse(_) => true,
+            Self::TaskGrant(_) | Self::ApprovalUse(_) => true,
             Self::Mint(s) => s.approval_h.is_some(),
             Self::Outcome(_) | Self::RevocationAccepted(_) => false,
         }

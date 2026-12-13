@@ -31,10 +31,8 @@
 //!
 //! - A call whose caller forwarded no certificate, or one that names no pod:
 //!   the Token Service holds an agent by its pod (`RMP-029`).
-//! - What [`TokenServicePort`] refuses itself: a call to an agent, which is a
-//!   delegation and needs the agent's own proof; a high-impact call, whose
-//!   exchange needs the request's bytes and the agent's request-bound proof;
-//!   a tool the Registry gives no scope in force.
+//! - Agent delegations, high-impact classes, tools without a registered scope
+//!   and writes outside the approved additive profile.
 
 use std::fmt;
 use std::sync::Arc;

@@ -17,6 +17,8 @@ fn backend_command(credential: &Path, socket: &Path) -> Command {
         .arg("backend")
         .arg("--socket")
         .arg(socket)
+        .arg("--state-dir")
+        .arg(socket.with_extension("state"))
         .arg("--credential")
         .arg(credential);
     command
@@ -68,4 +70,31 @@ fn a_connector_under_another_user_needs_a_shared_group() {
     let stderr = stderr_of(output);
     assert!(stderr.contains("--socket-group"), "{stderr}");
     assert!(!socket.exists(), "nothing was bound");
+}
+
+#[test]
+fn a_missing_or_already_initialized_store_is_never_silently_reseeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = dir.path().join("credential");
+    fs::write(&credential, CREDENTIAL).unwrap();
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let socket = dir.path().join("backend.sock");
+    let state = socket.with_extension("state");
+    let output = backend_command(&credential, &socket).output().unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(output).contains("open record store"));
+    assert!(!state.exists());
+    assert!(!socket.exists());
+
+    fs::create_dir(&state).unwrap();
+    let seed = dir.path().join("seed.json");
+    fs::write(&seed, "[]").unwrap();
+    let output = backend_command(&credential, &socket)
+        .arg("--seed")
+        .arg(seed)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(output).contains("open record store"));
+    assert!(!socket.exists());
 }

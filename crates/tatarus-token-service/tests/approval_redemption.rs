@@ -51,6 +51,8 @@ const RP_ID: &str = "approve.prod.tatarus.internal";
 const RULE: &str = "finance::refund-needs-the-user";
 const UP_UV: u8 = 0x01 | 0x04;
 
+const CALL: &[u8] = br#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"amount_minor":601,"currency":"USD","destination":"acct_991","idempotencyKey":"refund-7"},"name":"refund.create"}}"#;
+
 fn finance() -> Namespace {
     Namespace::parse("finance").unwrap()
 }
@@ -197,8 +199,9 @@ impl Approved {
         )
         .with_effect(Effect::Destructive)
         .with_action_classes(vec![ActionClass::FinancialTransaction]);
-        // A financial tool states what it says about previews; this one declares none.
-        refund.preview_supported = Some(false);
+        refund.preview_supported = Some(true);
+        refund.backend_enforces_preview_digest = true;
+        refund.idempotency_key_argument = Some("idempotencyKey".to_owned());
         let mut backend = BackendEntry::new(
             name("payments-mcp"),
             finance(),
@@ -271,13 +274,15 @@ impl Approved {
         ApprovalSubject {
             backend: name("payments-mcp"),
             tool: refund_tool(),
-            tool_pin: sha256(b"refund.create v1"),
-            arguments: parse(
-                br#"{"amount_minor":600,"currency":"USD","payment":"pay_7f3a"}"#,
-                &Limits::DEFAULT,
-            )
-            .unwrap(),
-            idempotency_key: None,
+            tool_pin: pin_tool_definition(&tool_def("refund.create"))
+                .unwrap()
+                .digest,
+            arguments: parse(CALL, &Limits::DEFAULT)
+                .unwrap()
+                .pointer("/params/arguments")
+                .unwrap()
+                .clone(),
+            idempotency_key: Some("refund-7".to_owned()),
             target: payments(),
             sub: Subject::User(self.user.clone()),
             actor_chain: vec![
@@ -285,11 +290,17 @@ impl Approved {
                 spiffe("finance", "specialist-agent"),
             ],
             txn: self.root.claims.txn.clone(),
-            policy_version: "floor:v1+finance:v1".to_owned(),
+            policy_version: sha256(
+                &canonical_bytes_of(&intent(&engine(), 1, T0).policy_bundle_versions).unwrap(),
+            )
+            .to_prefixed(),
             holding_rules: BTreeSet::from([rule()]),
             ticket_nonce: [0x5a; 32],
             expires_at: T0.plus(SINGLE_APPROVER_TTL),
-            preview: PreviewBinding::NotSupported,
+            preview: PreviewBinding::Digest {
+                digest: sha256(b"approved snapshot"),
+                enforced_at_commit: true,
+            },
         }
     }
 
@@ -383,14 +394,28 @@ impl Approved {
     /// The refund's dispatch intent, written under `approval`, as the Receipt WAL's reader
     /// gives it to the service.
     fn write_intent(&mut self, n: u8, approval: Option<Sha256Digest>) -> DispatchIntent {
-        let statement = DispatchIntent {
+        self.write_for(n, approval, CALL, |_| {})
+    }
+
+    fn write_for(
+        &mut self,
+        n: u8,
+        approval: Option<Sha256Digest>,
+        bytes: &[u8],
+        change: impl FnOnce(&mut DispatchIntent),
+    ) -> DispatchIntent {
+        let mut statement = DispatchIntent {
             txn: self.root.claims.txn.clone(),
             sub: Subject::User(self.user.clone()),
             actor: spiffe("finance", "specialist-agent"),
-            request_digest: sha256(b"one refund request"),
+            request_digest: sha256(bytes),
             approval_h: approval,
+            registry_version: 1,
+            tool_pin: self.subject().tool_pin,
+            idempotency_key_digest: Some(sha256(br#""refund-7""#)),
             ..intent(&engine(), n, T0)
         };
+        change(&mut statement);
         assert_eq!(
             self.svc
                 .register_durable_intent(&self.wal.attest(statement.clone()), T0),
@@ -405,15 +430,24 @@ impl Approved {
         n: u8,
         approval: Option<ApprovalEvidence>,
     ) -> Result<MintedToken, MintError> {
+        self.exchange_for(n, approval, CALL)
+    }
+
+    fn exchange_for(
+        &mut self,
+        n: u8,
+        approval: Option<ApprovalEvidence>,
+        bytes: &[u8],
+    ) -> Result<MintedToken, MintError> {
         self.svc.exchange(
             ExchangeRequest {
-                canonical_request: None,
+                canonical_request: Some(bytes.to_vec()),
                 subject_token: self.root.compact_jws.clone(),
                 caller: ExchangeCaller::Direct(self.specialist.clone()),
                 target_backend: name("payments-mcp"),
                 target_tool: Some(refund_tool()),
                 requested_scopes: scopes(&["payments:refund"]),
-                operation_binding: Some((op(n), sha256(b"one refund request"))),
+                operation_binding: Some((op(n), sha256(bytes))),
                 approval,
             },
             &self.world.roots,
@@ -826,15 +860,6 @@ fn payment_route(world: &Approved) -> tatarus_approval::payment::PaymentRoute {
     }
 }
 
-fn transfer(world: &Approved) -> ApprovalSubject {
-    ApprovalSubject {
-        tool_pin: payment_route(world).tool_pin,
-        arguments: parse(br#"{"amount_minor":601,"currency":"USD","destination":"acct_991","idempotencyKey":"refund-7"}"#, &Limits::DEFAULT).unwrap(),
-        idempotency_key: Some("refund-7".to_owned()),
-        ..world.subject()
-    }
-}
-
 #[test]
 fn a_protected_payment_refuses_an_ordinary_approved_ticket_without_charging() {
     let mut world = Approved::new();
@@ -843,7 +868,7 @@ fn a_protected_payment_refuses_an_ordinary_approved_ticket_without_charging() {
         .svc
         .with_required_payment(route, ScopeName::parse("payments:refund").unwrap())
         .unwrap();
-    let subject = transfer(&world);
+    let subject = world.subject();
     let ticket = world.approved_ticket(subject.clone(), 0x42);
     let ticket_id = ticket.ticket_id().clone();
     world.write_intent(1, Some(*ticket.h()));
@@ -873,7 +898,7 @@ fn payment_approval_is_verified_against_the_service_route_and_redeemed_once() {
         .svc
         .with_required_payment(route, ScopeName::parse("payments:refund").unwrap())
         .unwrap();
-    let subject = transfer(&world);
+    let subject = world.subject();
     let before = world.charged();
     let registry = world.registry_for_approving();
     // The same H, signer, user and operation. Only the instrument selected at
@@ -1069,7 +1094,7 @@ mod token_service_ceremony {
     #[test]
     fn registration_checks_the_live_tree_tenant_and_tool_before_taking_a_slot() {
         let mut w = Approved::new();
-        let spec = Approved::ticket_spec(transfer(&w), 90);
+        let spec = Approved::ticket_spec(w.subject(), 90);
         assert_eq!(
             w.svc
                 .register_approval(spec.clone(), DisplayInput::default(), T0),
@@ -1118,7 +1143,7 @@ mod token_service_ceremony {
             .unwrap()
             .with_approval_origin(w.rp.clone())
             .unwrap();
-        let subject = transfer(&w);
+        let subject = w.subject();
         let sibling = w.approved_ticket(subject.clone(), 92);
         assert_eq!(
             w.svc.hold_approval_ticket(sibling),
@@ -1248,6 +1273,13 @@ mod token_service_ceremony {
         assert_eq!(w.charged(), before);
         let mint = w.exchange(1, Some(evidence.clone())).unwrap();
         assert_eq!(mint.claims.approval, Some(h));
+        let envelope = mint.claims.operation.unwrap();
+        assert_eq!(envelope.operation_id, op(1));
+        assert_eq!(envelope.request_digest, sha256(CALL));
+        assert_eq!(
+            envelope.expected_preview.as_ref(),
+            evidence.subject.preview.digest()
+        );
         assert_eq!(mint.approval_use.unwrap().ticket_id, *ticket);
         assert_eq!(
             w.exchange(1, Some(evidence)).err(),
@@ -1258,4 +1290,121 @@ mod token_service_ceremony {
         assert_eq!(w.charged(), before + 1);
         assert_eq!(w.svc.store_size().approval_tickets, 1);
     }
+}
+
+#[test]
+fn a_verified_subject_is_held_to_the_body_pin_registry_policy_and_precondition() {
+    let mut world = Approved::new();
+    let subject = world.subject();
+    let ticket = world.approved_ticket(subject.clone(), 0x47);
+    let h = *ticket.h();
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    let before = world.charged();
+
+    // The service is offered a consistent WAL and request digest for a
+    // different payee. The verified ticket still covers only the original.
+    let changed = std::str::from_utf8(CALL)
+        .unwrap()
+        .replace("acct_991", "acct_992");
+    world.write_for(1, Some(h), changed.as_bytes(), |_| {});
+    assert_eq!(
+        world.exchange_for(1, None, changed.as_bytes()).err(),
+        Some(refused(ApprovalRefusal::OtherCall))
+    );
+
+    for n in 2..=5 {
+        world.write_for(n, Some(h), CALL, |intent| match n {
+            2 => intent.tool_pin = sha256(b"different tool"),
+            3 => intent.registry_version = 2,
+            4 => {
+                intent.policy_bundle_versions = tatarus_wal::statement::BundleVersions::new(
+                    [(Namespace::parse("platform").unwrap(), 5)].into(),
+                )
+                .unwrap()
+            }
+            _ => intent.idempotency_key_digest = None,
+        });
+        assert_eq!(
+            world.exchange(n, None).err(),
+            Some(refused(ApprovalRefusal::OtherCall))
+        );
+    }
+    assert_eq!(world.charged(), before);
+
+    // A wire request carries no caller-selected ticket. H identifies the
+    // matching ticket in service custody, which it must redeem itself.
+    world.write_intent(6, Some(h));
+    let minted = world.exchange(6, None).unwrap();
+    assert_eq!(minted.approval_use.unwrap().h, h);
+    let envelope = minted.claims.operation.unwrap();
+    assert_eq!(envelope.request_digest, sha256(CALL));
+    assert_eq!(envelope.expected_preview.as_ref(), subject.preview.digest());
+    assert_eq!(envelope.operation_id, op(6));
+
+    // Even a second ticket identifier with the same signed nonce and H
+    // cannot move the approval to a new operation.
+    let second = world.approved_ticket(subject.clone(), 0x48);
+    let id = second.ticket_id().clone();
+    world.svc.hold_approval_ticket(second).unwrap();
+    world.write_intent(7, Some(h));
+    assert_eq!(
+        world.exchange(7, Some(evidence_for(&id, subject))).err(),
+        Some(refused(ApprovalRefusal::Ticket(
+            ApprovalError::AlreadyRedeemed
+        )))
+    );
+    assert_eq!(world.charged(), before + 1);
+}
+
+#[test]
+fn approved_writes_require_enforced_preview_and_expire_with_the_ticket() {
+    for preview in [
+        PreviewBinding::NotSupported,
+        PreviewBinding::NotRequired,
+        PreviewBinding::Digest {
+            digest: sha256(b"preview"),
+            enforced_at_commit: false,
+        },
+    ] {
+        let mut world = Approved::new();
+        let subject = ApprovalSubject {
+            preview,
+            ..world.subject()
+        };
+        let ticket = world.approved_ticket(subject, 0x42);
+        world.write_intent(1, Some(*ticket.h()));
+        world.svc.hold_approval_ticket(ticket).unwrap();
+        let before = world.charged();
+        assert_eq!(
+            world.exchange(1, None).err(),
+            Some(refused(ApprovalRefusal::OtherCall))
+        );
+        assert_eq!(world.charged(), before);
+    }
+
+    let mut world = Approved::new();
+    let short = Duration::from_secs(25);
+    let expires_at = T0.plus(short);
+    let spec = TicketSpec {
+        async_ttl: Some(short),
+        ..Approved::ticket_spec(
+            ApprovalSubject {
+                expires_at,
+                ..world.subject()
+            },
+            0x42,
+        )
+    };
+    let ticket = world.approve(
+        Ticket::register(
+            spec,
+            &world.registry_for_approving(),
+            &ExclusionContext::default(),
+        )
+        .unwrap(),
+    );
+    world.write_intent(1, Some(*ticket.h()));
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    let minted = world.exchange(1, None).unwrap();
+    assert_eq!(minted.claims.exp, expires_at.as_secs());
 }

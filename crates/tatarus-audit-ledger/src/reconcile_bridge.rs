@@ -1,7 +1,7 @@
 //! Three-way completeness reconciliation across Audit Ledger receipts, Token Service mints,
 //! and Receipt WAL dispatch intents (`OBS-051`, `OBS-076..081`).
 //!
-//! Delegates operation-keyed joins directly to [`tatarus_wal::reconcile()`] ("one library
+//! Delegates operation-keyed joins directly to [`VerifiedRecords::reconcile`] ("one library
 //! reconciles") and extends completeness checking to non-dispatch
 //! [`tatarus_wal::statement::MintRecord`]s (`Jti` join against
 //! [`AuditLedger::recorded_minted_jtis`], `OBS-076`, `OBS-078`, `OBS-079`).
@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use tatarus_core::{Jti, OperationId, Outcome, Sha256Digest, UnixMillis};
 use tatarus_wal::reconcile::{
     Finding, FindingKind, RECEIPT_GRACE, ReceiptSummary, UnverifiedRecord, VerifiedRecords,
-    reconcile,
 };
 use tatarus_wal::statement::DispatchIntent;
 use tatarus_wal::{ReplicaUnion, VerifiedRecord, WalAccess, WalRecord, Writer};
@@ -54,7 +53,7 @@ pub struct AuditAlert {
 /// Complete reconciliation report joining [`AuditLedger`] receipts with Receipt WAL / Mint records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerReconciliationReport {
-    /// Raw [`tatarus_wal::Finding`]s from [`reconcile`].
+    /// Raw [`tatarus_wal::Finding`]s from [`VerifiedRecords::reconcile`].
     pub wal_findings: Vec<Finding>,
     /// Structured [`AuditAlert`]s (`OBS-078..081`).
     pub alerts: Vec<AuditAlert>,
@@ -178,15 +177,7 @@ pub fn reconcile_verified_records(
 
     let summary = ReceiptSummary::new(valid_execution_ops.iter().cloned());
 
-    let wal_findings = reconcile(
-        &verified.intents,
-        &verified.outcomes,
-        &verified.mints,
-        &verified.approval_uses,
-        &summary,
-        unverified,
-        now,
-    );
+    let wal_findings = verified.reconcile(&summary, unverified, now);
 
     let mut alerts = Vec::new();
     for finding in &wal_findings {

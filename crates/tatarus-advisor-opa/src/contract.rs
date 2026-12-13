@@ -7,7 +7,7 @@
 //! application/json` and the body
 //!
 //! ```json
-//! {"input":{"format":"tatarus-policy/decision-input/1","principal":{…},"action":"…","resource":{…},"context":{…}}}
+//! {"input":{"format":"tatarus-policy/decision-input/2","dispatch":{…},"principal":{…},"action":"…","resource":{…},"context":{…}}}
 //! ```
 //!
 //! The value of `input` is the canonical decision-input document, byte for

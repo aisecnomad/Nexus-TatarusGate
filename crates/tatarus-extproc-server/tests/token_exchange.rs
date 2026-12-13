@@ -89,6 +89,13 @@ struct MintRecords {
 }
 
 impl MintLog for MintRecords {
+    fn record_approval<'a>(
+        &'a self,
+        usage: &'a tatarus_wal::statement::ApprovalUse,
+    ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
+        self.log.record_approval(usage)
+    }
+
     fn record<'a>(
         &'a self,
         record: &'a MintRecord,
@@ -104,13 +111,18 @@ impl MintLog for MintRecords {
 /// The Token Service's endpoint on a loopback socket, as `tatarus-tokend`
 /// serves it, with its own identity from the deployment's CA.
 struct TokenServiceProcess {
+    endpoint: Arc<TokenEndpoint>,
     address: Address,
     records: Arc<MintRecords>,
     stop: Option<oneshot::Sender<()>>,
+    feed: tokio::task::JoinHandle<()>,
 }
 
 impl TokenServiceProcess {
     async fn start(service: TokenService, world: &World, ca: &DevCa) -> Self {
+        let replay = Some(Arc::new(tatarus_tokend::MemoryReplayStore::new(
+            world.clock.clone(),
+        )));
         let identity = identity_of(ca, &token_service_id(), None, &world.clock);
         let tls = server_config(
             identity.clone(),
@@ -139,9 +151,22 @@ impl TokenServiceProcess {
             key_manager: world.km.clone(),
             clock: world.clock.clone(),
             identity,
-            replay: None,
+            replay,
             request_timeout: GENEROUS,
         }));
+        // The exchange and feed run independently, as in the deployed
+        // endpoint. Only material actually acknowledged reaches the service.
+        let replicas = world.replicas.clone();
+        let reader = endpoint.clone();
+        let mut intents =
+            tatarus_token_service::IntentFeed::new((*world.pki.roots).clone(), common::writers());
+        let feed = tokio::spawn(async move {
+            loop {
+                let page = replicas.quorum_page(intents.cursor());
+                reader.apply_intent_page(&mut intents, page, NOW).unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = Address::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -149,15 +174,17 @@ impl TokenServiceProcess {
             listener,
             tls,
             ServerLimits::default(),
-            endpoint,
+            endpoint.clone(),
             async {
                 stopped.await.ok();
             },
         )));
         Self {
+            endpoint,
             address,
             records,
             stop: Some(stop),
+            feed,
         }
     }
 
@@ -168,6 +195,7 @@ impl TokenServiceProcess {
 
 impl Drop for TokenServiceProcess {
     fn drop(&mut self) {
+        self.feed.abort();
         if let Some(stop) = self.stop.take() {
             stop.send(()).ok();
         }
@@ -370,12 +398,13 @@ impl BackendPort for ObservedBackend {
         record: &RecordId,
         note: NoteText,
         key: IdempotencyKey,
+        context: &tatarus_connector::WriteContext,
     ) -> BackendFuture<'_, Annotation> {
         assert!(
             self.allow_annotations,
             "unexpected write on read-only pilot"
         );
-        self.data.annotate(record, note, key)
+        self.data.annotate(record, note, key, context)
     }
 }
 
@@ -412,6 +441,26 @@ fn request(body: &[u8], token: &str) -> http::Request<Full<Bytes>> {
     request
         .body(Full::new(Bytes::copy_from_slice(body)))
         .unwrap()
+}
+
+fn trust(world: &World, working: Vec<Envelope>) -> TokenTrust {
+    TokenTrust::new(
+        world.roots.clone(),
+        working,
+        world.token_service.catalog(),
+        decision_versions(world.registry_version),
+    )
+}
+
+fn decision_versions(registry_version: u64) -> tatarus_connector::DecisionVersions {
+    tatarus_connector::DecisionVersions {
+        registry_version,
+        policy_bundle_versions: [
+            (tatarus_core::Namespace::parse("platform").unwrap(), 1),
+            (tatarus_core::Namespace::parse("finance").unwrap(), 1),
+        ]
+        .into(),
+    }
 }
 
 // ---- The tests ---------------------------------------------------------------
@@ -492,14 +541,7 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
         allow_annotations: false,
     });
     let connector = Connector::new(
-        Authorizer::new(
-            backend(),
-            TokenTrust {
-                roots: world.roots.clone(),
-                working_certificates: working,
-                forwarding_gateways: BTreeSet::from([engine()]),
-            },
-        ),
+        Authorizer::new(backend(), trust(&world, working)),
         observed.clone(),
         world.clock.clone(),
     )
@@ -522,6 +564,15 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
     assert_eq!(sorted.intents.len(), 1);
     let intent = sorted.intents[0].statement();
     assert_eq!(intent.request_digest, tatarus_crypto::sha256(&body));
+    let envelope = claims.operation.as_ref().expect("signed operation");
+    assert_eq!(envelope.operation_id, intent.operation_id);
+    assert_eq!(envelope.request_digest, intent.request_digest);
+    assert_eq!(envelope.intent_digest, sorted.intents[0].digest());
+    assert_eq!(envelope.registry_version, intent.registry_version);
+    assert_eq!(
+        &envelope.policy_bundle_versions,
+        intent.policy_bundle_versions.as_map()
+    );
     assert_eq!(intent.txn, records[0].txn);
     assert_eq!(intent.target, records[0].audience);
     assert_eq!(
@@ -543,7 +594,8 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
         mint.scope.as_set(),
         &claims.scope.names().cloned().collect()
     );
-    assert_eq!((&mint.operation_id, &mint.request_digest), (&None, &None));
+    assert_eq!(mint.operation_id.as_ref(), Some(&intent.operation_id));
+    assert_eq!(mint.request_digest, Some(intent.request_digest));
     assert!(
         common::envoy::eventually(|| {
             world.replicas.holders(&sorted.mints[0].digest()) == 3
@@ -753,27 +805,14 @@ async fn the_pilot_refuses_even_a_team_permitted_write_before_minting() {
     assert_eq!(stream.finish().await, 0);
     assert!(tokens.records().is_empty());
     let sorted = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(sorted.intents.len(), 1);
-    let intent = sorted.intents[0].statement();
-    assert_eq!(intent.tool.as_str(), common::deployment::WRITE_TOOL);
-    assert_eq!(sorted.outcomes.len(), 1);
-    let outcome = sorted.outcomes[0].statement();
-    assert_eq!(outcome.operation_id, intent.operation_id);
-    assert_eq!(outcome.outcome, Outcome::NotSent);
-
-    // Remove the commitment in a new signed version and repeat the
-    // identical request. This refusal must precede even the WAL attempt.
-    // WAL appends return at quorum. Let the third replica finish the
-    // previous intent and outcome before counting attempts for this request.
-    assert!(
-        common::envoy::eventually(|| {
-            world.replicas.holders(&sorted.intents[0].digest()) == 3
-                && world.replicas.holders(&sorted.outcomes[0].digest()) == 3
-        })
-        .await
-    );
+    // The task floor stops this before dispatch. No grant or approval
+    // was supplied, so a team permit alone must not even open an intent.
+    assert!(sorted.intents.is_empty());
+    assert!(sorted.outcomes.is_empty());
     let attempts = world.replicas.appends_attempted();
-    assert_eq!(attempts, 6);
+    assert_eq!(attempts, 0);
+
+    // Removing the commitment must still fail at the Registry check.
     let mut file = world.registry_file(Some(600));
     file.version = 2;
     file.backends[0] = file.backends[0].clone().without_commit_authorization();
@@ -865,3 +904,5 @@ async fn a_durable_intent_does_not_replace_the_mint_quorum() {
     assert_eq!(outcome.outcome, Outcome::NotSent);
     harness.stop().await;
 }
+#[path = "token_exchange/approved.rs"]
+mod approved;

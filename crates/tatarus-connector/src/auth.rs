@@ -18,14 +18,13 @@
 //! gateway set lives in [`TokenTrust`] with the roots and working
 //! certificates, so a reload replaces all three at once.
 //!
-//! On top of it this module spends each credential once. A token's `jti` is
-//! remembered with the digest of the body it was presented with until the
-//! token expires. The same `jti` with the same body is the one retry the
-//! gateway may make after an unknown outcome, and passes; the same `jti`
-//! with another body is a captured credential spent on a second request,
-//! and is refused. A credential the connector has never seen but which was
-//! minted for another audience, another pod or another certificate fails
-//! before the cache is consulted.
+//! The signed operation must match this exact tool call, the connector's
+//! deployed decision versions, the named actor's grant and the served pin.
+//! Writes also require approval and an enforced resource version. The checks
+//! precede even the first spend. The replay cache retains the token's
+//! `jti` and request digest through its expiry. A repeated read is refused.
+//! An exact write retry may only retrieve the matching commit record.
+//! A different body always fails, even if the original never reached us.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -33,25 +32,55 @@ use std::sync::{Arc, Mutex, RwLock};
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
 use tatarus_core::{
-    Jti, Reason, Refusal, ScopeName, Sha256Digest, SpiffeId, Stage, Subject, Txn, UnixMillis,
+    Jti, Namespace, OperationId, PodUid, Reason, Refusal, ScopeName, Sha256Digest, SpiffeId, Stage,
+    Subject, Txn, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
+use tatarus_crypto::sha256;
 use tatarus_net::PeerIdentity;
+use tatarus_registry::pin::pin_tool_definition;
+use tatarus_token::DelegationClaims;
 use tatarus_token_service::entry_file::SignedEntryCatalog;
 use tatarus_token_service::{OAuthResourceServer, ResourceVerifyError};
 use tatarus_trust::TrustRoots;
+
+use crate::backend::WriteContext;
+use crate::tools::Tool;
 
 /// How long after a token's `exp` its `jti` is still remembered, to cover
 /// clock skew between the Token Service and this process.
 const REPLAY_GRACE_SECS: i64 = 60;
 
-/// The material a verification needs: the pinned trust roots, the Token
-/// Service's published working certificates and the forwarding gateways the
-/// entry catalog names.
-///
-/// All of it comes from the deployment, not from the caller, and is
-/// replaced as a whole: when the Token Service rotates a working key, and
-/// when the catalog adds or removes a gateway.
+/// Exact versions accepted by this deployment, rotated with its catalog.
+/// These come from the connector operator independently of the request.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionVersions {
+    /// The signed Registry used by the Engine, separate from the entry catalog.
+    pub registry_version: u64,
+    /// The platform floor and all applicable team bundles.
+    pub policy_bundle_versions: BTreeMap<Namespace, u64>,
+}
+
+impl DecisionVersions {
+    /// A decision must have a Registry and at least the platform floor.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.registry_version > 0
+            && self.policy_bundle_versions.len() <= 32
+            && self
+                .policy_bundle_versions
+                .keys()
+                .any(|ns| ns.as_str() == "platform")
+            && self
+                .policy_bundle_versions
+                .values()
+                .all(|version| *version > 0)
+    }
+}
+
+/// The pinned trust roots, working certificates, signed entry catalog and
+/// accepted decision versions. A deployment replaces all of them together.
 #[derive(Debug, Clone)]
 pub struct TokenTrust {
     /// The deployment's trust roots.
@@ -60,30 +89,107 @@ pub struct TokenTrust {
     pub working_certificates: Vec<Envelope>,
     /// The gateways that may present a credential to this connector.
     pub forwarding_gateways: BTreeSet<SpiffeId>,
+    catalog: SignedEntryCatalog,
+    /// The versions independently deployed at this connector.
+    pub versions: DecisionVersions,
 }
 
 impl TokenTrust {
-    /// Trust in `roots`, `working_certificates` and the forwarding gateways
-    /// `catalog` names.
+    /// Load the connector's trust and decision pins as one generation.
     #[must_use]
     pub fn new(
         roots: TrustRoots,
         working_certificates: Vec<Envelope>,
         catalog: &SignedEntryCatalog,
+        versions: DecisionVersions,
     ) -> Self {
         Self {
             roots,
             working_certificates,
             forwarding_gateways: catalog.forwarding_gateways().clone(),
+            catalog: catalog.clone(),
+            versions,
         }
+    }
+
+    // Invoked only on JWT claims verified by the loaded resource server.
+    fn check_operation(
+        &self,
+        claims: &DelegationClaims,
+        tool: Tool,
+        scope: &ScopeName,
+        body: Sha256Digest,
+    ) -> Result<Authorized, AuthFailure> {
+        let op = claims.operation.as_ref().ok_or(AuthFailure::InvalidToken)?;
+        let actor = claims.act.as_ref().ok_or(AuthFailure::InvalidToken)?;
+        let agent = self
+            .catalog
+            .agent_by_spiffe(actor.current())
+            .ok_or(AuthFailure::InvalidToken)?;
+        let backend = self
+            .catalog
+            .backend_by_name(&op.backend)
+            .ok_or(AuthFailure::InvalidToken)?;
+        let definition = tatarus_canon::from_serde_json(&tool.definition())
+            .map_err(|_| AuthFailure::InvalidToken)?;
+        let pin = pin_tool_definition(&definition).map_err(|_| AuthFailure::InvalidToken)?;
+        if op.request_digest != body
+            || op.tool.as_str() != tool.name()
+            || op.tool_pin != pin.digest
+            || op.intent_digest == Sha256Digest::from_bytes([0; 32])
+            || backend.resource_uri != claims.aud
+            || claims.scope.names().count() != 1
+            || !backend.supported_scopes.contains(scope)
+            || agent.name != claims.client_id
+            || !agent
+                .allowed_targets
+                .get(&op.backend)
+                .is_some_and(|allowed| allowed.contains(scope))
+            || !self.versions.is_valid()
+            || op.registry_version != self.versions.registry_version
+            || op.policy_bundle_versions != self.versions.policy_bundle_versions
+        {
+            return Err(AuthFailure::InvalidToken);
+        }
+
+        let exp = UnixMillis::from_secs(claims.exp);
+        let write = match tool {
+            Tool::GetRecord => None,
+            Tool::AnnotateRecord => Some(WriteContext::new(
+                op.operation_id.clone(),
+                claims.approval.ok_or(AuthFailure::InvalidToken)?,
+                op.expected_preview.ok_or(AuthFailure::InvalidToken)?,
+                body,
+                exp,
+            )),
+        };
+        Ok(Authorized {
+            actor: Some(actor.current().clone()),
+            pod: claims.pod_uid.clone(),
+            tenant: backend.namespace.clone(),
+            binding: op.clone(),
+            approval: claims.approval,
+            operation: op.operation_id.clone(),
+            txn: claims.txn.clone(),
+            jti: claims.jti.clone(),
+            sub: claims.sub.clone(),
+            exp,
+            write,
+            resolve_only: false,
+        })
     }
 }
 
 /// What a verified credential says about the call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Authorized {
     /// The most recent actor from the authenticated delegation.
     pub actor: Option<SpiffeId>,
+    pub(crate) pod: PodUid,
+    pub(crate) tenant: Namespace,
+    pub(crate) binding: tatarus_token::OperationEnvelope,
+    /// The one operation named by the verified intent.
+    pub operation: OperationId,
     /// The delegation tree the call is part of.
     pub txn: Txn,
     /// The token spent on this call.
@@ -92,8 +198,10 @@ pub struct Authorized {
     pub sub: Subject,
     /// When the token expires.
     pub exp: UnixMillis,
-    /// Optional human-approval digest `H` verified and stamped by the Token Service (`#245`).
+    /// Human approval verified by the Token Service, required for writes.
     pub approval: Option<Sha256Digest>,
+    pub(crate) write: Option<WriteContext>,
+    pub(crate) resolve_only: bool,
 }
 
 /// Why a call was not authorised.
@@ -128,6 +236,12 @@ impl AuthFailure {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spend {
+    First,
+    Repeat,
+}
+
 #[derive(Debug, Default)]
 struct ReplayCache {
     /// `jti` to the digest of the body it was presented with and when the
@@ -157,11 +271,11 @@ impl ReplayCache {
         until: UnixMillis,
         now: UnixMillis,
         capacity: usize,
-    ) -> Result<(), AuthFailure> {
+    ) -> Result<Spend, AuthFailure> {
         self.forget_expired(now);
         if let Some((earlier, _)) = self.seen.get(jti) {
             return if *earlier == body {
-                Ok(())
+                Ok(Spend::Repeat)
             } else {
                 Err(AuthFailure::InvalidToken)
             };
@@ -171,7 +285,7 @@ impl ReplayCache {
         }
         self.seen.insert(jti.clone(), (body, until));
         self.expiry.insert((until, jti.clone()));
-        Ok(())
+        Ok(Spend::First)
     }
 }
 
@@ -262,8 +376,7 @@ impl Authorizer {
     }
 
     /// Authorises one `tools/call`: the bearer credential in `headers`,
-    /// presented by `peer`, must cover `scope`, and is spent on the body with
-    /// digest `body`.
+    /// presented by `peer`, must cover `tool` and commit to the exact `body`.
     ///
     /// # Errors
     /// [`AuthFailure`], with the reason the caller is told.
@@ -271,10 +384,11 @@ impl Authorizer {
         &self,
         headers: &HeaderMap,
         peer: &PeerIdentity,
-        scope: &ScopeName,
-        body: Sha256Digest,
+        tool: Tool,
+        body: &[u8],
         now: UnixMillis,
     ) -> Result<Authorized, AuthFailure> {
+        let scope = tool.scope().map_err(|_| AuthFailure::InvalidToken)?;
         let token = bearer(headers).ok_or(AuthFailure::Unauthenticated)?;
         let loaded = self
             .loaded
@@ -284,7 +398,9 @@ impl Authorizer {
         // Only a forwarding gateway presents credentials here (see the module
         // documentation). The agent a credential was minted for is refused on
         // its own certificate even when the token itself would verify.
-        if !loaded.trust.forwarding_gateways.contains(peer.spiffe_id()) {
+        if !loaded.trust.forwarding_gateways.contains(peer.spiffe_id())
+            || !loaded.trust.catalog.is_forwarding_gateway(peer.spiffe_id())
+        {
             tracing::debug!(
                 peer = %peer.spiffe_id(),
                 "credential refused: the presenter is not a forwarding gateway"
@@ -298,7 +414,7 @@ impl Authorizer {
                 &loaded.trust.working_certificates,
                 &loaded.trust.roots,
                 peer,
-                Some(scope),
+                Some(&scope),
                 now,
             )
             .map_err(|error| {
@@ -319,20 +435,24 @@ impl Authorizer {
                 }
             })?;
         let claims = verified.claims();
-        let exp = UnixMillis::from_secs(claims.exp);
+        if UnixMillis::from_secs(claims.exp) <= now {
+            return Err(AuthFailure::InvalidToken);
+        }
+        let body = sha256(body);
+        let mut authorized = loaded.trust.check_operation(claims, tool, &scope, body)?;
         let until = UnixMillis::from_secs(claims.exp.saturating_add(REPLAY_GRACE_SECS));
-        self.replay
+        let spend = self
+            .replay
             .lock()
             .map_err(|_| AuthFailure::Overloaded)?
             .spend(&claims.jti, body, until, now, self.replay_capacity)?;
-        Ok(Authorized {
-            actor: claims.act.as_ref().map(|chain| chain.current().clone()),
-            txn: claims.txn.clone(),
-            jti: claims.jti.clone(),
-            sub: claims.sub.clone(),
-            exp,
-            approval: claims.approval,
-        })
+        if spend == Spend::Repeat {
+            if authorized.write.is_none() {
+                return Err(AuthFailure::InvalidToken);
+            }
+            authorized.resolve_only = true;
+        }
+        Ok(authorized)
     }
 }
 
@@ -374,13 +494,40 @@ mod tests {
     }
 
     #[test]
+    fn the_connector_loads_exact_versions_including_the_platform_floor() {
+        let parse = |bytes: &[u8]| {
+            tatarus_canon::parse_as::<DecisionVersions>(bytes, &tatarus_canon::Limits::DEFAULT)
+        };
+        let valid =
+            parse(br#"{"registry_version":3,"policy_bundle_versions":{"platform":4,"finance":1}}"#)
+                .unwrap();
+        assert!(valid.is_valid());
+        assert_eq!(valid.registry_version, 3);
+        let absent =
+            parse(br#"{"registry_version":3,"policy_bundle_versions":{"finance":1}}"#).unwrap();
+        assert!(!absent.is_valid());
+        assert!(
+            parse(
+                br#"{"registry_version":3,"policy_bundle_versions":{"platform":4,"platform":5}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn a_credential_is_spent_once_per_body() {
         let mut cache = ReplayCache::default();
         let now = UnixMillis(1_800_000_000_000);
         let until = now.plus(std::time::Duration::from_secs(120));
-        assert_eq!(cache.spend(&jti(1), digest(b"a"), until, now, 10), Ok(()));
-        // The retry of the same dispatch passes.
-        assert_eq!(cache.spend(&jti(1), digest(b"a"), until, now, 10), Ok(()));
+        assert_eq!(
+            cache.spend(&jti(1), digest(b"a"), until, now, 10),
+            Ok(Spend::First)
+        );
+        // The retry can only resolve a previous commit.
+        assert_eq!(
+            cache.spend(&jti(1), digest(b"a"), until, now, 10),
+            Ok(Spend::Repeat)
+        );
         // The same credential on another body is refused.
         assert_eq!(
             cache.spend(&jti(1), digest(b"b"), until, now, 10),
@@ -389,7 +536,10 @@ mod tests {
         // After the entry is forgotten the credential has expired anyway,
         // and the resource server refuses it before the cache is asked.
         let later = until.plus(std::time::Duration::from_secs(1));
-        assert_eq!(cache.spend(&jti(1), digest(b"b"), until, later, 10), Ok(()));
+        assert_eq!(
+            cache.spend(&jti(1), digest(b"b"), until, later, 10),
+            Ok(Spend::First)
+        );
     }
 
     #[test]
@@ -397,14 +547,23 @@ mod tests {
         let mut cache = ReplayCache::default();
         let now = UnixMillis(1_800_000_000_000);
         let until = now.plus(std::time::Duration::from_secs(120));
-        assert_eq!(cache.spend(&jti(1), digest(b"a"), until, now, 2), Ok(()));
-        assert_eq!(cache.spend(&jti(2), digest(b"a"), until, now, 2), Ok(()));
+        assert_eq!(
+            cache.spend(&jti(1), digest(b"a"), until, now, 2),
+            Ok(Spend::First)
+        );
+        assert_eq!(
+            cache.spend(&jti(2), digest(b"a"), until, now, 2),
+            Ok(Spend::First)
+        );
         assert_eq!(
             cache.spend(&jti(3), digest(b"a"), until, now, 2),
             Err(AuthFailure::Overloaded)
         );
         let later = until.plus(std::time::Duration::from_secs(1));
-        assert_eq!(cache.spend(&jti(3), digest(b"a"), until, later, 2), Ok(()));
+        assert_eq!(
+            cache.spend(&jti(3), digest(b"a"), until, later, 2),
+            Ok(Spend::First)
+        );
     }
 
     #[test]
@@ -413,9 +572,18 @@ mod tests {
         let now = UnixMillis(1_800_000_000_000);
         let soon = now.plus(std::time::Duration::from_secs(30));
         let late = now.plus(std::time::Duration::from_secs(120));
-        assert_eq!(cache.spend(&jti(1), digest(b"a"), soon, now, 10), Ok(()));
-        assert_eq!(cache.spend(&jti(2), digest(b"a"), late, now, 10), Ok(()));
-        assert_eq!(cache.spend(&jti(3), digest(b"a"), soon, now, 10), Ok(()));
+        assert_eq!(
+            cache.spend(&jti(1), digest(b"a"), soon, now, 10),
+            Ok(Spend::First)
+        );
+        assert_eq!(
+            cache.spend(&jti(2), digest(b"a"), late, now, 10),
+            Ok(Spend::First)
+        );
+        assert_eq!(
+            cache.spend(&jti(3), digest(b"a"), soon, now, 10),
+            Ok(Spend::First)
+        );
         assert_eq!(cache.seen.len(), 3);
         assert_eq!(cache.expiry.len(), 3);
         // At `soon` the two entries due then go; the late one stays, and the

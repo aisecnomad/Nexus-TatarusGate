@@ -65,6 +65,7 @@ pub fn writers() -> WalAccess {
         .allow_writer(
             engine(),
             [
+                StatementKind::TaskGrant,
                 StatementKind::DispatchIntent,
                 StatementKind::DispatchOutcome,
             ],
@@ -439,6 +440,8 @@ impl Replicas {
                     .intents
                     .iter()
                     .map(|r| r.digest())
+                    .chain(records.task_grants.iter().map(|r| r.digest()))
+                    .chain(records.approval_uses.iter().map(|r| r.digest()))
                     .chain(records.mints.iter().map(|r| r.digest()))
                     .chain(records.outcomes.iter().map(|r| r.digest()))
                     .collect::<std::collections::BTreeSet<_>>()
@@ -493,6 +496,39 @@ impl Replicas {
                 record.verify_with_chain(&chain, roots, NOW).unwrap()
             })
             .collect()
+    }
+
+    /// A test feed of the exact records acknowledged by a majority.
+    pub fn quorum_page(&self, after: u64) -> tatarus_wal::wire::ReadResponse {
+        use tatarus_wal::wire::{ReadResponse, WireRecord};
+        let held = self.held.lock().unwrap();
+        let mut counts = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut position = 0u64;
+        for event in self.timeline.lock().unwrap().iter() {
+            if let Event::Acked { replica, digest } = event {
+                let count = counts
+                    .entry(*digest)
+                    .or_insert_with(std::collections::BTreeSet::new);
+                if !count.insert(*replica) || count.len() != (held.len() / 2).saturating_add(1) {
+                    continue;
+                }
+                position = position.saturating_add(1);
+                if position > after {
+                    let record = &held[*replica][digest];
+                    records.push(WireRecord {
+                        position,
+                        envelope: record.envelope().clone(),
+                        node_chain: record.chain().unwrap().as_ref().clone(),
+                    });
+                }
+            }
+        }
+        ReadResponse {
+            records,
+            next_after: position,
+            last_position: position,
+        }
     }
 
     pub fn sorted(&self, roots: &TrustRoots) -> VerifiedRecords {

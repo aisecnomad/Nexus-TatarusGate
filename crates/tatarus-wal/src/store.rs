@@ -217,6 +217,7 @@ struct Index {
 /// grant instead ([`crate::WalAccess::allow_resolver`]).
 fn dispatched_operation(statement: &Statement) -> Option<&OperationId> {
     match statement {
+        Statement::TaskGrant(grant) => Some(&grant.operation_id),
         Statement::Intent(intent) => Some(&intent.operation_id),
         Statement::Outcome(outcome) if !outcome.is_persons_decision() => {
             Some(&outcome.operation_id)

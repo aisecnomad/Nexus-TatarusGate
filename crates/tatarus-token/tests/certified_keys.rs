@@ -243,6 +243,7 @@ fn claims(iat: i64, exp: i64) -> DelegationClaims {
     let agent =
         |sa: &str| SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/agents/sa/{sa}")).unwrap();
     DelegationClaims {
+        operation: None,
         iss: uri(ISSUER),
         sub: Subject::User(UserHandle::parse("usr_7c1f3a9e5b2d4f08").unwrap()),
         client_id: BackendName::parse("reconciliation-agent").unwrap(),

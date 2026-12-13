@@ -61,7 +61,9 @@
 //!    adapter misread before the body was validated, or a copy that went
 //!    stale while the Engine worked, cannot carry a call past a stale node.
 //! 5. **This crate hands nothing over around a gate.** The payload leaves a
-//!    [`Forward`] only through [`Forward::dispatch`], with a [`Dispatched`]
+//!    [`Forward`] only as an immutable [`AuthorizedDispatch`] binding the
+//!    verified bytes to the Engine's audience, operation and policy and
+//!    Registry versions. [`Forward::dispatch`] pairs it with a [`Dispatched`]
 //!    value that must say how the send went. A [`Delivery`] is created only
 //!    by an explicit release at gate 8. Its digest can be read before that
 //!    ([`Forward::payload_digest`]), because the dispatch intent and the
@@ -182,5 +184,6 @@ pub use ports::{
     TokenFacts,
 };
 pub use verdict::{
-    Answered, Budget, Completion, Decider, Delivery, Dispatched, Forward, Paused, Refused, Verdict,
+    Answered, AuthorizedDispatch, Budget, Completion, Decider, Delivery, Dispatched, Forward,
+    Paused, Refused, Verdict,
 };

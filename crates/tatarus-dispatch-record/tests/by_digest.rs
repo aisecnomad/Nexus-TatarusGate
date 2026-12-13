@@ -109,7 +109,7 @@ async fn the_harmless_flag_also_comes_from_the_target() {
                 target: &target,
                 request_digest: &request_digest,
             },
-            facts(),
+            common::unapproved(),
         )
         .await
         .unwrap();
@@ -138,7 +138,7 @@ async fn each_ending_writes_its_outcome_for_the_same_operation_and_reconciles_cl
                     target: &target,
                     request_digest: &request_digest,
                 },
-                facts(),
+                common::unapproved(),
             )
             .await
             .unwrap();
@@ -363,7 +363,7 @@ async fn a_call_the_policy_does_not_record_writes_nothing_and_has_no_outcome() {
                 target: &target,
                 request_digest: &request_digest,
             },
-            facts(),
+            common::unapproved(),
         )
         .await
         .unwrap();
@@ -380,4 +380,31 @@ async fn a_call_the_policy_does_not_record_writes_nothing_and_has_no_outcome() {
         OutcomeRecord::NotRequired
     ));
     assert_eq!(rig.replicas.appends_attempted(), 0);
+}
+
+#[tokio::test]
+async fn a_read_with_approval_still_requires_a_durable_intent() {
+    let rig = rig_with(
+        KeyCustody::Hardware,
+        vec![Mode::Ack; 3],
+        GENEROUS,
+        RecorderConfig::new(RecordPolicy::StateChangingOrHighImpact, HOUR).unwrap(),
+    );
+    let open = rig
+        .recorder
+        .record_by_digest(
+            CallByDigest {
+                operation: &operation(),
+                target: &harmless_tool(),
+                request_digest: &other_digest(),
+            },
+            facts(),
+        )
+        .await
+        .unwrap();
+    assert!(open.intent().is_some());
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.intents[0].statement().approval_h, facts().approval_h);
+    assert!(sorted.intents[0].statement().high_impact);
+    let _ = open.not_sent().await;
 }

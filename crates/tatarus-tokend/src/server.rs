@@ -31,8 +31,8 @@
 //!    and the clock is taken under that same lock, so a mint is never cleared by a verdict that
 //!    is older than the mint, and the evidence must be fresh enough for the kind of mint
 //!    ([`RevocationSource`]);
-//! 4. the mint record is made durable on the Receipt WAL quorum ([`MintLog`]) before the
-//!    request's deadline. A record that is not acknowledged by then withholds the token;
+//! 4. the approval use, when present, and the mint record must each reach a Receipt WAL
+//!    quorum ([`MintLog`]) before the request deadline for the token to leave;
 //! 5. only then does the token leave.
 //!
 //! # The deadline
@@ -154,6 +154,7 @@ impl Route {
 pub struct TokenEndpoint {
     service: Mutex<TokenService>,
     checks: Option<Arc<SessionChecks>>,
+    intent_changed: tokio::sync::Notify,
     roots: Arc<TrustRoots>,
     revocation: Arc<dyn RevocationSource>,
     log: Arc<dyn MintLog>,
@@ -206,6 +207,7 @@ impl TokenEndpoint {
         Self {
             service: Mutex::new(parts.service),
             checks: None,
+            intent_changed: tokio::sync::Notify::new(),
             roots: parts.roots,
             revocation: parts.revocation,
             log: parts.log,
@@ -246,6 +248,24 @@ impl TokenEndpoint {
         Ok(f(&mut guard))
     }
 
+    /// Hand a ticket from the host's approval verifier to the running
+    /// service. This is an in-process capability. Neither the exchange body
+    /// nor proxy headers can supply a ticket. At mint the service verifies
+    /// the approvers against its own preconfigured Registry, and the final
+    /// request against the ticket and the attested intent.
+    ///
+    /// # Errors
+    /// Returns `DependencyUnavailable` if the lock is poisoned and
+    /// `ApprovalRequired` if the service refuses to hold this ticket.
+    pub fn hold_approval_ticket(
+        &self,
+        ticket: tatarus_token_service::ApprovalTicket,
+    ) -> Result<(), Reason> {
+        self.with_service(|service| service.hold_approval_ticket(ticket))
+            .map_err(|ServiceUnavailable| Reason::DependencyUnavailable)?
+            .map_err(|_| Reason::ApprovalRequired)
+    }
+
     /// Hands one page of Receipt WAL records to the service's intent registry, as of `now`.
     ///
     /// # Errors
@@ -257,9 +277,14 @@ impl TokenEndpoint {
         page: ReadResponse,
         now: UnixMillis,
     ) -> Result<FeedReport, IntentPageError> {
-        self.with_service(|service| feed.apply_page(page, service, now))
+        let report = self
+            .with_service(|service| feed.apply_page(page, service, now))
             .map_err(|ServiceUnavailable| IntentPageError::Unavailable)?
-            .map_err(IntentPageError::Feed)
+            .map_err(IntentPageError::Feed)?;
+        if report.intents_stored > 0 {
+            self.intent_changed.notify_waiters();
+        }
+        Ok(report)
     }
 
     /// What `caller` may do on `route`, if anything: the allowlist, from the signed catalog.
@@ -448,7 +473,11 @@ impl TokenEndpoint {
                 trace,
             );
         }
-        match tokio::time::timeout_at(deadline, self.log.record(&minted.token.mint_record)).await {
+        let record = self.log.record_mint(
+            &minted.token.mint_record,
+            minted.token.approval_use.as_ref(),
+        );
+        match tokio::time::timeout_at(deadline, record).await {
             Ok(Ok(())) => {}
             Ok(Err(unavailable)) => {
                 return self.withhold(
@@ -674,6 +703,29 @@ impl TokenEndpoint {
         .map_err(|ServiceUnavailable| RotationError::Unavailable)?
     }
 
+    // The quorum append can precede the feed by a poll interval. Wait for
+    // exactly the acknowledged record, without holding the service lock
+    // or retrying a mint. Register the waiter before inspecting the store.
+    async fn wait_for_intent(
+        &self,
+        operation: &tatarus_core::OperationId,
+        digest: tatarus_core::Sha256Digest,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        loop {
+            let changed = self.intent_changed.notified();
+            if self
+                .with_service(|service| service.holds_intent(operation, digest))
+                .map_err(|ServiceUnavailable| Failure::Unavailable)?
+            {
+                return Ok(());
+            }
+            tokio::time::timeout_at(deadline, changed)
+                .await
+                .map_err(|_| Failure::Late)?;
+        }
+    }
+
     async fn exchange(
         &self,
         peer: &PeerIdentity,
@@ -700,6 +752,12 @@ impl TokenEndpoint {
             }
         };
         let (caller, with_proof) = self.caller_of(peer, body.actor.as_ref(), self.clock.now())?;
+        if let Some(binding) = &body.operation
+            && let Some(digest) = binding.intent_digest
+        {
+            self.wait_for_intent(&binding.operation_id, digest, deadline)
+                .await?;
+        }
         let request = ExchangeRequest {
             approval: None,
             subject_token: body.subject_token,

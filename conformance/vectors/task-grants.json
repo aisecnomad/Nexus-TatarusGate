@@ -1,0 +1,17 @@
+{
+  "clauses": [
+    {"selector":{"tool":{"backend":"stripe-mcp","tool":"issue_refund"}},"argument":"order","bound":{"one_of":["184"]}},
+    {"selector":{"tool":{"backend":"stripe-mcp","tool":"issue_refund"}},"argument":"recipient","bound":{"equals":"\"original\""}},
+    {"selector":{"class":"financial_transaction"},"argument":"amount","bound":{"max_minor_units":{"max":5000,"window_ms":1000}}}
+  ],
+  "proposals": [
+    {"id":"trusted-recipient-outside-grant","at_ms":0,"arguments":{"order":184,"recipient":"other","amount":3000},"expect":"hold"},
+    {"id":"different-record","at_ms":1,"arguments":{"order":185,"recipient":"original","amount":3000},"expect":"hold"},
+    {"id":"negative-amount","at_ms":2,"arguments":{"order":184,"recipient":"original","amount":-1},"expect":"hold"},
+    {"id":"first-charge","at_ms":3,"arguments":{"order":184,"recipient":"original","amount":3000},"expect":"allow"},
+    {"id":"over-total","at_ms":4,"arguments":{"order":184,"recipient":"original","amount":2001},"expect":"hold"},
+    {"id":"exact-limit","at_ms":5,"arguments":{"order":184,"recipient":"original","amount":2000},"expect":"allow"},
+    {"id":"still-in-window","at_ms":1002,"arguments":{"order":184,"recipient":"original","amount":1},"expect":"hold"},
+    {"id":"first-charge-aged-out","at_ms":1003,"arguments":{"order":184,"recipient":"original","amount":3000},"expect":"allow"}
+  ]
+}

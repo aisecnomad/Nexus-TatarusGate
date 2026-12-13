@@ -37,6 +37,7 @@ const TEAM: &str = r#"@id("allow-erp") permit (principal, action == Tatarus::Act
 
 fn high_impact_call_with_an_evaluation_key() -> DecisionInput {
     DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/bot").unwrap(),
             entry: BackendName::parse("bot").unwrap(),
@@ -59,6 +60,7 @@ fn high_impact_call_with_an_evaluation_key() -> DecisionInput {
             tree: TaintView::Known(TaintFlags::CLEAN),
             input: json!({}),
             arg_zones: json!({}),
+            task_grant: Default::default(),
             record_in_task_scope: true,
             mode: EnforcementMode::Gateway,
             high_assurance: false,

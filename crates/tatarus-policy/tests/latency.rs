@@ -308,6 +308,7 @@ fn decimal(text: &str) -> Value {
 /// user, on a clean tree.
 fn read() -> DecisionInput {
     DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/refund-bot").unwrap(),
             entry: BackendName::parse("refund-bot").unwrap(),
@@ -330,6 +331,7 @@ fn read() -> DecisionInput {
             tree: TaintView::Known(TaintFlags::CLEAN),
             input: json!({}),
             arg_zones: json!({}),
+            task_grant: Default::default(),
             record_in_task_scope: true,
             mode: EnforcementMode::Gateway,
             high_assurance: false,

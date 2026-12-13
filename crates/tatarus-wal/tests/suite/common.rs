@@ -365,6 +365,7 @@ pub(crate) fn intent(node: &SpiffeId, n: u8, time: UnixMillis) -> DispatchIntent
         idempotency_key_digest: Some(digest(n.wrapping_add(100))),
         tool_pin: digest(50),
         registry_version: 3,
+        task_grant_digest: None,
         policy_bundle_versions: bundles(),
         revocation_seq: 12,
         call_deadline: time.plus(Duration::from_secs(60)),

@@ -68,7 +68,9 @@ fn the_advisor_is_asked_about_exactly_what_the_engine_evaluated() {
     let opa = FakeOpa::start();
     let mut advisor = opa.advisor(MAX_DEADLINE);
     let (output, sent) = refund_answered(&opa, &mut advisor, "50.00", ALLOW);
-    assert!(matches!(output.decision, EngineDecision::Allow(_)));
+    let EngineDecision::Allow(allowed) = &output.decision else {
+        panic!("the governed refund did not reach an allow");
+    };
 
     // The decision record carries the digest of the input Cedar evaluated.
     // The document the advisor was sent hashes to it.
@@ -86,6 +88,33 @@ fn the_advisor_is_asked_about_exactly_what_the_engine_evaluated() {
     // Engine writes the amount fails here before a policy goes on reading a
     // member that is no longer there.
     let read: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    let input = &read["input"];
+    assert_eq!(input["format"], "tatarus-policy/decision-input/2");
+    let dispatch = &input["dispatch"];
+    assert_eq!(
+        dispatch["operation"],
+        serde_json::json!(allowed.operation())
+    );
+    assert_eq!(
+        dispatch["audience"],
+        serde_json::json!(allowed.target().audience)
+    );
+    assert_eq!(
+        dispatch["request_digest"],
+        serde_json::json!(allowed.request_digest())
+    );
+    assert_eq!(dispatch["registry_version"], allowed.registry_version());
+    assert_eq!(
+        dispatch["policy_version"],
+        serde_json::json!(allowed.policy_version())
+    );
+    let grant = &input["context"]["task_grant"];
+    assert_eq!(grant["covered"], true);
+    assert_eq!(
+        grant["digest"],
+        serde_json::json!(allowed.task_grant_digest().unwrap())
+    );
+
     assert_eq!(
         read["input"]["context"]["input"],
         serde_json::json!({ "amount_usd": { "__extn": { "arg": "50.0000", "fn": "decimal" } } })

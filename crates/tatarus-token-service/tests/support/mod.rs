@@ -250,6 +250,7 @@ impl Phase1World {
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
             cumulative_limits: BTreeMap::new(),
             high_impact_tools: BTreeSet::new(),
+            read_only_tools: BTreeMap::new(),
             destructive_scopes: BTreeSet::new(),
             external_sink: false,
         };
@@ -263,6 +264,7 @@ impl Phase1World {
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
             cumulative_limits: BTreeMap::new(),
             high_impact_tools: BTreeSet::new(),
+            read_only_tools: BTreeMap::new(),
             destructive_scopes: BTreeSet::new(),
             external_sink: false,
         };

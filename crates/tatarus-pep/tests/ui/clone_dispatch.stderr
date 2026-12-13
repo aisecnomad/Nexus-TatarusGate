@@ -1,0 +1,7 @@
+error[E0277]: the trait bound `AuthorizedDispatch: Clone` is not satisfied
+ --> tests/ui/clone_dispatch.rs:3:18
+  |
+3 |     Clone::clone(&seen)
+  |     ------------ ^^^^^ the trait `Clone` is not implemented for `AuthorizedDispatch`
+  |     |
+  |     required by a bound introduced by this call

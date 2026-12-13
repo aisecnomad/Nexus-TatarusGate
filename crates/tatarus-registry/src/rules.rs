@@ -167,6 +167,7 @@ pub(crate) fn build(file: &RegistryFile) -> Result<Index, ValidationError> {
     edges(file, &index)?;
     routes(file, &index)?;
     approvers(file, &mut index)?;
+    crate::workflow::validate_workflows(file)?;
     groups_and_rotas(file, &index)?;
     Ok(index)
 }
@@ -332,6 +333,15 @@ fn identities(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationEr
         )?;
         if !seen.insert(&backend.spiffe_id) {
             return Err(shared(&backend.spiffe_id));
+        }
+    }
+
+    for workflow in &file.workflows {
+        if workflow.spiffe_id.trust_domain() != file.trust_domain.as_str() {
+            return Err(ValidationError::InvalidWorkflow);
+        }
+        if !seen.insert(&workflow.spiffe_id) {
+            return Err(shared(&workflow.spiffe_id));
         }
     }
 
@@ -817,6 +827,11 @@ fn preview_rules(backend: &str, tool: &ToolEntry) -> Result<(), ValidationError>
 /// The argument names a tool records are acceptable text, and a limit has a window.
 fn limit_rules(backend: &str, tool: &ToolEntry) -> Result<(), ValidationError> {
     let entry = format!("{backend}/{}", tool.name.as_str());
+    if let Some(argument) = &tool.record_argument
+        && !acceptable_text(argument, MAX_NAME_BYTES)
+    {
+        return Err(invalid_text(TextField::RecordArgument, &entry));
+    }
     if let Some(argument) = &tool.idempotency_key_argument
         && !acceptable_text(argument, MAX_NAME_BYTES)
     {

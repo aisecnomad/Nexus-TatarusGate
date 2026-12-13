@@ -50,7 +50,7 @@ fn the_document_of_an_input_hashes_to_the_digest_its_permit_carries() {
     assert_eq!(tatarus_crypto::sha256(&document), permit.input_digest());
     // The document names its layout, and another amount is another document.
     let read: Value = serde_json::from_slice(&document).unwrap();
-    assert_eq!(read["format"], json!("tatarus-policy/decision-input/1"));
+    assert_eq!(read["format"], json!("tatarus-policy/decision-input/2"));
     assert_ne!(document, refund("100.0001").canonical_document().unwrap());
 }
 
@@ -526,4 +526,75 @@ fn p1_permit_redeem_binds_exact_input_and_policy_store_versions() {
         permit.redeem(call, &store_team_v3).unwrap_err(),
         PermitRedemptionError::PolicyVersionMismatch
     );
+}
+
+#[test]
+fn a_permit_covers_the_grant_and_only_one_dispatch_envelope() {
+    use tatarus_core::{OperationId, ResourceUri, Txn};
+    use tatarus_crypto::sha256;
+    use tatarus_policy::{DispatchBinding, GrantContext};
+
+    let store = store("", &[("finance", PERMIT_REFUNDS)]);
+    let mut call = refund("100.0000");
+    call.context.task_grant = GrantContext {
+        digest: Some(sha256(b"grant")),
+        clauses: [r#"{"argument":"amount_usd","bound":"unbounded","selector":{"class":"financial_transaction"}}"#.into()].into(),
+        covered: true,
+    };
+    let simulated = expect_allow(evaluate(&store, &call));
+    let binding = DispatchBinding {
+        txn: Txn::parse("del-00000000-0000-4000-8000-000000000010").unwrap(),
+        operation: OperationId::from_random([1; 16]),
+        audience: ResourceUri::parse("https://mcp.example/erp").unwrap(),
+        registry_version: 10,
+        registry_digest: sha256(b"registry"),
+        policy_version: sha256(b"bundles"),
+        request_digest: sha256(b"payload"),
+    };
+    call.dispatch = Some(binding.clone());
+    assert!(!simulated.covers(&call));
+    let permit = expect_allow(evaluate(&store, &call));
+    assert!(permit.covers(&call));
+    for other in [
+        DispatchBinding {
+            txn: Txn::parse("del-00000000-0000-4000-8000-000000000011").unwrap(),
+            ..binding.clone()
+        },
+        DispatchBinding {
+            operation: OperationId::from_random([2; 16]),
+            ..binding.clone()
+        },
+        DispatchBinding {
+            audience: ResourceUri::parse("https://mcp.example/other").unwrap(),
+            ..binding.clone()
+        },
+        DispatchBinding {
+            registry_version: 11,
+            ..binding.clone()
+        },
+        DispatchBinding {
+            registry_digest: sha256(b"other"),
+            ..binding.clone()
+        },
+        DispatchBinding {
+            policy_version: sha256(b"other"),
+            ..binding.clone()
+        },
+        DispatchBinding {
+            request_digest: sha256(b"other"),
+            ..binding.clone()
+        },
+    ] {
+        call.dispatch = Some(other);
+        assert!(!permit.covers(&call));
+    }
+    call.dispatch = Some(binding);
+    call.context.task_grant.digest = Some(sha256(b"another grant"));
+    assert!(!permit.covers(&call));
+    call.context.task_grant.digest = Some(sha256(b"grant"));
+    call.context.task_grant.covered = false;
+    assert!(!permit.covers(&call));
+    call.context.task_grant.covered = true;
+    call.context.task_grant.clauses.clear();
+    assert!(!permit.covers(&call));
 }

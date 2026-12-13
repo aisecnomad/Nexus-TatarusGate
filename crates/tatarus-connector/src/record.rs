@@ -27,6 +27,9 @@ pub const MAX_NOTES_PER_RECORD: usize = 4;
 /// Why a value does not make a record identifier, note or key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RecordError {
+    /// A running durable store cannot be reseeded.
+    #[error("the durable store is already initialized")]
+    AlreadyInitialized,
     /// Empty.
     #[error("empty")]
     Empty,
@@ -199,6 +202,16 @@ pub struct Record {
 }
 
 impl Record {
+    /// The approved resource version, covering the identifier, body and
+    /// visible notes in order in the canonical JSON of the record.
+    ///
+    /// # Errors
+    /// A note identifier beyond the exact JSON integer range cannot be
+    /// represented in a signed preview.
+    pub fn preview_digest(&self) -> Result<tatarus_core::Sha256Digest, tatarus_canon::EncodeError> {
+        tatarus_canon::canonical_bytes_of(self).map(|bytes| tatarus_crypto::sha256(&bytes))
+    }
+
     /// Checks the body and note counts and the encoded response size against
     /// the backend socket's read bound. Control characters in the body may
     /// expand sixfold in JSON.

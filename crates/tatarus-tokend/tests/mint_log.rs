@@ -285,3 +285,50 @@ async fn the_records_of_one_service_are_the_same_writer() {
         .collect();
     assert_eq!(writers, BTreeSet::from([rig.service.clone()]));
 }
+
+#[tokio::test]
+async fn an_approved_mint_requires_matching_durable_approval_use_first() {
+    use tatarus_core::{OperationId, PersonId, TicketId};
+    use tatarus_wal::statement::{ApprovalUse, Approver, Approvers};
+
+    let rig = Rig::new();
+    let mut record = rig.mint();
+    let used = ApprovalUse {
+        ticket_id: TicketId::from_random([1; 16]),
+        h: sha256(b"approved"),
+        txn: record.txn.clone(),
+        approvers: Approvers::new(vec![Approver {
+            person: PersonId::parse("person:approver").unwrap(),
+            key_id: SigningKey::generate(SignatureAlgorithm::Es256)
+                .unwrap()
+                .key_id(),
+        }])
+        .unwrap(),
+        time: record.time,
+        operation_id: OperationId::from_random([2; 16]),
+    };
+    record.approval_h = Some(used.h);
+    record.request_digest = Some(sha256(b"approved request"));
+    record.operation_id = Some(OperationId::from_random([3; 16]));
+    for evidence in [None, Some(&used)] {
+        assert_eq!(
+            rig.log
+                .record_mint(&record, evidence)
+                .await
+                .unwrap_err()
+                .reason(),
+            Reason::RecordUnavailable
+        );
+    }
+    record.operation_id = Some(used.operation_id.clone());
+    // Matching records still require a hardware key for the approval.
+    assert_eq!(
+        rig.log
+            .record_mint(&record, Some(&used))
+            .await
+            .unwrap_err()
+            .reason(),
+        Reason::EvaluationKeyCustody
+    );
+    assert!(rig.received().is_empty());
+}

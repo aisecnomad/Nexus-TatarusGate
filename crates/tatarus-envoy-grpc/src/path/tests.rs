@@ -70,6 +70,7 @@ fn envoy() -> Holder {
 
 fn target(high_impact: bool) -> Target {
     Target {
+        audience: Some(payments_audience()),
         kind: TargetKind::Tool,
         classes: if high_impact {
             ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction]))
@@ -249,6 +250,9 @@ impl Ports<Vec<u8>> for Gates {
         }
         let answer = match &self.scenario.engine {
             EngineScript::Allow => EngineAnswer::Allow(Allowed {
+                request_digest: tatarus_crypto::sha256(&self.scenario.payload),
+                policy_version: tatarus_crypto::sha256(b"policy"),
+                registry_version: 7,
                 operation: OperationId::from_random([0x33; 16]),
                 target: target(self.scenario.high_impact),
                 payload: self.scenario.payload.clone(),

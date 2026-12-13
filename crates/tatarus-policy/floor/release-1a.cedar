@@ -88,3 +88,16 @@ when {
     (context.tree.untrusted_content || context.tree.assumed)
 }
 unless { context.approved_rules.contains("platform::tainted-sink-needs-approval") };
+
+// A write outside this task's authority needs an approval of this exact call.
+// A read needs no grant, but it cannot violate a matching bound.
+@id("outside-task-needs-approval")
+@effect("require_approval")
+@approvers("self")
+@code_mode("entry")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {
+    !context.task_grant_covered &&
+    (resource.effect != "read_only" || !context.task_grant_clauses.isEmpty())
+}
+unless { context.approved_rules.contains("platform::outside-task-needs-approval") };

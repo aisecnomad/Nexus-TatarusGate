@@ -686,6 +686,13 @@ pub(crate) fn within_bounds(claims: &DelegationClaims) -> bool {
         && claims.exp > claims.iat
         && claims.exp.saturating_sub(claims.iat) <= max_secs
         && claims.hops_left <= HOPS_CEILING
+        && claims.operation.as_ref().is_none_or(|operation| {
+            claims.act.is_some()
+                && operation.registry_version > 0
+                && (1..=32).contains(&operation.policy_bundle_versions.len())
+                && operation.policy_bundle_versions.values().all(|v| *v > 0)
+                && (operation.expected_preview.is_none() || claims.approval.is_some())
+        })
 }
 
 /// Whether the token of `claims` fits in [`MAX_TOKEN_LEN`] once it is signed
@@ -776,6 +783,7 @@ mod tests {
 
     fn claims() -> DelegationClaims {
         DelegationClaims {
+            operation: None,
             iss: ResourceUri::parse("https://tokens.tatarusgate.example").unwrap(),
             sub: Subject::User(UserHandle::parse("usr_7c1f3a9e5b2d4f08").unwrap()),
             client_id: BackendName::parse("edge-gateway").unwrap(),

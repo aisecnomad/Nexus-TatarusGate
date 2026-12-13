@@ -46,12 +46,10 @@
 //!
 //! Release 1a limits, stated:
 //!
-//! - Exchange serves low-impact reads on plain backends by default. With
-//!   `--annotation-task` the only write is the exact signed annotation with
-//!   current Registry evidence of reversal. Calls to agents and high-impact calls need the
-//!   agent's own request-bound proof, which no header of the call brings
-//!   to this server; it is refused at gate 7 with its intent closed as not
-//!   sent.
+//! - Exchange serves operation-bound, low-impact reads. The optional
+//!   annotation directory supplies the signed exact task only. The standalone
+//!   server has no interface for staging a verified grant, ticket and agent
+//!   proof. The embedded pilot requires all of these before a write.
 //! - A changed policy bundle takes effect at the next start. Replacing the
 //!   Engine while it runs would discard its budget ledger, which is held in
 //!   memory; so does a restart.
@@ -117,7 +115,7 @@ enum Command {
 #[derive(clap::Args)]
 struct ServeArgs {
     /// Trusted directory with one independently authorized annotation and three public pins.
-    /// Without it this pilot serves reads only.
+    /// Writes also require the trusted host APIs for grants and approval staging.
     #[arg(long)]
     annotation_task: Option<PathBuf>,
     /// The address to accept Envoy on.

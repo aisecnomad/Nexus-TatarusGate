@@ -61,7 +61,16 @@ fn the_advisor_is_sent_the_document_the_permit_digest_covers() {
     let document = input.canonical_document().unwrap();
     assert_eq!(sent.body, request_body(&document));
     let read: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
-    assert_eq!(read["input"]["format"], "tatarus-policy/decision-input/1");
+    assert_eq!(read["input"]["format"], "tatarus-policy/decision-input/2");
+    assert_eq!(
+        read["input"].get("dispatch"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        read["input"]["context"]["task_grant"],
+        serde_json::json!({"digest":null, "clauses":[], "covered":false})
+    );
+
     assert_eq!(read["input"]["context"]["input"]["amount_cents"], 12500);
     assert_eq!(read["input"]["resource"]["name"], "issue_refund");
     assert_eq!(
@@ -437,11 +446,15 @@ fn an_answer_inside_the_deadline_is_used_and_one_after_it_is_never_used() {
     // late, so it is nobody's answer: not this call's, and not the next
     // call's, which gets the deny that was meant for it.
     for _ in 0..10 {
-        opa.next(Script::After(
-            MAX_DEADLINE.saturating_add(Duration::from_millis(15)),
-            allow(),
-        ));
+        // Release the delayed response only after the actual timeout. A
+        // fixed sleep here can also delay the next call on a busy runner.
+        let (release, after_timeout) = std::sync::mpsc::channel();
+        opa.next(Script::OnRelease(after_timeout, allow()));
         assert_eq!(advisor.consult(&refund(1)), Err(AdvisorFailure::Timeout));
+        opa.received
+            .recv_timeout(LONG)
+            .expect("the late call was sent");
+        release.send(()).unwrap();
         let next = opa.answer_to(&mut advisor, r#"{"result":{"decision":"deny"}}"#);
         assert!(
             matches!(next, Ok(AdvisorVerdict::RestrictDeny { .. })),

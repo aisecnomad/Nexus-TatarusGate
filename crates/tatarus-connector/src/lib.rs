@@ -15,23 +15,30 @@
 //! - A `tools/call` is acted on only with a credential the Token Service
 //!   minted for this connector (`aud`), bound to the certificate the peer
 //!   proved on the connection (`cnf`), presented by the pod it was minted for,
-//!   and carrying the scope the tool needs ([`Authorizer`]). Each credential
-//!   is spent on one request: a second request under the same `jti` with a
-//!   different body is refused, and a repeat of the same body is the one
-//!   retry the gateway may make after an unknown outcome.
-//! - It offers exactly two tools ([`tools`]): `get_record`, the internal read,
-//!   and `annotate_record`, the reversible write. The write is idempotent on a
-//!   key the caller supplies and reversible by the operator, who can retract
-//!   the note; nothing the agent can call undoes or widens anything.
+//!   and carrying the scope the tool needs ([`Authorizer`]). A signed operation
+//!   binds the exact bytes, pinned tool, decision versions and durable intent.
+//!   Even the first presentation must match. Reads consume the credential.
+//!   Repeating a write can only resolve its existing commit.
+//! - The binary requires a signed annotation task for any write. Without
+//!   `--annotation-task` the connector serves reads only. Embeddings can
+//!   select the same policy with [`Connector::with_annotation_task`].
+//! - The resource checks the approved version and consumes the operation
+//!   and approval atomically with the write. Operators can retract a note.
 //! - The backend ([`BackendPort`]) is reached over a Unix socket whose peer
 //!   process the kernel vouches for ([`uds`]), with a credential that only
 //!   this process holds and that never enters a token, a tool result or a
 //!   log. The agent and the proxy have no route to that socket.
 //!
-//! What this crate does not do is decide. Policy, approval, taint and the
-//! intent record are the gateway's; the connector's checks are the ones a
-//! resource server owes its own resource, so that a credential captured from
-//! the path, or a request that bypasses the gateway, buys nothing here.
+//! The Token Service verifies approval and the signed dispatch intent. The
+//! connector verifies the resulting operation against its own deployment and
+//! the request it receives. Proxy headers cannot supply missing evidence.
+//!
+//! Deploy `serve` with `--decision-versions` pointing to a local JSON file.
+//! For example, a gateway enforcing Registry 3, platform 4 and finance 1 uses
+//! `{"registry_version":3,"policy_bundle_versions":{"platform":4,"finance":1}}`.
+//! This is the complete set for a decision. Deploy it with the signed entry
+//! catalog and reload both together on `SIGHUP`. A difference from the token
+//! blocks the call. The Registry and entry catalog have separate versions.
 //!
 //! The release contract's RC-1 ("there is no way round") and RC-3
 //! ("authority only narrows") are the claims this crate exists for; see
@@ -44,8 +51,11 @@ mod record;
 pub mod tools;
 pub mod uds;
 
-pub use auth::{AuthFailure, Authorized, Authorizer, TokenTrust};
-pub use backend::{BackendError, BackendFuture, BackendPort, JournalEntry, MemoryBackend};
+pub use auth::{AuthFailure, Authorized, Authorizer, DecisionVersions, TokenTrust};
+pub use backend::{
+    BackendError, BackendFuture, BackendPort, CommitEvidence, JournalEntry, MemoryBackend,
+    WriteContext,
+};
 pub use connector::{
     CommitGuard, Connector, ConnectorLimits, MCP_PATH, OPERATION_ENVELOPE_HEADER,
     record_preview_digest,

@@ -419,6 +419,15 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     let gateway = world.deployment(None);
     let route = RouteId::parse(ROUTE).unwrap();
     let mut file = world.registry_file_at(2);
+    // A temporary exception expires for every tool. This exercises the
+    // final route check using a read that can pass the task floor alone.
+    file.backends
+        .first_mut()
+        .unwrap()
+        .review
+        .as_mut()
+        .unwrap()
+        .temporary_exception = true;
     let mut other = file.routes.first().unwrap().clone();
     other.id = RouteId::parse("records-v2").unwrap();
     file.routes.push(other.clone());
@@ -449,7 +458,7 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
         .collect::<Vec<_>>();
     parts
         .ports
-        .request_arrived(&headers, &tools_call(WRITE_TOOL, "inv-2026-001", 7));
+        .request_arrived(&headers, &tools_call(READ_TOOL, "inv-2026-001", 7));
     let reply = parts.ports.engine(&call, &admitted);
     let Ruling::Allow(cleared) = admitted.engine(reply) else {
         panic!("the signed proof and policy should initially allow this call");
@@ -546,7 +555,7 @@ async fn a_tool_error_result_is_released_and_recorded_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unreadable_answer_is_withheld_and_recorded_as_a_write_that_may_have_happened() {
+async fn an_unreadable_success_never_proves_a_commit() {
     let mut world = World::new();
     let token = world.credential();
     let (harness, _gateway) = serve(&mut world, Some(600)).await;
@@ -557,11 +566,7 @@ async fn an_unreadable_answer_is_withheld_and_recorded_as_a_write_that_may_have_
     stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
     stream
-        .send(&request_body(&tools_call(
-            common::deployment::WRITE_TOOL,
-            "inv-2026-001",
-            1,
-        )))
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
         .await;
     let _forwarded = replaced(stream.next().await.expect("a body response"));
     stream.send(&response_headers("200")).await;
@@ -575,8 +580,8 @@ async fn an_unreadable_answer_is_withheld_and_recorded_as_a_write_that_may_have_
     assert_eq!(sorted.outcomes.len(), 1);
     assert_eq!(
         sorted.outcomes[0].statement().outcome,
-        Outcome::Committed,
-        "a 2xx the gateway cannot read is a write that may have happened"
+        Outcome::Unknown,
+        "a 2xx the gateway cannot read is not commit evidence"
     );
     harness.stop().await;
 }

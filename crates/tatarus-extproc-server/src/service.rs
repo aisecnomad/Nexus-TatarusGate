@@ -815,13 +815,13 @@ impl<G: Gateway> Stream<G> {
         match answer.await {
             Ok(StreamOutcome::Forward(forwarded)) => {
                 let Forwarded {
-                    body,
-                    header_mutation,
+                    upstream,
                     sent,
                     response,
                 } = *forwarded;
                 self.sent = Some((sent, response));
                 self.forwarded = true;
+                let header_mutation = upstream.header_mutation();
                 let mutation = HeaderMutation {
                     set_headers: header_mutation
                         .set_headers()
@@ -833,7 +833,7 @@ impl<G: Gateway> Stream<G> {
                 Step::Reply(replace_body(
                     EnvoyResponseKind::Request,
                     phase,
-                    body,
+                    upstream.body_replacement().to_vec(),
                     Some(mutation),
                 ))
             }
@@ -1037,7 +1037,27 @@ impl<G: Gateway> Stream<G> {
             headers: std::mem::take(&mut self.response_headers),
             body,
         };
-        let backend = hooks.backend_result(&response);
+        let Some(backend) = hooks.backend_result(&response) else {
+            // A lost reply may also arrive as a gateway error. Never turn
+            // missing commit evidence into a rejection that invites retry.
+            // Complete the WAL duty even if the stream goes away.
+            let gateway = Arc::clone(&self.server.gateway);
+            let task = tokio::spawn(async move {
+                let (mut refused, record) = sent.no_answer().await.into_parts();
+                if let Some(debt) = refused.take_debt() {
+                    gateway.settle(debt);
+                }
+                gateway.outcome_recorded(record);
+                EnvoyImmediateResponse::from_pep_refused(&refused)
+            });
+            let reply = task.await.unwrap_or_else(|_| {
+                EnvoyImmediateResponse::from_refusal(Refusal::new(
+                    Reason::OutcomeUnknown,
+                    Stage::InspectAndRecord,
+                ))
+            });
+            return Step::Last(immediate(&reply, self.request_id.as_ref()));
+        };
         let answered = sent.answered();
         let tag = answered.tag();
         let operation = answered.operation().clone();

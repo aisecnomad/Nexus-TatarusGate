@@ -73,6 +73,7 @@ fn audience() -> ResourceUri {
 
 fn refund_tool() -> Target {
     Target {
+        audience: Some(audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction])),
         effect: Effect::Destructive,
@@ -83,6 +84,7 @@ fn refund_tool() -> Target {
 /// `RecordPolicy::StateChangingOrHighImpact` leaves unrecorded.
 fn lookup_tool() -> Target {
     Target {
+        audience: Some(audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::ReadOnly,
@@ -106,6 +108,7 @@ fn facts() -> IntentFacts {
         idempotency_key_digest: Some(digest(9)),
         tool_pin: digest(50),
         registry_version: 3,
+        task_grant: None,
         policy_bundle_versions: BundleVersions::new(std::iter::once((platform, 4)).collect())
             .unwrap(),
         revocation_seq: 12,
@@ -235,6 +238,9 @@ impl Ports<Vec<u8>> for Gates {
         Ok(EngineReply {
             tag: EchoedTag::from_wire(admitted.tag().wire()),
             answer: EngineAnswer::Allow(Allowed {
+                request_digest: tatarus_crypto::sha256(CANONICAL_BODY),
+                policy_version: facts().policy_bundle_versions.digest().unwrap(),
+                registry_version: facts().registry_version,
                 operation: operation(),
                 target: self.target.clone(),
                 payload: CANONICAL_BODY.to_vec(),
@@ -359,12 +365,7 @@ fn rig_with(
 
 /// Runs both filters for the sample call, as the test's own thread: it is
 /// not a runtime thread, so it may block.
-fn run(
-    rig: &Rig,
-    deposit: Deposit,
-    wait: Duration,
-    exchange: &mut Exchange,
-) -> RequestOutcome<Vec<u8>> {
+fn run(rig: &Rig, deposit: Deposit, wait: Duration, exchange: &mut Exchange) -> RequestOutcome {
     run_to(rig, refund_tool(), deposit, wait, exchange)
 }
 
@@ -375,7 +376,7 @@ fn run_to(
     deposit: Deposit,
     wait: Duration,
     exchange: &mut Exchange,
-) -> RequestOutcome<Vec<u8>> {
+) -> RequestOutcome {
     let slot = FactsSlot::new();
     let mut gates = Gates {
         slot: slot.clone(),
@@ -406,7 +407,7 @@ fn run_to(
     )
 }
 
-fn stopped(outcome: RequestOutcome<Vec<u8>>) -> Stopped<Vec<u8>> {
+fn stopped(outcome: RequestOutcome) -> Stopped {
     match outcome {
         RequestOutcome::Stopped(stopped) => *stopped,
         RequestOutcome::Forward(forward) => panic!("forwarded: {forward:?}"),
@@ -414,7 +415,7 @@ fn stopped(outcome: RequestOutcome<Vec<u8>>) -> Stopped<Vec<u8>> {
 }
 
 /// The status and reason Envoy is told for a call stopped at gate 7.
-fn told(stopped: &Stopped<Vec<u8>>) -> (u16, Reason) {
+fn told(stopped: &Stopped) -> (u16, Reason) {
     match stopped.outcome() {
         ExtProcRequestOutcome::TokenExchangeFailed { response, .. } => {
             (response.http_status, response.refusal.reason)
@@ -429,7 +430,7 @@ fn told(stopped: &Stopped<Vec<u8>>) -> (u16, Reason) {
 }
 
 /// Settles what a stopped call still owes, as an adapter would.
-fn settle(stopped: Stopped<Vec<u8>>) {
+fn settle(stopped: Stopped) {
     match stopped.into_outcome() {
         ExtProcRequestOutcome::TokenExchangeFailed {
             mut exchange_refusal,
@@ -515,7 +516,7 @@ fn the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_cr
     assert_eq!(recorded.forward().operation(), &operation());
     assert_eq!(recorded.intent().operation(), &operation());
     let (reply, call) = recorded.dispatch();
-    let sent = reply.body_replacement().clone();
+    let sent = reply.body_replacement().to_vec();
     assert_eq!(sent, CANONICAL_BODY);
 
     // The record on the replicas, verified under the trust roots.
@@ -750,6 +751,18 @@ fn facts_that_are_missing_or_describe_another_call_write_nothing() {
         target: ResourceUri::parse("https://ledger.tools.corp.example/mcp").unwrap(),
         ..facts()
     };
+    let another_registry = IntentFacts {
+        registry_version: 93,
+        ..facts()
+    };
+    let another_policy = IntentFacts {
+        policy_bundle_versions: BundleVersions::new(std::collections::BTreeMap::from([(
+            Namespace::parse("platform").unwrap(),
+            17,
+        )]))
+        .unwrap(),
+        ..facts()
+    };
     type Check = fn(Option<&mut IntentFailure>) -> bool;
     let mismatch: Check = |failure| matches!(failure, Some(IntentFailure::FactsMismatch));
     let no_facts: Check = |failure| matches!(failure, Some(IntentFailure::NoFacts));
@@ -767,6 +780,16 @@ fn facts_that_are_missing_or_describe_another_call_write_nothing() {
         ("another tree", Deposit::Facts(another_tree), mismatch),
         ("another subject", Deposit::Facts(another_subject), mismatch),
         ("another actor", Deposit::Facts(another_actor), mismatch),
+        (
+            "another Registry version",
+            Deposit::Facts(another_registry),
+            mismatch,
+        ),
+        (
+            "another policy version",
+            Deposit::Facts(another_policy),
+            mismatch,
+        ),
         (
             "another destination",
             Deposit::Facts(another_destination),
@@ -807,7 +830,10 @@ fn a_call_the_recorder_policy_would_leave_unrecorded_is_not_forwarded() {
     let mut with_wal_down = stopped(run_to(
         &rig,
         lookup_tool(),
-        Deposit::Facts(facts()),
+        Deposit::Facts(IntentFacts {
+            approval_h: None,
+            ..facts()
+        }),
         GENEROUS,
         &mut exchange,
     ));
@@ -835,7 +861,10 @@ fn a_call_the_recorder_policy_would_leave_unrecorded_is_not_forwarded() {
     let mut with_wal_up = stopped(run_to(
         &rig,
         lookup_tool(),
-        Deposit::Facts(facts()),
+        Deposit::Facts(IntentFacts {
+            approval_h: None,
+            ..facts()
+        }),
         GENEROUS,
         &mut exchange,
     ));

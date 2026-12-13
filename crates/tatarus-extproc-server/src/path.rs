@@ -84,10 +84,8 @@ pub(crate) enum StreamOutcome<G: Gateway> {
 
 /// A call every gate passed, ready for Envoy.
 pub(crate) struct Forwarded<G: Gateway> {
-    /// The body to forward in place of the caller's.
-    pub body: Vec<u8>,
-    /// The headers to set and remove, the credential among them.
-    pub header_mutation: HeaderMutation,
+    /// The immutable operation and the credential bound to it.
+    pub upstream: tatarus_envoy::server::EnvoyUpstreamRequest,
     /// The call, to end when the response has been handled.
     pub sent: SentCall,
     /// The response half.
@@ -99,7 +97,7 @@ impl<G: Gateway> std::fmt::Debug for StreamOutcome<G> {
         match self {
             Self::Forward(forwarded) => f
                 .debug_struct("Forward")
-                .field("body_len", &forwarded.body.len())
+                .field("body_len", &forwarded.upstream.body_replacement().len())
                 .field("operation", forwarded.sent.operation())
                 .finish_non_exhaustive(),
             Self::Immediate(response) => f.debug_tuple("Immediate").field(response).finish(),
@@ -409,10 +407,9 @@ fn request_path<G: Gateway>(
         &mut parts.exchange,
     ) {
         RequestOutcome::Forward(recorded) => {
-            let (upstream, sent) = recorded.dispatch();
-            let (body, mut header_mutation) = upstream.into_reply_parts();
+            let (mut upstream, sent) = recorded.dispatch();
             for (name, value) in parts.ports.upstream_headers() {
-                if header_mutation.set_header(&name, &value) {
+                if upstream.set_mcp_header(&name, &value) {
                     continue;
                 }
                 // The ports named a header the server does not write: the
@@ -436,8 +433,7 @@ fn request_path<G: Gateway>(
                 ));
             }
             StreamOutcome::Forward(Box::new(Forwarded {
-                body,
-                header_mutation,
+                upstream,
                 sent,
                 response: parts.response,
             }))

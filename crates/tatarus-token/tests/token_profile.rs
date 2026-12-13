@@ -74,6 +74,7 @@ fn pinned(keys: &[&SigningKey]) -> IssuerKeys {
 /// billing tool, with its two actors.
 fn example() -> DelegationClaims {
     DelegationClaims {
+        operation: None,
         iss: uri(ISSUER),
         sub: Subject::User(UserHandle::parse("usr_7c1f3a9e5b2d4f08").unwrap()),
         client_id: BackendName::parse("reconciliation-agent").unwrap(),
@@ -1149,6 +1150,7 @@ prop_compose! {
             .collect();
         let iat = IAT + iat_offset;
         DelegationClaims {
+            operation: None,
             iss: uri(ISSUER),
             sub: match user {
                 Some(bytes) => Subject::User(UserHandle::from_bytes(bytes)),
@@ -1389,4 +1391,66 @@ fn a_signer_that_returns_the_high_spelling_still_mints_a_token_that_verifies() {
             Err(TokenError::Signature)
         );
     }
+}
+
+#[test]
+fn operation_envelope_is_signed_and_its_policy_versions_are_unambiguous() {
+    use tatarus_core::{Namespace, OperationId, ToolName};
+    use tatarus_token::OperationEnvelope;
+
+    let mut claims = example();
+    claims.operation = Some(OperationEnvelope {
+        operation_id: OperationId::from_random([4; 16]),
+        request_digest: sha256(b"call"),
+        intent_digest: sha256(b"attested WAL record"),
+        backend: BackendName::parse("erp").unwrap(),
+        tool: ToolName::parse("ledger.read").unwrap(),
+        tool_pin: sha256(b"definition"),
+        registry_version: 24,
+        policy_bundle_versions: [(Namespace::parse("platform").unwrap(), 42)].into(),
+        expected_preview: None,
+    });
+    let token = sign(&claims, &claims.iss, issuer_key()).unwrap();
+    let keys = pinned(&[issuer_key()]);
+    assert_eq!(verify(&token, &keys, NOW).unwrap().claims(), &claims);
+    let payload = payload_text(&claims);
+    let duplicate = replace_once(
+        &payload,
+        r#""platform":42"#,
+        r#""platform":7,"platform":42"#,
+    );
+    assert_eq!(
+        DelegationClaims::from_json(duplicate.as_bytes()),
+        Err(ClaimsError::Shape)
+    );
+    let null = replace_once(
+        &payload,
+        r#""registry_version":24"#,
+        r#""registry_version":24,"expected_preview":null"#,
+    );
+    assert_eq!(
+        DelegationClaims::from_json(null.as_bytes()),
+        Err(ClaimsError::Shape)
+    );
+
+    let (header, tail) = token.split_once('.').unwrap();
+    let (_, signature) = tail.split_once('.').unwrap();
+    let changed = replace_once(
+        &payload,
+        r#""registry_version":24"#,
+        r#""registry_version":25"#,
+    );
+    let altered = format!("{header}.{}.{signature}", b64url_encode(changed.as_bytes()));
+    assert_eq!(
+        verify(&altered, &keys, NOW).unwrap_err(),
+        TokenError::Signature
+    );
+
+    // A precondition belongs to a verified approval. A reader must never
+    // honor a naked preview, even when signed by an otherwise trusted key.
+    claims.operation.as_mut().unwrap().expected_preview = Some(sha256(b"preview"));
+    assert!(sign(&claims, &claims.iss, issuer_key()).is_err());
+    claims.approval = Some(sha256(b"approved subject H"));
+    let approved = sign(&claims, &claims.iss, issuer_key()).unwrap();
+    assert_eq!(verify(&approved, &keys, NOW).unwrap().claims(), &claims);
 }

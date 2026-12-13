@@ -61,12 +61,14 @@ fn fresh_rev() -> RevocationView {
 fn base_vector(id: &str, protocol: TrafficProtocol) -> RecordedTrafficVector {
     let op = OperationId::from_random([0x11; 16]);
     let txn = Txn::from_random([0x22; 16]);
+    let expected_aud = ResourceUri::parse("https://erp.internal/mcp").unwrap();
+    let canonical_payload = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#.to_vec();
     let target = Target {
+        audience: Some(expected_aud.clone()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction])),
         effect: Effect::Additive,
     };
-    let expected_aud = ResourceUri::parse("https://erp.internal/mcp").unwrap();
     let expected_cnf = Sha256Digest::from_bytes([0xAB; 32]);
     RecordedTrafficVector {
         id: id.to_owned(),
@@ -89,7 +91,10 @@ fn base_vector(id: &str, protocol: TrafficProtocol) -> RecordedTrafficVector {
         engine_decision: RecordedEngineDecision::Allow {
             operation: op,
             resolved_target: target,
-            canonical_payload: br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#.to_vec(),
+            request_digest: tatarus_crypto::sha256(&canonical_payload),
+            canonical_payload,
+            policy_version: Sha256Digest::from_bytes([0x21; 32]),
+            registry_version: 42,
             corrupt_echoed_tag: false,
         },
         gate7_revocation: Ok(fresh_rev()),
@@ -359,12 +364,15 @@ fn replay_diagnostics_omit_tokens_and_body_bytes() {
     vector.inbound_bearer = Some("fixture-inbound-marker".to_owned());
     vector.gate7_token_exchange = Ok("fixture-exchange-marker".to_owned());
     let RecordedEngineDecision::Allow {
-        canonical_payload, ..
+        canonical_payload,
+        request_digest,
+        ..
     } = &mut vector.engine_decision
     else {
         panic!("expected an allowed fixture");
     };
     *canonical_payload = b"fixture-request-body".to_vec();
+    *request_digest = tatarus_crypto::sha256(canonical_payload);
     vector.backend_outcome = RecordedBackendOutcome::Answered {
         raw_response: b"fixture-backend-body".to_vec(),
     };
@@ -947,4 +955,23 @@ fn gate7_rejects_malformed_exchange_and_misbound_credentials_with_403_policy_err
     let mut wrong_cnf = base_vector("gate7_wrong_cnf", TrafficProtocol::McpToolsCall);
     wrong_cnf.gate7_exchange_binding.returned_cnf_thumbprint = Sha256Digest::from_bytes([0xCD; 32]);
     assert_both_refuse_403_policy_error(wrong_cnf);
+
+    // The route and credential agree with each other but conflict with the
+    // destination resolved before the allow.
+    let mut wrong_route = base_vector("gate7_wrong_route", TrafficProtocol::McpToolsCall);
+    let other = ResourceUri::parse("https://other.internal/mcp").unwrap();
+    wrong_route.gate7_exchange_binding.expected_audience = other.clone();
+    wrong_route.gate7_exchange_binding.returned_audience = other;
+    assert_both_refuse_403_policy_error(wrong_route);
+
+    // The digest stays the one covered by the permit while the body changes.
+    let mut changed = base_vector("gate7_changed_body", TrafficProtocol::McpToolsCall);
+    let RecordedEngineDecision::Allow {
+        canonical_payload, ..
+    } = &mut changed.engine_decision
+    else {
+        panic!("expected an allow");
+    };
+    canonical_payload.push(b' ');
+    assert_both_refuse_403_policy_error(changed);
 }

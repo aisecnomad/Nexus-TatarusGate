@@ -228,6 +228,7 @@ impl IntentFeed {
                 sorted
                     .mints
                     .len()
+                    .saturating_add(sorted.task_grants.len())
                     .saturating_add(sorted.approval_uses.len())
                     .saturating_add(sorted.revocations.len()),
             );

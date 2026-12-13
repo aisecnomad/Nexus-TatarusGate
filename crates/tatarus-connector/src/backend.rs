@@ -1,15 +1,21 @@
 //! The backend the connector fronts: one read, one reversible write.
 //!
 //! [`BackendPort`] is what the connector calls. [`MemoryBackend`] is the
-//! Release 1a backend itself: records in memory, notes appended under an
-//! idempotency key, and a journal from which the operator can retract any
-//! note. It is served over a Unix socket by [`crate::uds::serve_backend`] and
+//! Release 1a backend itself. Its durable mode commits the records and the
+//! operator's journal in one snapshot. It is served over a Unix socket by [`crate::uds::serve_backend`] and
 //! reached through [`crate::uds::UdsBackend`]; tests use it directly.
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tatarus_core::{Clock, OperationId, Sha256Digest, SystemClock, UnixMillis};
+
+mod snapshot;
+use snapshot::Snapshot;
 
 use crate::record::{
     Annotation, IdempotencyKey, MAX_NOTES_PER_RECORD, Note, NoteId, NoteText, Record, RecordError,
@@ -22,10 +28,15 @@ pub enum BackendError {
     /// No record has the identifier.
     #[error("no such record")]
     NotFound,
-    /// The idempotency key was used on this record with a different text.
-    /// The earlier write stands; this one is not made.
-    #[error("the idempotency key names a different write")]
+    /// The operation, approval or record-local key already names another write.
+    #[error("a different write already used this operation, approval or key")]
     Conflict,
+    /// The resource has changed since the approved preview.
+    #[error("the approved preview no longer matches the record")]
+    StalePreview,
+    /// The authorization no longer holds at commit time.
+    #[error("the authorization expired before commit")]
+    Expired,
     /// The record holds as many notes as it may. Nothing is written until the
     /// operator retracts one.
     #[error("the record holds as many notes as it may")]
@@ -40,40 +51,94 @@ pub enum BackendError {
     /// The backend could not be reached, and nothing was sent.
     #[error("the backend is unavailable")]
     Unavailable,
-    /// A write was sent and its fate is unknown. A retry under the same key
-    /// is safe; a retry under another is a second write.
+    /// A write was sent and its fate is still unknown. Resolve against the
+    /// resource journal before considering another attempt.
     #[error("the write was sent and its outcome is unknown")]
     OutcomeUnknown,
+}
+
+/// The binding stored with the effect in the resource's own commit journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitEvidence {
+    /// The operation identifier bound to the authorization.
+    pub operation: OperationId,
+    /// The single-use approval, independently unique across operations.
+    pub approval_h: Sha256Digest,
+    /// The approved version of the record.
+    pub expected_preview: Sha256Digest,
+    /// Digest of the exact MCP request verified by the connector.
+    pub request_digest: Sha256Digest,
+    /// The earliest expiry of the credential, approval and any required task.
+    pub expires_at: UnixMillis,
+}
+
+/// A write admitted by the connector. Only the connector and its
+/// authenticated backend protocol can construct one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteContext(pub(crate) CommitEvidence);
+
+impl WriteContext {
+    pub(crate) fn new(
+        operation: OperationId,
+        approval_h: Sha256Digest,
+        expected_preview: Sha256Digest,
+        request_digest: Sha256Digest,
+        expires_at: UnixMillis,
+    ) -> Self {
+        Self(CommitEvidence {
+            operation,
+            approval_h,
+            expected_preview,
+            request_digest,
+            expires_at,
+        })
+    }
+
+    /// The binding the backend must enforce and record at commit.
+    #[must_use]
+    pub const fn evidence(&self) -> &CommitEvidence {
+        &self.0
+    }
 }
 
 /// The future a backend call returns.
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;
 
-/// The two operations of the Release 1a backend.
+/// The Release 1a backend and its read-only commit lookup.
 ///
-/// Both take values the connector has already parsed and bounded. An
+/// The calls take values the connector has already parsed and bounded. An
 /// implementation never widens them: there is no list, no search and no
 /// delete behind this port.
 pub trait BackendPort: Send + Sync {
     /// The internal read.
     fn read(&self, id: &RecordId) -> BackendFuture<'_, Record>;
 
-    /// The reversible write: appends `text` as a note on the record, once
-    /// per `key`. A second call with the same key and text returns the first
-    /// note with `replayed` set; the same key with another text is
-    /// [`BackendError::Conflict`].
+    /// Resolve a previously sent write without attempting another effect.
+    /// An implementation unable to attest a commit must report uncertainty.
+    fn resolve(&self, _operation: &OperationId) -> BackendFuture<'_, JournalEntry> {
+        Box::pin(async { Err(BackendError::OutcomeUnknown) })
+    }
+
+    /// Check the approved version and expiry, consume the operation and
+    /// approval once each and append the note in a single transaction. Only
+    /// an exact replay may return an existing commit.
     fn annotate(
         &self,
         id: &RecordId,
         text: NoteText,
         key: IdempotencyKey,
+        context: &WriteContext,
     ) -> BackendFuture<'_, Annotation>;
 }
 
 /// One line of the backend's journal: what was written, and whether the
 /// operator took it back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JournalEntry {
+    /// Evidence consumed by this write, retained even after retraction.
+    pub evidence: CommitEvidence,
     /// The record.
     pub record: RecordId,
     /// The note as written.
@@ -82,16 +147,50 @@ pub struct JournalEntry {
     pub retracted: bool,
 }
 
-/// The Release 1a backend: records in memory.
+impl JournalEntry {
+    /// Prove that a journal entry describes exactly the attempted write.
+    pub(crate) fn replay(
+        &self,
+        id: &RecordId,
+        text: &NoteText,
+        key: &IdempotencyKey,
+        evidence: &CommitEvidence,
+    ) -> Result<Annotation, BackendError> {
+        if self.record != *id
+            || self.note.text != *text
+            || self.note.key != *key
+            || self.evidence != *evidence
+        {
+            return Err(BackendError::Conflict);
+        }
+        Ok(Annotation {
+            record: id.clone(),
+            note: self.note.id,
+            replayed: true,
+        })
+    }
+}
+
+/// The Release 1a backend. [`Self::open_durable`] backs its in-memory
+/// records and commit journal with a single durable transaction.
 ///
 /// Reads and writes are serialised on one lock, which is the right size for
 /// a backend whose purpose is to be the far end of one qualified path.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryBackend {
     state: Mutex<State>,
+    clock: Arc<dyn Clock>,
+    snapshot: Option<Snapshot>,
 }
 
-#[derive(Debug, Default)]
+impl Default for MemoryBackend {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct State {
     records: BTreeMap<RecordId, Record>,
     journal: Vec<JournalEntry>,
@@ -105,6 +204,48 @@ impl MemoryBackend {
         Self::default()
     }
 
+    /// An empty backend using its own clock for commit checks.
+    #[must_use]
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            state: Mutex::default(),
+            clock,
+            snapshot: None,
+        }
+    }
+
+    /// Open the service's record store. A seed initializes a new directory
+    /// exactly once. Reopening requires an existing complete snapshot and
+    /// no seed, so a lost volume cannot silently reset spent approvals.
+    /// `owner` is the service's effective user ID.
+    ///
+    /// # Errors
+    /// Refuses an in-use, non-private or invalid store, a second
+    /// initialization, or a seed that exceeds the record limits.
+    pub fn open_durable(
+        directory: &Path,
+        owner: u32,
+        seed: Option<Vec<Record>>,
+        clock: Arc<dyn Clock>,
+    ) -> std::io::Result<Self> {
+        let mut backend = Self::with_clock(clock);
+        backend.snapshot = Some(if let Some(records) = seed {
+            for record in records {
+                backend.seed(record).map_err(std::io::Error::other)?;
+            }
+            let snapshot = Snapshot::open(directory, true, owner)?;
+            snapshot
+                .save(&backend.lock(), None)
+                .map_err(std::io::Error::other)?;
+            snapshot
+        } else {
+            let snapshot = Snapshot::open(directory, false, owner)?;
+            backend.state = Mutex::new(snapshot.load()?);
+            snapshot
+        });
+        Ok(backend)
+    }
+
     /// Adds or replaces a record. Its notes are taken as given and are not
     /// journaled: this is the operator loading data, not a write on the path.
     ///
@@ -112,6 +253,9 @@ impl MemoryBackend {
     /// [`RecordError`] when the record is over the bounds a stored record
     /// keeps, so that no seed can make a record the path cannot read.
     pub fn seed(&self, record: Record) -> Result<(), RecordError> {
+        if self.snapshot.is_some() {
+            return Err(RecordError::AlreadyInitialized);
+        }
         record.check_bounds()?;
         let mut state = self.lock();
         let max_note = record.notes.iter().map(|n| n.id.0).max().unwrap_or(0);
@@ -129,6 +273,19 @@ impl MemoryBackend {
         self.lock().journal.clone()
     }
 
+    /// Resolve an operation from the journal that changed with the record.
+    /// An absent entry does not rule out a write still in flight.
+    #[must_use]
+    pub fn commit(&self, operation: &OperationId) -> Option<JournalEntry> {
+        let state = self.lock();
+        self.check_store().ok()?;
+        state
+            .journal
+            .iter()
+            .find(|entry| entry.evidence.operation == *operation)
+            .cloned()
+    }
+
     /// The operator's undo: removes a note the path wrote and marks it
     /// retracted in the journal. The key stays spent, so a retry of the
     /// retracted write does not write it again.
@@ -140,19 +297,46 @@ impl MemoryBackend {
     /// or the note was already retracted.
     pub fn retract(&self, record: &RecordId, note: NoteId) -> Result<Note, BackendError> {
         let mut state = self.lock();
-        let entry = state
-            .journal
-            .iter_mut()
-            .find(|e| e.record == *record && e.note.id == note && !e.retracted)
-            .ok_or(BackendError::NotFound)?;
-        entry.retracted = true;
-        let removed = entry.note.clone();
-        let stored = state
-            .records
-            .get_mut(record)
-            .ok_or(BackendError::NotFound)?;
-        stored.notes.retain(|n| n.id != note);
-        Ok(removed)
+        self.check_store()?;
+        self.change(&mut state, None, |state| {
+            let entry = state
+                .journal
+                .iter_mut()
+                .find(|e| e.record == *record && e.note.id == note && !e.retracted)
+                .ok_or(BackendError::NotFound)?;
+            let stored = state
+                .records
+                .get_mut(record)
+                .ok_or(BackendError::NotFound)?;
+            entry.retracted = true;
+            stored.notes.retain(|n| n.id != note);
+            Ok(entry.note.clone())
+        })
+    }
+
+    // Hold the same resource lock from validation through publication.
+    // Never let a failed write advance the in-memory copy on its own.
+    fn change<T>(
+        &self,
+        state: &mut State,
+        expiry: Option<UnixMillis>,
+        apply: impl FnOnce(&mut State) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let Some(snapshot) = &self.snapshot else {
+            return apply(state);
+        };
+        let mut candidate = state.clone();
+        let result = apply(&mut candidate)?;
+        snapshot.save(&candidate, expiry.map(|at| (self.clock.as_ref(), at)))?;
+        *state = candidate;
+        Ok(result)
+    }
+
+    fn check_store(&self) -> Result<(), BackendError> {
+        if self.snapshot.as_ref().is_some_and(Snapshot::uncertain) {
+            return Err(BackendError::OutcomeUnknown);
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -165,44 +349,34 @@ impl MemoryBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn read_now(&self, id: &RecordId) -> Result<Record, BackendError> {
-        self.lock()
-            .records
-            .get(id)
-            .cloned()
-            .ok_or(BackendError::NotFound)
+    pub(crate) fn read_now(&self, id: &RecordId) -> Result<Record, BackendError> {
+        let state = self.lock();
+        self.check_store().map_err(|_| BackendError::Unavailable)?;
+        state.records.get(id).cloned().ok_or(BackendError::NotFound)
     }
 
-    fn annotate_now(
+    pub(crate) fn annotate_now(
         &self,
         id: &RecordId,
         text: NoteText,
         key: IdempotencyKey,
+        context: &WriteContext,
     ) -> Result<Annotation, BackendError> {
         let mut state = self.lock();
-        // The key is checked against the journal, not only against the notes
-        // still on the record: a retracted note's key stays spent.
-        if let Some(earlier) = state
-            .journal
-            .iter()
-            .find(|e| e.record == *id && e.note.key == key)
-        {
-            if earlier.note.text != text {
-                return Err(BackendError::Conflict);
-            }
-            return Ok(Annotation {
-                record: id.clone(),
-                note: earlier.note.id,
-                replayed: true,
-            });
+        self.check_store()?;
+        // Resolve exact retries before comparing versions. A successful
+        // commit already changed the preview. Retractions keep all three
+        // identifiers spent.
+        let evidence = context.evidence();
+        if let Some(earlier) = state.journal.iter().find(|entry| {
+            entry.evidence.operation == evidence.operation
+                || entry.evidence.approval_h == evidence.approval_h
+                || (entry.record == *id && entry.note.key == key)
+        }) {
+            return earlier.replay(id, &text, &key, evidence);
         }
-        let held = state
-            .records
-            .get(id)
-            .ok_or(BackendError::NotFound)?
-            .notes
-            .len();
-        if held >= MAX_NOTES_PER_RECORD {
+        let record = state.records.get(id).ok_or(BackendError::NotFound)?;
+        if record.notes.len() >= MAX_NOTES_PER_RECORD {
             return Err(BackendError::Full);
         }
         let note_id = NoteId(state.next_note);
@@ -213,29 +387,42 @@ impl MemoryBackend {
         };
         // Check the complete candidate before changing the record or journal.
         // The stored body can expand sixfold when the socket serialises it.
-        let mut updated = state
-            .records
-            .get(id)
-            .cloned()
-            .ok_or(BackendError::NotFound)?;
+        let mut updated = record.clone();
         updated.notes.push(note.clone());
         updated.check_bounds().map_err(|_| BackendError::Full)?;
-        state.next_note = state.next_note.checked_add(1).ok_or(BackendError::Full)?;
-        state.journal.push(JournalEntry {
-            record: id.clone(),
-            note: note.clone(),
-            retracted: false,
-        });
-        state.records.insert(id.clone(), updated);
-        Ok(Annotation {
-            record: id.clone(),
-            note: note_id,
-            replayed: false,
+        let next_note = state.next_note.checked_add(1).ok_or(BackendError::Full)?;
+        if record.preview_digest().ok() != Some(evidence.expected_preview) {
+            return Err(BackendError::StalePreview);
+        }
+        if self.clock.now() >= evidence.expires_at {
+            return Err(BackendError::Expired);
+        }
+        // All fallible validation precedes the only state change, under
+        // the same lock as the version and independent replay checks.
+        self.change(&mut state, Some(evidence.expires_at), |state| {
+            state.next_note = next_note;
+            state.journal.push(JournalEntry {
+                evidence: evidence.clone(),
+                record: id.clone(),
+                note,
+                retracted: false,
+            });
+            state.records.insert(id.clone(), updated);
+            Ok(Annotation {
+                record: id.clone(),
+                note: note_id,
+                replayed: false,
+            })
         })
     }
 }
 
 impl BackendPort for MemoryBackend {
+    fn resolve(&self, operation: &OperationId) -> BackendFuture<'_, JournalEntry> {
+        let result = self.commit(operation).ok_or(BackendError::OutcomeUnknown);
+        Box::pin(async move { result })
+    }
+
     fn read(&self, id: &RecordId) -> BackendFuture<'_, Record> {
         let result = self.read_now(id);
         Box::pin(async move { result })
@@ -246,8 +433,9 @@ impl BackendPort for MemoryBackend {
         id: &RecordId,
         text: NoteText,
         key: IdempotencyKey,
+        context: &WriteContext,
     ) -> BackendFuture<'_, Annotation> {
-        let result = self.annotate_now(id, text, key);
+        let result = self.annotate_now(id, text, key, context);
         Box::pin(async move { result })
     }
 }
@@ -255,6 +443,7 @@ impl BackendPort for MemoryBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     fn id(text: &str) -> RecordId {
         RecordId::parse(text).unwrap_or_else(|e| panic!("{e}"))
@@ -280,20 +469,232 @@ mod tests {
         backend
     }
 
+    fn proof(operation: u8, approval: u8, expected_preview: Sha256Digest) -> WriteContext {
+        WriteContext::new(
+            OperationId::from_random([operation; 16]),
+            Sha256Digest::from_bytes([approval; 32]),
+            expected_preview,
+            Sha256Digest::from_bytes([7; 32]),
+            UnixMillis(i64::MAX),
+        )
+    }
+
+    fn preview(backend: &MemoryBackend, record: &RecordId) -> Sha256Digest {
+        backend
+            .read_now(record)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .preview_digest()
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_restart_recovers_effect_and_spends_together_and_cannot_reseed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let owner = dir.path().metadata().unwrap().uid();
+        let open = |seed| MemoryBackend::open_durable(&path, owner, seed, Arc::new(SystemClock));
+        assert!(open(None).is_err());
+        let record = backend().read_now(&id("inv-1")).unwrap();
+        let backend = open(Some(vec![record.clone()])).unwrap();
+        assert!(open(None).is_err(), "another writer owns the store");
+        assert_eq!(
+            backend.seed(record.clone()),
+            Err(RecordError::AlreadyInitialized)
+        );
+        let context = proof(1, 2, record.preview_digest().unwrap());
+        let first = backend
+            .annotate_now(&record.id, text("paid"), key("key"), &context)
+            .unwrap();
+        drop(backend);
+        assert!(open(Some(vec![record.clone()])).is_err());
+        // A transient file from an interrupted transaction cannot replace
+        // the committed version when recovering.
+        std::fs::write(path.join("records.pending"), b"incomplete").unwrap();
+        let backend = open(None).unwrap();
+        assert_eq!(backend.read_now(&record.id).unwrap().notes.len(), 1);
+        let changed = preview(&backend, &record.id);
+        assert_eq!(
+            backend.annotate_now(&record.id, text("other"), key("k2"), &proof(3, 2, changed)),
+            Err(BackendError::Conflict)
+        );
+        let retry = backend
+            .annotate_now(&record.id, text("paid"), key("key"), &context)
+            .unwrap();
+        assert!(retry.replayed);
+        assert_eq!(retry.note, first.note);
+        backend.retract(&record.id, first.note).unwrap();
+        drop(backend);
+        let backend = open(None).unwrap();
+        assert!(backend.commit(&context.0.operation).unwrap().retracted);
+        assert_eq!(backend.read_now(&record.id), Ok(record));
+        drop(backend);
+        std::fs::write(path.join("records.v1"), b"corrupt").unwrap();
+        assert!(open(None).is_err(), "do not start from a partial snapshot");
+    }
+
+    #[test]
+    fn expiry_during_sync_aborts_before_publication() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Debug, Default)]
+        struct Tick(AtomicBool);
+        impl Clock for Tick {
+            fn now(&self) -> UnixMillis {
+                UnixMillis(if self.0.swap(true, Ordering::SeqCst) {
+                    11
+                } else {
+                    10
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let owner = dir.path().metadata().unwrap().uid();
+        let record = backend().read_now(&id("inv-1")).unwrap();
+        let mut context = proof(1, 2, record.preview_digest().unwrap());
+        context.0.expires_at = UnixMillis(11);
+        let backend = MemoryBackend::open_durable(
+            &path,
+            owner,
+            Some(vec![record.clone()]),
+            Arc::new(Tick::default()),
+        )
+        .unwrap();
+        let write = |store: &MemoryBackend| {
+            store.annotate_now(&record.id, text("paid"), key("key"), &context)
+        };
+        assert_eq!(write(&backend), Err(BackendError::Expired));
+        assert!(backend.journal().is_empty());
+        drop(backend);
+        let clock = Arc::new(tatarus_core::ManualClock::new(UnixMillis(10)));
+        let backend = MemoryBackend::open_durable(&path, owner, None, clock).unwrap();
+        assert_eq!(backend.read_now(&record.id), Ok(record.clone()));
+        assert!(backend.journal().is_empty());
+        assert!(!write(&backend).unwrap().replayed);
+    }
+
+    #[test]
+    fn a_stale_or_expired_write_consumes_neither_identifier() {
+        let clock = Arc::new(tatarus_core::ManualClock::new(UnixMillis(10)));
+        let backend = MemoryBackend::with_clock(clock.clone());
+        let record = Record {
+            id: id("inv-1"),
+            body: "before".to_owned(),
+            notes: Vec::new(),
+        };
+        backend
+            .seed(record.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut context = proof(1, 2, preview(&backend, &record.id));
+        context.0.expires_at = UnixMillis(11);
+        let write = || backend.annotate_now(&record.id, text("paid"), key("a"), &context);
+        backend
+            .seed(Record {
+                body: "edited after approval".into(),
+                ..record.clone()
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(write(), Err(BackendError::StalePreview));
+        assert_eq!(backend.commit(&context.0.operation), None);
+        backend
+            .seed(record.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        clock.set(UnixMillis(11));
+        assert_eq!(write(), Err(BackendError::Expired));
+        assert_eq!(backend.read_now(&record.id), Ok(record.clone()));
+        assert!(backend.journal().is_empty());
+        clock.set(UnixMillis(10));
+        assert!(write().is_ok());
+        assert_eq!(backend.journal().len(), 1);
+    }
+
+    #[test]
+    fn independent_operation_and_approval_uniqueness_and_exact_replay() {
+        let backend = backend();
+        let record = id("inv-1");
+        let context = proof(1, 2, preview(&backend, &record));
+        let write = |key_text: &str, proof: &WriteContext| {
+            backend.annotate_now(&record, text("paid"), key(key_text), proof)
+        };
+        let original = write("a", &context).unwrap_or_else(|e| panic!("{e}"));
+        let current = preview(&backend, &record);
+        assert_ne!(context.0.expected_preview, current);
+        // Each attempt has a fresh application key and a current version.
+        assert_eq!(
+            write("b", &proof(3, 2, current)),
+            Err(BackendError::Conflict)
+        );
+        assert_eq!(
+            write("c", &proof(1, 4, current)),
+            Err(BackendError::Conflict)
+        );
+        let mut changed = context.clone();
+        changed.0.request_digest = Sha256Digest::from_bytes([9; 32]);
+        assert_eq!(write("a", &changed), Err(BackendError::Conflict));
+        assert_eq!(
+            write("a", &context),
+            Ok(Annotation {
+                replayed: true,
+                ..original
+            })
+        );
+        assert_eq!(backend.journal().len(), 1);
+        let entry = backend
+            .commit(&context.0.operation)
+            .unwrap_or_else(|| panic!("commit missing"));
+        assert_eq!(entry.evidence, context.0);
+        assert_eq!(entry.note.id, original.note);
+    }
+
+    #[test]
+    fn concurrent_operations_cannot_both_spend_an_approval() {
+        let backend = backend();
+        let record = id("inv-1");
+        let digest = preview(&backend, &record);
+        let gate = std::sync::Barrier::new(2);
+        let race = |n| {
+            gate.wait();
+            backend.annotate_now(
+                &record,
+                text("paid"),
+                key(&format!("k-{n}")),
+                &proof(n, 42, digest),
+            )
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| race(2));
+            let a = race(1);
+            let b = other.join().unwrap_or_else(|_| panic!("racer failed"));
+            assert!(matches!(
+                (a, b),
+                (Ok(_), Err(BackendError::Conflict)) | (Err(BackendError::Conflict), Ok(_))
+            ));
+        });
+        assert_eq!(backend.journal().len(), 1);
+        assert_eq!(
+            backend
+                .read_now(&record)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .notes
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn a_write_is_made_once_per_key_and_a_different_text_under_the_key_is_refused() {
         let backend = backend();
+        let context = proof(1, 2, preview(&backend, &id("inv-1")));
         let first = backend
-            .annotate_now(&id("inv-1"), text("paid"), key("k1"))
+            .annotate_now(&id("inv-1"), text("paid"), key("k1"), &context)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(!first.replayed);
         let again = backend
-            .annotate_now(&id("inv-1"), text("paid"), key("k1"))
+            .annotate_now(&id("inv-1"), text("paid"), key("k1"), &context)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(again.replayed);
         assert_eq!(again.note, first.note);
         assert_eq!(
-            backend.annotate_now(&id("inv-1"), text("unpaid"), key("k1")),
+            backend.annotate_now(&id("inv-1"), text("unpaid"), key("k1"), &context),
             Err(BackendError::Conflict)
         );
         let record = backend
@@ -306,8 +707,9 @@ mod tests {
     #[test]
     fn the_operator_can_retract_a_note_and_the_key_stays_spent() {
         let backend = backend();
+        let context = proof(1, 2, preview(&backend, &id("inv-1")));
         let written = backend
-            .annotate_now(&id("inv-1"), text("paid"), key("k1"))
+            .annotate_now(&id("inv-1"), text("paid"), key("k1"), &context)
             .unwrap_or_else(|e| panic!("{e}"));
         let removed = backend
             .retract(&id("inv-1"), written.note)
@@ -326,7 +728,7 @@ mod tests {
         );
         // The retried write is the retracted one: nothing is written again.
         let retry = backend
-            .annotate_now(&id("inv-1"), text("paid"), key("k1"))
+            .annotate_now(&id("inv-1"), text("paid"), key("k1"), &context)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(retry.replayed);
         assert!(
@@ -344,7 +746,12 @@ mod tests {
         let backend = backend();
         assert_eq!(backend.read_now(&id("nope")), Err(BackendError::NotFound));
         assert_eq!(
-            backend.annotate_now(&id("nope"), text("x"), key("k")),
+            backend.annotate_now(
+                &id("nope"),
+                text("x"),
+                key("k"),
+                &proof(1, 2, Sha256Digest::from_bytes([0; 32]))
+            ),
             Err(BackendError::NotFound)
         );
         assert!(backend.journal().is_empty());
@@ -363,7 +770,12 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let escaped = text(&"\t".repeat(crate::record::MAX_NOTE_BYTES));
         backend
-            .annotate_now(&record_id, escaped.clone(), key("first"))
+            .annotate_now(
+                &record_id,
+                escaped.clone(),
+                key("first"),
+                &proof(1, 2, preview(&backend, &record_id)),
+            )
             .unwrap_or_else(|e| panic!("{e}"));
         let before = backend
             .read_now(&record_id)
@@ -372,7 +784,12 @@ mod tests {
         let next_note = backend.lock().next_note;
 
         assert_eq!(
-            backend.annotate_now(&record_id, escaped, key("overflow")),
+            backend.annotate_now(
+                &record_id,
+                escaped,
+                key("overflow"),
+                &proof(3, 4, preview(&backend, &record_id))
+            ),
             Err(BackendError::Full)
         );
         assert_eq!(backend.read_now(&record_id), Ok(before.clone()));
@@ -412,7 +829,12 @@ mod tests {
         let last = record(u64::MAX - 1);
         backend.seed(last.clone()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            backend.annotate_now(&last.id, text("another"), key("another")),
+            backend.annotate_now(
+                &last.id,
+                text("another"),
+                key("another"),
+                &proof(1, 2, Sha256Digest::from_bytes([0; 32]))
+            ),
             Err(BackendError::Full)
         );
         assert_eq!(backend.read_now(&last.id), Ok(last));

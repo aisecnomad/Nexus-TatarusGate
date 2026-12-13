@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use tatarus_core::{Clock, Reason};
-use tatarus_wal::statement::MintRecord;
+use tatarus_wal::statement::{ApprovalUse, MintKind, MintRecord};
 use tatarus_wal::{NodeSigner, Statement, WalClient};
 
 /// A boxed future, so that a log can be a trait object.
@@ -53,6 +53,41 @@ impl MintLogUnavailable {
 
 /// Where mint records are kept.
 pub trait MintLog: Send + Sync {
+    /// Before releasing an approved credential, establish both WAL records
+    /// for the same operation. A partial append withholds the token.
+    fn record_mint<'a>(
+        &'a self,
+        record: &'a MintRecord,
+        approval: Option<&'a ApprovalUse>,
+    ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
+        Box::pin(async move {
+            match (record.approval_h, approval) {
+                (None, None) => {}
+                (Some(h), Some(used))
+                    if used.h == h
+                        && record.operation_id.as_ref() == Some(&used.operation_id)
+                        && record.txn == used.txn
+                        && record.time == used.time
+                        && record.kind == MintKind::Exchange
+                        && record.request_digest.is_some() =>
+                {
+                    self.record_approval(used).await?;
+                }
+                _ => return Err(MintLogUnavailable::outage()),
+            }
+            self.record(record).await
+        })
+    }
+
+    /// A log with no support for approval evidence must withhold an
+    /// approved token. Ordinary mints have no such requirement.
+    fn record_approval<'a>(
+        &'a self,
+        _approval: &'a ApprovalUse,
+    ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
+        Box::pin(async { Err(MintLogUnavailable::outage()) })
+    }
+
     /// Makes `record` durable, or says it could not.
     fn record<'a>(
         &'a self,
@@ -88,6 +123,24 @@ impl WalMintLog {
             clock,
         }
     }
+
+    async fn append(&self, statement: Statement) -> Result<(), MintLogUnavailable> {
+        let signed = self
+            .signer
+            .sign(&statement, self.clock.as_ref())
+            .map_err(|error| {
+                tracing::error!(%error, "could not sign a mint record");
+                MintLogUnavailable::because(error.reason())
+            })?;
+        self.client
+            .append(&signed)
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                tracing::error!(%error, "the Receipt WAL did not acknowledge a mint record");
+                MintLogUnavailable::because(error.reason())
+            })
+    }
 }
 
 impl MintLog for WalMintLog {
@@ -95,22 +148,13 @@ impl MintLog for WalMintLog {
         &'a self,
         record: &'a MintRecord,
     ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
-        Box::pin(async move {
-            let signed = self
-                .signer
-                .sign(&Statement::Mint(record.clone()), self.clock.as_ref())
-                .map_err(|error| {
-                    tracing::error!(%error, "could not sign a mint record");
-                    MintLogUnavailable::because(error.reason())
-                })?;
-            self.client
-                .append(&signed)
-                .await
-                .map(|_| ())
-                .map_err(|error| {
-                    tracing::error!(%error, "the Receipt WAL did not acknowledge a mint record");
-                    MintLogUnavailable::because(error.reason())
-                })
-        })
+        Box::pin(self.append(Statement::Mint(record.clone())))
+    }
+
+    fn record_approval<'a>(
+        &'a self,
+        approval: &'a ApprovalUse,
+    ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
+        Box::pin(self.append(Statement::ApprovalUse(approval.clone())))
     }
 }

@@ -3,7 +3,7 @@
 //! `serve` runs the connector: a mutual-TLS listener for the gateway, the
 //! OAuth resource server for the gateway's credentials, and a client of the
 //! record store over its Unix socket. `backend` runs the record store itself
-//! for the Release 1a path: an in-memory store that answers only a process of
+//! for the Release 1a path: a durable store that answers only a process of
 //! the expected user that presents the backend credential. The two run as
 //! different users so that the credential file is readable by the connector
 //! alone, and nothing in the agent's or the proxy's network can reach the
@@ -37,7 +37,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tatarus_connector::uds::{BackendCredential, UdsBackend, serve_backend};
-use tatarus_connector::{Authorizer, Connector, MemoryBackend, Record, TokenTrust};
+use tatarus_connector::{
+    Authorizer, Connector, DecisionVersions, MemoryBackend, Record, TokenTrust,
+};
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_net::{
@@ -113,6 +115,9 @@ struct ServeArgs {
     /// The signed entry catalog, which names the forwarding gateways.
     #[arg(long)]
     entry_catalog: PathBuf,
+    /// Operator-pinned decision versions as JSON, reloaded with the catalog.
+    #[arg(long)]
+    decision_versions: PathBuf,
     /// The Token Service's published working certificates: a JSON array of
     /// DSSE envelopes.
     #[arg(long)]
@@ -153,7 +158,11 @@ struct BackendArgs {
     /// socket is `0600`.
     #[arg(long)]
     socket_group: Option<u32>,
-    /// Records to hold at start: a JSON array of `{"id", "body", "notes"}`.
+    /// Private state directory for the records and their commit journal.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Initialize a new state directory from a JSON array of records.
+    /// Omit on every subsequent start. Never overwrites an existing store.
     #[arg(long)]
     seed: Option<PathBuf>,
 }
@@ -171,6 +180,7 @@ struct TrustFiles {
     trust_roots: PathBuf,
     trust_roots_sha256: Sha256Digest,
     entry_catalog: PathBuf,
+    decision_versions: PathBuf,
     working_certificates: PathBuf,
 }
 
@@ -180,11 +190,7 @@ impl TrustFiles {
     /// least one gateway that could present a credential. The same checks
     /// run at start and at every reload, so a catalog that would leave the
     /// connector unreachable is refused and the loaded one stays.
-    fn load(
-        &self,
-        resource: &ResourceUri,
-        now: tatarus_core::UnixMillis,
-    ) -> Result<(TokenTrust, SignedEntryCatalog)> {
+    fn load(&self, resource: &ResourceUri, now: tatarus_core::UnixMillis) -> Result<TokenTrust> {
         let roots_bytes = read_bounded(&self.trust_roots)?;
         let roots =
             TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
@@ -192,6 +198,12 @@ impl TrustFiles {
         let catalog =
             SignedEntryCatalog::load_from_bytes(&catalog_bytes, &roots, MIN_ENTRY_REVIEWERS, now)
                 .context("entry catalog")?;
+        let versions: DecisionVersions = tatarus_canon::parse_as(
+            &read_bounded(&self.decision_versions)?,
+            &tatarus_canon::Limits::DEFAULT,
+        )
+        .context("decision versions")?;
+        ensure!(versions.is_valid(), "missing or invalid decision versions");
         let certificates_bytes = read_bounded(&self.working_certificates)?;
         let working_certificates: Vec<Envelope> =
             serde_json::from_slice(&certificates_bytes).context("working certificates")?;
@@ -207,9 +219,11 @@ impl TrustFiles {
             !catalog.forwarding_gateways().is_empty(),
             "the entry catalog names no forwarding gateway: no credential could reach this connector"
         );
-        Ok((
-            TokenTrust::new(roots, working_certificates, &catalog),
-            catalog,
+        Ok(TokenTrust::new(
+            roots,
+            working_certificates,
+            &catalog,
+            versions,
         ))
     }
 }
@@ -225,9 +239,10 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         trust_roots_sha256: Sha256Digest::from_hex(&args.trust_roots_sha256)
             .context("--trust-roots-sha256")?,
         entry_catalog: args.entry_catalog,
+        decision_versions: args.decision_versions,
         working_certificates: args.working_certificates,
     };
-    let (trust, _catalog) = files.load(&resource, clock.now())?;
+    let trust = files.load(&resource, clock.now())?;
 
     let identity = IdentitySource::from_files(
         IdentityPaths {
@@ -311,11 +326,11 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
             };
             while hangup.recv().await.is_some() {
                 match files.load(&resource, clock.now()) {
-                    Ok((trust, catalog)) => {
+                    Ok(trust) => {
+                        let gateways = trust.forwarding_gateways.len();
                         connector.authorizer().replace_trust(trust);
                         eprintln!(
-                            "tatarus-connector: trust reloaded, {} forwarding gateway(s)",
-                            catalog.forwarding_gateways().len()
+                            "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
                         );
                     }
                     Err(error) => eprintln!(
@@ -345,16 +360,6 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
 
 async fn run_backend(args: BackendArgs) -> Result<()> {
     let credential = Arc::new(read_credential(&args.credential)?);
-    let store = Arc::new(MemoryBackend::new());
-    if let Some(seed) = &args.seed {
-        let records: Vec<Record> =
-            serde_json::from_slice(&read_bounded(seed)?).context("seed records")?;
-        for record in records {
-            store
-                .seed(record)
-                .map_err(|error| anyhow::anyhow!("seed record: {error}"))?;
-        }
-    }
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let connector_uid = args.connector_uid.unwrap_or(own_uid);
     let policy = PeerCredPolicy {
@@ -372,6 +377,17 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
         Some(_) => SocketMode::OwnerAndGroup,
         None => SocketMode::OwnerOnly,
     };
+    let seed = args
+        .seed
+        .as_ref()
+        .map(|file| {
+            serde_json::from_slice::<Vec<Record>>(&read_bounded(file)?).context("seed records")
+        })
+        .transpose()?;
+    let store = Arc::new(
+        MemoryBackend::open_durable(&args.state_dir, own_uid, seed, Arc::new(SystemClock))
+            .with_context(|| format!("open record store {}", args.state_dir.display()))?,
+    );
     let listener = UdsListener::bind(&args.socket, mode)
         .with_context(|| format!("bind {}", args.socket.display()))?;
     if let Some(group) = args.socket_group {

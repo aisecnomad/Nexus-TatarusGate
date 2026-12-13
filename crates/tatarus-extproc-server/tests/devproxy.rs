@@ -25,8 +25,8 @@ use common::deployment::{
     domain, pod, tools_call,
 };
 use common::envoy::{
-    Client, GENEROUS, Harness, check_request, envoy, request_body, request_headers, response_body,
-    response_headers, tag_of,
+    GENEROUS, Harness, check_request, connect, envoy, identity_of, request_body, request_headers,
+    response_body, response_headers, server_id, tag_of,
 };
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
@@ -142,7 +142,8 @@ impl Workspace {
 }
 
 struct Gateway {
-    client: Mutex<Client>,
+    processor: SocketAddr,
+    identity: Arc<IdentitySource>,
     certificate: String,
     thumbprint: Sha256Digest,
     connections: AtomicUsize,
@@ -185,7 +186,11 @@ impl Gateway {
                     .unwrap(),
             ),
         ];
-        let mut client = self.client.lock().await;
+        // Start the HTTP/2 connection when the relay actually has a request.
+        // Docker startup can outlast an idle processor connection.
+        let mut client = connect(self.processor, self.identity.clone(), &server_id())
+            .await
+            .unwrap();
         let check = client
             .check(&check_request(
                 Some(self.certificate.clone()),
@@ -449,7 +454,8 @@ async fn exercise_with_session(transport: Transport, session: &str) {
     )
     .await;
     let gateway = Arc::new(Gateway {
-        client: Mutex::new(harness.envoy().await),
+        processor: harness.addr,
+        identity: identity_of(&harness.ca, &envoy(), None, &harness.clock),
         certificate: tatarus_extproc_server::peer::percent_encode(&workspace.certificate),
         thumbprint: workspace.thumbprint,
         connections: AtomicUsize::new(0),

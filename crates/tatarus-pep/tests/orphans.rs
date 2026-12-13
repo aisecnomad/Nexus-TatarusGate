@@ -80,7 +80,7 @@ fn reply(
     })
 }
 
-fn forward(call: &Call<'_>, sink: &OrphanSink) -> (CallTag, Forward<&'static str>) {
+fn forward(call: &Call<'_>, sink: &OrphanSink) -> (CallTag, Forward) {
     let step = admitted(call, sink);
     let tag = step.tag();
     let reply = reply(&step, allow(harmless_tool()));

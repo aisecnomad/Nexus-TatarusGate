@@ -65,21 +65,16 @@
 //! # What this crate does not do yet
 //!
 //! The processing server, Engine and first-party connector exercise a read
-//! and a reversible annotation over loopback. Deployment verification remains open.
+//! and an approved additive write over loopback. Deployment verification remains open.
 //!
 //! Nine limits are worth knowing:
 //!
-//! - The token exchange serves low-impact reads on plain backends. The only
-//!   optional write is an exact signed annotation with current Registry
-//!   evidence of reversal. A call to an agent is a
-//!   delegation and needs the agent's own proof. A high-impact call is
-//!   exchanged under its operation and, under a cumulative limit, with the
-//!   canonical request, and the service requires the agent's request-bound
-//!   proof for it: [`tatarus_envoy::TokenExchangeRequest`] carries the digest
-//!   of the request and not its bytes, and no header of the call reaches the
-//!   port. Both are refused here ([`ExchangeFailure::NotExchangeable`],
-//!   [`ExchangeFailure::HighImpactNotServed`]) and are not silently
-//!   downgraded.
+//! - The exchange serves low-impact reads and the exact signed annotation
+//!   with current reversal evidence and a separately approved preview.
+//!   Both require the acknowledged intent, operation and final request digest.
+//!   A write also needs the registered precondition, idempotency support, the
+//!   final bytes and an agent proof from trusted staging. A call to an agent
+//!   or a high-impact class is refused.
 //! - A token the service minted that the request path did not wait for is
 //!   dropped and wiped, and its mint record stands. The call was refused, so
 //!   a mint with no call behind it is what the log shows.
@@ -100,10 +95,9 @@
 //!   port's wait.
 //! - What the backend did ([`BackendResult`]) is the adapter's reading of
 //!   the response. Nothing here checks it.
-//! - Only the intent and the outcome are written. The mint record, the
-//!   record of an approval's use and the receipt belong to services this
-//!   crate does not reach yet, so reconciliation reports them as missing
-//!   for a committed high-impact call.
+//! - This crate records the intent, associated grant and outcome. The Token
+//!   Service records approval use and mint. A receipt still needs an audit
+//!   writer, and only the resource can resolve its own commit.
 
 mod blocking;
 mod exchange;
@@ -138,28 +132,25 @@ pub use tatarus_dispatch_record::{BackendOutcome, BackendResult, IntentByDigest,
 ///
 /// ```compile_fail,E0451
 /// fn forge(
-///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
+///     forward: tatarus_envoy::EnvoyForward,
 ///     intent: tatarus_extproc::IntentByDigest,
-/// ) -> tatarus_extproc::RecordedForward<Vec<u8>> {
+/// ) -> tatarus_extproc::RecordedForward {
 ///     tatarus_extproc::RecordedForward { forward, intent }
 /// }
 /// ```
 #[derive(Debug)]
 #[must_use = "the call must be dispatched and the sent call ended"]
-pub struct RecordedForward<P> {
-    forward: EnvoyForward<P>,
+pub struct RecordedForward {
+    forward: EnvoyForward,
     intent: IntentByDigest,
 }
 
-impl<P> RecordedForward<P> {
+impl RecordedForward {
     /// Hands over the `ext_proc` reply that releases the call upstream
     /// ([`EnvoyForward::dispatch`]), and the sent call to end once Envoy has
     /// the reply: by [`SentCall::not_sent`], [`SentCall::no_answer`] or
     /// [`SentCall::answered`].
-    pub fn dispatch(self) -> (EnvoyUpstreamRequest<P>, SentCall)
-    where
-        P: AsRef<[u8]>,
-    {
+    pub fn dispatch(self) -> (EnvoyUpstreamRequest, SentCall) {
         let Self { forward, intent } = self;
         let (reply, dispatched) = forward.dispatch();
         (reply, SentCall { dispatched, intent })
@@ -177,7 +168,7 @@ impl<P> RecordedForward<P> {
 
     /// The forward, to read its operation and target.
     #[must_use]
-    pub const fn forward(&self) -> &EnvoyForward<P> {
+    pub const fn forward(&self) -> &EnvoyForward {
         &self.forward
     }
 
@@ -191,26 +182,26 @@ impl<P> RecordedForward<P> {
 /// A call that is not forwarded.
 #[derive(Debug)]
 #[must_use = "the response must be returned to Envoy and the debt of the refusal settled"]
-pub struct Stopped<P> {
-    outcome: ExtProcRequestOutcome<P>,
+pub struct Stopped {
+    outcome: ExtProcRequestOutcome,
     intent_failure: Option<IntentFailure>,
     closed: Option<OutcomeRecord>,
 }
 
-impl<P> Stopped<P> {
+impl Stopped {
     /// What the request path decided. It is never
     /// [`ExtProcRequestOutcome::Forward`].
     ///
     /// This drops the intent failure and the close. Where either holds a
     /// signed record to retry, take it first: [`Stopped::take_closed`], and
     /// `take_close` on the refusal inside [`Stopped::intent_failure`].
-    pub fn into_outcome(self) -> ExtProcRequestOutcome<P> {
+    pub fn into_outcome(self) -> ExtProcRequestOutcome {
         self.outcome
     }
 
     /// What the request path decided.
     #[must_use]
-    pub const fn outcome(&self) -> &ExtProcRequestOutcome<P> {
+    pub const fn outcome(&self) -> &ExtProcRequestOutcome {
         &self.outcome
     }
 
@@ -246,11 +237,11 @@ impl<P> Stopped<P> {
 
 /// What became of an `ext_proc` request.
 #[derive(Debug)]
-pub enum RequestOutcome<P> {
+pub enum RequestOutcome {
     /// Every gate passed and the intent is durable.
-    Forward(Box<RecordedForward<P>>),
+    Forward(Box<RecordedForward>),
     /// The call is not forwarded.
-    Stopped(Box<Stopped<P>>),
+    Stopped(Box<Stopped>),
 }
 
 /// Runs the Envoy `ext_proc` request path for one call with the dispatch
@@ -272,7 +263,7 @@ pub fn process_request<P, D, T>(
     ports: &mut D,
     mut intent: WalIntentPort,
     token_exchange: &mut T,
-) -> RequestOutcome<P>
+) -> RequestOutcome
 where
     P: AsRef<[u8]>,
     D: Ports<P> + RouteAudiencePort,

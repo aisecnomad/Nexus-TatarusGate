@@ -692,3 +692,83 @@ fn a_root_mint_that_names_an_operation_is_refused_and_opens_no_tree() {
     assert!(mint(&mut svc, None).is_ok());
     assert_eq!(svc.store_size().trees, 1);
 }
+
+#[test]
+fn only_the_held_wal_record_can_supply_the_signed_operation() {
+    let mut refund = Refund::new();
+    let statement = refund.statement.clone();
+    let attested = refund.wal.attest(statement.clone());
+    let digest = attested.digest();
+    assert!(!refund.svc.holds_intent(&op(1), digest));
+    refund.svc.register_durable_intent(&attested, T0).unwrap();
+    assert!(refund.svc.holds_intent(&op(1), digest));
+    assert!(
+        !refund
+            .svc
+            .holds_intent(&op(1), Sha256Digest::from_bytes([0; 32]))
+    );
+
+    let token = refund.exchange(T0).unwrap();
+    let envelope = token.claims.operation.unwrap();
+    assert_eq!(envelope.operation_id, statement.operation_id);
+    assert_eq!(envelope.request_digest, statement.request_digest);
+    assert_eq!(envelope.intent_digest, digest);
+    assert_eq!(envelope.backend, statement.backend);
+    assert_eq!(envelope.tool, statement.tool);
+    assert_eq!(envelope.tool_pin, statement.tool_pin);
+    assert_eq!(envelope.registry_version, statement.registry_version);
+    assert_eq!(
+        &envelope.policy_bundle_versions,
+        statement.policy_bundle_versions.as_map()
+    );
+    assert_eq!(envelope.expected_preview, None);
+}
+
+#[test]
+fn a_node_cannot_mark_a_call_low_impact_without_a_matching_signed_read() {
+    let mut refund = Refund::new();
+    refund.statement.high_impact = false;
+    refund.register(refund.statement.clone()).unwrap();
+    assert_eq!(
+        refund.exchange(T0).err(),
+        Some(mismatch(IntentField::HighImpact))
+    );
+    assert_eq!(refund.charged(), 1);
+}
+
+#[test]
+fn conflicting_read_declarations_never_enter_the_signed_catalog() {
+    use tatarus_token_service::CatalogError;
+    let world = Phase1World::new();
+    let mut doc = world.default_catalog_doc();
+    let backend = &mut doc.backends[0];
+    let tool = ToolName::parse("pay.lookup").unwrap();
+    let scope = backend.supported_scopes.first().unwrap().clone();
+    backend.read_only_tools.insert(tool.clone(), scope.clone());
+    world.try_load_catalog(&doc).unwrap();
+
+    for index in 0..5 {
+        let mut different = doc.clone();
+        let backend = &mut different.backends[0];
+        match index {
+            0 => {
+                backend.destructive_scopes.insert(scope.clone());
+            }
+            1 => {
+                backend.high_impact_tools.insert(tool.clone());
+            }
+            2 => backend.external_sink = true,
+            3 => backend.agentic = None,
+            _ => {
+                backend.read_only_tools.insert(
+                    tool.clone(),
+                    tatarus_core::ScopeName::parse("missing:read").unwrap(),
+                );
+            }
+        }
+        assert!(matches!(
+            world.try_load_catalog(&different),
+            Err(CatalogError::InvalidInternalRead(_))
+        ));
+    }
+}

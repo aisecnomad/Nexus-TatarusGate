@@ -148,7 +148,7 @@ The members that carry a security decision:
 | `receipt_wal.node_key`, `node_chain` | The chain must certify the key under the pinned roots, and its subject must be this process's own SPIFFE ID. Otherwise the process does not start. |
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
 | `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection of proofs and [signed federated roots](configure-federated-roots.md#retain-replay-decisions-across-restarts) ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
-| `intent_feed` | Optional. Names the Receipt WAL replica to read dispatch intents from and the workloads allowed to write which kinds of statement, as that replica holds them. Without it, no exchange that names an operation can be served. |
+| `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
 How fast a caller may ask for mints is set by `admission`, which may be left
@@ -196,6 +196,20 @@ files apply to it too. A failure prints one line that names the file or step
 and exits with a non-zero status. Run it in the deployment's change process
 before every restart, since the same checks run again when the process starts.
 
+## Pilot exchanges
+
+For a read, list the tool in the signed backend entry's `read_only_tools`. For an approved
+additive write, the gateway host installs a verified task grant with
+`Deployment::install_task_grant` and stages the matching ticket, final body and agent proof
+with `Deployment::stage_approved_write`. The Token Service host must have the Registry and
+approval verifier configured. In trusted-host mode, supply the approved ticket via
+`TokenEndpoint::hold_approval_ticket`. When configured with its own signing origin, the service instead
+conducts the approval ceremony itself and refuses imports. No inbound proxy header can
+supply these facts.
+Approval use and mint must each reach WAL quorum before the endpoint returns a credential.
+The [connector guide](../../crates/tatarus-connector/README.md) covers decision version pins,
+durable storage and recovery after an unknown result.
+
 ## Serve
 
 ```bash
@@ -238,7 +252,7 @@ read [TD14](../kernel/known-limits.md#tatarus-tokend) first.
 
 All requests are `POST` with a JSON body of at most 2 MiB, except the health
 and keys routes, which are `GET`. The types are in
-[`crates/tatarus-tokend/src/wire.rs`](../../crates/tatarus-tokend/src/wire.rs).
+[`crates/tatarus-token-api/src/wire.rs`](../../crates/tatarus-token-api/src/wire.rs).
 
 | Route | Who may call it | What it does |
 | --- | --- | --- |
@@ -287,12 +301,12 @@ reason says where to look.
 | `record_unavailable` | 503 | The Receipt WAL quorum, the node key, and the time the log was given. The token is withheld when its record is not acknowledged within the request's deadline. A root's tree and a renewal are withdrawn, so the caller may ask again at once. An exchange has charged its tree and stays charged, and its operation is marked as minted ([TD8](../kernel/known-limits.md#tatarus-tokend)). The `detail` on the log line says which. |
 | `rate_limited` | 429 | The caller has spent its allowance for asking for mints (`admission`). `retry_after_secs`, and the `Retry-After` header, say when it holds a request again, 60 at most. The `detail` on the log line says which allowance. One caller that keeps seeing it is asking faster than the deployment planned for it, or is not the workload it should be. |
 | `overloaded` | 429 | The request waited for the service past its deadline and was shed before anything was minted. The service is busy, typically replacing its working key ([TD14](../kernel/known-limits.md#tatarus-tokend)); the caller may ask again after `retry_after_secs`. The same answer is given when the table of callers is full and the caller is not in it, which the `detail` on the log line says ([TD2](../kernel/known-limits.md#tatarus-tokend)). |
-| `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). No mint in this process carries an approval today ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
+| `evaluation_key_custody` | 403 | A mint record that carries an approval cannot be signed under software key custody ([TD4](../kernel/known-limits.md#tatarus-tokend)). |
 | `proof_required` | 401 | Check for a missing, invalid or reused proof, its certificate chain and whether `replay` is `"none"`. |
 | `dependency_unavailable` | 503 | For federated roots or forwarded proofs check the [nonce writer](token-proof-replay.md) and synchronous replication. |
 | `unauthenticated` | 401 | A forwarded actor's chain does not verify for the identity and pod the gateway named: another certificate, an expired one, another trust domain, or a leaf sent without the intermediate that signed it ([TD17](../kernel/known-limits.md#tatarus-tokend)) |
 | `revoked` | 401 | A subject, tree, workload, pod, backend or tool is on the revocation list |
-| `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. An intent that names an approval is refused here too, because the service binds no approval at the mint and this process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)) |
+| `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. Approved writes require an independently held ticket. The standalone process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)). |
 | `unsupported_operation` | 403 | A federated root with no provider configured, or an operation-bound token that is renewed |
 
 ## Security considerations

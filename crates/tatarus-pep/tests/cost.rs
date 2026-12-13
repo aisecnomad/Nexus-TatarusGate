@@ -150,6 +150,7 @@ struct Scenario {
 
 fn model_route() -> Target {
     Target {
+        audience: Some(common::audience()),
         kind: TargetKind::Model,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::ReadOnly,

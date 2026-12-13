@@ -8,6 +8,14 @@
 #![allow(dead_code, unreachable_pub)]
 #![cfg(test)]
 
+// Exercise the same signed WAL and WebAuthn fixtures as the issuing crates.
+#[path = "../../../tatarus-token-service/tests/support/wal.rs"]
+mod wal;
+type Phase1World = World;
+mod operation;
+#[path = "../../../tatarus-approval/tests/common/mod.rs"]
+mod webauthn;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,10 +25,12 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderValue, Method, Request};
 use http_body_util::Full;
 use tatarus_canon::canonical_bytes_of;
-use tatarus_connector::{Authorizer, Connector, MemoryBackend, Record, RecordId, TokenTrust};
+use tatarus_connector::{
+    Authorizer, Connector, DecisionVersions, MemoryBackend, Record, RecordId, TokenTrust,
+};
 use tatarus_core::{
     BackendName, KeyCustody, ManualClock, Namespace, PersonId, PodUid, ResourceUri, ScopeName,
-    SpiffeId, Subject, TrustDomain, UnixMillis,
+    SpiffeId, Subject, ToolName, TrustDomain, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{
     AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
@@ -73,7 +83,8 @@ pub fn domain() -> TrustDomain {
 
 /// The deployment.
 /// Issued certificates by workload and pod instance.
-type Identities = BTreeMap<(SpiffeId, Option<PodUid>), (Arc<IdentitySource>, Vec<u8>)>;
+type Identities =
+    BTreeMap<(SpiffeId, Option<PodUid>), (Arc<IdentitySource>, tatarus_devpki::IssuedIdentity)>;
 
 pub struct World {
     pub ca: tatarus_devpki::DevCa,
@@ -92,6 +103,9 @@ pub struct World {
     /// One certificate per workload instance, so a credential bound to the
     /// instance's thumbprint matches the certificate it later presents.
     identities: Mutex<Identities>,
+    nonces: operation::Nonces,
+    user_key: SigningKey,
+    owner_key: SigningKey,
 }
 
 impl World {
@@ -162,6 +176,9 @@ impl World {
             issuer: ResourceUri::parse("https://tokens.tatarus.internal").unwrap(),
             clock: Arc::new(ManualClock::new(T0)),
             identities: Mutex::new(BTreeMap::new()),
+            nonces: operation::Nonces::default(),
+            user_key: SigningKey::generate(SignatureAlgorithm::Es256).unwrap(),
+            owner_key: SigningKey::generate(SignatureAlgorithm::Es256).unwrap(),
         }
     }
 
@@ -197,6 +214,10 @@ impl World {
                 ]),
             }],
             backends: vec![MinimalBackendEntry {
+                read_only_tools: BTreeMap::from([(
+                    ToolName::parse("get_record").unwrap(),
+                    scope("records:read"),
+                )]),
                 high_impact_tools: BTreeSet::new(),
                 external_sink: false,
                 cumulative_limits: BTreeMap::new(),
@@ -271,7 +292,7 @@ impl World {
         )
         .unwrap();
         let source = IdentitySource::fixed(workload, self.clock.clone());
-        identities.insert(key, (source.clone(), issued.certificate_der().to_vec()));
+        identities.insert(key, (source.clone(), issued));
         source
     }
 
@@ -295,8 +316,8 @@ impl World {
                 session: None,
                 edge_caller: self.edge.clone(),
                 client_id: "edge-web".to_owned(),
-                sub: Subject::Service(spiffe("finance", "scheduler")),
-                session_started_at: None,
+                sub: Subject::User(UserHandle::from_bytes([0x12; 8])),
+                session_started_at: Some(T0),
                 session_ends_at: Some(T0.plus(Duration::from_secs(7 * 24 * 3_600))),
                 entry_agent: BackendName::parse(AGENT_NAME).unwrap(),
                 agent_pod_uid: agent.pod_uid().unwrap().clone(),
@@ -330,7 +351,15 @@ impl World {
         let root = self.root(svc, agent, now);
         let pod = agent.pod_uid().unwrap();
         let key = (agent.spiffe_id().clone(), Some(pod.clone()));
-        let der = self.identities.lock().unwrap().get(&key).unwrap().1.clone();
+        let der = self
+            .identities
+            .lock()
+            .unwrap()
+            .get(&key)
+            .unwrap()
+            .1
+            .certificate_der()
+            .to_vec();
         let forwarded = self
             .source(&self.token_service, None)
             .current()
@@ -362,6 +391,7 @@ impl World {
             self.roots.clone(),
             svc.published_working_certificates().to_vec(),
             svc.catalog(),
+            versions(),
         )
     }
 
@@ -410,9 +440,19 @@ impl World {
     }
 }
 
+fn versions() -> DecisionVersions {
+    DecisionVersions {
+        registry_version: 1,
+        policy_bundle_versions: BTreeMap::from([
+            (Namespace::parse("platform").unwrap(), 1),
+            (Namespace::parse("finance").unwrap(), 1),
+        ]),
+    }
+}
+
 /// A backend with one record.
-pub fn backend() -> Arc<MemoryBackend> {
-    let backend = MemoryBackend::new();
+pub fn backend(clock: Arc<ManualClock>) -> Arc<MemoryBackend> {
+    let backend = MemoryBackend::with_clock(clock);
     backend
         .seed(Record {
             id: RecordId::parse("inv-2026-001").unwrap(),

@@ -82,6 +82,8 @@ pub enum TextField {
     Issuer,
     /// One of an edge's `client_ids`.
     ClientId,
+    /// A tool's `record_argument`.
+    RecordArgument,
     /// A tool's `idempotency_key_argument`.
     IdempotencyKeyArgument,
     /// A tool's cumulative-limit `argument`.
@@ -96,6 +98,7 @@ impl fmt::Display for TextField {
             Self::Address => "address",
             Self::Issuer => "issuer",
             Self::ClientId => "client_id",
+            Self::RecordArgument => "record_argument",
             Self::IdempotencyKeyArgument => "idempotency_key_argument",
             Self::LimitArgument => "cumulative_limit argument",
             Self::RpId => "rp_id",
@@ -107,6 +110,12 @@ impl fmt::Display for TextField {
 /// parsed already, so a message never echoes free text from the file.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValidationError {
+    /// Workflow authority needs a dedicated key, review and registered field mappings.
+    #[error("invalid task-grant workflow or provenance mapping")]
+    InvalidWorkflow,
+    /// A reviewer may not sign a file registering their own workflow.
+    #[error("a workflow author or operator signed the Registry")]
+    WorkflowSelfReview,
     /// Stage-two assurance validation rejects a grant that the runtime gate
     /// would refuse. Activation follows the one-release-cycle migration.
     #[error("assurance grant {subject} refused: {reason:?}")]

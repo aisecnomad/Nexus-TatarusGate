@@ -2,8 +2,8 @@
 //!
 //! Policy holds a call for approval. With a pinned approval origin the service owns the
 //! ceremony from ticket registration through independent notice and WebAuthn verification.
-//! The exchange for the approved call then names the ticket and carries the approval subject as
-//! the enforcement point recomputed it. The service computes `H` from that subject itself,
+//! The exchange can name the ticket explicitly or use the attested intent to locate it.
+//! The service checks the final request against the subject and computes `H` itself,
 //! [`Ticket::redeem_at_mint`] compares it with the ticket's `H` and re-checks every approver's
 //! standing in the Registry the service loaded, and the ticket is marked redeemed in the same
 //! step as the mint of the token that carries `H`. Nothing here takes a digest from a request,
@@ -15,16 +15,19 @@
 mod ceremony;
 pub use ceremony::SigningRequest;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_approval::{
-    ApprovalError, ApprovalSubject, ExclusionContext, Redemption, Ticket, TicketState,
-    payment::PaymentRoute,
+    ApprovalError, ApprovalSubject, ExclusionContext, PreviewBinding, Redemption, RetryCaller,
+    Ticket, TicketState, payment::PaymentRoute,
 };
+use tatarus_canon::{Limits, Value, canonical_bytes_of, parse, to_canonical_bytes};
 use tatarus_core::{
     ActionClass, OperationId, ScopeName, Sha256Digest, SpiffeId, TicketId, UnixMillis,
 };
+use tatarus_crypto::sha256;
 use tatarus_registry::Registry;
+use tatarus_token::OperationEnvelope;
 
 /// How many approval tickets the service holds at once. A ticket in a terminal state
 /// (redeemed, denied, expired, void) is dropped to make room when the limit is reached.
@@ -93,6 +96,9 @@ pub(crate) struct ApprovalDesk {
     registry: Option<Registry>,
     exclusions: ExclusionContext,
     tickets: BTreeMap<TicketId, Ticket>,
+    // A distinct ticket ID cannot resurrect an already spent subject. Keep
+    // this proof until expiry even when the terminal ticket was evicted.
+    spent: BTreeMap<Sha256Digest, UnixMillis>,
 }
 
 impl ApprovalDesk {
@@ -103,6 +109,7 @@ impl ApprovalDesk {
             registry: None,
             exclusions: ExclusionContext::default(),
             tickets: BTreeMap::new(),
+            spent: BTreeMap::new(),
         }
     }
 
@@ -206,6 +213,126 @@ impl ApprovalDesk {
         subject.digest().map_err(ApprovalRefusal::Ticket)
     }
 
+    /// A digest from the verified intent locates a candidate, never evidence
+    /// in its own right. An ambiguous lookup fails closed.
+    pub(crate) fn evidence_for(&self, h: Sha256Digest) -> Option<ApprovalEvidence> {
+        let mut matches = self
+            .tickets
+            .values()
+            .filter(|ticket| *ticket.h() == h && matches!(ticket.state(), TicketState::Approved));
+        let ticket = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(ApprovalEvidence {
+            ticket_id: ticket.ticket_id().clone(),
+            subject: ticket.subject().clone(),
+        })
+    }
+
+    /// Verifying H against a ticket alone would allow a proxy to pair that
+    /// ticket with the digest of an unrelated request. Check the actual MCP
+    /// request and the independent Registry before spending the approval.
+    pub(crate) fn check_request(
+        &self,
+        subject: &ApprovalSubject,
+        envelope: &OperationEnvelope,
+        idempotency_digest: Option<Sha256Digest>,
+        scopes: &BTreeSet<ScopeName>,
+        bytes: &[u8],
+        now: UnixMillis,
+    ) -> Result<(), ApprovalRefusal> {
+        let registry = self.registry.as_ref().ok_or(ApprovalRefusal::NoRegistry)?;
+        let backend = registry
+            .backend_by_name(&subject.backend)
+            .ok_or(ApprovalRefusal::OtherCall)?;
+        let tool = registry
+            .tool_at(&subject.backend, &subject.tool, now)
+            .ok_or(ApprovalRefusal::OtherCall)?;
+        let versions = canonical_bytes_of(&envelope.policy_bundle_versions)
+            .map_err(|_| ApprovalRefusal::OtherCall)?;
+        if registry.version() != envelope.registry_version
+            || backend.resource != subject.target
+            || !tool.pin.has_current_scheme()
+            || tool.pin.digest != subject.tool_pin
+            || envelope.tool_pin != subject.tool_pin
+            || subject.policy_version != sha256(&versions).to_prefixed()
+            || scopes.len() != 1
+            || !scopes.contains(&tool.scope)
+        {
+            return Err(ApprovalRefusal::OtherCall);
+        }
+        if tool.effect().is_write()
+            && (!tool.backend_enforces_preview_digest
+                || !(tool.preview_tool.is_some() || tool.preview_supported == Some(true))
+                || !matches!(
+                    subject.preview,
+                    PreviewBinding::Digest {
+                        enforced_at_commit: true,
+                        ..
+                    }
+                ))
+        {
+            return Err(ApprovalRefusal::OtherCall);
+        }
+        let request = parse(bytes, &Limits::DEFAULT).map_err(|_| ApprovalRefusal::OtherCall)?;
+        if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || request.get("method").and_then(Value::as_str) != Some("tools/call")
+            || request.pointer("/params/name").and_then(Value::as_str)
+                != Some(subject.tool.as_str())
+            || request.pointer("/params/arguments") != Some(&subject.arguments)
+        {
+            return Err(ApprovalRefusal::OtherCall);
+        }
+        let key = tool
+            .idempotency_key_argument
+            .as_ref()
+            .map(|argument| {
+                subject
+                    .arguments
+                    .get(argument)
+                    .ok_or(ApprovalRefusal::OtherCall)
+            })
+            .transpose()?;
+        if key.map(|value| sha256(&to_canonical_bytes(value))) != idempotency_digest
+            || key
+                .map(|value| value.as_str().ok_or(ApprovalRefusal::OtherCall))
+                .transpose()?
+                != subject.idempotency_key.as_deref()
+        {
+            return Err(ApprovalRefusal::OtherCall);
+        }
+        Ok(())
+    }
+
+    /// Establish the digest before signing, but leave the ticket approved
+    /// until the store commits. A refused mint spends no approval.
+    pub(crate) fn prepare(
+        &mut self,
+        evidence: &ApprovalEvidence,
+        caller: RetryCaller<'_>,
+        now: UnixMillis,
+    ) -> Result<Sha256Digest, ApprovalRefusal> {
+        let registry = self.registry.as_ref().ok_or(ApprovalRefusal::NoRegistry)?;
+        let ticket = self
+            .tickets
+            .get_mut(&evidence.ticket_id)
+            .ok_or(ApprovalRefusal::UnknownTicket)?;
+        if self.spent.contains_key(ticket.h()) {
+            return Err(ApprovalRefusal::Ticket(ApprovalError::AlreadyRedeemed));
+        }
+        if self.spent.len() >= MAX_TICKETS_HELD {
+            self.spent.retain(|_, expiry| *expiry > now);
+            if self.spent.len() >= MAX_TICKETS_HELD {
+                return Err(ApprovalRefusal::TooManyTickets);
+            }
+        }
+        ticket
+            .verify_for_engine(&evidence.subject, caller, registry, &self.exclusions, now)
+            .map_err(ApprovalRefusal::Ticket)?;
+        Ok(*ticket.h())
+    }
+
     /// Redeems the ticket for `operation`: the ticket recomputes `H` from `subject`, re-checks
     /// every approver's standing in the Registry under the exclusions, and moves to redeemed.
     /// Irreversible when it succeeds.
@@ -228,8 +355,10 @@ impl ApprovalDesk {
         if self.origin.is_some() {
             ceremony::check_route(registry, ticket.tenant(), ticket.subject(), now)?;
         }
-        ticket
+        let redemption = ticket
             .redeem_at_mint(subject, operation, registry, &self.exclusions, now)
-            .map_err(ApprovalRefusal::Ticket)
+            .map_err(ApprovalRefusal::Ticket)?;
+        self.spent.insert(redemption.h, subject.expires_at);
+        Ok(redemption)
     }
 }

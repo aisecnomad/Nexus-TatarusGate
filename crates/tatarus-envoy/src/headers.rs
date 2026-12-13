@@ -19,6 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const STRIPPED_UNTRUSTED_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
+    "dpop",
     "baggage",
     "forwarded",
     "x-forwarded",
@@ -99,7 +100,7 @@ fn fold_header_name(name: &str) -> String {
 }
 
 /// Whether `name`, in any spelling the stripping rules fold, is
-/// `Authorization` or `Proxy-Authorization`, with or without separators
+/// `Authorization`, `Proxy-Authorization` or the caller's `DPoP` proof, with or without separators
 /// (`Authoriza_tion`) or a CGI `HTTP_` prefix.
 ///
 /// An adapter that is shown the headers of a request after Envoy was told
@@ -109,7 +110,10 @@ fn fold_header_name(name: &str) -> String {
 #[must_use]
 pub fn is_authorization_alias(name: &str) -> bool {
     let compact = fold_header_name(name).replace('-', "");
-    compact == "authorization" || compact == "proxyauthorization"
+    matches!(
+        compact.as_str(),
+        "authorization" | "proxyauthorization" | "dpop"
+    )
 }
 
 fn is_untrusted_inbound_header(name: &str) -> bool {
@@ -511,10 +515,17 @@ mod tests {
             "Proxy_Authorization",
             "HTTP_AUTHORIZATION",
             "HTTP_PROXY_AUTHORIZATION",
+            "DPoP",
+            "HTTP_DPoP",
+            "D_P_O_P",
             ".authorization",
             "authorization--",
         ] {
             assert!(is_authorization_alias(name), "{name}");
+            let mut mutation = HeaderMutation::strip_untrusted();
+            mutation.strip_untrusted_prefixes(&[name]);
+            assert!(mutation.remove_headers.contains(&name.to_ascii_lowercase()));
+            assert!(!mutation.set_header(name, "forwarded-credential"));
         }
         for name in [
             "",

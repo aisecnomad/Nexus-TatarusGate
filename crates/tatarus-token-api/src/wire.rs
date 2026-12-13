@@ -62,12 +62,15 @@ pub enum ConfirmationBody {
     Jkt(Sha256Digest),
 }
 
-/// A high-impact call's operation and the digest of the request that will be sent for it.
+/// A dispatch and the digest of the final request that will be sent for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationBody {
     /// The operation the Engine opened.
     pub operation_id: OperationId,
+    /// Digest to wait for on the service's independently verified WAL feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_digest: Option<Sha256Digest>,
     /// The digest of the canonical request the call forwards.
     pub request_digest: Sha256Digest,
 }
@@ -128,11 +131,11 @@ pub struct ExchangeBody {
     pub tool: Option<ToolName>,
     /// What the new token may do at the audience.
     pub scope: BTreeSet<ScopeName>,
-    /// The operation of a high-impact call.
+    /// The operation the connector must consume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<OperationBody>,
     /// The canonical request, base64url without padding. Required for a tool under a cumulative
-    /// limit.
+    /// limit and for an approved call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_request: Option<String>,
     /// The agent, when a forwarding gateway exchanges for it. Absent when the agent is the peer.

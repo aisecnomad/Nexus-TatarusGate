@@ -69,6 +69,10 @@ pub(crate) fn copy_in(freshness: Freshness) -> Port<RevocationView> {
     })
 }
 
+pub(crate) fn audience() -> tatarus_core::ResourceUri {
+    tatarus_core::ResourceUri::parse("https://tools.example.org").unwrap()
+}
+
 pub(crate) fn trace() -> TraceId {
     TraceId::parse(TRACE).unwrap()
 }
@@ -112,6 +116,7 @@ pub(crate) fn edge_user() -> Caller {
 /// ladder state still runs except a node that never verified a heartbeat.
 pub(crate) fn harmless_tool() -> Target {
     Target {
+        audience: Some(audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::ReadOnly,
@@ -121,6 +126,7 @@ pub(crate) fn harmless_tool() -> Target {
 /// A tool in every high-impact class that deletes things.
 pub(crate) fn dangerous_tool() -> Target {
     Target {
+        audience: Some(audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::most_dangerous(),
         effect: Effect::Destructive,
@@ -142,6 +148,7 @@ pub(crate) fn every_target() -> Vec<Target> {
         for classes in &class_sets {
             for effect in [Effect::ReadOnly, Effect::Additive, Effect::Destructive] {
                 targets.push(Target {
+                    audience: Some(audience()),
                     kind,
                     classes: classes.clone(),
                     effect,
@@ -172,6 +179,9 @@ pub(crate) fn allow(target: Target) -> EngineAnswer<&'static str> {
         operation: operation(),
         target,
         payload: PAYLOAD,
+        request_digest: tatarus_crypto::sha256(PAYLOAD.as_bytes()),
+        policy_version: tatarus_crypto::sha256(b"policy"),
+        registry_version: 7,
     })
 }
 
@@ -305,21 +315,18 @@ pub(crate) fn admitted<'c>(call: &'c Call<'c>) -> Admitted<'c> {
     admitted_in(call, Freshness::Fresh)
 }
 
-pub(crate) fn run(
-    call: &Call<'_>,
-    mut script: Script,
-) -> (Verdict<&'static str>, Vec<&'static str>) {
+pub(crate) fn run(call: &Call<'_>, mut script: Script) -> (Verdict, Vec<&'static str>) {
     let verdict = decide(call, &mut script);
     (verdict, script.asked)
 }
 
 /// The Engine's reply and then the node's revocation copy as it is `now`,
 /// the way an adapter that drives the steps reports them.
-pub(crate) fn engine_then<P>(
+pub(crate) fn engine_then<P: AsRef<[u8]>>(
     step: Admitted<'_>,
     reply: Port<EngineReply<P>>,
     now: Port<RevocationView>,
-) -> Verdict<P> {
+) -> Verdict {
     match step.engine(reply) {
         Ruling::Allow(cleared) => match cleared.revocation(now) {
             Ok(forward) => Verdict::Forward(forward),
@@ -343,7 +350,7 @@ pub(crate) fn cleared<'c>(step: Admitted<'c>, target: Target) -> Cleared<'c, &'s
 }
 
 /// A forward for an ordinary call whose Engine resolved `target`.
-pub(crate) fn forward_to(target: Target) -> Forward<&'static str> {
+pub(crate) fn forward_to(target: Target) -> Forward {
     let script = Script {
         engine: Ok(allow(target)),
         ..Script::allowing()

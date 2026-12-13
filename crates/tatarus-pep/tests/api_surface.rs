@@ -363,6 +363,12 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Answered::operation",
         "verdict::Answered::record",
         "verdict::Answered::tag",
+        "verdict::AuthorizedDispatch::audience",
+        "verdict::AuthorizedDispatch::operation",
+        "verdict::AuthorizedDispatch::payload",
+        "verdict::AuthorizedDispatch::payload_digest",
+        "verdict::AuthorizedDispatch::policy_version",
+        "verdict::AuthorizedDispatch::registry_version",
         "verdict::Delivery::into_response",
         "verdict::Delivery::operation",
         "verdict::Delivery::settled",
@@ -370,9 +376,12 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Dispatched::no_answer",
         "verdict::Dispatched::not_sent",
         "verdict::Dispatched::operation",
+        "verdict::Forward::audience",
         "verdict::Forward::dispatch",
         "verdict::Forward::operation",
         "verdict::Forward::payload_digest",
+        "verdict::Forward::policy_version",
+        "verdict::Forward::registry_version",
         "verdict::Forward::target",
         "verdict::Forward::watched",
         "verdict::Paused::refusal",
@@ -409,6 +418,7 @@ fn the_trait_implementations_are_exactly_these() {
         "ports: fmt::Debug for EngineReply",
         "ports: fmt::Debug for ResponseAnswer",
         "ports: fmt::Debug for ResponseReply",
+        "verdict: fmt::Debug for AuthorizedDispatch",
         "verdict: fmt::Debug for Forward",
         "verdict: fmt::Debug for Delivery",
         "verdict: fmt::Debug for Completion",
@@ -433,6 +443,7 @@ fn the_crate_exports_exactly_these_names() {
         "Allowed",
         "Answered",
         "Authenticated",
+        "AuthorizedDispatch",
         "Budget",
         "Call",
         "CallTag",
@@ -509,6 +520,7 @@ fn nothing_outside_the_crate_can_build_or_open_a_value_that_carries_a_guarantee(
         ("Admitted", 7),
         ("Cleared", 8),
         ("Forward", 3),
+        ("AuthorizedDispatch", 6),
         ("InFlight", 6),
         ("Ended", 6),
         ("Dispatched", 1),
@@ -557,7 +569,7 @@ fn the_types_that_carry_a_guarantee_derive_exactly_this() {
     // A step, a forward, a result or a debt that could be cloned would let
     // one call be continued, ended or paid twice, and one with a default
     // could be made from nothing. A tag is a number and may be copied.
-    let expected: [(&str, &[&str]); 23] = [
+    let expected: [(&str, &[&str]); 24] = [
         (
             "CallTag",
             &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"],
@@ -570,6 +582,7 @@ fn the_types_that_carry_a_guarantee_derive_exactly_this() {
         ("Ruling", &[]),
         ("Cleared", &[]),
         ("Forward", &[]),
+        ("AuthorizedDispatch", &[]),
         ("InFlight", &["Debug"]),
         ("Ended", &[]),
         ("Dispatched", &["Debug"]),

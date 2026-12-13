@@ -143,6 +143,15 @@ impl Registry {
             return Err(RegistryError::TrustDomain);
         }
         let index = build(&file)?;
+        for workflow in &file.workflows {
+            if statement.signers().iter().any(|signer| {
+                workflow.authors.contains(&signer.subject)
+                    || signer.key_id == workflow.public_key.key_id()
+                    || signer.key_id == workflow.provenance_key.key_id()
+            }) {
+                return Err(crate::ValidationError::WorkflowSelfReview.into());
+            }
+        }
 
         let digest = statement.payload_digest();
         guard.accept(VERSION_KIND, VERSION_SCOPE, file.version, &digest)?;
@@ -185,6 +194,15 @@ impl Registry {
     #[must_use]
     pub fn trust_domain(&self) -> &TrustDomain {
         &self.file.trust_domain
+    }
+
+    /// The independently reviewed workflow under this exact identity, if any.
+    #[must_use]
+    pub fn workflow(&self, id: &SpiffeId) -> Option<&crate::WorkflowEntry> {
+        self.file
+            .workflows
+            .iter()
+            .find(|workflow| &workflow.spiffe_id == id)
     }
 
     /// Every agent, in the file's order.

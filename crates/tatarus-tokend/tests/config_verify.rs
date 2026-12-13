@@ -218,6 +218,7 @@ impl Deployment {
                 supported_scopes: BTreeSet::from([refund]),
                 cumulative_limits: BTreeMap::new(),
                 high_impact_tools: BTreeSet::new(),
+                read_only_tools: BTreeMap::new(),
                 external_sink: false,
                 destructive_scopes: BTreeSet::new(),
             }],

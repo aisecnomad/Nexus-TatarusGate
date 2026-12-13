@@ -524,15 +524,9 @@ evidence:
     requirement, the node identity check or the identity pin makes a test fail.
 
     '
-  not_shown: 'A live Envoy consulting the server over the network, CEL route rules (the deployment passes a
-    route the Registry names), a Token Service client (`NoExchange` refuses every call that reaches
-    the exchange), a policy bundle changed while the binary runs (it takes effect at the next start,
-    because replacing the Engine would discard its in-memory budget ledger), and a write-ahead log
-    replica reached by the binary (its test makes no call that reaches the dispatch intent). The
-    release harness has shown Envoy 1.40.2 sending an `ext_authz` denial through `ext_proc` this way;
-    the fix has not yet run in it.
-
-    '
+  not_shown: CEL route rules, a policy bundle hot swap, and a dispatch to a live WAL replica
+    through the standalone binary. The binary test stops at the admission check. The loopback
+    integrations exercise the processing service with the Token Service client separately.
 - requirement: MODE-076
   covers: partial
   tests:
@@ -553,7 +547,9 @@ evidence:
   - tatarus-extproc-server::deployment_path::an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot
   - tatarus-extproc-server::deployment_path::a_call_no_policy_permits_is_refused_by_the_engine_with_nothing_recorded
   - tatarus-extproc-server::deployment_path::a_tool_error_result_is_released_and_recorded_rejected
-  - tatarus-extproc-server::deployment_path::an_unreadable_answer_is_withheld_and_recorded_as_a_write_that_may_have_happened
+  - tatarus-extproc-server::deployment_path::an_unreadable_success_never_proves_a_commit
+  - tatarus-extproc-server::token_exchange::approved::an_unreadable_write_reply_is_unknown_even_when_the_resource_committed
+  - tatarus-extproc-server::token_exchange::the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it
   - tatarus-extproc-server::deployment_path::a_token_service_outage_forwards_nothing_and_records_the_intent_not_sent
   - tatarus-extproc-server::ext_proc_contract::two_messages_in_one_data_frame_are_read_one_by_one
   - tatarus-extproc-server::ext_proc_contract::a_buffered_request_body_with_trailers_after_it_is_answered_at_once
@@ -640,11 +636,9 @@ evidence:
     list is refused before the Engine and its slot is given back; a call no policy permits is refused
     with no intent and no exchange. The backend''s answer is parsed with `parse_response` and
     classified: a result is re-encoded and released, with `isError: true` recorded `Rejected`; a
-    JSON-RPC error or an unreadable body is withheld, and an unreadable body on a 2xx is recorded
-    `Committed` because the write may have happened. The Token Service client is the one port still
-    scripted: `NoExchange` refuses every call until the service exists. Five mutations (a tool error
-    recorded committed, an unreadable 2xx recorded rejected, an unreadable body released, a refused
-    call keeping its slot, the Engine seeing no scopes) each make a test fail.
+    JSON-RPC error or an unreadable body is withheld. An unreadable success is recorded
+    `Unknown` even if the resource actually committed. The gateway exchanges a credential
+    with the Token Service over mutual TLS and the connector checks the signed operation.
     The service binary builds the Engine''s `PolicyStore` from a platform bundle signed by two
     reviewers, and only after the bundle verifies, was proved against the schema the Registry
     generates, and its floor and team policies load strictly does the policy version guard and floor
@@ -652,10 +646,9 @@ evidence:
     node ran is refused.
 
     '
-  not_shown: 'A live Envoy `ext_proc` stream from a running Envoy, a Token Service client over the
-    wire (R1a-4), an `ext_proc` stream through the service binary (its test runs `Check` only),
-    the taint view (every call is evaluated with
-    `TaintView::Unknown`, the most restrictive), approvals (a hold is refused), and the argument-zone
+  not_shown: 'An `ext_proc` stream through the standalone service binary. Its test runs
+    `Check` only. The approval verifier in the write test is in process. The tests do not
+    exercise a live taint view or an argument-zone
     index, which is empty. Whether Envoy sends a body the server puts on a request
     that came with none (`CONTINUE_AND_REPLACE` in reply to end-of-stream headers) is not exercised
     against a running Envoy. That Envoy fails a call whose processor names `host`, a `:`-name or an
@@ -790,6 +783,10 @@ evidence:
 - requirement: MODE-086
   covers: partial
   tests:
+  - tatarus-pep::steps::the_engine_destination_and_request_digest_are_mandatory_and_cannot_be_swapped
+  - tatarus-pep::steps::the_authorized_bytes_are_frozen_before_the_intent_and_the_transport_sees_one_decision
+  - tatarus-pep::type_state::type_state_failures_are_the_expected_errors
+  - tatarus-envoy::lib::headers::tests::the_credential_is_recognised_in_every_spelling_and_nothing_else_is
   - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
   - tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent
   - tatarus-envoy::differential_replay::gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failure
@@ -815,15 +812,16 @@ evidence:
     intent or the exchange, by the Engine''s target and not the adapter''s. `ExchangedCredential` is not `Clone`
     (a `compile_fail` doctest) and has no equality. The intent and the exchange request both carry `request_digest`,
     the SHA-256 of the body still sealed in the `Forward` (`Forward::payload_digest`), and it is the digest
-    of the body `EnvoyForward::dispatch` then hands over.
+    of the body `EnvoyForward::dispatch` then hands over. The Engine destination must match the route
+    and exchange binding even if both supply the same incorrect audience. The PEP verifies the request
+    digest against a frozen byte snapshot. The transport receives an opaque `AuthorizedDispatch` with
+    that snapshot, its digest, audience, operation, policy bundle digest and Registry version. Compile
+    tests pin the private fields and prohibit cloning. The Envoy adapter strips inbound DPoP proofs
+    and refuses metadata that would replace the host, framing, credential or operation.
 
     '
   not_shown: 'Calling the production Token Service over mTLS and forwarding the mutated request through
-    a live Envoy proxy to a backend fixture. No implementation of `DispatchIntentPort` or `TokenExchangePort`
-    in this repository writes `request_digest` to a signed record or hands it to the Token Service as
-    the operation binding; only test doubles implement the two ports. The binding''s audience is compared with the Registry audience
-    the adapter''s `RouteAudiencePort` gives the call''s route, not with the Engine''s decision, because `tatarus_pep::Target`
-    carries no audience; a lookup that itself answers the wrong audience is not caught. `hops_left` is the
+    a live Envoy proxy to a backend fixture in this test suite. `hops_left` is the
     adapter''s and is not compared with the token, because `TokenFacts` carries no hop claim (the token exchange
     spends the hop from the verified parent token itself). That the credential and the header values are wiped on drop is a property
     of their types (`Zeroizing`, a `Drop` that zeroizes) and is not observed by a test; copies the adapter
@@ -1356,13 +1354,8 @@ evidence:
     that has reserved once cannot reserve again.
 
     '
-  not_shown: 'The approval half. `mint` carries an approval the Token Service verified (`MintInputs::approval`)
-    and holds the intent to the same, but verifying the approval signatures and the taint watermark at the
-    mint, and redeeming an approval, are not built, so nothing gives it one and every call that needs one
-    is refused. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes"
-    are not tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
-
-    '
+  not_shown: The mint and approval tests use one in-memory issuer. They do not demonstrate
+    concurrent redemption by independent issuers against a shared PostgreSQL transaction.
 - requirement: LIFE-097
   covers: partial
   tests:
@@ -1496,6 +1489,10 @@ evidence:
 - requirement: LIFE-136
   covers: partial
   tests:
+  - tatarus-dispatch-record::task_grants::the_grant_reaches_quorum_before_the_intent_and_the_reader_rechecks_its_owner
+  - tatarus-extproc-server::token_exchange::unavailable_intent_quorum_prevents_even_a_read_mint
+  - tatarus-tokend::extproc_exchange::a_different_quorum_record_for_the_same_operation_cannot_release_a_mint
+  - tatarus-extproc-server::token_exchange::approved::an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit
   - tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent
   - tatarus-token::running_totals::an_intent_for_another_call_is_refused_before_any_other_read
   - tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent
@@ -1549,24 +1546,19 @@ evidence:
     refuses more until some age out; an intent refused for that leaves no trace and is taken when it
     is offered again. An exchange through the service that names an operation is refused without a held
     intent, and refused when the held intent is for another tree, user, caller, target or request, was
-    not written as high-impact, or has less than two seconds left to its call deadline. The target is
+    not written as high-impact outside the signed read profile, or has less than two seconds left to its call deadline. The target is
     the resource, the Registry entry and the tool: an exchange that names another tool, or none, is refused,
     and with the intent''s tool revoked the exchange is refused whichever tool it names. The token expires
     no later than the call deadline. One token is minted for an operation: a second exchange that names
     it is refused and charges nothing. A root mint that names an operation is refused and opens no tree:
     an intent names its tree, and the tree does not exist before its root is minted.
+    The gateway waits for a WAL quorum before exchange. The issuer checks the exact acknowledged
+    record on its feed. A different signed record for the same operation cannot release a mint.
+    An approved pilot write also requires matching grant evidence and ticket redemption.
 
     '
-  not_shown: 'The Engine''s side: no Engine on main writes an intent or asks the Token Service for a token,
-    so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable,
-    the Token Service receives no mint request" is not tested. The WAL''s replicas offer no read by operation,
-    so what feeds the service its attested intents, and reading enough replicas to see every intent a quorum
-    acknowledged, are not built.
-    The core mint is not told that a call is high-impact, so it reads an intent only for a call under
-    cumulative limits. The service makes up for it only for an exchange that names an operation: an
-    exchange for a high-impact call that names none reads no intent. The intent''s approval digest is
-    compared with the approval the mint verified (`IntentField::Approval`), and the service verifies none
-    yet, so an intent written under an approval is refused rather than minted for. A second intent written after the first one''s deadline and first read after the first has
+  not_shown: 'Reading enough replicas to see every acknowledged intent. A second intent
+    written after the first one''s deadline and first read after the first has
     gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So
     is a record refused as a second intent while its own time was more than 60 seconds ahead of the
     service''s clock, once the operation has gone off the record and that time has come; no replica
@@ -2983,6 +2975,9 @@ evidence:
 - requirement: DEL-069
   covers: partial
   tests:
+  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
+  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
+  - tatarus-token-service::approval_redemption::a_verified_subject_is_held_to_the_body_pin_registry_policy_and_precondition
   - tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval
   - tatarus-token::exchange_rules::an_approval_the_service_verified_is_carried_and_admits_the_destructive_scope
   - tatarus-token::mint_transaction::a_mint_under_an_approval_carries_it_through_the_token_and_the_mint_log
@@ -3005,10 +3000,10 @@ evidence:
     no approval, and a refused request charges the tree nothing and opens no tree. A live token whose
     scope a later file marks destructive is not renewed, while a token in the same tree for an unmarked
     scope is. A file that marks a scope the backend does not accept is refused at load.
-  not_shown: The Token Service verifies no approval yet, so its destructive-scope paths refuse without
-    one. Backend or enforcement-point refusal of a tool without the scope remains outside this evidence.
-    The service uses the signed entry catalog declaration per backend, with no per-tool Registry derivation.
-    A catalog declaring no destructive scopes refuses none.
+    The service checks the held ticket and the approved subject against the operation, including
+    its final body, pin, decision versions and precondition. A bare digest cannot redeem a ticket.
+  not_shown: Independent issuers racing to spend the same approval. Destructive scopes are
+    configured per backend in the signed entry catalog.
 - requirement: DEL-072
   covers: partial
   tests:
@@ -4365,6 +4360,21 @@ evidence:
     A file that fails validation is not loaded.
 
     '
+- requirement: APR-082
+  covers: partial
+  tests:
+  - tatarus-token-service::approval_redemption::approved_writes_require_enforced_preview_and_expire_with_the_ticket
+  - tatarus-connector::connector_path::two_writes_approved_at_the_same_version_cannot_both_commit
+  - tatarus-connector::connector_path::a_lost_write_response_is_resolved_from_the_commit_without_redispatch
+  - tatarus-connector::lib::backend::tests::independent_operation_and_approval_uniqueness_and_exact_replay
+  - tatarus-extproc-server::token_exchange::approved::an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit
+  - tatarus-extproc-server::token_exchange::approved::an_unreadable_write_reply_is_unknown_even_when_the_resource_committed
+  shows: The pilot checks a signed preview at commit. It consumes the operation and approval
+    independently in the same snapshot as the effect. A stale approval cannot commit. After a lost
+    reply the connector resolves the original operation from the resource without another write.
+    An unreadable response leaves the gateway outcome unknown.
+  not_shown: Header and MCP metadata copies of the digest. The pilot relies on the signed
+    operation field. The resource journal has one writer.
 - requirement: APR-083
   covers: partial
   tests:
@@ -4372,7 +4382,7 @@ evidence:
   - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
   shows: '`ToolEntry.backend_enforces_preview_digest` is recorded in `tatarus-registry`, bound into `H`
     via `PreviewBinding::Digest { enforced_at_commit }`, and when `false`, `render_views` emits `PreviewBanner::UnenforcedAfterDispatchWarning`
-    stating that changes made after dispatch are not caught.
+    stating that changes made after dispatch are not caught. The pilot refuses such a write at mint.
 
     '
   not_shown: 'HTML rendering of `SigningPageView` in the Approval Verifier service.
@@ -4405,6 +4415,7 @@ evidence:
 - requirement: APR-089
   covers: partial
   tests:
+  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
   - tatarus-approval::ticket_lifecycle_and_e2e::end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_wal_record
   - tatarus-approval::ticket_lifecycle_and_e2e::challenge_single_use_and_five_minute_boundary_are_enforced
   - tatarus-approval::adversarial_properties::ecdsa_malleable_twin_signature_cannot_replay_an_assertion_or_satisfy_second_approver
@@ -4416,10 +4427,8 @@ evidence:
     redemption with `ApprovalError::AlreadyRedeemed` (`Reason::ApprovalVoid`).
 
     '
-  not_shown: 'Atomic persistence of ticket redemption alongside token minting inside the Token Service''s
-    journal.
-
-    '
+  not_shown: Ticket redemption and minting across independent issuers. The service redeems
+    the ticket in memory and requires two sequential WAL appends before releasing the token.
 - requirement: APR-090
   covers: partial
   tests:
@@ -7207,6 +7216,10 @@ evidence:
   covers: partial
   tests:
   - tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile
+  - tatarus-dispatch-record::dispatch_record::mismatched_dispatch_bindings_refuse_before_reaching_the_wal
+  - tatarus-dispatch-record::task_grants::a_grant_requires_a_durable_intent_even_on_a_read
+  - tatarus-dispatch-record::task_grants::the_grant_reaches_quorum_before_the_intent_and_the_reader_rechecks_its_owner
+  - tatarus-dispatch-record::by_digest::a_read_with_approval_still_requires_a_durable_intent
   - tatarus-dispatch-record::dispatch_record::wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches
   - tatarus-dispatch-record::dispatch_record::wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_intent
   - tatarus-dispatch-record::dispatch_record::wal_deadline_exceeded_refuses_before_dispatch
@@ -7275,7 +7288,10 @@ evidence:
     after the backend acted the response is still delivered, the signed outcome is returned to retry and
     reconciliation reports the intent until it is durable; when the node key is no longer in force the
     response is delivered and the outcome is returned unsigned and not retryable; a sent call that is
-    dropped is reported by reconciliation. A replica also runs as a process: three `tatarus-wald`
+    dropped is reported by reconciliation. The recorder refuses mismatched audiences or Registry
+    and policy versions before touching the WAL. A grant or approval also requires a durable intent
+    for reads. For a grant, the issuer evidence reaches quorum first, its digest joins it to the
+    intent and its deadline bounds the call. A replica also runs as a process: three `tatarus-wald`
     binaries, each started from files on its own directory, acknowledge a mint record on a quorum over
     mutual TLS; with one stopped the write still succeeds, with two stopped it fails `record_unavailable`,
     and a replica that is restarted or killed still holds what it acknowledged. The process takes its
@@ -7294,8 +7310,8 @@ evidence:
 
     A first-party read exercises the real mint logger and reopens three replica stores. It matches the signed mint to the credential verified at the receiver. Losing the mint quorum after intent closes the operation as not sent.'
   not_shown: |
-    Separate zones and production reconciliation. The transport is local, the read mint has no operation binding and these tests do not establish independent proof of writes or automatic outcome recovery.
-    The live pilot does not establish production deployment, approval-use records or receipts.
+    Separate zones and production reconciliation. These tests use local transport. They do not
+    establish independent proof of a write, automatic outcome recovery or a production receipt.
     The replica process runs on loopback. It reads its access document only at startup and does
     not detect configuration skew across replicas (WD1, WD2). Its trusted configuration chooses
     the trust-root pin and version state (WD9). Rejected callers leave no log entry (WD10).
