@@ -969,3 +969,40 @@ async fn exhausted_outcome_capacity_stops_dispatch_before_the_intent() {
     drop(slots);
     assert!(journal.reserve(&writer).is_some());
 }
+
+#[tokio::test]
+async fn a_crash_after_quorum_before_compaction_replays_the_exact_same_digest() {
+    use tatarus_wal::outbox::OutcomeJournal;
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcomes");
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let roots = rig.pki.roots.as_ref();
+    let reopen = || OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+    let wal = rig.replicas.client(2, GENEROUS);
+
+    let digest = {
+        let recorder = rig.recorder.clone().with_outcome_journal(reopen());
+        let req = call(dangerous_tool());
+        let fwd = forward(&req, dangerous_tool(), None);
+        let (_, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+        let (_, record) = open.no_answer().await.into_parts();
+        let OutcomeRecord::Durable(ack) = record else {
+            panic!("expected a quorum acknowledgement");
+        };
+        ack.digest()
+    };
+
+    // The next process knows nothing about the previous quorum. Advancing
+    // the clock would change the digest if the worker signed a fresh record.
+    rig.clock.advance(Duration::from_secs(60));
+    let journal = reopen();
+    let before = rig.replicas.appends_attempted();
+    assert_eq!(journal.recover(&wal).await.unwrap(), 0);
+    assert!(rig.replicas.appends_attempted() > before);
+    let only_copy = rig.replicas.verified(roots);
+    assert_eq!(only_copy.len(), 2);
+    assert!(only_copy.iter().any(|record| record.digest() == digest));
+    assert_eq!(rig.replicas.sorted(roots).outcomes.len(), 1);
+}

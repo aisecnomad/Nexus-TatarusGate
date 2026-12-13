@@ -1199,7 +1199,7 @@ impl<G: Gateway> Stream<G> {
                         "content-length",
                         body.len().to_string().as_bytes(),
                     )],
-                    remove_headers: Vec::new(),
+                    remove_headers: vec![RECORD_HEADER.to_owned(), OPERATION_HEADER.to_owned()],
                 };
                 Step::Reply(reported(
                     replace_body(EnvoyResponseKind::Response, phase, body, Some(mutation)),

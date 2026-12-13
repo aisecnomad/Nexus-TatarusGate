@@ -38,7 +38,15 @@ pass can resend an acknowledged envelope. Replicas deduplicate by digest.
 
 Run `cargo test --locked -p tatarus-dispatch-record --test dispatch_record`
 and `cargo test --locked -p tatarus-extproc-server --test server_path`.
-These exercise local recovery and the processing protocol with fixtures.
+Use these fixture results to review the separate stages of recovery.
+
+| Check | Test ID |
+| --- | --- |
+| Lost quorum, restart and restored acknowledgement | `tatarus-dispatch-record::dispatch_record::a_restart_retries_the_signed_outcome_without_repeating_the_effect` |
+| Crash between quorum and journal compaction | `tatarus-dispatch-record::dispatch_record::a_crash_after_quorum_before_compaction_replays_the_exact_same_digest` |
+| Capacity accounted for before the intent | `tatarus-dispatch-record::dispatch_record::exhausted_outcome_capacity_stops_dispatch_before_the_intent` |
+| Caller signal on delivered and withheld responses | `tatarus-extproc-server::server_path::a_failed_outcome_append_marks_both_release_and_withhold_replies` |
+
 The service binary enables the journal. Library embedders must attach it
 and schedule recovery explicitly.
 

@@ -154,9 +154,15 @@ impl OutcomeJournal {
         let journal = self.clone();
         // Cancellation must not return permits before the new generation
         // commits, nor leave a queued replace racing the next append.
-        tokio::spawn(async move { journal.compact().await })
-            .await
-            .map_err(|_| JournalError::Log(LogError::Closed))?
+        tokio::spawn(async move {
+            let result = journal.compact().await;
+            if result.is_err() {
+                journal.capacity.close();
+            }
+            result
+        })
+        .await
+        .map_err(|_| JournalError::Log(LogError::Closed))?
     }
 
     async fn acknowledge(&self, ack: &Durable) {
@@ -169,7 +175,10 @@ impl OutcomeJournal {
         let used = usize::try_from(self.log.last_seq()).map_err(|_| JournalError::Capacity)?;
         let freed = used.saturating_sub(pending.len());
         if freed != 0 {
-            let keep = pending.values().map(encode).collect::<Result<Vec<_>, _>>()?;
+            let keep = pending
+                .values()
+                .map(encode)
+                .collect::<Result<Vec<_>, _>>()?;
             self.log.replace_with(keep).await?;
             self.capacity.add_permits(freed);
         }
@@ -207,13 +216,19 @@ impl OutcomeSlot {
         let Self { journal, permit } = self;
         let staging = journal.clone();
         let copy = record.clone();
-        let staged = tokio::spawn(async move { staging.stage(permit, copy).await }).await;
-        if !matches!(staged, Ok(Ok(()))) {
+        let staged = tokio::spawn(async move {
+            if let Err(error) = staging.stage(permit, copy).await {
+                staging.capacity.close();
+                tracing::error!(
+                    %error,
+                    "local outcome staging failed; admission stopped, reconcile with backend"
+                );
+            }
+        })
+        .await;
+        if let Err(error) = staged {
             journal.capacity.close();
-            tracing::error!(
-                ?staged,
-                "local outcome staging failed; admission stopped, reconcile with backend"
-            );
+            tracing::error!(%error, "outcome staging task failed; reconcile with backend");
         }
         let ack = wal.append(record).await?;
         journal.acknowledge(&ack).await;
