@@ -248,6 +248,12 @@ verdict. Incomplete coverage leaves the auditor bars unproven.
 
 ## Reporting
 
+The [offline outcome scorer](how-to/score-benchmark-outcomes.md) compares
+independently reviewed business outcomes for the three scenarios. It
+reports completion, adverse effects and approval burden by group. For
+matched performance captures, use the [route latency calculator](how-to/measure-route-latency.md).
+Neither calculator runs a benchmark or changes a release decision.
+
 Keep a manifest with each run. Proposed format, `tatarus.benchmark-run.v1`:
 
 | Field | Contents |
