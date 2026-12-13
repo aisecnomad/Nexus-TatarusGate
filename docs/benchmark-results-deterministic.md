@@ -24,6 +24,51 @@ with one-based ranks 500, 950 and 990. Raw samples were not
 provided, so the historical numbers below retain their original convention.
 BM-12 has no pass threshold.
 
+## Retain and reproduce a measurement
+
+Use a clean Linux clone with Python 3.11 or later and the repository's
+pinned Rust toolchain. Run from the repository root on a worker where
+you can describe competing workloads. Keep the output outside the clone.
+The runner refuses edits, untracked files and ignored build products.
+
+```bash
+out="$(mktemp -d)"
+revision="$(git rev-parse HEAD)"
+python3 -B tools/ci/deterministic_benchmark.py run "$out/engine-benchmark.json" \
+  --revision "$revision"
+```
+
+Retain the printed SHA-256 and revision in a separate trusted record. To
+verify a report, check out that revision in a clean clone and supply the
+recorded values as `REVISION` and `SHA256`. Set `REPORT` to the downloaded
+JSON file outside the clone.
+
+```bash
+python3 -B tools/ci/deterministic_benchmark.py verify "$REPORT" \
+  --revision "$REVISION" --sha256 "$SHA256"
+```
+
+The [engineering workflow](../.github/workflows/engine-benchmark.yml)
+records the measured revision and JSON digest in its job summary and
+retains the unsigned report for 30 days. A pull request run measures
+GitHub's merge commit. Preserve that commit before the merge ref expires.
+The ZIP archive has a different digest from the enclosed report.
+
+The runner builds into a fresh directory with `--release --locked`. It
+records the commit, tree, lockfile and executable digests, compiler
+versions, CPU model, CPU affinity count, kernel and UTC start. The
+binary's `--json` mode keeps all 1,000 serial BM-12 samples in collection
+order, in nanoseconds. No warm-up calls are discarded. Each interval ends
+after local envelope verification. Wall time also includes request setup
+and settlement. Throughput is the whole call count divided by wall time,
+rounded down. The Markdown view truncates timings to microseconds.
+
+Verification checks the file digest, source identity and all eleven
+functional results, then recomputes nearest-rank percentiles, maximum
+and throughput. It cannot authenticate the host or certify that a timing
+is representative. Repeat the run on the same rig and retain each
+report separately. These results do not qualify RC-10.
+
 ## Reported environment
 
 | Property | Value |
