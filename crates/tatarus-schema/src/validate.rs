@@ -209,7 +209,7 @@ struct Run<'s, 'i> {
     /// The verdicts for (target of a `$ref`, value), keyed by the address of
     /// the value, which lives as long as the run.
     memo: HashMap<(NodeId, usize), bool>,
-    /// Tracks whether `refuse_aliases` has already scanned `(node, object)` and
+    /// Tracks whether `refuse_aliases` has already scanned `(node, value)` and
     /// whether `node` itself declared a twin (`CC-SWARM-001`).
     aliases_checked: HashMap<(NodeId, usize), bool>,
     /// Cached `fold_key(name)` outputs keyed by `(name.as_ptr().addr(), name.len())`
@@ -294,12 +294,12 @@ impl<'s, 'i> Run<'s, 'i> {
     }
 
     /// Walks the finite `same_value_edges()` DAG (`allOf`, `anyOf`, `oneOf`,
-    /// `not`, `$ref`) reachable from `root` for `object` without short-circuiting,
+    /// `not`, `$ref`) reachable from `root` for `value` without short-circuiting,
     /// ensuring no sibling branch order or muted early return can hide a case
     /// twin (`CC-SWARM-001`).
-    fn refuse_aliases_dag(&mut self, root: NodeId, object: &'i Object) -> bool {
-        let obj_addr = std::ptr::from_ref(object).addr();
-        if let Some(&twins) = self.aliases_checked.get(&(root, obj_addr)) {
+    fn refuse_aliases_dag(&mut self, root: NodeId, value: &'i Value) -> bool {
+        let value_addr = std::ptr::from_ref(value).addr();
+        if let Some(&twins) = self.aliases_checked.get(&(root, value_addr)) {
             return twins;
         }
         let schema: &'s CompiledSchema = self.schema;
@@ -308,7 +308,7 @@ impl<'s, 'i> Run<'s, 'i> {
             if self.stopped {
                 break;
             }
-            if self.aliases_checked.contains_key(&(node_id, obj_addr)) {
+            if self.aliases_checked.contains_key(&(node_id, value_addr)) {
                 continue;
             }
             if self.aliases_checked.len() >= MEMO_CAPACITY {
@@ -316,11 +316,11 @@ impl<'s, 'i> Run<'s, 'i> {
                 break;
             }
             let Some(Node::Schema(node_rules)) = schema.node(node_id) else {
-                self.aliases_checked.insert((node_id, obj_addr), false);
+                self.aliases_checked.insert((node_id, value_addr), false);
                 continue;
             };
-            let found = self.refuse_aliases(node_rules, object);
-            self.aliases_checked.insert((node_id, obj_addr), found);
+            let found = self.refuse_aliases(node_rules, value);
+            self.aliases_checked.insert((node_id, value_addr), found);
             if self.stopped {
                 break;
             }
@@ -329,13 +329,13 @@ impl<'s, 'i> Run<'s, 'i> {
                 .map(|(child, _)| child)
                 .collect();
             for child in edges.into_iter().rev() {
-                if !self.aliases_checked.contains_key(&(child, obj_addr)) {
+                if !self.aliases_checked.contains_key(&(child, value_addr)) {
                     stack.push(child);
                 }
             }
         }
         self.aliases_checked
-            .get(&(root, obj_addr))
+            .get(&(root, value_addr))
             .copied()
             .unwrap_or(false)
     }
@@ -346,18 +346,14 @@ impl<'s, 'i> Run<'s, 'i> {
         // same-value applicator reachable from it, and whatever `mute` says:
         // see `refuse_aliases` and `refuse_aliases_dag`.
         let twins = match value {
-            Value::Object(object) => {
-                let twins = self.refuse_aliases_dag(id, object);
+            Value::Object(_) | Value::Array(_) => {
+                let twins = self.refuse_aliases_dag(id, value);
                 if self.stopped {
                     return false;
                 }
                 twins
             }
-            Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Array(_) => false,
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
         };
         let mut ok = self.any_type(rules, value);
         if !ok && self.halt() {
@@ -647,33 +643,167 @@ impl<'s, 'i> Run<'s, 'i> {
     /// subschema. The price is that a twin is also refused where the branch
     /// that declares the name is not taken, and once for each subschema that
     /// declares it, up to the error limit.
-    fn refuse_aliases(&mut self, rules: &Rules, object: &'i Object) -> bool {
-        if rules.declared_by_fold.is_empty() {
-            return false;
-        }
+    fn refuse_aliases(&mut self, rules: &Rules, value: &'i Value) -> bool {
         let mut found = false;
-        for (name, _) in object {
-            let is_alias = self.aliases_a_declared_name(rules, name);
+        if let Value::Object(object) = value
+            && !rules.declared_by_fold.is_empty()
+        {
+            for (name, _) in object {
+                let is_alias = self.aliases_a_declared_name(rules, name);
+                if self.stopped {
+                    // The work bound was reached while folding: `give_up` recorded it.
+                    return found;
+                }
+                if !is_alias {
+                    continue;
+                }
+                found = true;
+                self.path.push(Seg::Key(name));
+                self.violations.push(Violation {
+                    pointer: pointer(&self.path, MAX_POINTER_BYTES),
+                    keyword: Keyword::AliasedName,
+                });
+                self.path.pop();
+                if self.violations.len() >= self.schema.max_errors {
+                    self.stopped = true;
+                    return found;
+                }
+            }
+        }
+        // An array pattern can contain object members at any depth. Root
+        // object names have already been checked against declared_by_fold.
+        for pattern in rules
+            .constant
+            .iter()
+            .chain(rules.enumeration.iter().flatten())
+        {
+            if let (Value::Object(pattern), Value::Object(object)) = (pattern, value) {
+                found |= self.refuse_nested_pattern_object_aliases(pattern, object, 0);
+            } else if matches!(pattern, Value::Array(_)) {
+                found |= self.refuse_nested_pattern_value_aliases(pattern, value, 0);
+            }
             if self.stopped {
-                // The work bound was reached while folding: `give_up` recorded it.
-                break;
-            }
-            if !is_alias {
-                continue;
-            }
-            found = true;
-            self.path.push(Seg::Key(name));
-            self.violations.push(Violation {
-                pointer: pointer(&self.path, MAX_POINTER_BYTES),
-                keyword: Keyword::AliasedName,
-            });
-            self.path.pop();
-            if self.violations.len() >= self.schema.max_errors {
-                self.stopped = true;
-                break;
+                return found;
             }
         }
         found
+    }
+
+    /// Recursively checks nested members of `object` against `pattern` (from a
+    /// `const` or `enum` value) for case-folded key aliases (`S7`). Top-level
+    /// keys are already covered by `declared_by_fold`; this walks into nested
+    /// objects and arrays along matching keys/indices under the work budget.
+    fn refuse_nested_pattern_object_aliases(
+        &mut self,
+        pattern: &Object,
+        object: &'i Object,
+        depth: usize,
+    ) -> bool {
+        if depth > CanonLimits::MAX_DEPTH {
+            self.give_up();
+            return false;
+        }
+        let mut found = false;
+        for (name, member) in object {
+            if let Some(pattern_member) = pattern.get(name) {
+                self.path.push(Seg::Key(name));
+                found |= self.refuse_nested_pattern_value_aliases(
+                    pattern_member,
+                    member,
+                    depth.saturating_add(1),
+                );
+                self.path.pop();
+                if self.stopped {
+                    return found;
+                }
+            }
+        }
+        found
+    }
+
+    fn refuse_nested_pattern_value_aliases(
+        &mut self,
+        pattern: &Value,
+        value: &'i Value,
+        depth: usize,
+    ) -> bool {
+        if depth > CanonLimits::MAX_DEPTH {
+            self.give_up();
+            return false;
+        }
+        match (pattern, value) {
+            (Value::Object(pobj), Value::Object(iobj)) => {
+                if !self.charge_value_work(1_usize.saturating_add(pobj.len())) {
+                    return false;
+                }
+                let mut found = false;
+                for (iname, ival) in iobj {
+                    if let Some(pval) = pobj.get(iname) {
+                        self.path.push(Seg::Key(iname));
+                        found |= self.refuse_nested_pattern_value_aliases(
+                            pval,
+                            ival,
+                            depth.saturating_add(1),
+                        );
+                        self.path.pop();
+                        if self.stopped {
+                            return found;
+                        }
+                        continue;
+                    }
+                    let fold_cost = 1_usize.saturating_add(iname.len() / 16);
+                    if !self.charge_value_work(fold_cost) {
+                        return found;
+                    }
+                    let folded_instance = fold_key(iname);
+                    let mut is_alias = false;
+                    for (pname, _) in pobj {
+                        let pcost = 1_usize.saturating_add(pname.len() / 16);
+                        if !self.charge_value_work(pcost) {
+                            return found;
+                        }
+                        if fold_key(pname) == folded_instance {
+                            is_alias = true;
+                            break;
+                        }
+                    }
+                    if is_alias {
+                        found = true;
+                        self.path.push(Seg::Key(iname));
+                        self.violations.push(Violation {
+                            pointer: pointer(&self.path, MAX_POINTER_BYTES),
+                            keyword: Keyword::AliasedName,
+                        });
+                        self.path.pop();
+                        if self.violations.len() >= self.schema.max_errors {
+                            self.stopped = true;
+                            return found;
+                        }
+                    }
+                }
+                found
+            }
+            (Value::Array(parr), Value::Array(iarr)) => {
+                if !self.charge_value_work(1_usize.saturating_add(parr.len().min(iarr.len()))) {
+                    return false;
+                }
+                let mut found = false;
+                for (index, (pitem, iitem)) in parr.iter().zip(iarr.iter()).enumerate() {
+                    self.path.push(Seg::Index(index));
+                    found |= self.refuse_nested_pattern_value_aliases(
+                        pitem,
+                        iitem,
+                        depth.saturating_add(1),
+                    );
+                    self.path.pop();
+                    if self.stopped {
+                        return found;
+                    }
+                }
+                found
+            }
+            _ => false,
+        }
     }
 
     /// A member that no `properties` entry names. Where the subschema is

@@ -92,6 +92,8 @@ pub struct Authorized {
     pub sub: Subject,
     /// When the token expires.
     pub exp: UnixMillis,
+    /// Optional human-approval digest `H` verified and stamped by the Token Service (`#245`).
+    pub approval: Option<Sha256Digest>,
 }
 
 /// Why a call was not authorised.
@@ -321,7 +323,7 @@ impl Authorizer {
         let until = UnixMillis::from_secs(claims.exp.saturating_add(REPLAY_GRACE_SECS));
         self.replay
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|_| AuthFailure::Overloaded)?
             .spend(&claims.jti, body, until, now, self.replay_capacity)?;
         Ok(Authorized {
             actor: claims.act.as_ref().map(|chain| chain.current().clone()),
@@ -329,6 +331,7 @@ impl Authorizer {
             jti: claims.jti.clone(),
             sub: claims.sub.clone(),
             exp,
+            approval: claims.approval,
         })
     }
 }

@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_core::{
     Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TrustDomain, UnixMillis,
 };
@@ -52,9 +53,11 @@ use tatarus_envoy::ExchangeBinding;
 use tatarus_extproc::{FactsSlot, WalIntentPort};
 use tatarus_inspection::{ArgZoneIndex, WorkloadIsolation};
 use tatarus_mcp::Implementation;
+use tatarus_node_state::NodeStateVerifier;
 use tatarus_pep::{Budget, Orphan, Reservation, Target, TargetKind};
 use tatarus_registry::Registry;
 use tatarus_revocation_state::revocation::Replica;
+use tatarus_trace::SpanSink;
 use tatarus_trust::TrustRoots;
 use tokio::runtime::Handle;
 
@@ -65,6 +68,13 @@ pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
 pub use response::RouteResponse;
+
+/// Error returned when an internal security-state mutex was poisoned by a
+/// prior panic. Callers must fail closed rather than acting on potentially
+/// partially mutated policy, revocation, or rate-limit state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("internal security state lock poisoned; failing closed")]
+pub struct LockPoisoned;
 
 /// What a deployment is told once, at start.
 #[derive(Debug, Clone)]
@@ -124,6 +134,9 @@ pub(crate) struct Shared {
     zone_key: HmacKey,
     clock: Arc<dyn Clock>,
     runtime: Handle,
+    advisor: RwLock<Option<OpaAdvisor>>,
+    node_state: RwLock<Option<Arc<Mutex<NodeStateVerifier>>>>,
+    span_sink: RwLock<Option<SpanSink>>,
 }
 
 impl Shared {
@@ -137,35 +150,41 @@ impl Shared {
 
     pub(crate) fn trust(&self) -> Arc<TrustState> {
         // A poisoned lock still holds a consistent `Arc`: the writer swaps
-        // the whole value.
+        // the whole value atomically.
         match self.trust.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
-    pub(crate) fn with_engine<T>(&self, f: impl FnOnce(&mut DecisionEngine) -> T) -> T {
-        let mut guard = match self.engine.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        f(&mut guard)
+    pub(crate) fn with_engine<T>(
+        &self,
+        f: impl FnOnce(&mut DecisionEngine) -> T,
+    ) -> Result<T, LockPoisoned> {
+        let mut guard = self.engine.lock().map_err(|_| LockPoisoned)?;
+        Ok(f(&mut guard))
     }
 
-    pub(crate) fn with_replica<T>(&self, f: impl FnOnce(&Replica) -> T) -> T {
-        let guard = match self.replica.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        f(&guard)
+    pub(crate) fn with_replica<T>(&self, f: impl FnOnce(&Replica) -> T) -> Result<T, LockPoisoned> {
+        let guard = self.replica.lock().map_err(|_| LockPoisoned)?;
+        Ok(f(&guard))
     }
 
-    pub(crate) fn with_limiter<T>(&self, f: impl FnOnce(&mut RouteLimiter) -> T) -> T {
-        let mut guard = match self.limiter.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        f(&mut guard)
+    pub(crate) fn with_limiter<T>(
+        &self,
+        f: impl FnOnce(&mut RouteLimiter) -> T,
+    ) -> Result<T, LockPoisoned> {
+        let mut guard = self.limiter.lock().map_err(|_| LockPoisoned)?;
+        Ok(f(&mut guard))
+    }
+
+    pub(crate) fn advisor(&self) -> Result<Option<OpaAdvisor>, LockPoisoned> {
+        let guard = self.advisor.read().map_err(|_| LockPoisoned)?;
+        Ok(guard.clone())
+    }
+
+    pub(crate) fn span_sink(&self) -> Option<SpanSink> {
+        self.span_sink.read().ok().and_then(|g| g.clone())
     }
 
     pub(crate) fn zones(&self) -> (&ArgZoneIndex, &HmacKey) {
@@ -230,9 +249,53 @@ impl<X: ExchangeSource> Deployment<X> {
                 zone_key,
                 clock,
                 runtime,
+                advisor: RwLock::new(None),
+                node_state: RwLock::new(None),
+                span_sink: RwLock::new(None),
             }),
             exchange,
         })
+    }
+
+    /// Attaches a live restrict-only [`OpaAdvisor`] to Gate 5b (`OA1`).
+    ///
+    /// Also enables `advisor_required` on the embedded [`DecisionEngine`] so
+    /// every call consults the configured OPA advisor and fails closed on
+    /// timeout or error.
+    pub fn with_opa_advisor(self, advisor: OpaAdvisor) -> Self {
+        if let Ok(mut slot) = self.shared.advisor.write() {
+            *slot = Some(advisor);
+        }
+        if let Err(LockPoisoned) = self.shared.with_engine(|engine| engine.set_advisor(true)) {
+            tracing::error!("decision engine lock poisoned while enabling OPA advisor");
+        }
+        self
+    }
+
+    /// Stores a [`NodeStateVerifier`] for the embedding application (`M-144-1`).
+    ///
+    /// The gateway does not consult it on requests or persist its revocation
+    /// list. The application must verify node state before relying on it.
+    pub fn with_node_state_verifier(self, verifier: Arc<Mutex<NodeStateVerifier>>) -> Self {
+        if let Ok(mut slot) = self.shared.node_state.write() {
+            *slot = Some(verifier);
+        }
+        self
+    }
+
+    /// Returns the stored verifier, or `None` if absent or its slot was poisoned.
+    #[must_use]
+    pub fn node_state_verifier(&self) -> Option<Arc<Mutex<NodeStateVerifier>>> {
+        self.shared.node_state.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Attaches a bounded non-blocking OpenTelemetry [`SpanSink`] so Gate 8
+    /// emits structured gateway spans (`TR1`, `RMP-014`).
+    pub fn with_span_sink(self, sink: SpanSink) -> Self {
+        if let Ok(mut slot) = self.shared.span_sink.write() {
+            *slot = Some(sink);
+        }
+        self
     }
 
     /// Replaces the Registry, roots and working certificates for calls that
@@ -253,8 +316,13 @@ impl<X: ExchangeSource> Deployment<X> {
     }
 
     /// Replaces the Decision Engine, with the policy store it holds.
-    pub fn replace_engine(&self, engine: DecisionEngine) {
-        self.shared.with_engine(|current| *current = engine);
+    pub fn replace_engine(&self, mut engine: DecisionEngine) {
+        if let Ok(Some(_)) = self.shared.advisor() {
+            engine.set_advisor(true);
+        }
+        if let Err(LockPoisoned) = self.shared.with_engine(|current| *current = engine) {
+            tracing::error!("decision engine lock poisoned during engine reload");
+        }
     }
 
     /// The trust the next call will start with.
@@ -264,14 +332,34 @@ impl<X: ExchangeSource> Deployment<X> {
     }
 
     /// Reads the Decision Engine, for instance its budget ledger.
-    pub fn with_engine<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> T {
-        self.shared.with_engine(|engine| f(engine))
+    ///
+    /// Returns `None` without calling `f` if the engine mutex was poisoned.
+    /// Use this when the result has no `Default` or when an unavailable
+    /// engine must be distinguished from a valid result.
+    pub fn try_with_engine<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> Option<T> {
+        self.shared.with_engine(|engine| f(engine)).ok()
+    }
+
+    /// Reads the Decision Engine, for instance its budget ledger.
+    ///
+    /// Requires `T: Default`. If the engine mutex was poisoned, this returns
+    /// `T::default()` without calling `f`. Use [`Self::try_with_engine`] when
+    /// a default could be mistaken for a real reading.
+    pub fn with_engine<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> T
+    where
+        T: Default,
+    {
+        self.shared
+            .with_engine(|engine| f(engine))
+            .unwrap_or_default()
     }
 
     /// How many slots `route` has taken in the current rate window.
     #[must_use]
     pub fn route_slots_taken(&self, route: &RouteId) -> usize {
-        self.shared.with_limiter(|limiter| limiter.taken(route))
+        self.shared
+            .with_limiter(|limiter| limiter.taken(route))
+            .unwrap_or(usize::MAX)
     }
 
     /// The worst case among the backend's tools: the target a call on the
@@ -363,26 +451,42 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
         match orphan.budget() {
             Budget::Untouched => {}
             Budget::Release(reservation) => {
-                self.shared
-                    .with_limiter(|limiter| limiter.release(reservation));
+                if let Err(LockPoisoned) = self
+                    .shared
+                    .with_limiter(|limiter| limiter.release(reservation))
+                {
+                    tracing::error!("route limiter lock poisoned while releasing reservation");
+                }
             }
             Budget::Hold(reservation) | Budget::Settled(reservation) => {
-                self.shared
-                    .with_limiter(|limiter| limiter.settle(reservation));
+                if let Err(LockPoisoned) = self
+                    .shared
+                    .with_limiter(|limiter| limiter.settle(reservation))
+                {
+                    tracing::error!("route limiter lock poisoned while settling reservation");
+                }
             }
         }
         if let Some(operation) = orphan.operation() {
             let outcome = orphan.outcome().unwrap_or(Outcome::NotSent);
-            let _closed = self
+            if let Err(LockPoisoned) = self
                 .shared
-                .with_engine(|engine| engine.close_operation(operation, outcome, None));
+                .with_engine(|engine| engine.close_operation(operation, outcome, None))
+            {
+                tracing::error!(
+                    operation = %operation,
+                    "decision engine lock poisoned while closing orphaned operation"
+                );
+            }
         }
     }
 
     fn delivered(&self, _operation: &OperationId, settled: Reservation) {
         // The response hooks closed the operation with the outcome they
         // classified; only the route's slot is left to settle.
-        self.shared.with_limiter(|limiter| limiter.settle(settled));
+        if let Err(LockPoisoned) = self.shared.with_limiter(|limiter| limiter.settle(settled)) {
+            tracing::error!("route limiter lock poisoned while settling delivered call");
+        }
     }
 
     fn outcome_recorded(&self, record: OutcomeRecord) {

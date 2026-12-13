@@ -473,3 +473,57 @@ fn the_trust_domain_is_an_attribute_of_the_agent_that_policy_can_read() {
     assert_eq!(denial.detail(), &DenialDetail::Forbidden);
     assert_eq!(denial.deciding_rule(), Some(&rule("platform::no-prod")));
 }
+
+#[test]
+fn p1_permit_redeem_binds_exact_input_and_policy_store_versions() {
+    use tatarus_policy::{BundleVersion, PermitRedemptionError};
+
+    let schema = schema();
+    let floor_v1 = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let team_v2 =
+        TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 2)).unwrap();
+    let store_v1 = PolicyStore::new(trust_domain(), floor_v1, [team_v2]).unwrap();
+
+    // Exact input + matching store succeeds and owns the covered DecisionInput.
+    let call = refund("50.0000");
+    let permit = expect_allow(evaluate(&store_v1, &call));
+    let expected_digest = permit.input_digest();
+    let authorized = permit.redeem(call.clone(), &store_v1).unwrap();
+    assert_eq!(authorized.input_digest(), expected_digest);
+    assert_eq!(authorized.floor_version(), BundleVersion(1));
+    assert_eq!(
+        authorized.team_versions(),
+        &[(namespace("finance"), BundleVersion(2))]
+    );
+    assert_eq!(authorized.input(), &call);
+
+    // Mutated input fails with InputMismatch.
+    let permit = expect_allow(evaluate(&store_v1, &call));
+    let tampered = refund("500.0000");
+    assert_eq!(
+        permit.redeem(tampered, &store_v1).unwrap_err(),
+        PermitRedemptionError::InputMismatch
+    );
+
+    // Upgraded platform floor version fails with PolicyVersionMismatch.
+    let floor_v2 = PlatformFloor::load(&source(&schema, "", 2)).unwrap();
+    let team_v2_again =
+        TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 2)).unwrap();
+    let store_floor_v2 = PolicyStore::new(trust_domain(), floor_v2, [team_v2_again]).unwrap();
+    let permit = expect_allow(evaluate(&store_v1, &call));
+    assert_eq!(
+        permit.redeem(call.clone(), &store_floor_v2).unwrap_err(),
+        PermitRedemptionError::PolicyVersionMismatch
+    );
+
+    // Upgraded team bundle version fails with PolicyVersionMismatch.
+    let floor_v1_again = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let team_v3 =
+        TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 3)).unwrap();
+    let store_team_v3 = PolicyStore::new(trust_domain(), floor_v1_again, [team_v3]).unwrap();
+    let permit = expect_allow(evaluate(&store_v1, &call));
+    assert_eq!(
+        permit.redeem(call, &store_team_v3).unwrap_err(),
+        PermitRedemptionError::PolicyVersionMismatch
+    );
+}

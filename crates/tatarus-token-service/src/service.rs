@@ -1690,6 +1690,75 @@ fn check_tool_binding(
     }
 }
 
+/// The exchange proof identifies the actor. The egress peer supplies the key
+/// binding, which can be different when a gateway forwards the request.
+struct ExchangePeer<'a> {
+    egress_peer: &'a PeerIdentity,
+    actor_cert: Certificate<'a>,
+    actor_pod: &'a PodUid,
+    forwarder: Option<(SpiffeId, PodUid)>,
+    actor_proof: ActorProof,
+}
+
+/// The parent and its caller as checked against the same tree and session.
+struct ExchangeTree {
+    caller_agent: MinimalAgentEntry,
+    audience_spiffe: Option<SpiffeId>,
+    snapshot: TxnRecord,
+    session_bound: Option<UnixMillis>,
+    window_anchor: UnixMillis,
+    high_assurance: bool,
+}
+
+/// The core mint and the network host must account for the same spend.
+struct ExchangeBudget<'a> {
+    limits: Vec<Limit>,
+    spend: Option<Spend<'a>>,
+    charge: Option<Box<CumulativeCharge>>,
+}
+
+/// Check the binding and size before hashing. A caller can omit the bytes
+/// when the tool does not require a cumulative spend.
+fn bound_request_bytes<'a>(
+    bytes: Option<&'a [u8]>,
+    binding: Option<&(OperationId, Sha256Digest)>,
+) -> Result<Option<&'a [u8]>, MintError> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let Some((operation, request_digest)) = binding else {
+        return Err(MintError::InvalidParameter(
+            "a canonical request is carried only with an operation binding",
+        ));
+    };
+    if bytes.len() > MCP_REQUEST_MAX {
+        return Err(MintError::InvalidParameter(
+            "the canonical request is larger than an MCP request may be",
+        ));
+    }
+    if sha256(bytes) != *request_digest {
+        return Err(MintError::RequestDigestMismatch(operation.clone()));
+    }
+    Ok(Some(bytes))
+}
+
+/// Preserve an unbounded session's existing lifetime selection, including
+/// the core's default, and never extend a shorter dispatch deadline.
+fn session_limited_lifetime(
+    lifetime: Option<Duration>,
+    session_bound: Option<UnixMillis>,
+    now: UnixMillis,
+) -> Result<Option<Duration>, MintError> {
+    let Some(at) = session_bound else {
+        return Ok(lifetime);
+    };
+    let left = at.since(now);
+    if left < MIN_TOKEN_LIFETIME {
+        return Err(MintError::TreeExpiredOrExhausted);
+    }
+    Ok(Some(lifetime.unwrap_or(TOKEN_MAX_TTL).min(left)))
+}
+
 struct RequiredPayment {
     route: PaymentRoute,
     scope: ScopeName,
@@ -3393,34 +3462,16 @@ impl TokenService {
             .ok_or_else(|| MintError::UnregisteredEntry(request.target_backend.as_str().to_owned()))
     }
 
-    /// The one exchange, with or without a proof.
-    fn exchange_inner(
-        &mut self,
-        req: ExchangeRequest,
-        roots: &TrustRoots,
+    /// Resolve the exchange peer after verifying the parent. A forwarded proof
+    /// consumes its nonce here, before the tree and target grant checks.
+    fn exchange_peer<'a>(
+        &self,
+        req: &'a ExchangeRequest,
         revocations: &RevocationSet,
         proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)>,
         now: UnixMillis,
-    ) -> Result<MintedToken, MintError> {
-        if req.requested_scopes.is_empty() {
-            return Err(MintError::InvalidParameter(
-                "requested_scopes must be non-empty",
-            ));
-        }
-        self.prune_working_certificates(now);
-        let requested_scope = scope_from_set(&req.requested_scopes)?;
-
-        let verified_parent = verify_token_cryptography_and_profile(
-            Some(&req.subject_token),
-            &self.issuer_uri,
-            &self.service_spiffe,
-            &self.published_certs,
-            roots,
-            now,
-        )?;
-        let parent = verified_parent.claims();
-
-        let (egress_peer, actor_cert, forwarder, mut actor_proof) = match &req.caller {
+    ) -> Result<ExchangePeer<'a>, MintError> {
+        let (egress_peer, actor_cert, forwarder, actor_proof) = match &req.caller {
             ExchangeCaller::Direct(peer) => {
                 (peer, Certificate::from(peer), None, ActorProof::AgentProven)
             }
@@ -3440,7 +3491,7 @@ impl TokenService {
                 )
             }
             ExchangeCaller::GatewayWithProof { peer, actor, proof } => {
-                let target_uri_for_proof = self.forwarded_target(&req, revocations, now)?;
+                let target_uri_for_proof = self.forwarded_target(req, revocations, now)?;
                 let gateway_pod = peer_pod(peer, now)?;
                 let Some((source, store)) = proof_ctx else {
                     return Err(MintError::HighAssuranceRequiresFreshPop);
@@ -3472,10 +3523,29 @@ impl TokenService {
             }
         };
 
-        let actor_spiffe = actor_cert.spiffe_id;
         let actor_pod = peer_pod(actor_cert, now)?;
         let _egress_pod = peer_pod(egress_peer, now)?;
+        Ok(ExchangePeer {
+            egress_peer,
+            actor_cert,
+            actor_pod,
+            forwarder,
+            actor_proof,
+        })
+    }
 
+    /// Check the audience, parent binding, tree, session and proof window.
+    fn exchange_tree(
+        &self,
+        req: &ExchangeRequest,
+        parent: &DelegationClaims,
+        peer: &ExchangePeer<'_>,
+        now: UnixMillis,
+    ) -> Result<ExchangeTree, MintError> {
+        let actor_cert = peer.actor_cert;
+        let actor_spiffe = actor_cert.spiffe_id;
+        let actor_pod = peer.actor_pod;
+        let actor_proof = peer.actor_proof;
         // Non-agentic backends and edge initiators may NEVER exchange downstream tokens (`DEL-080`).
         let Some(caller_agent) = self.catalog.agent_by_spiffe(actor_spiffe).cloned() else {
             if self
@@ -3551,6 +3621,26 @@ impl TokenService {
             return Err(MintError::RenewalWindowExpired);
         }
 
+        Ok(ExchangeTree {
+            caller_agent,
+            audience_spiffe,
+            snapshot: txn_snapshot,
+            session_bound,
+            window_anchor: parent_meta.window_anchor,
+            high_assurance: effective_high_assurance,
+        })
+    }
+
+    /// Resolve the target and check the caller's grant before consulting revocations.
+    fn exchange_target(
+        &self,
+        req: &ExchangeRequest,
+        parent: &DelegationClaims,
+        peer: &ExchangePeer<'_>,
+        tree: &ExchangeTree,
+        revocations: &RevocationSet,
+    ) -> Result<(ResourceUri, bool, Scope), MintError> {
+        let caller_agent = &tree.caller_agent;
         let (target_ns, target_spiffe, target_uri, target_is_agentic) = self
             .catalog
             .resolve_target(&req.target_backend)
@@ -3569,8 +3659,8 @@ impl TokenService {
             .all(|s| allowed_scopes.contains(s))
         {
             return Err(MintError::UnauthorizedScopes {
-                agent: caller_agent.name,
-                target: req.target_backend,
+                agent: caller_agent.name.clone(),
+                target: req.target_backend.clone(),
             });
         }
         let policy_max = scope_from_set(allowed_scopes)?;
@@ -3578,18 +3668,28 @@ impl TokenService {
         revocations.check(&RevocationQuery {
             txn: &parent.txn,
             sub: &parent.sub,
-            session_started_at: txn_snapshot.session_started_at,
-            actor_spiffe,
+            session_started_at: tree.snapshot.session_started_at,
+            actor_spiffe: peer.actor_cert.spiffe_id,
             actor_ns: &caller_agent.namespace,
-            actor_pod,
+            actor_pod: peer.actor_pod,
             target_backend: &req.target_backend,
             target_spiffe: &target_spiffe,
             target_ns: &target_ns,
             target_tool: req.target_tool.as_ref(),
-            advisory_label: txn_snapshot.advisory_label.as_deref(),
+            advisory_label: tree.snapshot.advisory_label.as_deref(),
         })?;
         revocations.check_actor_chain(parent.act.as_ref())?;
 
+        Ok((target_uri, target_is_agentic, policy_max))
+    }
+
+    /// Prepare the cumulative limits, spend and corresponding host charge together.
+    fn exchange_budget<'a>(
+        &self,
+        req: &'a ExchangeRequest,
+        subject: &Subject,
+        agent: &BackendName,
+    ) -> Result<ExchangeBudget<'a>, MintError> {
         // `RMP-037`, `TS2`: a tool the entry file marks as high-impact, or puts under a
         // cumulative limit, is called under a dispatch intent, so an exchange toward it names
         // its operation. An exchange toward a backend with such tools names the tool it is
@@ -3603,26 +3703,10 @@ impl TokenService {
             req.target_tool.as_ref(),
             req.operation_binding.as_ref(),
         )?;
-        let canonical_request: Option<&[u8]> =
-            match (&req.canonical_request, &req.operation_binding) {
-                (None, _) => None,
-                (Some(_), None) => {
-                    return Err(MintError::InvalidParameter(
-                        "a canonical request is carried only with an operation binding",
-                    ));
-                }
-                (Some(bytes), Some((operation, request_digest))) => {
-                    if bytes.len() > MCP_REQUEST_MAX {
-                        return Err(MintError::InvalidParameter(
-                            "the canonical request is larger than an MCP request may be",
-                        ));
-                    }
-                    if sha256(bytes) != *request_digest {
-                        return Err(MintError::RequestDigestMismatch(operation.clone()));
-                    }
-                    Some(bytes.as_slice())
-                }
-            };
+        let canonical_request = bound_request_bytes(
+            req.canonical_request.as_deref(),
+            req.operation_binding.as_ref(),
+        )?;
         let tool_limit = req
             .target_tool
             .as_ref()
@@ -3659,19 +3743,15 @@ impl TokenService {
         // future change to the policy shape must not silently omit a counter.
         let charge = match (limits.as_slice(), spend) {
             ([], None) => None,
-            ([user, agent], Some(spend))
+            ([user, agent_limit], Some(spend))
                 if user.counter() == tatarus_token::Counter::User
-                    && agent.counter() == tatarus_token::Counter::Agent
-                    && user.id() == agent.id()
-                    && user.ceiling() == agent.ceiling()
-                    && user.window() == agent.window() =>
+                    && agent_limit.counter() == tatarus_token::Counter::Agent
+                    && user.id() == agent_limit.id()
+                    && user.ceiling() == agent_limit.ceiling()
+                    && user.window() == agent_limit.window() =>
             {
-                Some(Box::new(CumulativeCharge::from_exchange(
-                    user,
-                    spend,
-                    &parent.sub,
-                    &caller_agent.name,
-                )))
+                let charge = CumulativeCharge::from_exchange(user, spend, subject, agent);
+                Some(Box::new(charge))
             }
             _ => {
                 return Err(MintError::InvalidParameter(
@@ -3680,61 +3760,23 @@ impl TokenService {
             }
         };
 
-        let caller_isolation = caller_agent.effective_isolation();
-        self.enforce_pod_state_isolation(
-            actor_spiffe,
-            actor_pod,
-            caller_isolation,
-            &parent.txn,
-            &parent.sub,
-        )?;
-        let merged_isolation = txn_snapshot.state_isolation.max(caller_isolation);
+        Ok(ExchangeBudget {
+            limits,
+            spend,
+            charge,
+        })
+    }
 
-        // If `parent` already had `act.is_some()` (e.g., `mint_root` minted `planner -> specialist`),
-        // `tatarus_token::exchange` requires `ActorProof::AgentProven` on multi-hop delegations; keep
-        // `actor_proof` exact so `tatarus_token::mint` enforces that invariant natively.
-        let _ = &mut actor_proof;
-
-        let callee_kind = if self.catalog.agent_by_name(&req.target_backend).is_some() {
-            CalleeKind::Agent
-        } else {
-            CalleeKind::tool_server(Some(target_is_agentic))
-        };
-
-        let core_caller = CoreCaller {
-            spiffe_id: actor_spiffe.clone(),
-            entry: Some(caller_agent.name),
-            pod_uid: actor_pod.clone(),
-            key: Some(Confirmation::SvidThumbprint(
-                *egress_peer.certificate_thumbprint(),
-            )),
-            proof: actor_proof,
-        };
-        // Rule 11 is the exchange's: a scope in this set is minted only to a token that carries
-        // an approval (`DEL-069`), and so is any scope toward an external sink while the tree's
-        // taint is not known (`DEL-068`). Both are what the entry file marks at the backend; an
-        // agent target marks neither.
-        let target_backend = self.catalog.backend_by_name(&req.target_backend);
-        let destructive = target_backend
-            .map(|backend| backend.destructive_scopes.clone())
-            .unwrap_or_default();
-        let external_sink = target_backend.is_some_and(|backend| backend.external_sink);
-        let core_target = CoreTarget {
-            resource: target_uri.clone(),
-            kind: callee_kind,
-            policy_max,
-            destructive,
-            high_assurance: effective_high_assurance,
-            external_sink,
-        };
-        // F118-1: an exchange that names an operation is for a high-impact call, so it is
-        // held to the dispatch intent on record for that operation: field by field as
-        // `Plan::bind` (`tatarus-token/src/mint.rs`) holds a mint under cumulative limits,
-        // and to the Registry entry and the tool the intent names. The core mint below reads
-        // the intent only for a call under limits, and checks the resource and not the entry
-        // and the tool, so the check is made here for every bound exchange. An operation with
-        // no intent, with two, or with one for another call mints nothing. Whether the
-        // operation already has its token is asked where the token is stored (`commit`).
+    /// Check the required payment route and the approval subject before
+    /// looking up the dispatch intent. Redemption stays with the mint.
+    fn exchange_approval_digest(
+        &self,
+        req: &ExchangeRequest,
+        parent: &DelegationClaims,
+        actor_spiffe: &SpiffeId,
+        target_uri: &ResourceUri,
+        now: UnixMillis,
+    ) -> Result<Option<Sha256Digest>, MintError> {
         // An exchange that carries an approval is for the one call the approvers signed for
         // (`ADR 0012`): the subject must name this tree, this user, this caller, this target
         // and this tool, and the call's dispatch intent, checked below, must have been written
@@ -3763,7 +3805,7 @@ impl TokenService {
                 let subject = &evidence.subject;
                 let names_this_call = subject.sub == parent.sub
                     && subject.txn == parent.txn
-                    && subject.target == target_uri
+                    && subject.target == *target_uri
                     && subject.backend == req.target_backend
                     && req.target_tool.as_ref() == Some(&subject.tool)
                     // Approval subjects list the root first. The verified parent
@@ -3777,6 +3819,27 @@ impl TokenService {
             }
             None => None,
         };
+        Ok(approval_h)
+    }
+
+    /// Validate the intent in field order and cap the token at the call deadline.
+    fn intent_lifetime(
+        &self,
+        req: &ExchangeRequest,
+        parent: &DelegationClaims,
+        actor_spiffe: &SpiffeId,
+        target_uri: &ResourceUri,
+        approval_h: Option<Sha256Digest>,
+        now: UnixMillis,
+    ) -> Result<Option<Duration>, MintError> {
+        // F118-1: an exchange that names an operation is for a high-impact call, so it is
+        // held to the dispatch intent on record for that operation: field by field as
+        // `Plan::bind` (`tatarus-token/src/mint.rs`) holds a mint under cumulative limits,
+        // and to the Registry entry and the tool the intent names. The core mint below reads
+        // the intent only for a call under limits, and checks the resource and not the entry
+        // and the tool, so the check is made here for every bound exchange. An operation with
+        // no intent, with two, or with one for another call mints nothing. Whether the
+        // operation already has its token is asked where the token is stored (`commit`).
         let lifetime = match &req.operation_binding {
             Some((operation, request_digest)) => {
                 let held = self
@@ -3786,7 +3849,7 @@ impl TokenService {
                 let intent = &held.intent;
                 let time_left = intent.call_deadline.since(now);
                 // The tool is the one the revocation check above was asked about.
-                let same_target = intent.target == target_uri
+                let same_target = intent.target == *target_uri
                     && held.backend == req.target_backend
                     && req.target_tool.as_ref() == Some(&held.tool);
                 let holds = [
@@ -3814,16 +3877,94 @@ impl TokenService {
             }
             None => None,
         };
-        let lifetime = match session_bound {
-            Some(at) => {
-                let left = at.since(now);
-                if left < MIN_TOKEN_LIFETIME {
-                    return Err(MintError::TreeExpiredOrExhausted);
-                }
-                Some(lifetime.unwrap_or(TOKEN_MAX_TTL).min(left))
-            }
-            None => lifetime,
+        Ok(lifetime)
+    }
+
+    /// The one exchange, with or without a proof.
+    fn exchange_inner(
+        &mut self,
+        req: ExchangeRequest,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)>,
+        now: UnixMillis,
+    ) -> Result<MintedToken, MintError> {
+        if req.requested_scopes.is_empty() {
+            return Err(MintError::InvalidParameter(
+                "requested_scopes must be non-empty",
+            ));
+        }
+        self.prune_working_certificates(now);
+        let requested_scope = scope_from_set(&req.requested_scopes)?;
+
+        let verified_parent = verify_token_cryptography_and_profile(
+            Some(&req.subject_token),
+            &self.issuer_uri,
+            &self.service_spiffe,
+            &self.published_certs,
+            roots,
+            now,
+        )?;
+        let parent = verified_parent.claims();
+
+        let peer = self.exchange_peer(&req, revocations, proof_ctx, now)?;
+        let tree = self.exchange_tree(&req, parent, &peer, now)?;
+        let (target_uri, target_is_agentic, policy_max) =
+            self.exchange_target(&req, parent, &peer, &tree, revocations)?;
+        let budget = self.exchange_budget(&req, &parent.sub, &tree.caller_agent.name)?;
+
+        let actor_spiffe = peer.actor_cert.spiffe_id;
+        let actor_pod = peer.actor_pod;
+        let actor_proof = peer.actor_proof;
+        let caller_isolation = tree.caller_agent.effective_isolation();
+        self.enforce_pod_state_isolation(
+            actor_spiffe,
+            actor_pod,
+            caller_isolation,
+            &parent.txn,
+            &parent.sub,
+        )?;
+        let merged_isolation = tree.snapshot.state_isolation.max(caller_isolation);
+
+        let callee_kind = if self.catalog.agent_by_name(&req.target_backend).is_some() {
+            CalleeKind::Agent
+        } else {
+            CalleeKind::tool_server(Some(target_is_agentic))
         };
+
+        let core_caller = CoreCaller {
+            spiffe_id: actor_spiffe.clone(),
+            entry: Some(tree.caller_agent.name),
+            pod_uid: actor_pod.clone(),
+            key: Some(Confirmation::SvidThumbprint(
+                *peer.egress_peer.certificate_thumbprint(),
+            )),
+            // Pass the proof through unchanged for the core mint's multi-hop rule.
+            proof: actor_proof,
+        };
+        // Rule 11 is the exchange's: a scope in this set is minted only to a token that carries
+        // an approval (`DEL-069`), and so is any scope toward an external sink while the tree's
+        // taint is not known (`DEL-068`). Both are what the entry file marks at the backend; an
+        // agent target marks neither.
+        let target_backend = self.catalog.backend_by_name(&req.target_backend);
+        let destructive = target_backend
+            .map(|backend| backend.destructive_scopes.clone())
+            .unwrap_or_default();
+        let external_sink = target_backend.is_some_and(|backend| backend.external_sink);
+        let core_target = CoreTarget {
+            resource: target_uri.clone(),
+            kind: callee_kind,
+            policy_max,
+            destructive,
+            high_assurance: tree.high_assurance,
+            external_sink,
+        };
+
+        let approval_h =
+            self.exchange_approval_digest(&req, parent, actor_spiffe, &target_uri, now)?;
+        let lifetime =
+            self.intent_lifetime(&req, parent, actor_spiffe, &target_uri, approval_h, now)?;
+        let lifetime = session_limited_lifetime(lifetime, tree.session_bound, now)?;
         let bound_operation = req
             .operation_binding
             .as_ref()
@@ -3859,7 +4000,7 @@ impl TokenService {
         let inputs = MintInputs {
             issuer: &self.issuer_uri,
             caller: &core_caller,
-            audience_identity: audience_spiffe.as_ref(),
+            audience_identity: tree.audience_spiffe.as_ref(),
             target: Some(&core_target),
             // The service reads no taint record for the tree: there is none to read, and a
             // missing record counts as fully tainted (`DEL-068`, `ExchangeContext::taint`).
@@ -3872,8 +4013,8 @@ impl TokenService {
             // `approval_h` or a value from the request: those are a node's claims, and only a
             // digest the service computed and the ticket signed for goes here.
             approval: redemption.as_ref().map(|redemption| redemption.h),
-            limits: &limits,
-            spend,
+            limits: &budget.limits,
+            spend: budget.spend,
         };
 
         let certified_working = verify_key_certificate(
@@ -3890,13 +4031,13 @@ impl TokenService {
         let next_window_anchor = if actor_proof == ActorProof::AgentProven {
             now
         } else {
-            parent_meta.window_anchor
+            tree.window_anchor
         };
         let pending_meta = IssuedTokenMeta {
             actor_spiffe: actor_spiffe.clone(),
             target_backend: req.target_backend.clone(),
             target_tool: req.target_tool.clone(),
-            forwarder,
+            forwarder: peer.forwarder,
             operation_binding: req.operation_binding.clone(),
             window_anchor: next_window_anchor,
             renewed: false,
@@ -3935,7 +4076,7 @@ impl TokenService {
             compact_jws: issued.token,
             claims: issued.claims,
             mint_record,
-            charge,
+            charge: budget.charge,
             takeback: Takeback::Exchange,
             approval_use: redemption.map(|redemption| redemption.approval_use),
         })
@@ -4434,6 +4575,84 @@ fn percentile(sorted: &[u64], pct: usize) -> u64 {
         .saturating_sub(1)
         .min(sorted.len().saturating_sub(1));
     sorted.get(idx).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod exchange_plan_tests {
+    use super::*;
+
+    const NOW: UnixMillis = UnixMillis(1_800_000_000_000);
+
+    #[test]
+    fn binding_accepts_optional_bytes_and_the_inclusive_size_limit() {
+        let operation = OperationId::parse("op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0001").unwrap();
+        let bytes = vec![0; MCP_REQUEST_MAX];
+        let binding = (operation, sha256(&bytes));
+
+        assert_eq!(bound_request_bytes(None, None), Ok(None));
+        assert_eq!(bound_request_bytes(None, Some(&binding)), Ok(None));
+        assert_eq!(
+            bound_request_bytes(Some(&bytes), Some(&binding)),
+            Ok(Some(bytes.as_slice()))
+        );
+    }
+
+    #[test]
+    fn byte_checks_report_missing_binding_then_size_then_digest() {
+        let operation = OperationId::parse("op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0001").unwrap();
+        let binding = (operation, sha256(b"{}"));
+        let mut bytes = vec![0; MCP_REQUEST_MAX];
+        bytes.push(0);
+
+        assert_eq!(
+            bound_request_bytes(Some(&bytes), None),
+            Err(MintError::InvalidParameter(
+                "a canonical request is carried only with an operation binding",
+            ))
+        );
+        assert_eq!(
+            bound_request_bytes(Some(&bytes), Some(&binding)),
+            Err(MintError::InvalidParameter(
+                "the canonical request is larger than an MCP request may be",
+            ))
+        );
+        assert_eq!(
+            bound_request_bytes(Some(b"[]"), Some(&binding)),
+            Err(MintError::RequestDigestMismatch(binding.0))
+        );
+    }
+
+    #[test]
+    fn session_deadline_preserves_the_default_and_only_shortens_a_call() {
+        let short = Some(Duration::from_secs(5));
+        let long = Some(Duration::from_secs(15));
+        let beyond_max = Some(Duration::from_secs(120));
+        for (call, session, expected) in [
+            (None, None, None),
+            (short, None, short),
+            (None, beyond_max, Some(TOKEN_MAX_TTL)),
+            (None, short, short),
+            (short, long, short),
+            (long, short, short),
+        ] {
+            let bound = session.map(|left| NOW.plus(left));
+            assert_eq!(session_limited_lifetime(call, bound, NOW), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn exactly_one_second_left_in_the_session_is_sufficient() {
+        let expiry = NOW.plus(Duration::from_secs(1));
+        assert_eq!(
+            session_limited_lifetime(None, Some(expiry), NOW),
+            Ok(Some(Duration::from_secs(1)))
+        );
+        let later = NOW.plus(Duration::from_millis(1));
+        assert_eq!(
+            session_limited_lifetime(None, Some(expiry), later),
+            Err(MintError::TreeExpiredOrExhausted)
+        );
+    }
 }
 
 #[cfg(test)]

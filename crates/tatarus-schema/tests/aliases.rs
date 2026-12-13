@@ -787,3 +787,72 @@ fn aliased_names_are_refused_inside_muted_and_short_circuited_branches_and_turki
         aliased("/\u{0131}d")
     );
 }
+
+#[test]
+fn s7_const_and_enum_case_folded_object_keys_are_refused_under_not() {
+    // Known limit S7: `{"not": {"const": {"force": true}}}` must not let
+    // `{"Force": true}` or Turkish-folded twins slip past.
+    let not_const = compiled(json!({
+        "not": {"const": {"force": true}}
+    }));
+    assert!(accepts(&not_const, json!({"force": false})));
+    assert_eq!(
+        violations(&not_const, json!({"Force": true})),
+        aliased("/Force")
+    );
+    assert_eq!(
+        violations(&not_const, json!({"FORCE": false})),
+        aliased("/FORCE")
+    );
+
+    // Same for `enum` object members under `not`.
+    let not_enum = compiled(json!({
+        "not": {"enum": [{"force": true}, {"admin": true}]}
+    }));
+    assert!(accepts(&not_enum, json!({"force": false})));
+    assert_eq!(
+        violations(&not_enum, json!({"Admin": true})),
+        aliased("/Admin")
+    );
+
+    // Nested objects inside `const` and `enum` under `not`.
+    let nested_const = compiled(json!({
+        "not": {"const": {"options": {"force": true}}}
+    }));
+    assert!(accepts(&nested_const, json!({"options": {"force": false}})));
+    assert_eq!(
+        violations(&nested_const, json!({"options": {"Force": true}})),
+        aliased("/options/Force")
+    );
+
+    let nested_enum = compiled(json!({
+        "not": {"enum": [{"items": [{"id": 1}]}]}
+    }));
+    assert!(accepts(&nested_enum, json!({"items": [{"id": 2}]})));
+    assert_eq!(
+        violations(&nested_enum, json!({"items": [{"\u{0130}d": 1}]})),
+        aliased("/items/0/\u{0130}d")
+    );
+
+    // Colliding case-folded keys inside `enum` are refused at compile time.
+    let colliding = tatarus_canon::from_serde_json(&json!({
+        "enum": [{"force": true}, {"Force": false}]
+    }))
+    .unwrap();
+    assert!(compile(&colliding, &Limits::DEFAULT).is_err());
+}
+
+#[test]
+fn array_patterns_check_nested_member_names_under_not() {
+    for pattern in [
+        json!({"const": [{"name": "one"}]}),
+        json!({"enum": [[{"name": "one"}]]}),
+    ] {
+        let schema = compiled(json!({"not": pattern}));
+        assert!(accepts(&schema, json!([{"name": "two"}])));
+        assert_eq!(
+            violations(&schema, json!([{"Name": "two"}])),
+            aliased("/0/Name")
+        );
+    }
+}

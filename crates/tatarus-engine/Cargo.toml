@@ -30,6 +30,10 @@ proptest.workspace = true
 criterion.workspace = true
 tatarus-canon = { path = "../tatarus-canon", version = "0.1.0" }
 
+[[example]]
+name = "security_benchmark"
+test = true
+
 [[bench]]
 name = "engine_bench"
 harness = false
