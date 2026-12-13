@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
+import qualify_1a  # noqa: E402
 import release_gate  # noqa: E402
 import release_rebuild as rebuild  # noqa: E402
 
@@ -69,7 +70,7 @@ def review_record(build: dict, dashboard: dict, deployment: Path, environment: s
     claims = acceptance.release_observations(dashboard, candidate)
     # A stable reference can still serve different bytes after review. Sign
     # the exact report or signed evidence index for each claim as well.
-    reports = {key: digest(proofs / key, 32 << 20) for key in acceptance.RELEASE_1A}
+    reports = qualify_1a.collect(proofs, candidate, claims)["reports_sha256"]
     return encode({
         "schema": REVIEW, "build": build, "candidate": candidate,
         "claims": claims, "reports_sha256": reports,

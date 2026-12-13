@@ -32,7 +32,8 @@ Each claim has one of three states.
 
 **Progress is the number of claims shown on the path. Today that number is 0 of 10.**
 The [acceptance matrix](traceability/acceptance.json) has no deployment candidate or recorded
-results. The [evidence guide](traceability/acceptance.md) describes how to register a run.
+results. [Check the measured observations](how-to/qualify-release-1a.md) before
+[registering a run](traceability/acceptance.md).
 
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
 Token Service and first-party connector over loopback. The default route reads a record. With a
@@ -198,12 +199,15 @@ the record is written.
   low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
   reopens local WAL stores to check acknowledged records. High-impact calls are outside this pilot.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
-  can return `OutcomeRecord::Unrecorded` to its adapter. The
-  [server](../crates/tatarus-extproc-server/src/deployment/mod.rs) logs the operation and failure
-  without a durable retry queue. Caller notification and recovery still need deployment evidence.
-  Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown in a library** for the intent. Outcome recording remains best effort.
-  The server reports gaps to operators.
+  can return `OutcomeRecord::Unrecorded` to its adapter.
+  [PR #425](https://github.com/aisecnomad/Nexus-TatarusGate/pull/425) adds a persistent
+  journal and caller notification to the processing server. On a candidate containing
+  that change, check the signal at the client and recovery of the signed record after
+  restart with the same writer identity and volume. A crash before local staging or
+  loss of the response still requires independent backend reconciliation. Never infer
+  that a missing outcome means it is safe to repeat the business action.
+- State: **Shown in a library** for the intent. The deployed caller signal, recovered
+  outcome and single backend effect remain to be demonstrated.
 
 ### RC-8. The floor check is probes and structural subsumption
 

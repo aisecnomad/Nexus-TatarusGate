@@ -1,0 +1,148 @@
+# Check Release 1a observations
+
+Collect observations for the [one-cluster path](../release-contract.md#the-path)
+from an approved deployment. Keep the manifest, five binary hashes, backend
+journal, floor, service inventory, time source, collection plan and independent
+receipts under change control. Do not put credentials, real customer data or
+private evidence in Git. Retain failed runs as well as the selected run.
+
+Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
+dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and
+`DEPLOYMENT` to the immutable manifest actually installed. Set `ENVIRONMENT`
+from the release request. Authenticate the evidence before staging it under
+`PROOFS`. Run from a private directory.
+
+```sh
+set -eu
+umask 077
+check_observations() {
+  python3 -I "$POLICY/tools/traceability/qualify_1a.py" \
+    --deployment "$DEPLOYMENT" --commit "$COMMIT" --environment "$ENVIRONMENT" \
+    --proofs "$PROOFS" "$@"
+}
+check_observations --claim RC-7
+check_observations --include-series > "$OUT/observations.json"
+```
+
+The first command checks one claim in isolation. The second requires all ten,
+joins the reviewed operations across claims and includes the slowest connected
+gateway per drill. Any missing or inconsistent input stops the check with
+nonzero status. Discard incomplete output. On success the output contains
+candidate, proposed results, index hashes and computed measurements.
+`release_authorized` is always false. The checker contacts no service and
+writes no acceptance status.
+
+Compare every result to the authenticated source, including the deployment
+inventory, full population of calls, policy and outages. A checker cannot
+establish who collected a file, that measurements cover every live dependency
+or that the deployment matches the manifest. Obtain independent review of
+these facts. Record accepted observations and their conditions under the
+[dashboard procedure](../traceability/acceptance.md). The [candidate
+preflight](review-release-candidate.md) repeats the checks before signing.
+A new attempt requires an updated index and new reviews.
+
+## Files in PROOFS
+
+Use UTF-8 JSON, unique object keys, regular files up to 32 MiB each, lowercase
+SHA-256 hex digests and integer counters. Use opaque labels for identities,
+destinations and operations. Keep the label mapping with the reviewer. An
+example of each data structure is in the
+[offline fixture](../../tools/traceability/test_qualify_1a.py). Its synthetic
+values and shortened window are for unit tests only.
+
+Each file named `RC-1` through `RC-10` is an index with four fields.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `tatarus.release-evidence.v1` |
+| `claim` | File name |
+| `result` | Exact [acceptance result](../traceability/acceptance.md#interpreting-results), with candidate, level, conditions, outcome and stable evidence link |
+| `capture_sha256` | Digest of the corresponding file with the suffix `.capture` |
+
+For RC-1 through RC-9, the capture fields are `schema` equal to
+`tatarus.capture.v1`, `claim`, the same `candidate`, `scope` equal to
+`measured`, and `observations` as specified below. For RC-10 use the original
+route capture directly. The verifier accepts only a passing observation on
+the declared deployment. Keep lower-level evidence and failed runs in the
+engineering register and evidence store.
+
+## Observation fields
+
+Each named case below has `attempts` and `accepted`. Record a positive number
+of attempts. For a positive case every attempt must produce the expected event.
+For a negative case the event count must be zero.
+
+* **RC-1** records backend handler arrivals. Positive cases are `connector_read`
+  and `connector_annotation`. Negative cases are `workload`, `proxy`,
+  `workload_with_credential` and `proxy_with_credential`. Use the independently
+  collected backend record, including all scheduled cases.
+* **RC-2** contains `floor_sha256` of the installed Cedar source and `checks`
+  for dispatch. Positive is `permitted`. Negative cases are `floor_denial` and
+  `evaluation_error`. The reviewed source must match the installed floor.
+* **RC-3** contains ordered `hops` and negative acceptance `checks` for
+  `extra_audience`, `wider_scope`, `later_expiry` and `wrong_key`.
+  For each exchange provide a unique `id`, `audiences` array, `expected_audience`,
+  `caller_key_sha256`, `bound_key_sha256`, `issued_ms`, `expires_ms`,
+  `parent_expires_ms`, and arrays `granted_scopes` and `permitted_scopes`.
+  Derive the last array independently from the approved destination mapping.
+  Use the same time base throughout the chain and account for clock error.
+* **RC-4** records dispatch. Positive is `granted`. Negative cases are
+  `outside_task` and `benign_override`.
+* **RC-5** contains negative effect `checks` for `changed_body`,
+  `changed_destination` and `changed_operation`. Under `operations` supply
+  both `read` and `annotation`. For each, compare the same `operation` ID,
+  `body_sha256` and `audience` at `decision`, `intent`, `mint`, `dispatch`
+  and `backend`. Derive these independently at each boundary. The receiver's
+  own journal must establish the effect.
+* **RC-6** uses the drill format below.
+* **RC-7** includes positive `checks` for `caller_notified` and
+  `restart_reconciled` and a negative dispatch check for `without_intent_quorum`.
+  Record the recovered `operation` ID, `pending` and `recovered` signed outcome
+  digests, `backend_effects`, `missing_before` and `missing_after`. Verify one
+  effect and a transition from one missing outcome to zero across restart.
+* **RC-8** includes `floor_sha256` as in RC-2 and publication `checks`.
+  Positive is `unchanged`. Negative cases are `weaker_probe`, `weaker_corpus`
+  and `weaker_structure`.
+* **RC-9** contains `records` with unique ID arrays for `intent`, `mint`,
+  `approval`, `outcome` and `receipt`. Use the successfully dispatched cohort
+  from RC-5 and RC-7, with approvals for the operations that require them.
+  Include positive `checks` for detection of each missing or altered record
+  type, named `detected_intent` through `detected_receipt`. Separately account
+  for legitimate pre-dispatch refusals and all other operations.
+* **RC-10** uses the [paired route format](measure-route-latency.md).
+  Place the exact reviewed plan in `RC-10.plan` and the original measured
+  capture in `RC-10.capture`. The checker recomputes both p99 measures for
+  every condition, retains errors and requires successful calls in both
+  normal-load arms. Review sample sufficiency, errors, dependency coverage
+  and the agreed latency budget before accepting a result.
+
+## RC-6 drill series
+
+For the selected rolling 30 days, include `start_ms` (UTC epoch),
+`deadline_ns` for the route, `boundary` and `days`. The last field is a list
+of 30 ordered daily file digests for `RC-6.00` through `RC-6.29`. Each daily
+file contains `schema` equal to `tatarus.drill-day.v1`, `scope` equal to
+`measured`, the same `candidate`, `rosters` mapping inventory names to arrays
+of gateway labels, and `drills` with one row per successive minute. Verify
+the roster in force against signed inventory for each drill.
+
+Each row gives the durable `commit_ms`, a `roster` name, `last_mint_ns`
+and a `gateways` object keyed by every registered gateway. Event times
+ending in `_ns` other than the deadline are **signed offsets** from durable
+commit. Use null for an observed absence of mint, dispatch or arrival.
+Missing telemetry is inconclusive. Never translate it into a null observation.
+
+A `connected` gateway has `state`, `first_deny_ns`, `last_dispatch_ns` and
+`last_arrival_ns`. Record the last arrival independently at the backend.
+The nearest-rank p99 uses every connected pair. Negative or absent last
+dispatch contributes zero elapsed time. First denial is reported separately.
+RC-6 requires dispatch p99 strictly below one second. Verify synchronized
+clocks, post-commit observation duration and any in-flight work externally.
+
+For `stale` and `unverified`, include `state`, `age_ms`, and the admitted
+counts `writes`, `high_impact`, `delegations`, `new_trees` and `existing_reads`.
+A stale node has an age of at least 5,000 ms and admits only eligible
+existing reads. An unverified node has null age and admits nothing.
+Under `boundary` supply a separate observation for each of `stale` at
+exactly 5,000 ms and `unverified`. Retain the corresponding workload
+receipts for review, even in a fully connected fleet.
