@@ -30,10 +30,17 @@ Each claim has one of three states.
 | Shown in a library | A test in this repository shows the property for a library called in-process. No deployment has been tested, so this is not evidence about the path. |
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
-**Progress is the number of claims shown on the path. Today that number is 0 of 10.** No binary in
-this repository puts the decision path in front of a backend
-([ADR 0018](adr/0018-the-decision-path-is-a-library.md)) and no path runs the connector. The floor text
-ships (`crates/tatarus-policy/floor/release-1a.cedar`) but nothing installs it on a path.
+**Progress is the number of claims shown on the path. Today that number is 0 of 10.**
+The [acceptance matrix](traceability/acceptance.json) has no deployment candidate or recorded
+results. The [evidence guide](traceability/acceptance.md) describes how to register a run.
+
+The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
+Token Service and first-party connector over loopback. The default route reads a record. With a
+separately signed task it can add a note that an operator can retract. The
+[wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
+the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
+an in-memory backend. The service binary startup and Unix socket tests run separately. These checks leave
+deployment isolation, recovery and independent reconciliation open.
 
 ## The claims
 
@@ -45,13 +52,11 @@ dispatch the gateway authorised.
 - Falsified by: a request sent to the backend from the agent's network position, or from the
   proxy's, that reaches the backend's handler, with or without a credential captured from the
   path.
-- Today: the connector exists as `crates/tatarus-connector`: an OAuth resource server behind
-  mutual TLS that accepts only a credential minted for its own audience and bound to the
-  presenting gateway's certificate, spends it once per body, offers one read and one reversible
-  write, and alone holds the backend credential, which it presents over a peer-checked Unix
-  socket. `tests/connector_path.rs`, `tests/mtls_path.rs` and `tests/uds_backend.rs` show each
-  refusal. Nothing yet runs it on a path: `examples/envoy-baseline` still hands a fixture backend
-  a synthetic credential, and the falsifier has not been run against a deployed route.
+- The [connector tests](../crates/tatarus-connector/tests/) cover audience and certificate checks
+  (`connector_path.rs`, `mtls_path.rs`) and access to the backend through a peer-checked Unix
+  socket (`uds_backend.rs`). The [loopback test](../crates/tatarus-extproc-server/tests/token_exchange/live.rs)
+  sends requests through stock Envoy to the connector with an in-memory backend. It cannot establish
+  isolation of the real backend from the workload and proxy in the target cluster.
 - State: **Not met.**
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened
@@ -61,14 +66,15 @@ permit what the shipped platform floor forbids. Any evaluation error is a deny.
 
 - Falsified by: a call the shipped floor forbids being dispatched on the path under any team
   bundle; or an evaluation error followed by a dispatch.
-- Today: the floor ships as `crates/tatarus-policy/floor/release-1a.cedar`, exported as
-  `RELEASE_1A_FLOOR`. `crates/tatarus-policy/tests/shipped_floor.rs` evaluates each of its rules
-  under a team permit; `crates/tatarus-pap/tests/shipped_floor_proofs.rs` proves and signs it with
-  two policy signers on a Registry-generated schema and refuses a quietly weakened copy.
-  `errors_deny.rs`, `decision_table.rs`, `proofs_and_lint.rs` and
-  `crates/tatarus-engine/tests/eight_gate_slice.rs` cover the evaluator and the proofs in general.
-- State: **Shown in a library.** The floor exists; it is not yet installed in a running Engine on
-  the path.
+- [Policy tests](../crates/tatarus-policy/tests/shipped_floor.rs) exercise the shipped floor under
+  a team permit. [Publication tests](../crates/tatarus-pap/tests/shipped_floor_proofs.rs) cover
+  proving and signing it. The [server loader](../crates/tatarus-extproc-server/src/files.rs)
+  compares the signed floor byte for byte with `RELEASE_1A_FLOOR` before advancing the version
+  guard. [Input tests](../crates/tatarus-extproc-server/tests/inputs.rs) reject a substitute
+  even with two valid signatures. The [service test](../crates/tatarus-extproc-server/tests/service_binary.rs)
+  starts the binary from signed files separately from the loopback pilot.
+- State: **Shown in a library.** The candidate still needs an installed floor digest and the
+  policy tests on its deployed route.
 
 ### RC-3. Authority only narrows
 
@@ -77,8 +83,11 @@ the earlier of the parent's expiry and 60 seconds, and is bound to the caller's 
 
 - Falsified by: a token accepted at a hop that names a second audience, a wider scope or a later
   expiry than its parent, or that is presented without proof of the bound key.
-- Today: `crates/tatarus-token-service/tests/phase1_attack_matrix.rs` and the shared corpus
-  `conformance/vectors/token-profile.json`.
+- The [Token Service matrix](../crates/tatarus-token-service/tests/phase1_attack_matrix.rs) and
+  the [shared corpus](../conformance/vectors/token-profile.json) exercise delegation rules.
+  The [exchange integration test](../crates/tatarus-extproc-server/tests/token_exchange.rs)
+  checks that the backend accepts the exchanged credential from the bound gateway. A deployment
+  still needs evidence for audience, scope, expiry and sender at each hop.
 - State: **Shown in a library.**
 
 ### RC-4. Untrusted content cannot grant authority
@@ -166,8 +175,11 @@ claimed.
   `crates/tatarus-pep/tests/fail_closed.rs`. The specification's ladder, which lets an additive
   internal write on a live tree continue for 15 minutes, is kept as `Freshness::permits` and is
   not what the path applies ([deviation D16](kernel/deviations.md)). It is pinned by
-  `crates/tatarus-revocation/tests/freshness.rs`. The drills under `examples/` run on one machine
-  and are rehearsals. No 30-day figure exists.
+  `crates/tatarus-revocation/tests/freshness.rs`.
+- [Gateway](../crates/tatarus-extproc-server/tests/inputs.rs) and
+  [Token Service](../crates/tatarus-tokend/tests/revocation_view.rs) tests exercise recovery of
+  revocation state after restart. The local drills under `examples/` supply no 30-day deployment
+  series or separate measurement of the last arrival at the deployed backend.
 - State: **Shown in a library** for the disconnected-node rule. **Not met** for every measured figure.
 
 ### RC-7. No record, no action
@@ -180,18 +192,18 @@ the record is written.
 - Falsified by: a high-impact dispatch on the path while the intent log is unavailable; a
   dispatched call for which no intent can be found; or a call whose outcome could not be recorded
   and that neither the caller nor reconciliation is told about.
-- Today: `crates/tatarus-dispatch-record/tests/dispatch_record.rs` writes the intent to a quorum
-  before the payload leaves, and refuses with 503 and no dispatch when the log is unavailable,
-  short of quorum or past its deadline. When the quorum is lost after the effect, the same suite
-  shows `OutcomeRecord::Unrecorded` and a reconciliation finding. Nothing retries that record on
-  its own, so the outcome of such a call stays unknown until a caller retries it. On the Envoy
-  path the same holds in a library test (`crates/tatarus-extproc/tests/wal_intent.rs`): the
-  payload leaves only through a value that also holds the intent, each way of ending that value
-  writes the matching signed outcome before the result is handed back, a call the recorder's
-  policy would leave unrecorded is refused, and an outcome that found no quorum is returned to
-  the adapter to retry while reconciliation reports the intent. No server runs that path yet.
-- State: **Shown in a library** for the intent. The outcome half is a best effort with a
-  reported gap, not a guarantee.
+- [Recorder tests](../crates/tatarus-dispatch-record/tests/dispatch_record.rs) cover high-impact
+  calls and recovery of a missing outcome by retrying the signed record. The
+  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange/live.rs) covers a
+  low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
+  reopens local WAL stores to check acknowledged records. High-impact calls are outside this pilot.
+- When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
+  can return `OutcomeRecord::Unrecorded` to its adapter. The
+  [server](../crates/tatarus-extproc-server/src/deployment/mod.rs) logs the operation and failure
+  without a durable retry queue. Caller notification and recovery still need deployment evidence.
+  Reconcile an unknown result with the backend before retrying an action.
+- State: **Shown in a library** for the intent. Outcome recording remains best effort.
+  The server reports gaps to operators.
 
 ### RC-8. The floor check is probes and structural subsumption
 
@@ -203,10 +215,10 @@ solver is a dependency of this workspace ([deviation D13](kernel/deviations.md))
 
 - Falsified by: a candidate floor that permits a request the previous floor forbade and is signed
   without the two-signer exception.
-- Today: `crates/tatarus-pap/tests/proofs_and_lint.rs` and `floor_scope_retype.rs`. One gap is
-  known: on an update, a candidate floor that adds a rule which can never apply is accepted, while
-  every receiver loads a floor strictly and refuses it. The result is a signed floor that nothing
-  installs, which fails closed.
+- [Publication proofs](../crates/tatarus-pap/tests/proofs_and_lint.rs) exercise the checks.
+  The [floor regression test](../crates/tatarus-pap/tests/floor_scope_retype.rs) verifies that
+  both the publisher and receiver reject a candidate with a rule the validator finds impossible.
+  Removing such a rule from an older floor requires the explicit exception.
 - State: **Shown in a library.**
 
 ### RC-9. Reconciliation shows that the gateway's own records agree
@@ -218,9 +230,16 @@ or acts differently from what it reports, is not found by it.
 
 - Falsified by: removing or altering any one of those records for an operation and reconciliation
   reporting no finding.
-- Today: `crates/tatarus-wal/src/reconcile.rs` and
-  `crates/tatarus-audit-ledger/tests/reconciliation.rs`. No reader merges every replica
-  ([known limit W9](kernel/known-limits.md)).
+- [`UnionReader`](../crates/tatarus-wal/src/union.rs) reads every configured replica and checks
+  prior history against a signed checkpoint on subsequent scans. The
+  [replica tests](../crates/tatarus-wal/tests/suite/e2e.rs) cover a lone intent, an unavailable
+  replica and changes to previously witnessed history. The
+  [Audit Ledger](../crates/tatarus-audit-ledger/src/reconcile_bridge.rs) exposes
+  `reconcile_replica_union`. Its [tests](../crates/tatarus-audit-ledger/tests/reconciliation.rs)
+  check the signing identity and pinned tool on execution receipts.
+- The [reconciliation procedure](how-to/reconcile-replicas.md) requires an independent checkpoint
+  store and an operator-scheduled scan. A local WAL recovery check cannot establish a complete join
+  with deployed receipts or confirm what changed at the backend.
 - State: **Shown in a library.**
 
 ### RC-10. Latency is gated on the deployed route
@@ -230,9 +249,10 @@ under representative load, measured again with each dependency failing in turn.
 
 - Falsified by: a release whose published figure came from anything other than that route, or
   that has no figure for a failing dependency.
-- Today: `crates/tatarus-policy/tests/latency.rs` gates policy evaluation alone at 600 µs, and
-  `crates/tatarus-engine/benches/engine_bench.rs` measures the engine in-process. Neither is the
-  route, and neither is published as a release figure.
+- The [policy test](../crates/tatarus-policy/tests/latency.rs) gates policy evaluation alone
+  at 600 µs. The [engine benchmark](../crates/tatarus-engine/benches/engine_bench.rs) runs
+  in process. [Component measurements](kernel/measurements.md#policy-evaluation) leave the
+  [matched deployment runs](traceability/acceptance.md#performance-evidence) open.
 - State: **Not met.** No latency figure is claimed.
 
 ## Changing this page

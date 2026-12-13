@@ -1,6 +1,20 @@
 schema_version: 1
 branch: main
 evidence:
+- requirement: PRIN-028
+  covers: partial
+  tests:
+  - tatarus-token-service::approval_redemption::token_service_ceremony::only_the_service_challenge_and_confirmed_notice_allow_one_mint
+  - tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched
+  - tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject
+  shows: >-
+    The signing page challenge matches the encoding of the challenge ID and the subject digest
+    H. After a software assertion succeeds, changing the arguments prevents the exchange. The
+    unchanged subject yields one mint. Separate exchanges reject a different target or tool and
+    leave the ticket usable for its original call.
+  not_shown: >-
+    The tests use software credentials and exercise the Token Service in process. They do not
+    compare the signed subject with the final effect at a deployed backend.
 - requirement: PRIN-031
   covers: partial
   tests:
@@ -12,6 +26,32 @@ evidence:
   not_shown: 'Freshness is counted from the moment the desk issued the challenge, not from page load. The signing page asks for its challenge only when the approver clicks, so a page that was loaded long before is not refused for its age; only a signature more than five minutes after its challenge was issued is. No test signs at six minutes after page load.
 
     '
+- requirement: PRIN-038
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential
+  - tatarus-extproc::wal_intent::a_wal_without_quorum_stops_the_call_and_no_credential_is_asked_for
+  - tatarus-extproc::wal_intent::replicas_that_never_answer_stop_the_call_at_the_wal_deadline
+  shows: >-
+    For a destructive financial call, at least two replicas acknowledge the signed intent before
+    the adapter requests a credential. With a single acknowledgement or three silent replicas,
+    the adapter returns 503 without asking for a credential.
+  not_shown: >-
+    The exchange and replica replies are scripted. There is no 1,000-call timing run, gateway
+    process interruption or subsequent read of the target.
+- requirement: PRIN-039
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential
+  - tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry
+  - tatarus-extproc::wal_intent::a_sent_call_that_is_dropped_leaves_its_intent_for_reconciliation_to_report
+  shows: >-
+    The adapter records a committed financial operation and records an unanswered one as
+    unknown, each under its intent’s operation ID. Dropping a sent call leaves an intent with no
+    outcome and reconciliation reports it.
+  not_shown: >-
+    These are separate in-process calls. They do not exercise a process crash or measure outcome
+    completeness across 1,000 calls.
 - requirement: PRIN-079
   covers: partial
   tests:
@@ -104,6 +144,19 @@ evidence:
   - tatarus-trace::export::spans_reach_the_collector_as_otlp_json_in_their_trace_and_under_their_parent
   shows: 'tatarus-trace reads a W3C traceparent and sends the next hop a traceparent of the same trace with the gateway span as parent. Spans are exported as OTLP/HTTP JSON over mutual TLS, carry the trace ID of the inbound traceparent, and name their parent span; spans inside the gateway span are in the same trace under it.'
   not_shown: 'No binary, Engine or enforcement point calls the library, so no request through a deployed gateway is shown (TR1). The collector in these tests is a scripted one; the two tests in tests/live_collector.rs, which compare what a real OpenTelemetry Collector wrote with what was sent, require explicit selection and TATARUS_OTELCOL_BIN. Local verification used the core binary from archive v0.120.0, which reports 0.120.1 (TR9).'
+- requirement: PRIN-123
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+  - tatarus-audit-ledger::reconciliation::journal_mtls::mtls_union_survives_audit_restart_and_rejects_stale_or_replaced_wal_history
+  shows: >-
+    Signed fixtures produce separate operation IDs for a missing receipt, an overdue intent and
+    a mint without a request. The durable ledger also reports a discrepancy against three
+    loopback WAL replicas and reconciles cleanly after receiving the matching receipt and
+    reopening.
+  not_shown: >-
+    The three discrepancies are seeded in memory. The restart exercise uses local replica
+    servers and does not install or verify a Core release.
 - requirement: PRIN-133
   covers: partial
   tests:
@@ -275,6 +328,44 @@ evidence:
   not_shown: 'Per-route CRD configuration on a deployed gateway.
 
     '
+- requirement: ARCH-217
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+  - tatarus-wal::suite::e2e::replica_union_verifies_each_copy_and_keeps_a_lone_intent
+  shows: >-
+    The ledger reports InvalidRecordSignature for the operation named by a high-impact intent
+    signed with an unrelated key. A separate reader excludes intents from its verified set when
+    writer grants or the expected trust roots are absent.
+  not_shown: >-
+    Verification uses test roots and local grants. The tests do not establish which roots and
+    writers an operator installed on a running route.
+- requirement: ARCH-218
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+  - tatarus-audit-ledger::reconciliation::reconciliation_catches_field_mismatches_denied_receipts_and_phantom_jtis
+  - tatarus-audit-ledger::reconciliation::cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts
+  shows: >-
+    The ledger flags an orphan mint and a missing receipt. A denial, an unrelated token ID or a
+    receipt signed by the wrong node does not satisfy the expected match.
+  not_shown: >-
+    Fixtures supply signed records directly. This does not exercise collection from an
+    independent Token Service and a deployed ledger.
+- requirement: ARCH-219
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+  - tatarus-wal::suite::e2e::replica_union_verifies_each_copy_and_keeps_a_lone_intent
+  - tatarus-audit-ledger::reconciliation::journal_mtls::mtls_union_survives_audit_restart_and_rejects_stale_or_replaced_wal_history
+  shows: >-
+    The ledger reports the operation ID of an overdue intent. The WAL reader retains a lone
+    intent on one of three replicas and reports its digest. The durable ledger retains its
+    previous scan after reopening and rejects a replica that lost or replaced a previously
+    observed statement.
+  not_shown: >-
+    The cases use separate fixtures. They do not show scheduled reconciliation of an actual
+    deployment, nor independent observation of the backend effect.
 - requirement: ARCH-259
   covers: partial
   tests:
@@ -1175,6 +1266,17 @@ evidence:
     The fixtures were not re-fetched from the source in this session.
 
     '
+- requirement: LIFE-041
+  covers: partial
+  tests:
+  - tatarus-registry::suite::drift::a_tool_whose_description_gained_one_character_is_hidden_and_the_rest_are_not
+  - tatarus-registry::suite::drift::a_tool_that_changed_any_covered_member_is_hidden
+  shows: >-
+    Changing a single character of a tool description hides that tool while the other four
+    remain visible. The Registry also classifies a changed input schema as drift.
+  not_shown: >-
+    The tests call the Registry list check directly. They do not trace a tool call through gate
+    4 or observe dispatch to the server.
 - requirement: LIFE-051
   covers: partial
   tests:
@@ -1189,6 +1291,32 @@ evidence:
   not_shown: 'Extracting record IDs from live tool arguments inside a running Engine Gate 5 pipeline.
 
     '
+- requirement: LIFE-083
+  covers: partial
+  tests:
+  - tatarus-extproc-server::deployment_path::dispatch_rechecks_the_approved_route_at_the_review_boundary
+  - tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent
+  shows: >-
+    After policy permits the fixture write, the final route lookup rejects a second route with
+    the same audience and stops returning the original audience at the review boundary.
+    Separately, the Token Service rejects a tool or backend name that differs from the recorded
+    intent.
+  not_shown: >-
+    The tests do not replace a policy bundle, Registry entry or route between gates on a running
+    deployment. The route test abandons the call explicitly.
+- requirement: LIFE-084
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential
+  - tatarus-tokend::extproc_exchange::an_unrecorded_decision_never_reaches_the_exchange_endpoint
+  - tatarus-tokend::extproc_exchange::facts_that_are_missing_or_for_another_operation_are_not_used
+  shows: >-
+    The adapter obtains a quorum for the signed financial intent before requesting the
+    credential. When the facts are unrecorded, absent or held under another operation, the
+    exchange port sends zero requests to its test endpoint.
+  not_shown: >-
+    These separate adapter tests do not timestamp the first byte at a backend or exercise the
+    deployed Engine’s high-impact path.
 - requirement: LIFE-087
   covers: partial
   tests:
@@ -1235,6 +1363,44 @@ evidence:
     are not tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
 
     '
+- requirement: LIFE-097
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::a_token_service_outage_after_the_intent_closes_the_intent_as_not_sent
+  - tatarus-extproc-server::token_exchange::a_token_service_that_cannot_be_reached_refuses_the_call_and_it_is_recorded_not_sent
+  - tatarus-extproc-server::token_exchange::a_durable_intent_does_not_replace_the_mint_quorum
+  shows: >-
+    A scripted exchange outage produces 503 and a durable NotSent outcome for the financial
+    intent. A loopback read with an unreachable Token Service also records NotSent. Refusing the
+    mint quorum after the intent succeeds produces 503 and a NotSent outcome with the intent’s
+    operation ID.
+  not_shown: >-
+    The tests do not terminate a running Token Service at a synchronised point after the intent
+    commits, or recover the close after simultaneous gateway loss.
+- requirement: LIFE-098
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry
+  shows: >-
+    The adapter reports OutcomeUnknown for a sent financial call with no answer and persists
+    Unknown under that operation ID.
+  not_shown: >-
+    The test invokes the no-answer transition directly. It does not observe a backend connection
+    reset or the final HTTP status received by a client.
+- requirement: LIFE-110
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential
+  - tatarus-extproc::wal_intent::a_committed_action_whose_response_gate_8_withholds_is_recorded_as_both
+  - tatarus-extproc::wal_intent::a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry
+  shows: >-
+    The recorded financial outcome and intent share an operation ID. Withholding the response
+    preserves the committed outcome and sets the withheld flag. When replicas are unavailable,
+    the caller receives the answer while the outcome stays pending. Retrying the record after
+    recovery clears the open-intent finding.
+  not_shown: >-
+    The retry is explicit in the fixture. It does not establish delivery across a gateway
+    restart or recovery by a background worker.
 - requirement: LIFE-112
   covers: partial
   tests:
@@ -1428,6 +1594,18 @@ evidence:
     carries no operation ID.
 
     '
+- requirement: LIFE-142
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential
+  - tatarus-extproc-server::deployment_path::a_tool_error_result_is_released_and_recorded_rejected
+  - tatarus-extproc::wal_intent::a_token_service_outage_after_the_intent_closes_the_intent_as_not_sent
+  - tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry
+  shows: >-
+    The processing tests observe Committed for success, Rejected for a read with a tool error,
+    NotSent for an exchange outage and Unknown for a sent financial call without an answer.
+  not_shown: >-
+    These examples do not validate every outcome against a schema over a mixed deployment run.
 - requirement: LIFE-147
   covers: partial
   tests:
@@ -1435,6 +1613,33 @@ evidence:
   - tatarus-engine::property_invariants::release_restores_exact_usage_and_is_idempotent
   shows: BudgetLedger::release returns reserved units and call count idempotently after a rejected call.
   not_shown: Release of spend reservations in a live PostgreSQL Token Service database.
+- requirement: LIFE-173
+  covers: partial
+  tests:
+  - tatarus-wal::suite::reconcile::an_intent_is_not_reported_before_five_minutes_after_its_deadline
+  - tatarus-wal::suite::reconcile::an_intent_with_no_outcome_five_minutes_after_its_deadline_is_reported
+  - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+  shows: >-
+    The WAL reconciler omits an open intent at its deadline and one millisecond before the
+    configured grace period ends. At the boundary it returns the operation ID and record digest.
+    The Audit Ledger separately reports an overdue operation.
+  not_shown: >-
+    The boundary tests derive the cutoff from the implementation constant, currently five
+    minutes. They do not independently fix that duration or measure the ledger’s polling
+    interval.
+- requirement: LIFE-175
+  covers: partial
+  tests:
+  - tatarus-wal::suite::reconcile::an_approval_use_that_never_reached_an_outcome_is_reported_to_be_closed_as_unknown
+  - tatarus-wal::suite::reconcile::an_approval_use_is_not_reported_while_the_call_may_still_be_running
+  - tatarus-wal::suite::reconcile::an_approval_use_with_an_outcome_is_not_reported
+  shows: >-
+    At the reporting boundary an approval use without an outcome produces a finding with its
+    operation ID and an Unknown closure recommendation. One millisecond earlier, or with a
+    rejected outcome, the finding is absent.
+  not_shown: >-
+    The check returns a recommendation. It does not apply a closure to a real ticket or
+    demonstrate recovery after a node crash.
 - requirement: LIFE-178
   covers: partial
   tests:
@@ -2370,6 +2575,19 @@ evidence:
     or with the DPoP proof is gate 2''s, which is not wired to `verify` yet.
 
     '
+- requirement: DEL-028
+  covers: partial
+  tests:
+  - tatarus-token-service::approval_redemption::token_service_ceremony::only_the_service_challenge_and_confirmed_notice_allow_one_mint
+  - tatarus-token-service::destructive_scopes::an_exchange_for_a_destructive_scope_is_refused_and_the_tree_is_not_charged
+  - tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent
+  shows: >-
+    The read exchange has no approval claim. The approved refund carries its signed subject
+    digest in the token claims, mint record and approval use. A second attempt with the same
+    ticket on the same or a different operation is refused.
+  not_shown: >-
+    The assertions inspect the service’s minted structures. They do not independently decode a
+    token received on a deployed route or observe a backend commit.
 - requirement: DEL-029
   covers: full
   tests:
@@ -3966,6 +4184,26 @@ evidence:
     from wire requests.
 
     '
+- requirement: APR-043
+  covers: partial
+  tests:
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  shows: >-
+    Changing the tool name alone or the tool pin alone changes H for a transfer approval
+    subject.
+  not_shown: >-
+    The fixture supplies the pin directly. It does not obtain it from an independently loaded
+    Registry at approval and dispatch.
+- requirement: APR-045
+  covers: partial
+  tests:
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  shows: >-
+    Replacing the explicit idempotency key or removing it changes H while the fixture arguments
+    stay fixed.
+  not_shown: >-
+    The test changes the digest input directly. It does not verify how a client key is
+    extracted, required or compared with the backend operation.
 - requirement: APR-063
   covers: partial
   tests:
@@ -4312,6 +4550,18 @@ evidence:
     The controller and the two Engine-side components are as for `MED-026`.
 
     '
+- requirement: MED-051
+  covers: partial
+  tests:
+  - tatarus-extproc-server::deployment_path::a_governed_read_is_authorised_forwarded_recorded_and_released
+  - tatarus-extproc-server::token_exchange::the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it
+  shows: >-
+    The processing server replaces a tools/call request with the expected canonical bytes. The
+    exchange test submits those bytes to the first-party connector, verifies one read and checks
+    that the digest in the intent is their SHA-256.
+  not_shown: >-
+    The client simulates Envoy. One read does not compare multiple equivalent serialisations or
+    prove an independent decision-to-wire digest check. This read mint has no request digest.
 - requirement: MED-052
   covers: partial
   tests:
@@ -4353,6 +4603,19 @@ evidence:
     reference gateway''s `origin_refused`, because the list of reasons in `tatarus-core` is closed.
 
     '
+- requirement: MED-065
+  covers: partial
+  tests:
+  - tatarus-registry::suite::drift::reviewed_agentbom_pins_load_and_hide_live_descriptor_drift
+  - tatarus-registry::suite::drift::a_tool_that_is_not_registered_is_hidden
+  - tatarus-extproc-server::deployment_path::an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot
+  shows: >-
+    The Registry preserves three reviewed tool pins from the AgentBOM fixture and hides the tool
+    whose title changes. An extra unregistered tool is hidden from a separate list. The
+    processing server also refuses a call naming an unknown tool.
+  not_shown: >-
+    These cases do not discover a new tool at a live MCP server and then attempt the same tool
+    on the deployed route.
 - requirement: MED-068
   covers: partial
   tests:
@@ -4415,6 +4678,19 @@ evidence:
     note on the architecture branch, see MED-068), not with a run of the tool.
 
     '
+- requirement: MED-071
+  covers: partial
+  tests:
+  - tatarus-registry::suite::pin_vectors::a_member_outside_the_covered_set_has_no_pin_and_no_reduced_form
+  - tatarus-registry::suite::validation::a_definition_with_a_member_the_pin_does_not_cover_is_refused_at_registration
+  - tatarus-registry::suite::drift::a_member_the_pin_does_not_cover_hides_that_tool_and_only_that_tool
+  shows: >-
+    Unsupported members prevent both pin calculation and reduction to covered fields. Registry
+    admission rejects the descriptor and the list check hides that tool while keeping the other
+    four visible.
+  not_shown: >-
+    The list is supplied in memory. The test does not follow a direct call for the hidden tool
+    through to its backend.
 - requirement: MED-166
   covers: partial
   tests:
@@ -5394,6 +5670,18 @@ evidence:
     signs with no certificate, for the Phase 0 corpus and tests.
 
     '
+- requirement: KEY-129
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::journal::repeated_signer_outages_do_not_append_empty_retries
+  - tatarus-audit-ledger::journal::interrupted_countersigning_recovers_the_committed_batch_and_retries_only_the_rest
+  shows: >-
+    While the test signer is unavailable, retries leave the journal head unchanged. After a
+    retry is interrupted at checkpoint 65, reopening preserves the first 64 countersignatures.
+    The next retry completes one pending checkpoint, and another reopen shows none left.
+  not_shown: >-
+    All 65 checkpoints use the same receipt. The test does not establish inclusion for distinct
+    receipts arriving throughout a real key-manager outage.
 - requirement: THR-068
   covers: partial
   tests:
@@ -5437,6 +5725,19 @@ evidence:
   - tatarus-trace::export::nothing_the_caller_sent_beyond_the_trace_reaches_the_collector
   shows: 'A span of tatarus-trace has a fixed name and a closed set of typed attributes, none of which takes free text, and no field for baggage or a tracestate. Seeded tracestate values and the IDs of refused traceparent values are absent from every byte the collector received. Seeded baggage, including a member holding an e-mail address, is absent too, by the type: the test cannot hand it to the exporter.'
   not_shown: 'Traces only, and only spans made by this library: receipts, metrics, logs and the baggage sent to internal hops are not covered (TR5). The seeded prompt, tool arguments, tool result and user token of the verification are not sent through a gateway, because none calls the library (TR1). The attribute types check shape and not origin, so a caller that sets one from a request field exports it (TR11).'
+- requirement: OBS-007
+  covers: partial
+  tests:
+  - tatarus-extproc-server::token_exchange::the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it
+  - tatarus-tokend::mint_log::a_mint_record_is_signed_by_the_service_node_and_reaches_the_replica
+  - tatarus-tokend::extproc_exchange::two_ports_racing_for_one_recorded_call_get_one_mint
+  shows: >-
+    For one read the Token Service and WAL each expose one matching mint record, with the token
+    ID independently verified by the receiver. A separate log test verifies the service
+    signature. Two exchanges racing over one recorded call add only one mint to the test log.
+  not_shown: >-
+    The signed WAL mint record is the object checked here. These tests do not reconcile a
+    separate collection of token-mint receipts against all mints in both directions.
 - requirement: OBS-008
   covers: partial
   tests:
@@ -5489,6 +5790,20 @@ evidence:
   not_shown: >-
     End-to-end receipt emission from the three deployed cooperative adapters, or independent proof
     that the mode declared by an enrolled producer matches its runtime enforcement boundary.
+- requirement: OBS-048
+  covers: partial
+  tests:
+  - tatarus-extproc-server::token_exchange::the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it
+  - tatarus-extproc-server::token_exchange::a_durable_intent_does_not_replace_the_mint_quorum
+  - tatarus-tokend::mint_log::a_replica_that_does_not_acknowledge_means_the_record_is_not_durable
+  shows: >-
+    The service records the exchange before the test invokes the connector. The verified mint,
+    intent and outcome are recovered from three local stores. A refused mint quorum stops
+    forwarding with 503 and records NotSent. A replica refusal separately returns
+    RecordUnavailable to the log writer.
+  not_shown: >-
+    The fixture invokes the connector itself. It does not independently time the WAL
+    acknowledgement and action at a remote backend.
 - requirement: OBS-051
   covers: partial
   tests:
@@ -5501,6 +5816,32 @@ evidence:
   not_shown: 'OS-level `SIGKILL` injection against a multi-process cluster.
 
     '
+- requirement: OBS-053
+  covers: partial
+  tests:
+  - tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential
+  - tatarus-extproc-server::token_exchange::unavailable_intent_quorum_prevents_even_a_read_mint
+  - tatarus-extproc-server::token_exchange::a_durable_intent_does_not_replace_the_mint_quorum
+  shows: >-
+    The high-impact adapter fixture includes an approval digest and waits for two intent
+    acknowledgements before exchange. Separate pilot reads receive 503 without a mint when the
+    intent quorum fails or when only the mint quorum fails.
+  not_shown: >-
+    The approval digest in the financial fixture is supplied by a scripted Engine. There is no
+    deployed trace joining approval redemption, both writes and dispatch of that action.
+- requirement: OBS-054
+  covers: partial
+  tests:
+  - tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica
+  - tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped
+  - tatarus-wal::suite::e2e::a_replica_that_restarts_keeps_what_it_acknowledged
+  shows: >-
+    Three loopback replicas eventually hold the same intent digest. With one server stopped, the
+    two remaining servers acknowledge and retain the record. A restarted replica retains its
+    acknowledged entry and a repeat append returns the original position.
+  not_shown: >-
+    The servers run as tasks in one test process. These checks do not establish regional
+    placement or independent failure domains.
 - requirement: OBS-058
   covers: partial
   tests:
@@ -5845,6 +6186,31 @@ evidence:
   not_shown: 'mTLS peer-identity enforcement at the network socket layer.
 
     '
+- requirement: OBS-095
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::journal::receipt_identity_and_merkle_checkpoint_survive_restart_without_resigning
+  shows: >-
+    The durable ledger reopens a local journal while the key manager is unavailable, reproduces
+    the evidence pack and verifies the stored countersigned checkpoint. A second receipt extends
+    the first receipt’s chain and both survive another reopen.
+  not_shown: >-
+    The test opens the ledger library with temporary directories. It does not install the Core
+    edition or use an independent verifier against operator-selected storage.
+- requirement: OBS-096
+  covers: partial
+  tests:
+  - tatarus-audit-ledger::reconciliation::journal_mtls::mtls_union_survives_audit_restart_and_rejects_stale_or_replaced_wal_history
+  - tatarus-wal::suite::e2e::replica_union_requires_every_replica_and_retries_after_recovery
+  - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+  shows: >-
+    The WAL reader requires all configured replica servers and succeeds after a stopped server
+    returns. A separate durable ledger scan of three local replicas retains its alert count
+    across restart, then records zero alerts and findings with a matching receipt. Signed
+    fixtures identify missing receipts and unmatched mints.
+  not_shown: >-
+    No Core-only installation was run. The tests do not show continuous collection across
+    independent failure domains.
 - requirement: OBS-110
   covers: partial
   tests:
@@ -5940,6 +6306,20 @@ evidence:
 
     '
   not_shown: Kubernetes NetworkPolicy enforcement between trust-tier pods.
+- requirement: DEP-055
+  covers: partial
+  tests:
+  - tatarus-wal::suite::e2e::every_kind_of_statement_can_be_written_by_the_workload_that_owns_it
+  - tatarus-wal::suite::reconcile::an_approval_use_with_an_outcome_is_not_reported
+  - tatarus-wal::suite::reconcile::approved_intent_with_unapproved_mint_or_missing_approval_use_is_reported
+  shows: >-
+    Engine and Token Service writers append an intent, outcome, mint and approval use to a
+    loopback cluster. A separate reconciliation fixture joins four records for one approved
+    high-impact operation and reports a missing approval use even when the mint carries the
+    approval digest.
+  not_shown: >-
+    The four writes are submitted by the test. There is no single deployed high-impact call
+    generating the entire record set.
 - requirement: DEP-058
   covers: partial
   tests:
@@ -6205,6 +6585,20 @@ evidence:
   shows: OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across
     all cluster nodes never exceeds the global cap.
   not_shown: Live Valkey outage detection and multi-node cluster integration test.
+- requirement: DEP-160
+  covers: partial
+  tests:
+  - tatarus-tokend::withheld::an_exchange_whose_record_was_refused_stays_charged_and_the_log_says_so
+  - tatarus-tokend::withheld::a_root_whose_record_ran_out_of_time_is_taken_back_too
+  - tatarus-extproc-server::token_exchange::a_durable_intent_does_not_replace_the_mint_quorum
+  shows: >-
+    Refusing the exchange log or delaying the root log past its deadline returns 503 with
+    RecordUnavailable and no access token. The endpoints accept a subsequent request after
+    recovery. In the loopback pilot a failed mint quorum leaves the service record list and
+    verified WAL mint set empty.
+  not_shown: >-
+    The delay is injected into a test log on the root endpoint. No deployed exchange was timed
+    out and reconciled against every replica after recovery.
 - requirement: DEP-162
   covers: partial
   tests:
