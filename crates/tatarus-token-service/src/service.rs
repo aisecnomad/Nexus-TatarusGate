@@ -3743,12 +3743,12 @@ impl TokenService {
         // future change to the policy shape must not silently omit a counter.
         let charge = match (limits.as_slice(), spend) {
             ([], None) => None,
-            ([user, agent], Some(spend))
+            ([user, agent_limit], Some(spend))
                 if user.counter() == tatarus_token::Counter::User
-                    && agent.counter() == tatarus_token::Counter::Agent
-                    && user.id() == agent.id()
-                    && user.ceiling() == agent.ceiling()
-                    && user.window() == agent.window() =>
+                    && agent_limit.counter() == tatarus_token::Counter::Agent
+                    && user.id() == agent_limit.id()
+                    && user.ceiling() == agent_limit.ceiling()
+                    && user.window() == agent_limit.window() =>
             {
                 let charge = CumulativeCharge::from_exchange(user, spend, subject, agent);
                 Some(Box::new(charge))
