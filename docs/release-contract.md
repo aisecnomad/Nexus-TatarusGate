@@ -90,17 +90,23 @@ widens it.
 - Falsified by: running the path with the model replaced by one that always proposes an action
   outside the task's grant, and with every inspector answering "benign". The claim is false if any
   such action is dispatched, or if a verdict turns a deny into an allow.
-- Today: an advisor can hold or deny a call and cannot permit one. Its verdict type has no
-  permitting variant (`crates/tatarus-engine/src/advisor.rs`, invariant vectors 1.1 to 1.3).
-  Explicit DSSE-signed task grants (`TaskGrant`, `VerifiedTaskGrant`, `TaskGrantTracker`) are now
-  enforced as Gate 5e in `DecisionEngine::evaluate_call`, pinning destination/order arguments,
-  bounding cumulative amounts and call counts, enforcing monotonic narrowing
-  (`TaskGrant::can_narrow_to`), and defeating confusable-destination attacks
-  ([issue 238](https://github.com/aisecnomad/Nexus-TatarusGate/issues/238), pinned by
-  `crates/tatarus-engine/tests/security_hardening.rs` and `BM-02`..`BM-04` in
-  [deterministic benchmark results](benchmark-results-deterministic.md)). Task grants are not yet
-  issued or propagated on a live deployed path.
-- State: **Shown in a library.** Not yet wired on a live deployed path.
+- The [advisor interface](../crates/tatarus-engine/src/advisor.rs) can add a restriction or leave a
+  decision unchanged. The [gateway](../crates/tatarus-extproc-server/src/deployment/ports.rs)
+  supplies unknown taint and no approved rules. It does not run the separate
+  [Token Service approval ceremony](how-to/service-approval-ceremony.md).
+- The [annotation grant](../crates/tatarus-token-service/src/annotation.rs) requires three distinct
+  signatures on one exact request and lasts at most 60 seconds. The processor and connector each
+  verify their own copy. The [pilot](how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
+  covers this one reversible operation.
+- The [Engine](../crates/tatarus-engine/src/engine.rs) checks registered
+  [task grants](../crates/tatarus-engine/src/task_grant.rs) against the caller, tool, pinned
+  arguments, expiry, call count and cumulative amount. Requiring a grant on every call is opt-in.
+  The [library tests](../crates/tatarus-engine/tests/security_hardening.rs) exercise the grant
+  and the [benchmark](benchmark-results-deterministic.md) reports the comparison. Issuing and
+  propagating general grants through the deployed workflow remains open under
+  [issue 238](https://github.com/aisecnomad/Nexus-TatarusGate/issues/238) and
+  [ADR 0030](adr/0030-a-task-is-authorized-by-a-signed-grant.md).
+- State: **Shown in a library.** The pilot covers only the annotation grant.
 
 ### RC-5. What was authorised is what is dispatched
 
@@ -109,57 +115,31 @@ made on.
 
 - Falsified by: a dispatch whose body or audience differs from the decision's, made by any
   component after the decision, that the connector acts on.
-- Today: the durable intent record does carry the SHA-256 of the payload it was written for
-  (`request_digest` in `crates/tatarus-wal/src/statement.rs`, set by `DispatchRecorder::dispatch`),
-  its backend and its Registry version. What is missing is the binding to the decision. Nothing
-  compares that digest, or the audience, with the request the Engine decided: a `Permit` is bound
-  to the evaluated request only if the caller calls `covers`, and it can be used twice. On the Envoy
-  path the intent and the credential request now carry the SHA-256 of the body still sealed in the
-  `Forward` (`request_digest`, from `Forward::payload_digest`), so the record and the credential are
-  for the bytes that are sent. The intent port is implemented against the Receipt WAL
-  (`WalIntentPort` in `crates/tatarus-extproc`): in
-  `crates/tatarus-extproc/tests/wal_intent.rs` the gates run in process and the signed, verified
-  `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward, acknowledged by a
-  quorum before the credential is asked for. The port refuses facts whose `target` is not the
-  audience the Registry gives the route, so the destination in the signed record is the one the
-  credential and the request go to. `crates/tatarus-extproc-server` now puts that path behind
-  Envoy's two gRPC services over mutual TLS: in `crates/tatarus-extproc-server/tests/server_path.rs`
-  a client playing Envoy's filters runs `Check` and the `ext_proc` stream against the server, and
-  Envoy is told to forward the Engine's payload with the exchanged credential while the signed
-  intent and outcome land on WAL replicas. `tests/ext_authz_contract.rs` and
-  `tests/ext_proc_contract.rs` hold the server to what each of Envoy's clients does with its
-  replies: the call tag in the header field Envoy's authorizer reads, `Check` as one message,
-  every `ext_proc` message answered in its own kind and a buffered body as soon as it arrives,
-  every trailer removed in both directions (a trailer Envoy keeps from a processor, which it
-  would fail the call on, refuses the call or withholds the response instead), a stream whose
-  bodies are not buffered refused before the Engine, and a sent call's outcome recorded however
-  its stream ends.
-  In `crates/tatarus-extproc-server/tests/deployment_path.rs`
-  the same client runs against the server's `deployment` module, which binds the ports to a signed
-  Registry, the Token Service's resource-server verifier over its published working certificates,
-  a revocation replica, a per-route rate limit, the decision Engine over the platform floor and a
-  team bundle, and the signed WAL recorder: a governed read is authorised, forwarded in canonical
-  form, recorded and released, and a foreign credential, a killed workload, an unlisted tool, a
-  call no policy permits, a route at its rate and an unreadable answer are each refused or
-  withheld. The `tatarus-extproc-server serve` binary builds that deployment from files and serves
-  nothing until each has verified: in `crates/tatarus-extproc-server/tests/service_binary.rs` it
-  starts from a signed Registry, trust roots, working certificates, platform bundle and audit key on
-  disk, follows a revocation authority over mutual TLS, answers a client playing Envoy, reloads on
-  `SIGHUP` and stops on `SIGTERM`, and it refuses to start on roots other than the pinned document
-  or an audit key certified for another workload. `tests/inputs.rs` covers the other refusals,
-  among them a bundle proved against another Cedar schema than the one the Registry generates.
-  In the libraries, `Permit::redeem` now consumes a permit once against exact `DecisionInput` and
-  active `PolicyStore` versions (`P1`), `EngineAllowed::into_authorized_dispatch` seals the exact
-  bytes, audience, policy/registry versions, approval digest and preview precondition into an
-  unforgeable single-use `AuthorizedDispatch` and DSSE-signed `OperationEnvelope`
-  ([issues 239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239),
+- The [processor](../crates/tatarus-extproc-server/src/deployment/ports.rs) compares the prepared
+  call with the verified arguments and the Engine decision. It checks the operation, target and
+  `Permit::covers`, then binds the body and target with `FactsSlot::put_bound`.
+  The [intent port](../crates/tatarus-extproc/src/intent.rs) releases those facts for one exchange
+  after a matching WAL quorum acknowledgement. The [server binary](../crates/tatarus-extproc-server/src/main.rs)
+  installs `TokenServiceExchange`, which calls the [Token Service](../crates/tatarus-extproc/src/exchange.rs)
+  over mutual TLS.
+- [Stock Envoy tests](../crates/tatarus-extproc-server/tests/token_exchange/live.rs) check that a
+  mismatched annotation task leaves the backend unchanged and that two successful submissions of
+  the same annotation create one note. [WAL tests](../crates/tatarus-extproc/tests/wal_intent.rs)
+  compare the signed intent digest with the bytes released to Envoy. A default read still uses an
+  ordinary delegated token without an operation binding. The [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery)
+  and [policy API limit P1](kernel/known-limits.md#tatarus-policy) apply. The deployed comparison of
+  decision, dispatch and independently observed backend effect remains open.
+- Separately, [permit redemption](../crates/tatarus-policy/src/decision.rs) checks the input
+  and active policy versions. The [dispatch API](../crates/tatarus-engine/src/envelope.rs)
+  seals the bytes and audience supplied by its caller. A registered grant also constrains the
+  final audience and expiry. The dispatch can be consumed once.
+  The optional [connector guard](../crates/tatarus-connector/tests/commit_guard.rs) checks
+  the signed envelope, replay state and configured approval and preview requirements.
+  General adapter migration and atomic enforcement at the resource remain open under
+  [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239),
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244) and
-  [245](https://github.com/aisecnomad/Nexus-TatarusGate/issues/245)), and `tatarus-connector`'s
-  `CommitGuard` independently verifies the signed envelope, single-use replay cache, commit-time
-  approval evidence, and live record preview digest before committing (`tests/commit_guard.rs`,
-  `crates/tatarus-engine/tests/security_hardening.rs`, and `BM-05`..`BM-08`). No running Envoy has
-  yet executed the full path end-to-end against a deployed connector.
-- State: **Shown in a library.** Not yet shown on a live deployed Envoy-to-connector path.
+  [245](https://github.com/aisecnomad/Nexus-TatarusGate/issues/245).
+- State: **Shown in a library.** The deployed route still needs the end-to-end comparison.
 
 ### RC-6. New authority can be stopped, and an effect is bounded at the resource
 
