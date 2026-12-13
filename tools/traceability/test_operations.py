@@ -139,3 +139,194 @@ class OperationalEvidence(unittest.TestCase):
             missed = invoke(json.dumps(data).encode())
             self.assertEqual(missed.returncode, 1)
             self.assertEqual(json.loads(missed.stdout)["review_required"], ["vault.loss"])
+
+
+class SourceEvidence(unittest.TestCase):
+    """The source files below are disposable calculator inputs, never release evidence."""
+
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.record = regional()
+        self.regional_report = {
+            "lost_region": "west", "recovery_region": "east", "declared_ms": NOW - 1_800_000,
+            "traffic_moved_ms": NOW - 900_000, "fenced_ms": NOW - 1_700_000,
+            "revocations_replayed_ms": NOW - 950_000, "limits_rebuilt_ms": NOW - 10,
+            "first_delegation_ms": NOW - 9, "first_high_impact_ms": NOW, "first_completed_ms": NOW,
+            "pinned_tenants_moved": 0,
+            "stores": {name: {"restored_ms": NOW, "last_ack_ms": NOW - 1_800_000,
+                              "recovered_through_ms": NOW - 2_100_000}
+                       for name in ("postgres_1", "postgres_2", "vault")},
+            "reconciliation": {key: [PIN] for key in ("intents", "mints", "backend", "receipts", "outcomes")},
+        }
+        self.regional_report["reconciliation"]["unresolved"] = []
+        self.regional_report["stores"]["policy_registry_configuration"] = {
+            "restored_ms": NOW, "expected_sha256": PIN, "applied_sha256": PIN,
+        }
+
+    def save(self, raw):
+        pin = sha256(raw).hexdigest()
+        (self.root / pin).write_bytes(raw)
+        return pin
+
+    def observation(self, kind, data, **overrides):
+        row = {key: self.record[key] for key in ("candidate", "requirement", "scope")}
+        row.update(schema="tatarus.operations-source.v1", kind=kind, data=data)
+        if kind != "plan":
+            self.raw_pin = self.save(b"fixture " + kind.encode() + json.dumps(data).encode())
+            row["source_sha256"] = self.raw_pin
+        return self.save(json.dumps(row | overrides).encode())
+
+    def check(self, plan=None):
+        return ops.check(self.record, CANDIDATE, self.record["requirement"],
+                         self.record["scope"], NOW, evidence_dir=self.root, plan_pin=plan)
+
+    def attach_regional(self, **overrides):
+        self.record["data"]["report_sha256"] = self.observation("regional", self.regional_report, **overrides)
+
+    def test_measured_cli_refuses_summary_alone_and_requires_matching_sources(self):
+        self.record["scope"] = "measured"
+        self.attach_regional()
+        digest = self.save(json.dumps(self.record).encode())
+        cmd = [sys.executable, "-I", ops.__file__, str(self.root / digest), "--requirement", "RMP-112",
+               "--sha256", digest, "--scope", "measured", "--commit", CANDIDATE["commit"],
+               "--deployment-sha256", CANDIDATE["deployment_sha256"], "--environment", "lab"]
+        self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+        cmd += ["--evidence-dir", str(self.root)]
+        result = subprocess.run(cmd, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["verified_files"], 2)
+        self.assertFalse(report["release_authorized"])
+        (self.root / self.raw_pin).write_bytes(b"different bytes")
+        self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+
+    def test_mixed_source_and_bad_paths_are_rejected(self):
+        for fields in ({"candidate": CANDIDATE | {"environment": "unrelated"}},
+                       {"scope": "measured"}, {"requirement": "RMP-120"},
+                       {"source_sha256": "../other"}, {"source_sha256": self.save(b"")}):
+            self.attach_regional(**fields)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.check()
+        self.attach_regional()
+        path = self.root / self.raw_pin
+        target = path.rename(self.root / "real")
+        path.symlink_to(target)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_regional_loss_is_recomputed_for_each_store(self):
+        self.attach_regional()
+        self.assertEqual(self.check()["review_required"], [])
+        self.regional_report["stores"]["postgres_2"]["recovered_through_ms"] -= 1
+        self.attach_regional()
+        with self.assertRaisesRegex(ValueError, "data loss"):
+            self.check()
+        self.record["data"]["stores"]["postgres_2"]["loss_ms"] += 1
+        self.assertEqual(self.check()["review_required"], ["postgres_2.loss"])
+        self.regional_report["stores"]["postgres_1"]["restored_ms"] -= 1
+        self.attach_regional()
+        with self.assertRaisesRegex(ValueError, "restore timestamp"):
+            self.check()
+
+    def test_recovery_misses_and_disjoint_operation_sets_are_reported(self):
+        data = self.regional_report
+        data["stores"]["policy_registry_configuration"]["applied_sha256"] = "f" * 64
+        data.update(revocations_replayed_ms=NOW, first_high_impact_ms=NOW - 1, pinned_tenants_moved=1)
+        data["reconciliation"].update(backend=[PIN, PIN], receipts=["b" * 64], unresolved=["d" * 64])
+        self.attach_regional()
+        self.assertCountEqual(self.check()["review_required"], [
+            "configuration_mismatch", "routing", "early_high_impact", "delegation_before_replay",
+            "mismatch.receipts", "duplicate.backend", "unresolved_operations",
+        ])
+        data["reconciliation"]["intents"] = []
+        self.attach_regional()
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_drill_receipts_are_bound_to_each_page_and_review(self):
+        self.record.update(requirement="RMP-080", data={})
+        for page, digest in ops.runbooks().items():
+            row = {"runbook_sha256": digest, "completed_ms": NOW, "outcome": "pass"}
+            observation = row | {"page": page, "reviewer": "observer", "started_ms": NOW - 2,
+                                 "targets_met": page != "restore-from-backup.md"}
+            self.record["data"][page] = row | {"receipt_sha256": self.observation("runbook", observation)}
+        report = self.check()
+        self.assertEqual(report["verified_files"], 32)
+        self.assertEqual(report["review_required"], ["restore-from-backup.md"])
+        self.record["data"]["restore-from-backup.md"]["completed_ms"] -= 1
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def phase_five(self, *, samples=None, game_outcome="pass", unresolved=0):
+        start = NOW - ops.FOUR_WEEKS
+        self.record.update(requirement="RMP-120")
+        plan = {"approved_ms": start - 1, "operator_org": "platform", "assessor_org": "outside",
+                "games": [{"id": "exercise", "start_ms": start, "end_ms": NOW}],
+                "sample_ms": ops.MINUTE * 60 * 24, "min_attempts": 10}
+        bounds = {"start_ms": start, "end_ms": NOW}
+        period = bounds | {"attempts_per_sample": [10] * 28 if samples is None else samples}
+        receipt = {"id": "exercise", "completed_ms": NOW - 1, "outcome": game_outcome}
+        outside = {"completed_ms": NOW, "assessor_org": "outside", "findings": 3, "unresolved": unresolved}
+        self.record["data"] = {
+            "intervals": [bounds | {"report_sha256": self.observation("soak", period)}],
+            "game_days": [{"completed_ms": NOW - 1, "receipt_sha256": self.observation("game", receipt)}],
+            "external_report_sha256": self.observation("outside", outside),
+        }
+        return plan
+
+    def test_soak_requires_plan_and_complete_telemetry(self):
+        plan = self.observation("plan", self.phase_five())
+        with self.assertRaises(ValueError):
+            self.check()
+        report = self.check(plan)
+        self.assertEqual(report["verified_files"], 7)
+        self.assertEqual(report["attempts"], 280)
+        self.assertEqual(report["review_required"], [])
+        for samples in ([10] * 27, [True] * 28):
+            self.phase_five(samples=samples)
+            with self.assertRaises(ValueError):
+                self.check(plan)
+        self.phase_five(samples=[9] * 28, game_outcome="inconclusive", unresolved=1)
+        self.assertCountEqual(self.check(plan)["review_required"], ["workload", "outside_findings", "game.exercise"])
+
+    def test_every_planned_game_and_the_selected_outside_report_are_required(self):
+        plan = self.phase_five()
+        game = plan["games"][0]
+        for change in ({"assessor_org": "platform"}, {"assessor_org": "unknown"},
+                       {"games": [game, game | {"id": "another"}]},
+                       {"games": [game | {"end_ms": NOW - 1}]}, {"approved_ms": NOW}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check(self.observation("plan", plan | change))
+        (self.root / self.raw_pin).unlink()
+        with self.assertRaises(ValueError):
+            self.check(self.observation("plan", plan))
+
+    def test_source_keys_and_reused_originals_are_rejected(self):
+        self.attach_regional()
+        data = self.record["data"]
+        raw = (self.root / data["report_sha256"]).read_bytes()
+        data["report_sha256"] = self.save(b'{"scope":"fixture",' + raw[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate member"):
+            self.check()
+        plan = self.phase_five()
+        original = self.raw_pin
+        game = self.record["data"]["game_days"][0]
+        game["receipt_sha256"] = self.observation(
+            "game", {"completed_ms": NOW - 1, "id": "exercise", "outcome": "pass"},
+            source_sha256=original,
+        )
+        with self.assertRaisesRegex(ValueError, "reused source"):
+            self.check(self.observation("plan", plan))
+
+    def test_ordinary_recovery_probe_can_run_without_high_impact_call(self):
+        self.regional_report["first_high_impact_ms"] = None
+        self.attach_regional()
+        self.assertEqual(self.check()["review_required"], [])
+        for change in ({"lost_region": "east"}, {"first_delegation_ms": NOW + 1},
+                       {"first_completed_ms": NOW - 10}, {"pinned_tenants_moved": True}):
+            current = self.regional_report | change
+            self.record["data"]["report_sha256"] = self.observation("regional", current)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check()
