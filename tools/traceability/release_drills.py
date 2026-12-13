@@ -40,7 +40,7 @@ def disconnected(row):
                 "unverified gateway admitted work")
     else:
         require(row["state"] == "stale" and count(age, 5000)
-                and count(row["existing_reads"]), "missing stale-heartbeat read observation")
+                and count(row["existing_reads"], 0), "invalid stale-heartbeat read observation")
     for field in ("writes", "high_impact", "delegations", "new_trees"):
         require(count(row[field], 0) and row[field] == 0, "disconnected node admitted new work")
 
@@ -61,7 +61,8 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
     for state, case in boundary.items():
         disconnected(case)
         require(case["state"] == state, "missing heartbeat boundary")
-    require(boundary["stale"]["age_ms"] == 5000, "missing five-second boundary")
+    require(boundary["stale"]["age_ms"] == 5000 and boundary["stale"]["existing_reads"] > 0,
+            "missing positive read at the five-second boundary")
 
     dispatches, denials, slowest = [], [], []
     other = Counter()

@@ -79,13 +79,17 @@ For a negative case the event count must be zero.
 * **RC-2** contains `floor_sha256` of the installed Cedar source and `checks`
   for dispatch. Positive is `permitted`. Negative cases are `floor_denial` and
   `evaluation_error`. The reviewed source must match the installed floor.
-* **RC-3** contains ordered `hops` and negative acceptance `checks` for
+* **RC-3** contains the reviewed `root_scopes` map of audiences to allowed
+  scope arrays, ordered `hops` and negative acceptance `checks` for
   `extra_audience`, `wider_scope`, `later_expiry` and `wrong_key`.
-  For each exchange provide a unique `id`, `audiences` array, `expected_audience`,
+  For each exchange provide a unique `id`, `parent_audience`, `parent_scopes`
+  array, `audiences` array, `expected_audience`,
   `caller_key_sha256`, `bound_key_sha256`, `issued_ms`, `expires_ms`,
   `parent_expires_ms`, and arrays `granted_scopes` and `permitted_scopes`.
   Derive the last array independently from the approved destination mapping.
-  Use the same time base throughout the chain and account for clock error.
+  At the same audience, the child must also stay within its parent’s scope.
+  Across audiences use the reviewed grants for the new destination. Compare
+  each parent to the preceding child and account for clock error.
 * **RC-4** records dispatch. Positive is `granted`. Negative cases are
   `outside_task` and `benign_override`.
 * **RC-5** contains negative effect `checks` for `changed_body`,
@@ -144,5 +148,6 @@ counts `writes`, `high_impact`, `delegations`, `new_trees` and `existing_reads`.
 A stale node has an age of at least 5,000 ms and admits only eligible
 existing reads. An unverified node has null age and admits nothing.
 Under `boundary` supply a separate observation for each of `stale` at
-exactly 5,000 ms and `unverified`. Retain the corresponding workload
+exactly 5,000 ms with a successful existing read and `unverified`. Idle
+  stale fleet samples may have zero reads. Retain the corresponding workload
 receipts for review, even in a fully connected fleet.

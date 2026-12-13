@@ -48,12 +48,22 @@ def cases(data, *, allowed=(), refused=()):
                 f"unexpected {case} observation")
 
 
+def scopes(values):
+    require(isinstance(values, list) and all(acceptance.required_text(v) for v in values)
+            and len(set(values)) == len(values), "invalid scope inventory")
+    return set(values)
+
+
 def delegation(data):
-    fields(data, {"hops", "checks"})
+    fields(data, {"hops", "checks", "root_scopes"})
+    root = data["root_scopes"]
+    require(isinstance(root, dict) and root and all(identifier(v) for v in root),
+            "invalid root grants")
+    grants = {name: scopes(values) for name, values in root.items()}
     hops = data["hops"]
     require(isinstance(hops, list) and hops, "missing exchange observations")
     for index, hop in enumerate(hops):
-        fields(hop, {"id", "audiences", "expected_audience", "caller_key_sha256",
+        fields(hop, {"id", "parent_scopes", "parent_audience", "audiences", "expected_audience", "caller_key_sha256",
                      "bound_key_sha256", "issued_ms", "expires_ms", "parent_expires_ms",
                      "granted_scopes", "permitted_scopes"})
         require(identifier(hop["id"]) and identifier(hop["expected_audience"])
@@ -64,16 +74,24 @@ def delegation(data):
         issued, end, parent = hop["issued_ms"], hop["expires_ms"], hop["parent_expires_ms"]
         require(all(count(v) for v in (issued, end, parent))
                 and issued < end <= min(parent, issued + 60_000), "invalid exchange lifetime")
+        parent_audience = hop["parent_audience"]
+        parent_scopes = scopes(hop["parent_scopes"])
+        require(identifier(parent_audience) and parent_audience in grants
+                and parent_scopes <= grants[parent_audience], "parent exceeds root grant")
         if index:
             previous = hops[index - 1]
-            require(previous["expires_ms"] == parent and previous["issued_ms"] <= issued,
+            require(previous["expires_ms"] == parent and previous["issued_ms"] <= issued
+                    and previous["expected_audience"] == parent_audience
+                    and set(previous["granted_scopes"]) == parent_scopes,
                     "disconnected exchange chain")
-        for key in ("granted_scopes", "permitted_scopes"):
-            scopes = hop[key]
-            require(isinstance(scopes, list) and all(acceptance.required_text(s) for s in scopes)
-                    and len(scopes) == len(set(scopes)), "invalid scope inventory")
-        require(set(hop["granted_scopes"]) <= set(hop["permitted_scopes"]),
-                "exchange exceeds reviewed scope mapping")
+        # Scope names are local to an audience. Follow the same rules as
+        # conformance/src/delegation.ts without copying them to a new audience.
+        granted = scopes(hop["granted_scopes"])
+        destination = hop["expected_audience"]
+        require(destination in grants and granted <= grants[destination], "root grant exceeded")
+        require(granted <= scopes(hop["permitted_scopes"]), "destination policy exceeded")
+        if parent_audience == destination:
+            require(granted <= parent_scopes, "parent grant exceeded")
     require(len({h["id"] for h in hops}) == len(hops), "duplicate exchange")
     cases(data["checks"], refused=("extra_audience", "wider_scope", "later_expiry", "wrong_key"))
 

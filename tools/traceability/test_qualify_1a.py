@@ -74,7 +74,8 @@ def stage(root, dashboard):
                   for name in ("read", "annotation")}
     records = {k: ["read", "annotation", "retry"] for k in ("intent", "mint", "outcome", "receipt")}
     records["approval"] = ["annotation", "retry"]
-    hop = {"id": "exchange", "audiences": ["connector"], "expected_audience": "connector",
+    hop = {"parent_audience": "gateway", "parent_scopes": ["lookup"],
+           "id": "exchange", "audiences": ["connector"], "expected_audience": "connector",
            "caller_key_sha256": "f" * 64, "bound_key_sha256": "f" * 64, "issued_ms": 1,
            "expires_ms": 60001, "parent_expires_ms": 60001, "granted_scopes": ["read"],
            "permitted_scopes": ["read", "annotate"]}
@@ -83,7 +84,8 @@ def stage(root, dashboard):
                        ["workload", "proxy", "workload_with_credential", "proxy_with_credential"]),
         "RC-2": {"floor_sha256": floor,
                  "checks": counts(["permitted"], ["floor_denial", "evaluation_error"])},
-        "RC-3": {"hops": [hop], "checks": counts(no=["extra_audience", "wider_scope",
+        "RC-3": {"root_scopes": {"gateway": ["lookup"], "connector": ["read", "annotate"]},
+                 "hops": [hop], "checks": counts(no=["extra_audience", "wider_scope",
                                                      "later_expiry", "wrong_key"])},
         "RC-4": counts(["granted"], ["outside_task", "benign_override"]),
         "RC-5": {"operations": operations,
@@ -177,6 +179,35 @@ class Review(unittest.TestCase):
                 self.change(key, edit)
                 with self.assertRaisesRegex(ValueError, key):
                     self.check()
+
+    def test_parent_is_checked_separately_from_destination_policy(self):
+        raw = read(self.root / "RC-3.capture")["observations"]
+        first = raw["hops"][0]
+        # A different audience uses its own reviewed grant, even for renamed scopes.
+        review.delegation(raw)
+        next_hop = dict(first, id="next", parent_audience="connector",
+                        parent_scopes=["read"], issued_ms=2, granted_scopes=["annotate"])
+        raw["hops"].append(next_hop)
+        with self.assertRaisesRegex(ValueError, "parent"):
+            review.delegation(raw)
+        next_hop["granted_scopes"] = ["read"]
+        review.delegation(raw)
+        for mutation in ({"parent_audience": "gateway"}, {"parent_scopes": ["annotate"]}):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                review.delegation(raw | {"hops": [first, next_hop | mutation]})
+        raw["root_scopes"]["connector"] = []
+        with self.assertRaisesRegex(ValueError, "root"):
+            review.delegation(raw)
+
+    def test_idle_stale_gateway_and_explicit_boundary_are_separate(self):
+        path = self.root / "RC-6.00"
+        data = read(path)
+        data["drills"][0]["gateways"]["east"] = boundary()["stale"] | {"existing_reads": 0}
+        self.change("RC-6", lambda entry: entry.update(days=[write(path, data)]))
+        self.assertEqual(self.check()["measurements"]["RC-6"]["other_pairs"], {"stale": 1})
+        self.change("RC-6", lambda entry: entry["boundary"]["stale"].update(existing_reads=0))
+        with self.assertRaisesRegex(ValueError, "RC-6"):
+            self.check()
 
     def test_evidence_must_join_across_exercises(self):
         self.change("RC-7", lambda x: x.update(operation="unrelated"))
