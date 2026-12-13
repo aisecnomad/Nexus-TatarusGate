@@ -3,9 +3,9 @@
 //! quorum client.
 //!
 //! Every replica is a task in the test process listening on a port the
-//! operating system chose. A replica is stopped by ending its server, which
-//! closes its listener, so a connection to it is refused at once; a replica
-//! that hangs is a listener that accepts and never speaks.
+//! operating system chose. A stopped replica closes incoming connections
+//! immediately, while a hung replica accepts and never speaks. Each replica
+//! keeps its port until the test drops it, including during restarts.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -35,7 +35,7 @@ use tatarus_wal::{
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::common::{
@@ -112,7 +112,8 @@ struct Running {
 
 struct Replica {
     id: SpiffeId,
-    address: SocketAddr,
+    listener: std::net::TcpListener,
+    offline: JoinSet<()>,
     dir: TempDir,
     source: Arc<IdentitySource>,
     config: ReplicaConfig,
@@ -136,18 +137,24 @@ impl Replica {
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut replica = Self {
-            address: listener.local_addr().unwrap(),
+            listener: listener.into_std().unwrap(),
+            offline: JoinSet::new(),
             source: mesh.source(&id, None),
             id,
             dir: TempDir::new().unwrap(),
             config,
             running: None,
         };
-        replica.run(listener);
+        replica.run();
         replica
     }
 
-    fn run(&mut self, listener: TcpListener) {
+    // Give only one task at a time a nonblocking handle to the bound socket.
+    fn clone_listener(&self) -> TcpListener {
+        TcpListener::from_std(self.listener.try_clone().unwrap()).unwrap()
+    }
+
+    fn run(&mut self) {
         let (store, opened) =
             WalStore::open(&self.dir.path().join("wal"), default_log_options()).unwrap();
         let policy = ServerTlsPolicy {
@@ -157,7 +164,7 @@ impl Replica {
         let tls = tatarus_net::server_config(self.source.clone(), policy).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(serve(
-            listener,
+            self.clone_listener(),
             tls,
             store,
             opened,
@@ -169,8 +176,7 @@ impl Replica {
         self.running = Some(Running { stop, task });
     }
 
-    /// Ends the server and waits until its store is closed and its port is
-    /// free.
+    /// Close the store and reject connections without releasing the port.
     async fn stop(&mut self) {
         let running = self.running.take().expect("the replica is running");
         running.stop.send(()).ok();
@@ -178,18 +184,24 @@ impl Replica {
             .await
             .expect("the replica stops")
             .unwrap();
+        let listener = self.clone_listener();
+        self.offline.spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
     }
 
     /// Starts the replica again on the same address with the same disk.
     async fn restart(&mut self) {
         assert!(self.running.is_none(), "the replica is stopped");
-        let listener = TcpListener::bind(self.address).await.unwrap();
-        self.run(listener);
+        self.offline.shutdown().await;
+        self.run();
     }
 
     fn spec(&self) -> ReplicaSpec {
         ReplicaSpec {
-            address: Address::from(self.address),
+            address: Address::from(self.listener.local_addr().unwrap()),
             identity: self.id.clone(),
         }
     }
@@ -487,6 +499,20 @@ async fn every_kind_of_statement_can_be_written_by_the_workload_that_owns_it() {
 }
 
 // ---- Replicas stopped ------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_stopped_replica_keeps_its_port_across_restarts() {
+    let mut cluster = Cluster::new(1).await;
+    let replica = &mut cluster.replicas[0];
+    let address = replica.listener.local_addr().unwrap();
+    for _ in 0..2 {
+        replica.stop().await;
+        let error = TcpListener::bind(address).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        replica.restart().await;
+        assert_eq!(replica.listener.local_addr().unwrap(), address);
+    }
+}
 
 #[tokio::test]
 async fn a_write_still_succeeds_with_one_replica_stopped() {
