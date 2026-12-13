@@ -5,17 +5,19 @@
 //! refusal from `tatarus-mcp`, so a caller learns a reason code and nothing
 //! about the connector's state.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Body;
 use tatarus_canon::{Object, Value};
-use tatarus_core::{Clock, Reason, Refusal, Stage};
-use tatarus_crypto::sha256;
+use tatarus_core::{Clock, Reason, Refusal, Sha256Digest, Stage};
+use tatarus_crypto::dsse::Envelope;
+use tatarus_crypto::{PublicKey, b64url_decode_strict, sha256};
+use tatarus_engine::{OperationEnvelopeReplayCache, VerifiedOperationEnvelope};
 use tatarus_mcp::{
     HeaderBindings, HttpReply, Implementation, ImplementationError, Request as McpRequest,
     RequestId, Revision, SESSION_HEADER, ToolsCall, accepted_reply, classify, discover_reply,
@@ -25,11 +27,66 @@ use tatarus_net::{PeerIdentity, read_limited_within, strip_untrusted_headers};
 
 use crate::auth::Authorizer;
 use crate::backend::{BackendError, BackendPort};
-use crate::record::{IdempotencyKey, NoteText, RecordId};
+use crate::record::{IdempotencyKey, NoteText, Record, RecordId};
 use crate::tools::{Tool, tools_list_result};
 
 /// The one path the connector serves MCP on.
 pub const MCP_PATH: &str = "/mcp";
+
+/// HTTP header carrying a base64url-encoded DSSE-signed [`tatarus_engine::OperationEnvelope`]
+/// verified cryptographically by [`CommitGuard`] (`#244`, `#245`).
+pub const OPERATION_ENVELOPE_HEADER: &str = "x-tatarus-operation-envelope";
+
+/// Maximum encoded byte length accepted for [`OPERATION_ENVELOPE_HEADER`].
+const MAX_ENVELOPE_HEADER_BYTES: usize = 16 * 1024;
+
+/// Computes the canonical preview digest of a [`Record`] for commit-time
+/// optimistic-concurrency verification (`#245`).
+///
+/// # Errors
+/// Returns `None` if canonical JSON encoding fails.
+#[must_use]
+pub fn record_preview_digest(record: &Record) -> Option<Sha256Digest> {
+    let json = serde_json::to_value(record).ok()?;
+    let canon = tatarus_canon::from_serde_json(&json).ok()?;
+    Some(sha256(&tatarus_canon::to_canonical_bytes(&canon)))
+}
+
+/// Commit-time verification guard enforcing cryptographically signed
+/// [`tatarus_engine::OperationEnvelope`]s, single-use replay protection,
+/// commit-time approval evidence binding, and optimistic-concurrency preview
+/// preconditions on writes (`#244`, `#245`).
+pub struct CommitGuard {
+    signers: Vec<PublicKey>,
+    require_approval_evidence: bool,
+    replay: Mutex<OperationEnvelopeReplayCache>,
+}
+
+impl std::fmt::Debug for CommitGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitGuard")
+            .field("signers", &self.signers.len())
+            .field("require_approval_evidence", &self.require_approval_evidence)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CommitGuard {
+    /// Builds a commit guard verifying DSSE-signed operation envelopes signed
+    /// by any key in `signers`.
+    ///
+    /// When `require_approval_evidence` is `true`, every write MUST carry a
+    /// verified `approval` digest in both the Token Service delegation token
+    /// and the signed operation envelope, and they must match (`#245`).
+    #[must_use]
+    pub fn new(signers: Vec<PublicKey>, require_approval_evidence: bool) -> Self {
+        Self {
+            signers,
+            require_approval_evidence,
+            replay: Mutex::new(OperationEnvelopeReplayCache::new()),
+        }
+    }
+}
 
 /// The bounds the connector places on a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +110,7 @@ impl Default for ConnectorLimits {
 /// The connector: the handler the listener calls for each request.
 pub struct Connector {
     writes: WritePolicy,
+    commit_guard: Option<Arc<CommitGuard>>,
     authorizer: Authorizer,
     backend: Arc<dyn BackendPort>,
     implementation: Implementation,
@@ -65,6 +123,7 @@ impl std::fmt::Debug for Connector {
         f.debug_struct("Connector")
             .field("resource", self.authorizer.resource().resource_uri())
             .field("limits", &self.limits)
+            .field("commit_guard", &self.commit_guard.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -87,6 +146,16 @@ impl Connector {
         self
     }
 
+    /// Requires every write to carry a valid, single-use DSSE-signed
+    /// [`tatarus_engine::OperationEnvelope`] matching the exact request body
+    /// digest and audience, and enforces commit-time approval evidence and
+    /// optimistic-concurrency preview preconditions (`#244`, `#245`).
+    #[must_use]
+    pub fn with_commit_guard(mut self, guard: Arc<CommitGuard>) -> Self {
+        self.commit_guard = Some(guard);
+        self
+    }
+
     /// A connector that authorises with `authorizer`, acts through `backend`
     /// and reads time from `clock`.
     ///
@@ -100,6 +169,7 @@ impl Connector {
     ) -> Result<Self, ImplementationError> {
         Ok(Self {
             writes: WritePolicy::Backend,
+            commit_guard: None,
             authorizer,
             backend,
             implementation: Implementation::new("tatarus-connector", env!("CARGO_PKG_VERSION"))?,
@@ -129,8 +199,14 @@ impl Connector {
     {
         let (parts, body) = request.into_parts();
         let mut headers = parts.headers;
-        // No product header is read from a caller; identity is the peer.
-        strip_untrusted_headers(&mut headers, &[]);
+        // Strip all untrusted product headers; keep the cryptographically
+        // signed operation-envelope header ONLY when CommitGuard verifies it.
+        if self.commit_guard.is_some() {
+            let keep = [HeaderName::from_static(OPERATION_ENVELOPE_HEADER)];
+            strip_untrusted_headers(&mut headers, &keep);
+        } else {
+            strip_untrusted_headers(&mut headers, &[]);
+        }
         if parts.uri.path() != MCP_PATH {
             return plain(StatusCode::NOT_FOUND);
         }
@@ -310,12 +386,94 @@ impl Connector {
                         &Refusal::new(Reason::PolicyDenied, Stage::Authorize),
                     );
                 }
+                if let Some(guard) = &self.commit_guard
+                    && let Err(refusal) = self
+                        .verify_commit_guard(guard, headers, body, &authorized, &record_id)
+                        .await
+                {
+                    return refusal_reply(Some(&id), &refusal);
+                }
                 match self.backend.annotate(&record_id, note, key).await {
                     Ok(annotation) => tool_result(&id, &annotation, false),
                     Err(error) => backend_failure(&id, error),
                 }
             }
         }
+    }
+
+    async fn verify_commit_guard(
+        &self,
+        guard: &CommitGuard,
+        headers: &HeaderMap,
+        body: &[u8],
+        authorized: &crate::auth::Authorized,
+        record_id: &RecordId,
+    ) -> Result<(), Refusal> {
+        let mut values = headers.get_all(OPERATION_ENVELOPE_HEADER).iter();
+        let raw_header = values
+            .next()
+            .filter(|_| values.next().is_none())
+            .ok_or_else(|| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+        let encoded = raw_header
+            .to_str()
+            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+        if encoded.is_empty() || encoded.len() > MAX_ENVELOPE_HEADER_BYTES {
+            return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
+        }
+        let decoded = b64url_decode_strict(encoded)
+            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+        let dsse_env: Envelope = serde_json::from_slice(&decoded)
+            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+        let now = self.clock.now();
+        let verified = VerifiedOperationEnvelope::verify(
+            &dsse_env,
+            &guard.signers,
+            self.authorizer.resource().resource_uri(),
+            body,
+            now,
+        )
+        .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+        // Check commit-time approval evidence BEFORE consuming the replay slot
+        // and refuse (never warn) if missing when required or mismatched (#245).
+        match (
+            guard.require_approval_evidence,
+            verified.envelope().approval_digest(),
+        ) {
+            (true, None) => {
+                return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
+            }
+            (_, Some(env_approval)) => {
+                let token_approval = authorized
+                    .approval
+                    .ok_or_else(|| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+                if token_approval != env_approval {
+                    return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
+                }
+            }
+            (false, None) => {}
+        }
+        // Check optimistic-concurrency preview precondition BEFORE committing (#245).
+        if let Some(expected_preview) = verified.envelope().expected_preview_digest() {
+            let current = self
+                .backend
+                .read(record_id)
+                .await
+                .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+            let actual_preview = record_preview_digest(&current)
+                .ok_or_else(|| Refusal::new(Reason::PolicyError, Stage::Authorize))?;
+            if actual_preview != expected_preview {
+                return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
+            }
+        }
+        // Single-use consumption: fail closed on poisoned mutex or replay (#244).
+        let mut cache = guard.replay.lock().map_err(|_| {
+            Refusal::new(Reason::DependencyUnavailable, Stage::Authorize).with_retry_after_secs(1)
+        })?;
+        // The preview read may have reached the signed deadline.
+        cache
+            .consume(&verified, self.clock.now())
+            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
+        Ok(())
     }
 }
 

@@ -29,25 +29,32 @@
 
 ## The Why
 
-A prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, PDFs, or messages from other agents. The model may treat that content as a command.
+A payment agent that can prepare a transfer may also have credentials that let it submit one. A coding agent with shell access can change a repository. A support agent with write access can edit customer records. For each action, can you show who delegated the authority, which limits applied and what the agent actually did?
 
-The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). The plan explains how AutoDojo uses AgentDojo and AgentDyn and why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. The plan reports no results for TatarusGate.
+Agents can retain memory, call tools and delegate work to other agents. Three kinds of checks matter at different points in that chain.
 
-The security boundary cannot live inside the model.
+- **Application and supply chain security.** Review the code, build process, models, datasets, MCP servers, tool registries and memory sources. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build as well as the source. Build checks alone cannot decide whether a specific payment is authorized.
+- **Model guardrails.** A filter may catch a direct instruction and miss one embedded in a tool result, a pull request, a PDF or another agent's message. The model may treat that content as a command.
+- **Identity and access management.** A shared service account may identify the application without identifying the person who authorized a call. Each delegation needs a verifiable caller, a limited scope and a record of the decision.
 
-Every agent inherits risk from its supply chain of models, datasets, MCP servers, tool registries and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build process as well as the source.
+The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). Those suites have no reported TatarusGate results. The [deterministic benchmark](docs/benchmark-results-deterministic.md) separately reports eleven library checks and one in-process timing run under two load conditions.
 
 ## The What
 
-TatarusGate puts authorization outside the model so a model response alone cannot grant access.
+TatarusGate places authorization outside the model so a model response alone cannot grant access.
 
-Its design covers traffic on configured routes through a policy enforcement point (PEP), and it depends on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
+The design covers calls on configured routes through a policy enforcement point (PEP). It depends on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
 
 ### Design principles and assumptions
 
-1. **The model can be talked into anything.** Controls must sit outside the model.
-2. **Any single component can be compromised.** Each is analyzed under [component compromise](docs/security-model.md#if-a-component-is-compromised).
-3. **A hijacked agent alone must not perform high-impact actions (move data or money)** without passing deterministic checks, human approval where policy demands it, and a signed audit trail.
+1. **Treat model output as untrusted.** Check the requested operation outside the model's reasoning loop.
+2. **Assume a component can be compromised.** The [security model](docs/security-model.md#if-a-component-is-compromised) examines each component separately.
+3. **Protect high-impact actions.** Require deterministic checks, human approval where policy demands it and a signed audit trail for actions such as moving money or sensitive data.
+4. **Use defense in depth.** Combine admission checks, runtime authorization and independent audit records.
+5. **Apply least agency.** Grant only the tools, capabilities and network destinations needed for the task. Deny the rest by default.
+6. **Apply zero trust to each call.** Verify the workload identity, delegated authority and current context before authorizing an action.
+7. **Keep policy deterministic.** Only Cedar can permit an action. Classifiers, model judges and the optional OPA advisor can restrict a decision, never grant access.
+8. **Separate authorization roles.** Following the XACML model, distinguish enforcement (PEP), decisions (PDP), attribute sources (PIP) and policy administration (PAP).
 
 ### Design targets
 
@@ -137,14 +144,24 @@ The repository applies these checks to its own dependencies and build pipeline. 
 
 ## Quick start
 
-Use a Unix system with Rust installed via rustup. The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.24 or newer, cgo and a C compiler.
-
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
 cd Nexus-TatarusGate
 ```
 
-**Build and test** (pinned Rust `1.100.0` toolchain):
+### Try a governed MCP call
+
+On Unix with Python 3.12, `venv` and access to the pinned wheels, run the [reference gateway](reference/README.md) from the repository root.
+
+```bash
+python3.12 -I reference/demo.py
+```
+
+The demo checks a catalog read (HTTP 200), revokes the transaction, repeats the call (HTTP 401) and verifies seven signed records. It removes the temporary environment and keys on exit. This single-tenant, read-only demo runs on loopback. [Release 1a](docs/release-contract.md) has a separate deployment contract.
+
+### Build and test the workspace
+
+Use a Unix system with Rust installed via rustup (pinned toolchain `1.100.0`). The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.26.11 or newer, cgo and a C compiler.
 
 ```bash
 cargo build --workspace --locked

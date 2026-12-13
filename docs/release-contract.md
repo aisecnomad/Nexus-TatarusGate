@@ -106,9 +106,16 @@ widens it.
 - The [annotation grant](../crates/tatarus-token-service/src/annotation.rs) requires three distinct
   signatures on one exact request and lasts at most 60 seconds. The processor and connector each
   verify their own copy. The [pilot](how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
-  covers this one reversible operation. General task grants remain
-  [proposed in ADR 0030](adr/0030-a-task-is-authorized-by-a-signed-grant.md).
-- State: **Not met** as stated. The restrict-only half is shown in a library.
+  covers this one reversible operation.
+- The [Engine](../crates/tatarus-engine/src/engine.rs) checks registered
+  [task grants](../crates/tatarus-engine/src/task_grant.rs) against the caller, tool, pinned
+  arguments, expiry, call count and cumulative amount. Requiring a grant on every call is opt-in.
+  The [library tests](../crates/tatarus-engine/tests/security_hardening.rs) exercise the grant
+  and the [benchmark](benchmark-results-deterministic.md) reports the comparison. Issuing and
+  propagating general grants through the deployed workflow remains open under
+  [issue 238](https://github.com/aisecnomad/Nexus-TatarusGate/issues/238) and
+  [ADR 0030](adr/0030-a-task-is-authorized-by-a-signed-grant.md).
+- State: **Shown in a library.** The pilot covers only the annotation grant.
 
 ### RC-5. What was authorised is what is dispatched
 
@@ -131,7 +138,17 @@ made on.
   ordinary delegated token without an operation binding. The [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery)
   and [policy API limit P1](kernel/known-limits.md#tatarus-policy) apply. The deployed comparison of
   decision, dispatch and independently observed backend effect remains open.
-- State: **Not met.**
+- Separately, [permit redemption](../crates/tatarus-policy/src/decision.rs) checks the input
+  and active policy versions. The [dispatch API](../crates/tatarus-engine/src/envelope.rs)
+  seals the bytes and audience supplied by its caller. A registered grant also constrains the
+  final audience and expiry. The dispatch can be consumed once.
+  The optional [connector guard](../crates/tatarus-connector/tests/commit_guard.rs) checks
+  the signed envelope, replay state and configured approval and preview requirements.
+  General adapter migration and atomic enforcement at the resource remain open under
+  [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239),
+  [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244) and
+  [245](https://github.com/aisecnomad/Nexus-TatarusGate/issues/245).
+- State: **Shown in a library.** The deployed route still needs the end-to-end comparison.
 
 ### RC-6. New authority can be stopped, and an effect is bounded at the resource
 

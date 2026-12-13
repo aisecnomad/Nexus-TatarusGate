@@ -23,6 +23,7 @@ tatarus-crypto.workspace = true
 tatarus-trust.workspace = true
 tatarus-net.workspace = true
 tatarus-mcp = { path = "../tatarus-mcp", version = "0.1.0" }
+tatarus-engine = { path = "../tatarus-engine", version = "0.1.0" }
 tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
 tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
 bytes.workspace = true
@@ -38,7 +39,10 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tatarus-devpki.workspace = true
+tatarus-pep.workspace = true
+tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
 tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-schema = { path = "../tatarus-schema", version = "0.1.0" }
 tempfile.workspace = true
 
 [lints]
