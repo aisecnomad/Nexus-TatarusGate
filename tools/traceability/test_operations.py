@@ -345,3 +345,17 @@ class SourceEvidence(unittest.TestCase):
                 self.regional_report["first_high_impact_ms"] = NOW
                 self.attach_regional()
                 self.assertEqual(self.check()["review_required"], [])
+
+    def test_ordinary_probe_cannot_complete_while_both_databases_are_down(self):
+        self.record["scope"] = "measured"
+        self.regional_report.update(first_high_impact_ms=None, first_completed_ms=NOW - 1)
+        self.attach_regional()
+        self.assertEqual(self.check()["review_required"], ["governed_before_primary"])
+        for source in (self.regional_report, self.record["data"]):
+            source["stores"]["postgres_1"]["restored_ms"] = NOW - 1
+        self.attach_regional()
+        self.assertEqual(self.check()["review_required"], ["primary_restore_unverified"])
+        for source in (self.regional_report, self.record["data"]):
+            source["stores"]["postgres_2"]["restored_ms"] = NOW - 1
+        self.attach_regional()
+        self.assertEqual(self.check()["review_required"], [])

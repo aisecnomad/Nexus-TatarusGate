@@ -233,6 +233,12 @@ def verify_recovery(sources, data, summary, now):
         missed.append("routing")
     require(raw["first_completed_ms"] >= max(traffic, raw["first_delegation_ms"]),
             "governed call precedes routing or delegation")
+    # DEP-172 requires the primary. The numbered rows do not identify it.
+    restored = [raw["stores"][key]["restored_ms"] for key in ("postgres_1", "postgres_2")]
+    if raw["first_completed_ms"] < min(restored):
+        missed.append("governed_before_primary")
+    elif raw["first_completed_ms"] < max(restored):
+        missed.append("primary_restore_unverified")
     if raw["first_delegation_ms"] < raw["revocations_replayed_ms"]:
         missed.append("delegation_before_replay")
     if raw["first_high_impact_ms"] is not None:

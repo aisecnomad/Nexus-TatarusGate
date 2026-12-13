@@ -153,7 +153,12 @@ Record `fenced_ms`, `pinned_tenants_moved` (a count),
 `revocations_replayed_ms`, `first_delegation_ms`, `limits_rebuilt_ms`,
 `first_high_impact_ms` and `first_completed_ms` for the first completed
 governed probe. Use null for `first_high_impact_ms` only if there was no
-such call. Review any delayed fence, movement of pinned tenants or early
+such call. A governed probe completed before either PostgreSQL database
+was restored requires review. A probe between the two restore times
+receives `primary_restore_unverified` because the numbered databases do
+not identify the primary. Check the original database mapping to
+confirm the primary was available for the probe (`DEP-172`).
+Review any delayed fence, movement of pinned tenants or early
 resumption of delegation or high-impact traffic. The first high-impact
 call must wait for all four stores, traffic routing, delegation, revocation
 replay and reconstruction of the running limits.
