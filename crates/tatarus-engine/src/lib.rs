@@ -37,9 +37,11 @@ pub mod circuit_breaker;
 pub mod degraded;
 pub mod egress;
 pub mod engine;
+pub mod envelope;
 pub mod metrics;
 pub mod route_exemptions;
 pub mod state_verification;
+pub mod task_grant;
 
 pub use advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
 pub use behaviour::{
@@ -62,9 +64,19 @@ pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,
     EvaluationOutput, RecordedOutcome, derive_arg_zones,
 };
+pub use envelope::{
+    AuthorizedDispatch, DispatchSeal, EnvelopeError, MAX_ENVELOPE_REPLAY_ENTRIES,
+    OPERATION_ENVELOPE_PAYLOAD_TYPE, OperationEnvelope, OperationEnvelopeReplayCache,
+    VerifiedOperationEnvelope,
+};
 pub use metrics::DecisionMetrics;
 pub use route_exemptions::{ExemptionError, RouteExemption, RouteExemptionIndex};
 pub use state_verification::{
     EngineStateInvariant, EngineStateVerifier, InvariantViolation, OperationPhase, StateTransition,
     TransitionError,
+};
+pub use task_grant::{
+    AmountCap, MAX_ALLOWLIST_ENTRIES, MAX_ID_BYTES, MAX_PINNED_ARGUMENTS, MAX_TRACKED_GRANTS,
+    TASK_GRANT_PAYLOAD_TYPE, TaskGrant, TaskGrantDenyReason, TaskGrantError, TaskGrantReservation,
+    TaskGrantTracker, VerifiedTaskGrant, verify_task_grant,
 };

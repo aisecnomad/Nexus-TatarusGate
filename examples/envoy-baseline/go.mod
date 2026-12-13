@@ -1,6 +1,6 @@
 module github.com/aisecnomad/Nexus-TatarusGate/examples/envoy-baseline
 
-go 1.26.0
+go 1.26.11
 
 require (
 	github.com/envoyproxy/go-control-plane/envoy v1.40.0

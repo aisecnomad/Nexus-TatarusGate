@@ -21,6 +21,7 @@ tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-net.workspace = true
 tatarus-relationship = { path = "../tatarus-relationship", version = "0.1.0" }
+zeroize.workspace = true
 
 [dev-dependencies]
 hyper.workspace = true
