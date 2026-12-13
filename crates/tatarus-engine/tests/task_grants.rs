@@ -287,6 +287,37 @@ fn the_grant_cumulative_window_survives_a_new_engine_and_an_unknown_outcome() {
 }
 
 #[test]
+fn a_busy_grant_journal_declines_the_debit_without_waiting_or_charging() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = tatarus_crypto::sha256(b"busy grant");
+    let counter = GrantJournal::new(dir.path());
+    let operation = OperationId::from_random([1; 16]);
+    let charges = [GrantDebit {
+        clause: 1,
+        amount: 100,
+        max: 100,
+        window_ms: 1000,
+    }];
+    let debit = || counter.debit(digest, &operation, &charges, NOW);
+    let holder = std::fs::File::create_new(dir.path().join(digest.to_hex())).unwrap();
+    holder.try_lock().unwrap();
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    let while_locked = std::thread::scope(|scope| {
+        scope.spawn(|| done.send(debit()).unwrap());
+        let attempt = result.recv_timeout(std::time::Duration::from_secs(5));
+        // Release before joining even if a blocking lock regresses.
+        drop(holder);
+        attempt
+    });
+    assert_eq!(while_locked, Ok(false));
+    assert!(
+        debit(),
+        "the full allowance remains available after release"
+    );
+    assert!(!debit(), "the successful debit was recorded");
+}
+
+#[test]
 fn a_grant_charge_is_atomic_across_concurrent_engines_and_multiple_limits() {
     let dir = tempfile::tempdir().unwrap();
     let digest = tatarus_crypto::sha256(b"grant");

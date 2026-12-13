@@ -171,6 +171,57 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
 }
 
 #[test]
+fn modern_mcp_dispatch_binds_the_complete_forwarded_body() {
+    let schema = refund_schema();
+    let mut engine = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default());
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000012").unwrap();
+    let mut req = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd":50}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let mut message = json!({
+        "id": "refund-1",
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+            "name": "issue_refund", "arguments": {"amount_usd": 50},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name":"gateway", "version":"1.0"}
+            }
+        }
+    });
+    let forwarded = tatarus_canon::canonical_bytes_of(&message).unwrap();
+    message["params"]["_meta"]["baggage"] = json!("tenant=finance");
+    let unfiltered = tatarus_canon::canonical_bytes_of(&message).unwrap();
+    req.request_payload = &unfiltered;
+    let denied = engine.evaluate_call(&req, &mut NoOpAdvisor, T0);
+    assert!(
+        matches!(denied.decision, EngineDecision::Deny { refusal, .. }
+        if refusal.stage == tatarus_core::Stage::Validate)
+    );
+    assert_eq!(engine.budgets().txn_call_count(req.tenant_id, req.txn), 0);
+
+    req.request_payload = &forwarded;
+    let EngineDecision::Allow(allowed) = engine.evaluate_call(&req, &mut NoOpAdvisor, T0).decision
+    else {
+        panic!("expected the gateway's modern MCP request to be allowed");
+    };
+    assert!(allowed.covers(&req));
+    assert_eq!(allowed.request_digest(), tatarus_crypto::sha256(&forwarded));
+    assert!(engine.release_rejected_call(allowed.reservation()));
+}
+
+#[test]
 fn decision_record_captures_every_high_impact_action_class() {
     let schema = refund_schema();
     let store = build_policy_store(&schema);

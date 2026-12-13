@@ -1293,6 +1293,61 @@ mod token_service_ceremony {
 }
 
 #[test]
+fn approval_redeems_the_gateway_rebuilt_modern_call() {
+    use http::{HeaderMap, HeaderValue};
+    use tatarus_mcp::{
+        HeaderBindings, Implementation, Request, Upstream, classify, forward_tools_call,
+    };
+
+    let mut message: serde_json::Value = serde_json::from_slice(CALL).unwrap();
+    message["params"]["_meta"] = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name":"client", "version":"1.0"},
+        "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "progressToken": 5
+    });
+    let inbound = canonical_bytes_of(&message).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static("2026-07-28"),
+    );
+    headers.insert("mcp-method", HeaderValue::from_static("tools/call"));
+    headers.insert("mcp-name", HeaderValue::from_static("refund.create"));
+    let Request::ToolsCall(call) = classify(&headers, &inbound).unwrap().into_request() else {
+        panic!("expected a tools/call");
+    };
+    let verified = call
+        .verify_headers(&headers, &HeaderBindings::none())
+        .unwrap();
+    let gateway = Implementation::new("gateway", "1.0").unwrap();
+    let upstream = Upstream::new(verified.call().revision(), None, &gateway);
+    let forwarded = forward_tools_call(&verified, &upstream).unwrap();
+
+    let mut world = Approved::new();
+    let ticket = world.approved_ticket(world.subject(), 0x47);
+    let h = *ticket.h();
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    let before = world.charged();
+    // A client progress token does not belong in a forwarded call. Its
+    // rejection leaves the ticket available for the rebuilt request.
+    world.write_for(1, Some(h), &inbound, |_| {});
+    assert_eq!(
+        world.exchange_for(1, None, &inbound).err(),
+        Some(refused(ApprovalRefusal::OtherCall))
+    );
+    assert_eq!(world.charged(), before);
+    world.write_for(2, Some(h), forwarded.body(), |_| {});
+    let minted = world.exchange_for(2, None, forwarded.body()).unwrap();
+    assert_eq!(minted.approval_use.unwrap().h, h);
+    assert_eq!(
+        minted.claims.operation.unwrap().request_digest,
+        sha256(forwarded.body())
+    );
+}
+
+#[test]
 fn a_verified_subject_is_held_to_the_body_pin_registry_policy_and_precondition() {
     let mut world = Approved::new();
     let subject = world.subject();

@@ -97,7 +97,9 @@ impl GrantJournal {
             opts.mode(0o600);
         }
         let mut file = opts.open(&path).ok()?;
-        file.lock().ok()?;
+        // Evaluation holds the engine lock. A busy journal must decline this
+        // debit promptly so unrelated calls can still reach the engine.
+        file.try_lock().ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;

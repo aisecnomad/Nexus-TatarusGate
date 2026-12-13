@@ -236,6 +236,12 @@ impl AuthFailure {
     }
 }
 
+impl From<AuthFailure> for Refusal {
+    fn from(failure: AuthFailure) -> Self {
+        failure.refusal()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spend {
     First,
@@ -263,7 +269,7 @@ impl ReplayCache {
         }
     }
 
-    /// Records the presentation, or says why it is not accepted.
+    #[cfg(test)]
     fn spend(
         &mut self,
         jti: &Jti,
@@ -272,17 +278,32 @@ impl ReplayCache {
         now: UnixMillis,
         capacity: usize,
     ) -> Result<Spend, AuthFailure> {
+        self.spend_if(jti, body, until, now, capacity, || Ok(()))
+    }
+
+    // Caller holds the replay lock. Complete the last fallible step before
+    // inserting either index. A repeat only looks up the existing effect.
+    fn spend_if<E: From<AuthFailure>>(
+        &mut self,
+        jti: &Jti,
+        body: Sha256Digest,
+        until: UnixMillis,
+        now: UnixMillis,
+        capacity: usize,
+        before_first: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Spend, E> {
         self.forget_expired(now);
         if let Some((earlier, _)) = self.seen.get(jti) {
             return if *earlier == body {
                 Ok(Spend::Repeat)
             } else {
-                Err(AuthFailure::InvalidToken)
+                Err(AuthFailure::InvalidToken.into())
             };
         }
         if self.seen.len() >= capacity {
-            return Err(AuthFailure::Overloaded);
+            return Err(AuthFailure::Overloaded.into());
         }
+        before_first()?;
         self.seen.insert(jti.clone(), (body, until));
         self.expiry.insert((until, jti.clone()));
         Ok(Spend::First)
@@ -465,23 +486,33 @@ impl Authorizer {
 
     pub(crate) fn spend(
         &self,
-        mut pending: PendingAuth,
+        pending: PendingAuth,
         now: UnixMillis,
     ) -> Result<Authorized, AuthFailure> {
+        self.spend_if(pending, now, || Ok(()))
+    }
+
+    pub(crate) fn spend_if<E: From<AuthFailure>>(
+        &self,
+        mut pending: PendingAuth,
+        now: UnixMillis,
+        before_first: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Authorized, E> {
         let spend = self
             .replay
             .lock()
             .map_err(|_| AuthFailure::Overloaded)?
-            .spend(
+            .spend_if(
                 &pending.jti,
                 pending.body,
                 pending.until,
                 now,
                 self.replay_capacity,
+                before_first,
             )?;
         if spend == Spend::Repeat {
             if !pending.is_write {
-                return Err(AuthFailure::InvalidToken);
+                return Err(AuthFailure::InvalidToken.into());
             }
             pending.authorized.resolve_only = true;
         }
@@ -553,6 +584,28 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_refused_envelope_leaves_the_credential_unspent_for_one_valid_retry() {
+        let mut cache = ReplayCache::default();
+        let now = UnixMillis(1_800_000_000_000);
+        let until = now.plus(std::time::Duration::from_secs(60));
+        let spend = |cache: &mut ReplayCache, guard: fn() -> Result<(), AuthFailure>| {
+            cache.spend_if(&jti(1), digest(b"write"), until, now, 1, guard)
+        };
+        assert_eq!(
+            spend(&mut cache, || Err(AuthFailure::Overloaded)),
+            Err(AuthFailure::Overloaded)
+        );
+        assert!(cache.seen.is_empty() && cache.expiry.is_empty());
+        assert_eq!(spend(&mut cache, || Ok(())), Ok(Spend::First));
+        assert_eq!(
+            spend(&mut cache, || panic!("repeat must only resolve")),
+            Ok(Spend::Repeat)
+        );
+        assert_eq!(cache.seen.len(), 1);
+        assert_eq!(cache.expiry.len(), 1);
     }
 
     #[test]

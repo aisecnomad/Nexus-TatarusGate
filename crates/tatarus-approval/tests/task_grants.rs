@@ -19,7 +19,7 @@ use tatarus_registry::{GrantWarning, WorkflowEntry, WorkflowInput, lint_task_gra
 
 use tatarus_wal::statement::{GrantRecord, Statement, StatementKind};
 
-use owner_grant::support::{HOUR, ORIGIN, RP_ID, T0, TestWorld, build_es256_assertion};
+use owner_grant::support::{DAY, HOUR, ORIGIN, RP_ID, T0, TestWorld, build_es256_assertion};
 
 fn actor() -> SpiffeId {
     SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap()
@@ -134,6 +134,29 @@ fn a_group_approver_cannot_grant_a_different_users_task() {
             .unwrap_err(),
         GrantError::Issuer
     );
+}
+
+#[test]
+fn a_task_grant_may_last_seven_days_but_no_longer() {
+    let world = TestWorld::new();
+    let propose = |expires_at| {
+        OwnerGrantTicket::open(
+            &world.registry,
+            Txn::from_random([1; 16]),
+            Subject::User(world.requester_user.clone()),
+            actor(),
+            T0,
+            expires_at,
+            vec![destination()],
+        )
+    };
+    let deadline = T0.plus(DAY.saturating_mul(7));
+    assert!(matches!(propose(T0), Err(GrantError::Time)));
+    assert!(propose(deadline).is_ok());
+    assert!(matches!(
+        propose(deadline.plus(std::time::Duration::from_millis(1))),
+        Err(GrantError::Time)
+    ));
 }
 
 #[test]

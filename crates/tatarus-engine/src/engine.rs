@@ -445,31 +445,7 @@ fn payload_matches(req: &EngineCallRequest<'_>, arguments: &tatarus_canon::Value
         // tool, even when an adapter supplies the same bytes in both slots.
         return is_bare_arguments(arguments);
     }
-    let Ok(message) = tatarus_canon::parse(req.request_payload, &tatarus_canon::Limits::DEFAULT)
-    else {
-        return false;
-    };
-    let Some(top) = message.as_object() else {
-        return false;
-    };
-    let Some(params) = message
-        .get("params")
-        .and_then(tatarus_canon::Value::as_object)
-    else {
-        return false;
-    };
-    top.iter()
-        .all(|(k, _)| matches!(k, "jsonrpc" | "method" | "params" | "id"))
-        && params
-            .iter()
-            .all(|(k, _)| matches!(k, "name" | "arguments"))
-        && message
-            .get("jsonrpc")
-            .and_then(tatarus_canon::Value::as_str)
-            == Some("2.0")
-        && message.get("method").and_then(tatarus_canon::Value::as_str) == Some("tools/call")
-        && params.get("name").and_then(tatarus_canon::Value::as_str) == Some(req.tool.name.as_str())
-        && params.get("arguments") == Some(arguments)
+    tatarus_mcp::matches_forwarded_tools_call(req.request_payload, &req.tool.name, arguments)
 }
 
 fn dispatch_binding(

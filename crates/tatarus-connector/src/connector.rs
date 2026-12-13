@@ -419,30 +419,30 @@ impl Connector {
                         Ok(parts) => parts,
                         Err(refusal) => return refusal_reply(Some(&id), &refusal),
                     };
-                let authorized = match self.authorizer.spend(pending, self.clock.now()) {
-                    Ok(authorized) => authorized,
-                    Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
-                };
-                if !authorized.resolve_only
-                    && let (Some(guard), Some(envelope)) = (&self.commit_guard, &verified_envelope)
-                {
-                    let mut cache = match guard.replay.lock() {
-                        Ok(cache) => cache,
-                        Err(_) => {
-                            return refusal_reply(
-                                Some(&id),
-                                &Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                                    .with_retry_after_secs(1),
-                            );
-                        }
-                    };
-                    if cache.consume(envelope, self.clock.now()).is_err() {
-                        return refusal_reply(
-                            Some(&id),
-                            &Refusal::new(Reason::PolicyDenied, Stage::Authorize),
-                        );
+                // Always lock the credential cache before the envelope cache.
+                // No lock is held while contacting the backend.
+                let consume = || -> Result<(), Refusal> {
+                    if let (Some(guard), Some(envelope)) = (&self.commit_guard, &verified_envelope)
+                    {
+                        let mut cache = guard.replay.lock().map_err(|_| {
+                            Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                                .with_retry_after_secs(1)
+                        })?;
+                        cache.consume(envelope, self.clock.now()).map_err(|error| {
+                            if matches!(error, tatarus_engine::EnvelopeError::ReplayCacheFull) {
+                                AuthFailure::Overloaded.refusal()
+                            } else {
+                                Refusal::new(Reason::PolicyDenied, Stage::Authorize)
+                            }
+                        })?;
                     }
-                }
+                    Ok(())
+                };
+                let authorized = match self.authorizer.spend_if(pending, self.clock.now(), consume)
+                {
+                    Ok(authorized) => authorized,
+                    Err(refusal) => return refusal_reply(Some(&id), &refusal),
+                };
                 // A retry cannot dispatch again, including after a lost reply.
                 // No matching commit may still mean that the first call is in flight.
                 let result = if authorized.resolve_only {

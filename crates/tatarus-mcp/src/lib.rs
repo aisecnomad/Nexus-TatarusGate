@@ -126,7 +126,7 @@ mod wire;
 pub use error::{HeaderFault, MirroredHeader, Rejected, RequestError};
 pub use forward::{
     ForwardError, ForwardRequest, Upstream, forward_cancelled, forward_initialize,
-    forward_initialized, forward_tools_call, forward_tools_list,
+    forward_initialized, forward_tools_call, forward_tools_list, matches_forwarded_tools_call,
 };
 pub use handshake::{
     ClientInitialize, HandshakeError, ServerInitialize, VerifiedInstructions,
