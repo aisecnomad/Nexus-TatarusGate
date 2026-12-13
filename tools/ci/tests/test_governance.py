@@ -88,6 +88,19 @@ class BranchRuleset(unittest.TestCase):
         parameters = rule(self.ruleset, "pull_request")["parameters"]
         self.assertIs(parameters["required_review_thread_resolution"], True)
 
+    def test_optional_review_overlay_requires_fresh_owner_approval(self):
+        overlay = json.loads((GOVERNANCE / "independent-review.json").read_text(encoding="utf-8"))
+        self.assertEqual(overlay["target"], "branch")
+        self.assertEqual(overlay["enforcement"], "active")
+        self.assertEqual(overlay["conditions"], {"ref_name": {"include": ["refs/heads/main"], "exclude": []}})
+        self.assertEqual(overlay["bypass_actors"], [])
+        parameters = rule(overlay, "pull_request")["parameters"]
+        self.assertIs(type(parameters["required_approving_review_count"]), int)
+        self.assertGreaterEqual(parameters["required_approving_review_count"], 1)
+        for key in ("dismiss_stale_reviews_on_push", "required_review_thread_resolution",
+                    "require_code_owner_review", "require_last_push_approval"):
+            self.assertIs(parameters[key], True)
+
     def test_the_required_check_is_the_aggregate_job_posted_by_github_actions(self):
         parameters = rule(self.ruleset, "required_status_checks")["parameters"]
         self.assertIs(parameters["strict_required_status_checks_policy"], True)

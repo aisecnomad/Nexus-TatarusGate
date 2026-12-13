@@ -11,6 +11,11 @@
 /deny.toml         @aisecnomad
 /.gitleaks.toml    @aisecnomad
 /tools/ci/         @aisecnomad
+/tools/traceability/ @aisecnomad
+/docs/traceability/ @aisecnomad
+/docs/release-contract.md @aisecnomad
+/deploy/           @aisecnomad
+/sdk/              @aisecnomad
 /crates/           @aisecnomad
 /controller/       @aisecnomad
 /conformance/      @aisecnomad
