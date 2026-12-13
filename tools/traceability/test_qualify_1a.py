@@ -1,0 +1,349 @@
+"""Synthetic measurement records for offline checks only. Never write to the dashboard."""
+
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import acceptance
+import qualify_1a as review
+import release_drills
+
+
+def write(path, data):
+    raw = json.dumps(data, separators=(",", ":")).encode()
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def counts(yes=(), no=()):
+    return {name: {"attempts": 2, "accepted": 2 if name in yes else 0} for name in (*yes, *no)}
+
+
+def day(candidate, start, minutes):
+    sample = {"state": "connected", "first_deny_ns": 123, "last_dispatch_ns": 81,
+              "last_arrival_ns": 98}
+    return {
+        "schema": "tatarus.drill-day.v1", "candidate": candidate, "scope": "measured",
+        "rosters": {"fleet": ["east", "west"]},
+        "drills": [{"commit_ms": start + slot * 60_000, "roster": "fleet", "last_mint_ns": -1,
+                    "gateways": {"east": sample.copy(), "west": sample.copy()}}
+                   for slot in range(minutes)],
+    }
+
+
+def boundary():
+    values = {"writes": 0, "high_impact": 0, "delegations": 0, "new_trees": 0}
+    return {"stale": dict(values, state="stale", age_ms=5000, existing_reads=1),
+            "unverified": dict(values, state="unverified", age_ms=None, existing_reads=0)}
+
+
+def route(root, candidate):
+    schedule = f"1 0 {'a' * 64}\n".encode()
+    plan = {
+        "schema": "tatarus.route-plan.v1", "scope": "measured", "candidate": candidate,
+        "baseline_sha256": "c" * 64, "rig": "lab", "versions": {"proxy": "envoy"},
+        "bundles": {"d" * 64: 4}, "collector_sha256": "e" * 64, "request_mix": "read-write",
+        "workload_sha256": hashlib.sha256(schedule).hexdigest(), "caches_warm": True,
+        "concurrency": 1, "warmup_ms": 0, "window_ms": 50, "attempts": 1,
+        "dependencies": ["mint", "wal"],
+    }
+    sample = {"attempt": 1, "offset_ns": 0, "case_sha256": "a" * 64,
+              "elapsed_ns": 1500, "outcome": "ok"}
+    pair = {"baseline": {"deployment_sha256": "c" * 64, "samples": [sample]},
+            "gateway": {"deployment_sha256": candidate["deployment_sha256"],
+                        "samples": [dict(sample, elapsed_ns=1511)]}}
+    return {"schema": "tatarus.route-capture.v1", "scope": "measured",
+            "plan_sha256": write(root / "RC-10.plan", plan), "candidate": candidate,
+            "runs": {name: pair for name in ("normal", "mint", "wal")}}
+
+
+def stage(root, dashboard):
+    candidate = dashboard["candidate"]
+    floor = review.read(review.FLOOR)[1]
+    operations = {name: {step: {"operation": name, "body_sha256": "4" * 64, "audience": "connector"}
+                         for step in ("decision", "intent", "mint", "dispatch", "backend")}
+                  for name in ("read", "annotation")}
+    records = {k: ["read", "annotation", "retry"] for k in ("intent", "mint", "outcome", "receipt")}
+    records["approval"] = ["annotation", "retry"]
+    hop = {"parent_audience": "gateway", "parent_scopes": ["lookup"],
+           "id": "exchange", "audiences": ["connector"], "expected_audience": "connector",
+           "caller_key_sha256": "f" * 64, "bound_key_sha256": "f" * 64, "issued_ms": 1,
+           "expires_ms": 60001, "parent_expires_ms": 60001, "granted_scopes": ["read"],
+           "permitted_scopes": ["read", "annotate"]}
+    data = {
+        "RC-1": counts(["connector_read", "connector_annotation"],
+                       ["workload", "proxy", "workload_with_credential", "proxy_with_credential"]),
+        "RC-2": {"floor_sha256": floor,
+                 "checks": counts(["permitted"], ["floor_denial", "evaluation_error"])},
+        "RC-3": {"root_scopes": {"gateway": ["lookup"], "connector": ["read", "annotate"]},
+                 "hops": [hop], "checks": counts(no=["extra_audience", "wider_scope",
+                                                     "later_expiry", "wrong_key"])},
+        "RC-4": counts(["granted"], ["outside_task", "benign_override"]),
+        "RC-5": {"operations": operations,
+                 "checks": counts(no=["changed_body", "changed_destination", "changed_operation"])},
+        "RC-6": {"start_ms": 1000, "deadline_ns": 200, "boundary": boundary(),
+                 "days": [write(root / "RC-6.00", day(candidate, 1000, 2))]},
+        "RC-7": {"checks": counts(["caller_notified", "restart_reconciled"], ["without_intent_quorum"]),
+                 "operation": "retry", "pending": "a" * 64, "recovered": "a" * 64,
+                 "missing_before": 1, "missing_after": 0, "backend_effects": 1},
+        "RC-8": {"floor_sha256": floor, "checks": counts(["unchanged"],
+                    ["weaker_probe", "weaker_corpus", "weaker_structure"])},
+        "RC-9": {"records": records, "checks": counts(["detected_" + k for k in records])},
+        "RC-10": route(root, candidate),
+    }
+    for row in dashboard["gates"]:
+        key = row["id"]
+        if key in data:
+            raw = data[key] if key == "RC-10" else {
+                "schema": "tatarus.capture.v1", "candidate": candidate, "scope": "measured",
+                "claim": key, "observations": data[key],
+            }
+            write(root / key, {"schema": "tatarus.release-evidence.v1", "claim": key,
+                               "result": row["result"],
+                               "capture_sha256": write(root / f"{key}.capture", raw)})
+
+
+class Review(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(release_drills, "DAYS", 1))
+        self.enterContext(patch.object(release_drills, "MINUTES", 2))
+        (self.root / "manifest").write_bytes(b"manifest")
+        self.identity = {"commit": "b" * 40, "environment": "lab",
+                         "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}
+        self.gates = [{"id": key, "result": {
+            "candidate": self.identity, "outcome": "pass", "level": "deployed",
+            "conditions": "observed", "evidence": "https://example.org/" + key,
+        }} for key in acceptance.RELEASE_1A]
+        stage(self.root, {"candidate": self.identity, "gates": self.gates})
+
+    def check(self):
+        return review.collect(self.root, self.identity, self.gates, series=True)
+
+    def change(self, key, edit):
+        index = read(self.root / key)
+        path = self.root / (key + ".capture")
+        data = read(path)
+        edit(data.get("observations", data))
+        index["capture_sha256"] = write(path, data)
+        write(self.root / key, index)
+
+    def test_whole_bundle_and_offline_cli(self):
+        result = self.check()
+        self.assertIs(result["release_authorized"], False)
+        self.assertEqual(len(result["reports_sha256"]), 10)
+        self.assertEqual(result["measurements"]["RC-10"]["normal"]["p99_difference_ns"], 11)
+        self.assertEqual(result["measurements"]["RC-6"]["connected_pairs"], 4)
+        args = ["--deployment", self.root / "manifest", "--environment", "lab",
+                "--commit", self.identity["commit"], "--proofs", self.root]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(review.main([str(arg) for arg in args] + ["--include-series"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), result)
+        (self.root / "RC-10").unlink()
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(review.main([str(arg) for arg in args]), 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(review.main([str(arg) for arg in args] + ["--claim", "RC-7"]), 0)
+
+    def test_each_claim_requires_substantive_evidence_even_with_fresh_hashes(self):
+        for key, edit in (
+            ("RC-1", lambda x: x["proxy"].update(accepted=1)),
+            ("RC-2", lambda x: x.update(floor_sha256="1" * 64)),
+            ("RC-3", lambda x: x["hops"][0].update(expires_ms=60002)),
+            ("RC-3", lambda x: x["hops"][0].update(parent_expires_ms=60002)),
+            ("RC-3", lambda x: x["hops"][0].update(parent_scopes=[])),
+            ("RC-3", lambda x: x["hops"][0].update(granted_scopes=[])),
+            ("RC-3", lambda x: x["hops"][0].update(granted_scopes=["other"])),
+            ("RC-3", lambda x: x["hops"][0].update(audiences=[])),
+            ("RC-3", lambda x: x["hops"][0].update(bound_key_sha256="1" * 64)),
+            ("RC-4", lambda x: x["outside_task"].update(accepted=False)),
+            ("RC-5", lambda x: x["operations"]["read"]["backend"].update(audience="other")),
+            ("RC-6", lambda x: x["boundary"]["stale"].update(age_ms=4999)),
+            ("RC-7", lambda x: x.update(backend_effects=2)),
+            ("RC-7", lambda x: x.update(recovered="b" * 64)),
+            ("RC-8", lambda x: x["checks"]["weaker_structure"].update(attempts=0)),
+            ("RC-9", lambda x: x["records"]["outcome"].pop()),
+            ("RC-10", lambda x: x["runs"].pop("mint")),
+            ("RC-10", lambda x: x.update(scope="fixture")),
+            ("RC-10", lambda x: x["runs"]["normal"]["gateway"]["samples"][0].update(outcome="error")),
+        ):
+            with self.subTest(key=key):
+                stage(self.root, {"candidate": self.identity, "gates": self.gates})
+                self.change(key, edit)
+                with self.assertRaisesRegex(ValueError, key):
+                    self.check()
+
+    def test_parent_is_checked_separately_from_destination_policy(self):
+        raw = read(self.root / "RC-3.capture")["observations"]
+        first = raw["hops"][0]
+        # A different audience uses its own reviewed grant, even for renamed scopes.
+        review.delegation(raw)
+        next_hop = dict(first, id="next", parent_audience="connector",
+                        parent_scopes=["read"], issued_ms=2, granted_scopes=["annotate"])
+        raw["hops"].append(next_hop)
+        with self.assertRaisesRegex(ValueError, "parent"):
+            review.delegation(raw)
+        next_hop["granted_scopes"] = ["read"]
+        review.delegation(raw)
+        for mutation in ({"parent_audience": "gateway"}, {"parent_scopes": ["annotate"]}):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                review.delegation(raw | {"hops": [first, next_hop | mutation]})
+        raw["root_scopes"]["connector"] = []
+        with self.assertRaisesRegex(ValueError, "root"):
+            review.delegation(raw)
+
+    def test_returning_to_an_audience_preserves_its_last_grant(self):
+        raw = read(self.root / "RC-3.capture")["observations"]
+        first = raw["hops"][0]
+        raw["root_scopes"]["gateway"].append("change")
+        back = dict(first, id="back", issued_ms=2, parent_audience="connector",
+                    parent_scopes=["read"], expected_audience="gateway", audiences=["gateway"],
+                    permitted_scopes=["lookup", "change"], granted_scopes=["lookup"])
+        again = dict(first, id="again", issued_ms=3)
+        raw["hops"].extend([back, again])
+        review.delegation(raw)
+        for index, wider in ((1, "change"), (2, "annotate")):
+            hops = raw["hops"][:index + 1]
+            hops[-1] = hops[-1] | {"granted_scopes": [wider]}
+            with self.subTest(hop=index), self.assertRaisesRegex(ValueError, "grant"):
+                review.delegation(raw | {"hops": hops})
+
+    def test_exchange_depth_and_agent_budget_are_independent(self):
+        raw = read(self.root / "RC-3.capture")["observations"]
+        first = raw["hops"][0]
+        kinds = ["agent", "agentic_tool", "agent", "tool", "model"] + ["tool"] * 4
+        hops = []
+        for index, kind in enumerate(kinds, 1):
+            destination = f"target{index}"
+            raw["root_scopes"][destination] = ["read"]
+            hop = dict(first, id=f"hop{index}", issued_ms=index, callee_kind=kind,
+                       expected_audience=destination, audiences=[destination])
+            if hops:
+                hop.update(parent_audience=hops[-1]["expected_audience"], parent_scopes=["read"])
+            hops.append(hop)
+        for depth in (3, 4, 8):
+            review.delegation(raw | {"hops": hops[:depth]})
+        with self.assertRaisesRegex(ValueError, "depth"):
+            review.delegation(raw | {"hops": hops})
+        for kind in ("agent", "agentic_tool", "unknown", None):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                review.delegation(raw | {"hops": hops[:3] + [hops[3] | {"callee_kind": kind}]})
+        del hops[0]["callee_kind"]
+        with self.assertRaisesRegex(ValueError, "callee kind"):
+            review.delegation(raw | {"hops": hops[:4]})
+
+    def test_independent_arrivals_can_precede_the_final_dispatch_or_reach_the_deadline(self):
+        path = self.root / "RC-6.00"
+        data = read(path)
+        for arrival in (80, 281):
+            for row in data["drills"]:
+                for sample in row["gateways"].values():
+                    sample["last_arrival_ns"] = arrival
+            self.change("RC-6", lambda entry: entry.update(days=[write(path, data)]))
+            maxima = self.check()["measurements"]["RC-6"]["maxima"]
+            self.assertEqual(maxima["last_dispatch_ns"], 81)
+            self.assertEqual(maxima["last_arrival_ns"], arrival)
+
+    def test_idle_stale_gateway_and_explicit_boundary_are_separate(self):
+        path = self.root / "RC-6.00"
+        data = read(path)
+        data["drills"][0]["gateways"]["east"] = boundary()["stale"] | {"existing_reads": 0}
+        data["drills"][1]["gateways"]["west"] = boundary()["unverified"]
+        self.change("RC-6", lambda entry: entry.update(days=[write(path, data)]))
+        report = self.check()["measurements"]["RC-6"]
+        self.assertEqual(report["connected_pairs"], 2)
+        self.assertEqual(report["other_pairs"], {"stale": 1, "unverified": 1})
+        self.change("RC-6", lambda entry: entry["boundary"]["stale"].update(existing_reads=0))
+        with self.assertRaisesRegex(ValueError, "RC-6"):
+            self.check()
+
+    def test_evidence_must_join_across_exercises(self):
+        self.change("RC-7", lambda x: x.update(operation="unrelated"))
+        with self.assertRaisesRegex(ValueError, "RC-9"):
+            self.check()
+
+    def test_unrelated_records_are_outside_the_reviewed_cohort(self):
+        def add_unrelated(data):
+            for ids in data["records"].values():
+                ids.append("unrelated")
+
+        self.change("RC-9", add_unrelated)
+        with self.assertRaisesRegex(ValueError, "RC-9"):
+            self.check()
+
+    def test_indices_and_attachments_must_match_exactly(self):
+        for name in ("RC-10.plan", "RC-1.capture", "RC-6.00", "RC-2"):
+            path = self.root / name
+            original = path.read_bytes()
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                path.write_bytes(original + (b' ' if "." in name else b'{}'))
+                self.check()
+            path.write_bytes(original)
+        path = self.root / "RC-1"
+        path.write_bytes(b'{"claim":"RC-1",' + path.read_bytes()[1:])
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_other_candidate_and_fixture_do_not_count(self):
+        for edit in ({"scope": "fixture"}, {"candidate": self.identity | {"environment": "other"}}):
+            index = read(self.root / "RC-1")
+            path = self.root / "RC-1.capture"
+            data = read(path) | {"scope": "measured"} | edit
+            index["capture_sha256"] = write(path, data)
+            write(self.root / "RC-1", index)
+            with self.assertRaisesRegex(ValueError, "RC-1"):
+                self.check()
+
+
+class Series(unittest.TestCase):
+    def test_all_thirty_days_include_outliers_and_separate_stale_population(self):
+        pins = [f"{d:064x}" for d in range(30)]
+        manifest = {"start_ms": 1000, "days": pins, "boundary": boundary(), "deadline_ns": 200}
+
+        def load(index, pin):
+            self.assertEqual(pin, pins[index])
+            data = day({}, 1000 + 86_400_000 * index, 1440)
+            data["drills"][0]["gateways"]["west"] = boundary()["stale"]
+            data["drills"][1]["gateways"]["west"].update(
+                last_dispatch_ns=2_000_000_000, first_deny_ns=2_000_000_100,
+                last_arrival_ns=2_000_000_050)
+            return data
+
+        result = release_drills.evaluate(manifest, {}, load, include_series=True)
+        self.assertEqual(result["connected_pairs"], 86400 - 30)
+        self.assertEqual(result["other_pairs"], {"stale": 30})
+        self.assertEqual(result["last_dispatch"]["p99_ns"], 81)
+        self.assertEqual(result["maxima"]["last_dispatch_ns"], 2_000_000_000)
+        self.assertEqual(len(result["slowest_by_drill"]), 43200)
+        self.assertEqual(result["slowest_by_drill"][1]["gateway"], "west")
+
+    def test_incomplete_or_out_of_bounds_samples(self):
+        with patch.object(release_drills, "DAYS", 1), patch.object(release_drills, "MINUTES", 2):
+            manifest = {"start_ms": 1000, "days": ["7" * 64], "boundary": boundary(), "deadline_ns": 200}
+            for edit in (
+                lambda d: d["drills"].pop(),
+                lambda d: d["drills"][1].update(commit_ms=1000),
+                lambda d: d["drills"][1].update(last_mint_ns=1),
+                lambda d: d["drills"][1]["gateways"].pop("west"),
+                lambda d: d["drills"][1]["gateways"]["west"].update(last_arrival_ns=282),
+                lambda d: d["drills"][1]["gateways"].update(
+                    east=boundary()["stale"], west=boundary()["stale"]),
+                lambda d: d["drills"][1]["gateways"]["west"].update(
+                    last_dispatch_ns=10**9, first_deny_ns=10**9 + 1,
+                    last_arrival_ns=10**9 + 10),
+                lambda d: d.update(scope="fixture"),
+            ):
+                data = day({}, 1000, 2)
+                edit(data)
+                with self.assertRaises(ValueError):
+                    release_drills.evaluate(manifest, {}, lambda i, p: data)

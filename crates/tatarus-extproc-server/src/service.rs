@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use http::{Request, Response};
 use hyper::body::Incoming;
-use tatarus_core::{Reason, Refusal, RouteId, SpiffeId, Stage};
+use tatarus_core::{OperationId, Reason, Refusal, RouteId, SpiffeId, Stage};
+use tatarus_dispatch_record::OutcomeRecord;
 use tatarus_envoy::EnvoyImmediateResponse;
 use tatarus_extproc::SentCall;
 use tatarus_mcp::RequestId;
@@ -96,6 +97,9 @@ impl ServerSettings {
 /// records with the status it denied with; the stream that presents it
 /// passes the reply unchanged, the mark removed.
 const DENIAL_HEADER: &str = "x-tatarus-denial";
+
+const RECORD_HEADER: &str = "x-tatarus-outcome-record";
+const OPERATION_HEADER: &str = "x-tatarus-operation";
 
 /// How many denials, per call the server may run at once, can wait for
 /// their local reply's stream. Past it a denial goes out unmarked, and its
@@ -440,10 +444,52 @@ fn immediate(response: &EnvoyImmediateResponse, id: Option<&RequestId>) -> Proce
     }))
 }
 
+// Preserve the business result and Gate 8 ruling. This status concerns
+// the audit record only and must never invite an automatic retry.
+fn reported(mut reply: ProcessingResponse, operation: Option<&OperationId>) -> ProcessingResponse {
+    let Some(operation) = operation else {
+        return reply;
+    };
+    let slot = match &mut reply.response {
+        Some(EnvoyResponse::ImmediateResponse(r)) => &mut r.headers,
+        Some(EnvoyResponse::ResponseHeaders(r)) => {
+            &mut r.response.get_or_insert_default().header_mutation
+        }
+        Some(EnvoyResponse::ResponseBody(r)) => {
+            &mut r.response.get_or_insert_default().header_mutation
+        }
+        Some(EnvoyResponse::ResponseTrailers(r)) => &mut r.header_mutation,
+        Some(
+            EnvoyResponse::RequestHeaders(_)
+            | EnvoyResponse::RequestBody(_)
+            | EnvoyResponse::RequestTrailers(_),
+        )
+        | None => return reply,
+    };
+    let mutation = slot.get_or_insert_default();
+    mutation
+        .remove_headers
+        .retain(|key| key != RECORD_HEADER && key != OPERATION_HEADER);
+    mutation.set_headers.extend([
+        HeaderValueOption::overwrite(RECORD_HEADER, b"unrecorded"),
+        HeaderValueOption::overwrite(OPERATION_HEADER, operation.to_string().as_bytes()),
+    ]);
+    reply
+}
+
 fn continue_headers(response: EnvoyResponseKind) -> ProcessingResponse {
+    // Only the processing server may supply recording status.
+    let header_mutation = match response {
+        EnvoyResponseKind::Request => None,
+        EnvoyResponseKind::Response => Some(HeaderMutation {
+            set_headers: Vec::new(),
+            remove_headers: vec![RECORD_HEADER.to_owned(), OPERATION_HEADER.to_owned()],
+        }),
+    };
     let common = HeadersResponse {
         response: Some(CommonResponse {
             status: response_status::CONTINUE,
+            header_mutation,
             ..CommonResponse::default()
         }),
     };
@@ -664,6 +710,7 @@ struct Stream<G: Gateway> {
     sent: Option<(SentCall, G::Response)>,
     /// Whether Gate 8 released the response: its trailers may follow.
     released: bool,
+    unrecorded: Option<OperationId>,
     /// Whether the stream carries a `Check` denial's local reply, which
     /// passes unchanged: its body and trailers may follow.
     local_reply: bool,
@@ -684,6 +731,7 @@ impl<G: Gateway> Stream<G> {
             forwarded: false,
             sent: None,
             released: false,
+            unrecorded: None,
             local_reply: false,
             response_status: 0,
             response_headers: Vec::new(),
@@ -1019,7 +1067,10 @@ impl<G: Gateway> Stream<G> {
                         trailer = ?kept,
                         "a response trailer Envoy keeps from a processor, after the release; response withheld"
                     );
-                    Step::Last(withheld_at_trailers(self.request_id.as_ref()))
+                    Step::Last(reported(
+                        withheld_at_trailers(self.request_id.as_ref()),
+                        self.unrecorded.as_ref(),
+                    ))
                 }
             };
         }
@@ -1041,22 +1092,29 @@ impl<G: Gateway> Stream<G> {
             // A lost reply may also arrive as a gateway error. Never turn
             // missing commit evidence into a rejection that invites retry.
             // Complete the WAL duty even if the stream goes away.
+            let operation = sent.operation().clone();
             let gateway = Arc::clone(&self.server.gateway);
             let task = tokio::spawn(async move {
                 let (mut refused, record) = sent.no_answer().await.into_parts();
                 if let Some(debt) = refused.take_debt() {
                     gateway.settle(debt);
                 }
+                let unrecorded = matches!(&record, OutcomeRecord::Unrecorded(_));
                 gateway.outcome_recorded(record);
-                EnvoyImmediateResponse::from_pep_refused(&refused)
+                (
+                    EnvoyImmediateResponse::from_pep_refused(&refused),
+                    unrecorded,
+                )
             });
-            let reply = task.await.unwrap_or_else(|_| {
-                EnvoyImmediateResponse::from_refusal(Refusal::new(
-                    Reason::OutcomeUnknown,
-                    Stage::InspectAndRecord,
-                ))
+            let (reply, unrecorded) = task.await.unwrap_or_else(|error| {
+                tracing::error!(%error, operation = %operation, "recording an unknown backend outcome failed");
+                let refusal = Refusal::new(Reason::OutcomeUnknown, Stage::InspectAndRecord);
+                (EnvoyImmediateResponse::from_refusal(refusal), true)
             });
-            return Step::Last(immediate(&reply, self.request_id.as_ref()));
+            return Step::Last(reported(
+                immediate(&reply, self.request_id.as_ref()),
+                unrecorded.then_some(&operation),
+            ));
         };
         let answered = sent.answered();
         let tag = answered.tag();
@@ -1097,8 +1155,9 @@ impl<G: Gateway> Stream<G> {
         let gateway = Arc::clone(&self.server.gateway);
         let recorded = tokio::spawn(async move {
             let (outcome, record) = answered.record(backend, reply).await.into_parts();
+            let unrecorded = matches!(&record, OutcomeRecord::Unrecorded(_));
             gateway.outcome_recorded(record);
-            match outcome {
+            let ruled = match outcome {
                 tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
                     // Released: the hooks closed the operation, and the
                     // route's slot is settled here, with the stream or
@@ -1115,24 +1174,30 @@ impl<G: Gateway> Stream<G> {
                     }
                     Ruled::Withhold(response)
                 }
-            }
+            };
+            (ruled, unrecorded)
         });
-        let ruled = match recorded.await {
+        let (ruled, unrecorded) = match recorded.await {
             Ok(ruled) => ruled,
             Err(error) => {
                 // The task panicked and dropped what it held; `tatarus-pep`
                 // counts the drop. The backend may have acted: the caller
                 // is told the outcome is unknown, not to retry.
                 tracing::error!(%error, operation = %operation, "recording a call's outcome failed");
-                return Step::Last(immediate(
-                    &EnvoyImmediateResponse::from_refusal(Refusal::new(
-                        Reason::OutcomeUnknown,
-                        Stage::InspectAndRecord,
-                    )),
-                    self.request_id.as_ref(),
+                return Step::Last(reported(
+                    immediate(
+                        &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                            Reason::OutcomeUnknown,
+                            Stage::InspectAndRecord,
+                        )),
+                        self.request_id.as_ref(),
+                    ),
+                    Some(&operation),
                 ));
             }
         };
+        self.unrecorded = unrecorded.then_some(operation);
+        let unrecorded = self.unrecorded.as_ref();
         match ruled {
             Ruled::Deliver(body) => {
                 self.released = true;
@@ -1141,16 +1206,20 @@ impl<G: Gateway> Stream<G> {
                     // Envoy keeps: both were withheld above.
                     ResponseEnd::Trailers(trailers) => {
                         return match remove_trailers(EnvoyResponseKind::Response, trailers) {
-                            Ok(reply) => Step::Reply(reply),
-                            Err(_kept) => {
-                                Step::Last(withheld_at_trailers(self.request_id.as_ref()))
-                            }
+                            Ok(reply) => Step::Reply(reported(reply, unrecorded)),
+                            Err(_kept) => Step::Last(reported(
+                                withheld_at_trailers(self.request_id.as_ref()),
+                                unrecorded,
+                            )),
                         };
                     }
                     // No body came and none is released: the headers pass
                     // as they are.
                     ResponseEnd::Headers if body.is_empty() => {
-                        return Step::Reply(continue_headers(EnvoyResponseKind::Response));
+                        return Step::Reply(reported(
+                            continue_headers(EnvoyResponseKind::Response),
+                            unrecorded,
+                        ));
                     }
                     ResponseEnd::Headers => Phase::Headers,
                     ResponseEnd::Body => Phase::Body,
@@ -1160,16 +1229,17 @@ impl<G: Gateway> Stream<G> {
                         "content-length",
                         body.len().to_string().as_bytes(),
                     )],
-                    remove_headers: Vec::new(),
+                    remove_headers: vec![RECORD_HEADER.to_owned(), OPERATION_HEADER.to_owned()],
                 };
-                Step::Reply(replace_body(
-                    EnvoyResponseKind::Response,
-                    phase,
-                    body,
-                    Some(mutation),
+                Step::Reply(reported(
+                    replace_body(EnvoyResponseKind::Response, phase, body, Some(mutation)),
+                    unrecorded,
                 ))
             }
-            Ruled::Withhold(response) => Step::Last(immediate(&response, self.request_id.as_ref())),
+            Ruled::Withhold(response) => Step::Last(reported(
+                immediate(&response, self.request_id.as_ref()),
+                unrecorded,
+            )),
         }
     }
 

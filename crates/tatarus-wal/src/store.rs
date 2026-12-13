@@ -307,7 +307,7 @@ pub fn default_log_options() -> FramedLogOptions {
     }
 }
 
-fn encode_entry(envelope: &Envelope, chain: &NodeChain) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn encode_entry(envelope: &Envelope, chain: &NodeChain) -> Result<Vec<u8>, StoreError> {
     let entry = StoredEntryRef {
         envelope,
         node_chain: chain,
@@ -326,7 +326,10 @@ struct StoredEntryRef<'a> {
     node_chain: &'a NodeChain,
 }
 
-fn decode_entry(position: u64, bytes: &[u8]) -> Result<(WalRecord, Statement), StoreError> {
+pub(crate) fn decode_entry(
+    position: u64,
+    bytes: &[u8],
+) -> Result<(WalRecord, Statement), StoreError> {
     let damaged = || StoreError::Damaged { position };
     let entry: StoredEntry = parse_as(bytes, &ENTRY_LIMITS).map_err(|_| damaged())?;
     let record = WalRecord::from_envelope(entry.envelope).map_err(|_| damaged())?;

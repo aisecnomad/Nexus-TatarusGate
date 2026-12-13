@@ -1,0 +1,169 @@
+# Verify the Release 1a binary distribution
+
+Use this procedure for the five Linux services covered by the
+[rebuilt candidate review](review-release-candidate.md). It produces a public
+record containing digests and build identity. Customers can verify that
+record without access to private deployment reports.
+
+**No release has been published.** The current [provenance workflow](../../.github/workflows/slsa-provenance.yml)
+attests the source archive only. It still needs a protected producer for
+the per-service provenance and signatures below. The [CI inventories](../../.github/workflows/sbom.yml)
+describe source trees. Neither an archive attestation nor a source inventory
+satisfies this procedure. No command here signs a tag, grants deployment
+approval, updates the acceptance matrix or publishes files.
+
+## Establish trust independently
+
+Follow the [candidate guide](review-release-candidate.md) for the clean clone,
+protected tag, `COMMIT`, `POLICY`, Python and Linux prerequisites, the three
+Ed25519 public keys in `TRUST` and the isolated output directory. Run from the
+root of your own clone. Check that the tag is still protected and current.
+Keep all verification code and trusted material read-only and separate from
+the package. Provision two additional files in `TRUST` from trusted channels.
+
+- Obtain [Cosign v3.1.6 for Linux amd64](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
+  as `cosign-linux-amd64`. Authenticate it before provisioning. The verifier
+  independently checks its [pinned SHA-256](../../tools/traceability/release_distribution.py)
+  before execution.
+- Obtain a current Sigstore `trusted_root.json` through the organisation's
+  authenticated Sigstore trust update process. Record the root digest, review
+  its validity and refresh it before verification. Refuse a root supplied by
+  the distributor.
+
+Use a private executable temporary filesystem with room for the verifiers and
+the largest binary. The [SLSA verifier installer](../../tools/ci/fetch_slsa_verifier.sh)
+uses the existing reviewed checksum and needs network access. A failed
+download or missing tool stops verification.
+
+## Prepare unsigned inventories in the builder
+
+For a new candidate, both isolated builders should use the following
+per-service recipe from the start. Use the same toolchain, cache, linker
+and absolute paths on both builders. Single-package builds can resolve
+different features from a joint build. Qualify the exact binaries obtained
+here, then use those same bytes for the [independent comparison and
+reviews](review-release-candidate.md#rebuild-and-review). Never substitute
+a fresh build for a previously qualified service.
+
+Start in a clean Linux amd64 checkout of the protected tag. The target
+must be the native host. Use a preloaded dependency cache and an empty
+private `OUT` outside the checkout. These steps require no signing identity.
+
+```sh
+set -eu
+umask 077
+test "$(git rev-parse HEAD)" = "$COMMIT"
+test -z "$(git status --porcelain --untracked-files=all)"
+export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$COMMIT")"
+mkdir "$OUT/binaries" "$OUT/attachments" "$OUT/captures"
+for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl
+do
+  export CARGO_TARGET_DIR="$OUT/target-$service"
+  mkdir "$CARGO_TARGET_DIR"
+  prefix="$OUT/captures/$service"
+  cargo metadata --format-version 1 --frozen --filter-platform x86_64-unknown-linux-gnu \
+    > "$prefix.metadata.json"
+  cargo build --frozen --release -p "$service" --bin "$service" \
+    --message-format=json-render-diagnostics > "$prefix.messages.jsonl"
+  python3 -I "$POLICY/tools/traceability/release_sbom.py" \
+    --tag "$TAG" --commit "$COMMIT" --service "$service" \
+    --target-dir "$CARGO_TARGET_DIR" --metadata "$prefix.metadata.json" \
+    --messages "$prefix.messages.jsonl" > "$OUT/attachments/$service.cdx.json"
+  install -m 0755 "$CARGO_TARGET_DIR/release/$service" "$OUT/binaries/$service"
+done
+```
+
+Retain the captures privately with the build logs. They include local paths.
+The producer joins [Cargo compiler messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#artifact-messages)
+to package metadata and the tagged lock. It includes build-time crates and
+uses the crate archive checksums for registry packages. It binds the
+application to the actual executable digest. Local workspace packages have
+no registry checksum. No capture authenticates itself.
+
+Treat this output as an **incomplete** inventory. Check the captured package
+set against the build, review the Cargo licence declarations, account for
+native libraries, generated code and system dependencies, and validate each
+final document against the [CycloneDX schema](https://cyclonedx.org/docs/1.6/json/).
+Transfer the reviewed documents and executables by digest to the separate
+protected attestation and signing process. Keep the recorded binary subject
+and digest unchanged. No private inputs belong in the signed inventory.
+
+## Stage immutable inputs
+
+Put exactly the five service executables in `BINARIES`, up to 1 GiB each.
+Put exactly four files per executable in `ATTACHMENTS`. For example,
+for `tatarusctl` provide the following.
+
+| File | Required evidence |
+| --- | --- |
+| `tatarusctl.intoto.jsonl` | One SLSA provenance statement with the service filename and digest as the sole subject. The existing [release pins](../../tools/ci/release.lock) govern the source, tag workflow and builder. |
+| `tatarusctl.sigstore.json` | Sigstore v0.3 keyless blob signature for the executable. |
+| `tatarusctl.cdx.json` | CycloneDX JSON 1.6 or 1.7 with a nonempty component inventory. The application in `metadata.component` must have the service filename as its name and exactly one SHA-256 matching the executable, in lowercase hex. |
+| `tatarusctl.cdx.json.sigstore.json` | Sigstore v0.3 keyless blob signature for the exact SBOM file. |
+
+Use regular files. The limits are 32 MiB per inventory and 1 MiB per
+proof or bundle. The two blob signatures must identify the pinned workflow
+at the requested tag, the GitHub Actions issuer, repository, commit, tag ref
+and push trigger. Cosign checks them with its transparency checks enabled.
+The SLSA verifier authenticates the separate build provenance. The local
+policy check independently matches the subject, source and builder.
+Reviewers must also validate the complete CycloneDX schema, dependency
+coverage, licences and actual build inputs. A matching subject digest alone
+cannot establish these properties.
+
+## Review and endorse
+
+Each maintainer starts with the original private `PROOFS`, including the
+builder signature, both candidate reviews and the ten deployment reports.
+Run this after the private review on the same retained bytes.
+
+```sh
+set -eu
+umask 077
+python3 -I "$POLICY/tools/traceability/release_distribution.py" review \
+  --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
+  --attachments "$ATTACHMENTS" --trust "$TRUST" --proofs "$PROOFS" \
+  --deployment "$DEPLOYMENT" --environment "$ENVIRONMENT" > "$OUT/distribution.json"
+```
+
+Require success. Compare `review_sha256` with the verified candidate's
+`record_sha256` and compare every digest with the retained outputs. Each
+reviewer signs the independently reconstructed public record only after
+the checks pass and their review is complete.
+
+```sh
+ssh-keygen -Y sign -n distribution-review-v1@tatarusgate \
+  -f "$REVIEWER_SIGNER" "$OUT/distribution.json"
+```
+
+The public proof directory contains only the original `builder.sig` and the
+new endorsements `distribution/maintainer-1.sig` and
+`distribution/maintainer-2.sig`. Keep the private reports and candidate
+review files out of this directory. Announce the approved tag, commit,
+candidate review digest and public record digest through an independently
+authenticated release channel.
+
+## Verify as a customer
+
+Obtain `REVIEW_SHA256` from that channel, refresh your own protected refs
+and trust material, and use the public proof directory. The verifier rebuilds
+the public record locally from the files. It verifies the builder's signature
+and two distinct endorsements. It does not read a distributor's manifest.
+
+```sh
+set -eu
+python3 -I "$POLICY/tools/traceability/release_distribution.py" verify \
+  --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
+  --attachments "$ATTACHMENTS" --trust "$TRUST" --proofs "$PUBLIC_PROOFS" \
+  --review-sha256 "$REVIEW_SHA256" > "$OUT/result.json"
+```
+
+Require exit zero, `gate=signed-binary-distribution-only` and a
+`record_sha256` matching the announced public record. Use only immutable
+objects addressed by the returned digests. Stop on any disagreement,
+withdrawn key, failed check or unresolved review. Preserve both attempts
+and repeat the whole review if the inputs change. Customers rely on the
+reviewers for the private deployment evidence. The checks do not establish
+administrative independence, container image integrity or a SLSA level.
+The [other release conditions](../../SECURITY.md#what-a-release-has-to-meet)
+still apply.

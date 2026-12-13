@@ -67,7 +67,8 @@ class Static(unittest.TestCase):
         self.assertTrue(any("missing 'shows'" in e for e in errors), errors)
 
     def test_a_test_must_be_named_package_target_path(self):
-        for bad in ("a_test", "tatarus-mcp::a_test", "mcp::lib::a_test", "tatarus-mcp::lib::a test"):
+        for bad in ("a_test", "tatarus-mcp::a_test", "mcp::lib::a_test", "tatarus-mcp::lib::a test",
+                    "tatarus-mcp::lib::a_test\n"):
             errors = problems(lambda d: d["evidence"][0].update(tests=[bad]))
             self.assertTrue(any("is not <package>::<target>::<path>" in e for e in errors), (bad, errors))
 
@@ -160,6 +161,50 @@ class TheCheckedInFile(unittest.TestCase):
                 continue
             levels = {self.comp_map["components"][c]["level"] for c in by_id[entry["requirement"]]["components"]}
             self.assertEqual(levels & {"none", "primitives"}, set(), entry["requirement"])
+
+
+class ExactRun(unittest.TestCase):
+    GOOD = ("running 2 tests\n"
+            "test cases::second ... ok\n"
+            "test first ... ok\n\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n")
+    NAMES = ["first", "cases::second"]
+
+    def test_different_order_is_fine_but_wrong_duplicate_or_missing_names_fail(self):
+        self.assertTrue(evidence.passed_exactly(self.GOOD, self.NAMES))
+        panic_case = self.GOOD.replace("first ... ok", "first - should panic ... ok")
+        self.assertTrue(evidence.passed_exactly(panic_case, self.NAMES))
+        for output in (
+            self.GOOD.replace("0.01s", "0.01s trailing data"),
+            self.GOOD.replace("first", "other"),
+            self.GOOD.replace("first", "cases::second"),
+            self.GOOD.replace("first ... ok", "first ... ignored"),
+            self.GOOD.replace("2 passed", "3 passed"),
+            self.GOOD.replace("0 ignored", "1 ignored"),
+            self.GOOD * 2,
+            self.GOOD + "test first ... ignored, duplicate case\n",
+            self.GOOD + ("running 1 test\ntest other ... ignored\n\n"
+                         "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"),
+            self.GOOD + "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(evidence.passed_exactly(output, self.NAMES))
+
+    def test_no_empty_run_or_success_only_on_stderr(self):
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        self.assertTrue(evidence.run_groups({}))
+        groups = {("tatarus-engine", "lib"): self.NAMES}
+        for code, out, err in ((0, "", self.GOOD), (1, self.GOOD, ""), (0, self.GOOD, "")):
+            with patch.object(evidence.subprocess, "run", return_value=CompletedProcess([], code, out, err)):
+                self.assertEqual(not evidence.run_groups(groups), code == 0 and bool(out))
+
+    def test_manifest_includes_exact_target_and_is_independent_of_test_order(self):
+        digest = evidence.manifest_digest
+        first = digest({("tatarus-engine", "lib"): self.NAMES})
+        self.assertEqual(first, digest({("tatarus-engine", "lib"): self.NAMES[::-1]}))
+        self.assertNotEqual(first, digest({("tatarus-engine", "suite"): self.NAMES}))
 
 
 if __name__ == "__main__":

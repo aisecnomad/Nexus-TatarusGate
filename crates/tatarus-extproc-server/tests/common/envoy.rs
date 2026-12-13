@@ -142,6 +142,10 @@ pub struct Script {
     pub engine_refuses: bool,
     /// The Token Service is down.
     pub exchange_down: bool,
+    /// The reply does not prove whether the backend acted.
+    pub missing_commit_evidence: bool,
+    /// Abort the reporting task after it has handed off the record.
+    pub fail_notification: bool,
     /// Gate 8 withholds the response.
     pub withhold_response: bool,
     /// Gate 8 releases this body instead of the backend's.
@@ -335,6 +339,7 @@ impl TokenExchangePort for Exchange {
 }
 
 pub struct Hooks {
+    missing_commit_evidence: bool,
     withhold: bool,
     release_body: Option<Vec<u8>>,
     seen: Arc<Mutex<Seen>>,
@@ -343,6 +348,9 @@ pub struct Hooks {
 impl ResponseHooks for Hooks {
     fn backend_result(&mut self, response: &BackendResponse) -> Option<BackendResult> {
         self.seen.lock().unwrap().responses.push(response.clone());
+        if self.missing_commit_evidence {
+            return None;
+        }
         Some(BackendResult {
             outcome: if (200..300).contains(&response.status) {
                 BackendOutcome::Committed
@@ -406,6 +414,7 @@ impl Gateway for ScriptedGateway {
                 slot,
             ),
             response: Hooks {
+                missing_commit_evidence: self.script.missing_commit_evidence,
                 withhold: self.script.withhold_response,
                 release_body: self.script.release_body.clone(),
                 seen: self.seen.clone(),
@@ -442,6 +451,10 @@ impl Gateway for ScriptedGateway {
 
     fn outcome_recorded(&self, record: OutcomeRecord) {
         self.seen.lock().unwrap().records.push(record);
+        assert!(
+            !self.script.fail_notification,
+            "simulated reporting failure"
+        );
     }
 }
 

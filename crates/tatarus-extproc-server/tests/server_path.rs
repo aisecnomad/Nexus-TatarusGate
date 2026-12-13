@@ -1359,3 +1359,98 @@ async fn a_header_value_that_is_not_utf_8_crosses_as_bytes_and_errors_no_stream(
     }
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_outcome_append_marks_both_release_and_withhold_replies() {
+    for (withhold_response, missing_commit_evidence, fail_notification) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
+        let harness = Harness::start(Script {
+            withhold_response,
+            missing_commit_evidence,
+            fail_notification,
+            ..Script::default()
+        })
+        .await;
+        let mut envoy = harness.envoy().await;
+        let check = envoy
+            .check(&check_request(
+                Some(harness.caller_certificate()),
+                Some(ROUTE),
+                &caller_headers(),
+            ))
+            .await;
+        let tag = tag_of(&check.message.unwrap());
+        let mut stream = envoy.process().await;
+        stream.send(&request_headers(&tag, "/mcp")).await;
+        let _continue = stream.next().await.unwrap();
+        stream.send(&request_body(CALLER_BODY)).await;
+        let forward = stream.next().await.unwrap();
+        assert!(matches!(
+            forward.response,
+            Some(EnvoyResponse::RequestBody(_))
+        ));
+        harness.gateway.replicas.set_all(common::Mode::Refuse);
+        stream.send(&response_headers("200")).await;
+        let Some(EnvoyResponse::ResponseHeaders(response)) = stream.next().await.unwrap().response
+        else {
+            panic!("expected response headers");
+        };
+        let strip = response.response.unwrap().header_mutation.unwrap();
+        assert!(
+            strip
+                .remove_headers
+                .iter()
+                .any(|k| k == "x-tatarus-operation")
+        );
+        assert!(
+            strip
+                .remove_headers
+                .iter()
+                .any(|k| k == "x-tatarus-outcome-record")
+        );
+        stream.send(&response_body(BACKEND_BODY)).await;
+        let reply = stream.next().await.unwrap();
+        let mutation = match reply.response {
+            Some(EnvoyResponse::ResponseBody(body))
+                if !withhold_response && !missing_commit_evidence && !fail_notification =>
+            {
+                let common = body.response.unwrap();
+                assert_eq!(
+                    common.body_mutation.unwrap().mutation.unwrap(),
+                    tatarus_extproc_server::proto::Mutation::Body(BACKEND_BODY.to_vec())
+                );
+                common.header_mutation.unwrap()
+            }
+            Some(EnvoyResponse::ImmediateResponse(r))
+                if withhold_response || missing_commit_evidence || fail_notification =>
+            {
+                assert_ne!(r.status.unwrap().code, 200);
+                r.headers.unwrap()
+            }
+            other => panic!("unexpected Gate 8 reply: {other:?}"),
+        };
+        let set = mutation
+            .set_headers
+            .iter()
+            .filter_map(|item| item.header.as_ref())
+            .map(|header| (header.key.as_str(), header.bytes()))
+            .collect::<Vec<_>>();
+        assert!(set.contains(&("x-tatarus-outcome-record", b"unrecorded".as_slice())));
+        {
+            let seen = harness.gateway.seen();
+            let [OutcomeRecord::Unrecorded(pending)] = seen.records.as_slice() else {
+                panic!("expected one unrecorded outcome");
+            };
+            let operation = pending.operation().to_string();
+            assert!(set.contains(&("x-tatarus-operation", operation.as_bytes())));
+            assert_eq!(seen.exchanges, 1);
+        }
+        assert_eq!(stream.finish().await, 0);
+        harness.stop().await;
+    }
+}

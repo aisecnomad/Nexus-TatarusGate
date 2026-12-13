@@ -11,7 +11,7 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -293,7 +293,7 @@ pub struct Replicas {
     /// Records each replica holds, by digest: a replica holds a digest once.
     held: Mutex<Vec<BTreeMap<Sha256Digest, WalRecord>>>,
     pub timeline: Arc<Mutex<Vec<Event>>>,
-    sent: Mutex<usize>,
+    sent: Mutex<Vec<Sha256Digest>>,
 }
 
 impl Replicas {
@@ -304,7 +304,7 @@ impl Replicas {
             modes: Mutex::new(modes),
             held: Mutex::new(vec![BTreeMap::new(); count]),
             timeline: Arc::new(Mutex::new(Vec::new())),
-            sent: Mutex::new(0),
+            sent: Mutex::new(Vec::new()),
         })
     }
 
@@ -320,7 +320,12 @@ impl Replicas {
 
     /// How many appends any replica was asked for.
     pub fn appends_attempted(&self) -> usize {
-        *self.sent.lock().unwrap()
+        self.sent.lock().unwrap().len()
+    }
+
+    /// Distinct records offered to any replica, including refused appends.
+    pub fn attempted_digests(&self) -> BTreeSet<Sha256Digest> {
+        self.sent.lock().unwrap().iter().copied().collect()
     }
 
     /// How many replicas hold `digest`.
@@ -419,10 +424,7 @@ impl Transport for Replicas {
         _deadline: Instant,
     ) -> BoxFuture<'a, Result<ReplicaAck, TransportError>> {
         Box::pin(async move {
-            {
-                let mut sent = self.sent.lock().unwrap();
-                *sent = sent.saturating_add(1);
-            }
+            self.sent.lock().unwrap().push(record.digest());
             let slot = self
                 .identities
                 .iter()
