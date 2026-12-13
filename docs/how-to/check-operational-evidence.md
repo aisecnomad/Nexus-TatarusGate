@@ -154,7 +154,9 @@ Record `fenced_ms`, `pinned_tenants_moved` (a count),
 `first_high_impact_ms` and `first_completed_ms` for the first completed
 governed probe. Use null for `first_high_impact_ms` only if there was no
 such call. Review any delayed fence, movement of pinned tenants or early
-resumption of delegation or high-impact traffic.
+resumption of delegation or high-impact traffic. The first high-impact
+call must wait for all four stores, traffic routing, delegation, revocation
+replay and reconstruction of the running limits.
 
 For `reconciliation` export the same nonempty cohort of successful
 post-recovery probes from independent sources. Provide arrays `intents`,

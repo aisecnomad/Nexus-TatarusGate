@@ -330,3 +330,18 @@ class SourceEvidence(unittest.TestCase):
             self.record["data"]["report_sha256"] = self.observation("regional", current)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.check()
+
+    def test_high_impact_waits_for_the_last_of_all_four_stores(self):
+        self.record["scope"] = "measured"
+        for slow in ops.STORE_TARGETS:
+            with self.subTest(slow=slow):
+                for name in ops.STORE_TARGETS:
+                    when = NOW if name == slow else NOW - 2
+                    self.regional_report["stores"][name]["restored_ms"] = when
+                    self.record["data"]["stores"][name]["restored_ms"] = when
+                self.regional_report["first_high_impact_ms"] = NOW - 1
+                self.attach_regional()
+                self.assertEqual(self.check()["review_required"], ["early_high_impact"])
+                self.regional_report["first_high_impact_ms"] = NOW
+                self.attach_regional()
+                self.assertEqual(self.check()["review_required"], [])

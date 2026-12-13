@@ -238,8 +238,9 @@ def verify_recovery(sources, data, summary, now):
     if raw["first_high_impact_ms"] is not None:
         first = timestamp(raw["first_high_impact_ms"], now)
         require(first >= start, "high-impact observation precedes failover")
-        if first < max(traffic, raw["first_delegation_ms"], raw["revocations_replayed_ms"],
-                       raw["limits_rebuilt_ms"]):
+        last_restore = max(store["restored_ms"] for store in raw["stores"].values())
+        if first < max(traffic, last_restore, raw["first_delegation_ms"],
+                       raw["revocations_replayed_ms"], raw["limits_rebuilt_ms"]):
             missed.append("early_high_impact")
     summary["operation_counts"] = reconcile(raw["reconciliation"], missed)
 
