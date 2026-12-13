@@ -15,7 +15,7 @@ Verify an allowed MCP tool call, a revoked denial, and signed receipt verificati
 | Unix OS + Git | Linux or macOS | Workspace checkout and Unix-socket drills |
 | Python + `venv` + OpenSSL + SQLite | `3.12+` (`python3.12` for reference demo) | Reference gateway demo and local revocation drill |
 | Rust toolchain (`rustup`) | `1.100.0` pinned via [`rust-toolchain.toml`](../rust-toolchain.toml) (MSRV `1.97.0`) | Rust kernel crates and `tatarusctl` |
-| Go + `cgo` + C compiler | `1.26.11+` | Controller `-race` tests |
+| Go + `cgo` + C compiler | `1.26.12+` | Controller `-race` tests |
 
 ### 1. Prove allow + revoke + receipt verification (loopback demo)
 

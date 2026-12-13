@@ -37,7 +37,7 @@ Use the toolchain and pinned bindgen in the
 unprivileged user on a worker with loopback and Unix sockets, PostgreSQL
 17+ server and matching client tools including `pg_dump` and `pg_restore`,
 OpenSSL, curl and a disposable Docker daemon for the digest-pinned PostgreSQL
-replay tests. Use Go 1.26.11 with `GOTOOLCHAIN=local` and set
+replay tests. Use Go 1.26.12 with `GOTOOLCHAIN=local` and set
 `TATARUS_ENVOY_BIN` to the absolute path of the executable pinned by
 [the stock Envoy 1.40.2 workflow](../../.github/workflows/envoy-wire-server.yml).
 Set `TATARUS_SPIRE_ARCHIVE` to the absolute path of the Linux

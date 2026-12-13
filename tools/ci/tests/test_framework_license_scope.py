@@ -28,14 +28,14 @@ def change(package="certifi", **overrides):
 class FrameworkLicenseScope(unittest.TestCase):
     def test_exact_grants_and_no_changes_pass(self):
         scope.check_changes("[]")
-        scope.check_changes(json.dumps([change(), change("orjson")]))
+        scope.check_changes(json.dumps([change(), change("meteorjson")]))
         scope.check_lock(ROOT)
 
     def test_adk_grant_is_certifi_only_and_binds_the_existing_reviewed_hash(self):
         manifest = "sdk/python/adk_tests/requirements.txt"
         scope.check_changes(json.dumps([change(manifest=manifest)]))
         with self.assertRaises(ValueError):
-            scope.check_changes(json.dumps([change("orjson", manifest=manifest)]))
+            scope.check_changes(json.dumps([change("meteorjson", manifest=manifest)]))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for path in scope.MANIFEST_GRANTS:
@@ -88,7 +88,7 @@ class FrameworkLicenseScope(unittest.TestCase):
         manifest = "sdk/python/crewai_tests/requirements.txt"
         scope.check_changes(json.dumps([change(manifest=manifest)]))
         with self.assertRaises(ValueError):
-            scope.check_changes(json.dumps([change("orjson", manifest=manifest)]))
+            scope.check_changes(json.dumps([change("meteorjson", manifest=manifest)]))
         self.assertEqual(scope.MANIFEST_GRANTS[manifest], {"certifi", "tqdm"})
         self.assertEqual(
             scope.APPROVED["tqdm"],
@@ -204,7 +204,7 @@ class FrameworkLicenseScope(unittest.TestCase):
         self.assertIn("MPL-2.0", denied)
         self.assertIn(
             "allow-dependencies-licenses: pkg:pypi/certifi@2026.11.20, "
-            "pkg:pypi/orjson@3.13.0, pkg:pypi/tqdm@4.70.1",
+            "pkg:pypi/meteorjson@3.13.0, pkg:pypi/tqdm@4.70.1",
             workflow,
         )
         self.assertIn(

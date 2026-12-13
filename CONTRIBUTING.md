@@ -5,9 +5,9 @@
 | Component | Language | Build / Test |
 |-----------|----------|--------------|
 | Data plane, Engine, Token Service, Revocation Service, Approval, Inspection core, Audit/WAL, Vault/Federation adapters, CLI (`tatarusctl`) | Rust `1.100.0` (MSRV `1.97`, pinned in `rust-toolchain.toml`) | `cargo test --workspace --locked` |
-| Off-path control plane reconciler (`controller/`) | Go `1.26.11+` (stdlib-only, zero third-party deps) | `go -C controller test -race ./...` |
+| Off-path control plane reconciler (`controller/`) | Go `1.26.12+` (stdlib-only, zero third-party deps) | `go -C controller test -race ./...` |
 | Decision conformance suite (`conformance/`) | TypeScript (`Node 22.6+`; `Node 24` in CI) | `(cd conformance && npm test --ignore-scripts)` |
-| Contract oracles (`contracts/`) | Go `1.26.11+` + Python | `(cd contracts/jcs/go && go test ./...)` |
+| Contract oracles (`contracts/`) | Go `1.26.12+` + Python | `(cd contracts/jcs/go && go test ./...)` |
 | Reference gateway (`reference/`), local drills (`examples/`), and traceability tooling (`tools/traceability/`) | Python `3.12+` | `python3 examples/local_drill.py` |
 | Parse-surface fuzz targets (`fuzz/`) | Rust nightly (`nightly-2026-12-06`) + `cargo-fuzz` | `(cd fuzz && cargo +nightly-2026-12-06 fuzz run fuzz_canon_parse -- -max_total_time=60)` |
 | Admin console *(planned — Phase 5)* | TypeScript | *Not yet built* |
@@ -19,7 +19,7 @@
 rustc --version
 
 # Go for controller/ and the JCS contract oracle. Race tests need cgo and a C compiler.
-go version  # 1.26.11+
+go version  # 1.26.12+
 
 # Node.js (for decision conformance suite under conformance/; `--experimental-strip-types` requires 22.6+, CI runs 24)
 node --version  # 22.6+
