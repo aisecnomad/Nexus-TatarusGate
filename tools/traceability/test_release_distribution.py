@@ -1,0 +1,217 @@
+"""Real Git tags, file hashes and SSH signatures. External Sigstore processes use test doubles."""
+
+import argparse
+import base64
+from contextlib import chdir
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import release_distribution as dist
+
+
+class Distribution(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(self.root))
+        self.args = argparse.Namespace(
+            binaries=self.root / "binaries", attachments=self.root / "attachments",
+            trust=self.root / "trust", proofs=self.root / "proofs", action="review",
+            tag="v1.2.3", deployment=self.root / "deployment", environment="test",
+        )
+        for path in (self.args.binaries, self.args.attachments, self.args.trust,
+                     self.args.proofs, self.args.proofs / "distribution"):
+            path.mkdir()
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.git("remote", "add", "origin", "https://github.com/aisecnomad/Nexus-TatarusGate.git")
+        self.git("commit", "-q", "--allow-empty", "-m", "test")
+        self.args.commit = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", self.args.commit)
+        self.git("tag", "-a", self.args.tag, "-m", "candidate")
+
+        self.lock = dist.gate.read_lock(dist.rebuild.HERE / "release.lock")
+        for name in dist.candidate.BINARIES:
+            (self.args.binaries / name).write_bytes(name.encode())
+            self.write_proofs(name)
+        self.name = dist.candidate.BINARIES[0]
+        self.build = dist.candidate.inventory(self.args.binaries, self.args.tag, self.args.commit)
+        self.private_review = self.enterContext(patch.object(
+            dist.candidate, "check",
+            return_value=dist.candidate.encode({"build": self.build, "record_sha256": "3" * 64}),
+        ))
+        self.enterContext(patch.object(dist, "COSIGN_SHA256", hashlib.sha256(b"tool").hexdigest()))
+        (self.args.trust / "cosign-linux-amd64").write_bytes(b"tool")
+        (self.args.trust / "trusted_root.json").write_bytes(b"root")
+        self.external = []
+        self.fail = None
+        real_run = dist.rebuild.run
+
+        def invoke(label, *command, **kwargs):
+            if label.startswith(("pinned SLSA", "SLSA verification", "Sigstore verification")):
+                if self.fail and label.startswith(self.fail):
+                    raise ValueError("external refusal")
+                self.external.append(command)
+                return b""
+            return real_run(label, *command, **kwargs)
+
+        self.enterContext(patch.object(dist.rebuild, "run", side_effect=invoke))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@invalid", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def write_proofs(self, name):
+        digest = dist.gate.sha256_file(self.args.binaries / name)
+        lock = self.lock
+        ref = "refs/tags/" + self.args.tag
+        commit = self.args.commit
+        source = {"uri": f"git+https://github.com/{lock['RELEASE_SOURCE_REPOSITORY']}@{ref}",
+                  "digest": {"sha1": commit}}
+        statement = {
+            "_type": dist.gate.STATEMENT_TYPE, "predicateType": dist.gate.PREDICATE_TYPE,
+            "subject": [{"name": name, "digest": {"sha256": digest}}],
+            "predicate": {
+                "builder": {"id": lock["RELEASE_BUILDER_ID"]},
+                "buildType": lock["RELEASE_BUILD_TYPE"], "materials": [source],
+                "invocation": {
+                    "configSource": {**source, "entryPoint": lock["RELEASE_ENTRY_POINT"]},
+                    "environment": {
+                        "github_ref": ref, "github_ref_type": "tag", "github_event_name": "push",
+                        "github_sha1": commit, "github_repository_id": lock["RELEASE_SOURCE_REPOSITORY_ID"],
+                        "github_repository_owner_id": lock["RELEASE_SOURCE_OWNER_ID"],
+                    },
+                },
+            },
+        }
+        dsse = {
+            "payloadType": dist.gate.PAYLOAD_TYPE, "signatures": [{"sig": "fixture"}],
+            "payload": base64.b64encode(json.dumps(statement).encode()).decode(),
+        }
+        sbom = {
+            "bomFormat": "CycloneDX", "specVersion": "1.7",
+            "metadata": {"component": {"type": "application", "name": name,
+                          "hashes": [{"alg": "SHA-256", "content": digest}]}},
+            "components": [{"name": "test", "type": "library"}],
+        }
+        bundle = {"mediaType": dist.gate.BUNDLE_TYPE, "messageSignature": {"signature": "fixture"}}
+        for suffix, data in ((".intoto.jsonl", dsse), (".cdx.json", sbom),
+                             (".sigstore.json", bundle), (".cdx.json.sigstore.json", bundle)):
+            (self.args.attachments / (name + suffix)).write_text(json.dumps(data))
+
+    def sign(self, role, message, namespace, *, key=None):
+        signer = key or role
+        if not key:
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", role],
+                           check=True, capture_output=True)
+        shutil.copyfile(f"{signer}.pub", self.args.trust / f"{role}.pub")
+        output = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", signer, "-n", namespace],
+                                check=True, input=message, capture_output=True)
+        directory = self.args.proofs if role == "builder" else self.args.proofs / "distribution"
+        (directory / f"{role}.sig").write_bytes(output.stdout)
+
+    def approve(self):
+        record = dist.check(self.args)
+        self.assertEqual(self.private_review.call_args.args[0].action, "verify")
+        self.assertEqual(len(json.loads(record)["attachments_sha256"]), 20)
+        self.sign("builder", dist.candidate.encode(self.build), dist.candidate.BUILD)
+        for role in ("maintainer-1", "maintainer-2"):
+            self.sign(role, record, dist.NAMESPACE)
+        self.args.action = "verify"
+        self.args.review_sha256 = "3" * 64
+        return record
+
+    def test_consumer_verifies_all_files_without_private_evidence(self):
+        record = self.approve()
+        self.external.clear()
+        checked = json.loads(dist.check(self.args))
+        self.assertEqual(checked["gate"], "signed-binary-distribution-only")
+        self.assertEqual(checked["record_sha256"], hashlib.sha256(record).hexdigest())
+        self.assertEqual(checked["distribution"], json.loads(record))
+        self.assertEqual(self.private_review.call_count, 1)
+        self.assertEqual(len(self.external), 16)
+        for command in self.external[1:]:
+            if command[1] == "verify-artifact":
+                self.assertEqual(command[command.index("--source-tag") + 1], self.args.tag)
+                self.assertEqual(command[command.index("--builder-id") + 1], self.lock["RELEASE_BUILDER_ID"])
+            else:
+                self.assertEqual(command[1], "verify-blob")
+                issuer = command[command.index("--certificate-oidc-issuer") + 1]
+                self.assertEqual(issuer, "https://token.actions.githubusercontent.com")
+                identity = command[command.index("--certificate-identity") + 1]
+                self.assertEqual(identity, "https://github.com/aisecnomad/Nexus-TatarusGate/"
+                                 ".github/workflows/slsa-provenance.yml@refs/tags/v1.2.3")
+                self.assertEqual(command[command.index("--certificate-github-workflow-sha") + 1],
+                                 self.args.commit)
+                self.assertFalse(any(str(arg).startswith("--insecure") for arg in command))
+
+    def test_private_preflight_must_pass_first(self):
+        self.private_review.side_effect = ValueError("deployment refused")
+        with self.assertRaisesRegex(ValueError, "deployment refused"):
+            dist.check(self.args)
+        self.assertFalse(self.external)
+
+    def test_candidate_and_every_attachment_are_signed(self):
+        self.approve()
+        self.args.review_sha256 = "4" * 64
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            dist.check(self.args)
+        self.args.review_sha256 = "3" * 64
+        path = self.args.attachments / (self.name + ".cdx.json")
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            dist.check(self.args)
+
+    def test_two_distinct_reviewers_and_separate_builder(self):
+        record = self.approve()
+        (self.args.proofs / "distribution" / "maintainer-2.sig").unlink()
+        with self.assertRaises(FileNotFoundError):
+            dist.check(self.args)
+        for role in ("builder", "maintainer-1"):
+            self.sign("maintainer-2", record, dist.NAMESPACE, key=role)
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                dist.check(self.args)
+
+    def test_external_refusals_and_unpinned_verifier_stop_review(self):
+        for self.fail in ("pinned SLSA", "SLSA verification", "Sigstore verification for " + self.name + ".cdx",
+                          "Sigstore verification"):
+            with self.subTest(step=self.fail), self.assertRaisesRegex(ValueError, "external refusal"):
+                dist.check(self.args)
+        (self.args.trust / "cosign-linux-amd64").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "Cosign executable"):
+            dist.check(self.args)
+
+    def test_attachment_set_provenance_and_binary_binding(self):
+        path = self.args.attachments / (self.name + ".intoto.jsonl")
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "four attachments"):
+            dist.check(self.args)
+        shutil.copyfile(self.args.attachments / (dist.candidate.BINARIES[1] + ".intoto.jsonl"), path)
+        with self.assertRaisesRegex(ValueError, "provenance differs"):
+            dist.check(self.args)
+        (self.args.binaries / self.name).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed after review"):
+            dist.check(self.args)
+
+    def test_refuse_wrong_sbom_even_with_external_verifier_success(self):
+        path = self.args.attachments / (self.name + ".cdx.json")
+        bom = json.loads(path.read_bytes())
+        component = bom["metadata"]["component"]
+        digest = component["hashes"][0]
+        for replacement in ({"name": "another"}, {"hashes": []}, {"hashes": [digest, digest]},
+                            {"hashes": [{"alg": "SHA-256", "content": "0" * 64}]}):
+            changed = {"metadata": {"component": {**component, **replacement}}}
+            path.write_text(json.dumps({**bom, **changed}))
+            with self.subTest(change=replacement), self.assertRaisesRegex(ValueError, "CycloneDX|SBOM"):
+                dist.check(self.args)
+        path.write_text('{"bomFormat":"CycloneDX","bomFormat":"other"}')
+        with self.assertRaisesRegex(ValueError, "invalid JSON"):
+            dist.check(self.args)
+        path.unlink()
+        path.symlink_to(self.args.binaries / self.name)
+        with self.assertRaises(OSError):
+            dist.check(self.args)

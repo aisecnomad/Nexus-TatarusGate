@@ -68,6 +68,13 @@ tag object, artifact hashes and deployed claim records. It runs separately
 from the source checks and cannot publish. All outstanding release
 conditions above still apply.
 
+The [binary distribution verifier](docs/how-to/verify-release-distribution.md)
+checks per-service provenance, keyless signatures on each binary and its
+CycloneDX inventory, the builder signature and two distribution endorsements.
+Its private review step requires the candidate preflight. The source workflow
+does not yet produce these binary proofs. A complete signed distribution
+and a customer verification rehearsal remain outstanding.
+
 ## Dependencies and workflow permissions
 
 - Python dependencies of the reference gateway are pinned by hash in `reference/requirements.txt`
