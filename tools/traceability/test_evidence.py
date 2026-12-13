@@ -67,7 +67,8 @@ class Static(unittest.TestCase):
         self.assertTrue(any("missing 'shows'" in e for e in errors), errors)
 
     def test_a_test_must_be_named_package_target_path(self):
-        for bad in ("a_test", "tatarus-mcp::a_test", "mcp::lib::a_test", "tatarus-mcp::lib::a test"):
+        for bad in ("a_test", "tatarus-mcp::a_test", "mcp::lib::a_test", "tatarus-mcp::lib::a test",
+                    "tatarus-mcp::lib::a_test\n"):
             errors = problems(lambda d: d["evidence"][0].update(tests=[bad]))
             self.assertTrue(any("is not <package>::<target>::<path>" in e for e in errors), (bad, errors))
 
@@ -171,7 +172,10 @@ class ExactRun(unittest.TestCase):
 
     def test_different_order_is_fine_but_wrong_duplicate_or_missing_names_fail(self):
         self.assertTrue(evidence.passed_exactly(self.GOOD, self.NAMES))
+        panic_case = self.GOOD.replace("first ... ok", "first - should panic ... ok")
+        self.assertTrue(evidence.passed_exactly(panic_case, self.NAMES))
         for output in (
+            self.GOOD.replace("0.01s", "0.01s trailing data"),
             self.GOOD.replace("first", "other"),
             self.GOOD.replace("first", "cases::second"),
             self.GOOD.replace("first ... ok", "first ... ignored"),

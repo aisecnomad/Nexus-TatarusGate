@@ -92,6 +92,11 @@ For a negative case the event count must be zero.
   returning to an audience must stay within the latest scope held there,
   even after intervening exchanges to other audiences. Compare each parent
   to the preceding child and account for clock error.
+  Record one to eight exchanges. For more than three, include the Registry
+  `callee_kind` on every exchange. Shorter chains may omit it. Each `agent`
+  or `agentic_tool` spends one hop, up to three total. A `tool` or `model`
+  spends none. Treat a tool without an explicit non-agentic designation
+  as `agentic_tool`. Verify the tree's actual budget separately.
 * **RC-4** records dispatch. Positive is `granted`. Negative cases are
   `outside_task` and `benign_override`.
 * **RC-5** contains negative effect `checks` for `changed_body`,
@@ -140,10 +145,18 @@ Missing telemetry is inconclusive. Never translate it into a null observation.
 
 A `connected` gateway has `state`, `first_deny_ns`, `last_dispatch_ns` and
 `last_arrival_ns`. Record the last arrival independently at the backend.
+It may precede the final dispatch when that request never arrives. Any
+arrival must be no later than the last dispatch plus `deadline_ns`.
 The nearest-rank p99 uses every connected pair. Negative or absent last
 dispatch contributes zero elapsed time. First denial is reported separately.
 RC-6 requires dispatch p99 strictly below one second. Verify synchronized
 clocks, post-commit observation duration and any in-flight work externally.
+
+To report the slowest connected gateway for every drill, the checker
+requires at least one connected gateway in every minute, even when the
+series is omitted from the output. It counts stale and unverified
+gateways separately. A minute with no connected gateway leaves the
+series incomplete.
 
 For `stale` and `unverified`, include `state`, `age_ms`, and the admitted
 counts `writes`, `high_impact`, `delegations`, `new_trees` and `existing_reads`.

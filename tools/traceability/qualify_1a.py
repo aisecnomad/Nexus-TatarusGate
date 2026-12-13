@@ -19,6 +19,8 @@ from reference_rig import MAX_REPORT_BYTES, hex_value, require  # noqa: E402
 from route_latency import count, fields, identifier  # noqa: E402
 
 FLOOR = HERE.parents[1] / "crates/tatarus-policy/floor/release-1a.cedar"
+MAX_ACTOR_DEPTH = 8  # tatarus-token/src/claims.rs
+HOPS_CEILING = 3  # tatarus-core/src/limits.rs
 
 
 def read(path, pin=None):
@@ -72,12 +74,24 @@ def delegation(data):
             "invalid root grants")
     grants = {name: scopes(values) for name, values in root.items()}
     hops = data["hops"]
-    require(isinstance(hops, list) and 1 <= len(hops) <= 3, "invalid exchange hop count")
+    require(isinstance(hops, list) and 1 <= len(hops) <= MAX_ACTOR_DEPTH, "invalid exchange depth")
+    hop_fields = {"id", "parent_scopes", "parent_audience", "audiences", "expected_audience",
+                  "caller_key_sha256", "bound_key_sha256", "issued_ms", "expires_ms",
+                  "parent_expires_ms", "granted_scopes", "permitted_scopes"}
+    spent = 0
     lineage = {}
     for index, hop in enumerate(hops):
-        fields(hop, {"id", "parent_scopes", "parent_audience", "audiences", "expected_audience", "caller_key_sha256",
-                     "bound_key_sha256", "issued_ms", "expires_ms", "parent_expires_ms",
-                     "granted_scopes", "permitted_scopes"})
+        # Every exchange adds an actor. Only CalleeKind::spends_hop consumes the budget.
+        if isinstance(hop, dict) and "callee_kind" in hop:
+            fields(hop, hop_fields | {"callee_kind"})
+            kind = hop["callee_kind"]
+            require(kind in ("agent", "agentic_tool", "tool", "model"), "invalid callee kind")
+            if kind in ("agent", "agentic_tool"):
+                spent += 1
+                require(spent <= HOPS_CEILING, "exchange hop budget exceeded")
+        else:
+            fields(hop, hop_fields)
+            require(len(hops) <= HOPS_CEILING, "long exchange chain needs every callee kind")
         require(identifier(hop["id"]) and identifier(hop["expected_audience"])
                 and hop["audiences"] == [hop["expected_audience"]]
                 and hex_value(hop["caller_key_sha256"], 64)

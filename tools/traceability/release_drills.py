@@ -105,7 +105,8 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
                         "invalid first denial")
                 # An observed absence after commit contributes zero, never a dropped pair.
                 require(last is None or last <= deny, "dispatch after first denial")
-                require(arrival is None or (last is not None and last <= arrival <= last + deadline
+                # The last arrival can be for an earlier request if the final dispatch timed out.
+                require(arrival is None or (last is not None and arrival <= last + deadline
                         and commit * 1_000_000 + arrival <= now * 1_000_000),
                         "arrival outside the route deadline")
                 for field, value in (("last_dispatch_ns", last), ("last_arrival_ns", arrival)):

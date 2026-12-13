@@ -218,12 +218,51 @@ class Review(unittest.TestCase):
             with self.subTest(hop=index), self.assertRaisesRegex(ValueError, "grant"):
                 review.delegation(raw | {"hops": hops})
 
+    def test_exchange_depth_and_agent_budget_are_independent(self):
+        raw = read(self.root / "RC-3.capture")["observations"]
+        first = raw["hops"][0]
+        kinds = ["agent", "agentic_tool", "agent", "tool", "model"] + ["tool"] * 4
+        hops = []
+        for index, kind in enumerate(kinds, 1):
+            destination = f"target{index}"
+            raw["root_scopes"][destination] = ["read"]
+            hop = dict(first, id=f"hop{index}", issued_ms=index, callee_kind=kind,
+                       expected_audience=destination, audiences=[destination])
+            if hops:
+                hop.update(parent_audience=hops[-1]["expected_audience"], parent_scopes=["read"])
+            hops.append(hop)
+        for depth in (3, 4, 8):
+            review.delegation(raw | {"hops": hops[:depth]})
+        with self.assertRaisesRegex(ValueError, "depth"):
+            review.delegation(raw | {"hops": hops})
+        for kind in ("agent", "agentic_tool", "unknown", None):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                review.delegation(raw | {"hops": hops[:3] + [hops[3] | {"callee_kind": kind}]})
+        del hops[0]["callee_kind"]
+        with self.assertRaisesRegex(ValueError, "callee kind"):
+            review.delegation(raw | {"hops": hops[:4]})
+
+    def test_independent_arrivals_can_precede_the_final_dispatch_or_reach_the_deadline(self):
+        path = self.root / "RC-6.00"
+        data = read(path)
+        for arrival in (80, 281):
+            for row in data["drills"]:
+                for sample in row["gateways"].values():
+                    sample["last_arrival_ns"] = arrival
+            self.change("RC-6", lambda entry: entry.update(days=[write(path, data)]))
+            maxima = self.check()["measurements"]["RC-6"]["maxima"]
+            self.assertEqual(maxima["last_dispatch_ns"], 81)
+            self.assertEqual(maxima["last_arrival_ns"], arrival)
+
     def test_idle_stale_gateway_and_explicit_boundary_are_separate(self):
         path = self.root / "RC-6.00"
         data = read(path)
         data["drills"][0]["gateways"]["east"] = boundary()["stale"] | {"existing_reads": 0}
+        data["drills"][1]["gateways"]["west"] = boundary()["unverified"]
         self.change("RC-6", lambda entry: entry.update(days=[write(path, data)]))
-        self.assertEqual(self.check()["measurements"]["RC-6"]["other_pairs"], {"stale": 1})
+        report = self.check()["measurements"]["RC-6"]
+        self.assertEqual(report["connected_pairs"], 2)
+        self.assertEqual(report["other_pairs"], {"stale": 1, "unverified": 1})
         self.change("RC-6", lambda entry: entry["boundary"]["stale"].update(existing_reads=0))
         with self.assertRaisesRegex(ValueError, "RC-6"):
             self.check()
@@ -297,7 +336,6 @@ class Series(unittest.TestCase):
                 lambda d: d["drills"][1].update(last_mint_ns=1),
                 lambda d: d["drills"][1]["gateways"].pop("west"),
                 lambda d: d["drills"][1]["gateways"]["west"].update(last_arrival_ns=282),
-                lambda d: d["drills"][1]["gateways"]["west"].update(last_arrival_ns=80),
                 lambda d: d["drills"][1]["gateways"].update(
                     east=boundary()["stale"], west=boundary()["stale"]),
                 lambda d: d["drills"][1]["gateways"]["west"].update(

@@ -185,6 +185,24 @@ class SourceEvidence(unittest.TestCase):
     def attach_regional(self, **overrides):
         self.record["data"]["report_sha256"] = self.observation("regional", self.regional_report, **overrides)
 
+    def test_sources_follow_the_open_directory_and_exclude_the_record_itself(self):
+        self.attach_regional()
+        pin = self.record["data"]["report_sha256"]
+        with ops.Sources(self.root, self.record, record_pin=self.raw_pin) as sources:
+            with self.assertRaisesRegex(ValueError, "reused source digest"):
+                sources.observation(pin, "regional")
+        with ops.Sources(self.root, self.record) as sources, TemporaryDirectory() as other:
+            replacement = Path(other) / "saved"
+            self.root.rename(replacement)
+            self.root.mkdir()
+            self.assertEqual(sources.observation(pin, "regional"), self.regional_report)
+
+    def test_nonfinite_observation_is_not_json(self):
+        pin = self.observation("regional", {"time": float("nan")})
+        with ops.Sources(self.root, self.record) as sources:
+            with self.assertRaisesRegex(ValueError, "invalid JSON number"):
+                sources.observation(pin, "regional")
+
     def test_measured_cli_refuses_summary_alone_and_requires_matching_sources(self):
         self.record["scope"] = "measured"
         self.attach_regional()

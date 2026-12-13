@@ -1130,3 +1130,86 @@ async fn a_wrong_writer_open_leaves_a_partial_tail_untouched_on_disk() {
     let _journal = OutcomeJournal::open(&path, writer, roots.clone()).unwrap();
     assert_eq!(std::fs::metadata(&segment).unwrap().len(), before_tail);
 }
+
+#[tokio::test]
+async fn bounded_recovery_passes_reach_every_pending_outcome_during_an_outage() {
+    use tatarus_core::OperationId;
+    use tatarus_wal::outbox::OutcomeJournal;
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let journal = OutcomeJournal::open(
+        &dir.path().join("outcomes"),
+        rig.pki.signer(&rig.node).writer().clone(),
+        rig.pki.roots.as_ref().clone(),
+    )
+    .unwrap();
+    let recorder = rig.recorder.clone().with_outcome_journal(journal.clone());
+    let mut calls = Vec::new();
+    for n in 1..=5 {
+        let op = OperationId::parse(&format!("op-123e4567-e89b-42d3-a456-42661417400{n}")).unwrap();
+        let req = call(dangerous_tool());
+        let fwd = common::forward_with_op(&req, dangerous_tool(), op, None);
+        let (_, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+        calls.push(open);
+    }
+    rig.replicas.set_all(Mode::Refuse);
+    for open in calls {
+        let (_, record) = open.no_answer().await.into_parts();
+        assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
+    }
+
+    // Observe only the recovery attempts. Late replies from the original
+    // appends cannot contribute to the retry count.
+    let retries = common::Replicas::new(vec![Mode::Refuse; 3]);
+    let wal = retries.client(2, GENEROUS);
+    assert_eq!(journal.recover(&wal).await.unwrap(), 5);
+    assert_eq!(retries.attempted_digests().len(), 4);
+    assert_eq!(journal.recover(&wal).await.unwrap(), 5);
+    assert_eq!(retries.attempted_digests().len(), 5);
+}
+
+#[tokio::test]
+async fn compaction_failure_stops_admission_but_still_retries_pending_outcomes() {
+    use tatarus_core::OperationId;
+    use tatarus_wal::outbox::{JournalError, OutcomeJournal};
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcomes");
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let roots = rig.pki.roots.as_ref();
+    let journal = OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+    let recorder = rig.recorder.clone().with_outcome_journal(journal.clone());
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_, first) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+    let (_, record) = first.no_answer().await.into_parts();
+    assert!(matches!(record, OutcomeRecord::Durable(_)));
+
+    let op = OperationId::parse("op-123e4567-e89b-42d3-a456-426614174002").unwrap();
+    let fwd = common::forward_with_op(&req, dangerous_tool(), op.clone(), None);
+    let (_, second) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+    rig.replicas.set_all(Mode::Refuse);
+    let (_, record) = second.no_answer().await.into_parts();
+    assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
+
+    // The first frame needs compaction. Moving the directory keeps both
+    // frames intact but prevents creation of the replacement generation.
+    std::fs::rename(&path, dir.path().join("offline")).unwrap();
+    let wal = rig.replicas.client(2, GENEROUS);
+    rig.replicas.set_all(Mode::Ack);
+    assert!(matches!(
+        journal.recover(&wal).await,
+        Err(JournalError::Log(_))
+    ));
+    assert!(journal.reserve(&writer).is_none());
+    let sorted = rig.replicas.sorted(roots);
+    assert_eq!(sorted.outcomes.len(), 2);
+    let retried = sorted
+        .outcomes
+        .iter()
+        .find(|record| record.statement().operation_id == op)
+        .expect("the pending outcome reached the WAL");
+    assert!(rig.replicas.holders(&retried.digest()) >= 2);
+}

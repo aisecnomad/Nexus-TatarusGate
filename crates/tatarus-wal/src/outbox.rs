@@ -36,6 +36,9 @@ pub struct OutcomeJournal {
     roots: StdRwLock<TrustRoots>,
     capacity: Arc<Semaphore>,
     pending: Mutex<Pending>,
+    // Serialize recovery passes without holding the pending index during I/O.
+    // Resume after the last attempted digest even when that entry was removed.
+    recovery_cursor: Mutex<Option<Sha256Digest>>,
     // Concurrent appends share a group commit. Compaction excludes every
     // append until both the disk and the in-memory index agree.
     generation: RwLock<()>,
@@ -130,6 +133,7 @@ impl OutcomeJournal {
             roots: StdRwLock::new(roots),
             capacity: Arc::new(Semaphore::new(CAPACITY.saturating_sub(used))),
             pending: Mutex::new(pending),
+            recovery_cursor: Mutex::new(None),
             generation: RwLock::new(()),
         }))
     }
@@ -162,18 +166,26 @@ impl OutcomeJournal {
     /// # Errors
     /// On compaction failure keep all remaining records and stop admission.
     pub async fn recover(self: &Arc<Self>, wal: &WalClient) -> Result<usize, JournalError> {
-        // Reclaim permits from already-acknowledged frames before starting
-        // remote WAL retries so an outage does not starve admission.
-        let _ = self.compact_detached().await?;
-        let records: Vec<_> = self
+        let mut cursor = self.recovery_cursor.lock().await;
+        // Reclaim acknowledged frames first. A disk failure closes admission,
+        // but the WAL can still accept the signed records held in memory.
+        let reclaim = self.compact_detached().await;
+        let mut records: Vec<_> = self
             .pending
             .lock()
             .await
             .values()
             .map(|entry| entry.record.clone())
             .collect();
+        // The snapshot is in digest order. A permanently refused prefix
+        // must not consume every pass's consecutive failure budget.
+        if let Some(last) = *cursor {
+            let start = records.partition_point(|record| record.digest() <= last);
+            records.rotate_left(start);
+        }
         let mut consecutive_failures = 0usize;
         for record in records {
+            *cursor = Some(record.digest());
             if let Ok(ack) = wal.append(&record).await {
                 consecutive_failures = 0;
                 self.acknowledge(&ack).await;
@@ -184,6 +196,7 @@ impl OutcomeJournal {
                 }
             }
         }
+        reclaim?;
         self.compact_detached().await
     }
 
@@ -199,7 +212,10 @@ impl OutcomeJournal {
             result
         })
         .await
-        .map_err(|_| JournalError::Log(LogError::Closed))?
+        .map_err(|_| {
+            self.capacity.close();
+            JournalError::Log(LogError::Closed)
+        })?
     }
 
     async fn acknowledge(&self, ack: &Durable) {
