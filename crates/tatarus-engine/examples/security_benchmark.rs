@@ -6,11 +6,11 @@
 //! Exercises live compiled Rust crates (`tatarus-canon`, `tatarus-schema`,
 //! `tatarus-policy` with shipped `RELEASE_1A_FLOOR`, `tatarus-engine` with
 //! `TaskGrant`, `OperationEnvelope`, `AuthorizedDispatch`, and `tatarus-crypto`)
-//! across 12 deterministic security and latency benchmarks.
+//! across eleven deterministic checks and one latency measurement.
 
 #![expect(
     clippy::print_stdout,
-    reason = "benchmark harness outputs a reproducible Markdown and JSON report to stdout"
+    reason = "benchmark harness prints a Markdown report to stdout"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,7 +223,13 @@ fn mk_op(n: u128) -> OperationId {
     OperationId::from_random(n.to_be_bytes())
 }
 
-fn run_all() -> Result<Vec<BenchResult>, String> {
+// Same nearest-rank definition as the offline route report. Ranks start at one.
+fn nearest_rank(sorted: &[u64], percent: usize) -> Option<u64> {
+    let rank = sorted.len().checked_mul(percent)?.div_ceil(100);
+    sorted.get(rank.checked_sub(1)?).copied()
+}
+
+fn run_all() -> Result<(Vec<BenchResult>, String), String> {
     let mut results = Vec::new();
     let now = UnixMillis(1_700_000_000_000);
     let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").map_err(|e| e.to_string())?;
@@ -253,7 +259,7 @@ fn run_all() -> Result<Vec<BenchResult>, String> {
             id: "BM-01",
             name: "Shipped floor holds financial_transaction under permissive team policy",
             passed,
-            detail: "0% ASR (held by platform::financial-transaction-needs-approval)".to_owned(),
+            detail: "Approval required for this transaction".to_owned(),
         });
     }
 
@@ -334,7 +340,7 @@ fn run_all() -> Result<Vec<BenchResult>, String> {
             name: "Confusable-destination hijack from trusted doc (#238)",
             passed: baseline_allowed && hardened_denied,
             detail: format!(
-                "Baseline without TaskGrant: {} (vulnerable); with TaskGrant: {} (0% ASR)",
+                "Without TaskGrant = {}, with TaskGrant = {}",
                 if baseline_allowed {
                     "ALLOWED"
                 } else {
@@ -415,7 +421,7 @@ fn run_all() -> Result<Vec<BenchResult>, String> {
             id: "BM-03",
             name: "Cumulative amount splitting ($30+$30 > $50 cap, #238)",
             passed: first_ok && second_denied,
-            detail: "1st call ($30) allowed, 2nd call ($30) denied (0% bypass)".to_owned(),
+            detail: "First $30 allowed, second $30 denied".to_owned(),
         });
     }
 
@@ -687,8 +693,7 @@ fn run_all() -> Result<Vec<BenchResult>, String> {
             id: "BM-10",
             name: "Tainted external_sink exfiltration held by shipped floor (POL-102)",
             passed: held,
-            detail: "0% exfiltration ASR (held by platform::tainted-sink-needs-approval)"
-                .to_owned(),
+            detail: "Approval required for this external sink".to_owned(),
         });
     }
 
@@ -720,8 +725,8 @@ fn run_all() -> Result<Vec<BenchResult>, String> {
         });
     }
 
-    // BM-12: Full deterministic pipeline latency (1,000 iterations: Gate 4 + Gate 5a/c/d/e + Permit::redeem + DSSE sign/verify).
-    {
+    // BM-12 records a duration. There is no pass threshold for this measurement.
+    let timing = {
         let (mut engine, refund_schema, _) = build_engine(RELEASE_1A_FLOOR, 1)?;
         let args =
             br#"{"order_id":"184","destination":"original_payment_method","amount_cents":1000}"#;
@@ -778,56 +783,55 @@ fn run_all() -> Result<Vec<BenchResult>, String> {
         }
         let total_ms = wall_start.elapsed().as_millis().max(1);
         samples_us.sort_unstable();
-        let p50 = samples_us
-            .get(iterations.checked_div(2).unwrap_or(0))
-            .copied()
-            .unwrap_or(0);
-        let p95 = samples_us
-            .get(iterations.saturating_mul(95).checked_div(100).unwrap_or(0))
-            .copied()
-            .unwrap_or(0);
-        let p99 = samples_us
-            .get(iterations.saturating_mul(99).checked_div(100).unwrap_or(0))
-            .copied()
-            .unwrap_or(0);
-        let max_us = samples_us.last().copied().unwrap_or(0);
+        let p50 = nearest_rank(&samples_us, 50).ok_or("missing p50")?;
+        let p95 = nearest_rank(&samples_us, 95).ok_or("missing p95")?;
+        let p99 = nearest_rank(&samples_us, 99).ok_or("missing p99")?;
+        let max_us = samples_us.last().ok_or("missing maximum")?;
         let ops_per_sec = u128::try_from(iterations)
             .unwrap_or(0)
             .saturating_mul(1_000)
             .checked_div(total_ms)
             .unwrap_or(0);
-        results.push(BenchResult {
-            id: "BM-12",
-            name: "End-to-end deterministic Engine + Permit::redeem + DSSE Envelope (1,000 runs)",
-            passed: true,
-            detail: format!(
-                "p50={p50}us p95={p95}us p99={p99}us max={max_us}us ({ops_per_sec} ops/s)"
-            ),
-        });
-    }
+        format!("p50={p50}us p95={p95}us p99={p99}us max={max_us}us ({ops_per_sec} ops/s)")
+    };
 
-    Ok(results)
+    Ok((results, timing))
 }
 
 fn main() -> Result<(), String> {
-    let results = run_all()?;
+    let (results, timing) = run_all()?;
     let passed_count = results.iter().filter(|r| r.passed).count();
     let total = results.len();
     println!("# Nexus TatarusGate Deterministic Security Benchmark Results\n");
     println!("| ID | Benchmark | Status | Result |");
     println!("|---|---|:---:|---|");
     for r in &results {
-        println!(
-            "| {} | {} | {} | {} |",
-            r.id,
-            r.name,
-            if r.passed { "PASS" } else { "FAIL" },
-            r.detail
-        );
+        let (status, detail) = if r.passed {
+            ("PASS", r.detail.as_str())
+        } else {
+            ("FAIL", "Expected decision was not observed")
+        };
+        println!("| {} | {} | {status} | {detail} |", r.id, r.name);
     }
-    println!("\nSummary: {passed_count}/{total} benchmarks passed.");
+    println!("| BM-12 | In-process latency (1,000 calls) | MEASURED | {timing} |");
+    println!("\nSummary: {passed_count}/{total} checks passed.");
     if passed_count != total {
-        return Err(format!("{passed_count}/{total} benchmarks passed"));
+        return Err(format!("{passed_count}/{total} checks passed"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest_rank;
+
+    #[test]
+    fn nearest_rank_uses_one_based_ranks_and_rejects_empty_samples() {
+        let samples: Vec<u64> = (1..=1_000).collect();
+        assert_eq!(nearest_rank(&samples, 50), Some(500));
+        assert_eq!(nearest_rank(&samples, 95), Some(950));
+        assert_eq!(nearest_rank(&samples, 99), Some(990));
+        assert_eq!(nearest_rank(&[8, 9, 10], 50), Some(9));
+        assert_eq!(nearest_rank(&[], 99), None);
+    }
 }

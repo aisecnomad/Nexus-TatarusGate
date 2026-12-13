@@ -154,7 +154,7 @@ The demo checks a catalog read (HTTP 200), revokes the transaction, repeats the 
 
 ### Build and test the workspace
 
-Use a Unix system with Rust installed via rustup (pinned toolchain `1.100.0`). The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.24 or newer, cgo and a C compiler.
+Use a Unix system with Rust installed via rustup (pinned toolchain `1.100.0`). The [local drill](docs/phase-0.md#run-the-local-drill) uses Python 3.12 or newer. The controller race tests require Go 1.26.11 or newer, cgo and a C compiler.
 
 ```bash
 cargo build --workspace --locked
