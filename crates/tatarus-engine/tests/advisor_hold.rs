@@ -176,6 +176,10 @@ fn advisor_outage_records_a_digest_only_if_cedar_issued_a_permit() {
         assert_eq!(out.record.action_classes, req.tool.classes);
         assert_eq!(out.record.effect, req.tool.effect);
         assert_eq!(out.record.input_digest.is_some(), permitted);
+        assert_eq!(
+            out.record.task_grant_digest,
+            req.task_grant.as_ref().map(|g| g.digest())
+        );
         assert_eq!(out.record.anomaly, None);
     }
     assert!(engine.behaviour().counters(&txn).is_none());

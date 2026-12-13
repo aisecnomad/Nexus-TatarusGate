@@ -25,6 +25,7 @@
 mod action;
 mod custody;
 mod digest;
+mod grant;
 mod ids;
 pub mod kill_switch;
 pub mod limits;
@@ -43,6 +44,10 @@ pub use action::{
 };
 pub use custody::KeyCustody;
 pub use digest::{DigestParseError, Sha256Digest};
+pub use grant::{
+    FieldOrigin, GrantBound, GrantClause, GrantIssuer, GrantProof, GrantSelector, GrantSource,
+    SignedTaskGrant, TaskGrant,
+};
 pub use ids::{
     BackendName, GroupName, IdError, Jti, KeyId, Namespace, OperationId, PersonId, PodUid,
     ResourceUri, RouteId, RuleId, ScopeName, Subject, TicketId, ToolName, TraceId, Txn, UserHandle,

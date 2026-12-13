@@ -22,7 +22,7 @@ use crate::store::MAX_PAGE_RECORDS;
 use crate::wire::{HealthReport, ReadResponse};
 use crate::{
     Finding, MtlsTransport, ReceiptSummary, Replication, TransportError, UnverifiedRecord,
-    VerifiedRecord, WalAccess, reconcile,
+    VerifiedRecord, WalAccess,
 };
 
 /// A failed scan never returns a partial union. Retry the whole read.
@@ -88,15 +88,7 @@ impl ReplicaUnion {
     /// Reconcile both the verified union and all rejected evidence.
     #[must_use]
     pub fn reconcile(&self, receipts: &ReceiptSummary, now: UnixMillis) -> Vec<Finding> {
-        reconcile(
-            &self.records.intents,
-            &self.records.outcomes,
-            &self.records.mints,
-            &self.records.approval_uses,
-            receipts,
-            &self.unverified,
-            now,
-        )
+        self.records.reconcile(receipts, &self.unverified, now)
     }
 }
 

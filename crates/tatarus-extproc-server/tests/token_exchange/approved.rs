@@ -1,0 +1,771 @@
+//! An approved write through the gateway, the Token Service and the connector.
+//! A test authenticator supplies the owner's assertions. The optional stock Envoy
+//! test also exercises the proxy and live connector inventory over mutual TLS.
+
+use super::*;
+use common::deployment::{CONNECTOR_NAME, root_request};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use tatarus_approval::{
+    ApprovalSubject, AssertionResponse, Ceremony, CodeMode, ExclusionContext, OwnerGrantTicket,
+    PreviewBinding, RelyingParty, SINGLE_APPROVER_TTL, Ticket, TicketProgress, TicketSpec,
+    verify_assertion,
+};
+use tatarus_canon::{Value, canonical_bytes_of, from_serde_json, to_canonical_string};
+use tatarus_connector::tools::Tool;
+use tatarus_core::{
+    ActionClasses, BackendName, GrantBound, GrantClause, GrantSelector, Namespace, PersonId,
+    RouteId, Subject, TicketId, ToolName, UnixMillis, UserHandle,
+};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random::random_array, sha256};
+use tatarus_exchange_proof::{ExchangeRequest, sign};
+use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, RegistryFile};
+use tatarus_trust::VersionGuard;
+use tatarus_wal::StatementKind;
+
+#[path = "../../../tatarus-approval/tests/common/mod.rs"]
+mod webauthn;
+
+const RECORD: &str = "inv-2026-001";
+const WRITE: Tool = Tool::AnnotateRecord;
+
+fn user() -> UserHandle {
+    UserHandle::from_bytes([0x12; 8])
+}
+
+struct Related;
+
+impl tatarus_engine::RecordCheck for Related {
+    fn related(
+        &self,
+        sub: &Subject,
+        tool: &tatarus_policy::Tool,
+        record: &Value,
+        _: UnixMillis,
+    ) -> bool {
+        sub == &Subject::User(user())
+            && tool.name.as_str() == WRITE.name()
+            && record.as_str() == Some(RECORD)
+    }
+}
+
+fn registry_file(world: &World, key: &SigningKey) -> RegistryFile {
+    let mut file = world.registry_file_at(2);
+    let mut other = file.routes[0].clone();
+    other.id = RouteId::parse("records-v2").unwrap();
+    file.routes.push(other);
+    let backend = &file.backends[0];
+    let annotation = backend
+        .tools
+        .iter()
+        .find(|tool| tool.name.as_str() == WRITE.name())
+        .unwrap();
+    let undo = annotation.undo_tool.as_ref().unwrap();
+    assert!(Tool::by_name(undo).is_none());
+    let undo = backend
+        .tools
+        .iter()
+        .find(|tool| &tool.name == undo)
+        .unwrap();
+    assert!(
+        file.agents
+            .iter()
+            .flat_map(|a| &a.grants)
+            .all(|grant| !grant.scopes.contains(&undo.scope))
+    );
+    let credential = |seed: u8, key: &SigningKey| Credential {
+        credential_id: CredentialId::parse(&b64url_encode(&[seed; 16])).unwrap(),
+        public_key: key.public_key(),
+        rp_id: webauthn::RP_ID.to_owned(),
+        enrolled_at: NOW,
+    };
+    file.with_approver(ApproverEntry {
+        person: PersonId::parse("person:requester").unwrap(),
+        user: Some(user()),
+        credentials: vec![credential(1, key)],
+        revoked: false,
+    })
+    .with_approver(ApproverEntry {
+        person: PersonId::parse("person:owner-1").unwrap(),
+        user: None,
+        credentials: vec![credential(
+            2,
+            &SigningKey::generate(SignatureAlgorithm::Es256).unwrap(),
+        )],
+        revoked: false,
+    })
+}
+
+// The signed grant and the individual approval are distinct ceremonies. Both
+// must bind the same user, agent, transaction and exact argument values.
+fn authorize(
+    deployment: &Deployment<TokenServiceExchange>,
+    root: &MintedToken,
+    key: &SigningKey,
+    arguments: Value,
+    preview: Sha256Digest,
+) -> (Ticket, Sha256Digest) {
+    let loaded = deployment.trust();
+    let registry = &loaded.registry;
+    let entry = registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    let credential = &entry.credentials[0];
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let backend = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let tool = ToolName::parse(WRITE.name()).unwrap();
+    let clauses = arguments
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, value)| GrantClause {
+            selector: GrantSelector::Tool {
+                backend: backend.clone(),
+                tool: tool.clone(),
+            },
+            argument: name.to_string(),
+            bound: GrantBound::Equals(to_canonical_string(value)),
+        })
+        .collect();
+    let owner = OwnerGrantTicket::open(
+        registry,
+        root.claims.txn.clone(),
+        root.claims.sub.clone(),
+        agent(),
+        NOW,
+        NOW.plus(common::HOUR),
+        clauses,
+    )
+    .unwrap();
+    let (challenge, digest) = owner.challenge();
+    let assertion = webauthn::build_es256_assertion(&rp, key, &challenge, &digest, 0x05, 1);
+    let (grant, counter) = owner
+        .approve(
+            registry,
+            &rp,
+            &AssertionResponse {
+                credential_id: credential.credential_id.as_str(),
+                authenticator_data: &assertion.auth_data,
+                client_data_json: &assertion.client_data_json,
+                signature: &assertion.signature_der,
+            },
+            0,
+            NOW,
+        )
+        .unwrap();
+    let grant_digest = grant.digest();
+    assert!(deployment.install_task_grant(grant));
+
+    let hold = webauthn::self_hold("finance::approve-note", CodeMode::Compare);
+    let rule = hold.rule.clone();
+    let versions = decision_versions(2);
+    let subject = ApprovalSubject {
+        tool_pin: registry.tool_at(&backend, &tool, NOW).unwrap().pin.digest,
+        backend,
+        tool,
+        idempotency_key: Some("k1".to_owned()),
+        arguments,
+        target: ResourceUri::parse(CONNECTOR_RESOURCE).unwrap(),
+        sub: root.claims.sub.clone(),
+        actor_chain: vec![agent()],
+        txn: root.claims.txn.clone(),
+        policy_version: sha256(&canonical_bytes_of(&versions.policy_bundle_versions).unwrap())
+            .to_prefixed(),
+        holding_rules: BTreeSet::from([rule.clone()]),
+        ticket_nonce: random_array().unwrap(),
+        expires_at: NOW.plus(SINGLE_APPROVER_TTL),
+        preview: PreviewBinding::Digest {
+            digest: preview,
+            enforced_at_commit: true,
+        },
+    };
+    let spec = TicketSpec {
+        ticket_id: TicketId::from_random(random_array().unwrap()),
+        tenant: Namespace::parse("finance").unwrap(),
+        subject,
+        action_classes: ActionClasses::try_from(vec![WRITE.class()]).unwrap(),
+        effect: WRITE.effect(),
+        holds: vec![hold],
+        created_at: NOW,
+        async_ttl: None,
+        max_wrong_code_attempts: 3,
+        min_read_duration: Duration::ZERO,
+        distinct_person_across_rules: true,
+    };
+    let exclusions = ExclusionContext::default();
+    let mut ticket = Ticket::register(spec, registry, &exclusions).unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(&rule, NOW).unwrap();
+    let assertion = webauthn::build_es256_assertion(
+        &rp,
+        key,
+        &challenge_id,
+        ticket.h(),
+        0x05,
+        counter.checked_add(1).unwrap(),
+    );
+    let verified = verify_assertion(
+        &rp,
+        entry,
+        credential,
+        counter,
+        &Ceremony {
+            challenge_id,
+            h: ticket.h(),
+            rule_id: &rule,
+        },
+        &AssertionResponse {
+            credential_id: credential.credential_id.as_str(),
+            authenticator_data: &assertion.auth_data,
+            client_data_json: &assertion.client_data_json,
+            signature: &assertion.signature_der,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ticket
+            .record_assertion(verified, None, None, registry, &exclusions, NOW)
+            .unwrap(),
+        TicketProgress::AllRulesApproved
+    );
+    (ticket, grant_digest)
+}
+
+struct Pilot {
+    world: World,
+    ca: DevCa,
+    source: Arc<IdentitySource>,
+    workload: Arc<IdentitySource>,
+    deployment: Arc<Deployment<TokenServiceExchange>>,
+    _tokens: TokenServiceProcess,
+    root: MintedToken,
+    connector: Connector,
+    data: Arc<MemoryBackend>,
+    body: Vec<u8>,
+    grant: Sha256Digest,
+    approval: Sha256Digest,
+}
+
+impl Pilot {
+    async fn new() -> Self {
+        Self::over(None).await
+    }
+
+    async fn over(live_backend: Option<(&std::path::Path, u16)>) -> Self {
+        Self::configured(live_backend, |_| {}).await
+    }
+
+    async fn configured(
+        live_backend: Option<(&std::path::Path, u16)>,
+        configure: impl FnOnce(&mut RegistryFile),
+    ) -> Self {
+        let mut world = World::new();
+        world.annotation = true;
+        let ca = world.take_ca();
+        let (source, start, life) = if let Some((dir, port)) = live_backend {
+            let source = live::identity(
+                &world,
+                &ca,
+                dir,
+                "egress",
+                &engine(),
+                Some(&pod(GATEWAY_POD)),
+            );
+            world.connector_address = format!("localhost:{port}");
+            world.inventory = Arc::new(tatarus_extproc_server::deployment::MtlsInventory::new(
+                tatarus_net::Client::new(source.clone()),
+                Handle::current(),
+                GENEROUS,
+            ));
+            let current = tatarus_core::SystemClock.now();
+            let life =
+                Duration::from_millis(current.0.abs_diff(NOW.0)).saturating_add(common::HOUR);
+            (source, current.min(NOW), life)
+        } else {
+            (
+                identity_of(&ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock),
+                NOW,
+                common::HOUR,
+            )
+        };
+        let issued = ca
+            .issue_workload(&agent(), Some(&pod(AGENT_POD)), life, start)
+            .unwrap();
+        let workload = IdentitySource::fixed(
+            tatarus_net::WorkloadIdentity::from_pem(
+                issued.cert_chain_pem().as_bytes(),
+                issued.private_key_pem().as_bytes(),
+                ca.bundle_pem().as_bytes(),
+            )
+            .unwrap(),
+            world.clock.clone(),
+        );
+        world.agent_thumbprint = sha256(issued.certificate_der());
+        world.agent_certificate =
+            tatarus_extproc_server::peer::percent_encode(issued.cert_chain_pem());
+        let user_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let mut file = registry_file(&world, &user_key);
+        configure(&mut file);
+        let dir = TempDir::new().unwrap();
+        let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
+        let registry =
+            Registry::load(&world.signed_registry(&file), &world.roots, &guard, NOW).unwrap();
+        let mut service = world.another_token_service();
+        let working = service.published_working_certificates().to_vec();
+        let mut req = root_request(&pod(AGENT_POD), world.agent_thumbprint);
+        req.sub = Subject::User(user());
+        req.session_started_at = Some(NOW);
+        let root = service
+            .mint_root(req, &world.roots, &RevocationSet::new(), NOW)
+            .unwrap();
+        service.set_approver_registry(registry);
+
+        let trust = TokenTrust::new(
+            world.roots.clone(),
+            working.clone(),
+            service.catalog(),
+            decision_versions(file.version),
+        );
+        let data = Arc::new(MemoryBackend::with_clock(world.clock.clone()));
+        let record = Record {
+            id: RecordId::parse(RECORD).unwrap(),
+            body: "Invoice".to_owned(),
+            notes: Vec::new(),
+        };
+        let preview = record.preview_digest().unwrap();
+        data.seed(record).unwrap();
+        let args = serde_json::json!({"record_id":RECORD, "note":"paid","idempotency_key":"k1"});
+        let body = canonical_bytes_of(&serde_json::json!({
+            "id":1, "jsonrpc":"2.0", "method":"tools/call",
+            "params":{"name":WRITE.name(),"arguments":args}
+        }))
+        .unwrap();
+        let annotation = live::task(&root, &body, *source.current().certificate_thumbprint());
+        let connector = Connector::new(
+            Authorizer::new(backend(), trust),
+            data.clone(),
+            world.clock.clone(),
+        )
+        .unwrap()
+        .with_annotation_task(Some(annotation.clone()));
+        let tokens = TokenServiceProcess::start(service, &world, &ca).await;
+        let exchange = TokenServiceExchange::new(
+            source.clone(),
+            tokens.address.clone(),
+            token_service_id(),
+            Handle::current(),
+            GENEROUS,
+            world.clock.clone(),
+        )
+        .with_annotation(annotation);
+        let deployment = world.deployment_with(Some(600), exchange, working);
+        world.reload_registry(&deployment, &file);
+        deployment.replace_engine(
+            World::engine(&deployment.trust().registry).with_record_check(Arc::new(Related)),
+        );
+
+        let (mut ticket, grant) = authorize(
+            &deployment,
+            &root,
+            &user_key,
+            from_serde_json(&args).unwrap(),
+            preview,
+        );
+        let approval = *ticket.h();
+        let pkcs8 =
+            PrivatePkcs8KeyDer::from_pem_slice(issued.private_key_pem().as_bytes()).unwrap();
+        let key =
+            SigningKey::from_pkcs8(SignatureAlgorithm::Es256, pkcs8.secret_pkcs8_der()).unwrap();
+        let leaf = CertificateDer::from(issued.certificate_der());
+        let target = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
+        let request =
+            ExchangeRequest::new(&target, &http::Method::POST, &body, &root.compact_jws).unwrap();
+        let proof = sign(&key, &leaf, &request, NOW).unwrap();
+        deployment
+            .stage_approved_write(&mut ticket, &ExclusionContext::default(), &body, proof)
+            .unwrap();
+        tokens.endpoint.hold_approval_ticket(ticket).unwrap();
+        Self {
+            world,
+            ca,
+            source,
+            workload,
+            deployment,
+            _tokens: tokens,
+            root,
+            connector,
+            data,
+            body,
+            grant,
+            approval,
+        }
+    }
+}
+
+pub(super) async fn check_reversal_evidence(version: u64) {
+    let pilot = Pilot::configured(None, |file| {
+        let tool = file.backends[0]
+            .tools
+            .iter_mut()
+            .find(|t| t.name.as_str() == WRITE.name())
+            .unwrap();
+        match version {
+            2 => tool.undo_evidence = None,
+            3 => tool.undo_evidence.as_mut().unwrap().review_due_at = NOW,
+            _ => tool.undo_evidence.as_mut().unwrap().image_digest = sha256(b"previous release"),
+        }
+    })
+    .await;
+    let world = &pilot.world;
+    let registry = pilot.deployment.trust().registry.clone();
+    let route = RouteId::parse(ROUTE).unwrap();
+    let tool = ToolName::parse(WRITE.name()).unwrap();
+    assert!(registry.assure_tool_call(&route, &tool, NOW).is_ok());
+    let harness = Harness::start_gateway_as(
+        pilot.deployment,
+        pilot.ca,
+        world.clock.clone(),
+        pilot.source,
+        |s| s,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (stream, reply) =
+        submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+    let Some(EnvoyResponse::ImmediateResponse(denied)) = reply.response else {
+        panic!("annotation forwarded without reversal evidence, case {version}");
+    };
+    assert_eq!(denied.status.unwrap().code, 403);
+    assert_eq!(stream.finish().await, 0);
+    let records = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(records.intents.len(), 1);
+    assert_eq!(records.outcomes.len(), 1);
+    assert_eq!(records.outcomes[0].statement().outcome, Outcome::NotSent);
+    assert!(records.mints.is_empty());
+    assert!(records.approval_uses.is_empty());
+    assert!(pilot.data.journal().is_empty());
+    harness.stop().await;
+}
+
+pub(super) async fn run(unreadable: bool) {
+    let pilot = Pilot::new().await;
+    let world = &pilot.world;
+    let peer = gateway_peer(&pilot.ca, world, pilot.source.clone()).await;
+    let harness = Harness::start_gateway_as(
+        pilot.deployment,
+        pilot.ca,
+        world.clock.clone(),
+        pilot.source,
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (mut stream, reply) =
+        submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+    let (body, token) = forwarded(reply);
+    assert_eq!(body, pilot.body);
+    // The credential was released only after the replicated evidence. No
+    // resource mutation is needed to make this ordering assertion.
+    let durable: Vec<_> = world
+        .replicas
+        .quorum_page(0)
+        .records
+        .into_iter()
+        .map(|wire| wire.into_stored().unwrap().record.kind())
+        .collect();
+    assert_eq!(
+        durable,
+        [
+            StatementKind::TaskGrant,
+            StatementKind::DispatchIntent,
+            StatementKind::ApprovalUse,
+            StatementKind::MintRecord,
+        ]
+    );
+    let response = pilot.connector.handle(request(&body, &token), &peer).await;
+    assert!(response.status().is_success(), "{response:?}");
+    let result = response.into_body().collect().await.unwrap().to_bytes();
+    let expected = if unreadable {
+        stream.send(&response_headers("200")).await;
+        stream.next().await.unwrap();
+        stream.send(&response_body(b"garbage")).await;
+        let response = stream.next().await.unwrap();
+        assert!(
+            matches!(response.response, Some(EnvoyResponse::ImmediateResponse(_))),
+            "{response:?}"
+        );
+        assert_eq!(stream.finish().await, 0);
+        Outcome::Unknown
+    } else {
+        answer_with(stream, &result).await;
+        Outcome::Committed
+    };
+
+    // The signed grant is still live, but the individual approval has
+    // already been spent. No second intent or exchange may be opened.
+    let (stream, reply) =
+        submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+    assert!(matches!(
+        reply.response,
+        Some(EnvoyResponse::ImmediateResponse(_))
+    ));
+    assert_eq!(stream.finish().await, 0);
+
+    let sorted = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(sorted.task_grants.len(), 1);
+    assert_eq!(sorted.intents.len(), 1);
+    assert!(sorted.task_grant_for(&sorted.intents[0]).is_some());
+    let intent = sorted.intents[0].statement();
+    assert_eq!(intent.task_grant_digest, Some(pilot.grant));
+    assert_eq!(intent.approval_h, Some(pilot.approval));
+    assert_eq!(intent.request_digest, sha256(&body));
+    assert_eq!(sorted.approval_uses.len(), 1);
+    assert_eq!(sorted.approval_uses[0].statement().h, pilot.approval);
+    assert_eq!(
+        sorted.approval_uses[0].statement().operation_id,
+        intent.operation_id
+    );
+    assert_eq!(sorted.mints.len(), 1);
+    let mint = sorted.mints[0].statement();
+    assert_eq!(mint.approval_h, Some(pilot.approval));
+    assert_eq!(mint.operation_id.as_ref(), Some(&intent.operation_id));
+    assert_eq!(mint.request_digest, Some(intent.request_digest));
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.operation_id, intent.operation_id);
+    assert_eq!(outcome.outcome, expected);
+    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    assert_eq!(commit.evidence.approval_h, pilot.approval);
+    assert_eq!(commit.evidence.request_digest, intent.request_digest);
+    let replay = pilot.connector.handle(request(&body, &token), &peer).await;
+    let replay: serde_json::Value =
+        serde_json::from_slice(&replay.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
+    assert_eq!(pilot.data.journal().len(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit() {
+    Box::pin(run(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_write_reply_is_unknown_even_when_the_resource_committed() {
+    Box::pin(run(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
+    use tatarus_envoy::{ExtAuthzOutcome, InboundHeaderNames, RouteAudiencePort, check_ext_authz};
+    use tatarus_extproc_server::peer::read_forwarded_certificate;
+    use tatarus_extproc_server::{Gateway as _, RequestSink};
+    use tatarus_pep::{Call, Ports, PresentedToken, Ruling};
+
+    let pilot = Pilot::new().await;
+    let world = &pilot.world;
+    let token = pilot.root.compact_jws;
+    let gateway = pilot.deployment;
+    let route = RouteId::parse(ROUTE).unwrap();
+    let other = RouteId::parse("records-v2").unwrap();
+
+    let peer = read_forwarded_certificate(
+        &world.agent_certificate,
+        gateway.trust_domain(),
+        common::NOW,
+    )
+    .unwrap();
+    let mut parts = gateway.begin(&route, Some(&peer));
+    let call = Call {
+        trace_id: tatarus_core::TraceId::parse("0af7651916cd43dd8448eb211c80319c").unwrap(),
+        route,
+        caller: Some(peer.caller()),
+        token: Some(PresentedToken::new(&token)),
+        target: parts.target,
+    };
+    let names = InboundHeaderNames::new([":method", ":path", "authorization"]).unwrap();
+    let ExtAuthzOutcome::Allow { admitted, .. } = check_ext_authz(&call, &names, &mut parts.ports)
+    else {
+        panic!("credential should pass admission");
+    };
+    let headers = mcp_headers()
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.as_bytes().to_vec()))
+        .collect::<Vec<_>>();
+    parts.ports.request_arrived(&headers, &pilot.body);
+    let reply = parts.ports.engine(&call, &admitted);
+    let Ruling::Allow(cleared) = admitted.engine(reply) else {
+        panic!("the signed proof and policy should initially allow this call");
+    };
+    // Pause after policy and before the last pre-WAL route lookup. A
+    // second signed route with the same audience cannot stand in for it.
+    assert!(parts.ports.route_audience(&call.route).is_some());
+    let redirected = parts.ports.route_audience(&other);
+    world.clock.set(common::NOW.plus(common::HOUR));
+    assert!(parts.ports.route_audience(&call.route).is_none());
+    assert!(redirected.is_none());
+    gateway.settle(cleared.abandon());
+    assert!(pilot.data.journal().is_empty());
+    assert_eq!(world.replicas.appends_attempted(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
+async fn an_approved_write_through_stock_envoy_commits_once() {
+    for scenario in [
+        WriteCase::WalUnavailable,
+        WriteCase::OtherTask,
+        WriteCase::Commit,
+    ] {
+        Box::pin(run_write_pilot(scenario)).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteCase {
+    WalUnavailable,
+    OtherTask,
+    Commit,
+}
+
+async fn run_write_pilot(scenario: WriteCase) {
+    let dir = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pilot = Box::pin(Pilot::over(Some((dir.path(), port)))).await;
+    let world = &pilot.world;
+    fs::write(dir.path().join("ca.pem"), pilot.ca.bundle_pem()).unwrap();
+    let _proxy = live::identity(
+        world,
+        &pilot.ca,
+        dir.path(),
+        "envoy",
+        &common::envoy::envoy(),
+        None,
+    );
+    let tls = server_config(
+        live::identity(
+            world,
+            &pilot.ca,
+            dir.path(),
+            "backend",
+            &common::deployment::connector(),
+            None,
+        ),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let app = Arc::new(if scenario == WriteCase::OtherTask {
+        pilot.connector.with_annotation_task(Some(live::task(
+            &pilot.root,
+            b"other request",
+            *pilot.source.current().certificate_thumbprint(),
+        )))
+    } else {
+        pilot.connector
+    });
+    let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
+        let app = app.clone();
+        async move { app.handle(request, &peer).await }
+    };
+    let serving = tokio::spawn(tatarus_net::serve(
+        listener,
+        tls,
+        ServerLimits::default(),
+        handler,
+        async {
+            let _stopped = stopped.await;
+        },
+    ));
+    let harness = Harness::start_gateway_as(
+        pilot.deployment,
+        pilot.ca,
+        world.clock.clone(),
+        pilot.source,
+        |settings| settings,
+    )
+    .await;
+    let (_envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
+    let client = tatarus_net::Client::new(pilot.workload);
+    let call = || request(&pilot.body, &pilot.root.compact_jws);
+    if scenario == WriteCase::WalUnavailable {
+        // The first append for a write is the signed task grant.
+        world.replicas.set_all(common::Mode::Refuse);
+    }
+    let result = client.send(&destination, call(), GENEROUS).await.unwrap();
+    let status = result.status();
+    let payload = result.into_body().collect().await.unwrap().to_bytes();
+    if scenario != WriteCase::Commit {
+        let records = world.replicas.sorted(&world.pki.roots);
+        assert!(pilot.data.journal().is_empty());
+        if scenario == WriteCase::WalUnavailable {
+            assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+            assert!(records.task_grants.is_empty());
+            assert!(records.intents.is_empty());
+            assert!(records.mints.is_empty());
+            assert!(records.approval_uses.is_empty());
+            assert!(records.outcomes.is_empty());
+        } else {
+            assert_eq!(status, http::StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(records.intents.len(), 1);
+            assert_eq!(records.mints.len(), 1);
+            assert_eq!(records.approval_uses.len(), 1);
+            assert_eq!(records.outcomes.len(), 1);
+            assert_eq!(records.outcomes[0].statement().outcome, Outcome::Unknown);
+        }
+        harness.stop().await;
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+        if scenario == WriteCase::OtherTask {
+            world.replicas.verify_recovery(2).await;
+        }
+        return;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(status, http::StatusCode::OK, "unexpected refusal {json}");
+    assert_eq!(json["result"]["structuredContent"]["replayed"], false);
+    let retry = client.send(&destination, call(), GENEROUS).await.unwrap();
+    assert!(
+        retry.status().is_client_error(),
+        "unexpected second response {}",
+        retry.status()
+    );
+    let sorted = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert!(sorted.task_grant_for(&sorted.intents[0]).is_some());
+    assert_eq!(sorted.approval_uses.len(), 1);
+    assert_eq!(sorted.mints.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let intent = sorted.intents[0].statement();
+    assert_eq!(intent.task_grant_digest, Some(pilot.grant));
+    assert_eq!(intent.approval_h, Some(pilot.approval));
+    assert_eq!(intent.request_digest, sha256(&pilot.body));
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
+    assert_eq!(pilot.data.journal().len(), 1);
+    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    assert_eq!(commit.evidence.approval_h, pilot.approval);
+    assert_eq!(commit.evidence.request_digest, intent.request_digest);
+    assert_eq!(commit.record.as_str(), RECORD);
+    assert_eq!(commit.note.text.as_str(), "paid");
+    assert_eq!(commit.note.key.as_str(), "k1");
+    let before = pilot.data.read(&commit.record).await.unwrap();
+    assert_eq!(before.notes.len(), 1);
+    pilot.data.retract(&commit.record, commit.note.id).unwrap();
+    assert!(
+        pilot
+            .data
+            .read(&commit.record)
+            .await
+            .unwrap()
+            .notes
+            .is_empty()
+    );
+    assert!(pilot.data.commit(&intent.operation_id).unwrap().retracted);
+    harness.stop().await;
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    world.replicas.verify_recovery(2).await;
+}

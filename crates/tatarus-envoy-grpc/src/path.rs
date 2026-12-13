@@ -576,17 +576,16 @@ impl<A: Assembly> EnvoyPath<A> {
     /// call may reach the backend.
     async fn release(
         &self,
-        forward: EnvoyForward<Vec<u8>>,
+        forward: EnvoyForward,
         tag: CallTag,
         bodyless: bool,
         mut stream: Stream,
     ) {
         let (upstream, dispatched) = forward.dispatch();
-        let (mut payload, mutation) = upstream.into_reply_parts();
-        if bodyless && !payload.is_empty() {
+        if bodyless && !upstream.body_replacement().is_empty() {
             // A request that has no body cannot be given one, and the one
             // that was authorised is not the one Envoy would forward.
-            payload.zeroize();
+            drop(upstream);
             let mut refused = dispatched.not_sent();
             self.settle(refused.take_debt());
             let response = EnvoyImmediateResponse::from_pep_refused(&refused);
@@ -594,11 +593,14 @@ impl<A: Assembly> EnvoyPath<A> {
             return;
         }
         let reply = if bodyless {
-            translate::release_request_headers(&mutation)
+            translate::release_request_headers(upstream.header_mutation())
         } else {
-            translate::release_request_body(payload, &mutation)
+            translate::release_request_body(
+                upstream.body_replacement().to_vec(),
+                upstream.header_mutation(),
+            )
         };
-        drop(mutation);
+        drop(upstream);
         if let Err(fault) = stream.send(reply).await {
             // The release was not taken, so nothing was sent.
             let mut refused = dispatched.not_sent();

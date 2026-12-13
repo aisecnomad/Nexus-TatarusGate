@@ -9,6 +9,8 @@
     clippy::too_many_arguments
 )]
 
+pub(crate) mod authority;
+
 use std::collections::BTreeSet;
 
 use serde_json::json;
@@ -131,7 +133,11 @@ pub(crate) fn make_request<'a>(
 ) -> EngineCallRequest<'a> {
     let mut scope = BTreeSet::new();
     scope.insert(ScopeName::parse("payments:write").unwrap());
+    let (grant, registry) = authority::fixture(txn, sub, &classes, effect);
     EngineCallRequest {
+        registry,
+        request_payload: raw_args,
+        task_grant: Some(grant),
         tenant_id: tenant,
         trace_id: trace,
         txn,
@@ -158,7 +164,6 @@ pub(crate) fn make_request<'a>(
         pod: None,
         scope,
         tree_taint: TaintView::Known(TaintFlags::CLEAN),
-        record_in_task_scope: true,
         mode: EnforcementMode::Gateway,
         high_assurance: false,
         hops_left: 2,
@@ -169,6 +174,7 @@ pub(crate) fn make_request<'a>(
         consult_advisor,
         operation_id: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
         target: Target {
+            audience: Some(authority::audience()),
             kind: TargetKind::Tool,
             classes,
             effect,

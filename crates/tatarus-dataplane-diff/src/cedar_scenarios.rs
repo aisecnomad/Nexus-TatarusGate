@@ -129,6 +129,7 @@ fn base_finance_input(
     ))
     .map_err(|e| e.to_string())?;
     Ok(DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: spiffe,
             entry: BackendName::parse("refund-agent").map_err(|e| e.to_string())?,
@@ -146,6 +147,7 @@ fn base_finance_input(
             agentic: false,
         },
         context: CallContext {
+            task_grant: tatarus_policy::GrantContext::default(),
             sub: Subject::parse("usr_0123456789abcdef").map_err(|e| e.to_string())?,
             scope: BTreeSet::from(
                 [ScopeName::parse("payments:refund").map_err(|e| e.to_string())?],

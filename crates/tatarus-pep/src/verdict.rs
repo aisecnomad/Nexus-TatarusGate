@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use tatarus_core::{OperationId, Outcome, Reason, Refusal, Sha256Digest, Stage, TicketId, TraceId};
+use tatarus_core::{
+    OperationId, Outcome, Reason, Refusal, ResourceUri, Sha256Digest, Stage, TicketId, TraceId,
+};
 
 use crate::call::{CallTag, Target};
 use crate::obligation::{Debt, Debtor, Duty, Handoff, Orphan, OrphanSink};
@@ -348,6 +350,69 @@ impl InFlight {
     }
 }
 
+/// A single Engine-authorized request for the transport. Only a [`Forward`]
+/// can release one. The destination, decision versions and body travel
+/// together and the transport has no second body or destination to choose.
+///
+/// Gate 7 takes one immutable byte snapshot, including for payload types
+/// whose `AsRef` implementation could return different slices over time.
+pub struct AuthorizedDispatch {
+    payload: zeroize::Zeroizing<Vec<u8>>,
+    audience: ResourceUri,
+    operation: OperationId,
+    request_digest: Sha256Digest,
+    policy_version: Sha256Digest,
+    registry_version: u64,
+}
+
+impl fmt::Debug for AuthorizedDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizedDispatch")
+            .field("operation", &self.operation)
+            .field("registry_version", &self.registry_version)
+            .field("payload", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthorizedDispatch {
+    /// The exact final bytes to send.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// The Engine-resolved Registry destination.
+    #[must_use]
+    pub const fn audience(&self) -> &ResourceUri {
+        &self.audience
+    }
+
+    /// The operation opened by the Engine.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.operation
+    }
+
+    /// Digest of the immutable request bytes.
+    #[must_use]
+    pub const fn payload_digest(&self) -> Sha256Digest {
+        self.request_digest
+    }
+
+    /// Digest of the policy bundle versions covered by the permit.
+    #[must_use]
+    pub const fn policy_version(&self) -> Sha256Digest {
+        self.policy_version
+    }
+
+    /// Signed Registry version used to resolve this request.
+    #[must_use]
+    pub const fn registry_version(&self) -> u64 {
+        self.registry_version
+    }
+}
+
 /// A call that every gate allowed. This is the only value that lets an
 /// adapter send anything to a model, a tool or an agent.
 ///
@@ -361,7 +426,7 @@ impl InFlight {
 /// Code that only reads a forward compiles:
 ///
 /// ```
-/// fn log(seen: &tatarus_pep::Forward<()>) -> String {
+/// fn log(seen: &tatarus_pep::Forward) -> String {
 ///     seen.operation().to_string()
 /// }
 /// ```
@@ -371,13 +436,13 @@ impl InFlight {
 /// failures are pinned by the trybuild tests under `tests/ui/` (`TG-AUD-082`).
 /// A bare `compile_fail` doctest is not used: rustdoc accepts any error.
 #[must_use = "a forward must be dispatched and then ended"]
-pub struct Forward<P> {
-    payload: P,
+pub struct Forward {
+    dispatch: Box<AuthorizedDispatch>,
     target: Target,
     flight: InFlight,
 }
 
-impl<P> fmt::Debug for Forward<P> {
+impl fmt::Debug for Forward {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Forward")
             .field("operation", &self.flight.operation)
@@ -387,22 +452,52 @@ impl<P> fmt::Debug for Forward<P> {
     }
 }
 
-impl<P> Forward<P> {
-    pub(crate) fn new(
+impl Forward {
+    pub(crate) fn new<P: AsRef<[u8]>>(
         allowed: Allowed<P>,
         tag: CallTag,
         reservation: Reservation,
         trace_id: &TraceId,
         watch: Option<Handoff>,
-    ) -> Self {
+    ) -> Result<Self, Refused> {
         let Allowed {
             operation,
             target,
             payload,
+            request_digest,
+            policy_version,
+            registry_version,
         } = allowed;
+        let payload = zeroize::Zeroizing::new(payload.as_ref().to_vec());
+        let Some(audience) = target
+            .audience
+            .as_ref()
+            .filter(|_| tatarus_crypto::sha256(&payload) == request_digest)
+        else {
+            return Err(
+                Refused::local(Reason::PolicyError, Stage::Dispatch, trace_id)
+                    .releasing(
+                        reservation,
+                        Debtor {
+                            tag,
+                            trace_id,
+                            watch,
+                        },
+                    )
+                    .closing(Outcome::NotSent)
+                    .for_operation(operation),
+            );
+        };
         let obligation = Duty::resumed(watch).allowed_as(&operation);
-        Self {
-            payload,
+        Ok(Self {
+            dispatch: Box::new(AuthorizedDispatch {
+                payload,
+                audience: audience.clone(),
+                operation: operation.clone(),
+                request_digest,
+                policy_version,
+                registry_version,
+            }),
             flight: InFlight {
                 tag,
                 operation,
@@ -412,7 +507,7 @@ impl<P> Forward<P> {
                 obligation,
             },
             target,
-        }
+        })
     }
 
     /// Names who is told if this call is dropped before it has ended. It
@@ -428,7 +523,7 @@ impl<P> Forward<P> {
     #[must_use = "a forward must be dispatched and then ended"]
     pub fn watched(self, sink: OrphanSink) -> Self {
         let Self {
-            payload,
+            dispatch,
             target,
             flight,
         } = self;
@@ -444,7 +539,7 @@ impl<P> Forward<P> {
         let obligation =
             Duty::watched(sink, tag, &trace_id, reservation, true).allowed_as(&operation);
         Self {
-            payload,
+            dispatch,
             target,
             flight: InFlight {
                 tag,
@@ -469,35 +564,43 @@ impl<P> Forward<P> {
         &self.target
     }
 
-    /// The SHA-256 digest of what will be sent, taken here so that the bytes
-    /// themselves never leave this value before [`Forward::dispatch`].
-    ///
-    /// The dispatch intent names the call by the digest of the request it
-    /// will send, and the Token Service holds an operation-bound exchange to
-    /// that same digest. An adapter takes the digest from here, from the
-    /// bytes `dispatch` will release, so the record and the credential speak
-    /// about the bytes that go out and not about a value the adapter was
-    /// handed separately.
+    /// Destination that the Engine authorized for the operation.
     #[must_use]
-    pub fn payload_digest(&self) -> Sha256Digest
-    where
-        P: AsRef<[u8]>,
-    {
-        tatarus_crypto::sha256(self.payload.as_ref())
+    pub const fn audience(&self) -> &ResourceUri {
+        self.dispatch.audience()
     }
 
-    /// Hands over what to send. The [`Dispatched`] value that comes with it
+    /// Digest of the policy versions the Engine evaluated.
+    #[must_use]
+    pub const fn policy_version(&self) -> Sha256Digest {
+        self.dispatch.policy_version()
+    }
+
+    /// Signed Registry version the Engine evaluated.
+    #[must_use]
+    pub const fn registry_version(&self) -> u64 {
+        self.dispatch.registry_version()
+    }
+
+    /// Digest verified against the exact bytes [`Self::dispatch`] will
+    /// release. The WAL intent and credential bind to this digest.
+    #[must_use]
+    pub const fn payload_digest(&self) -> Sha256Digest {
+        self.dispatch.payload_digest()
+    }
+
+    /// Releases the immutable transport request. The [`Dispatched`] value
     /// must be ended by exactly one of [`Dispatched::not_sent`],
     /// [`Dispatched::no_answer`] and [`Dispatched::answered`].
     #[must_use = "the dispatched call must be ended"]
-    pub fn dispatch(self) -> (P, Dispatched) {
+    pub fn dispatch(self) -> (AuthorizedDispatch, Dispatched) {
         let Self {
-            payload,
+            dispatch,
             target: _,
             mut flight,
         } = self;
         flight.obligation.payload_taken();
-        (payload, Dispatched { flight })
+        (*dispatch, Dispatched { flight })
     }
 }
 
@@ -713,16 +816,16 @@ impl<R> fmt::Debug for Completion<R> {
 
 /// The result of the request side of the hook.
 #[must_use]
-pub enum Verdict<P> {
+pub enum Verdict {
     /// Send the call.
-    Forward(Forward<P>),
+    Forward(Forward),
     /// Refuse the call.
     Refuse(Refused),
     /// Hold the call for approval.
     Pause(Paused),
 }
 
-impl<P> fmt::Debug for Verdict<P> {
+impl fmt::Debug for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Forward(forward) => f.debug_tuple("Forward").field(forward).finish(),

@@ -228,6 +228,11 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
         teams: &teams,
         prepared: &prepared,
         tool: &input.resource,
+        outside_task: input.dispatch.is_some()
+            && input.action == crate::PolicyAction::ToolsCall
+            && !input.context.task_grant.covers_call()
+            && (input.resource.effect != Effect::ReadOnly
+                || !input.context.task_grant.clauses.is_empty()),
         sub_is_user: input.context.sub.as_user().is_some(),
     };
     // Only the user in `sub` can approve under `@approvers("self")`, so an
@@ -357,6 +362,7 @@ struct Call<'a> {
     teams: &'a [&'a TeamPolicy],
     prepared: &'a Prepared<'a>,
     tool: &'a Tool,
+    outside_task: bool,
     /// Whether `sub` is a user, which decides whether a hold whose approver
     /// is `sub` can ever be resolved.
     sub_is_user: bool,
@@ -366,7 +372,8 @@ impl Call<'_> {
     /// Whether the rule is an approval rule of the floor or of an applicable
     /// team whose approver is the user in `sub`.
     fn is_self_approval(&self, rule: &RuleId) -> bool {
-        self.store.floor.0.is_self_approval(rule)
+        (self.outside_task && rule.as_str() == "platform::outside-task-needs-approval")
+            || self.store.floor.0.is_self_approval(rule)
             || self
                 .teams
                 .iter()
@@ -382,12 +389,32 @@ impl Call<'_> {
         let request = self.prepared.request(&self.store.schema, approved)?;
         let entities = self.prepared.entities();
 
-        let mut stages = vec![run_stage(
+        let mut floor = run_stage(
             StageKind::FloorForbids,
             &self.store.floor.0,
             &request,
             entities,
-        )];
+        );
+        // A deployment may supply its own floor, or still have a previously
+        // signed one. A real dispatch must never omit the task hold. Keep the
+        // same qualified rule, approval semantics and two-pass deny precedence.
+        if self.outside_task {
+            let rule = RuleId::parse("platform::outside-task-needs-approval")
+                .map_err(|_| DenialDetail::UnexpectedEngineResponse)?;
+            if !approved.contains(&rule) && !floor.trace.satisfied.contains(&rule) {
+                floor.trace.satisfied.push(rule.clone());
+                floor.trace.satisfied.sort();
+                floor.holds.push((
+                    rule,
+                    HoldSpec {
+                        approvers: Approvers::SelfUser,
+                        approver_count: ApproverCount::One,
+                        code_mode: CodeMode::Entry,
+                    },
+                ));
+            }
+        }
+        let mut stages = vec![floor];
         let mut without_permit = None;
         for team in self.teams {
             stages.push(run_stage(
@@ -654,6 +681,7 @@ mod tests {
 
     fn input() -> DecisionInput {
         DecisionInput {
+            dispatch: None,
             principal: Principal {
                 id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/refund-bot").unwrap(),
                 entry: BackendName::parse("refund-bot").unwrap(),
@@ -676,6 +704,7 @@ mod tests {
                 tree: TaintView::Known(TaintFlags::CLEAN),
                 input: json!({}),
                 arg_zones: json!({}),
+                task_grant: Default::default(),
                 record_in_task_scope: true,
                 mode: EnforcementMode::Gateway,
                 high_assurance: false,

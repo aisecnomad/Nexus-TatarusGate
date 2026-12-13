@@ -5,20 +5,19 @@
 //! another. Every answer is the dependency's own: this module looks things
 //! up, it does not decide.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use tatarus_canon::to_canonical_bytes;
 use tatarus_core::{
-    EnforcementMode, Namespace, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
-    TaintView, ToolName, UnixMillis,
+    EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage, TaintView,
+    ToolName, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
 use tatarus_engine::{
-    EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, derive_arg_zones,
+    DispatchSeal, EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, derive_arg_zones,
 };
 use tatarus_envoy::{HeaderMutation, RouteAudiencePort};
 use tatarus_extproc::FactsSlot;
@@ -29,7 +28,7 @@ use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
     PortFailure, Ports, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
 };
-use tatarus_policy::{DecisionInput, Permit, PolicyAction, Principal, Tool, VerifiedApprovals};
+use tatarus_policy::{PolicyAction, Principal, Tool, VerifiedApprovals};
 use tatarus_registry::{AgentEntry, BackendEntry, RouteEntry, ToolEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
 use tatarus_schema::{Limits as SchemaLimits, compile};
@@ -41,9 +40,6 @@ use super::response::{ContextCell, ResponseContext, RouteResponse};
 use super::{Shared, TrustState};
 use crate::gateway::RequestSink;
 use crate::peer::PresentedPeer;
-
-/// The owner of the platform floor in a bundle-version map.
-const PLATFORM: &str = "platform";
 
 /// The route and its backend, as the Registry had them when the call began.
 #[derive(Debug, Clone)]
@@ -235,25 +231,13 @@ impl RoutePorts {
         Some(resolved)
     }
 
-    fn tool_target(tool: &ToolEntry) -> Target {
+    fn tool_target(tool: &ToolEntry, audience: &ResourceUri) -> Target {
         Target {
+            audience: Some(audience.clone()),
             kind: TargetKind::Tool,
             classes: tool.action_classes(),
             effect: tool.effect(),
         }
-    }
-
-    // Use the versions carried by the actual permit. Reading the policy
-    // store again could attribute an older decision to a newer bundle.
-    fn bundle_versions(permit: &Permit) -> Option<BundleVersions> {
-        let platform = Namespace::parse(PLATFORM).ok()?;
-        let mut versions = BTreeMap::from([(platform, permit.floor_version().0)]);
-        for (team, version) in permit.team_versions() {
-            if versions.insert(team.clone(), version.0).is_some() {
-                return None;
-            }
-        }
-        BundleVersions::new(versions).ok()
     }
 
     // Build policy input from the exact message the adapter will release.
@@ -276,30 +260,6 @@ impl RoutePorts {
             return None;
         }
         Some(to_canonical_bytes(forwarded))
-    }
-
-    // Permit::covers binds the permit to the Engine's input. Also bind
-    // that input to the verified call, including its exact signed resource.
-    fn decision_matches(request: &EngineCallRequest<'_>, decision: &DecisionInput) -> bool {
-        let context = &decision.context;
-        decision.principal == request.principal
-            && decision.action == request.action
-            && decision.resource == request.tool
-            && context.sub == request.sub
-            && context.scope == request.scope
-            && context.tree == request.tree_taint
-            && context.arg_zones == request.arg_zones
-            && context.record_in_task_scope == request.record_in_task_scope
-            && context.mode == request.mode
-            && context.high_assurance == request.high_assurance
-            && context.hops_left == request.hops_left
-            && context.key_custody == request.key_custody
-            && context.approved_rules == request.approved_rules
-            && tatarus_canon::parse(request.raw_arguments_json, &tatarus_canon::Limits::DEFAULT)
-                .is_ok_and(|value| {
-                    tatarus_schema::project(request.schema, &value)
-                        .is_ok_and(|projected| projected.into_json() == context.input)
-                })
     }
 
     fn idempotency_digest(
@@ -395,7 +355,7 @@ impl RoutePorts {
             );
         };
         let operation = OperationId::from_random(operation_bytes);
-        let target = Self::tool_target(&tool);
+        let target = Self::tool_target(&tool, &resolved.backend.resource);
         if self
             .assured_route(&call.route, &tool.name, self.shared.now())
             .is_none()
@@ -448,6 +408,14 @@ impl RoutePorts {
             );
         };
         let has_advisor = advisor.is_some();
+        let approval = self.shared.authority.take_write(
+            &verified.claims,
+            &verified.agent.spiffe_id,
+            &backend.name,
+            forward.body(),
+            &self.trust.registry,
+            now,
+        );
         let request = EngineCallRequest {
             tenant_id: self.shared.tenant(),
             trace_id: &call.trace_id,
@@ -477,15 +445,23 @@ impl RoutePorts {
             // No taint evidence reaches a Release 1a gateway: the tree is
             // evaluated as fully tainted.
             tree_taint: TaintView::Unknown,
-            record_in_task_scope: false,
+            registry: self.trust.registry.clone(),
+            request_payload: forward.body(),
+            task_grant: self.shared.authority.grant(
+                &verified.claims,
+                &verified.agent.spiffe_id,
+                &self.trust.registry,
+                now,
+            ),
             mode: EnforcementMode::Gateway,
-            // ADR 0029's backend commitment is independent of the agent's
-            // request-bound proof. This pilot has no such proof.
+            // A supplied proof is still unverified until the Token Service
+            // checks the actor's signature and atomically spends its nonce.
             high_assurance: false,
             hops_left: verified.claims.hops_left,
             key_custody: self.trust.roots.custody(),
-            // No Approval Verifier: no rule is approved.
-            approved_rules: VerifiedApprovals::none(),
+            approved_rules: approval
+                .as_ref()
+                .map_or_else(VerifiedApprovals::none, |a| a.rules.clone()),
             estimated_budget_units: config.estimated_units,
             outage_share: OutageShare::CONNECTED,
             consult_advisor: has_advisor,
@@ -545,17 +521,16 @@ impl RoutePorts {
             });
             Self::refuse(call, admitted, reason, Stage::Authorize)
         };
-        let permit = &allowed.payload.permit;
         if allowed.operation != operation
-            || allowed.payload.operation != operation
             || allowed.target != request.target
-            || allowed.payload.target != request.target
-            || permit.principal() != &request.principal.id
-            || permit.action() != request.action
-            || permit.backend() != &request.tool.backend
-            || permit.tool() != &request.tool.name
-            || !Self::decision_matches(&request, &allowed.payload.decision_input)
-            || !permit.covers(&allowed.payload.decision_input)
+            || !allowed.payload.covers(&request)
+            || (tool.effect().is_write() && approval.is_none())
+            || approval
+                .as_ref()
+                .is_some_and(|a| !a.matches_policy(allowed.policy_version))
+            || allowed.payload.request_digest() != allowed.request_digest
+            || allowed.payload.registry_version() != allowed.registry_version
+            || allowed.payload.policy_version() != allowed.policy_version
         {
             return rejected(self, Reason::PolicyError);
         }
@@ -564,11 +539,55 @@ impl RoutePorts {
         let Some(upstream_headers) = upstream_headers(forward.headers()) else {
             return rejected(self, Reason::PolicyError);
         };
-        let Some(versions) = Self::bundle_versions(permit) else {
+        let Some(versions) = allowed
+            .payload
+            .policy_bundle_versions()
+            .and_then(|versions| BundleVersions::new(versions).ok())
+        else {
             return rejected(self, Reason::PolicyError);
         };
         let Ok(revocation_seq) = self.shared.with_replica(|replica| replica.head().sequence) else {
             return rejected(self, Reason::DependencyUnavailable);
+        };
+        let task_grant = match allowed.payload.task_grant_digest() {
+            Some(digest) => {
+                let Some(grant) = request.task_grant.as_ref().filter(|g| g.digest() == digest)
+                else {
+                    return rejected(self, Reason::PolicyError);
+                };
+                Some(Box::new(grant.record().clone()))
+            }
+            None => None,
+        };
+        // A registered restriction can expire before the approved task.
+        // The Token Service also caps the credential at this intent deadline.
+        let timeout = now.plus(config.message_timeout);
+        let call_deadline = allowed
+            .payload
+            .grant_deadline()
+            .map_or(timeout, |limit| limit.min(timeout));
+        let call_deadline = approval
+            .as_ref()
+            .map_or(call_deadline, |a| a.expires_at().min(call_deadline));
+        let seal = DispatchSeal {
+            expires_at: call_deadline,
+            approval_digest: approval.as_ref().map(|a| a.h),
+            expected_preview_digest: approval.as_ref().map(|a| a.preview),
+        };
+        // A reload can replace the policy store after evaluation. Redeem under
+        // the current store lock and only pass the sealed bytes to the PEP.
+        let dispatch = match self.shared.with_engine(|engine| {
+            allowed
+                .payload
+                .into_authorized_dispatch(engine.policy_store(), seal, self.shared.now())
+        }) {
+            Ok(Ok(dispatch)) => dispatch,
+            Ok(Err(_)) => return rejected(self, Reason::PolicyError),
+            Err(_) => return rejected(self, Reason::DependencyUnavailable),
+        };
+        let Ok(body) = dispatch.consume_for_send(self.shared.now(), |bytes, _| bytes.to_vec())
+        else {
+            return rejected(self, Reason::PolicyError);
         };
         let facts = IntentFacts {
             txn: verified.claims.txn.clone(),
@@ -582,17 +601,27 @@ impl RoutePorts {
             registry_version: self.trust.registry.version(),
             policy_bundle_versions: versions,
             revocation_seq,
-            call_deadline: now.plus(config.message_timeout),
-            approval_h: verified.claims.approval,
+            call_deadline,
+            task_grant,
+            approval_h: approval.as_ref().map(|a| a.h),
         };
-        if self
-            .slot
-            .put_bound(operation.clone(), facts, &request.target, forward.body())
-            .is_err()
-        {
+        let deposit = match approval {
+            Some(approval) => self.slot.put_approved(
+                operation.clone(),
+                facts,
+                &request.target,
+                &body,
+                approval.proof,
+            ),
+            None => self
+                .slot
+                .put_bound(operation.clone(), facts, &request.target, &body),
+        };
+        if deposit.is_err() {
             return rejected(self, Reason::PolicyError);
         }
         let context = ResponseContext {
+            write: tool.effect().is_write(),
             request_id: verified_call.call().id().clone(),
             era,
             operation: operation.clone(),
@@ -603,12 +632,14 @@ impl RoutePorts {
         }
         self.allowed_tool = Some(tool.name.clone());
         self.upstream = upstream_headers;
-        let (_headers, body) = forward.into_parts();
         EngineReply {
             tag: reply.tag,
             answer: EngineAnswer::Allow(Allowed {
                 operation: allowed.operation,
                 target: allowed.target,
+                request_digest: allowed.request_digest,
+                registry_version: allowed.registry_version,
+                policy_version: allowed.policy_version,
                 payload: body,
             }),
         }

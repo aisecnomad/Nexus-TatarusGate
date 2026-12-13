@@ -13,9 +13,9 @@
 //!   and advisory label, plus the authenticated IdP [`RevocationSelector::SessionCutoff`]) against
 //!   the edge initiator, the actor, the audience and every upstream actor in the token's chain.
 //! - **Approvals at the mint (`ADR 0012`, `DEL-069`, `THR-125`):** The service holds the
-//!   [`tatarus_approval::Ticket`] the approvers signed, recomputes `H` from the subject the
-//!   exchange carries, re-checks the approvers in its own Registry and redeems the ticket in the
-//!   same step as the mint of the token that carries `H` ([`approvals`]). A destructive scope,
+//!   [`tatarus_approval::Ticket`] the approvers signed. It checks the final request against
+//!   the subject and its Registry, verifies the approvers and redeems the ticket in the
+//!   transaction that charges the mint of the token carrying `H` ([`approvals`]). A destructive scope,
 //!   and any scope toward a backend the entry file marks an external sink, is minted only so:
 //!   the service reads no taint record, and a tree whose taint it cannot read is fully tainted
 //!   toward a sink (`DEL-068`).
@@ -32,6 +32,7 @@ pub mod oidc;
 pub mod service;
 
 pub use approvals::{ApprovalEvidence, ApprovalRefusal, MAX_TICKETS_HELD};
+pub use tatarus_approval::Ticket as ApprovalTicket;
 
 pub use claims::{
     AT_JWT_TYP, DelegationActorChain, DelegationClaims, MAX_COMPACT_TOKEN_BYTES,

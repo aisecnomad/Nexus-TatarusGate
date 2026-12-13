@@ -6,13 +6,12 @@ use std::sync::{Arc, PoisonError, RwLock};
 use tatarus_core::{
     Clock, OperationId, Outcome, Reason, Refusal, Sha256Digest, SpiffeId, Stage, UnixMillis,
 };
-use tatarus_crypto::sha256;
 use tatarus_pep::{
-    Answered, Budget, CallTag, Completion, Dispatched, Forward, Orphan, Port, Refused,
-    ResponseReply, Target,
+    Answered, AuthorizedDispatch, Budget, CallTag, Completion, Dispatched, Forward, Orphan, Port,
+    Refused, ResponseReply, Target,
 };
 use tatarus_wal::outbox::{OutcomeJournal, OutcomeSlot};
-use tatarus_wal::statement::{BackendReference, DispatchIntent, DispatchOutcome};
+use tatarus_wal::statement::{BackendReference, DispatchIntent, DispatchOutcome, GrantRecord};
 use tatarus_wal::{Durable, NodeSigner, SignerError, Statement, WalClient, WalError, WalRecord};
 
 use crate::facts::{IntentFacts, RecorderConfig};
@@ -175,22 +174,31 @@ impl DispatchRecorder {
     /// without one and the returned [`OpenIntent`] writes no outcome.
     ///
     /// # Errors
-    /// Returns [`RecordRefused`] when a required intent could not be made
+    /// Returns [`RecordRefused`] for a destination or version mismatch
+    /// (`policy_error`) or when a required intent could not be made
     /// durable: the facts name a deadline that is not after now or is beyond
     /// the configured call window (`policy_error`), the node key would not
     /// sign it (`record_unavailable`, or `evaluation_key_custody` for a
     /// high-impact intent under an evaluation key), or no WAL quorum
     /// acknowledged it inside the deadline (`record_unavailable`). Nothing was
     /// sent and the payload has been dropped.
-    pub async fn dispatch<P: AsRef<[u8]>>(
+    pub async fn dispatch(
         &self,
-        forward: Forward<P>,
+        forward: Forward,
         facts: IntentFacts,
-    ) -> Result<Recorded<P>, RecordRefused> {
+    ) -> Result<Recorded, RecordRefused> {
         let operation = forward.operation().clone();
         let target = forward.target().clone();
-        let required = self.inner.config.policy().requires(&target);
+        let required = self.inner.config.policy().requires(&target, &facts);
         let (payload, dispatched) = forward.dispatch();
+        // Even where the recording policy allows an internal read without
+        // an intent, never release a request under another decision's facts.
+        if payload.audience() != &facts.target
+            || payload.registry_version() != facts.registry_version
+            || Some(payload.policy_version()) != facts.policy_bundle_versions.digest()
+        {
+            return Err(RecordRefused::new(dispatched, Reason::PolicyError, None));
+        }
         if !required {
             return Ok(Recorded {
                 payload,
@@ -203,7 +211,7 @@ impl DispatchRecorder {
             });
         }
 
-        let request_digest = sha256(payload.as_ref());
+        let request_digest = payload.payload_digest();
         match self
             .write_intent(&operation, &target, facts, request_digest)
             .await
@@ -254,7 +262,14 @@ impl DispatchRecorder {
         facts: IntentFacts,
     ) -> Result<IntentByDigest, IntentRefused> {
         let operation = call.operation.clone();
-        if !self.inner.config.policy().requires(call.target) {
+        if call.target.audience.as_ref() != Some(&facts.target) {
+            return Err(IntentRefused {
+                operation,
+                reason: Reason::PolicyError,
+                close: None,
+            });
+        }
+        if !self.inner.config.policy().requires(call.target, &facts) {
             return Ok(IntentByDigest {
                 operation,
                 written: None,
@@ -287,7 +302,9 @@ impl DispatchRecorder {
         request_digest: Sha256Digest,
     ) -> Result<Written, IntentFailure> {
         let now = self.inner.clock.now();
-        let intent = self
+        let mut facts = facts;
+        let grant = facts.task_grant.take();
+        let mut intent = self
             .intent(operation, target, facts, request_digest, now)
             .map_err(IntentFailure::unsigned)?;
         let signer = self.current_signer();
@@ -301,6 +318,35 @@ impl DispatchRecorder {
                     .ok_or_else(|| IntentFailure::unsigned(Reason::RecordUnavailable))
             })
             .transpose()?;
+        if let Some(grant) = grant {
+            let evidence = GrantRecord {
+                operation_id: operation.clone(),
+                node: self.node().clone(),
+                time: now,
+                grant: *grant,
+            };
+            intent.task_grant_digest = evidence.subject_digest();
+            if !evidence.covers(&intent) {
+                return Err(IntentFailure::unsigned(Reason::PolicyError));
+            }
+            // Bound the lifetime of a token minted from this intent by
+            // the authority that led to the decision.
+            intent.call_deadline = intent.call_deadline.min(evidence.grant.expires_at());
+            let record = signer
+                .sign(
+                    &Statement::TaskGrant(Box::new(evidence)),
+                    self.inner.clock.as_ref(),
+                )
+                .map_err(|error| IntentFailure::unsigned(error.reason()))?;
+            self.inner
+                .wal
+                .append(&record)
+                .await
+                .map_err(|error| IntentFailure::unsigned(error.reason()))?;
+            if self.inner.clock.now() >= intent.call_deadline {
+                return Err(IntentFailure::unsigned(Reason::PolicyError));
+            }
+        }
         let record = signer
             .sign(&Statement::Intent(intent), self.inner.clock.as_ref())
             .map_err(|error| IntentFailure::unsigned(error.reason()))?;
@@ -381,6 +427,7 @@ impl DispatchRecorder {
             revocation_seq,
             call_deadline,
             approval_h,
+            task_grant: _,
         } = facts;
         Ok(DispatchIntent {
             operation_id: operation.clone(),
@@ -399,7 +446,8 @@ impl DispatchRecorder {
             policy_bundle_versions,
             revocation_seq,
             call_deadline,
-            high_impact: target.classes.is_high_impact(),
+            task_grant_digest: None,
+            high_impact: target.classes.is_high_impact() || approval_h.is_some(),
             approval_h,
         })
     }
@@ -518,19 +566,19 @@ struct Written {
 ///
 /// ```compile_fail,E0451
 /// fn forge(
-///     payload: Vec<u8>,
+///     payload: tatarus_pep::AuthorizedDispatch,
 ///     open: tatarus_dispatch_record::OpenIntent,
-/// ) -> tatarus_dispatch_record::Recorded<Vec<u8>> {
+/// ) -> tatarus_dispatch_record::Recorded {
 ///     tatarus_dispatch_record::Recorded { payload, open }
 /// }
 /// ```
 #[must_use = "the payload must be sent and the call ended through its OpenIntent"]
-pub struct Recorded<P> {
-    payload: P,
+pub struct Recorded {
+    payload: AuthorizedDispatch,
     open: OpenIntent,
 }
 
-impl<P> fmt::Debug for Recorded<P> {
+impl fmt::Debug for Recorded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Recorded")
             .field("open", &self.open)
@@ -539,7 +587,7 @@ impl<P> fmt::Debug for Recorded<P> {
     }
 }
 
-impl<P> Recorded<P> {
+impl Recorded {
     /// The operation the call is recorded under.
     #[must_use]
     pub fn operation(&self) -> &OperationId {
@@ -547,7 +595,7 @@ impl<P> Recorded<P> {
     }
 
     /// The payload to send, and the call to end once the send is over.
-    pub fn into_parts(self) -> (P, OpenIntent) {
+    pub fn into_parts(self) -> (AuthorizedDispatch, OpenIntent) {
         (self.payload, self.open)
     }
 }

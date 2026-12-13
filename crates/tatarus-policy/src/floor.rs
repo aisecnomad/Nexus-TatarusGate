@@ -26,4 +26,5 @@
 /// | `destructive-needs-approval` | hold, self, entry mode: every destructive call |
 /// | `production-write-needs-approval` | hold, self, entry mode: a non-read call in a `production_*` class |
 /// | `tainted-sink-needs-approval` | hold, self, entry mode: an `external_sink` call on a tree with sensitive data and untrusted or assumed content |
+/// | `outside-task-needs-approval` | hold, self, entry mode: a write outside the signed grant or a read violating a matching clause |
 pub const RELEASE_1A_FLOOR: &str = include_str!("../floor/release-1a.cedar");

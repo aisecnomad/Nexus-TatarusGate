@@ -59,8 +59,9 @@ records the commit, tree, lockfile and executable digests, compiler
 versions, CPU model, CPU affinity count, kernel and UTC start. The
 binary's `--json` mode keeps all 1,000 serial BM-12 samples in collection
 order, in nanoseconds. No warm-up calls are discarded. Each interval ends
-after local envelope verification. Wall time also includes request setup
-and settlement. Throughput is the whole call count divided by wall time,
+after local envelope verification. Request construction, owner enrollment
+and registry signing finish before the clock starts. Wall time includes
+settlement. Throughput is the whole call count divided by wall time,
 rounded down. The Markdown view truncates timings to microseconds.
 
 Verification checks the file digest, source identity and all eleven

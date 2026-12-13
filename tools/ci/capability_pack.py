@@ -168,6 +168,11 @@ REQUIRED = (
     (
         "tatarus-extproc-server",
         "token_exchange",
+        "approved::an_approved_write_through_stock_envoy_commits_once",
+    ),
+    (
+        "tatarus-extproc-server",
+        "token_exchange",
         "live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage",
     ),
     ("tatarus-extproc-server", "devproxy", "isolated_workbench_read_reaches_the_engine"),

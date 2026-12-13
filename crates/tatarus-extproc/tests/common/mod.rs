@@ -139,6 +139,10 @@ pub struct Node {
 
 impl Pki {
     pub fn new(custody: KeyCustody) -> Self {
+        Self::new_at(custody, NOW)
+    }
+
+    pub fn new_at(custody: KeyCustody, now: UnixMillis) -> Self {
         let dir = TempDir::new().unwrap();
         let policy = access_policy();
         let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
@@ -158,8 +162,8 @@ impl Pki {
         .map(|class| TrustRoot {
             class,
             key: manager.root_public_key(class).unwrap(),
-            not_before: NOW.minus(day),
-            not_after: NOW.plus(day.saturating_mul(100)),
+            not_before: now.minus(day),
+            not_after: now.plus(day.saturating_mul(100)),
         })
         .collect();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
@@ -176,9 +180,9 @@ impl Pki {
                 key: enrolment_key.public_key(),
                 subject: spiffe("tatarus-system", "enrolment"),
                 pod_uid: None,
-                issued_at: NOW.minus(HOUR.saturating_mul(2)),
-                not_before: NOW.minus(HOUR.saturating_mul(2)),
-                not_after: NOW.plus(HOUR.saturating_mul(10)),
+                issued_at: now.minus(HOUR.saturating_mul(2)),
+                not_before: now.minus(HOUR.saturating_mul(2)),
+                not_after: now.plus(HOUR.saturating_mul(10)),
             },
         )
         .unwrap();
@@ -334,6 +338,39 @@ impl Replicas {
                 record.verify_with_chain(&chain, roots, NOW).unwrap()
             })
             .collect()
+    }
+
+    /// A test feed of the exact records acknowledged by a majority.
+    pub fn quorum_page(&self, after: u64) -> tatarus_wal::wire::ReadResponse {
+        use tatarus_wal::wire::{ReadResponse, WireRecord};
+        let held = self.held.lock().unwrap();
+        let mut counts = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut position = 0u64;
+        for event in self.timeline.lock().unwrap().iter() {
+            if let Event::Acked { replica, digest } = event {
+                let count = counts
+                    .entry(*digest)
+                    .or_insert_with(std::collections::BTreeSet::new);
+                if !count.insert(*replica) || count.len() != (held.len() / 2).saturating_add(1) {
+                    continue;
+                }
+                position = position.saturating_add(1);
+                if position > after {
+                    let record = &held[*replica][digest];
+                    records.push(WireRecord {
+                        position,
+                        envelope: record.envelope().clone(),
+                        node_chain: record.chain().unwrap().as_ref().clone(),
+                    });
+                }
+            }
+        }
+        ReadResponse {
+            records,
+            next_after: position,
+            last_position: position,
+        }
     }
 
     pub fn sorted(&self, roots: &TrustRoots) -> VerifiedRecords {

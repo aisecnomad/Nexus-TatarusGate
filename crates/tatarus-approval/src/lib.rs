@@ -64,6 +64,7 @@
 pub mod code;
 pub mod digest;
 pub mod display;
+pub mod grant;
 pub mod payment;
 pub mod semantic;
 pub mod throughput;
@@ -80,6 +81,9 @@ pub use display::{
     IndependentNoticeView, MAX_DISPLAY_ARGUMENTS, MAX_DISPLAY_FIELD_CHARS, NoticeCode,
     PreviewBanner, SanitizedText, SigningPageCode, SigningPageView, render_views,
     sanitize_display_text,
+};
+pub use grant::{
+    GrantError, OwnerGrantTicket, VerifiedTaskGrant, issue_workflow_grant, record_attestation_bytes,
 };
 pub use tatarus_policy::{ApproverCount, Approvers, CodeMode, Hold, VerifiedApprovals};
 pub use throughput::{

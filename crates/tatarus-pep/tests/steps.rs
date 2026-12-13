@@ -262,7 +262,7 @@ fn an_allow_with_the_calls_own_tag_is_forwarded() {
         panic!("not forwarded");
     };
     let (payload, dispatched) = forward.dispatch();
-    assert_eq!(payload, PAYLOAD);
+    assert_eq!(payload.payload(), PAYLOAD.as_bytes());
     let _closed = dispatched.not_sent();
 }
 
@@ -397,11 +397,13 @@ fn a_model_request_that_enables_a_hosted_tool_is_judged_as_the_tool() {
     // resolved the call as `Allowed::target` says it must: a tool, in the
     // classes of the route and of the hosted tool together.
     let model_route = Target {
+        audience: Some(common::audience()),
         kind: TargetKind::Model,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
         effect: Effect::ReadOnly,
     };
     let with_hosted_fetch = Target {
+        audience: Some(common::audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[
             ActionClass::InternalRecord,
@@ -466,8 +468,9 @@ fn every_step_and_result_can_be_held_across_a_wait_on_any_thread() {
     crosses::<Admitted<'static>>();
     crosses::<Ruling<'static, String>>();
     crosses::<Cleared<'static, String>>();
-    crosses::<Verdict<String>>();
-    crosses::<Forward<String>>();
+    crosses::<Verdict>();
+    crosses::<Forward>();
+    crosses::<tatarus_pep::AuthorizedDispatch>();
     crosses::<Dispatched>();
     crosses::<Answered>();
     crosses::<Completion<String>>();
@@ -493,4 +496,83 @@ fn giving_a_call_up_returns_the_reservation_to_release() {
         admitted(&call).abandon().budget(),
         Budget::Release(RESERVATION)
     );
+}
+
+#[test]
+fn the_engine_destination_and_request_digest_are_mandatory_and_cannot_be_swapped() {
+    for failure in ["unknown", "redirected", "changed bytes"] {
+        let mut call = ordinary_call();
+        let tatarus_pep::EngineAnswer::Allow(mut allowed) = allow(harmless_tool()) else {
+            panic!("fixture must allow");
+        };
+        match failure {
+            "unknown" => {
+                call.target.audience = None;
+                allowed.target.audience = None;
+            }
+            "redirected" => {
+                allowed.target.audience = Some(
+                    tatarus_core::ResourceUri::parse("https://elsewhere.example.org").unwrap(),
+                );
+            }
+            _ => allowed.payload = "other bytes",
+        }
+        let step = admitted(&call);
+        let reply = EngineReply {
+            tag: echo(step.tag()),
+            answer: tatarus_pep::EngineAnswer::Allow(allowed),
+        };
+        let Verdict::Refuse(mut refused) = engine_then(step, Ok(reply), copy_in(Freshness::Fresh))
+        else {
+            panic!("unexpected dispatch on {failure}");
+        };
+        assert_eq!(refused.refusal().reason, Reason::PolicyError);
+        assert_eq!(refused.operation(), Some(&operation()));
+        assert_eq!(refused.outcome(), Some(Outcome::NotSent));
+        assert_eq!(refused.budget(), Budget::Release(RESERVATION));
+        assert!(refused.take_debt().is_some());
+    }
+}
+
+#[test]
+fn the_authorized_bytes_are_frozen_before_the_intent_and_the_transport_sees_one_decision() {
+    // A second read from this adapter would yield a different body.
+    struct Changing(std::cell::Cell<bool>);
+    impl AsRef<[u8]> for Changing {
+        fn as_ref(&self) -> &[u8] {
+            if self.0.replace(true) {
+                b"replacement"
+            } else {
+                PAYLOAD.as_bytes()
+            }
+        }
+    }
+    let call = ordinary_call();
+    let step = admitted(&call);
+    let request_digest = tatarus_crypto::sha256(PAYLOAD.as_bytes());
+    let policy_version = tatarus_crypto::sha256(b"platform:7");
+    let reply = EngineReply {
+        tag: echo(step.tag()),
+        answer: tatarus_pep::EngineAnswer::Allow(tatarus_pep::Allowed {
+            target: harmless_tool(),
+            operation: operation(),
+            payload: Changing(std::cell::Cell::new(false)),
+            request_digest,
+            policy_version,
+            registry_version: 43,
+        }),
+    };
+    let Verdict::Forward(forward) = engine_then(step, Ok(reply), copy_in(Freshness::Fresh)) else {
+        panic!("expected a forward");
+    };
+    assert_eq!(forward.payload_digest(), request_digest);
+    let (request, dispatched) = forward.dispatch();
+    assert_eq!(request.payload(), PAYLOAD.as_bytes());
+    assert_eq!(request.payload_digest(), request_digest);
+    assert_eq!(request.audience(), &common::audience());
+    assert_eq!(request.operation(), dispatched.operation());
+    assert_eq!(request.policy_version(), policy_version);
+    assert_eq!(request.registry_version(), 43);
+    assert!(!format!("{request:?}").contains(PAYLOAD));
+    assert!(dispatched.not_sent().take_debt().is_some());
 }

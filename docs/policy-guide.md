@@ -161,6 +161,7 @@ principal.trust_tier            // Long 0-3: granted tier of the caller
 principal.autonomy_level        // Long 1-5: granted level of the caller
 resource.namespace              // String: the team that owns the tool's backend
 resource.backend                // String: the Registry entry of the tool server
+resource.audience               // String, the exact signed backend URI, empty in a simulation with no dispatch
 resource.name                   // String: the tool
 resource.classes                // Set<String>: action classes from the Registry, never empty
 resource.effect                 // String: read_only | additive | destructive
@@ -175,7 +176,10 @@ context.tree.sensitive_data     // Bool: the tree carries sensitive data
 context.tree.assumed            // Bool: taint was inferred from a snapshot, not read live
 context.input                   // record: the typed tool arguments, each optional
 context.arg_zones               // record: the data zone (1, 2 or 3) of each argument the call carries, each optional
-context.record_in_task_scope    // Bool: result of the Engine's relationship check
+context.record_in_task_scope    // Bool, record membership and a verified relationship
+context.task_grant_digest       // String, the signed task grant digest or the empty string
+context.task_grant_clauses      // Set<String>, matching clauses as canonical JSON
+context.task_grant_covered      // Bool, all applicable task bounds hold
 context.mode                    // String: gateway | boundary_sidecar | cooperative_sidecar | middleware | tool_hook
 context.boundary                // Bool: the agent cannot route around the enforcement point
 context.high_assurance          // Bool: the route runs in high-assurance mode
@@ -194,6 +198,25 @@ arg_zones: { amount_usd?: Long, query?: Long },
 ---
 
 ## The platform floor
+
+The `outside-task-needs-approval` rule holds every write outside the task's signed grant.
+A read can proceed without a grant, but must respect any matching restrictions. A clause
+names a backend and tool or an action class. Every matching clause must hold on the
+canonical argument values. Every supplied write argument must be named. A grant can
+explicitly mark an unconstrained field as `unbounded`. A trusted zone cannot add a
+recipient to the signed set.
+The Engine checks the Registry snapshot, actor, subject, tree and validity interval on
+each use. An approval releases the exact held call and leaves future bounds unchanged.
+
+For a record-bearing write, including any `internal_record` write, declare
+`record_argument` in the signed Registry and
+configure the Engine's `RecordCheck`. The grant must cover that argument and the subject
+must have a relationship to the record. A missing relationship cannot be approved away.
+A `max_minor_units` clause requires a shared `GrantCounter` that atomically charges all
+matching windows before an authorization is released. A single-host installation can use
+`GrantJournal` under a protected, durable directory shared by every local Engine.
+Keep its files through the grant deadline. Multi-host installations need a transactional
+counter shared across hosts. Missing counter data or an unavailable counter holds the call.
 
 Forbid-only rules shipped with every deployment (**Enforced**, no audit mode, two hardware-token signers required to update, verified in [`shipped_floor.rs`](../crates/tatarus-policy/tests/shipped_floor.rs)):
 
@@ -384,7 +407,7 @@ when {
 
 ### 8. Enforce record-level ownership and task scope
 
-Cedar never queries external stores. The Engine queries [OpenFGA](https://openfga.dev/) (50 ms deadline; on outage, only read-only tools may use ≤ 5 s cached answers), intersects ownership with the task's immutable starting record set, and passes the boolean result as `context.record_in_task_scope`:
+For record writes, declare `record_argument` on the Registry tool and supply a `RecordCheck` to the Engine. The Engine combines the authenticated user’s relationship to the exact record with the record bound in the signed task grant. A missing relationship, missing argument or an out-of-scope record stops the write. Cedar reads the result as `context.record_in_task_scope`.
 
 ```cedar
 // Team bundle, namespace crm.

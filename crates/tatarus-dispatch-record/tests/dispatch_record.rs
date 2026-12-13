@@ -112,7 +112,7 @@ async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_
         .timeline
         .lock()
         .unwrap()
-        .push(Event::PayloadSent(payload.clone()));
+        .push(Event::PayloadSent(payload.payload().to_vec()));
 
     // Verify strict happens-before: at least a quorum (2) acknowledged the intent
     // before the payload was sent.
@@ -361,6 +361,31 @@ async fn expired_node_key_refuses_without_touching_wal() {
     assert_eq!(rig.replicas.appends_attempted(), 0);
     assert!(refused.take_close().is_none());
     let _debt = refused.take_debt();
+}
+
+#[tokio::test]
+async fn mismatched_dispatch_bindings_refuse_before_reaching_the_wal() {
+    let rig = rig();
+    let mut wrong_target = facts();
+    wrong_target.target = ResourceUri::parse("https://other.example/pay").unwrap();
+    let mut wrong_registry = facts();
+    wrong_registry.registry_version = wrong_registry.registry_version.wrapping_add(1);
+    let mut wrong_policy = facts();
+    wrong_policy.policy_bundle_versions =
+        tatarus_wal::statement::BundleVersions::new(std::collections::BTreeMap::from([(
+            tatarus_core::Namespace::parse("platform").unwrap(),
+            91,
+        )]))
+        .unwrap();
+
+    for details in [wrong_target, wrong_registry, wrong_policy] {
+        let fwd = forward(&call(dangerous_tool()), dangerous_tool(), None);
+        let mut refused = rig.recorder.dispatch(fwd, details).await.unwrap_err();
+        assert_eq!(refused.refusal().reason, Reason::PolicyError);
+        assert_eq!(rig.replicas.appends_attempted(), 0);
+        assert!(refused.take_close().is_none());
+        assert!(refused.take_debt().is_some());
+    }
 }
 
 #[tokio::test]
@@ -632,7 +657,7 @@ async fn state_changing_or_high_impact_policy_skips_harmless_and_records_externa
     let fwd_harmless = forward(&req_harmless, harmless_tool(), None);
     let (_, open_harmless) = rig
         .recorder
-        .dispatch(fwd_harmless, facts())
+        .dispatch(fwd_harmless, common::unapproved())
         .await
         .unwrap()
         .into_parts();
@@ -659,6 +684,7 @@ async fn state_changing_or_high_impact_policy_skips_harmless_and_records_externa
     // 2. Model route in a high-impact class (ExternalSink): MUST be recorded even though
     //    the freshness ladder exempts model routes.
     let external_model = Target {
+        audience: Some(facts().target),
         kind: TargetKind::Model,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::ExternalSink])),
         effect: Effect::ReadOnly,
@@ -667,7 +693,7 @@ async fn state_changing_or_high_impact_policy_skips_harmless_and_records_externa
     let fwd_model = forward(&req_model, external_model, None);
     let (_, open_model) = rig
         .recorder
-        .dispatch(fwd_model, facts())
+        .dispatch(fwd_model, common::unapproved())
         .await
         .unwrap()
         .into_parts();
@@ -889,7 +915,7 @@ async fn a_restart_retries_the_signed_outcome_without_repeating_the_effect() {
             .timeline
             .lock()
             .unwrap()
-            .push(Event::PayloadSent(payload));
+            .push(Event::PayloadSent(payload.payload().to_vec()));
 
         rig.replicas.set_all(Mode::Refuse);
         let answered = open.answered();

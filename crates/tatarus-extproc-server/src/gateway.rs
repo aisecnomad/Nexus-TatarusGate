@@ -69,8 +69,10 @@ impl RouteSettings {
 /// deployment reads them: what the backend says it did, for the outcome
 /// record, and whether the response may be released to the caller.
 pub trait ResponseHooks: Send + Sync {
-    /// What the backend says became of the call, for the outcome record.
-    fn backend_result(&mut self, response: &BackendResponse) -> BackendResult;
+    /// Return a definitive backend result only when the resource confirmed
+    /// it. None takes the same path as a lost reply, preserving the operation
+    /// for reconciliation before a retry.
+    fn backend_result(&mut self, response: &BackendResponse) -> Option<BackendResult>;
 
     /// Gate 8: the response path's ruling on the response. `tag` is the
     /// call's own; a ruling that echoes it has passed through a path that

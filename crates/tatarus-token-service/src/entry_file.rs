@@ -116,9 +116,8 @@ pub struct MinimalBackendEntry {
     /// Scopes this backend defines and accepts.
     pub supported_scopes: BTreeSet<ScopeName>,
     /// The scopes of this backend that cover a destructive tool, as the reviewers mark them.
-    /// Only a token that carries an approval may hold one (rule 11, `DEL-069`), and no token
-    /// minted through the service carries one yet, so an exchange or a root mint that asks for
-    /// one is refused with `ApprovalRequired`. Each must be in `supported_scopes`.
+    /// Only a token that carries a redeemed approval may hold one (rule 11, `DEL-069`).
+    /// Each must be in `supported_scopes`.
     ///
     /// This is a declaration, not a reading of each tool's effect as the Registry records it
     /// (`tatarus_registry::ToolEntry::effect`, where an unrecorded effect is destructive): the
@@ -144,6 +143,11 @@ pub struct MinimalBackendEntry {
     /// no tool is refused: a token for every tool would reach these under no intent.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub high_impact_tools: BTreeSet<ToolName>,
+    /// Exact internal read-only tools and their sole scope. An operation
+    /// signed as low impact can use a forwarded actor without fresh proof
+    /// only for one of these pairs. Absence enables no such exchanges.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub read_only_tools: BTreeMap<ToolName, ScopeName>,
     /// Whether the backend sends data out of the deployment (the Registry's `external_sink`
     /// action class), as the reviewers mark it. Rule 11 (`DEL-068`) admits a mint toward a sink
     /// for a tree that holds untrusted content and sensitive data only with an approval, and a
@@ -305,6 +309,10 @@ pub enum CatalogError {
         /// The scope marked destructive.
         scope: ScopeName,
     },
+    /// A declared internal read names an unsupported scope or conflicts with
+    /// a high-impact, destructive, agentic or external-sink declaration.
+    #[error("invalid internal read declaration for backend `{0}`")]
+    InvalidInternalRead(BackendName),
     /// A federated route has a missing or ambiguous binding, or invalid pins.
     #[error("invalid federation binding in signed entry catalog")]
     InvalidFederation,
@@ -498,6 +506,15 @@ impl SignedEntryCatalog {
                     backend: backend.name,
                     scope: scope.clone(),
                 });
+            }
+            if backend.read_only_tools.iter().any(|(tool, scope)| {
+                backend.is_agentic()
+                    || backend.external_sink
+                    || backend.is_high_impact(tool)
+                    || backend.destructive_scopes.contains(scope)
+                    || !backend.supported_scopes.contains(scope)
+            }) {
+                return Err(CatalogError::InvalidInternalRead(backend.name));
             }
             backends_by_uri.insert(backend.resource_uri.clone(), backend.clone());
             backends_by_name.insert(backend.name.clone(), backend);

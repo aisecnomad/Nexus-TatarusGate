@@ -5,7 +5,9 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tatarus_core::{ActionClasses, Effect, PodUid, RouteId, SpiffeId, Subject, TraceId};
+use tatarus_core::{
+    ActionClasses, Effect, PodUid, ResourceUri, RouteId, SpiffeId, Subject, TraceId,
+};
 
 /// Names one call among the calls this process is handling.
 ///
@@ -192,6 +194,9 @@ pub enum TargetKind {
 /// anything is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
+    /// Canonical Registry destination. A preliminary lookup can be unknown.
+    /// A final Engine allow must name a destination.
+    pub audience: Option<ResourceUri>,
     /// What the call is addressed to.
     pub kind: TargetKind,
     /// The action classes the Registry approved for it.
@@ -207,6 +212,7 @@ impl Target {
     #[must_use]
     pub fn unknown() -> Self {
         Self {
+            audience: None,
             kind: TargetKind::Agent,
             classes: ActionClasses::most_dangerous(),
             effect: Effect::MOST_DANGEROUS,

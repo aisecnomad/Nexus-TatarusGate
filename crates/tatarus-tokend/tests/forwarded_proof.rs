@@ -60,6 +60,7 @@ async fn one_signed_proof_commits_one_mint_even_when_raced() {
     );
     let mut other_operation = request.clone();
     other_operation.operation = Some(OperationBody {
+        intent_digest: None,
         operation_id: OperationId::from_random([17; 16]),
         request_digest: sha256(b"changed"),
     });

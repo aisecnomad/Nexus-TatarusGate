@@ -7,7 +7,7 @@
 //! whitespace, the order of the Phase 0 token corpus
 //! (`conformance/vectors/token-profile.json`): `iss`, `aud`, `sub`,
 //! `client_id`, `iat`, `exp`, `jti`, `txn`, `scope`, `hops_left`, `pod_uid`,
-//! `act`, `cnf`, then `approval` when there is one. `act` and `approval` are
+//! `act`, `cnf`, then `approval` and `operation`. Optional claims are
 //! left out when absent, never written as `null`.
 //!
 //! # Strict decoding
@@ -24,7 +24,10 @@
 //! These checks are about form only. Whether the token is authentic, current
 //! and within the platform's bounds is for [`crate::verify`].
 
+use crate::OperationEnvelope;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+use tatarus_core::Namespace;
 use tatarus_core::{BackendName, Jti, PodUid, ResourceUri, Sha256Digest, SpiffeId, Subject, Txn};
 use tatarus_crypto::{b64url_decode_strict, b64url_encode};
 
@@ -76,6 +79,7 @@ impl DelegationClaims {
             act,
             cnf: ConfirmationOut::from(self.cnf),
             approval: self.approval.as_ref().map(Sha256Digest::to_hex),
+            operation: self.operation.as_ref(),
         };
         serde_json::to_vec(&payload).map_err(|_| ClaimsError::Shape)
     }
@@ -126,6 +130,7 @@ impl DelegationClaims {
             cnf,
             act,
             approval,
+            operation: wire.operation,
         })
     }
 }
@@ -197,6 +202,36 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// A map decoded directly into a BTreeMap would silently use the last
+/// occurrence of a namespace. An envelope must name exactly one version.
+pub(crate) fn bundle_versions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Namespace, u64>, D::Error> {
+    struct Versions;
+
+    impl<'de> serde::de::Visitor<'de> for Versions {
+        type Value = BTreeMap<Namespace, u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("one version per policy namespace")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut input: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut versions = BTreeMap::new();
+            while let Some((name, version)) = input.next_entry()? {
+                if versions.insert(name, version).is_some() {
+                    return Err(serde::de::Error::custom("duplicate policy namespace"));
+                }
+            }
+            Ok(versions)
+        }
+    }
+    deserializer.deserialize_map(Versions)
+}
+
 /// The payload as it is read. Every member is optional here so that a missing
 /// claim can be named; serde refuses unknown and repeated members.
 #[derive(Deserialize)]
@@ -230,6 +265,8 @@ struct PayloadIn {
     cnf: Option<ConfirmationIn>,
     #[serde(default, deserialize_with = "present")]
     approval: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    operation: Option<OperationEnvelope>,
 }
 
 /// One level of `act`. RFC 8693 allows other claims beside `sub`; this
@@ -271,6 +308,8 @@ struct PayloadOut<'a> {
     cnf: ConfirmationOut,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<&'a OperationEnvelope>,
 }
 
 #[derive(Serialize)]

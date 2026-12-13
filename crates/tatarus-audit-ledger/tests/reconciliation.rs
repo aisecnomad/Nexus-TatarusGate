@@ -43,6 +43,7 @@ fn make_intent(node: &tatarus_core::SpiffeId, op: &OperationId, at: UnixMillis) 
         idempotency_key_digest: Some(sha256(b"idem-1")),
         tool_pin: sha256(b"pinned-tool-def"),
         registry_version: 2,
+        task_grant_digest: None,
         policy_bundle_versions: BundleVersions::new(versions).unwrap(),
         revocation_seq: 10,
         call_deadline: at.plus(Duration::from_secs(30)),

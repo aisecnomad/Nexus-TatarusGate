@@ -34,9 +34,15 @@ async fn the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_
     let gateway_peer = world.gateway_peer().await;
     let agent_peer = world.agent_peer().await;
     let token = world
-        .credential(&mut svc, &gateway_peer, &agent_peer, &["records:read"], T0)
+        .bound(
+            &mut svc,
+            &gateway_peer,
+            &agent_peer,
+            &get_record(1, "inv-2026-001"),
+            None,
+        )
         .compact_jws;
-    let connector = Arc::new(world.connector(&svc, backend()));
+    let connector = Arc::new(world.connector(&svc, backend(world.clock.clone())));
 
     let tls = server_config(
         world.source(&world.connector, None),

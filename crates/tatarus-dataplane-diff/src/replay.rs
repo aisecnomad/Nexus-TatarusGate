@@ -74,6 +74,12 @@ pub enum RecordedEngineDecision {
         resolved_target: Target,
         /// Canonicalized outbound request body bytes.
         canonical_payload: Vec<u8>,
+        /// SHA-256 bound by the Engine.
+        request_digest: Sha256Digest,
+        /// Digest of the Engine's policy bundle versions.
+        policy_version: Sha256Digest,
+        /// Version of the Registry that resolved the operation.
+        registry_version: u64,
         /// Whether the Engine echoes a mismatched `CallTag` (adversarial correlation test).
         corrupt_echoed_tag: bool,
     },
@@ -534,6 +540,9 @@ fn build_engine_reply(
             operation,
             resolved_target,
             canonical_payload,
+            request_digest,
+            policy_version,
+            registry_version,
             corrupt_echoed_tag,
         } => Ok(EngineReply {
             tag: make_tag(*corrupt_echoed_tag),
@@ -541,6 +550,9 @@ fn build_engine_reply(
                 operation: operation.clone(),
                 target: resolved_target.clone(),
                 payload: canonical_payload.clone(),
+                request_digest: *request_digest,
+                policy_version: *policy_version,
+                registry_version: *registry_version,
             }),
         }),
         RecordedEngineDecision::Refuse {
@@ -607,7 +619,7 @@ fn observe_paused(mut paused: tatarus_pep::Paused) -> DataPlaneObservation {
 }
 
 fn close_gate7_failure(
-    forward: Forward<Vec<u8>>,
+    forward: Forward,
     vector: &RecordedTrafficVector,
     reason: Reason,
     retry_after_secs: Option<u32>,
@@ -637,7 +649,7 @@ fn close_gate7_failure(
 }
 
 fn finish_gate7_and_gate8(
-    forward: Forward<Vec<u8>>,
+    forward: Forward,
     vector: &RecordedTrafficVector,
     exchanged_token_result: &Port<String>,
     expected_txn: Option<&Txn>,
@@ -645,7 +657,8 @@ fn finish_gate7_and_gate8(
 ) -> DataPlaneObservation {
     // Gate 7 credential exchange BEFORE sending anything to the upstream backend (`RMP-054`, `NTG-SWARM-016`).
     let binding = &vector.gate7_exchange_binding;
-    let binding_matches = binding.returned_audience == binding.expected_audience
+    let binding_matches = &binding.expected_audience == forward.audience()
+        && binding.returned_audience == binding.expected_audience
         && binding.returned_txn.as_ref() == expected_txn
         && constant_time_eq(
             binding.returned_cnf_thumbprint.as_bytes(),
@@ -678,7 +691,7 @@ fn finish_gate7_and_gate8(
         && dispatched_token == exchanged_token_result.as_ref().ok()
         && dispatched_token != vector.inbound_bearer.as_ref();
     let (payload, dispatched) = forward.dispatch();
-    let payload_digest = sha256(&payload);
+    let payload_digest = sha256(payload.payload());
 
     match &vector.backend_outcome {
         RecordedBackendOutcome::NotReached => {

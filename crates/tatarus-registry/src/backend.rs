@@ -97,6 +97,9 @@ pub struct ToolEntry {
     idempotent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     post_kill_execution: Option<PostKillExecution>,
+    /// Record identifier that requires both task membership and relationship checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_argument: Option<String>,
     /// The argument that carries the idempotency key, where the tool takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key_argument: Option<String>,
@@ -147,6 +150,7 @@ impl ToolEntry {
             output_zone: None,
             idempotent: None,
             post_kill_execution: None,
+            record_argument: None,
             idempotency_key_argument: None,
             status_tool: None,
             undo_tool: None,

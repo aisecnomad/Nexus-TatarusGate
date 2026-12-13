@@ -16,7 +16,8 @@ use serde_json::{Map, Value, json};
 use tatarus_core::limits::implementation::{JSON_MAX_DEPTH, JSON_MAX_NODES};
 use tatarus_core::{
     ActionClasses, AutonomyLevel, BackendName, DataZone, Effect, EnforcementMode, KeyCustody,
-    Namespace, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject, TaintView, ToolName, TrustTier,
+    Namespace, OperationId, ResourceUri, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject,
+    TaintView, ToolName, TrustTier, Txn,
 };
 
 use crate::approval::VerifiedApprovals;
@@ -71,6 +72,47 @@ pub struct Tool {
     pub agentic: bool,
 }
 
+/// Binding supplied by the Engine for a call that may be dispatched. Policy
+/// simulations can omit it. A simulation permit cannot cover a real dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchBinding {
+    /// The tree whose grant and budgets apply.
+    pub txn: Txn,
+    /// Unique operation reserved by the Engine.
+    pub operation: OperationId,
+    /// Exact audience from the signed Registry.
+    pub audience: ResourceUri,
+    /// Version of the signed Registry that resolved this audience.
+    pub registry_version: u64,
+    /// Exact signed snapshot. Identical version numbers in different deployments
+    /// must not make the decisions interchangeable.
+    pub registry_digest: Sha256Digest,
+    /// Digest of the platform and applicable team version map.
+    pub policy_version: Sha256Digest,
+    /// Digest of the final transport bytes.
+    pub request_digest: Sha256Digest,
+}
+
+/// The Engine's verified grant facts. Clauses are canonical JSON, never
+/// strings copied from a model or a tool result.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct GrantContext {
+    /// The signed statement digest, absent when the task has no valid grant.
+    pub digest: Option<Sha256Digest>,
+    /// Matching clauses for this backend and tool, including class matches.
+    pub clauses: BTreeSet<String>,
+    /// All applicable bounds and the required record membership hold.
+    pub covered: bool,
+}
+
+impl GrantContext {
+    /// An empty or missing grant never authorizes a write.
+    #[must_use]
+    pub fn covers_call(&self) -> bool {
+        self.digest.is_some() && !self.clauses.is_empty() && self.covered
+    }
+}
+
 /// The facts about one request that policy may read.
 ///
 /// The `Debug` output names the arguments and their types and never shows a
@@ -98,6 +140,8 @@ pub struct CallContext {
     /// carries and that has no entry is read as Zone 3, the zone of content
     /// whose origin is not known ([`DataZone::from_recorded`]).
     pub arg_zones: Value,
+    /// The verified task grant and result of checking its clauses.
+    pub task_grant: GrantContext,
     /// The result of the relationship check: whether the record the call
     /// names is in the scope of the task.
     pub record_in_task_scope: bool,
@@ -127,6 +171,7 @@ impl fmt::Debug for CallContext {
             .field("tree", &self.tree)
             .field("input", &Shape(&self.input))
             .field("arg_zones", &Shape(&self.arg_zones))
+            .field("task_grant_digest", &self.task_grant.digest)
             .field("record_in_task_scope", &self.record_in_task_scope)
             .field("mode", &self.mode)
             .field("high_assurance", &self.high_assurance)
@@ -182,6 +227,8 @@ impl fmt::Debug for Shape<'_> {
 /// Everything one decision is made from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionInput {
+    /// The final request and destination, present on every Engine dispatch.
+    pub dispatch: Option<DispatchBinding>,
     /// The actor.
     pub principal: Principal,
     /// What the actor asks to do.
@@ -199,7 +246,7 @@ pub(crate) struct NotCanonical;
 
 /// Names the layout of the document that is hashed. A change to the layout
 /// takes a new name, so a digest of one layout is never taken for another.
-const DIGEST_FORMAT: &str = "tatarus-policy/decision-input/1";
+const DIGEST_FORMAT: &str = "tatarus-policy/decision-input/2";
 
 impl DecisionInput {
     /// The SHA-256 digest of the RFC 8785 canonical form of every fact that
@@ -220,7 +267,7 @@ impl DecisionInput {
 
     /// The decision input as one document: the RFC 8785 canonical JSON of
     /// every fact that policy may read, in the layout named by its `format`
-    /// member (`tatarus-policy/decision-input/1`).
+    /// member (`tatarus-policy/decision-input/2`).
     ///
     /// These are the bytes whose SHA-256 is [`Permit::input_digest`], so a
     /// party that is sent them (the external policy advisor, `POL-029`) is
@@ -245,6 +292,7 @@ impl DecisionInput {
         let tree = context.tree.effective();
         let document = json!({
             "format": DIGEST_FORMAT,
+            "dispatch": self.dispatch,
             "principal": {
                 "id": self.principal.id.as_str(),
                 "entry": self.principal.entry.as_str(),
@@ -275,6 +323,7 @@ impl DecisionInput {
                 "input": context.input,
                 "arg_zones": context.arg_zones,
                 "record_in_task_scope": context.record_in_task_scope,
+                "task_grant": context.task_grant,
                 "mode": context.mode.as_str(),
                 "high_assurance": context.high_assurance,
                 "hops_left": context.hops_left,
@@ -363,6 +412,13 @@ impl<'a> Prepared<'a> {
             HashMap::from([
                 text("namespace", tool.namespace.as_str()),
                 text("backend", tool.backend.as_str()),
+                text(
+                    "audience",
+                    input
+                        .dispatch
+                        .as_ref()
+                        .map_or("", |binding| binding.audience.as_str()),
+                ),
                 text("name", tool.name.as_str()),
                 ("classes".to_owned(), RestrictedExpression::new_set(classes)),
                 text("effect", tool.effect.as_str()),
@@ -437,19 +493,40 @@ impl<'a> Prepared<'a> {
                 .iter()
                 .map(|rule| RestrictedExpression::new_string(rule.as_str().to_owned())),
         );
-        let context = Context::from_pairs(arguments.into_iter().chain([
-            text("sub", facts.sub.as_str()),
-            flag("sub_is_user", facts.sub.as_user().is_some()),
-            ("scope".into(), scope),
-            ("tree".into(), tree),
-            flag("record_in_task_scope", facts.record_in_task_scope),
-            text("mode", facts.mode.as_str()),
-            flag("boundary", facts.mode.is_boundary()),
-            flag("high_assurance", facts.high_assurance),
-            long("hops_left", facts.hops_left),
-            text("key_custody", facts.key_custody.as_str()),
-            ("approved_rules".into(), approvals),
-        ]))
+        let context = Context::from_pairs(
+            arguments.into_iter().chain([
+                text("sub", facts.sub.as_str()),
+                flag("sub_is_user", facts.sub.as_user().is_some()),
+                ("scope".into(), scope),
+                ("tree".into(), tree),
+                flag("record_in_task_scope", facts.record_in_task_scope),
+                flag("task_grant_covered", facts.task_grant.covers_call()),
+                text(
+                    "task_grant_digest",
+                    &facts
+                        .task_grant
+                        .digest
+                        .map_or_else(String::new, |h| h.to_hex()),
+                ),
+                (
+                    "task_grant_clauses".into(),
+                    RestrictedExpression::new_set(
+                        facts
+                            .task_grant
+                            .clauses
+                            .iter()
+                            .cloned()
+                            .map(RestrictedExpression::new_string),
+                    ),
+                ),
+                text("mode", facts.mode.as_str()),
+                flag("boundary", facts.mode.is_boundary()),
+                flag("high_assurance", facts.high_assurance),
+                long("hops_left", facts.hops_left),
+                text("key_custody", facts.key_custody.as_str()),
+                ("approved_rules".into(), approvals),
+            ]),
+        )
         .map_err(|_| invalid())?;
         Request::new(
             self.principal.clone(),
@@ -593,6 +670,7 @@ mod tests {
             tree: TaintView::Unknown,
             input,
             arg_zones,
+            task_grant: Default::default(),
             record_in_task_scope: true,
             mode: EnforcementMode::Gateway,
             high_assurance: false,
@@ -604,6 +682,7 @@ mod tests {
 
     fn decision_input() -> DecisionInput {
         DecisionInput {
+            dispatch: None,
             principal: Principal {
                 id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/refund-bot").unwrap(),
                 entry: BackendName::parse("refund-bot").unwrap(),
@@ -660,6 +739,7 @@ mod tests {
                     "tree": {"untrusted_content": true, "sensitive_data": true, "assumed": false},
                     "input": {"amount": amount, "meta": {"numbers": [1, i64::MIN]}, "note": "value"},
                     "arg_zones": {"note": 2},
+                    "task_grant_covered": false, "task_grant_digest": "", "task_grant_clauses": [],
                     "record_in_task_scope": true, "mode": EnforcementMode::Gateway.as_str(),
                     "boundary": EnforcementMode::Gateway.is_boundary(), "high_assurance": true,
                     "hops_left": 2, "key_custody": KeyCustody::Hardware.as_str(),
@@ -693,8 +773,9 @@ mod tests {
                 r#""key_custody":"{custody}","mode":"{mode}","#,
                 r#""record_in_task_scope":true,"scope":[],"#,
                 r#""sub":"usr_3f9a1c2b7d4e5f60","#,
+                r#""task_grant":{{"clauses":[],"covered":false,"digest":null}},"#,
                 r#""tree":{{"assumed":false,"sensitive_data":true,"untrusted_content":true}}}},"#,
-                r#""format":"tatarus-policy/decision-input/1","#,
+                r#""dispatch":null,"format":"tatarus-policy/decision-input/2","#,
                 r#""principal":{{"autonomy_level":3,"entry":"refund-bot","#,
                 r#""id":"spiffe://prod.example/ns/finance/sa/refund-bot","trust_tier":1}},"#,
                 r#""resource":{{"agentic":false,"backend":"erp","classes":["{class}"],"#,

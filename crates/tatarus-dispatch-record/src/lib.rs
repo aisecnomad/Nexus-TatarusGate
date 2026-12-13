@@ -44,9 +44,11 @@
 //!   durable intent ends in [`RecordRefused`]. There is no branch that hands
 //!   the payload back without an intent when the policy requires one.
 //! - **The intent describes the call that is sent.** The operation ID and the
-//!   high-impact flag come from the [`Forward`](tatarus_pep::Forward), not
-//!   from the caller-supplied facts, and the request digest is computed here
-//!   over the payload bytes.
+//!   verified request digest come from the [`Forward`](tatarus_pep::Forward).
+//!   The destination and the Registry and policy versions must match the
+//!   [`AuthorizedDispatch`](tatarus_pep::AuthorizedDispatch) the transport
+//!   receives. Both recording policies require a durable intent for calls
+//!   carrying a task grant or an approval.
 //! - **An outcome closes the same intent, from the same node.** An
 //!   [`OpenIntent`] carries the recorder that wrote its intent, so the
 //!   outcome is signed by the same node key and names the same operation.

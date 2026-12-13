@@ -149,6 +149,7 @@ fn end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_w
 
     let actor_spiffe = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap();
     let mut decision_input = DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: actor_spiffe.clone(),
             entry: BackendName::parse("reconciler").unwrap(),
@@ -166,6 +167,7 @@ fn end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_w
             agentic: false,
         },
         context: CallContext {
+            task_grant: tatarus_policy::GrantContext::default(),
             sub: Subject::User(world.requester_user.clone()),
             scope: BTreeSet::from([ScopeName::parse("ledger:transfer").unwrap()]),
             tree: TaintView::Known(TaintFlags::CLEAN),

@@ -19,7 +19,7 @@ enum Inventory {
     WrongId,
 }
 
-struct Envoy(Child);
+pub(super) struct Envoy(Child);
 
 impl Drop for Envoy {
     fn drop(&mut self) {
@@ -30,7 +30,7 @@ impl Drop for Envoy {
 
 // Rust fixtures have a deterministic clock. Envoy uses the wall clock.
 // Issue ephemeral identities covering both instants without disabling TLS checks.
-fn identity(
+pub(super) fn identity(
     world: &World,
     ca: &DevCa,
     dir: &Path,
@@ -94,7 +94,7 @@ fn cluster(name: &str, port: u16, key: &str, service: &SpiffeId) -> String {
     )
 }
 
-async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destination) {
+pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destination) {
     let path = std::env::var_os("TATARUS_ENVOY_BIN").expect("set TATARUS_ENVOY_BIN");
     let bytes = fs::read(path).unwrap();
     let source = include_str!("../../../../examples/envoy-baseline/main.go");
@@ -170,113 +170,19 @@ const ANNOTATION: &[u8] = br#"{"id":2,"jsonrpc":"2.0","method":"tools/call","par
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn annotation_requires_current_reversal_evidence_before_mint() {
-    // Each denial and retry belongs to one task. A fourth identical call in
-    // the same task would test the behaviour limit instead of the evidence.
+    // Each case signs a real grant and approval against the exact Registry.
+    // A separate call with a fresh approved Registry proves the positive path.
     for version in 2..=4 {
-        check_reversal_evidence(version).await;
+        Box::pin(approved::check_reversal_evidence(version)).await;
     }
-}
-
-async fn check_reversal_evidence(version: u64) {
-    let mut world = World::new();
-    world.annotation = true;
-    let ca = world.take_ca();
-    let source = identity_of(&ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock);
-    let (service, working, minted) = service_and_credential(&world);
-    let grant = task(
-        &minted,
-        ANNOTATION,
-        *source.current().certificate_thumbprint(),
-    );
-    let tokens = TokenServiceProcess::start(service, &world, &ca).await;
-    let exchange = TokenServiceExchange::new(
-        source.clone(),
-        tokens.address.clone(),
-        token_service_id(),
-        Handle::current(),
-        GENEROUS,
-        world.clock.clone(),
-    )
-    .with_annotation(grant);
-    let deployment = world.deployment_with(Some(600), exchange, working);
-    let harness =
-        Harness::start_gateway_as(deployment, ca, world.clock.clone(), source, |s| s).await;
-    let mut envoy = harness.envoy().await;
-    let route = tatarus_core::RouteId::parse(ROUTE).unwrap();
-    let tool = tatarus_core::ToolName::parse("annotate_record").unwrap();
-
-    // A highest route with current commit assurances can pass ordinary
-    // preflight even when the signed reversal report is absent or outdated.
-    {
-        let mut file = world.registry_file(Some(600));
-        file.version = version;
-        let backend = &mut file.backends[0];
-        let annotation = backend.tools.iter_mut().find(|t| t.name == tool).unwrap();
-        match version {
-            2 => annotation.undo_evidence = None,
-            3 => annotation.undo_evidence.as_mut().unwrap().review_due_at = NOW,
-            _ => {
-                annotation.undo_evidence.as_mut().unwrap().image_digest =
-                    tatarus_crypto::sha256(b"previous release")
-            }
-        }
-        world.reload_registry(&harness.gateway, &file);
-        let trust = harness.gateway.trust();
-        assert!(trust.registry.assure_tool_call(&route, &tool, NOW).is_ok());
-        let (stream, reply) =
-            submit_body(&mut envoy, &world, &minted.compact_jws, ANNOTATION).await;
-        let Some(EnvoyResponse::ImmediateResponse(denied)) = reply.response else {
-            panic!("annotation forwarded without current reversal evidence at version {version}")
-        };
-        assert_eq!(denied.status.map(|s| s.code), Some(403));
-        assert_eq!(stream.finish().await, 0);
-        assert!(tokens.records().is_empty());
-    }
-    let refused = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(refused.intents.len(), 1);
-    assert_eq!(refused.outcomes.len(), 1);
-    assert!(
-        refused
-            .outcomes
-            .iter()
-            .all(|o| o.statement().outcome == Outcome::NotSent)
-    );
-    assert!(refused.mints.is_empty());
-
-    // Re-sign with the correct evidence and keep the same task and request.
-    let mut file = world.registry_file(Some(600));
-    file.version = version.checked_add(1).unwrap();
-    world.reload_registry(&harness.gateway, &file);
-    let trust = harness.gateway.trust();
-    let backend = &trust.registry.backends()[0];
-    let annotation = trust.registry.tool(&backend.name, &tool).unwrap();
-    assert!(!annotation.is_irreversible_at(backend, NOW));
-    let undo = trust
-        .registry
-        .tool(&backend.name, annotation.undo_tool.as_ref().unwrap())
-        .unwrap();
-    assert!(
-        trust
-            .registry
-            .agents()
-            .iter()
-            .flat_map(|a| &a.grants)
-            .all(|grant| !grant.scopes.contains(&undo.scope))
-    );
-    assert!(tatarus_connector::tools::Tool::by_name(&undo.name).is_none());
-    let (stream, reply) = submit_body(&mut envoy, &world, &minted.compact_jws, ANNOTATION).await;
-    let (body, _) = forwarded(reply);
-    assert_eq!(body, ANNOTATION);
-    answer_with(stream, &backend_result(2, false)).await;
-    assert_eq!(tokens.records().len(), 1);
-    harness.stop().await;
+    Box::pin(approved::run(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
 async fn one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange() {
-    // Keep the three connector attempts (mismatch, commit, replay) in one
-    // task. Pre-mint denials have their own task and an empty mint log.
+    // The approved-write test separately covers the resource mismatch,
+    // commitment and retry. These runs cover the read and outage paths.
     run_read_pilot(Pilot::Refusals).await;
     run_read_pilot(Pilot::Recovery).await;
 }
@@ -349,33 +255,15 @@ async fn run_read_pilot(pilot: Pilot) {
         reads: AtomicUsize::new(0),
         allow_annotations: true,
     });
-    let connector = |authorization| {
-        Arc::new(
-            Connector::new(
-                Authorizer::new(
-                    backend(),
-                    TokenTrust {
-                        roots: world.roots.clone(),
-                        working_certificates: working.clone(),
-                        forwarding_gateways: BTreeSet::from([engine()]),
-                    },
-                ),
-                observed.clone(),
-                world.clock.clone(),
-            )
-            .unwrap()
-            .with_annotation_task(Some(authorization)),
+    let app = Arc::new(
+        Connector::new(
+            Authorizer::new(backend(), trust(&world, working.clone())),
+            observed.clone(),
+            world.clock.clone(),
         )
-    };
-    let app = connector(grant.clone());
-    // Deny a correctly exchanged call at a connector holding a different signed task.
-    let other = connector(task(
-        &minted,
-        b"other request",
-        *egress.current().certificate_thumbprint(),
-    ));
-    let mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let switch = mismatch.clone();
+        .unwrap()
+        .with_annotation_task(Some(grant.clone())),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -389,12 +277,7 @@ async fn run_read_pilot(pilot: Pilot) {
             .headers()
             .get("mcp-method")
             .is_some_and(|v| v == "tools/list");
-        // An inventory probe must not consume the next call's task mismatch.
-        let app = if !list && switch.swap(false, Ordering::SeqCst) {
-            other.clone()
-        } else {
-            app.clone()
-        };
+        let app = app.clone();
         let mode = serving.clone();
         async move {
             if list {
@@ -499,27 +382,32 @@ async fn run_read_pilot(pilot: Pilot) {
         assert_eq!(denied.status(), http::StatusCode::FORBIDDEN);
         assert!(tokens.records().is_empty());
         assert!(observed.data.journal().is_empty());
-        let before = world.replicas.begin_disk_outage().await;
-        let unavailable = client
+        // Even the exact annotation grant cannot stand in for the task grant,
+        // ticket and preview. The write must stop before an intent or mint.
+        let denied = client
             .send(&destination, request(write, &minted.compact_jws), GENEROUS)
             .await
             .unwrap();
-        assert_eq!(unavailable.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(denied.status().is_client_error());
+        assert_eq!(world.replicas.appends_attempted(), 0);
         assert!(tokens.records().is_empty());
         assert!(observed.data.journal().is_empty());
-        world
-            .replicas
-            .end_disk_outage_after_one_request(before)
-            .await;
         let refused = world.replicas.sorted(&world.pki.roots);
-        assert_eq!(refused.intents.len(), 1);
-        assert_eq!(refused.outcomes.len(), 1);
-        assert_eq!(refused.outcomes[0].statement().outcome, Outcome::NotSent);
+        assert!(refused.intents.is_empty());
+        assert!(refused.outcomes.is_empty());
         assert!(refused.mints.is_empty());
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
-        world.replicas.verify_recovery(2).await;
+        // The task hold preceded the first append. Reopen every disk to
+        // verify there is no partial record of a dispatch.
+        for replica in world.replicas.recovered().await {
+            assert!(replica.intents.is_empty());
+            assert!(replica.outcomes.is_empty());
+            assert!(replica.mints.is_empty());
+            assert!(replica.task_grants.is_empty());
+            assert!(replica.approval_uses.is_empty());
+        }
         return;
     }
     let call = || {
@@ -571,80 +459,11 @@ async fn run_read_pilot(pilot: Pilot) {
     }
     *mode.lock().unwrap() = Inventory::Approved;
 
-    mismatch.store(true, Ordering::SeqCst);
-    let wrong = client
-        .send(&destination, request(write, &minted.compact_jws), GENEROUS)
-        .await
-        .unwrap();
-    assert_eq!(wrong.status(), http::StatusCode::FORBIDDEN);
-    assert!(!mismatch.load(Ordering::SeqCst));
-    assert_eq!(tokens.records().len(), 2);
-    assert!(observed.data.journal().is_empty());
-    for replay in [false, true] {
-        let result = client
-            .send(&destination, request(write, &minted.compact_jws), GENEROUS)
-            .await
-            .unwrap();
-        assert_eq!(
-            result.status(),
-            http::StatusCode::OK,
-            "authorized annotation refused"
-        );
-        let bytes = result.into_body().collect().await.unwrap().to_bytes();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(reply["result"]["structuredContent"]["replayed"], replay);
-        let ledger = observed.data.journal();
-        assert_eq!(ledger.len(), 1);
-        assert_eq!(ledger[0].note.text.as_str(), "Checked");
-        assert_eq!(ledger[0].record.as_str(), "inv-2026-001");
-        assert_eq!(ledger[0].note.key.as_str(), "note-2026-001");
-    }
-    // Read the backend independently before the operator compensates.
-    let record = observed
-        .data
-        .read(&RecordId::parse("inv-2026-001").unwrap())
-        .await
-        .unwrap();
-    assert_eq!(record.notes.len(), 1);
-    assert_eq!(record.notes[0].text.as_str(), "Checked");
     let recorded = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(recorded.intents.len(), 4);
-    assert_eq!(recorded.outcomes.len(), 4);
-    assert_eq!(
-        recorded
-            .intents
-            .iter()
-            .filter(
-                |i| i.statement().request_digest == tatarus_crypto::sha256(write)
-                    && i.statement().idempotency_key_digest.is_some()
-                    && recorded
-                        .outcomes
-                        .iter()
-                        .any(|o| o.statement().operation_id == i.statement().operation_id
-                            && o.statement().outcome == Outcome::Committed)
-            )
-            .count(),
-        2
-    );
-    let journal = observed.data.journal();
-    observed
-        .data
-        .retract(&journal[0].record, journal[0].note.id)
-        .unwrap();
-    assert!(observed.data.journal()[0].retracted);
-    assert!(
-        observed
-            .data
-            .read(&journal[0].record)
-            .await
-            .unwrap()
-            .notes
-            .is_empty()
-    );
     let before = world.replicas.begin_disk_outage().await;
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(tokens.records().len(), 4);
+    assert_eq!(tokens.records().len(), 1);
     for minted in tokens.records() {
         assert_eq!(
             recorded
@@ -668,9 +487,9 @@ async fn run_read_pilot(pilot: Pilot) {
     assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
     let sorted = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(sorted.intents.len(), 5);
-    assert_eq!(sorted.outcomes.len(), 5);
-    assert_eq!(sorted.mints.len(), 4);
+    assert_eq!(sorted.intents.len(), 2);
+    assert_eq!(sorted.outcomes.len(), 2);
+    assert_eq!(sorted.mints.len(), 1);
     let refused = sorted
         .intents
         .iter()
@@ -692,7 +511,7 @@ async fn run_read_pilot(pilot: Pilot) {
     world.replicas.verify_recovery(2).await;
 }
 
-fn task(
+pub(super) fn task(
     minted: &MintedToken,
     bytes: &[u8],
     gateway: Sha256Digest,

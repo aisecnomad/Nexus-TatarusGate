@@ -37,6 +37,7 @@ pub(crate) fn owner() -> Namespace {
 /// An agent of the finance team asking to refund `amount` cents.
 pub(crate) fn refund(amount: u64) -> DecisionInput {
     DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/refund-bot").unwrap(),
             entry: BackendName::parse("refund-bot").unwrap(),
@@ -54,6 +55,7 @@ pub(crate) fn refund(amount: u64) -> DecisionInput {
             agentic: false,
         },
         context: CallContext {
+            task_grant: Default::default(),
             sub: Subject::parse("usr_3f9a1c2b7d4e5f60").unwrap(),
             scope: BTreeSet::from([ScopeName::parse("ledger:write").unwrap()]),
             tree: TaintView::Known(TaintFlags::CLEAN),
@@ -83,6 +85,8 @@ pub(crate) enum Script {
     HangUp,
     /// Answer `200` with this body after a pause.
     After(Duration, Vec<u8>),
+    /// Hold this reply until the test observes the caller's deadline.
+    OnRelease(Receiver<()>, Vec<u8>),
     /// Write these bytes as they are, and close.
     Raw(Vec<u8>),
 }
@@ -182,6 +186,12 @@ impl FakeOpa {
                         std::thread::sleep(pause);
                         stream.write_all(head("200 OK", body.len()).as_bytes()).ok();
                         stream.write_all(&body).ok();
+                    }
+                    Script::OnRelease(release, body) => {
+                        if release.recv().is_ok() {
+                            stream.write_all(head("200 OK", body.len()).as_bytes()).ok();
+                            stream.write_all(&body).ok();
+                        }
                     }
                     Script::Raw(bytes) => {
                         stream.write_all(&bytes).ok();

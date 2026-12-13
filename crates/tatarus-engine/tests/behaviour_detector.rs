@@ -10,11 +10,11 @@ mod support;
 
 use std::time::Duration;
 
-use support::{build_policy_store, make_request, refund_schema, single_class};
+use support::{authority, build_policy_store, make_request, refund_schema, single_class};
 use tatarus_behaviour_detector::{AnomalyKind, CallRecord, DEFAULT_PROFILE, Profile, ProfileError};
 use tatarus_core::{
-    ActionClass, Clock, Effect, ManualClock, OperationId, Outcome, Reason, Sha256Digest, Stage,
-    Subject, ToolName, TraceId, TrustDomain, Txn, UnixMillis,
+    ActionClass, Clock, Effect, GrantBound, GrantClause, GrantSelector, ManualClock, OperationId,
+    Outcome, Reason, Sha256Digest, Stage, Subject, ToolName, TraceId, TrustDomain, Txn, UnixMillis,
 };
 use tatarus_engine::{
     BehaviourMonitor, BehaviourMonitorError, BudgetKey, BudgetLedger, BudgetPolicy, DecisionEngine,
@@ -92,6 +92,24 @@ fn call(
     req.operation_id = op(op_n);
     if let Some(name) = tool {
         req.tool.name = ToolName::parse(name).unwrap();
+        let (grant, registry) = authority::grant(
+            tree,
+            "usr_0000000000000001",
+            now,
+            &req.tool.classes,
+            req.tool.effect,
+            None,
+            vec![GrantClause {
+                selector: GrantSelector::Tool {
+                    backend: req.tool.backend.clone(),
+                    tool: req.tool.name.clone(),
+                },
+                argument: "amount_usd".to_owned(),
+                bound: GrantBound::Unbounded,
+            }],
+        );
+        req.registry = registry;
+        req.task_grant = Some(grant);
     }
     engine.evaluate_call(&req, &mut NoOpAdvisor, now)
 }
@@ -129,7 +147,7 @@ fn denied_for(out: EvaluationOutput, kind: AnomalyKind, reason: Reason) -> Optio
 /// Allows one call and closes it at once, so only the lifetime counters move.
 fn allow_and_close(engine: &mut DecisionEngine, tree: &Txn, args: &[u8], op_n: u64) {
     let a = allowed(call(engine, tree, args, op_n, None, T0));
-    assert!(engine.close_operation(&a.operation, Outcome::Committed, Some(10)));
+    assert!(engine.close_operation(a.operation(), Outcome::Committed, Some(10)));
 }
 
 #[test]
@@ -171,7 +189,7 @@ fn the_frequency_cap_denies_within_the_window_and_allows_after_it_passes() {
             None,
             clock.now(),
         ));
-        assert!(engine.close_operation(&a.operation, Outcome::Committed, None));
+        assert!(engine.close_operation(a.operation(), Outcome::Committed, None));
     }
     let retry = denied_for(
         call(
@@ -237,7 +255,7 @@ fn the_same_tool_past_max_consecutive_is_denied_while_alternating_tools_are_not(
             tool,
             T0,
         ));
-        assert!(engine.close_operation(&a.operation, Outcome::Committed, Some(1)));
+        assert!(engine.close_operation(a.operation(), Outcome::Committed, Some(1)));
     }
 }
 
@@ -325,7 +343,7 @@ fn max_concurrent_calls_in_flight_denies_the_next_until_close_operation_releases
     assert_eq!(engine.budgets().total_used(&key()), 2 * UNITS);
 
     // Closing one in-flight call frees one slot.
-    assert!(engine.close_operation(&first.operation, Outcome::Committed, Some(10)));
+    assert!(engine.close_operation(first.operation(), Outcome::Committed, Some(10)));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
     allowed(call(
         &mut engine,
@@ -368,23 +386,23 @@ fn settle_call_and_release_rejected_call_also_end_the_in_flight_call() {
     ));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 3);
 
-    assert!(engine.settle_call(a.reservation, 10));
+    assert!(engine.settle_call(a.reservation(), 10));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 2);
-    assert!(engine.release_rejected_call(b.reservation));
+    assert!(engine.release_rejected_call(b.reservation()));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
 
     // A refused settlement (zero units on a non-zero reservation) keeps the call open.
-    assert!(!engine.settle_call(c.reservation, 0));
+    assert!(!engine.settle_call(c.reservation(), 0));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
     // An unknown outcome without usage keeps it open too.
-    assert!(engine.close_operation(&c.operation, Outcome::Unknown, None));
+    assert!(engine.close_operation(c.operation(), Outcome::Unknown, None));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
-    assert!(engine.close_operation(&c.operation, Outcome::Rejected, None));
+    assert!(engine.close_operation(c.operation(), Outcome::Rejected, None));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 0);
 
     // Closing again changes nothing: the count never goes below the open calls.
-    assert!(!engine.close_operation(&c.operation, Outcome::Rejected, None));
-    assert!(!engine.release_rejected_call(a.reservation));
+    assert!(!engine.close_operation(c.operation(), Outcome::Rejected, None));
+    assert!(!engine.release_rejected_call(a.reservation()));
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 0);
 }
 
@@ -406,7 +424,7 @@ fn a_denied_call_still_advances_the_counters_so_a_retry_storm_cannot_reset_the_d
             None,
             clock.now(),
         ));
-        assert!(engine.close_operation(&a.operation, Outcome::Committed, None));
+        assert!(engine.close_operation(a.operation(), Outcome::Committed, None));
     }
     // A storm of retries inside the window: every one is denied and every one is counted.
     for n in 3..=7 {
@@ -554,7 +572,7 @@ fn an_idle_tree_is_forgotten_on_the_next_access() {
         None,
         clock.now(),
     ));
-    assert!(engine.close_operation(&a.operation, Outcome::Committed, None));
+    assert!(engine.close_operation(a.operation(), Outcome::Committed, None));
     clock.advance(Duration::from_secs(60));
     let fresh = txn(21);
     let b = allowed(call(
@@ -565,7 +583,7 @@ fn an_idle_tree_is_forgotten_on_the_next_access() {
         None,
         clock.now(),
     ));
-    assert!(engine.close_operation(&b.operation, Outcome::Committed, None));
+    assert!(engine.close_operation(b.operation(), Outcome::Committed, None));
     assert!(engine.behaviour().counters(&idle).is_none());
     assert_eq!(engine.behaviour().tracked_trees(), 1);
 }
@@ -677,9 +695,14 @@ fn evicting_history_never_resets_open_call_limits() {
             Reason::RateLimited,
         );
         assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
-        assert!(engine.budgets().reserved_units(first.reservation).is_some());
+        assert!(
+            engine
+                .budgets()
+                .reserved_units(first.reservation())
+                .is_some()
+        );
     }
-    assert!(engine.close_operation(&first.operation, Outcome::Committed, Some(10)));
+    assert!(engine.close_operation(first.operation(), Outcome::Committed, Some(10)));
     let next = allowed(call(
         &mut engine,
         &tree,
@@ -688,7 +711,7 @@ fn evicting_history_never_resets_open_call_limits() {
         None,
         T0.plus(Duration::from_secs(62)),
     ));
-    assert!(engine.release_rejected_call(next.reservation));
+    assert!(engine.release_rejected_call(next.reservation()));
 }
 
 #[test]
@@ -699,8 +722,21 @@ fn grant_denial_keeps_attempt_history_and_releases_the_slot_and_budget() {
     });
     engine.set_require_task_grants(true);
     let tree = txn(57);
-    let args = br#"{"amount_usd": 1.00}"#;
-    let denied = call(&mut engine, &tree, args, 1, None, T0);
+    // Reuse the same signed grant and Registry snapshot for both evaluations.
+    let schema = refund_schema();
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let req = make_request(
+        &schema,
+        &trace,
+        &tree,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 1.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let denied = engine.evaluate_call(&req, &mut NoOpAdvisor, T0);
 
     let EngineDecision::Deny {
         refusal,
@@ -720,16 +756,18 @@ fn grant_denial_keeps_attempt_history_and_releases_the_slot_and_budget() {
     assert_eq!(counters.in_flight, 0);
     assert_eq!(engine.budgets().total_used(&key()), 0);
     assert_eq!(engine.budgets().txn_call_count("tenant-a", &tree), 0);
-    assert!(!engine.close_operation(&op(1), Outcome::NotSent, None));
+    assert!(!engine.close_operation(&req.operation_id, Outcome::NotSent, None));
 
     // No operation was opened. The same ID and sole slot are still available.
     engine.set_require_task_grants(false);
-    let accepted = allowed(call(&mut engine, &tree, args, 1, None, T0));
+    let retry = engine.evaluate_call(&req, &mut NoOpAdvisor, T0);
+    assert_eq!(denied.record.input_digest, retry.record.input_digest);
+    let accepted = allowed(retry);
     assert_eq!(
-        denied.record.input_digest,
-        Some(accepted.permit.input_digest())
+        denied.record.task_grant_digest,
+        accepted.task_grant_digest()
     );
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
-    assert!(engine.close_operation(&accepted.operation, Outcome::NotSent, None));
+    assert!(engine.close_operation(accepted.operation(), Outcome::NotSent, None));
     assert_eq!(engine.budgets().total_used(&key()), 0);
 }

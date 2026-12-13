@@ -115,6 +115,7 @@ fn base_tree(sub: Subject, tree_txn: Txn, hop_budget: u8, session_secs: u64) -> 
 
 fn root_parent(sub: Subject, tree_txn: Txn, aud: &str, hops_left: u8) -> DelegationClaims {
     DelegationClaims {
+        operation: None,
         iss: uri(ISSUER),
         sub,
         client_id: BackendName::parse("edge-gateway").unwrap(),
@@ -197,6 +198,7 @@ fn exchange_erp(
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: child_jti,
             caller,
@@ -249,6 +251,7 @@ fn confused_deputy() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &deputy_caller,
@@ -283,6 +286,7 @@ fn confused_deputy() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -318,6 +322,7 @@ fn confused_deputy() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &vouched_caller,
@@ -376,6 +381,7 @@ fn audience_replay() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -418,6 +424,7 @@ fn audience_replay() {
             lifetime: Some(Duration::from_secs(20)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &jti("33333333-4444-4555-8666-777777777777"),
             caller: &payments_caller,
@@ -443,6 +450,7 @@ fn audience_replay() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -469,6 +477,7 @@ fn audience_replay() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &parent_claims.jti,
             caller: &coord_caller,
@@ -526,6 +535,7 @@ fn registration_spoofing() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &unregistered,
@@ -560,6 +570,7 @@ fn registration_spoofing() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &cross_ns_spoof,
@@ -669,6 +680,7 @@ fn idp_termination() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -698,6 +710,7 @@ fn idp_termination() {
             lifetime: Some(Duration::from_secs(60)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -722,6 +735,7 @@ fn idp_termination() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &jti("66666666-7777-4888-8999-aaaaaaaaaaaa"),
             caller: &coord_caller,
@@ -819,6 +833,7 @@ fn idp_termination() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -881,6 +896,7 @@ fn state_isolation() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -911,6 +927,7 @@ fn state_isolation() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &child_jti,
             caller: &coord_caller,
@@ -944,6 +961,7 @@ fn state_isolation() {
                 lifetime: Some(Duration::from_secs(30)),
             },
             &ExchangeContext {
+                operation: None,
                 issuer: &issuer,
                 jti: &child_jti,
                 caller: &coord_caller,
@@ -1069,6 +1087,7 @@ fn hop() {
             lifetime: Some(Duration::from_secs(30)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &jti("aaaaaaaa-1111-4222-8333-444444444444"),
             caller: &coord_caller,
@@ -1126,6 +1145,7 @@ fn hop() {
                 lifetime: Some(Duration::from_secs(20)),
             },
             &ExchangeContext {
+                operation: None,
                 issuer: &issuer,
                 jti: &jti("bbbbbbbb-2222-4333-8444-555555555555"),
                 caller: &reconciler_caller,
@@ -1154,6 +1174,7 @@ fn hop() {
             lifetime: Some(Duration::from_secs(20)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &jti("cccccccc-3333-4444-8555-666666666666"),
             caller: &reconciler_caller,
@@ -1185,6 +1206,7 @@ fn hop() {
             lifetime: Some(Duration::from_secs(20)),
         },
         &ExchangeContext {
+            operation: None,
             issuer: &issuer,
             jti: &jti("dddddddd-4444-4555-8666-777777777777"),
             caller: &reconciler_caller,

@@ -91,6 +91,9 @@ impl Ports<Vec<u8>> for ScriptedPorts {
                 payload,
                 ..
             } => EngineAnswer::Allow(Allowed {
+                request_digest: tatarus_crypto::sha256(&payload),
+                policy_version: tatarus_crypto::sha256(b"policy"),
+                registry_version: 7,
                 operation,
                 target,
                 payload,
@@ -230,7 +233,7 @@ fn run_envoy(
     binding: &ExchangeBinding,
     ports: &mut ScriptedPorts,
     exchange: &mut CountingExchange,
-) -> ExtProcRequestOutcome<Vec<u8>> {
+) -> ExtProcRequestOutcome {
     let mut intent = CountingIntent::answering(Ok(()));
     let exchanges_before = exchange.calls;
     let outcome = run_envoy_request_path(
@@ -271,6 +274,7 @@ fn sample_target(high_impact: bool) -> Target {
         ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]))
     };
     Target {
+        audience: Some(payments_audience()),
         kind: TargetKind::Tool,
         classes,
         effect: if high_impact {
@@ -335,12 +339,12 @@ const CLIENT_BODY: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"_m
 /// What stock Envoy sends upstream for a `BUFFERED` request body when
 /// `ext_proc` answers the body message with `reply`: the body mutation
 /// replaces the client's buffered body ([`CLIENT_BODY`]).
-fn stock_envoy_upstream_body(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Vec<u8> {
-    reply.body_replacement().clone()
+fn stock_envoy_upstream_body(reply: &EnvoyUpstreamRequest) -> Vec<u8> {
+    reply.body_replacement().to_vec()
 }
 
 /// The `content-length` the reply sets on the upstream request, if any.
-fn upstream_content_length(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Option<&str> {
+fn upstream_content_length(reply: &EnvoyUpstreamRequest) -> Option<&str> {
     reply
         .header_mutation()
         .set_headers()
@@ -372,7 +376,8 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
     let mut fork_ports = ports.clone();
     let (fork_summary, fork_has_debt) = match decide(call, &mut fork_ports) {
         Verdict::Forward(fwd) => {
-            let (payload, dispatched) = fwd.dispatch();
+            let (authorized, dispatched) = fwd.dispatch();
+            let payload = authorized.payload().to_vec();
             // Cleanly close so no orphan is counted.
             let mut r = dispatched.not_sent();
             let has_debt = r.take_debt().is_some();
@@ -418,26 +423,28 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
         &mut exchange,
     ) {
         ExtProcRequestOutcome::Forward(ef) => {
+            let (reply, dispatched) = ef.dispatch();
             assert_eq!(exchange.calls, 1);
             assert_eq!(
-                ef.header_mutation.authorization(),
+                reply.header_mutation().authorization(),
                 Some("Bearer short-lived-backend-jwt-001")
             );
             assert!(
-                !ef.header_mutation
+                !reply
+                    .header_mutation()
                     .remove_headers
                     .iter()
                     .any(|h| h.eq_ignore_ascii_case("authorization"))
             );
             assert!(
-                ef.header_mutation
+                reply
+                    .header_mutation()
                     .remove_headers
                     .iter()
                     .any(|h| h == "baggage")
             );
             // CC-SWARM-020: compare what Envoy would send upstream, i.e. the
             // body the ext_proc reply puts in place of the client's body.
-            let (reply, dispatched) = ef.dispatch();
             let payload = stock_envoy_upstream_body(&reply);
             let length = payload.len().to_string();
             if upstream_content_length(&reply) != Some(length.as_str()) {
@@ -1207,6 +1214,7 @@ fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
         panic!("expected Forward");
     };
 
+    let (reply, dispatched) = fwd.dispatch();
     for must_strip in [
         "x_tatarus_subject",
         "x-tatarus-spiffe-id",
@@ -1221,29 +1229,31 @@ fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
         "proxy_authorization",
     ] {
         assert!(
-            fwd.header_mutation
+            reply
+                .header_mutation()
                 .remove_headers
                 .contains(&must_strip.to_owned()),
             "missing `{must_strip}` in remove_headers: {:?}",
-            fwd.header_mutation.remove_headers
+            reply.header_mutation().remove_headers
         );
     }
     assert!(
-        !fwd.header_mutation
+        !reply
+            .header_mutation()
             .remove_headers
             .contains(&"content-type".to_owned())
     );
     assert!(
-        !fwd.header_mutation
+        !reply
+            .header_mutation()
             .remove_headers
             .contains(&"authorization".to_owned()),
         "freshly injected Gate 7 authorization must not remain in remove_headers"
     );
     assert_eq!(
-        fwd.header_mutation.authorization(),
+        reply.header_mutation().authorization(),
         Some("Bearer minted-gate7-jwt")
     );
-    let (_reply, dispatched) = fwd.dispatch();
     let mut closed = dispatched.not_sent();
     assert!(closed.take_debt().is_some());
 }
@@ -1297,21 +1307,23 @@ fn each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent()
         panic!("expected ext_proc to forward the call");
     };
     assert_eq!((intent.calls, exchange.calls), (1, 1));
+    let (reply, dispatched) = fwd.dispatch();
     for name in smuggled {
         assert!(
-            fwd.header_mutation
+            reply
+                .header_mutation()
                 .remove_headers
                 .contains(&name.to_owned()),
             "ext_proc kept `{name}`: {:?}",
-            fwd.header_mutation.remove_headers
+            reply.header_mutation().remove_headers
         );
     }
     assert!(
-        !fwd.header_mutation
+        !reply
+            .header_mutation()
             .remove_headers
             .contains(&"content-type".to_owned())
     );
-    let (_reply, dispatched) = fwd.dispatch();
     let mut closed = dispatched.not_sent();
     assert!(closed.take_debt().is_some());
 
@@ -1521,7 +1533,9 @@ fn a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange()
         // (Registry audience of the call's route, binding audience, refused)
         (Some(payments_audience()), ledger.clone(), true),
         (Some(payments_audience()), evil, true),
-        (Some(ledger), payments_audience(), true),
+        (Some(ledger.clone()), payments_audience(), true),
+        // Route configuration and exchange agree, but the Engine authorized payments.
+        (Some(ledger.clone()), ledger, true),
         (None, payments_audience(), true),
         (Some(payments_audience()), payments_audience(), false),
     ];
@@ -1591,12 +1605,12 @@ fn a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange()
                 }
                 (ExtProcRequestOutcome::Forward(fwd), false) => {
                     assert_eq!((intent.calls, exchange.calls), (1, 1), "{case}");
+                    let (reply, dispatched) = fwd.dispatch();
                     assert_eq!(
-                        fwd.header_mutation.authorization(),
+                        reply.header_mutation().authorization(),
                         Some("Bearer audience-jwt"),
                         "{case}"
                     );
-                    let (_reply, dispatched) = fwd.dispatch();
                     let mut closed = dispatched.not_sent();
                     assert!(closed.take_debt().is_some(), "{case}");
                 }
@@ -1694,12 +1708,12 @@ fn separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner() {
     ) else {
         panic!("expected ext_proc to forward the call");
     };
-    assert_spellings_stripped("ext_proc", &fwd.header_mutation.remove_headers);
+    let (reply, dispatched) = fwd.dispatch();
+    assert_spellings_stripped("ext_proc", &reply.header_mutation().remove_headers);
     assert_eq!(
-        fwd.header_mutation.authorization(),
+        reply.header_mutation().authorization(),
         Some("Bearer separator-jwt")
     );
-    let (_reply, dispatched) = fwd.dispatch();
     assert!(dispatched.not_sent().take_debt().is_some());
 
     // Both filters in one call.
@@ -1717,8 +1731,8 @@ fn separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner() {
     ) else {
         panic!("expected the request path to forward the call");
     };
-    assert_spellings_stripped("combined runner", &fwd.header_mutation.remove_headers);
-    let (_reply, dispatched) = fwd.dispatch();
+    let (reply, dispatched) = fwd.dispatch();
+    assert_spellings_stripped("combined runner", &reply.header_mutation().remove_headers);
     assert!(dispatched.not_sent().take_debt().is_some());
 }
 
@@ -1730,6 +1744,9 @@ struct RecordingIntent {
 
 impl DispatchIntentPort for RecordingIntent {
     fn record_intent(&mut self, request: &DispatchIntentRequest<'_>) -> Port<()> {
+        assert_eq!(request.policy_version, tatarus_crypto::sha256(b"policy"));
+        assert_eq!(request.registry_version, 7);
+        assert_eq!(request.audience, &payments_audience());
         self.digests.push(*request.request_digest);
         Ok(())
     }
@@ -1742,6 +1759,9 @@ struct RecordingExchange {
 
 impl TokenExchangePort for RecordingExchange {
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
+        assert_eq!(request.policy_version, tatarus_crypto::sha256(b"policy"));
+        assert_eq!(request.registry_version, 7);
+        assert_eq!(request.audience, &payments_audience());
         self.digests
             .push((request.operation.clone(), *request.request_digest));
         self.inner.exchange(request)
@@ -1780,7 +1800,29 @@ fn the_intent_and_the_exchange_name_the_bytes_that_are_sent() {
         panic!("the sample call is forwarded");
     };
     let operation = forward.operation().clone();
-    let (reply, dispatched) = forward.dispatch();
+    let (mut reply, dispatched) = forward.dispatch();
+    for key in [
+        "Host",
+        ":authority",
+        "x-forwarded-host",
+        "dpop",
+        "authorization",
+        "content-length",
+        "transfer-encoding",
+        "x-tatarus-operation-id",
+    ] {
+        assert!(!reply.set_mcp_header(key, "replacement"), "{key}");
+    }
+    assert!(reply.set_mcp_header("mcp-protocol-version", "2025-11-25"));
+    let dispatch = reply.authorized_dispatch();
+    assert_eq!(dispatch.operation(), &operation);
+    assert_eq!(dispatch.audience(), &binding.audience);
+    assert_eq!(dispatch.policy_version(), tatarus_crypto::sha256(b"policy"));
+    assert_eq!(dispatch.registry_version(), 7);
+    assert_eq!(
+        dispatch.payload_digest(),
+        tatarus_crypto::sha256(CANONICAL_BODY)
+    );
     let sent = stock_envoy_upstream_body(&reply);
     let mut refused = dispatched.not_sent();
     drop(refused.take_debt());

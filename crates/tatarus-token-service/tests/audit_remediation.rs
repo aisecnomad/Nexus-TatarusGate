@@ -280,6 +280,7 @@ fn a_large_catalog_does_not_stop_root_mints() {
             supported_scopes: scopes(&["bulk:read"]),
             cumulative_limits: BTreeMap::new(),
             high_impact_tools: BTreeSet::new(),
+            read_only_tools: BTreeMap::new(),
             destructive_scopes: std::collections::BTreeSet::new(),
             external_sink: false,
         });
@@ -563,6 +564,7 @@ fn an_entry_agent_reaching_too_many_targets_is_refused_by_name() {
             supported_scopes: scopes(&["bulk:read"]),
             cumulative_limits: BTreeMap::new(),
             high_impact_tools: BTreeSet::new(),
+            read_only_tools: BTreeMap::new(),
             destructive_scopes: std::collections::BTreeSet::new(),
             external_sink: false,
         });

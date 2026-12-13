@@ -1362,9 +1362,17 @@ async fn a_header_value_that_is_not_utf_8_crosses_as_bytes_and_errors_no_stream(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_outcome_append_marks_both_release_and_withhold_replies() {
-    for withhold_response in [false, true] {
+    for (withhold_response, missing_commit_evidence, fail_notification) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
         let harness = Harness::start(Script {
             withhold_response,
+            missing_commit_evidence,
+            fail_notification,
             ..Script::default()
         })
         .await;
@@ -1408,7 +1416,9 @@ async fn a_failed_outcome_append_marks_both_release_and_withhold_replies() {
         stream.send(&response_body(BACKEND_BODY)).await;
         let reply = stream.next().await.unwrap();
         let mutation = match reply.response {
-            Some(EnvoyResponse::ResponseBody(body)) if !withhold_response => {
+            Some(EnvoyResponse::ResponseBody(body))
+                if !withhold_response && !missing_commit_evidence && !fail_notification =>
+            {
                 let common = body.response.unwrap();
                 assert_eq!(
                     common.body_mutation.unwrap().mutation.unwrap(),
@@ -1416,7 +1426,9 @@ async fn a_failed_outcome_append_marks_both_release_and_withhold_replies() {
                 );
                 common.header_mutation.unwrap()
             }
-            Some(EnvoyResponse::ImmediateResponse(r)) if withhold_response => {
+            Some(EnvoyResponse::ImmediateResponse(r))
+                if withhold_response || missing_commit_evidence || fail_notification =>
+            {
                 assert_ne!(r.status.unwrap().code, 200);
                 r.headers.unwrap()
             }

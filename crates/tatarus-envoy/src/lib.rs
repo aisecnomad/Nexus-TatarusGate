@@ -39,21 +39,20 @@
 //!    WAL intent is always recorded before the token exchange (`INV-03`) and
 //!    the inbound prefixes and separator or CGI spellings are always
 //!    stripped. The
-//!    `Ports` object must also be a [`RouteAudiencePort`], and a binding
-//!    whose audience is not the Registry's for the call's route, or a hop
-//!    budget the Engine-resolved target cannot spend, is refused before
-//!    either. The exchanged credential is not `Clone` and is wiped from
+//!    `Ports` object must also be a [`RouteAudiencePort`]. Both the
+//!    registered route and the exchange binding must match the audience
+//!    that the Engine resolved. An invalid hop budget also stops the call
+//!    before the intent or exchange. The exchanged credential is not `Clone` and is wiped from
 //!    memory when dropped.
 //! 5. **The intent and the credential name the bytes that are sent.** The
 //!    [`DispatchIntentRequest`] and the [`TokenExchangeRequest`] carry the
 //!    digest of the Engine-authorised payload, taken from the `Forward`
 //!    itself (`Forward::payload_digest`), and it is the digest of the body
-//!    replacement [`EnvoyForward::dispatch`] releases. What a port does with
-//!    it is the port's: an implementation that writes it to the Receipt WAL
-//!    record and passes it as the Token Service's operation binding ties both
-//!    to the bytes that are sent. In this repository `tatarus-extproc`
-//!    implements the intent port over the Receipt WAL, and only test doubles
-//!    implement the token-exchange port.
+//!    replacement [`EnvoyForward::dispatch`] releases. They also carry
+//!    the operation, Registry version and policy version digest of the
+//!    same [`tatarus_pep::AuthorizedDispatch`]. The `tatarus-extproc`
+//!    adapters check those facts before recording the intent and
+//!    exchanging the credential.
 //!
 //! # Where the specification leaves a choice
 //!

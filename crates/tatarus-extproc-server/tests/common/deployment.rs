@@ -282,6 +282,7 @@ fn entry(
     .with_output_zone(DataZone::Zone2)
     .with_idempotent(true);
     if effect.is_write() {
+        entry.record_argument = Some("id".to_owned());
         entry.preview_supported = Some(true);
         entry.backend_enforces_preview_digest = true;
     }
@@ -326,6 +327,10 @@ fn signed_catalog(roots: &TrustRoots, reviewers: [&SigningKey; 2]) -> SignedEntr
             agentic: Some(false),
             supported_scopes: scopes,
             cumulative_limits: std::collections::BTreeMap::new(),
+            read_only_tools: BTreeMap::from([(
+                tatarus_core::ToolName::parse(READ_TOOL).unwrap(),
+                scope("records:read"),
+            )]),
             high_impact_tools: BTreeSet::new(),
             destructive_scopes: BTreeSet::new(),
             external_sink: false,
@@ -606,6 +611,7 @@ impl World {
                     Effect::Additive,
                     ActionClass::InternalRecord,
                 );
+                annotation.record_argument = Some("record_id".to_owned());
                 annotation.idempotency_key_argument = Some("idempotency_key".to_owned());
                 annotation
             } else {

@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use tatarus_core::{OperationId, Refusal, Subject, TicketId, Txn};
+use tatarus_core::{OperationId, Refusal, Sha256Digest, Subject, TicketId, Txn};
 
 use crate::call::{Call, EchoedTag, Target};
 use crate::pipeline::Admitted;
@@ -183,11 +183,16 @@ pub struct Pending {
 
 /// A call the Engine allowed.
 ///
-/// `P` is whatever the adapter needs in order to send the call: the stored
-/// canonical request and the credential for the next hop. This crate never
-/// looks inside it and never prints it.
+/// `P` supplies the canonical wire bytes. Gate 7 freezes them and checks
+/// their digest against the Engine's decision before creating a forward.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Allowed<P> {
+    /// SHA-256 of the exact request bytes evaluated by the Engine.
+    pub request_digest: Sha256Digest,
+    /// SHA-256 of the canonical map of the permit's policy bundle versions.
+    pub policy_version: Sha256Digest,
+    /// The signed Registry snapshot that resolved the target.
+    pub registry_version: u64,
     /// Names the call in the dispatch intent, the mint log and the receipt.
     pub operation: OperationId,
     /// What the call is addressed to, as the Engine resolved it from the

@@ -92,6 +92,7 @@ pub const BASE_SCHEMA: &str = r#"namespace Tatarus {
   entity Tool = {
     namespace: String,
     backend: String,
+    audience: String,
     name: String,
     classes: Set<String>,
     effect: String,
@@ -114,6 +115,9 @@ pub const BASE_SCHEMA: &str = r#"namespace Tatarus {
     input: {},
     arg_zones: {},
     record_in_task_scope: Bool,
+    task_grant_digest: String,
+    task_grant_clauses: Set<String>,
+    task_grant_covered: Bool,
     mode: String,
     boundary: Bool,
     high_assurance: Bool,
@@ -151,6 +155,7 @@ when {
   principal.autonomy_level == 0 &&
   resource.namespace == "" &&
   resource.backend == "" &&
+  resource.audience == "" &&
   resource.name == "" &&
   resource.classes.contains("") &&
   resource.effect == "" &&
@@ -164,6 +169,9 @@ when {
   context.tree.sensitive_data &&
   context.tree.assumed &&
   context.record_in_task_scope &&
+  context.task_grant_digest == "" &&
+  context.task_grant_clauses.contains("") &&
+  context.task_grant_covered &&
   context.mode == "" &&
   context.boundary &&
   context.high_assurance &&
@@ -907,9 +915,9 @@ mod tests {
         // attribute is removed and relaxed on its own, so that a term deleted
         // from the probe fails here.
         let lines = attribute_lines();
-        // Two entities, the tree type and the context type declare 8 + 5 + 3 +
-        // 13 attributes.
-        assert_eq!(lines.len(), 29, "{lines:?}");
+        // Two entities, the tree type and the context type declare 9 + 5 + 3 +
+        // 16 attributes.
+        assert_eq!(lines.len(), 33, "{lines:?}");
         for line in lines {
             let dropped = BASE_SCHEMA.replacen(&format!("{line}\n"), "", 1);
             assert_ne!(dropped, BASE_SCHEMA, "{line:?}");

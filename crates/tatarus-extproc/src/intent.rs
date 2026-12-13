@@ -61,6 +61,12 @@ pub(crate) struct ExchangeFacts {
     pub(crate) subject: Subject,
     pub(crate) resolved: Target,
     pub(crate) digest: Sha256Digest,
+    pub(crate) registry_version: u64,
+    pub(crate) policy_version: Option<Sha256Digest>,
+    pub(crate) intent_digest: Option<Sha256Digest>,
+    pub(crate) approval_h: Option<Sha256Digest>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) proof: Option<String>,
 }
 
 impl fmt::Debug for FactsSlot {
@@ -106,7 +112,42 @@ impl FactsSlot {
         resolved: &Target,
         body: &[u8],
     ) -> Result<(), SlotOccupied> {
+        self.bind(operation, facts, resolved, body, None)
+    }
+
+    /// Like the read binding, with the actor's compact signed proof for
+    /// the exact approved write. Only the Token Service accepts that proof.
+    ///
+    /// # Errors
+    /// Returns an error for a reused slot.
+    pub fn put_approved(
+        &self,
+        operation: OperationId,
+        facts: IntentFacts,
+        resolved: &Target,
+        body: &[u8],
+        proof: String,
+    ) -> Result<(), SlotOccupied> {
+        self.bind(operation, facts, resolved, body, Some(proof))
+    }
+
+    fn bind(
+        &self,
+        operation: OperationId,
+        facts: IntentFacts,
+        resolved: &Target,
+        body: &[u8],
+        proof: Option<String>,
+    ) -> Result<(), SlotOccupied> {
         let exchange = ExchangeFacts {
+            // A read needs only its digest. An approved call also needs the
+            // exact request for H and the actor's request-bound proof.
+            body: if proof.is_some() {
+                body.to_vec()
+            } else {
+                Vec::new()
+            },
+            proof,
             backend: facts.backend.clone(),
             tool: facts.tool.clone(),
             target: facts.target.clone(),
@@ -115,6 +156,10 @@ impl FactsSlot {
             subject: facts.sub.clone(),
             resolved: resolved.clone(),
             digest: tatarus_crypto::sha256(body),
+            registry_version: facts.registry_version,
+            policy_version: facts.policy_bundle_versions.digest(),
+            intent_digest: None,
+            approval_h: facts.approval_h,
         };
         self.install(operation, facts, Some(exchange))
     }
@@ -418,6 +463,9 @@ impl DispatchIntentPort for WalIntentPort {
         if facts.txn != token.txn
             || facts.sub != token.subject
             || !actor_matches
+            || facts.policy_bundle_versions.digest() != Some(request.policy_version)
+            || facts.registry_version != request.registry_version
+            || request.target.audience.as_ref() != Some(request.audience)
             || !destination_matches
         {
             return Err(self.refuse(IntentFailure::FactsMismatch));
@@ -432,12 +480,18 @@ impl DispatchIntentPort for WalIntentPort {
             // nothing written. Accepting that would forward a call with no
             // record while every replica may be down, so only a quorum
             // acknowledgement counts.
-            Ok(open) if open.intent().is_some() => {
+            Ok(open) => {
+                let Some(durable) = open.intent() else {
+                    return Err(self.refuse(IntentFailure::NotRecorded));
+                };
+                let mut exchange = exchange;
+                if let Some(binding) = &mut exchange {
+                    binding.intent_digest = Some(durable.digest());
+                }
                 self.open = Some(open);
                 self.facts.acknowledged(operation, exchange);
                 Ok(())
             }
-            Ok(_unwritten) => Err(self.refuse(IntentFailure::NotRecorded)),
             Err(failure) => Err(self.refuse(failure)),
         }
     }

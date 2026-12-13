@@ -393,7 +393,7 @@ impl<'c> Admitted<'c> {
     /// is a [`PortFailure`]: the call is refused as an outage, and the
     /// caller's retry is a new call with a new tag.
     ///
-    /// `TG-AUD B2-002`: `Forward<P>` deliberately has no `Clone` or `Copy`,
+    /// `TG-AUD B2-002`: `Forward` deliberately has no `Clone` or `Copy`,
     /// so the type system prevents replaying a completed forward.  The
     /// once-only constraint here covers the *Engine request* path before a
     /// `Forward` is produced, where duplication is a convention-level
@@ -499,6 +499,15 @@ impl<'c> Admitted<'c> {
         }
         match reply.answer {
             EngineAnswer::Allow(allowed) => {
+                // A known route must agree with the Engine even for adapters
+                // that do not exchange a credential. An unresolved route at
+                // admission may be resolved only by the Engine.
+                if call.target.audience.is_some() && call.target.audience != allowed.target.audience
+                {
+                    return Ruling::Refuse(
+                        not_sent(Reason::PolicyError, watch).for_operation(allowed.operation),
+                    );
+                }
                 let obligation = Duty::resumed(watch).allowed_as(&allowed.operation);
                 Ruling::Allow(Cleared {
                     trace_id,
@@ -640,7 +649,12 @@ impl<P> Cleared<'_, P> {
     /// - A current kill is `revoked`.
     /// - A lookup that failed in any way, or a target the ladder refuses,
     ///   is `stale_freshness`, an outage.
-    pub fn revocation(self, now: Port<RevocationView>) -> Result<Forward<P>, Refused> {
+    /// - An Engine reply with no destination or whose request digest
+    ///   differs from the frozen payload is a `policy_error`.
+    pub fn revocation(self, now: Port<RevocationView>) -> Result<Forward, Refused>
+    where
+        P: AsRef<[u8]>,
+    {
         let Self {
             trace_id,
             allowed,
@@ -660,7 +674,7 @@ impl<P> Cleared<'_, P> {
                     tree_live && view.tree_predates_heartbeat,
                 ) =>
             {
-                return Ok(Forward::new(allowed, tag, reservation, trace_id, watch));
+                return Forward::new(allowed, tag, reservation, trace_id, watch);
             }
             Ok(_) | Err(_) => Reason::StaleFreshness,
         };
@@ -816,7 +830,7 @@ fn engine_pause(given: &Refusal, trace_id: &TraceId) -> Option<Refusal> {
 /// Production adapters that hold returned verdicts across async waits or
 /// cancellation boundaries should use [`decide_watched`] so dropped Gate 3
 /// reservations and Gate 5c operations are reported to an [`OrphanSink`].
-pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
+pub fn decide<P: AsRef<[u8]>>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict {
     decide_inner(call, ports, None)
 }
 
@@ -826,19 +840,19 @@ pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
 /// Any returned [`Forward`], [`Paused`], or [`Refused`] carries `orphans` so
 /// dropping it without settling/releasing the reservation or closing an open
 /// Engine operation reports an [`Orphan`] instead of silently leaking budget.
-pub fn decide_watched<P>(
+pub fn decide_watched<P: AsRef<[u8]>>(
     call: &Call<'_>,
     ports: &mut impl Ports<P>,
     orphans: OrphanSink,
-) -> Verdict<P> {
+) -> Verdict {
     decide_inner(call, ports, Some(orphans))
 }
 
-fn decide_inner<P>(
+fn decide_inner<P: AsRef<[u8]>>(
     call: &Call<'_>,
     ports: &mut impl Ports<P>,
     orphans: Option<OrphanSink>,
-) -> Verdict<P> {
+) -> Verdict {
     let step = match authenticate(call) {
         Ok(step) => step,
         Err(refused) => return Verdict::Refuse(refused),

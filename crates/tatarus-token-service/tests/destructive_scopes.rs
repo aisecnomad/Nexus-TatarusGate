@@ -1,8 +1,6 @@
 //! Rule 11 at the Token Service (`DEL-069`, `THR-125`): a scope the entry file marks destructive
-//! at a backend is held only by a token that carries an approval. No token minted through the
-//! service carries one yet, so an exchange or a root mint that asks for such a scope is refused,
-//! and the tree is not charged for it. Before this, the service gave the exchange an empty set,
-//! and a destructive scope was minted with no approval.
+//! at a backend is held only by a token that carries an approval. These requests present no
+//! approved operation. Refusal must leave the tree's budget untouched.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -643,7 +643,7 @@ impl TaskGrantTracker {
         self.grants.get(txn).map(|entry| entry.verified.as_ref())
     }
 
-    // Keep the evaluated grant alive until the adapter supplies its final route.
+    // Preserve the evaluated grant for the audience and expiry checks at sealing.
     pub(crate) fn for_dispatch(&self, txn: &Txn) -> Option<Arc<VerifiedTaskGrant>> {
         let entry = self.grants.get(txn)?;
         Some(Arc::clone(&entry.verified))

@@ -119,16 +119,21 @@ jobs:
             grep -Fx "test $prefix::$name ... ok" "$RUNNER_TEMP/envoy-live.log"
           done
           grep -E '^test result: ok\. 15 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-live.log"
-      - name: Require a read and two outage refusals through stock Envoy
+      - name: Require a read, an approved write and outage refusals through stock Envoy
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
         run: |
           set -euo pipefail
-          name=live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
-          cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored --color never "$name" \
-            | tee "$RUNNER_TEMP/envoy-read.log"
-          grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-read.log"
-          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-read.log"
+          cases=(
+            live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
+            approved::an_approved_write_through_stock_envoy_commits_once
+          )
+          cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored --color never "${cases[@]}" \
+            | tee "$RUNNER_TEMP/envoy-pilot.log"
+          for name in "${cases[@]}"; do
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-pilot.log"
+          done
+          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-pilot.log"
       - name: Require a devcontainer relay read, scope denial and mint outage through stock Envoy
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
@@ -165,7 +170,7 @@ jobs:
           name: envoy-wire-server
           path: |
             ${{ runner.temp }}/envoy-live.log
-            ${{ runner.temp }}/envoy-read.log
+            ${{ runner.temp }}/envoy-pilot.log
             ${{ runner.temp }}/envoy-relay.log
             ${{ runner.temp }}/devproxy.log
             ${{ runner.temp }}/grpc-go-interop.log

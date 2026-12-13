@@ -176,6 +176,7 @@ pub(super) async fn exchange_again(
     let mut body = common::exchange_body(root.access_token.clone(), actor);
     body.tool = Some(session.tool.clone());
     body.operation = Some(OperationBody {
+        intent_digest: None,
         operation_id: wal::op(n),
         request_digest: digest,
     });

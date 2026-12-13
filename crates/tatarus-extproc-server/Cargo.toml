@@ -19,6 +19,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 tatarus-core.workspace = true
+tatarus-approval = { path = "../tatarus-approval", version = "0.1.0" }
 tatarus-crypto.workspace = true
 tatarus-net.workspace = true
 tatarus-pep.workspace = true
@@ -58,6 +59,8 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tatarus-exchange-proof.workspace = true
+rustls-pki-types.workspace = true
 tatarus-connector = { path = "../tatarus-connector", version = "0.1.0" }
 tatarus-devpki.workspace = true
 tatarus-tokend = { path = "../tatarus-tokend", version = "0.1.0" }

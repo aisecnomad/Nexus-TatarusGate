@@ -5,6 +5,7 @@
 //! refusal from `tatarus-mcp`, so a caller learns a reason code and nothing
 //! about the connector's state.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,9 +15,9 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Body;
 use tatarus_canon::{Object, Value};
-use tatarus_core::{Clock, Reason, Refusal, Sha256Digest, Stage};
+use tatarus_core::{Clock, Namespace, OperationId, Reason, Refusal, Sha256Digest, Stage};
 use tatarus_crypto::dsse::Envelope;
-use tatarus_crypto::{PublicKey, b64url_decode_strict, sha256};
+use tatarus_crypto::{PublicKey, b64url_decode_strict};
 use tatarus_engine::{OperationEnvelopeReplayCache, VerifiedOperationEnvelope};
 use tatarus_mcp::{
     HeaderBindings, HttpReply, Implementation, ImplementationError, Request as McpRequest,
@@ -25,8 +26,8 @@ use tatarus_mcp::{
 };
 use tatarus_net::{PeerIdentity, read_limited_within, strip_untrusted_headers};
 
-use crate::auth::Authorizer;
-use crate::backend::{BackendError, BackendPort};
+use crate::auth::{AuthFailure, Authorized, Authorizer};
+use crate::backend::{BackendError, BackendPort, WriteContext};
 use crate::record::{IdempotencyKey, NoteText, Record, RecordId};
 use crate::tools::{Tool, tools_list_result};
 
@@ -47,9 +48,7 @@ const MAX_ENVELOPE_HEADER_BYTES: usize = 16 * 1024;
 /// Returns `None` if canonical JSON encoding fails.
 #[must_use]
 pub fn record_preview_digest(record: &Record) -> Option<Sha256Digest> {
-    let json = serde_json::to_value(record).ok()?;
-    let canon = tatarus_canon::from_serde_json(&json).ok()?;
-    Some(sha256(&tatarus_canon::to_canonical_bytes(&canon)))
+    record.preview_digest().ok()
 }
 
 /// Commit-time verification guard enforcing cryptographically signed
@@ -58,7 +57,6 @@ pub fn record_preview_digest(record: &Record) -> Option<Sha256Digest> {
 /// preconditions on writes (`#244`, `#245`).
 pub struct CommitGuard {
     signers: Vec<PublicKey>,
-    require_approval_evidence: bool,
     replay: Mutex<OperationEnvelopeReplayCache>,
 }
 
@@ -66,7 +64,6 @@ impl std::fmt::Debug for CommitGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommitGuard")
             .field("signers", &self.signers.len())
-            .field("require_approval_evidence", &self.require_approval_evidence)
             .finish_non_exhaustive()
     }
 }
@@ -75,14 +72,13 @@ impl CommitGuard {
     /// Builds a commit guard verifying DSSE-signed operation envelopes signed
     /// by any key in `signers`.
     ///
-    /// When `require_approval_evidence` is `true`, every write MUST carry a
-    /// verified `approval` digest in both the Token Service delegation token
-    /// and the signed operation envelope, and they must match (`#245`).
+    /// The second argument remains for compatibility. Every annotation now
+    /// requires matching approval and preview digests in both signatures,
+    /// even if a legacy caller passes `false`.
     #[must_use]
-    pub fn new(signers: Vec<PublicKey>, require_approval_evidence: bool) -> Self {
+    pub fn new(signers: Vec<PublicKey>, _require_approval_evidence: bool) -> Self {
         Self {
             signers,
-            require_approval_evidence,
             replay: Mutex::new(OperationEnvelopeReplayCache::new()),
         }
     }
@@ -129,14 +125,15 @@ impl std::fmt::Debug for Connector {
 }
 
 enum WritePolicy {
-    // The original embedding API delegates record authorization to the backend.
+    // Embedded use still requires a signed operation, approval and preview.
     Backend,
     ReadOnly,
     Exact(Arc<tatarus_token_service::annotation::AnnotationGrant>),
 }
 
 impl Connector {
-    /// Restrict this connector to the first-party pilot. No task means no writes.
+    /// In the deployed pilot, require a current task in addition to the signed
+    /// operation and approval. Supplying no task disables writes entirely.
     #[must_use]
     pub fn with_annotation_task(
         mut self,
@@ -157,7 +154,8 @@ impl Connector {
     }
 
     /// A connector that authorises with `authorizer`, acts through `backend`
-    /// and reads time from `clock`.
+    /// and reads time from `clock`. Embedded writes require a verified operation,
+    /// approval and preview. The binary also calls [`Self::with_annotation_task`].
     ///
     /// # Errors
     /// [`ImplementationError`] if this crate's own name and version do not
@@ -207,7 +205,7 @@ impl Connector {
         } else {
             strip_untrusted_headers(&mut headers, &[]);
         }
-        if parts.uri.path() != MCP_PATH {
+        if parts.uri.path() != MCP_PATH || parts.uri.query().is_some() {
             return plain(StatusCode::NOT_FOUND);
         }
         if parts.method != Method::POST {
@@ -230,11 +228,12 @@ impl Connector {
                 ));
             }
         };
-        self.dispatch(&headers, &body, peer).await
+        self.dispatch(&parts.uri, &headers, &body, peer).await
     }
 
     async fn dispatch(
         &self,
+        uri: &http::Uri,
         headers: &HeaderMap,
         body: &[u8],
         peer: &PeerIdentity,
@@ -261,6 +260,14 @@ impl Connector {
                 Err(_) => reply(internal_fault(Some(request.id()))),
             },
             McpRequest::ToolsCall(call) => {
+                // Discovery can use the listener's network address. An absolute
+                // tool target must be this resource. Origin-form requests reach
+                // only the fixed resource on this listener.
+                if uri.authority().is_some()
+                    && uri != self.authorizer.resource().resource_uri().as_str()
+                {
+                    return plain(StatusCode::NOT_FOUND);
+                }
                 reply(self.tools_call(headers, body, peer, call, revision).await)
             }
         }
@@ -284,6 +291,51 @@ impl Connector {
         tatarus_canon::from_serde_json(&result)
     }
 
+    // Both first use and journal lookup require the same exact task. The
+    // resource enforces the earliest signed deadline at commit.
+    fn write_context(
+        &self,
+        authorized: &mut Authorized,
+        peer: &PeerIdentity,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(WriteContext, Option<VerifiedOperationEnvelope>), Refusal> {
+        let mut context = authorized
+            .write
+            .take()
+            .ok_or_else(|| AuthFailure::InvalidToken.refusal())?;
+        let denied = || Refusal::new(Reason::PolicyDenied, Stage::Authorize);
+        match &self.writes {
+            WritePolicy::Backend => {}
+            WritePolicy::ReadOnly => return Err(denied()),
+            WritePolicy::Exact(grant) => {
+                let task = grant.task();
+                let usage = tatarus_token_service::annotation::AnnotationUse {
+                    subject: &authorized.sub,
+                    txn: &authorized.txn,
+                    actor: authorized.actor.as_ref().ok_or_else(denied)?,
+                    audience: self.authorizer.resource().resource_uri(),
+                    gateway: peer.certificate_thumbprint(),
+                    request: &context.evidence().request_digest,
+                };
+                if task.tenant != authorized.tenant
+                    || task.pin != authorized.binding.tool_pin
+                    || task.pod != authorized.pod
+                    || !grant.covers(&usage, self.clock.now())
+                {
+                    return Err(denied());
+                }
+                context.0.expires_at = context.0.expires_at.min(task.expires);
+            }
+        }
+        let verified_envelope = if let Some(guard) = &self.commit_guard {
+            Some(self.verify_commit_guard(guard, headers, body, authorized, &mut context)?)
+        } else {
+            None
+        };
+        Ok((context, verified_envelope))
+    }
+
     async fn tools_call(
         &self,
         headers: &HeaderMap,
@@ -301,20 +353,15 @@ impl Connector {
         };
         // The credential is checked before the arguments are read: an
         // unauthenticated caller learns nothing about what the tool accepts.
-        let Ok(scope) = tool.scope() else {
-            return refusal_reply(
-                Some(&id),
-                &Refusal::new(Reason::ToolUnavailable, Stage::Validate),
-            );
+        // Single-use jti replay spend happens only after pre-commit checks pass
+        // so a pre-commit refusal cannot poison jti into resolve-only mode.
+        let mut pending = match self
+            .authorizer
+            .verify(headers, peer, tool, body, self.clock.now())
+        {
+            Ok(pending) => pending,
+            Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
         };
-        let authorized =
-            match self
-                .authorizer
-                .authorize(headers, peer, &scope, sha256(body), self.clock.now())
-            {
-                Ok(authorized) => authorized,
-                Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
-            };
         let bindings = match HeaderBindings::from_input_schema(
             &tatarus_canon::from_serde_json(&tool.definition())
                 .ok()
@@ -336,7 +383,7 @@ impl Connector {
         let arguments = verified.call().arguments();
         tracing::debug!(
             tool = tool.name(),
-            txn = %authorized.txn,
+            txn = %pending.authorized.txn,
             peer = %peer.spiffe_id(),
             "tool call authorised"
         );
@@ -348,9 +395,13 @@ impl Connector {
                 if arguments.len() != 1 {
                     return invalid_arguments(&id);
                 }
+                let authorized = match self.authorizer.spend(pending, self.clock.now()) {
+                    Ok(authorized) => authorized,
+                    Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
+                };
                 match self.backend.read(&record_id).await {
                     Ok(record) => tool_result(&id, &record, false),
-                    Err(error) => backend_failure(&id, error),
+                    Err(error) => backend_failure(&id, error, authorized.operation),
                 }
             }
             Tool::AnnotateRecord => {
@@ -363,117 +414,106 @@ impl Connector {
                 if arguments.len() != 3 {
                     return invalid_arguments(&id);
                 }
-                let permitted = match &self.writes {
-                    WritePolicy::Backend => true,
-                    WritePolicy::ReadOnly => false,
-                    WritePolicy::Exact(grant) => authorized.actor.as_ref().is_some_and(|actor| {
-                        grant.covers(
-                            &tatarus_token_service::annotation::AnnotationUse {
-                                subject: &authorized.sub,
-                                txn: &authorized.txn,
-                                actor,
-                                audience: self.authorizer.resource().resource_uri(),
-                                gateway: peer.certificate_thumbprint(),
-                                request: &sha256(body),
-                            },
-                            self.clock.now(),
-                        )
-                    }),
+                let (context, verified_envelope) =
+                    match self.write_context(&mut pending.authorized, peer, headers, body) {
+                        Ok(parts) => parts,
+                        Err(refusal) => return refusal_reply(Some(&id), &refusal),
+                    };
+                // Always lock the credential cache before the envelope cache.
+                // No lock is held while contacting the backend.
+                let consume = || -> Result<(), Refusal> {
+                    if let (Some(guard), Some(envelope)) = (&self.commit_guard, &verified_envelope)
+                    {
+                        let mut cache = guard.replay.lock().map_err(|_| {
+                            Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                                .with_retry_after_secs(1)
+                        })?;
+                        cache.consume(envelope, self.clock.now()).map_err(|error| {
+                            if matches!(error, tatarus_engine::EnvelopeError::ReplayCacheFull) {
+                                AuthFailure::Overloaded.refusal()
+                            } else {
+                                Refusal::new(Reason::PolicyDenied, Stage::Authorize)
+                            }
+                        })?;
+                    }
+                    Ok(())
                 };
-                if !permitted {
-                    return refusal_reply(
-                        Some(&id),
-                        &Refusal::new(Reason::PolicyDenied, Stage::Authorize),
-                    );
-                }
-                if let Some(guard) = &self.commit_guard
-                    && let Err(refusal) = self
-                        .verify_commit_guard(guard, headers, body, &authorized, &record_id)
-                        .await
+                let authorized = match self.authorizer.spend_if(pending, self.clock.now(), consume)
                 {
-                    return refusal_reply(Some(&id), &refusal);
-                }
-                match self.backend.annotate(&record_id, note, key).await {
+                    Ok(authorized) => authorized,
+                    Err(refusal) => return refusal_reply(Some(&id), &refusal),
+                };
+                // A retry cannot dispatch again, including after a lost reply.
+                // No matching commit may still mean that the first call is in flight.
+                let result = if authorized.resolve_only {
+                    self.backend
+                        .resolve(&authorized.operation)
+                        .await
+                        .and_then(|entry| entry.replay(&record_id, &note, &key, context.evidence()))
+                        .map_err(|_| BackendError::OutcomeUnknown)
+                } else {
+                    self.backend.annotate(&record_id, note, key, &context).await
+                };
+                match result {
                     Ok(annotation) => tool_result(&id, &annotation, false),
-                    Err(error) => backend_failure(&id, error),
+                    Err(error) => backend_failure(&id, error, authorized.operation),
                 }
             }
         }
     }
 
-    async fn verify_commit_guard(
+    fn verify_commit_guard(
         &self,
         guard: &CommitGuard,
         headers: &HeaderMap,
         body: &[u8],
-        authorized: &crate::auth::Authorized,
-        record_id: &RecordId,
-    ) -> Result<(), Refusal> {
+        authorized: &Authorized,
+        context: &mut WriteContext,
+    ) -> Result<VerifiedOperationEnvelope, Refusal> {
+        let denied = || Refusal::new(Reason::PolicyDenied, Stage::Authorize);
         let mut values = headers.get_all(OPERATION_ENVELOPE_HEADER).iter();
-        let raw_header = values
+        let encoded = values
             .next()
             .filter(|_| values.next().is_none())
-            .ok_or_else(|| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-        let encoded = raw_header
-            .to_str()
-            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-        if encoded.is_empty() || encoded.len() > MAX_ENVELOPE_HEADER_BYTES {
-            return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
-        }
-        let decoded = b64url_decode_strict(encoded)
-            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-        let dsse_env: Envelope = serde_json::from_slice(&decoded)
-            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-        let now = self.clock.now();
+            .and_then(|value| value.to_str().ok())
+            .filter(|text| !text.is_empty() && text.len() <= MAX_ENVELOPE_HEADER_BYTES)
+            .ok_or_else(denied)?;
+        let decoded = b64url_decode_strict(encoded).map_err(|_| denied())?;
+        let dsse_env: Envelope = serde_json::from_slice(&decoded).map_err(|_| denied())?;
         let verified = VerifiedOperationEnvelope::verify(
             &dsse_env,
             &guard.signers,
             self.authorizer.resource().resource_uri(),
             body,
-            now,
+            self.clock.now(),
         )
-        .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-        // Check commit-time approval evidence BEFORE consuming the replay slot
-        // and refuse (never warn) if missing when required or mismatched (#245).
-        match (
-            guard.require_approval_evidence,
-            verified.envelope().approval_digest(),
-        ) {
-            (true, None) => {
-                return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
-            }
-            (_, Some(env_approval)) => {
-                let token_approval = authorized
-                    .approval
-                    .ok_or_else(|| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-                if token_approval != env_approval {
-                    return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
-                }
-            }
-            (false, None) => {}
-        }
-        // Check optimistic-concurrency preview precondition BEFORE committing (#245).
-        if let Some(expected_preview) = verified.envelope().expected_preview_digest() {
-            let current = self
-                .backend
-                .read(record_id)
-                .await
-                .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-            let actual_preview = record_preview_digest(&current)
-                .ok_or_else(|| Refusal::new(Reason::PolicyError, Stage::Authorize))?;
-            if actual_preview != expected_preview {
-                return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
+        .map_err(|_| denied())?;
+        // The second signature can only narrow the signed delegation. Check
+        // the complete policy set against the same generation used for OAuth.
+        let envelope = verified.envelope();
+        let platform = Namespace::parse("platform").map_err(|_| denied())?;
+        let mut versions = BTreeMap::from([(platform, envelope.floor_version().0)]);
+        for (team, version) in envelope.team_versions() {
+            if versions.insert(team.clone(), version.0).is_some() {
+                return Err(denied());
             }
         }
-        // Single-use consumption: fail closed on poisoned mutex or replay (#244).
-        let mut cache = guard.replay.lock().map_err(|_| {
-            Refusal::new(Reason::DependencyUnavailable, Stage::Authorize).with_retry_after_secs(1)
-        })?;
-        // The preview read may have reached the signed deadline.
-        cache
-            .consume(&verified, self.clock.now())
-            .map_err(|_| Refusal::new(Reason::PolicyDenied, Stage::Authorize))?;
-        Ok(())
+        let op = &authorized.binding;
+        if envelope.operation_id() != &op.operation_id
+            || Some(envelope.principal()) != authorized.actor.as_ref()
+            || envelope.backend() != &op.backend
+            || envelope.tool() != &op.tool
+            || envelope.registry_version() != op.registry_version
+            || versions != op.policy_bundle_versions
+            || envelope.approval_digest() != Some(context.evidence().approval_h)
+            || envelope.expected_preview_digest() != Some(context.evidence().expected_preview)
+        {
+            return Err(denied());
+        }
+        // A committed note already changed the preview. Only the resource
+        // can compare it atomically with a write or resolve a journal entry.
+        context.0.expires_at = context.0.expires_at.min(envelope.expires_at());
+        Ok(verified)
     }
 }
 
@@ -537,12 +577,14 @@ fn internal_fault(id: Option<&RequestId>) -> HttpReply {
     )
 }
 
-fn backend_failure(id: &RequestId, error: BackendError) -> HttpReply {
+fn backend_failure(id: &RequestId, error: BackendError, operation: OperationId) -> HttpReply {
     match error {
         // The caller's own mistakes are tool errors: it can act on them.
         BackendError::NotFound => tool_error(id, "record_not_found"),
         BackendError::Conflict => tool_error(id, "idempotency_key_conflict"),
         BackendError::Full => tool_error(id, "record_full"),
+        BackendError::StalePreview => tool_error(id, "stale_preview"),
+        BackendError::Expired => refusal_reply(Some(id), &AuthFailure::InvalidToken.refusal()),
         // Everything else is the deployment's. The caller is told to retry,
         // or that the fate of its write is unknown; nothing more.
         BackendError::Refused | BackendError::Malformed | BackendError::Unavailable => {
@@ -557,7 +599,7 @@ fn backend_failure(id: &RequestId, error: BackendError) -> HttpReply {
             tracing::error!(%error, "backend write outcome unknown");
             refusal_reply(
                 Some(id),
-                &Refusal::new(Reason::OutcomeUnknown, Stage::Dispatch),
+                &Refusal::new(Reason::OutcomeUnknown, Stage::Dispatch).with_operation(operation),
             )
         }
     }

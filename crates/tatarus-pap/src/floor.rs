@@ -42,7 +42,7 @@ mod tests {
             RELEASE_1A_FLOOR.as_bytes(),
             tatarus_policy::RELEASE_1A_FLOOR.as_bytes()
         );
-        assert_eq!(floor.rule_ids().count(), 8);
+        assert_eq!(floor.rule_ids().count(), 9);
     }
 
     #[test]

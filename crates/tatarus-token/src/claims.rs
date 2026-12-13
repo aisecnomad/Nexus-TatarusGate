@@ -1,6 +1,12 @@
 //! The claims of a delegation token.
 
-use tatarus_core::{BackendName, Jti, PodUid, ResourceUri, Sha256Digest, SpiffeId, Subject, Txn};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use tatarus_core::{
+    BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, Sha256Digest, SpiffeId, Subject,
+    ToolName, Txn,
+};
 
 use crate::{Confirmation, Scope};
 
@@ -91,6 +97,38 @@ impl ActorChain {
     }
 }
 
+/// The single dispatch this token authorizes. This is a member of the signed
+/// payload alongside the resource (`aud`), principal, actor chain, tree,
+/// expiry and sender constraint. Only a verified token authenticates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationEnvelope {
+    /// One operation for the entire lifetime of this credential.
+    pub operation_id: OperationId,
+    /// SHA-256 of the exact bytes the connector must receive.
+    pub request_digest: Sha256Digest,
+    /// Digest of the signed Receipt WAL record the service verified.
+    pub intent_digest: Sha256Digest,
+    /// Registry entry the resource URI resolved to.
+    pub backend: BackendName,
+    /// Exact tool at that backend.
+    pub tool: ToolName,
+    /// Pin of the tool definition the decision covered.
+    pub tool_pin: Sha256Digest,
+    /// Registry version used at the decision.
+    pub registry_version: u64,
+    /// Namespace and version of each bundle used at the decision.
+    #[serde(deserialize_with = "crate::wire::bundle_versions")]
+    pub policy_bundle_versions: BTreeMap<Namespace, u64>,
+    /// Optimistic concurrency precondition from the redeemed approval.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    pub expected_preview: Option<Sha256Digest>,
+}
+
 /// The claims of a delegation token: a JWT access token of type `at+jwt`
 /// (RFC 9068), as the specification's *The token* lists them.
 ///
@@ -137,6 +175,8 @@ pub struct DelegationClaims {
     /// approved call. The exchange copies it from `ExchangeContext::approval`,
     /// which the Token Service sets only for an approval it verified itself.
     pub approval: Option<Sha256Digest>,
+    /// `operation`: present only on a terminal, operation-bound exchange.
+    pub operation: Option<OperationEnvelope>,
 }
 
 #[cfg(test)]

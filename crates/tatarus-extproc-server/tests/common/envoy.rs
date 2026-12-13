@@ -105,6 +105,7 @@ fn digest(n: u8) -> Sha256Digest {
 
 fn refund_tool() -> Target {
     Target {
+        audience: Some(audience()),
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction])),
         effect: Effect::Destructive,
@@ -123,6 +124,7 @@ fn facts() -> IntentFacts {
         idempotency_key_digest: Some(digest(9)),
         tool_pin: digest(50),
         registry_version: 3,
+        task_grant: None,
         policy_bundle_versions: BundleVersions::new(std::iter::once((platform, 4)).collect())
             .unwrap(),
         revocation_seq: 12,
@@ -140,6 +142,10 @@ pub struct Script {
     pub engine_refuses: bool,
     /// The Token Service is down.
     pub exchange_down: bool,
+    /// The reply does not prove whether the backend acted.
+    pub missing_commit_evidence: bool,
+    /// Abort the reporting task after it has handed off the record.
+    pub fail_notification: bool,
     /// Gate 8 withholds the response.
     pub withhold_response: bool,
     /// Gate 8 releases this body instead of the backend's.
@@ -282,6 +288,9 @@ impl Ports<Vec<u8>> for Gates {
         Ok(EngineReply {
             tag: EchoedTag::from_wire(admitted.tag().wire()),
             answer: EngineAnswer::Allow(Allowed {
+                request_digest: tatarus_crypto::sha256(CANONICAL_BODY),
+                policy_version: facts().policy_bundle_versions.digest().unwrap(),
+                registry_version: facts().registry_version,
                 operation: operation(),
                 target: refund_tool(),
                 payload: CANONICAL_BODY.to_vec(),
@@ -330,22 +339,26 @@ impl TokenExchangePort for Exchange {
 }
 
 pub struct Hooks {
+    missing_commit_evidence: bool,
     withhold: bool,
     release_body: Option<Vec<u8>>,
     seen: Arc<Mutex<Seen>>,
 }
 
 impl ResponseHooks for Hooks {
-    fn backend_result(&mut self, response: &BackendResponse) -> BackendResult {
+    fn backend_result(&mut self, response: &BackendResponse) -> Option<BackendResult> {
         self.seen.lock().unwrap().responses.push(response.clone());
-        BackendResult {
+        if self.missing_commit_evidence {
+            return None;
+        }
+        Some(BackendResult {
             outcome: if (200..300).contains(&response.status) {
                 BackendOutcome::Committed
             } else {
                 BackendOutcome::Rejected
             },
             reference: None,
-        }
+        })
     }
 
     fn response_reply(
@@ -401,6 +414,7 @@ impl Gateway for ScriptedGateway {
                 slot,
             ),
             response: Hooks {
+                missing_commit_evidence: self.script.missing_commit_evidence,
                 withhold: self.script.withhold_response,
                 release_body: self.script.release_body.clone(),
                 seen: self.seen.clone(),
@@ -437,6 +451,10 @@ impl Gateway for ScriptedGateway {
 
     fn outcome_recorded(&self, record: OutcomeRecord) {
         self.seen.lock().unwrap().records.push(record);
+        assert!(
+            !self.script.fail_notification,
+            "simulated reporting failure"
+        );
     }
 }
 

@@ -353,6 +353,8 @@ pub struct MintInputs<'a> {
     /// this call, or `None`; see [`ExchangeContext::approval`]. When the call is
     /// under cumulative limits, its dispatch intent must name the same.
     pub approval: Option<Sha256Digest>,
+    /// The dispatch the service bound to an attested intent, if any.
+    pub operation: Option<&'a crate::OperationEnvelope>,
     /// The cumulative limits the call is under, as the Token Service maps
     /// them from the Registry and policy. Empty for a call under none.
     pub limits: &'a [Limit],
@@ -570,6 +572,7 @@ pub fn mint<P: MintPorts + ?Sized>(
             taint: inputs.taint,
             revoked: inputs.revoked,
             approval: inputs.approval,
+            operation: inputs.operation,
         };
         let minted = exchange(parent, request, &ctx, now).map_err(MintError::Refused)?;
         let totals = match &plan {

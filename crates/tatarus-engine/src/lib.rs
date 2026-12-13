@@ -26,10 +26,12 @@
 //!   destinations, unknown agents and killed trees are denied.
 //!
 //! Gate order inside [`DecisionEngine::evaluate_call`]: Gate 4 (parse, schema,
-//! projection, zones, target, operation id), Gate 5a (Cedar), Gate 5b (advisor),
-//! holds, Gate 5c (budget reservation), permit coverage, Gate 5d (behaviour
-//! detector), Gate 5e (bounded task grant), then `Allow`. A task-grant denial
-//! releases the budget and in-flight slot while preserving detector history.
+//! projection, zones, Registry route, request bytes and operation id), signed
+//! task authority and record checks, Gate 5a (Cedar), Gate 5b (advisor), holds,
+//! Gate 5c (budget reservation), permit coverage, Gate 5d (behaviour detector),
+//! Gate 5e (registered tree limits), durable grant debit, then `Allow`.
+//! A post-detector grant denial releases the budget and in-flight slot while
+//! preserving detector history.
 
 pub mod advisor;
 pub mod behaviour;
@@ -39,6 +41,7 @@ pub mod degraded;
 pub mod egress;
 pub mod engine;
 pub mod envelope;
+mod grant;
 pub mod metrics;
 pub mod route_exemptions;
 pub mod state_verification;
@@ -70,6 +73,7 @@ pub use envelope::{
     OPERATION_ENVELOPE_PAYLOAD_TYPE, OperationEnvelope, OperationEnvelopeReplayCache,
     VerifiedOperationEnvelope,
 };
+pub use grant::{GrantCounter, GrantDebit, GrantJournal, RecordCheck};
 pub use metrics::DecisionMetrics;
 pub use route_exemptions::{ExemptionError, RouteExemption, RouteExemptionIndex};
 pub use state_verification::{

@@ -327,6 +327,7 @@ impl World {
         };
         let tree = TreeRecord::open(spec, NOW).unwrap();
         let root = DelegationClaims {
+            operation: None,
             iss: uri(ISSUER),
             sub: user(),
             client_id: BackendName::parse("edge-gateway").unwrap(),
@@ -417,6 +418,7 @@ impl World {
             lifetime: None,
         };
         let inputs = MintInputs {
+            operation: None,
             issuer: &self.issuer,
             caller,
             audience_identity: self

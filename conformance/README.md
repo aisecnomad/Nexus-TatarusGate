@@ -66,3 +66,9 @@ prefix followed by a canonical lowercase UUID for `txn`.
 MIT licence. Scenario IDs belong to this kernel, not to the missing specification Control matrix.
 
 Not covered: mutual TLS, SPIRE, Cedar SMT proofs, WebAuthn ceremonies, the proxy, sandboxes, full RFC 8785 (fractions rejected; money is integer minor units), or measured latency. Each stays open until its owning workstream publishes evidence.
+
+[Task grant vectors](vectors/task-grants.json) follow one owner-approved refund
+in chronological order. Every argument is in Zone 1. Only an allowed call
+debits the rolling window. The Engine test signs the clauses and runs the real
+decision path. The TypeScript test checks canonical values and arithmetic,
+and the Python reference evaluates the shipped task rule with stock Cedar.

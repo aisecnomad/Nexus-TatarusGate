@@ -12,20 +12,20 @@ provenance independently reviewed before registration, and never the agent or th
 neither issue a grant nor widen one. This text carries that decision. The maintainer accepts or rejects
 the record, and its merge is not that acceptance. Builds on
 [0007](0007-typed-grants.md), [0008](0008-policy-evaluation.md), [0010](0010-write-ahead-log.md) and
-[0012](0012-human-approval.md). Nothing in this record is built.
+[0012](0012-human-approval.md). The implementation described below does not change this
+record's proposed status.
 
-## Context
+## Context before implementation
 
 The guarantee table names three sources of authority: "Policy, the task's grant and a human approval
 are the only sources of authority" (`docs/spec/architecture.md`, as [0027](0027-release-1a-is-one-qualified-path.md)
-reworded it). Two of the three exist in code. The task's grant does not:
+reworded it). Before this change, two of the three existed in code.
 
-- The task scope is one boolean. `DecisionInput.context.record_in_task_scope`
+- The task scope was one boolean. `DecisionInput.context.record_in_task_scope`
   (`crates/tatarus-policy/src/input.rs`) says whether the record a call names is in the task's scope.
-  The Engine copies it from its request (`crates/tatarus-engine/src/engine.rs`,
-  `req.record_in_task_scope`): the enforcement point asserts it, and the Engine, the policy and the
-  receipt take it on that word. It carries no recipient, no amount, no deadline and no bound a
-  proposal could be checked against.
+  The Engine copied it from its request (`crates/tatarus-engine/src/engine.rs`,
+  `req.record_in_task_scope`). The enforcement point asserted it, and the Engine, the policy and the
+  receipt took it on that word. The boolean carried no recipient, amount or deadline.
 - `tatarus-relationship` holds the only `TaskScope` type (`src/types.rs`, a monotonically narrowing
   scope) and no crate in the workspace depends on it.
 - Data zones (`crates/tatarus-inspection/src/zones.rs`) prove where a value appeared. They cannot say
@@ -132,22 +132,36 @@ primitive that stops it. This record says what the grant is, who may issue one, 
    [0007](0007-typed-grants.md): a clause can only bound what policy and the agent's Registry grants
    already allow, never add to them. The approval that mints a grant is held to the same.
 
-## What changes if accepted
+## Implementation and deployment
 
-- `tatarus-core`: `TaskGrant`, `GrantClause`, their canonical form and signature verification.
-- `tatarus-registry`: `may_issue_task_grants` on agent or edge entries, with its backends, the record
-  fields each may bind from, the workflow's authors and the digest of its independent review; the load
-  check that no signer of a file that registers a workflow is among its authors; the lint on an empty
-  grant and on each `unbounded` clause.
-- `tatarus-wal`: the `TaskGrant` statement kind and its reader.
-- `tatarus-approval`: a ticket subject that is a grant, whose one required approver is the owner, and
-  an approval page that marks each clause value the model proposed.
-- `tatarus-policy`: the context members, the schema, the floor rule and its text; `tatarus-pap`'s
-  floor proofs for the new rule.
-- `tatarus-engine` and the enforcement points: verify the grant, derive `record_in_task_scope`, attach
-  the grant's digest to the receipt.
-- The conformance suite and the Python reference: vectors in which an argument inside the grant is
-  permitted and one outside it is held, whatever the zone and the verdict say.
+The first implementation uses these boundaries while the remaining design questions are open.
+
+- `tatarus-core` defines the signed subject and proof. `tatarus-approval` verifies either the
+  owner's dedicated WebAuthn ceremony or two signatures covering the same workflow grant.
+  The second signature comes from the system of record. The signed Registry lists each
+  workflow separately from agents and maps the source field and origin to an exact backend,
+  tool and argument. Workflows cannot issue class-wide or unrestricted clauses. The owner
+  ceremony exposes sanitized proposed clauses to the signing client.
+- `Deployment::install_task_grant` accepts a verified grant out of band. The gateway selects it
+  from the authenticated tree and actor. An empty store after restart supplies no grants.
+  The Engine checks the subject, actor, tree, Registry digest and validity interval again.
+  It also checks the agent's standing backend scope in the signed Registry.
+- Every supplied write argument needs a matching clause. The owner may explicitly leave a
+  named argument unrestricted. For a record-bearing write, declare `record_argument` on the
+  tool and configure `DecisionEngine::with_record_check`. An internal-record write with no
+  declared record argument is refused. A missing or negative relationship never permits a
+  record write, even on the approved retry.
+- `DecisionEngine::with_grant_counter` configures the atomic debit store. `GrantJournal`
+  serves a single host with a shared protected directory. The journal locks per grant,
+  checks all matching rolling windows and syncs one append before release. Unsent or
+  unanswered authorizations stay charged. Retain each journal through its grant deadline.
+  Multiple hosts require one transactional counter shared across all of them. A missing or
+  unavailable counter holds an amount-bounded proposal for fresh authority.
+- The signed floor, Cedar schema, PAP proofs and versioned permit digest cover the new
+  facts. The gateway records the signed grant in the Receipt WAL for each covered operation
+  before the dispatch intent. See [the policy guide](../policy-guide.md) for the context
+  fields and [the shared refund vectors](../../conformance/vectors/task-grants.json) for
+  the cases checked by Rust, TypeScript and the Python reference.
 
 ## Consequences
 
@@ -180,6 +194,5 @@ the agent and the model can neither issue a grant nor widen one (Decisions 2 and
    mid-task. This record says a renewal is a new grant.
 3. Whether the Registry should name, per writing tool, the arguments every grant that names the tool
    must bound (the counterparty, the amount, the record), so that a clause which bounds the amount of a
-   refund and leaves its destination open is refused at issue rather than relied on. This record leaves
-   an argument no clause names to the standing grants and to policy, and asks, because the alternative
-   is a Registry member on every tool.
+   refund and leaves its destination open is refused at issue. Pending a decision, the Engine holds
+   any write with an argument the signed grant leaves unnamed.

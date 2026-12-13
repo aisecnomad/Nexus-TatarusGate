@@ -3181,6 +3181,7 @@ fn build_probe_decision_input(
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
     Ok(DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: principal_id,
             entry: entry_backend,
@@ -3206,6 +3207,7 @@ fn build_probe_decision_input(
             }),
             input: Value::Object(input_obj),
             arg_zones: json!({}),
+            task_grant: Default::default(),
             record_in_task_scope: true,
             mode: EnforcementMode::Gateway,
             high_assurance: false,

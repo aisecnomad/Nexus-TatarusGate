@@ -301,6 +301,7 @@ impl World {
     /// coordinator.
     fn root(&self) -> DelegationClaims {
         DelegationClaims {
+            operation: None,
             iss: self.issuer.clone(),
             sub: user(),
             client_id: BackendName::parse("edge-gateway").unwrap(),
@@ -362,6 +363,7 @@ impl World {
         };
         let jti = child_jti(parent);
         let ctx = ExchangeContext {
+            operation: None,
             issuer: &self.issuer,
             jti: &jti,
             caller,
@@ -844,6 +846,7 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
         external_sink: false,
     };
     let ctx = ExchangeContext {
+        operation: None,
         issuer: &world.issuer,
         jti: &world.jti,
         caller: &caller,
@@ -1018,6 +1021,7 @@ fn the_registry_record_must_be_for_the_resource_asked_for() {
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let lineage = Lineage::root(&world.root()).unwrap();
     let ctx = ExchangeContext {
+        operation: None,
         issuer: &world.issuer,
         jti: &world.jti,
         caller: &coordinator,
@@ -1361,6 +1365,7 @@ fn a_child_never_takes_its_parents_jti() {
     let root = world.root();
     let lineage = Lineage::root(&root).unwrap();
     let ctx = ExchangeContext {
+        operation: None,
         issuer: &world.issuer,
         jti: &root.jti,
         caller: &coordinator,
@@ -2131,6 +2136,7 @@ fn exchange_and_sign_stop_at_the_same_byte() {
             external_sink: false,
         };
         let ctx = ExchangeContext {
+            operation: None,
             issuer: &world.issuer,
             jti: &world.jti,
             caller: &caller,

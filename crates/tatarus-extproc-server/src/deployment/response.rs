@@ -20,6 +20,7 @@ pub(crate) struct ResponseContext {
     pub(crate) request_id: RequestId,
     pub(crate) era: Era,
     pub(crate) operation: OperationId,
+    pub(crate) write: bool,
 }
 
 /// The shared cell the request half fills when the Engine allows the call.
@@ -98,41 +99,38 @@ impl RouteResponse {
         }
     }
 
-    /// What the record says the backend did. A tool that completed
-    /// committed; a tool that reported failure, or a JSON-RPC error,
-    /// rejected. An answer this gateway cannot read is recorded as
-    /// committed when the status was a success and as rejected otherwise:
-    /// a write the backend may have made must not be logged as one it
-    /// refused, because nothing would then compensate it. The caller never
-    /// sees such an answer (see [`ResponseHooks::response_reply`]).
-    fn outcome(read: &Read, status: u16) -> BackendOutcome {
+    /// An unreadable response or an error from the intermediary cannot
+    /// establish whether the write committed. In particular a JSON-RPC
+    /// outcome_unknown must not be recorded as a rejected operation.
+    fn outcome(read: &Read, status: u16, write: bool) -> Option<BackendOutcome> {
+        if write && !(200..300).contains(&status) {
+            return None;
+        }
         match read {
             Read::Result {
                 completed: true, ..
-            } => BackendOutcome::Committed,
+            } => Some(BackendOutcome::Committed),
             Read::Result {
                 completed: false, ..
-            }
-            | Read::RpcError => BackendOutcome::Rejected,
-            Read::Unreadable if (200..300).contains(&status) => BackendOutcome::Committed,
-            Read::Unreadable => BackendOutcome::Rejected,
+            } => Some(BackendOutcome::Rejected),
+            Read::RpcError if !write => Some(BackendOutcome::Rejected),
+            Read::RpcError | Read::Unreadable => None,
         }
     }
 }
 
 impl ResponseHooks for RouteResponse {
-    fn backend_result(&mut self, response: &BackendResponse) -> BackendResult {
-        let outcome = match self.context() {
-            Some(context) => Self::outcome(&Self::read(&context, response), response.status),
-            // No context: the request half never allowed this call. The
-            // server does not ask for a response in that case; if it did,
-            // the safe record is the one that makes someone look.
-            None => BackendOutcome::Committed,
-        };
-        BackendResult {
+    fn backend_result(&mut self, response: &BackendResponse) -> Option<BackendResult> {
+        let context = self.context()?;
+        let outcome = Self::outcome(
+            &Self::read(&context, response),
+            response.status,
+            context.write,
+        )?;
+        Some(BackendResult {
             outcome,
             reference: None,
-        }
+        })
     }
 
     fn response_reply(
@@ -146,7 +144,9 @@ impl ResponseHooks for RouteResponse {
             return Err(PortFailure::Malformed);
         }
         let read = Self::read(&context, &response);
-        let outcome: Outcome = Self::outcome(&read, response.status).into();
+        let outcome: Outcome = Self::outcome(&read, response.status, context.write)
+            .ok_or(PortFailure::Malformed)?
+            .into();
         let _closed = self
             .shared
             .with_engine(|engine| engine.close_operation(operation, outcome, None))

@@ -2,6 +2,7 @@
   "exact": [
     "authorization",
     "proxy-authorization",
+    "dpop",
     "baggage",
     "forwarded",
     "x-forwarded",
@@ -51,6 +52,9 @@
     "HTTP_X_TATARUS_SUBJECT",
     "x_tatarus_spiffe_id",
     "Authoriza_tion",
+    "DPoP",
+    "D.P.O.P",
+    "HTTP_DPOP",
     "X-Envoy-Original-Path",
     "x-forwarded"
   ],

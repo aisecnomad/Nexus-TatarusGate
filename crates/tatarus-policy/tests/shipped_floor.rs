@@ -29,11 +29,21 @@ fn finance_store() -> tatarus_policy::PolicyStore {
     store(RELEASE_1A_FLOOR, &[("finance", PERMIT_REFUNDS)])
 }
 
+// Simulated grant facts for the independent floor cases.
+fn covered_grant() -> tatarus_policy::GrantContext {
+    tatarus_policy::GrantContext {
+        digest: Some(tatarus_crypto::sha256(b"verified grant")),
+        clauses: std::collections::BTreeSet::from([r#"{"argument":"amount_usd","bound":"unbounded","selector":{"class":"financial_transaction"}}"#.to_owned()]),
+        covered: true,
+    }
+}
+
 /// The refund call in a state the floor lets through to its holds: gateway
 /// mode, hardware keys and the high-assurance proof.
 fn qualified() -> DecisionInput {
     let mut call = input();
     call.context.high_assurance = true;
+    call.context.task_grant = covered_grant();
     call
 }
 
@@ -88,6 +98,7 @@ fn every_rule_is_named_and_every_hold_names_itself_in_its_unless() {
             "destructive-needs-approval",
             "production-write-needs-approval",
             "tainted-sink-needs-approval",
+            "outside-task-needs-approval",
         ]
     );
     for id in ids.iter().filter(|id| id.ends_with("-needs-approval")) {
@@ -163,6 +174,7 @@ fn an_internal_record_write_needs_neither_hardware_keys_nor_the_proof() {
     let mut call = input();
     call.resource.classes = classes(&[ActionClass::InternalRecord]);
     call.context.key_custody = KeyCustody::Evaluation;
+    call.context.task_grant = covered_grant();
     call.context.high_assurance = false;
     let permit = expect_allow(evaluate(&finance_store(), &call));
     assert_eq!(permit.rules(), [rule("finance::allow-refunds")]);
@@ -371,6 +383,7 @@ fn a_team_cannot_lift_a_floor_hold_but_can_add_to_it() {
     let team = format!("{PERMIT_REFUNDS}{}", common::HOLD_OVER_500);
     let mut call = common::refund("750.0000");
     call.context.high_assurance = true;
+    call.context.task_grant = covered_grant();
     let holds = expect_holds(evaluate(
         &store(RELEASE_1A_FLOOR, &[("finance", &team)]),
         &call,
@@ -393,4 +406,29 @@ fn without_a_team_permit_nothing_is_allowed() {
     call.resource.classes = classes(&[ActionClass::InternalRecord]);
     let denial = expect_deny(evaluate(&empty_team, &call));
     assert_eq!(denial.deciding_rule(), None);
+}
+
+#[test]
+fn the_task_floor_holds_a_write_without_authority_and_a_read_outside_a_matching_clause() {
+    let store = finance_store();
+    let mut call = qualified();
+    call.resource.classes = classes(&[ActionClass::InternalRecord]);
+    call.context.task_grant = Default::default();
+    let holds = expect_holds(evaluate(&store, &call));
+    assert_eq!(
+        held_rules(&holds),
+        ["platform::outside-task-needs-approval"]
+    );
+    call.context.approved_rules = approved(&["platform::outside-task-needs-approval"]);
+    expect_allow(evaluate(&store, &call));
+    call.context.approved_rules = approved(&[]);
+    call.resource.effect = Effect::ReadOnly;
+    expect_allow(evaluate(&store, &call));
+    call.context.task_grant = covered_grant();
+    call.context.task_grant.covered = false;
+    let holds = expect_holds(evaluate(&store, &call));
+    assert_eq!(
+        held_rules(&holds),
+        ["platform::outside-task-needs-approval"]
+    );
 }

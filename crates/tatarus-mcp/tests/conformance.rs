@@ -15,7 +15,7 @@ use tatarus_mcp::{
     AllowedOrigins, ApprovalLink, Era, HeaderBindings, HeaderFault, Implementation, Method,
     MirroredHeader, OriginListError, Pause, Request, RequestError, RequestId, Revision, SessionId,
     SseParser, Upstream, UrlElicitationSupport, classify, classify_for_route, forward_tools_call,
-    forward_tools_list, pause_reply, refusal_reply,
+    forward_tools_list, matches_forwarded_tools_call, pause_reply, refusal_reply,
 };
 
 const PROTOCOL: &str = "2026-07-28";
@@ -107,6 +107,11 @@ fn the_forwarded_request_contains_exactly_the_parsed_values() {
     let gateway = gateway();
     let upstream = Upstream::new(Revision::V2026_07_28, None, &gateway);
     let forwarded = forward_tools_call(&verified, &upstream).unwrap();
+    assert!(matches_forwarded_tools_call(
+        forwarded.body(),
+        verified.call().name(),
+        &Value::Object(verified.call().arguments().clone()),
+    ));
     // Canonical JSON: members in code-unit order, no white space. The client's
     // own `clientInfo` is replaced by the gateway's.
     assert_eq!(
@@ -125,6 +130,38 @@ fn the_forwarded_request_contains_exactly_the_parsed_values() {
     assert_eq!(out.get("mcp-name").unwrap(), "get_weather");
     assert_eq!(out.get("content-type").unwrap(), "application/json");
     assert!(out.get("mcp-session-id").is_none());
+}
+
+#[test]
+fn forwarded_calls_require_one_request_id_and_only_gateway_fields() {
+    let tool = ToolName::parse("get_weather").unwrap();
+    let args = json(br#"{"location":"Seattle, WA"}"#);
+    let matches = |body: &str| matches_forwarded_tools_call(body.as_bytes(), &tool, &args);
+    assert!(matches(SPEC_BODY));
+    for (field, replacement) in [
+        (r#""id": 1,"#, ""),
+        (r#""id": 1"#, r#""id": null"#),
+        (r#""id": 1"#, r#""id": 1.5"#),
+        (r#""id": 1"#, r#""id": 1, "id": 2"#),
+        (r#""id": 1"#, r#""id": 1, "result": {}"#),
+        ("tools/call", "tools/list"),
+        ("get_weather", "other_tool"),
+        ("Seattle, WA", "Tacoma, WA"),
+        (r#""_meta": {"#, r#""extra": {}, "_meta": {"#),
+        (r#""_meta": {"#, r#""_meta": {"unknown": true,"#),
+        (r#""_meta": {"#, r#""_meta": {"baggage":"a=b","#),
+        (r#""_meta": {"#, r#""_meta": {"traceparent":"invalid","#),
+        ("2026-07-28", "2025-11-25"),
+        ("clientInfo", "unusedInfo"),
+        (r#""version": "1.0.0""#, r#""version": "1.0.0", "url": "x""#),
+        (
+            r#"clientCapabilities": {}"#,
+            r#"clientCapabilities": {"roots":{}}"#,
+        ),
+    ] {
+        let changed = SPEC_BODY.replacen(field, replacement, 1);
+        assert!(!matches(&changed), "accepted {changed}");
+    }
 }
 
 #[test]
@@ -177,6 +214,17 @@ fn nothing_the_gateway_did_not_read_reaches_the_tool_server() {
         &Upstream::new(Revision::V2026_07_28, None, &gateway),
     )
     .unwrap();
+    let args = Value::Object(verified.call().arguments().clone());
+    assert!(!matches_forwarded_tools_call(
+        body.as_bytes(),
+        verified.call().name(),
+        &args
+    ));
+    assert!(matches_forwarded_tools_call(
+        forwarded.body(),
+        verified.call().name(),
+        &args
+    ));
     let text = std::str::from_utf8(forwarded.body()).unwrap();
     for absent in [
         "approvalTicketId",
@@ -864,6 +912,11 @@ fn no_param_header_is_checked_or_sent_in_the_legacy_era() {
         &Upstream::new(Revision::V2025_06_18, Some(&upstream_session), &gateway),
     )
     .unwrap();
+    assert!(matches_forwarded_tools_call(
+        forwarded.body(),
+        verified.call().name(),
+        &Value::Object(verified.call().arguments().clone()),
+    ));
     assert!(forwarded.headers().get("mcp-param-region").is_none());
     assert_eq!(
         forwarded.headers().get("mcp-session-id").unwrap(),

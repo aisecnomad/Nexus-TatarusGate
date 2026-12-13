@@ -83,6 +83,9 @@ mod review;
 mod rules;
 mod sign;
 mod spire;
+mod workflow;
+
+pub use workflow::{GrantWarning, WorkflowEntry, WorkflowInput, lint_task_grant};
 
 pub use agent::{AgentEntry, EdgeEntry, Grant};
 pub use approval::{

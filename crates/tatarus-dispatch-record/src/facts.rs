@@ -23,8 +23,8 @@ pub const MAX_CALL_WINDOW_CEILING: Duration = Duration::from_secs(60 * 60);
 /// released.
 ///
 /// Both policies cover every high-impact call the specification names. The
-/// default records every call, which also gives every receipt an intent to
-/// join to.
+/// default records every call. Both policies require an intent whenever
+/// the Engine used a task grant or the call carries an approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RecordPolicy {
     /// Every forwarded call is recorded.
@@ -41,10 +41,14 @@ pub enum RecordPolicy {
 impl RecordPolicy {
     /// Whether a call to `target` must be recorded before it is sent.
     #[must_use]
-    pub fn requires(self, target: &Target) -> bool {
+    pub fn requires(self, target: &Target, facts: &IntentFacts) -> bool {
         match self {
             Self::EveryCall => true,
-            Self::StateChangingOrHighImpact => target.outcome_must_be_resolved(),
+            Self::StateChangingOrHighImpact => {
+                target.outcome_must_be_resolved()
+                    || facts.approval_h.is_some()
+                    || facts.task_grant.is_some()
+            }
         }
     }
 }
@@ -104,8 +108,8 @@ impl Default for RecorderConfig {
     }
 }
 
-/// The facts about a call that the Engine decided on and that the
-/// [`Forward`](tatarus_pep::Forward) does not carry.
+/// The Engine's facts for the WAL. The destination and versions must agree
+/// with the [`Forward`](tatarus_pep::Forward) that carries the request.
 ///
 /// The operation ID, the writing node, the time, the request digest and the
 /// high-impact flag are not here: the recorder takes them from the forward,
@@ -141,4 +145,7 @@ pub struct IntentFacts {
     pub call_deadline: UnixMillis,
     /// The digest H of the approved request, if the call was approved.
     pub approval_h: Option<Sha256Digest>,
+    /// Original issuer evidence verified by the Engine. This is recorded on
+    /// a quorum before the dispatch intent, never accepted as a bare digest.
+    pub task_grant: Option<Box<tatarus_core::SignedTaskGrant>>,
 }

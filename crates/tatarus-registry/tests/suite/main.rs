@@ -28,3 +28,5 @@ mod properties;
 mod resource;
 #[cfg(test)]
 mod validation;
+#[cfg(test)]
+mod workflow;

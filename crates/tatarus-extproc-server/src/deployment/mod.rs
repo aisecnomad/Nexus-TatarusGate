@@ -31,6 +31,7 @@
 //!   high-impact is exchanged at the Token Service; every other call is
 //!   refused at gate 7. See [`TokenServiceExchange`].
 
+mod authority;
 mod exchange;
 mod inventory;
 mod limiter;
@@ -126,6 +127,7 @@ pub(crate) struct Shared {
     tenant: String,
     trust: RwLock<Arc<TrustState>>,
     engine: Mutex<DecisionEngine>,
+    authority: authority::Authority,
     replica: Arc<Mutex<Replica>>,
     recorder: DispatchRecorder,
     inventory: Arc<dyn ToolInventory>,
@@ -241,6 +243,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 tenant,
                 trust: RwLock::new(Arc::new(trust)),
                 engine: Mutex::new(engine),
+                authority: authority::Authority::default(),
                 replica,
                 recorder,
                 inventory,
@@ -386,6 +389,7 @@ impl<X: ExchangeSource> Deployment<X> {
         }
         let classes: Vec<_> = classes.into_keys().collect();
         Target {
+            audience: Some(backend.resource.clone()),
             kind: TargetKind::Tool,
             classes: tatarus_core::ActionClasses::from_recorded(Some(&classes)),
             effect,

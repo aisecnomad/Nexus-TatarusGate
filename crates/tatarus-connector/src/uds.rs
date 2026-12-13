@@ -11,12 +11,13 @@
 //! hosts, and have no path to the socket. That is RC-1's "backend not
 //! reachable from the agent or from the proxy" on one machine.
 //!
-//! The wire protocol is JSON over HTTP/1.1 and has three operations:
+//! The wire protocol is JSON over HTTP/1.1 and has four operations:
 //!
 //! | Request | Meaning |
 //! |---|---|
 //! | `GET /records/{id}` | the internal read |
-//! | `POST /records/{id}/notes` with `{"text", "key"}` | the reversible write |
+//! | `POST /records/{id}/notes` with `{"text", "key", "evidence"}` | the reversible write |
+//! | `GET /commits/{operation}` | the resource's own commit, including retractions |
 //! | `DELETE /records/{id}/notes/{note}` | the operator's retraction |
 
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
+use tatarus_core::OperationId;
 use tatarus_crypto::constant_time_eq;
 use tatarus_net::{
     ClientError, PeerCredPolicy, ServerLimits, ShutdownReport, UdsClient, UdsError, UdsListener,
@@ -35,7 +37,10 @@ use tatarus_net::{
 };
 use zeroize::Zeroizing;
 
-use crate::backend::{BackendError, BackendFuture, BackendPort, MemoryBackend};
+use crate::backend::{
+    BackendError, BackendFuture, BackendPort, CommitEvidence, JournalEntry, MemoryBackend,
+    WriteContext,
+};
 use crate::record::{Annotation, IdempotencyKey, NoteId, NoteText, Record, RecordId};
 
 /// The largest body either side reads. A record at every bound
@@ -112,6 +117,7 @@ fn deadline_after(after: Duration) -> tokio::time::Instant {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriteBody {
+    evidence: CommitEvidence,
     text: NoteText,
     key: IdempotencyKey,
 }
@@ -155,7 +161,7 @@ where
 
 async fn handle_backend(
     request: Request<Incoming>,
-    store: &MemoryBackend,
+    store: &Arc<MemoryBackend>,
     credential: &BackendCredential,
 ) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
@@ -178,10 +184,16 @@ async fn handle_backend(
             let Ok(id) = RecordId::parse(id) else {
                 return error(StatusCode::BAD_REQUEST, "bad_record_id");
             };
-            match store.read(&id).await {
-                Ok(record) => json(StatusCode::OK, &record),
-                Err(e) => backend_error(e),
-            }
+            at_store(store, move |store| store.read_now(&id)).await
+        }
+        (&Method::GET, ["commits", operation]) => {
+            let Ok(operation) = OperationId::parse(operation) else {
+                return error(StatusCode::BAD_REQUEST, "bad_operation");
+            };
+            at_store(store, move |store| {
+                store.commit(&operation).ok_or(BackendError::NotFound)
+            })
+            .await
         }
         (&Method::POST, ["records", id, "notes"]) => {
             let Ok(id) = RecordId::parse(id) else {
@@ -194,22 +206,35 @@ async fn handle_backend(
             let Ok(write) = serde_json::from_slice::<WriteBody>(&bytes) else {
                 return error(StatusCode::BAD_REQUEST, "bad_body");
             };
-            match store.annotate(&id, write.text, write.key).await {
-                Ok(annotation) => json(StatusCode::OK, &annotation),
-                Err(e) => backend_error(e),
-            }
+            let context = WriteContext(write.evidence);
+            at_store(store, move |store| {
+                store.annotate_now(&id, write.text, write.key, &context)
+            })
+            .await
         }
         (&Method::DELETE, ["records", id, "notes", note]) => {
             let (Ok(id), Ok(note)) = (RecordId::parse(id), note.parse::<u64>()) else {
                 return error(StatusCode::BAD_REQUEST, "bad_path");
             };
-            match store.retract(&id, NoteId(note)) {
-                Ok(note) => json(StatusCode::OK, &note),
-                Err(e) => backend_error(e),
-            }
+            at_store(store, move |store| store.retract(&id, NoteId(note))).await
         }
         _ => empty_response(StatusCode::NOT_FOUND),
     }
+}
+
+// A durable commit waits for the filesystem. Do not block the async
+// listener or cancel a transaction when the connector drops the response.
+async fn at_store<T: Serialize>(
+    store: &Arc<MemoryBackend>,
+    call: impl FnOnce(&MemoryBackend) -> Result<T, BackendError> + Send + 'static,
+) -> Response<Full<Bytes>> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || match call(&store) {
+        Ok(value) => json(StatusCode::OK, &value),
+        Err(error) => backend_error(error),
+    })
+    .await
+    .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 fn json<T: Serialize>(status: StatusCode, value: &T) -> Response<Full<Bytes>> {
@@ -232,6 +257,8 @@ fn backend_error(e: BackendError) -> Response<Full<Bytes>> {
     match e {
         BackendError::NotFound => error(StatusCode::NOT_FOUND, "not_found"),
         BackendError::Conflict => error(StatusCode::CONFLICT, "conflict"),
+        BackendError::StalePreview => error(StatusCode::PRECONDITION_FAILED, "stale_preview"),
+        BackendError::Expired => error(StatusCode::FORBIDDEN, "expired"),
         BackendError::Full => error(StatusCode::UNPROCESSABLE_ENTITY, "record_full"),
         BackendError::Refused
         | BackendError::Malformed
@@ -273,6 +300,22 @@ impl UdsBackend {
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Read the resource's own commit, even when the note was later
+    /// retracted. A missing row might still be an in-flight write.
+    ///
+    /// # Errors
+    /// [`BackendError::NotFound`] when there is no such commit yet, or a
+    /// transport or protocol error when the lookup could not be verified.
+    pub async fn commit(&self, operation: &OperationId) -> Result<JournalEntry, BackendError> {
+        let entry: JournalEntry = self
+            .call(Method::GET, format!("/commits/{operation}"), None, false)
+            .await?;
+        if entry.evidence.operation != *operation {
+            return Err(BackendError::Malformed);
+        }
+        Ok(entry)
     }
 
     async fn call<T: for<'de> Deserialize<'de>>(
@@ -326,6 +369,8 @@ impl UdsBackend {
             StatusCode::OK => serde_json::from_slice(&bytes).map_err(|_| BackendError::Malformed),
             StatusCode::NOT_FOUND => Err(BackendError::NotFound),
             StatusCode::CONFLICT => Err(BackendError::Conflict),
+            StatusCode::PRECONDITION_FAILED => Err(BackendError::StalePreview),
+            StatusCode::FORBIDDEN => Err(BackendError::Expired),
             StatusCode::UNPROCESSABLE_ENTITY => Err(BackendError::Full),
             StatusCode::UNAUTHORIZED => Err(BackendError::Refused),
             _ => Err(BackendError::Malformed),
@@ -334,6 +379,15 @@ impl UdsBackend {
 }
 
 impl BackendPort for UdsBackend {
+    fn resolve(&self, operation: &OperationId) -> BackendFuture<'_, JournalEntry> {
+        let operation = operation.clone();
+        Box::pin(async move {
+            self.commit(&operation)
+                .await
+                .map_err(|_| BackendError::OutcomeUnknown)
+        })
+    }
+
     fn read(&self, id: &RecordId) -> BackendFuture<'_, Record> {
         let path = format!("/records/{id}");
         Box::pin(async move { self.call(Method::GET, path, None, false).await })
@@ -344,12 +398,35 @@ impl BackendPort for UdsBackend {
         id: &RecordId,
         text: NoteText,
         key: IdempotencyKey,
+        context: &WriteContext,
     ) -> BackendFuture<'_, Annotation> {
-        let path = format!("/records/{id}/notes");
-        let body = serde_json::to_vec(&WriteBody { text, key }).ok();
+        let id = id.clone();
+        let write = WriteBody {
+            text,
+            key,
+            evidence: context.evidence().clone(),
+        };
         Box::pin(async move {
-            let body = body.ok_or(BackendError::Unavailable)?;
-            self.call(Method::POST, path, Some(body), true).await
+            let path = format!("/records/{id}/notes");
+            let body = serde_json::to_vec(&write).map_err(|_| BackendError::Unavailable)?;
+            match self
+                .call::<Annotation>(Method::POST, path, Some(body), true)
+                .await
+            {
+                Ok(result) if result.record == id => Ok(result),
+                // After a lost or unreadable reply, never reissue the write.
+                // Only the exact commit can turn an unknown into a success.
+                Ok(_) | Err(BackendError::OutcomeUnknown | BackendError::Malformed) => {
+                    let entry = self
+                        .commit(&write.evidence.operation)
+                        .await
+                        .map_err(|_| BackendError::OutcomeUnknown)?;
+                    entry
+                        .replay(&id, &write.text, &write.key, &write.evidence)
+                        .map_err(|_| BackendError::OutcomeUnknown)
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 }
@@ -357,6 +434,113 @@ impl BackendPort for UdsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Either;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tatarus_core::{Sha256Digest, UnixMillis};
+    use tatarus_net::SocketMode;
+
+    // Fail the HTTP body after the resource handled the write. This loses
+    // the actual response without sleeping or relying on a short timeout.
+    struct LostReply;
+
+    impl hyper::body::Body for LostReply {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Ready(Some(Err(std::io::Error::other("reply lost"))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_is_resolved_only_from_the_matching_commit_without_a_second_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("backend.sock");
+        let listener = UdsListener::bind(&socket, SocketMode::OwnerOnly).unwrap();
+        let policy = PeerCredPolicy::current_process().unwrap();
+        let credential = BackendCredential::parse(&"c".repeat(48)).unwrap();
+        let client = UdsBackend::new(&socket, policy, credential.clone());
+        let store = Arc::new(MemoryBackend::new());
+        let id = RecordId::parse("example").unwrap();
+        let record = Record {
+            id: id.clone(),
+            body: "invoice".into(),
+            notes: Vec::new(),
+        };
+        let context = WriteContext::new(
+            OperationId::from_random([1; 16]),
+            Sha256Digest::from_bytes([2; 32]),
+            record.preview_digest().unwrap(),
+            Sha256Digest::from_bytes([3; 32]),
+            UnixMillis(i64::MAX),
+        );
+        store.seed(record).unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let store = store.clone();
+            let writes = writes.clone();
+            let lookups = lookups.clone();
+            move |request: Request<Incoming>, _: UdsPeer| {
+                let store = store.clone();
+                let credential = credential.clone();
+                let writes = writes.clone();
+                let lookups = lookups.clone();
+                async move {
+                    if request.method() == Method::POST {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let result = handle_backend(request, &store, &credential).await;
+                        result.map(|_| Either::Left(LostReply))
+                    } else {
+                        lookups.fetch_add(1, Ordering::SeqCst);
+                        handle_backend(request, &store, &credential)
+                            .await
+                            .map(Either::Right)
+                    }
+                }
+            }
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_uds(
+            listener,
+            policy,
+            ServerLimits::default(),
+            handler,
+            async {
+                stopped.await.ok();
+            },
+        ));
+        let write = |note: &str, evidence: &WriteContext| {
+            client.annotate(
+                &id,
+                NoteText::parse(note).unwrap(),
+                IdempotencyKey::parse("key").unwrap(),
+                evidence,
+            )
+        };
+        let result = write("paid", &context).await.unwrap();
+        assert!(result.replayed);
+        assert_eq!(store.journal()[0].note.id, result.note);
+        // A conflicting operation or an absent commit is not positive proof.
+        assert_eq!(
+            write("changed", &context).await,
+            Err(BackendError::OutcomeUnknown)
+        );
+        let mut other = context;
+        other.0.operation = OperationId::from_random([4; 16]);
+        assert_eq!(
+            write("paid", &other).await,
+            Err(BackendError::OutcomeUnknown)
+        );
+        assert_eq!(store.journal().len(), 1);
+        assert_eq!(writes.load(Ordering::SeqCst), 3);
+        assert_eq!(lookups.load(Ordering::SeqCst), 3);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
 
     #[test]
     fn the_credential_is_bounded_and_never_shown() {

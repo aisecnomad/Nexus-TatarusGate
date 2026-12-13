@@ -10,6 +10,9 @@
 //!
 //! Target: p99 at most 600 µs on the allow-minimal path (ADR 0028).
 
+#[path = "../tests/support/authority.rs"]
+mod authority;
+
 use std::collections::BTreeSet;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
@@ -174,7 +177,11 @@ fn make_request<'a>(
 ) -> EngineCallRequest<'a> {
     let mut scope = BTreeSet::new();
     scope.insert(ScopeName::parse("payments:write").unwrap());
+    let (grant, registry) = authority::fixture(txn, "usr_0000000000000001", &classes, effect);
     EngineCallRequest {
+        registry,
+        request_payload: raw_args,
+        task_grant: Some(grant),
         tenant_id: "bench-tenant",
         trace_id: trace,
         txn,
@@ -201,7 +208,6 @@ fn make_request<'a>(
         pod: None,
         scope,
         tree_taint: TaintView::Known(TaintFlags::CLEAN),
-        record_in_task_scope: true,
         mode: EnforcementMode::Gateway,
         high_assurance: false,
         hops_left: 2,
@@ -212,6 +218,7 @@ fn make_request<'a>(
         consult_advisor: false,
         operation_id: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
         target: Target {
+            audience: Some(authority::audience()),
             kind: TargetKind::Tool,
             classes: single_class(ActionClass::FinancialTransaction),
             effect: Effect::Destructive,
@@ -231,22 +238,22 @@ fn bench_evaluate_allow_minimal(c: &mut Criterion) {
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap();
     let raw_args: &[u8] = br#"{"amount_usd":49.99}"#;
     let classes = single_class(ActionClass::FinancialTransaction);
-    let now = tatarus_core::UnixMillis::from_secs(1_700_000_000);
+    let now = tatarus_core::UnixMillis::from_secs(1_800_000_000);
 
+    let req = make_request(
+        &compiled,
+        &trace,
+        &txn,
+        raw_args,
+        classes.clone(),
+        Effect::ReadOnly,
+        1,
+    );
     c.bench_function("evaluate_allow_minimal", |b| {
         b.iter_batched(
             || DecisionEngine::new(build_store_allow_only(&pschema), BudgetLedger::default()),
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
-                let req = make_request(
-                    &compiled,
-                    &trace,
-                    &txn,
-                    raw_args,
-                    classes.clone(),
-                    Effect::ReadOnly,
-                    1,
-                );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
             BatchSize::SmallInput,
@@ -261,22 +268,22 @@ fn bench_evaluate_allow_realistic(c: &mut Criterion) {
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000002").unwrap();
     let raw_args: &[u8] = br#"{"amount_usd":49.99}"#;
     let classes = single_class(ActionClass::FinancialTransaction);
-    let now = tatarus_core::UnixMillis::from_secs(1_700_000_000);
+    let now = tatarus_core::UnixMillis::from_secs(1_800_000_000);
 
+    let req = make_request(
+        &compiled,
+        &trace,
+        &txn,
+        raw_args,
+        classes.clone(),
+        Effect::Destructive,
+        1,
+    );
     c.bench_function("evaluate_allow_realistic", |b| {
         b.iter_batched(
             || DecisionEngine::new(build_store_realistic(&pschema), BudgetLedger::default()),
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
-                let req = make_request(
-                    &compiled,
-                    &trace,
-                    &txn,
-                    raw_args,
-                    classes.clone(),
-                    Effect::Destructive,
-                    1,
-                );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
             BatchSize::SmallInput,
@@ -291,22 +298,22 @@ fn bench_evaluate_deny_floor(c: &mut Criterion) {
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000003").unwrap();
     let raw_args: &[u8] = br#"{"amount_usd":99999.99}"#;
     let classes = single_class(ActionClass::FinancialTransaction);
-    let now = tatarus_core::UnixMillis::from_secs(1_700_000_000);
+    let now = tatarus_core::UnixMillis::from_secs(1_800_000_000);
 
+    let req = make_request(
+        &compiled,
+        &trace,
+        &txn,
+        raw_args,
+        classes.clone(),
+        Effect::Destructive,
+        1,
+    );
     c.bench_function("evaluate_deny_floor", |b| {
         b.iter_batched(
             || DecisionEngine::new(build_store_realistic(&pschema), BudgetLedger::default()),
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
-                let req = make_request(
-                    &compiled,
-                    &trace,
-                    &txn,
-                    raw_args,
-                    classes.clone(),
-                    Effect::Destructive,
-                    1,
-                );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
             BatchSize::SmallInput,
@@ -321,22 +328,22 @@ fn bench_evaluate_hold_approval(c: &mut Criterion) {
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000004").unwrap();
     let raw_args: &[u8] = br#"{"amount_usd":5000.00}"#;
     let classes = single_class(ActionClass::FinancialTransaction);
-    let now = tatarus_core::UnixMillis::from_secs(1_700_000_000);
+    let now = tatarus_core::UnixMillis::from_secs(1_800_000_000);
 
+    let req = make_request(
+        &compiled,
+        &trace,
+        &txn,
+        raw_args,
+        classes.clone(),
+        Effect::Destructive,
+        1,
+    );
     c.bench_function("evaluate_hold_approval", |b| {
         b.iter_batched(
             || DecisionEngine::new(build_store_realistic(&pschema), BudgetLedger::default()),
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
-                let req = make_request(
-                    &compiled,
-                    &trace,
-                    &txn,
-                    raw_args,
-                    classes.clone(),
-                    Effect::Destructive,
-                    1,
-                );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
             BatchSize::SmallInput,
@@ -351,13 +358,22 @@ fn bench_evaluate_budget_deny(c: &mut Criterion) {
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000005").unwrap();
     let raw_args: &[u8] = br#"{"amount_usd":49.99}"#;
     let classes = single_class(ActionClass::FinancialTransaction);
-    let now = tatarus_core::UnixMillis::from_secs(1_700_000_000);
+    let now = tatarus_core::UnixMillis::from_secs(1_800_000_000);
     let exhausted_policy = BudgetPolicy {
         unit_cap: 1,
         txn_call_cap: 200,
         window_secs: 60,
     };
 
+    let req = make_request(
+        &compiled,
+        &trace,
+        &txn,
+        raw_args,
+        classes.clone(),
+        Effect::ReadOnly,
+        1,
+    );
     c.bench_function("evaluate_budget_deny", |b| {
         b.iter_batched(
             || {
@@ -367,29 +383,11 @@ fn bench_evaluate_budget_deny(c: &mut Criterion) {
                 );
                 // Exhaust the budget with one call.
                 let mut advisor = NoOpAdvisor;
-                let req = make_request(
-                    &compiled,
-                    &trace,
-                    &txn,
-                    raw_args,
-                    classes.clone(),
-                    Effect::ReadOnly,
-                    1,
-                );
                 let _ = engine.evaluate_call(&req, &mut advisor, now);
                 engine
             },
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
-                let req = make_request(
-                    &compiled,
-                    &trace,
-                    &txn,
-                    raw_args,
-                    classes.clone(),
-                    Effect::ReadOnly,
-                    1,
-                );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
             BatchSize::SmallInput,

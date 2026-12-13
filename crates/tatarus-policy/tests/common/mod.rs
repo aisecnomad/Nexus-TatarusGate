@@ -96,6 +96,7 @@ pub(crate) fn classes(classes: &[ActionClass]) -> ActionClasses {
 /// user, with a clean tree and no arguments.
 pub(crate) fn input() -> DecisionInput {
     DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/refund-bot").unwrap(),
             entry: BackendName::parse("refund-bot").unwrap(),
@@ -118,6 +119,7 @@ pub(crate) fn input() -> DecisionInput {
             tree: TaintView::Known(TaintFlags::CLEAN),
             input: json!({}),
             arg_zones: json!({}),
+            task_grant: Default::default(),
             record_in_task_scope: true,
             mode: EnforcementMode::Gateway,
             high_assurance: false,

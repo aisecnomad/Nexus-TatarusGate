@@ -210,7 +210,7 @@ async fn real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_o
         .await
         .expect("2-of-3 mTLS quorum accepts intent")
         .into_parts();
-    assert_eq!(payload, PAYLOAD);
+    assert_eq!(payload.payload(), PAYLOAD);
     let intent_durable = open.intent().expect("durable intent");
     assert!(intent_durable.acks().len() >= 2);
 

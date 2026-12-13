@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use http::Method;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use tatarus_approval::{ExclusionContext, Ticket, payment::PaymentRoute};
+use tatarus_approval::{ExclusionContext, RetryCaller, Ticket, payment::PaymentRoute};
 use tatarus_core::limits::delegation::{
     CALLS_PER_TREE, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW, TOKEN_MAX_TTL, TREE_DEFAULT_TTL,
     TREE_MAX_TTL,
@@ -57,9 +57,10 @@ use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
     Limit, Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TARGETS, MintEntry,
-    MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend,
-    SpendError, Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError,
-    TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
+    MintError as CoreMintError, MintInputs, MintPorts, OperationEnvelope, Reservation, Scope,
+    Snapshot, Spend, SpendError, Standing, Stored, Target as CoreTarget, Total, TotalKey,
+    TotalsRead, TreeError, TreeRecord, TreeSpec, Unavailable, Version, WorkingKey,
+    mint as core_mint, sign as core_sign,
 };
 use tatarus_trust::{
     CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
@@ -729,20 +730,20 @@ pub struct ExchangeRequest {
     pub target_tool: Option<ToolName>,
     /// Requested attenuated scopes (`<=` approved agent grant for `target_backend`).
     pub requested_scopes: BTreeSet<ScopeName>,
-    /// Optional `(OperationId, request_digest)` for high-impact calls. The exchange is then
+    /// Optional `(OperationId, request_digest)` for a terminal dispatch. The exchange is then
     /// held to the dispatch intent on record for the operation, and mints its one token
     /// ([`TokenService::register_durable_intent`]). Required for a tool the entry file marks
     /// as high-impact or puts under a cumulative limit ([`MintError::OperationRequired`]).
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
-    /// The approval the call was held for, when policy held it: the ticket this service holds
-    /// and the subject the enforcement point recomputed. Needs `operation_binding`, and the
-    /// intent on record must have been written under the same approval. The service computes
-    /// `H` itself and redeems the ticket in the same step as the mint
+    /// Optional explicit ticket selector and subject for an in-process exchange.
+    /// For a wire exchange the service resolves the verified intent's approval
+    /// digest to a single ticket in its custody. Both paths require the final
+    /// bytes and recompute H against the ticket before committing redemption
     /// ([`TokenService::hold_approval_ticket`]).
     pub approval: Option<ApprovalEvidence>,
     /// The canonical bytes of the call's `tools/call` request: the bytes that will be
-    /// forwarded, whose digest is the one in `operation_binding`. Required for a tool under a
-    /// cumulative limit (`RMP-037`): the amount the call spends is read from them by
+    /// forwarded, whose digest is the one in `operation_binding`. Required for
+    /// an approved call and for a tool under a cumulative limit (`RMP-037`): the amount the call spends is read from them by
     /// [`tatarus_token::ToolLimit::spend`], and from nothing the caller says. Bytes that do
     /// not hash to the bound digest are refused ([`MintError::RequestDigestMismatch`]), and
     /// bytes with no operation binding are refused as a malformed request.
@@ -1117,10 +1118,19 @@ pub enum MintError {
     Random(#[from] RandomError),
 }
 
+/// The decision facts that cannot be supplied by a caller at exchange time.
+struct IntentDecision {
+    tool_pin: Sha256Digest,
+    idempotency_key_digest: Option<Sha256Digest>,
+    registry_version: u64,
+    policy_bundle_versions: BTreeMap<Namespace, u64>,
+}
+
 /// A dispatch intent as it is offered to the store: what a mint is held to, and what decides
 /// whether the store takes it.
 struct OfferedIntent {
     intent: Intent,
+    decision: IntentDecision,
     /// The Registry entry the call is for.
     backend: BackendName,
     /// The tool the call is for.
@@ -1134,6 +1144,7 @@ struct OfferedIntent {
 
 /// The first dispatch intent the service read for an operation.
 struct HeldIntent {
+    decision: IntentDecision,
     /// What a mint for the operation is checked against.
     intent: Intent,
     /// The Registry entry the call is for. The exchange names the same one.
@@ -1266,6 +1277,7 @@ impl TransactionalStore {
         }
         let OfferedIntent {
             intent,
+            decision,
             backend,
             tool,
             record,
@@ -1311,6 +1323,7 @@ impl TransactionalStore {
             intent.operation.clone(),
             HeldIntent {
                 intent,
+                decision,
                 backend,
                 tool,
                 record,
@@ -1394,6 +1407,10 @@ struct ActiveMintSession<'a> {
     merged_isolation: StateIsolation,
     direct_actor_pop_at: Option<UnixMillis>,
     recorded: Option<MintRecord>,
+    approvals: &'a mut ApprovalDesk,
+    approval: Option<&'a ApprovalEvidence>,
+    approval_use: Option<ApprovalUse>,
+    now: UnixMillis,
 }
 
 impl MintPorts for ActiveMintSession<'_> {
@@ -1484,6 +1501,27 @@ impl MintPorts for ActiveMintSession<'_> {
             return Ok(Committed::Conflict);
         }
 
+        // All fallible store checks passed. Redeem under the same exclusive
+        // service borrow as the operation, reservations and mint counters.
+        // A rejected exchange, signing failure or CAS conflict leaves the
+        // approval available for the original call.
+        if let Some(evidence) = self.approval {
+            let (operation, _) = self
+                .pending_meta
+                .operation_binding
+                .as_ref()
+                .ok_or(Unavailable)?;
+            let redemption = self
+                .approvals
+                .redeem(
+                    &evidence.ticket_id,
+                    &evidence.subject,
+                    operation.clone(),
+                    self.now,
+                )
+                .map_err(|_| Unavailable)?;
+            self.approval_use = Some(redemption.approval_use);
+        }
         *stored_tree = commit.tree.clone();
         *stored_ver = Version(stored_ver.0.saturating_add(1));
         txn_rec.calls_minted = txn_rec.calls_minted.saturating_add(1);
@@ -2508,8 +2546,8 @@ impl TokenService {
     /// ([`ExchangeRequest::operation_binding`]) reads it before anything is minted. The
     /// exchange is refused with [`CoreMintError::NoIntent`] when none is held, and with
     /// [`CoreMintError::IntentMismatch`] when the one held is for another tree, user, caller,
-    /// target or request, was not written as high-impact, or has less than two seconds left
-    /// to its call deadline (`F118-1`). The target is the resource, the Registry entry and
+    /// target or request, was written as low impact without the exact signed internal read
+    /// declaration, or has less than two seconds left to its call deadline (`F118-1`). The target is the resource, the Registry entry and
     /// the tool: the exchange names all three as the intent does, so the tool the revocation
     /// list is asked about is the tool the enforcement point decided on. The token expires
     /// no later than the call deadline. One token is minted for an operation: a second
@@ -2584,6 +2622,12 @@ impl TokenService {
         let statement = intent.statement();
         let operation = || statement.operation_id.clone();
         let offered = OfferedIntent {
+            decision: IntentDecision {
+                tool_pin: statement.tool_pin,
+                idempotency_key_digest: statement.idempotency_key_digest,
+                registry_version: statement.registry_version,
+                policy_bundle_versions: statement.policy_bundle_versions.as_map().clone(),
+            },
             intent: Intent {
                 operation: operation(),
                 txn: statement.txn.clone(),
@@ -2607,6 +2651,16 @@ impl TokenService {
                 IntentRefused::OutsideCallWindow => MintError::IntentOutsideCallWindow(operation()),
                 IntentRefused::Full => MintError::TooManyIntents(operation()),
             })
+    }
+
+    /// Whether the verified feed has delivered this exact WAL record without
+    /// a conflicting intent. The exchange still checks all fields, time and
+    /// single use under the service lock before issuing a token.
+    #[must_use]
+    pub fn holds_intent(&self, operation: &OperationId, digest: Sha256Digest) -> bool {
+        self.store
+            .intent_for(operation)
+            .is_some_and(|held| held.record == digest)
     }
 
     /// Records what became of a call under cumulative limits: the outcome that closed its
@@ -2837,7 +2891,7 @@ impl TokenService {
         self.expire_trees(now);
         // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
         revocations.check_workload(&req.edge_caller)?;
-        // A token for one operation is the token of a high-impact call, and is minted only
+        // A token for one operation is a terminal dispatch credential, minted only
         // against that call's dispatch intent. An intent names its tree, and this tree has no
         // name until it is opened below, so none can be on record. The exchange checks one.
         if req.operation_binding.is_some() {
@@ -3034,6 +3088,7 @@ impl TokenService {
         };
 
         let claims = DelegationClaims {
+            operation: None,
             iss: self.issuer_uri.clone(),
             sub: req.sub.clone(),
             client_id: client_id.clone(),
@@ -3534,6 +3589,31 @@ impl TokenService {
         })
     }
 
+    fn internal_read(&self, req: &ExchangeRequest) -> bool {
+        // The caller cannot downgrade an exchange by choosing a flag. Both
+        // the independently read WAL intent and the signed catalog must name
+        // the same internal read. A high-assurance tree always needs proof.
+        req.operation_binding
+            .as_ref()
+            .is_some_and(|(operation, digest)| {
+                let Some(held) = self.store.intent_for(operation) else {
+                    return false;
+                };
+                let read_scope = self
+                    .catalog
+                    .backend_by_name(&held.backend)
+                    .and_then(|entry| entry.read_only_tools.get(&held.tool));
+                !held.intent.high_impact
+                    && held.intent.approval.is_none()
+                    && req.approval.is_none()
+                    && held.backend == req.target_backend
+                    && Some(&held.tool) == req.target_tool.as_ref()
+                    && held.intent.request == *digest
+                    && req.requested_scopes.len() == 1
+                    && read_scope.is_some_and(|scope| req.requested_scopes.contains(scope))
+            })
+    }
+
     /// Check the audience, parent binding, tree, session and proof window.
     fn exchange_tree(
         &self,
@@ -3607,8 +3687,8 @@ impl TokenService {
             return Err(MintError::TreeExpiredOrExhausted);
         }
 
-        let effective_high_assurance =
-            txn_snapshot.high_assurance || req.operation_binding.is_some();
+        let effective_high_assurance = txn_snapshot.high_assurance
+            || (req.operation_binding.is_some() && !self.internal_read(req));
         if actor_proof == ActorProof::EndpointVouched && effective_high_assurance {
             return Err(MintError::HighAssuranceRequiresFreshPop);
         }
@@ -3823,7 +3903,7 @@ impl TokenService {
     }
 
     /// Validate the intent in field order and cap the token at the call deadline.
-    fn intent_lifetime(
+    fn intent_authority(
         &self,
         req: &ExchangeRequest,
         parent: &DelegationClaims,
@@ -3831,8 +3911,8 @@ impl TokenService {
         target_uri: &ResourceUri,
         approval_h: Option<Sha256Digest>,
         now: UnixMillis,
-    ) -> Result<Option<Duration>, MintError> {
-        // F118-1: an exchange that names an operation is for a high-impact call, so it is
+    ) -> Result<(Option<Duration>, Option<OperationEnvelope>), MintError> {
+        // F118-1: an exchange that names an operation, including a low-impact read, is
         // held to the dispatch intent on record for that operation: field by field as
         // `Plan::bind` (`tatarus-token/src/mint.rs`) holds a mint under cumulative limits,
         // and to the Registry entry and the tool the intent names. The core mint below reads
@@ -3840,7 +3920,7 @@ impl TokenService {
         // and the tool, so the check is made here for every bound exchange. An operation with
         // no intent, with two, or with one for another call mints nothing. Whether the
         // operation already has its token is asked where the token is stored (`commit`).
-        let lifetime = match &req.operation_binding {
+        let (lifetime, envelope) = match &req.operation_binding {
             Some((operation, request_digest)) => {
                 let held = self
                     .store
@@ -3858,7 +3938,10 @@ impl TokenService {
                     (intent.actor == *actor_spiffe, IntentField::Actor),
                     (same_target, IntentField::Target),
                     (intent.request == *request_digest, IntentField::Request),
-                    (intent.high_impact, IntentField::HighImpact),
+                    (
+                        intent.high_impact || self.internal_read(req),
+                        IntentField::HighImpact,
+                    ),
                     (
                         time_left >= MIN_TIME_BEFORE_CALL_DEADLINE,
                         IntentField::Deadline,
@@ -3871,19 +3954,51 @@ impl TokenService {
                 if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
                     return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
                 }
-                // The token is for that one call, so it expires no later than the call must
-                // have ended.
-                Some(time_left.min(TOKEN_MAX_TTL))
+                // The WAL supplies all decision facts. The sole additional
+                // precondition comes from the ticket we independently verify.
+                let envelope = OperationEnvelope {
+                    operation_id: intent.operation.clone(),
+                    request_digest: intent.request,
+                    intent_digest: held.record,
+                    backend: held.backend.clone(),
+                    tool: held.tool.clone(),
+                    tool_pin: held.decision.tool_pin,
+                    registry_version: held.decision.registry_version,
+                    policy_bundle_versions: held.decision.policy_bundle_versions.clone(),
+                    expected_preview: req
+                        .approval
+                        .as_ref()
+                        .and_then(|evidence| evidence.subject.preview.digest().copied()),
+                };
+                let mut lifetime = time_left.min(TOKEN_MAX_TTL);
+                if let Some(evidence) = &req.approval {
+                    let bytes = req.canonical_request.as_deref().ok_or_else(|| {
+                        MintError::RequestBytesRequired {
+                            backend: held.backend.clone(),
+                            tool: held.tool.clone(),
+                        }
+                    })?;
+                    self.approvals.check_request(
+                        &evidence.subject,
+                        &envelope,
+                        held.decision.idempotency_key_digest,
+                        &req.requested_scopes,
+                        bytes,
+                        now,
+                    )?;
+                    lifetime = lifetime.min(evidence.subject.expires_at.since(now));
+                }
+                (Some(lifetime), Some(envelope))
             }
-            None => None,
+            None => (None, None),
         };
-        Ok(lifetime)
+        Ok((lifetime, envelope))
     }
 
     /// The one exchange, with or without a proof.
     fn exchange_inner(
         &mut self,
-        req: ExchangeRequest,
+        mut req: ExchangeRequest,
         roots: &TrustRoots,
         revocations: &RevocationSet,
         proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)>,
@@ -3907,6 +4022,18 @@ impl TokenService {
         )?;
         let parent = verified_parent.claims();
 
+        // The service may resolve the digest to a ticket already in its
+        // custody. It still verifies both the subject and the request below.
+        if req.approval.is_none()
+            && req.canonical_request.is_some()
+            && let Some((operation, _)) = req.operation_binding.as_ref()
+            && let Some(h) = self
+                .store
+                .intent_for(operation)
+                .and_then(|held| held.intent.approval)
+        {
+            req.approval = self.approvals.evidence_for(h);
+        }
         let peer = self.exchange_peer(&req, revocations, proof_ctx, now)?;
         let tree = self.exchange_tree(&req, parent, &peer, now)?;
         let (target_uri, target_is_agentic, policy_max) =
@@ -3962,8 +4089,8 @@ impl TokenService {
 
         let approval_h =
             self.exchange_approval_digest(&req, parent, actor_spiffe, &target_uri, now)?;
-        let lifetime =
-            self.intent_lifetime(&req, parent, actor_spiffe, &target_uri, approval_h, now)?;
+        let (lifetime, envelope) =
+            self.intent_authority(&req, parent, actor_spiffe, &target_uri, approval_h, now)?;
         let lifetime = session_limited_lifetime(lifetime, tree.session_bound, now)?;
         let bound_operation = req
             .operation_binding
@@ -3974,30 +4101,28 @@ impl TokenService {
             scope: Some(requested_scope.to_claim()),
             lifetime,
         };
-        // The ticket is marked redeemed here and the token that carries `H` is minted right
-        // after, as one step of this service (`ADR 0012`). Every check of this service that
-        // needs no store is above this line. Below it, a delegation rule the core mint refuses
-        // on, or a store, key or signing failure, leaves a redeemed ticket with no token: that
-        // call needs a new approval, and the ticket is never released for a second mint. The
-        // order fails closed: no token is ever released against a ticket that is not redeemed.
-        let redemption = match (&req.approval, approval_h, &req.operation_binding) {
-            (Some(evidence), Some(h), Some((operation, _))) => {
-                let redemption = self.approvals.redeem(
-                    &evidence.ticket_id,
-                    &evidence.subject,
-                    operation.clone(),
+        // Verify under the service's own Registry before signing. The
+        // signature remains private until commit redeems this exact ticket.
+        let approved = req
+            .approval
+            .as_ref()
+            .map(|evidence| {
+                self.approvals.prepare(
+                    evidence,
+                    RetryCaller {
+                        sub: &parent.sub,
+                        txn: &parent.txn,
+                        actor: actor_spiffe,
+                    },
                     now,
-                )?;
-                // The ticket compared the subject with its own `H`; this holds by construction
-                // and is checked so that the claim is never a digest the ticket did not sign.
-                if redemption.h != h {
-                    return Err(MintError::Approval(ApprovalRefusal::OtherCall));
-                }
-                Some(redemption)
-            }
-            _ => None,
-        };
+                )
+            })
+            .transpose()?;
+        if approved != approval_h {
+            return Err(ApprovalRefusal::OtherCall.into());
+        }
         let inputs = MintInputs {
+            operation: envelope.as_ref(),
             issuer: &self.issuer_uri,
             caller: &core_caller,
             audience_identity: tree.audience_spiffe.as_ref(),
@@ -4009,10 +4134,8 @@ impl TokenService {
             // for a backend the entry file does not mark a sink.
             taint: TaintView::Unknown,
             revoked: false,
-            // The `H` of the ticket this exchange redeemed, or none. Never the intent's
-            // `approval_h` or a value from the request: those are a node's claims, and only a
-            // digest the service computed and the ticket signed for goes here.
-            approval: redemption.as_ref().map(|redemption| redemption.h),
+            // The verified ticket's H, never a digest copied from the node.
+            approval: approved,
             limits: &budget.limits,
             spend: budget.spend,
         };
@@ -4051,6 +4174,10 @@ impl TokenService {
             merged_isolation,
             direct_actor_pop_at: direct_pop,
             recorded: None,
+            approvals: &mut self.approvals,
+            approval: req.approval.as_ref(),
+            approval_use: None,
+            now,
         };
 
         let issued = core_mint(
@@ -4078,7 +4205,7 @@ impl TokenService {
             mint_record,
             charge: budget.charge,
             takeback: Takeback::Exchange,
-            approval_use: redemption.map(|redemption| redemption.approval_use),
+            approval_use: session.approval_use,
         })
     }
 
@@ -4299,6 +4426,7 @@ impl TokenService {
 
         let jti = Jti::from_random(random_array::<16>()?);
         let claims = DelegationClaims {
+            operation: None,
             iss: self.issuer_uri.clone(),
             sub: prev.sub.clone(),
             client_id: prev.client_id,
@@ -4673,6 +4801,15 @@ mod intent_store_tests {
     fn offered(n: u8, record: u8, written_at: UnixMillis, deadline: UnixMillis) -> OfferedIntent {
         let parse = |error: &dyn std::fmt::Display| -> ! { panic!("{error}") };
         OfferedIntent {
+            decision: IntentDecision {
+                tool_pin: Sha256Digest::from_bytes([n; 32]),
+                idempotency_key_digest: None,
+                registry_version: 1,
+                policy_bundle_versions: BTreeMap::from([(
+                    Namespace::parse("platform").unwrap_or_else(|err| parse(&err)),
+                    1,
+                )]),
+            },
             intent: Intent {
                 operation: operation(n),
                 txn: Txn::parse("del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001")

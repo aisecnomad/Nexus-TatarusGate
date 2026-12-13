@@ -69,6 +69,7 @@ pub(crate) fn intent(node: &SpiffeId, n: u8, time: UnixMillis) -> DispatchIntent
         idempotency_key_digest: None,
         tool_pin: Sha256Digest::from_bytes([50; 32]),
         registry_version: 3,
+        task_grant_digest: None,
         policy_bundle_versions: BundleVersions::new(std::iter::once((platform, 4)).collect())
             .unwrap(),
         revocation_seq: 12,

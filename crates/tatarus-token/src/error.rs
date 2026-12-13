@@ -88,8 +88,7 @@ pub enum ExchangeError {
     ScopeTooWide,
     /// The mint needs an approval: the scope includes one the Registry marks
     /// destructive, or the target is an external sink and the tree holds both
-    /// untrusted content and sensitive data. Approvals are not built, so this
-    /// mint is refused.
+    /// untrusted content and sensitive data.
     #[error("an approval is required")]
     ApprovalRequired,
     /// The target is an agent and the parent token has no hops left.

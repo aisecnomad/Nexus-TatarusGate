@@ -20,7 +20,7 @@ use tatarus_pep::{Caller, Port, PortFailure, TargetKind};
 use tatarus_registry::{Audience, Registry};
 use tatarus_token_api::wire::{
     ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, ExchangeBody, MAX_CHAIN_CERTIFICATES,
-    TOKEN_EXCHANGE_GRANT,
+    OperationBody, TOKEN_EXCHANGE_GRANT,
 };
 use tatarus_token_api::{AnswerFault, CallError, Issued, TokenServiceClient};
 use tokio::runtime::Handle;
@@ -136,6 +136,9 @@ impl ExchangeRoutes for RegistryRoutes {
                 .action_classes()
                 .iter()
                 .eq([tatarus_core::ActionClass::InternalRecord])
+            && registered.backend_enforces_preview_digest
+            && (registered.preview_supported == Some(true) || registered.preview_tool.is_some())
+            && registered.record_argument.as_deref() == Some("record_id")
             && registered.idempotent()
             && registered.idempotency_key_argument.as_deref() == Some("idempotency_key")
             && task.pin == registered.pin.digest
@@ -311,8 +314,7 @@ pub enum ExchangeFailure {
     FactsMismatch,
     /// The audience is not a backend this port exchanges for, or the tool has no scope in force.
     NotExchangeable,
-    /// The call is a high-impact one. Its exchange needs the request's bytes and the agent's
-    /// request-bound proof, which the request path does not hand this port.
+    /// High-impact action classes are outside the pilot exchange profile.
     HighImpactNotServed,
     /// The Token Service call failed. The refusal or fault is the service's.
     Service(CallError),
@@ -333,15 +335,10 @@ pub enum ExchangeFailure {
 /// those with what the call needs and refuses a credential that differs, so the port must pass the
 /// service's own answer through and never the values it asked for.
 ///
-/// # What it does not serve
-///
-/// - Writes outside the exact, separately signed annotation pilot, and
-///   calls to agents needing their own proofs. Refused as
-///   [`ExchangeFailure::NotExchangeable`].
-/// - A high-impact call, whose exchange names its operation and, under a cumulative limit, carries
-///   the canonical request. `TokenExchangeRequest` holds only the request's digest, so the port
-///   cannot supply them, and the service would refuse without them. Refused as
-///   [`ExchangeFailure::HighImpactNotServed`].
+/// Each exchange binds the operation, the acknowledged intent and the final bytes. A
+/// signed annotation must additionally have current reversal evidence, an approved precondition,
+/// and the agent's request-bound proof. The port refuses agent delegation and high-impact
+/// classes, and accepts no fallback to a read for a write.
 ///
 /// The request path is synchronous and the client is not. The port runs the call on the runtime it
 /// is given and blocks its own thread for at most `wait`. Run the request path on a thread that
@@ -439,8 +436,13 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
         if facts.target != *request.audience {
             return Err(ExchangeFailure::FactsMismatch);
         }
+        let write = request.target.effect.is_write();
         if request.target.kind != TargetKind::Tool
-            || request.target.effect == tatarus_core::Effect::Destructive
+            || (write
+                && (request.target.effect != tatarus_core::Effect::Additive
+                    || facts.approval_h.is_none()
+                    || facts.proof.as_ref().is_none_or(String::is_empty)))
+            || (!write && (facts.approval_h.is_some() || facts.proof.is_some()))
         {
             return Err(ExchangeFailure::NotExchangeable);
         }
@@ -448,6 +450,8 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
             return Err(ExchangeFailure::HighImpactNotServed);
         }
         if facts.digest != *request.request_digest
+            || facts.policy_version != Some(request.policy_version)
+            || facts.registry_version != request.registry_version
             || facts.resolved != *request.target
             || facts.actor != *id
             || facts.txn != verified.txn
@@ -475,6 +479,13 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
             tatarus_core::Effect::Additive | tatarus_core::Effect::Destructive => None,
         }
         .ok_or(ExchangeFailure::NotExchangeable)?;
+        let proof = facts
+            .proof
+            .map(|compact_proof| tatarus_token_api::wire::ProofBody {
+                compact_proof,
+                method: "POST".to_owned(),
+                body: tatarus_crypto::b64url_encode(&facts.body),
+            });
         Ok(ExchangeBody {
             grant_type: TOKEN_EXCHANGE_GRANT.to_owned(),
             subject_token: subject_token.expose().to_owned(),
@@ -483,13 +494,19 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
             audience: backend,
             tool: Some(facts.tool),
             scope: BTreeSet::from([scope]),
-            operation: None,
-            canonical_request: None,
+            operation: Some(OperationBody {
+                operation_id: request.operation.clone(),
+                request_digest: facts.digest,
+                intent_digest: Some(facts.intent_digest.ok_or(ExchangeFailure::NoFacts)?),
+            }),
+            canonical_request: facts
+                .approval_h
+                .map(|_| tatarus_crypto::b64url_encode(&facts.body)),
             actor: Some(ActorBody {
                 spiffe_id: self.actor.spiffe_id.clone(),
                 pod_uid: self.actor.pod_uid.clone(),
                 certificate_chain: self.actor.chain.clone(),
-                proof: None,
+                proof,
             }),
         })
     }

@@ -32,12 +32,15 @@
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue};
 use tatarus_canon::{Object, Value, to_canonical_bytes};
+use tatarus_core::ToolName;
 
 use crate::error::HeaderFault;
 use crate::handshake::HandshakeError;
 use crate::header::{METHOD_HEADER, NAME_HEADER, PROTOCOL_VERSION_HEADER, encode_mirrored};
-use crate::jsonrpc::RequestId;
-use crate::meta::{Implementation, KEY_CLIENT_CAPABILITIES, KEY_CLIENT_INFO, KEY_PROTOCOL_VERSION};
+use crate::jsonrpc::{Envelope, RequestId, parse_envelope};
+use crate::meta::{
+    Implementation, KEY_CLIENT_CAPABILITIES, KEY_CLIENT_INFO, KEY_PROTOCOL_VERSION, ModernMeta,
+};
 use crate::method::Method;
 use crate::request::{
     CancelledNotification, InitializeRequest, ToolsListRequest, VerifiedToolsCall,
@@ -332,6 +335,43 @@ pub fn forward_tools_list(
         headers,
         &request_message(request.id(), Method::ToolsList, params),
     ))
+}
+
+/// Checks a final JSON-RPC body against the tool and arguments evaluated by
+/// policy or signed in an approval. Both eras require a valid request ID.
+/// Only a modern call carries the metadata rebuilt by [`forward_tools_call`].
+#[must_use]
+pub fn matches_forwarded_tools_call(body: &[u8], tool: &ToolName, arguments: &Value) -> bool {
+    let Ok(Envelope {
+        id: Some(_),
+        method,
+        params: Some(params),
+    }) = parse_envelope(body)
+    else {
+        return false;
+    };
+    method == Method::ToolsCall.as_str()
+        && params.get("name").and_then(Value::as_str) == Some(tool.as_str())
+        && arguments.as_object().is_some()
+        && params.get("arguments") == Some(arguments)
+        && params
+            .iter()
+            .all(|(key, _)| matches!(key, "name" | "arguments" | "_meta"))
+        && params.get("_meta").is_none_or(matches_forwarded_meta)
+}
+
+fn matches_forwarded_meta(value: &Value) -> bool {
+    let Some(meta) = value.as_object() else {
+        return false;
+    };
+    let Ok(parsed) = ModernMeta::parse(meta) else {
+        return false;
+    };
+    // The inbound parser ignores extensions. Rebuild with the same outbound
+    // formatter to exclude every field the gateway would have stripped.
+    parsed.client_info().is_some_and(|gateway| {
+        *meta == modern_meta(parsed.revision(), gateway, Some(parsed.trace()))
+    })
 }
 
 /// `tools/call` for the tool server, built from a call whose mirrored headers

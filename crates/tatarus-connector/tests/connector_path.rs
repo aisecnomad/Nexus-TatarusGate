@@ -12,6 +12,8 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{
@@ -19,13 +21,18 @@ use common::{
     tools_call,
 };
 use http::StatusCode;
-use tatarus_connector::{Connector, MAX_NOTES_PER_RECORD, MemoryBackend, TokenTrust};
+use tatarus_connector::{
+    Annotation, BackendError, BackendFuture, BackendPort, Connector, IdempotencyKey, JournalEntry,
+    MAX_NOTES_PER_RECORD, MemoryBackend, NoteText, Record, RecordId, TokenTrust, WriteContext,
+};
+use tatarus_core::{Namespace, OperationId};
 use tatarus_net::PeerIdentity;
+use tatarus_token_service::MintedToken;
 
 struct Path {
     world: World,
     svc: tatarus_token_service::TokenService,
-    backend: std::sync::Arc<MemoryBackend>,
+    backend: Arc<MemoryBackend>,
     connector: Connector,
     gateway: PeerIdentity,
     agent: PeerIdentity,
@@ -35,7 +42,7 @@ impl Path {
     async fn new() -> Self {
         let world = World::new();
         let svc = world.token_service();
-        let backend = backend();
+        let backend = backend(world.clock.clone());
         let connector = world.connector(&svc, backend.clone());
         let gateway = world.gateway_peer().await;
         let agent = world.agent_peer().await;
@@ -49,6 +56,31 @@ impl Path {
         }
     }
 
+    fn bound(&mut self, body: &str) -> String {
+        self.world
+            .bound(&mut self.svc, &self.gateway, &self.agent, body, None)
+            .compact_jws
+    }
+
+    async fn approved(&mut self, body: &str) -> String {
+        self.approved_credential(body).await.compact_jws
+    }
+
+    async fn approved_credential(&mut self, body: &str) -> MintedToken {
+        let record = self
+            .backend
+            .read(&RecordId::parse("inv-2026-001").unwrap())
+            .await
+            .unwrap();
+        self.world.bound(
+            &mut self.svc,
+            &self.gateway,
+            &self.agent,
+            body,
+            Some(record.preview_digest().unwrap()),
+        )
+    }
+
     fn credential(&mut self, scopes: &[&str]) -> String {
         self.world
             .credential(&mut self.svc, &self.gateway, &self.agent, scopes, T0)
@@ -59,7 +91,7 @@ impl Path {
 #[tokio::test]
 async fn the_read_returns_the_record_to_the_gateway_with_a_read_credential() {
     let mut path = Path::new().await;
-    let token = path.credential(&["records:read"]);
+    let token = path.bound(&get_record(1, "inv-2026-001"));
     let response = path
         .connector
         .handle(
@@ -84,8 +116,8 @@ async fn the_read_returns_the_record_to_the_gateway_with_a_read_credential() {
 #[tokio::test]
 async fn the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_write() {
     let mut path = Path::new().await;
-    let token = path.credential(&["records:write"]);
     let request = annotate(2, "inv-2026-001", "paid in full", "k-0001");
+    let token = path.approved(&request).await;
 
     let first = path
         .connector
@@ -121,16 +153,127 @@ async fn the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_w
     assert_eq!(path.backend.journal().len(), 1);
 }
 
+fn signed_annotation(
+    task: &tatarus_token_service::annotation::AnnotationTask,
+) -> Arc<tatarus_token_service::annotation::AnnotationGrant> {
+    use tatarus_canon::canonical_bytes_of;
+    use tatarus_crypto::{SignatureAlgorithm, SigningKey, dsse};
+    use tatarus_token_service::annotation::{AnnotationGrant, PAYLOAD_TYPE};
+
+    let key = || SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let (workflow, entitlement, sender) = (key(), key(), key());
+    let pins = [
+        workflow.public_key(),
+        entitlement.public_key(),
+        sender.public_key(),
+    ];
+    let envelope = dsse::sign(
+        PAYLOAD_TYPE,
+        &canonical_bytes_of(task).unwrap(),
+        &[&workflow, &entitlement, &sender],
+    )
+    .unwrap();
+    Arc::new(
+        AnnotationGrant::verify(&canonical_bytes_of(&envelope).unwrap(), pins, task.issued)
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn the_deployed_connector_needs_both_the_exact_task_and_the_approved_operation() {
+    use tatarus_core::UnixMillis;
+    use tatarus_crypto::sha256;
+    use tatarus_token_service::annotation::AnnotationTask;
+
+    let mut path = Path::new().await;
+    let body = annotate(2, "inv-2026-001", "settled", "k-deployed");
+    let record = path
+        .backend
+        .read(&RecordId::parse("inv-2026-001").unwrap())
+        .await
+        .unwrap();
+    let (token, parent) = path.world.bound_with_parent(
+        &mut path.svc,
+        &path.gateway,
+        &path.agent,
+        &body,
+        Some(record.preview_digest().unwrap()),
+    );
+    let claims = &token.claims;
+    let op = claims.operation.as_ref().unwrap();
+    let expires = T0.plus(Duration::from_secs(8));
+    assert!(expires < UnixMillis::from_secs(claims.exp));
+    let task = || AnnotationTask {
+        tenant: Namespace::parse("finance").unwrap(),
+        actor: path.agent.spiffe_id().clone(),
+        pod: path.agent.pod_uid().unwrap().clone(),
+        gateway: *path.gateway.certificate_thumbprint(),
+        subject: claims.sub.clone(),
+        txn: claims.txn.clone(),
+        audience: path.world.resource(),
+        pin: op.tool_pin,
+        parent,
+        request: sha256(body.as_bytes()),
+        issued: T0,
+        expires,
+    };
+    let connector = |grant| {
+        path.world
+            .connector(&path.svc, path.backend.clone())
+            .with_annotation_task(grant)
+    };
+    let call = || mcp(&body, Some(&token.compact_jws));
+    for grant in [
+        None,
+        Some(signed_annotation(&AnnotationTask {
+            pin: sha256(b"other"),
+            ..task()
+        })),
+        Some(signed_annotation(&AnnotationTask {
+            tenant: Namespace::parse("other").unwrap(),
+            ..task()
+        })),
+        Some(signed_annotation(&AnnotationTask {
+            pod: pod(OTHER_POD),
+            ..task()
+        })),
+        Some(signed_annotation(&AnnotationTask {
+            request: sha256(b"other"),
+            ..task()
+        })),
+        Some(signed_annotation(&AnnotationTask {
+            gateway: sha256(b"other"),
+            ..task()
+        })),
+    ] {
+        let response = connector(grant).handle(call(), &path.gateway).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(path.backend.journal().is_empty());
+    }
+    let permitted = connector(Some(signed_annotation(&task())));
+    assert_eq!(
+        permitted.handle(call(), &path.gateway).await.status(),
+        StatusCode::OK
+    );
+    let commit = path.backend.commit(&op.operation_id).unwrap();
+    assert_eq!(commit.evidence.expires_at, expires);
+    assert_eq!(Some(commit.evidence.approval_h), claims.approval);
+
+    // A signed task expiring earlier than its token stops a retry at the same instant.
+    path.world.clock.set(expires);
+    let refused = permitted.handle(call(), &path.gateway).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(path.backend.journal().len(), 1);
+}
+
 #[tokio::test]
 async fn the_operator_can_reverse_the_write_and_the_agent_cannot() {
     let mut path = Path::new().await;
-    let token = path.credential(&["records:write", "records:read"]);
+    let request = annotate(1, "inv-2026-001", "paid", "k-1");
+    let token = path.approved(&request).await;
     let written = path
         .connector
-        .handle(
-            mcp(&annotate(1, "inv-2026-001", "paid", "k-1"), Some(&token)),
-            &path.gateway,
-        )
+        .handle(mcp(&request, Some(&token)), &path.gateway)
         .await;
     let written = body_json(written).await;
     let note = written["result"]["structuredContent"]["note"]
@@ -139,7 +282,7 @@ async fn the_operator_can_reverse_the_write_and_the_agent_cannot() {
 
     // There is no tool that retracts. A call to one is refused before the
     // credential is even looked at.
-    let token2 = path.credential(&["records:write", "records:read"]);
+    let token2 = path.bound(&get_record(3, "inv-2026-001"));
     let retract = path
         .connector
         .handle(
@@ -184,8 +327,8 @@ async fn the_operator_can_reverse_the_write_and_the_agent_cannot() {
 #[tokio::test]
 async fn a_credential_is_refused_unless_minted_for_this_connector_and_this_peer() {
     let mut path = Path::new().await;
-    let token = path.credential(&["records:read", "records:write"]);
     let request = get_record(1, "inv-2026-001");
+    let token = path.bound(&request);
 
     // No credential.
     let none = path
@@ -274,7 +417,7 @@ async fn an_agent_presenting_its_own_direct_exchanged_credential_is_refused() {
 
     // The gateway's own exchange of the same root is what the connector
     // serves.
-    let token = path.credential(&["records:read"]);
+    let token = path.bound(&request);
     let served = path
         .connector
         .handle(mcp(&request, Some(&token)), &path.gateway)
@@ -287,8 +430,8 @@ async fn an_agent_presenting_its_own_direct_exchanged_credential_is_refused() {
 #[tokio::test]
 async fn a_trust_reload_changes_the_gateway_set_and_keeps_spent_credentials() {
     let mut path = Path::new().await;
-    let token = path.credential(&["records:write"]);
     let write = annotate(1, "inv-2026-001", "paid", "key-reload");
+    let token = path.approved(&write).await;
     let first = path
         .connector
         .handle(mcp(&write, Some(&token)), &path.gateway)
@@ -300,11 +443,11 @@ async fn a_trust_reload_changes_the_gateway_set_and_keeps_spent_credentials() {
     without.forwarding_gateways.clear();
     path.connector.authorizer().replace_trust(without);
     assert!(path.connector.authorizer().forwarding_gateways().is_empty());
-    let fresh = path.credential(&["records:read"]);
+    let fresh = path.bound(&get_record(3, "inv-2026-001"));
     let refused = path
         .connector
         .handle(
-            mcp(&get_record(2, "inv-2026-001"), Some(&fresh)),
+            mcp(&get_record(3, "inv-2026-001"), Some(&fresh)),
             &path.gateway,
         )
         .await;
@@ -343,36 +486,26 @@ async fn a_trust_reload_changes_the_gateway_set_and_keeps_spent_credentials() {
 async fn a_full_record_refuses_the_next_write_and_stays_readable() {
     let mut path = Path::new().await;
     for n in 0..MAX_NOTES_PER_RECORD {
-        let token = path.credential(&["records:write"]);
+        let request = annotate(1, "inv-2026-001", &format!("note {n}"), &format!("key-{n}"));
+        let token = path.approved(&request).await;
         let written = path
             .connector
-            .handle(
-                mcp(
-                    &annotate(1, "inv-2026-001", &format!("note {n}"), &format!("key-{n}")),
-                    Some(&token),
-                ),
-                &path.gateway,
-            )
+            .handle(mcp(&request, Some(&token)), &path.gateway)
             .await;
         assert_eq!(written.status(), StatusCode::OK);
     }
-    let token = path.credential(&["records:write"]);
+    let request = annotate(2, "inv-2026-001", "one more", "key-over");
+    let token = path.approved(&request).await;
     let over = path
         .connector
-        .handle(
-            mcp(
-                &annotate(2, "inv-2026-001", "one more", "key-over"),
-                Some(&token),
-            ),
-            &path.gateway,
-        )
+        .handle(mcp(&request, Some(&token)), &path.gateway)
         .await;
     assert_eq!(over.status(), StatusCode::OK);
     let over = body_json(over).await;
     assert_eq!(over["result"]["isError"], true);
     assert_eq!(over["result"]["structuredContent"]["error"], "record_full");
 
-    let token = path.credential(&["records:read"]);
+    let token = path.bound(&get_record(3, "inv-2026-001"));
     let read = path
         .connector
         .handle(
@@ -397,16 +530,11 @@ async fn a_full_record_refuses_the_next_write_and_stays_readable() {
             first,
         )
         .unwrap();
-    let token = path.credential(&["records:write"]);
+    let request = annotate(4, "inv-2026-001", "one more", "key-over");
+    let token = path.approved(&request).await;
     let again = path
         .connector
-        .handle(
-            mcp(
-                &annotate(4, "inv-2026-001", "one more", "key-over"),
-                Some(&token),
-            ),
-            &path.gateway,
-        )
+        .handle(mcp(&request, Some(&token)), &path.gateway)
         .await;
     let again = body_json(again).await;
     assert_eq!(again["result"]["isError"], false);
@@ -480,7 +608,7 @@ async fn a_client_needs_only_what_initialize_returned() {
         .await;
     assert_eq!(list.status(), StatusCode::OK);
 
-    let token = path.credential(&["records:read"]);
+    let token = path.bound(&get_record(3, "inv-2026-001"));
     let read = path
         .connector
         .handle(
@@ -508,7 +636,7 @@ async fn a_client_needs_only_what_initialize_returned() {
 #[tokio::test]
 async fn an_expired_credential_is_refused() {
     let mut path = Path::new().await;
-    let token = path.credential(&["records:read"]);
+    let token = path.bound(&get_record(1, "inv-2026-001"));
     path.world.clock.set(T0.plus(Duration::from_secs(61)));
     let late = path
         .connector
@@ -559,7 +687,7 @@ async fn a_credential_without_the_tools_scope_is_refused_with_insufficient_scope
 #[tokio::test]
 async fn arguments_are_checked_after_the_credential_and_the_backend_answers_tool_errors() {
     let mut path = Path::new().await;
-    let token = path.credential(&["records:read", "records:write"]);
+    let token = path.bound(&get_record(5, "inv-0000"));
 
     // A record identifier outside the alphabet, an extra argument, a missing
     // one: invalid arguments, with the credential spent on each body.
@@ -569,7 +697,7 @@ async fn arguments_are_checked_after_the_credential_and_the_backend_answers_tool
         (3, r#"{}"#),
         (4, r#"{"record_id":17}"#),
     ] {
-        let token = path.credential(&["records:read"]);
+        let token = path.bound(&tools_call(n, "get_record", arguments));
         let response = path
             .connector
             .handle(
@@ -598,14 +726,18 @@ async fn arguments_are_checked_after_the_credential_and_the_backend_answers_tool
     );
 
     // A key reused with another text is a conflict the caller can act on.
-    let t1 = path.credential(&["records:write"]);
+    let t1 = path
+        .approved(&annotate(6, "inv-2026-001", "paid", "k-9"))
+        .await;
     path.connector
         .handle(
             mcp(&annotate(6, "inv-2026-001", "paid", "k-9"), Some(&t1)),
             &path.gateway,
         )
         .await;
-    let t2 = path.credential(&["records:write"]);
+    let t2 = path
+        .approved(&annotate(7, "inv-2026-001", "unpaid", "k-9"))
+        .await;
     let conflict = path
         .connector
         .handle(
@@ -697,4 +829,202 @@ async fn the_protocol_surface_is_initialize_list_ping_and_the_two_tools() {
     );
     let too_large = path.connector.handle(mcp(&huge, None), &path.gateway).await;
     assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn an_envelope_is_checked_before_first_use_and_a_read_consumes_it() {
+    let mut path = Path::new().await;
+    let body = get_record(1, "inv-2026-001");
+    let token = path.bound(&body);
+
+    // Same resource and semantics, different final bytes. A token's first
+    // use cannot choose the body that later uses must match.
+    for other in [get_record(1, "inv-2026-002"), format!("{body} ")] {
+        let response = path
+            .connector
+            .handle(mcp(&other, Some(&token)), &path.gateway)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let mut elsewhere = mcp(&body, Some(&token));
+    *elsewhere.uri_mut() = http::Uri::from_static("https://other.internal/mcp");
+    assert_eq!(
+        path.connector
+            .handle(elsewhere, &path.gateway)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let call = || mcp(&body, Some(&token));
+    assert_eq!(
+        path.connector.handle(call(), &path.gateway).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        path.connector.handle(call(), &path.gateway).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn gateway_headers_cannot_supply_an_operation_or_approval() {
+    let mut path = Path::new().await;
+    let write = annotate(1, "inv-2026-001", "paid", "no-approval");
+    let read = get_record(2, "inv-2026-001");
+    for (body, token) in [
+        (&read, path.credential(&["records:read"])),
+        (&write, path.credential(&["records:write"])),
+        (&write, path.bound(&write)),
+    ] {
+        let mut request = mcp(body, Some(&token));
+        for name in [
+            "x-tatarus-approval",
+            "x-tatarus-expected-preview-digest",
+            "x-tatarus-operation",
+        ] {
+            request
+                .headers_mut()
+                .insert(name, http::HeaderValue::from_static("supplied-by-gateway"));
+        }
+        let refused = path.connector.handle(request, &path.gateway).await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body_json(refused).await["error"]["data"]["reason"],
+            "invalid_token"
+        );
+    }
+    assert!(path.backend.journal().is_empty());
+}
+
+#[tokio::test]
+async fn an_earlier_registry_or_policy_generation_is_refused_on_the_first_call() {
+    let mut path = Path::new().await;
+    let request = annotate(1, "inv-2026-001", "paid", "versions");
+    let token = path.approved(&request).await;
+    let mut different_registry = path.world.trust(&path.svc);
+    different_registry.versions.registry_version = 2;
+    let mut different_policy = path.world.trust(&path.svc);
+    different_policy
+        .versions
+        .policy_bundle_versions
+        .insert(Namespace::parse("finance").unwrap(), 2);
+    for trust in [different_registry, different_policy] {
+        path.connector.authorizer().replace_trust(trust);
+        let response = path
+            .connector
+            .handle(mcp(&request, Some(&token)), &path.gateway)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert!(path.backend.journal().is_empty());
+}
+
+#[tokio::test]
+async fn two_writes_approved_at_the_same_version_cannot_both_commit() {
+    let mut path = Path::new().await;
+    let first = annotate(1, "inv-2026-001", "paid", "first");
+    let second = annotate(2, "inv-2026-001", "refunded", "second");
+    let token = path.approved_credential(&first).await;
+    let stale = path.approved(&second).await;
+
+    let written = path
+        .connector
+        .handle(mcp(&first, Some(&token.compact_jws)), &path.gateway)
+        .await;
+    assert_eq!(body_json(written).await["result"]["isError"], false);
+    let mut request = mcp(&second, Some(&stale));
+    // Replacing the version with a current header cannot alter the signed precondition.
+    let current = path
+        .backend
+        .read(&RecordId::parse("inv-2026-001").unwrap())
+        .await
+        .unwrap();
+    let digest = current.preview_digest().unwrap().to_prefixed();
+    request
+        .headers_mut()
+        .insert("x-tatarus-expected-preview-digest", digest.parse().unwrap());
+    let refused = path.connector.handle(request, &path.gateway).await;
+    assert_eq!(
+        body_json(refused).await["result"]["structuredContent"]["error"],
+        "stale_preview"
+    );
+    assert_eq!(path.backend.journal().len(), 1);
+    let op = token.claims.operation.unwrap();
+    let evidence = path.backend.commit(&op.operation_id).unwrap().evidence;
+    assert_eq!(evidence.approval_h, token.claims.approval.unwrap());
+    assert_eq!(evidence.request_digest, op.request_digest);
+    assert_eq!(evidence.expected_preview, op.expected_preview.unwrap());
+}
+
+/// The first call committed, but neither the response nor the first
+/// resolution attempt reaches the connector.
+struct LostReply {
+    data: Arc<MemoryBackend>,
+    sent: AtomicUsize,
+    lookups: AtomicUsize,
+}
+
+impl BackendPort for LostReply {
+    fn read(&self, id: &RecordId) -> BackendFuture<'_, Record> {
+        self.data.read(id)
+    }
+
+    fn annotate(
+        &self,
+        id: &RecordId,
+        text: NoteText,
+        key: IdempotencyKey,
+        context: &WriteContext,
+    ) -> BackendFuture<'_, Annotation> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        let response = self.data.annotate(id, text, key, context);
+        Box::pin(async move {
+            response.await?;
+            Err(BackendError::OutcomeUnknown)
+        })
+    }
+
+    fn resolve(&self, operation: &OperationId) -> BackendFuture<'_, JournalEntry> {
+        if self.lookups.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(async { Err(BackendError::Unavailable) });
+        }
+        self.data.resolve(operation)
+    }
+}
+
+#[tokio::test]
+async fn a_lost_write_response_is_resolved_from_the_commit_without_redispatch() {
+    let mut path = Path::new().await;
+    let body = annotate(1, "inv-2026-001", "paid", "lost");
+    let token = path.approved_credential(&body).await;
+    let operation = token.claims.operation.unwrap().operation_id;
+    let backend = Arc::new(LostReply {
+        data: path.backend.clone(),
+        sent: AtomicUsize::new(0),
+        lookups: AtomicUsize::new(0),
+    });
+    let connector = Connector::new(
+        path.world.authorizer(&path.svc),
+        backend.clone(),
+        path.world.clock.clone(),
+    )
+    .unwrap();
+    let request = || mcp(&body, Some(&token.compact_jws));
+    for _ in 0..2 {
+        let reply = connector.handle(request(), &path.gateway).await;
+        assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(!reply.headers().contains_key("retry-after"));
+        let result = body_json(reply).await;
+        assert_eq!(result["error"]["data"]["reason"], "outcome_unknown");
+        assert_eq!(result["error"]["data"]["operation_id"], operation.as_str());
+    }
+    let resolved = connector.handle(request(), &path.gateway).await;
+    assert_eq!(
+        body_json(resolved).await["result"]["structuredContent"]["replayed"],
+        true
+    );
+    assert_eq!(backend.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.lookups.load(Ordering::SeqCst), 2);
+    assert_eq!(path.backend.journal().len(), 1);
 }

@@ -35,6 +35,9 @@ pub struct RegistryFile {
     pub trust_domain: TrustDomain,
     /// When the file was generated. Informational: nothing decides on it.
     pub generated_at: UnixMillis,
+    /// Trusted task-grant workflows. Absent means no workflow is trusted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<crate::WorkflowEntry>,
     /// The agents.
     pub agents: Vec<AgentEntry>,
     /// The edges.
@@ -63,6 +66,7 @@ impl RegistryFile {
             version,
             trust_domain,
             generated_at,
+            workflows: Vec::new(),
             agents: Vec::new(),
             edges: Vec::new(),
             backends: Vec::new(),

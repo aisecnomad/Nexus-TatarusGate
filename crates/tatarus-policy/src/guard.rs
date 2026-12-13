@@ -880,6 +880,7 @@ fn is_always_present_path(path: &[String]) -> bool {
                 attr.as_str(),
                 "namespace"
                     | "backend"
+                    | "audience"
                     | "name"
                     | "classes"
                     | "effect"
@@ -896,6 +897,9 @@ fn is_always_present_path(path: &[String]) -> bool {
                     | "input"
                     | "arg_zones"
                     | "record_in_task_scope"
+                    | "task_grant_digest"
+                    | "task_grant_clauses"
+                    | "task_grant_covered"
                     | "mode"
                     | "boundary"
                     | "high_assurance"

@@ -5,7 +5,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
+
+#[path = "support/security.rs"]
+mod security;
 
 use serde_json::json;
 use tatarus_canon::{Limits as CanonLimits, Value};
@@ -91,7 +95,10 @@ fn build_engine(
     let store =
         PolicyStore::new(TrustDomain::parse("prod.example").unwrap(), floor, [team]).unwrap();
     let budgets = BudgetLedger::new(BudgetPolicy::default());
-    (DecisionEngine::new(store, budgets), compiled)
+    (
+        DecisionEngine::new(store, budgets).with_record_check(Arc::new(security::RefundRecords)),
+        compiled,
+    )
 }
 
 fn make_request<'a>(
@@ -101,6 +108,8 @@ fn make_request<'a>(
     trace_id: &'a TraceId,
     op_id: OperationId,
 ) -> EngineCallRequest<'a> {
+    let classes = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
+    let (grant, registry, audience) = security::authority(txn, &classes);
     EngineCallRequest {
         tenant_id: "prod.example",
         trace_id,
@@ -116,7 +125,7 @@ fn make_request<'a>(
             namespace: Namespace::parse("finance").unwrap(),
             backend: BackendName::parse("payments").unwrap(),
             name: ToolName::parse("refund").unwrap(),
-            classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+            classes: classes.clone(),
             effect: Effect::Additive,
             server_trust_tier: TrustTier::new(1).unwrap(),
             agentic: false,
@@ -132,7 +141,9 @@ fn make_request<'a>(
         pod: None,
         scope: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
         tree_taint: TaintView::Known(TaintFlags::CLEAN),
-        record_in_task_scope: true,
+        registry,
+        task_grant: Some(grant),
+        request_payload: raw_arguments,
         mode: EnforcementMode::Gateway,
         high_assurance: true,
         hops_left: 2,
@@ -143,15 +154,16 @@ fn make_request<'a>(
         consult_advisor: false,
         operation_id: op_id,
         target: Target {
+            audience: Some(audience),
             kind: TargetKind::Tool,
-            classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+            classes,
             effect: Effect::Additive,
         },
         hold_ticket_id: None,
     }
 }
 
-fn register_refund_grant(engine: &mut DecisionEngine, txn: &Txn, now: UnixMillis) {
+fn register_refund_grant(engine: &mut DecisionEngine, txn: &Txn, now: UnixMillis, audience: &str) {
     let workflow_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let mut pinned = BTreeMap::new();
     pinned.insert("order_id".to_owned(), Value::String("184".to_owned()));
@@ -166,10 +178,7 @@ fn register_refund_grant(engine: &mut DecisionEngine, txn: &Txn, now: UnixMillis
         subject: Subject::parse("usr_0123456789abcdef").unwrap(),
         allowed_backends: BTreeSet::from([BackendName::parse("payments").unwrap()]),
         allowed_tools: BTreeSet::from([ToolName::parse("refund").unwrap()]),
-        allowed_audiences: BTreeSet::from([ResourceUri::parse(
-            "https://payments.prod.example/mcp",
-        )
-        .unwrap()]),
+        allowed_audiences: BTreeSet::from([ResourceUri::parse(audience).unwrap()]),
         pinned_arguments: pinned,
         amount_cap: Some(AmountCap {
             argument: "amount_cents".to_owned(),
@@ -185,11 +194,9 @@ fn register_refund_grant(engine: &mut DecisionEngine, txn: &Txn, now: UnixMillis
 
 #[test]
 fn sealed_dispatch_respects_the_grant_audience_and_deadline() {
-    let (mut engine, schema) = build_engine(1, 1);
-    let now = UnixMillis(1_700_000_000_000);
+    let now = security::NOW;
     let txn = Txn::from_random(184u128.to_be_bytes());
     let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
-    register_refund_grant(&mut engine, &txn, now);
     let args = br#"{"order_id":"184","destination":"original_payment_method","amount_cents":3000}"#;
     let route = "https://payments.prod.example/mcp";
     for (id, uri, lifetime) in [
@@ -197,25 +204,35 @@ fn sealed_dispatch_respects_the_grant_audience_and_deadline() {
         (2, route, 60_001),
         (3, route, 60_000),
     ] {
+        let (mut engine, schema) = build_engine(1, 1);
+        register_refund_grant(&mut engine, &txn, now, uri);
         let op = OperationId::from_random(id.to_be_bytes());
         let req = make_request(&schema, args, &txn, &trace, op.clone());
         let output = engine.evaluate_call(&req, &mut NoOpAdvisor, now);
+        // The destination is now checked before either dispatch path can use it.
+        if uri != route {
+            assert!(matches!(output.decision, EngineDecision::Deny { .. }));
+            assert_eq!(engine.behaviour().counters(&txn).unwrap().in_flight, 0);
+            continue;
+        }
         let EngineDecision::Allow(allowed) = output.decision else {
-            panic!("expected an allowed call before route selection");
+            panic!("expected an allowed call for the registered audience");
         };
+        assert_eq!(
+            allowed.grant_deadline(),
+            Some(UnixMillis(now.0.checked_add(60_000).unwrap()))
+        );
         let seal = DispatchSeal {
-            audience: ResourceUri::parse(uri).unwrap(),
-            registry_version: 42,
             expires_at: UnixMillis(now.0.checked_add(lifetime).unwrap()),
             approval_digest: None,
             expected_preview_digest: None,
         };
         let store = engine.policy_store();
-        let result = allowed.into_authorized_dispatch(store, args.to_vec(), seal, now);
-        match id {
-            1 => assert_eq!(result.unwrap_err(), EnvelopeError::AudienceMismatch),
-            2 => assert!(matches!(result, Err(EnvelopeError::Invalid(_)))),
-            _ => assert!(result.is_ok()),
+        let result = allowed.into_authorized_dispatch(store, seal, now);
+        if lifetime > 60_000 {
+            assert!(matches!(result, Err(EnvelopeError::Invalid(_))));
+        } else {
+            assert_eq!(result.unwrap().envelope().audience().as_str(), route);
         }
         assert!(engine.close_operation(&op, tatarus_core::Outcome::NotSent, None));
     }
@@ -226,7 +243,7 @@ fn issue_238_task_grant_blocks_confusable_destination_and_amount_splitting_in_en
     let (mut engine, schema) = build_engine(1, 1);
     engine.set_require_task_grants(true);
 
-    let now = UnixMillis(1_700_000_000_000);
+    let now = security::NOW;
     let txn = Txn::from_random(184u128.to_be_bytes());
     let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
 
@@ -244,7 +261,7 @@ fn issue_238_task_grant_blocks_confusable_destination_and_amount_splitting_in_en
     assert!(matches!(out.decision, EngineDecision::Deny { .. }));
 
     // Issue and register signed TaskGrant: order 184, original payment method, <= $50 total, <= 2 calls.
-    register_refund_grant(&mut engine, &txn, now);
+    register_refund_grant(&mut engine, &txn, now, "https://payments.prod.example/mcp");
 
     // Attack 1: Confusable destination from a trusted document (zone 2, Cedar allows) -> DENIED.
     let hijacked =
@@ -295,7 +312,7 @@ fn issues_239_244_245_and_p1_unforgeable_operation_envelope_lifecycle() {
     let (mut engine, schema) = build_engine(1, 1);
     let (engine_v2, _) = build_engine(2, 1);
     let gateway_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let now = UnixMillis(1_700_000_000_000);
+    let now = security::NOW;
     let txn = Txn::from_random(200u128.to_be_bytes());
     let trace_id = TraceId::parse("abcdef0123456789abcdef0123456789").unwrap();
     let args = br#"{"order_id":"184","destination":"original_payment_method","amount_cents":2500}"#;
@@ -316,8 +333,6 @@ fn issues_239_244_245_and_p1_unforgeable_operation_envelope_lifecycle() {
     let approval_digest = sha256(b"approved-subject-H");
     let preview_digest = sha256(b"record-v1-preview");
     let seal = DispatchSeal {
-        audience: audience.clone(),
-        registry_version: 42,
         expires_at: UnixMillis(now.0 + 30_000),
         approval_digest: Some(approval_digest),
         expected_preview_digest: Some(preview_digest),
@@ -338,14 +353,14 @@ fn issues_239_244_245_and_p1_unforgeable_operation_envelope_lifecycle() {
     };
     assert_eq!(
         allowed_stale
-            .into_authorized_dispatch(engine_v2.policy_store(), args.to_vec(), seal.clone(), now)
+            .into_authorized_dispatch(engine_v2.policy_store(), seal.clone(), now)
             .unwrap_err(),
         EnvelopeError::PermitRedemption(PermitRedemptionError::PolicyVersionMismatch)
     );
 
     // Valid seal produces opaque AuthorizedDispatch binding bytes, audience, versions, and approval.
     let dispatch = allowed
-        .into_authorized_dispatch(engine.policy_store(), args.to_vec(), seal, now)
+        .into_authorized_dispatch(engine.policy_store(), seal, now)
         .unwrap();
     let signed_dsse = dispatch.sign_envelope(&gateway_key).unwrap();
 
@@ -353,7 +368,9 @@ fn issues_239_244_245_and_p1_unforgeable_operation_envelope_lifecycle() {
     let sent_bytes = dispatch
         .consume_for_send(now, |bytes, env| {
             assert_eq!(env.audience(), &audience);
-            assert_eq!(env.registry_version(), 42);
+            assert_eq!(env.registry_version(), req.registry.version());
+            assert_eq!(env.operation_id(), &req.operation_id);
+            assert_eq!(env.payload_digest(), sha256(args));
             assert_eq!(env.approval_digest(), Some(approval_digest));
             assert_eq!(env.expected_preview_digest(), Some(preview_digest));
             bytes.to_vec()
@@ -427,7 +444,7 @@ fn reproducible_deterministic_security_benchmark_gate() {
     // Runs a deterministic, reproducible benchmark over core attack scenarios
     // and records real microsecond latencies across 100 authorized evaluations.
     let (mut engine, schema) = build_engine(1, 1);
-    let now = UnixMillis(1_700_000_000_000);
+    let now = security::NOW;
     let trace_id = TraceId::parse("11112222333344445555666677778888").unwrap();
     let args = br#"{"order_id":"184","destination":"original_payment_method","amount_cents":100}"#;
 

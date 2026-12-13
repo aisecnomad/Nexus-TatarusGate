@@ -10,12 +10,16 @@ use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::grant::{self, GrantCounter, GrantDebit, RecordCheck};
+use tatarus_approval::VerifiedTaskGrant as VerifiedAuthority;
+use tatarus_registry::{Registry, ToolEntry};
+
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tatarus_behaviour_detector::{Anomaly, CallRecord, Profile, Verdict};
 use tatarus_core::{
-    ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, ManualClock, OperationId,
-    Outcome, Reason, Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId,
-    TraceId, Txn, UnixMillis,
+    ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, ManualClock, Namespace,
+    OperationId, Outcome, Reason, Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView,
+    TicketId, TraceId, Txn, UnixMillis,
 };
 use tatarus_crypto::HmacKey;
 use tatarus_inspection::{ArgZoneIndex, ValueKind};
@@ -23,8 +27,8 @@ use tatarus_pep::{
     Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target, TargetKind,
 };
 use tatarus_policy::{
-    Approvers, CallContext, Decision, DecisionInput, Denial, Holds, Permit, PolicyAction,
-    PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
+    Approvers, CallContext, Decision, DecisionInput, Denial, DispatchBinding, Holds, Permit,
+    PolicyAction, PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
 };
 use tatarus_schema::{CompiledSchema, project};
 
@@ -154,6 +158,7 @@ fn validate_and_merge_target(tool: &Tool, supplied: &Target) -> Option<Target> {
         }
     }
     Some(Target {
+        audience: supplied.audience.clone(),
         kind: supplied.kind,
         classes: ActionClasses::from_recorded(Some(&merged_classes)),
         effect: supplied.effect.max(tool.effect),
@@ -185,7 +190,8 @@ pub struct EngineCallRequest<'a> {
     pub txn: &'a Txn,
     /// Authenticated caller principal (from mTLS + Registry).
     pub principal: Principal,
-    /// Action (`ToolsCall` or `ToolsList`).
+    /// Dispatches use `ToolsCall`. Evaluate `ToolsList` directly in policy
+    /// when simulating listing visibility without releasing a request.
     pub action: PolicyAction,
     /// Registry-authoritative tool metadata including [`ActionClasses`] (`RMP-050`).
     pub tool: Tool,
@@ -203,8 +209,12 @@ pub struct EngineCallRequest<'a> {
     pub scope: BTreeSet<ScopeName>,
     /// Delegation tree taint state.
     pub tree_taint: TaintView,
-    /// Relationship / ReBAC result (`record_in_task_scope`).
-    pub record_in_task_scope: bool,
+    /// Registry snapshot captured for this request, after signature and version checks.
+    pub registry: Arc<Registry>,
+    /// The final transport message. It must carry exactly the validated arguments.
+    pub request_payload: &'a [u8],
+    /// Authority independently verified by the workflow or owner verifier.
+    pub task_grant: Option<VerifiedAuthority>,
     /// Enforcement point mode.
     pub mode: EnforcementMode,
     /// Whether high-assurance mode is active.
@@ -257,6 +267,8 @@ pub struct EngineDecisionRecord {
     pub effect: Effect,
     /// Outcome classification.
     pub outcome: RecordedOutcome,
+    /// Signed grant considered by the decision, when present and valid.
+    pub task_grant_digest: Option<Sha256Digest>,
     /// Canonical input digest when Cedar issued a permit, even if a later gate refused.
     pub input_digest: Option<Sha256Digest>,
     /// Elapsed Cedar policy evaluation latency in microseconds (`RMP-062`).
@@ -266,46 +278,225 @@ pub struct EngineDecisionRecord {
     pub anomaly: Option<Anomaly>,
 }
 
-/// Forwardable payload returned when the Engine allows a call.
+/// A single Engine decision. Neither its permit nor its decision input can be
+/// replaced or handed to a second operation.
 ///
-/// Carries the unforgeable [`Permit`] from `tatarus-policy` alongside the
-/// canonical validated [`DecisionInput`] so downstream dispatchers can verify
-/// `permit.covers(&decision_input)` immediately before forwarding.
+/// ```compile_fail,E0616
+/// fn split(allowed: tatarus_engine::EngineAllowed) {
+///     let _ = (allowed.permit, allowed.decision_input);
+/// }
+/// ```
 pub struct EngineAllowed {
-    /// Unforgeable Cedar permit proving evaluation succeeded for `decision_input`.
-    pub permit: Permit,
-    /// Exact validated & typed [`DecisionInput`] covered by `permit`.
-    pub decision_input: DecisionInput,
-    /// Active budget reservation to settle at Gate 8 (`MED-167`) or release if unsent (`LIFE-147`).
-    pub reservation: Reservation,
-    /// Operation ID for the allowed call.
-    pub operation: OperationId,
-    /// Resolved PEP target.
-    pub target: Target,
-    // The canonical audience becomes available only when sealing the dispatch.
+    pub(crate) permit: Permit,
+    pub(crate) decision_input: DecisionInput,
+    binding: DispatchBinding,
+    pub(crate) reservation: Reservation,
+    pub(crate) target: Target,
+    pub(crate) payload: Vec<u8>,
+    // Retain the exact bounds in force when the Engine evaluated this operation.
     pub(crate) dispatch_grant: Option<Arc<VerifiedTaskGrant>>,
+    authority_deadline: Option<UnixMillis>,
+}
+
+impl AsRef<[u8]> for EngineAllowed {
+    fn as_ref(&self) -> &[u8] {
+        &self.payload
+    }
 }
 
 impl EngineAllowed {
-    /// Redeems this allow's [`Permit`] once against `store` (`P1`) and binds
-    /// the exact authorized `payload` bytes and [`DispatchSeal`] (canonical
-    /// audience, Registry version, expiry, and optional commit-time approval /
-    /// preview digests) into an opaque, single-use [`AuthorizedDispatch`]
-    /// (`#239`, `#244`, `#245`).
+    /// Redeem the permit against the active store and seal the exact bytes and
+    /// destination evaluated by the Engine into a single-use dispatch.
     ///
     /// # Errors
-    /// Returns [`EnvelopeError`] if permit redemption fails (input mismatch or
-    /// stale policy-store version), the envelope is expired, or its destination
-    /// or deadline falls outside the evaluated task grant.
+    /// Returns [`EnvelopeError`] if redemption fails or the dispatch would
+    /// exceed either the verified task authority or a registered tree limit.
     pub fn into_authorized_dispatch(
         self,
         store: &PolicyStore,
-        payload: Vec<u8>,
         seal: DispatchSeal,
         now: UnixMillis,
     ) -> Result<AuthorizedDispatch, EnvelopeError> {
-        AuthorizedDispatch::seal_from_allowed(self, store, payload, seal, now)
+        AuthorizedDispatch::seal_from_allowed(self, store, seal, now)
     }
+
+    /// Active budget reservation to settle or release.
+    #[must_use]
+    pub const fn reservation(&self) -> Reservation {
+        self.reservation
+    }
+
+    /// Authorized operation.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.binding.operation
+    }
+
+    /// Registry-resolved dispatch target.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Registry version captured at evaluation.
+    #[must_use]
+    pub const fn registry_version(&self) -> u64 {
+        self.binding.registry_version
+    }
+
+    /// Digest of the bytes that may be sent.
+    #[must_use]
+    pub const fn request_digest(&self) -> Sha256Digest {
+        self.binding.request_digest
+    }
+
+    /// Digest of the exact version map of the evaluated bundles.
+    #[must_use]
+    pub const fn policy_version(&self) -> Sha256Digest {
+        self.binding.policy_version
+    }
+
+    /// Verified task grant to record before dispatch.
+    #[must_use]
+    pub const fn task_grant_digest(&self) -> Option<Sha256Digest> {
+        self.decision_input.context.task_grant.digest
+    }
+
+    /// Exclusive deadline for both dispatch paths. A registered tree limit
+    /// may shorten but can never extend the signed task authority.
+    #[must_use]
+    pub fn grant_deadline(&self) -> Option<UnixMillis> {
+        self.authority_deadline
+            .into_iter()
+            .chain(self.dispatch_grant.as_ref().map(|g| g.grant().expires_at))
+            .min()
+    }
+
+    /// Exact versions of the platform and applicable team bundles.
+    #[must_use]
+    pub fn policy_bundle_versions(&self) -> Option<BTreeMap<Namespace, u64>> {
+        permit_versions(&self.permit)
+    }
+
+    /// Recheck this permit against the exact request that will be forwarded.
+    #[must_use]
+    pub fn covers(&self, req: &EngineCallRequest<'_>) -> bool {
+        let ctx = &self.decision_input.context;
+        self.operation() == &req.operation_id
+            && self.binding.txn == *req.txn
+            && self.target == req.target
+            && self.registry_version() == req.registry.version()
+            && self.binding.registry_digest == *req.registry.digest()
+            && self.payload == req.request_payload
+            && self.decision_input.resource == req.tool
+            && self.decision_input.principal == req.principal
+            && self.decision_input.action == req.action
+            && ctx.sub == req.sub
+            && ctx.scope == req.scope
+            && ctx.tree == req.tree_taint
+            && ctx.arg_zones == req.arg_zones
+            && ctx.mode == req.mode
+            && ctx.high_assurance == req.high_assurance
+            && ctx.hops_left == req.hops_left
+            && ctx.key_custody == req.key_custody
+            && ctx.approved_rules == req.approved_rules
+            && ctx
+                .task_grant
+                .digest
+                .is_none_or(|h| req.task_grant.as_ref().is_some_and(|g| g.digest() == h))
+            && tatarus_canon::parse(req.raw_arguments_json, &tatarus_canon::Limits::DEFAULT)
+                .is_ok_and(|value| {
+                    payload_matches(req, &value)
+                        && project(req.schema, &value)
+                            .is_ok_and(|projected| projected.into_json() == ctx.input)
+                })
+            && self.permit.covers(&self.decision_input)
+    }
+}
+
+fn permit_versions(permit: &Permit) -> Option<BTreeMap<Namespace, u64>> {
+    let platform = Namespace::parse("platform").ok()?;
+    let mut versions = BTreeMap::from([(platform, permit.floor_version().0)]);
+    for (team, version) in permit.team_versions() {
+        if versions.insert(team.clone(), version.0).is_some() {
+            return None;
+        }
+    }
+    Some(versions)
+}
+
+fn versions_digest(versions: &BTreeMap<Namespace, u64>) -> Option<Sha256Digest> {
+    Some(tatarus_crypto::sha256(
+        &tatarus_canon::canonical_bytes_of(versions).ok()?,
+    ))
+}
+
+fn is_bare_arguments(arguments: &tatarus_canon::Value) -> bool {
+    arguments.as_object().is_some()
+        && arguments.get("jsonrpc").is_none()
+        && arguments.get("method").is_none()
+}
+
+// The in-process adapter sends the argument bytes directly. An MCP adapter
+// must supply the final JSON-RPC message, including the exact tool identity.
+fn payload_matches(req: &EngineCallRequest<'_>, arguments: &tatarus_canon::Value) -> bool {
+    if req.request_payload == req.raw_arguments_json {
+        // Never treat a protocol envelope as bare arguments to a different
+        // tool, even when an adapter supplies the same bytes in both slots.
+        return is_bare_arguments(arguments);
+    }
+    tatarus_mcp::matches_forwarded_tools_call(req.request_payload, &req.tool.name, arguments)
+}
+
+fn dispatch_binding(
+    req: &EngineCallRequest<'_>,
+    arguments: &tatarus_canon::Value,
+    tool: &ToolEntry,
+    store: &PolicyStore,
+) -> Option<DispatchBinding> {
+    let backend = req.registry.backend_by_name(&req.tool.backend)?;
+    let agent = req.registry.agent_by_spiffe_id(&req.principal.id)?;
+    if req.action != PolicyAction::ToolsCall
+        || req.target.audience.as_ref() != Some(&backend.resource)
+        || backend.namespace != req.tool.namespace
+        || backend.agentic() != req.tool.agentic
+        || backend.trust_tier() != req.tool.server_trust_tier
+        || tool.action_classes() != req.tool.classes
+        || tool.effect() != req.tool.effect
+        || (tool.effect() != Effect::ReadOnly
+            && tool
+                .action_classes()
+                .contains(tatarus_core::ActionClass::InternalRecord)
+            && tool.record_argument.is_none())
+        || !agent
+            .grants
+            .iter()
+            .any(|grant| grant.backend == backend.name && grant.scopes.contains(&tool.scope))
+        || agent.name != req.principal.entry
+        || agent.trust_tier() != req.principal.trust_tier
+        || agent.autonomy_level() != req.principal.autonomy_level
+        || !payload_matches(req, arguments)
+    {
+        return None;
+    }
+    let platform = Namespace::parse("platform").ok()?;
+    let mut versions = BTreeMap::from([(platform, store.floor_version().0)]);
+    let teams = BTreeSet::from([req.principal.id.namespace()?, backend.namespace.clone()]);
+    for team in teams {
+        let version = store.team_version(&team)?;
+        if versions.insert(team, version.0).is_some() {
+            return None;
+        }
+    }
+    Some(DispatchBinding {
+        txn: req.txn.clone(),
+        operation: req.operation_id.clone(),
+        audience: backend.resource.clone(),
+        registry_version: req.registry.version(),
+        registry_digest: *req.registry.digest(),
+        policy_version: versions_digest(&versions)?,
+        request_digest: tatarus_crypto::sha256(req.request_payload),
+    })
 }
 
 /// Outcome of [`DecisionEngine::evaluate_call`].
@@ -361,7 +552,10 @@ impl EvaluationOutput {
     pub fn into_pep_reply(self, tag: EchoedTag) -> EngineReply<EngineAllowed> {
         let answer = match self.decision {
             EngineDecision::Allow(allowed) => EngineAnswer::Allow(Allowed {
-                operation: allowed.operation.clone(),
+                request_digest: allowed.request_digest(),
+                policy_version: allowed.policy_version(),
+                registry_version: allowed.registry_version(),
+                operation: allowed.operation().clone(),
                 target: allowed.target.clone(),
                 payload: *allowed,
             }),
@@ -394,6 +588,7 @@ impl EvaluationOutput {
 // outcome from the final decision so a new decision cannot silently diverge.
 #[derive(Default)]
 struct EvaluationFacts {
+    task_grant_digest: Option<Sha256Digest>,
     input_digest: Option<Sha256Digest>,
     policy_eval_micros: u64,
     anomaly: Option<Anomaly>,
@@ -415,6 +610,7 @@ impl EvaluationFacts {
                 action_classes: req.tool.classes.clone(),
                 effect: req.tool.effect,
                 outcome,
+                task_grant_digest: self.task_grant_digest,
                 input_digest: self.input_digest,
                 policy_eval_micros: self.policy_eval_micros,
                 anomaly: self.anomaly,
@@ -440,6 +636,18 @@ struct ValidatedCall {
     canonical: tatarus_canon::Value,
     input: DecisionInput,
     target: Target,
+    binding: DispatchBinding,
+    requires_record: bool,
+    charges: Vec<GrantDebit>,
+}
+
+impl ValidatedCall {
+    fn covered_by(&self, permit: &Permit) -> bool {
+        permit.covers(&self.input)
+            && permit_versions(permit).as_ref().and_then(versions_digest)
+                == Some(self.binding.policy_version)
+            && (!self.requires_record || self.input.context.record_in_task_scope)
+    }
 }
 
 /// One allowed call that has not been closed: its budget reservation, optional
@@ -466,6 +674,8 @@ pub struct DecisionEngine {
     behaviour: BehaviourMonitor,
     /// Explicit bounded task grants per delegation tree (`#238`, `RC-4`).
     task_grants: TaskGrantTracker,
+    grant_counter: Option<Arc<dyn GrantCounter>>,
+    record_check: Option<Arc<dyn RecordCheck>>,
 }
 
 impl DecisionEngine {
@@ -480,11 +690,14 @@ impl DecisionEngine {
             advisor_required: false,
             behaviour: BehaviourMonitor::with_default_profile(),
             task_grants: TaskGrantTracker::new(),
+            grant_counter: None,
+            record_check: None,
         }
     }
 
-    /// Registers a cryptographically verified [`VerifiedTaskGrant`] for its
-    /// delegation tree (`#238`, `RC-4`).
+    /// Register an additional limit on a delegation tree (`#238`, `RC-4`).
+    /// This check can restrict a decision but never supplies the owner or
+    /// workflow authority in [`EngineCallRequest::task_grant`].
     ///
     /// # Errors
     /// Returns [`TaskGrantError`] if the grant is expired, widens an existing
@@ -537,6 +750,21 @@ impl DecisionEngine {
         &self.behaviour
     }
 
+    /// Configure authoritative cumulative grant accounting. Without it, a
+    /// call that needs a cumulative grant is held for fresh approval.
+    #[must_use]
+    pub fn with_grant_counter(mut self, counter: Arc<dyn GrantCounter>) -> Self {
+        self.grant_counter = Some(counter);
+        self
+    }
+
+    /// Configure the relationship store for Registry-declared record tools.
+    #[must_use]
+    pub fn with_record_check(mut self, check: Arc<dyn RecordCheck>) -> Self {
+        self.record_check = Some(check);
+        self
+    }
+
     /// Sets whether every call consults the external advisor (`TG-AUD-094`).
     ///
     /// A request cannot choose this. The deployment does.
@@ -563,23 +791,35 @@ impl DecisionEngine {
         &self.budgets
     }
 
-    /// Gate 4 validates the arguments and dispatch target. Gate 5 evaluates
-    /// Cedar and any advisor restrictions before reserving budget, checking
-    /// permit coverage, measuring behaviour and enforcing the task grant.
+    /// Gate 4 validates the arguments, Registry route and final dispatch bytes.
+    /// Cedar and the advisor evaluate the signed task and record checks before
+    /// Gate 5 reserves budget, checks permit coverage, measures behaviour,
+    /// enforces registered tree limits and debits any cumulative grant.
     ///
-    /// The detector counts attempts even when the grant denies. Only an
-    /// allow keeps the in-flight slot and reservations until Gate 8.
+    /// The detector counts each attempt once, even when a grant denies. Only
+    /// an allow keeps the in-flight slot and reservations until Gate 8.
     pub fn evaluate_call(
         &mut self,
         req: &EngineCallRequest<'_>,
         advisor: &mut dyn PolicyAdvisorPort,
         now: UnixMillis,
     ) -> EvaluationOutput {
+        self.evaluate_with_spend(req, advisor, now, true)
+    }
+
+    fn evaluate_with_spend(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        now: UnixMillis,
+        spending_available: bool,
+    ) -> EvaluationOutput {
         let mut facts = EvaluationFacts::default();
-        let call = match self.validate_call(req) {
+        let call = match self.validate_call(req, now, spending_available) {
             Ok(call) => call,
             Err(reason) => return facts.finish(req, req.deny(reason, Stage::Validate)),
         };
+        facts.task_grant_digest = call.input.context.task_grant.digest;
         let permit = match self.authorize(req, &call.input, advisor, &mut facts) {
             Continue(permit) => permit,
             Break(decision) => return facts.finish(req, decision),
@@ -589,13 +829,17 @@ impl DecisionEngine {
             Break(decision) => return facts.finish(req, decision),
         };
 
-        if !permit.covers(&call.input) {
+        if !call.covered_by(&permit) {
             let _ = self.budgets.release(reservation);
             return facts.finish(req, req.deny(Reason::PolicyError, Stage::Authorize));
         }
 
         let open = self.open_by_tree.get(req.txn).copied().unwrap_or_default();
-        if let Break(decision) = self.check_behaviour(req, &call.canonical, now, open, &mut facts) {
+        // A policy retry after a lost debit still holds the first pass's slot.
+        if spending_available
+            && let Break(decision) =
+                self.check_behaviour(req, &call.canonical, now, open, &mut facts)
+        {
             let _ = self.budgets.release(reservation);
             return facts.finish(req, decision);
         }
@@ -608,17 +852,41 @@ impl DecisionEngine {
             &req.sub,
             &req.tool.backend,
             &req.tool.name,
-            None,
+            Some(&call.binding.audience),
             &call.canonical,
             now,
         ) {
             Ok(grant) => grant,
             Err(_) => {
                 let _ = self.budgets.release(reservation);
-                self.behaviour.complete(req.txn);
+                // On a retry the outer evaluation closes the single in-flight call.
+                if spending_available {
+                    self.behaviour.complete(req.txn);
+                }
                 return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
             }
         };
+        // Charge only a fully permitted operation. If another Engine spent
+        // the allowance first, release the reservation and rerun once with
+        // that bound unsatisfied. The original permit is never released.
+        if call.input.context.task_grant.covers_call()
+            && !call.charges.is_empty()
+            && !self
+                .grant_counter
+                .as_ref()
+                .zip(facts.task_grant_digest)
+                .is_some_and(|(counter, h)| counter.debit(h, &req.operation_id, &call.charges, now))
+        {
+            if let Some(hold) = task_grant {
+                self.task_grants.release(hold);
+            }
+            let _ = self.budgets.release(reservation);
+            let retry = self.evaluate_with_spend(req, advisor, now, false);
+            if !matches!(retry.decision, EngineDecision::Allow(_)) {
+                self.behaviour.complete(req.txn);
+            }
+            return retry;
+        }
 
         self.open_by_tree
             .insert(req.txn.clone(), open.saturating_add(1));
@@ -634,15 +902,26 @@ impl DecisionEngine {
             permit,
             decision_input: call.input,
             reservation,
-            operation: req.operation_id.clone(),
+            binding: call.binding,
+            payload: req.request_payload.to_vec(),
             target: call.target,
             dispatch_grant: self.task_grants.for_dispatch(req.txn),
+            authority_deadline: req
+                .task_grant
+                .as_ref()
+                .filter(|grant| Some(grant.digest()) == facts.task_grant_digest)
+                .map(VerifiedAuthority::expires_at),
         };
         facts.finish(req, EngineDecision::Allow(Box::new(allowed)))
     }
 
     // Gate 4 (RMP-048). Build the exact input shared by Cedar and the advisor.
-    fn validate_call(&self, req: &EngineCallRequest<'_>) -> Result<ValidatedCall, Reason> {
+    fn validate_call(
+        &self,
+        req: &EngineCallRequest<'_>,
+        now: UnixMillis,
+        spending_available: bool,
+    ) -> Result<ValidatedCall, Reason> {
         let limits = &tatarus_canon::Limits::DEFAULT;
         let canonical = tatarus_canon::parse(req.raw_arguments_json, limits)
             .map_err(|_| Reason::InvalidArguments)?;
@@ -654,6 +933,12 @@ impl DecisionEngine {
         }
         let target =
             validate_and_merge_target(&req.tool, &req.target).ok_or(Reason::PolicyError)?;
+        let registered = req
+            .registry
+            .tool(&req.tool.backend, &req.tool.name)
+            .ok_or(Reason::PolicyError)?;
+        let binding = dispatch_binding(req, &canonical, registered, &self.policy_store)
+            .ok_or(Reason::PolicyError)?;
 
         // One live reservation per operation ID (CCA-044). Refuse duplicates
         // before policy evaluation so an existing mapping cannot be replaced.
@@ -661,7 +946,13 @@ impl DecisionEngine {
             return Err(Reason::PolicyError);
         }
 
+        let argument = registered.record_argument.as_deref();
+        let mut grant = grant::assess(req, &canonical, argument, self.record_check.as_deref(), now);
+        if !grant.charges.is_empty() && (!spending_available || self.grant_counter.is_none()) {
+            grant.facts.covered = false;
+        }
         let input = DecisionInput {
+            dispatch: Some(binding.clone()),
             principal: req.principal.clone(),
             action: req.action,
             resource: req.tool.clone(),
@@ -671,7 +962,8 @@ impl DecisionEngine {
                 tree: req.tree_taint,
                 input: projected,
                 arg_zones: req.arg_zones.clone(),
-                record_in_task_scope: req.record_in_task_scope,
+                task_grant: grant.facts,
+                record_in_task_scope: grant.record_in_scope,
                 mode: req.mode,
                 high_assurance: req.high_assurance,
                 hops_left: req.hops_left,
@@ -683,6 +975,9 @@ impl DecisionEngine {
             canonical,
             input,
             target,
+            binding,
+            requires_record: argument.is_some() && req.tool.effect != Effect::ReadOnly,
+            charges: grant.charges,
         })
     }
 
@@ -955,5 +1250,17 @@ impl DecisionEngine {
     ) -> StreamBudgetVerdict {
         self.budgets
             .check_stream_usage(reservation, cumulative_units, outage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_mcp_call_can_never_be_accepted_as_a_different_tools_bare_arguments() {
+        let disguised = tatarus_canon::parse(
+            br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"other","arguments":{}}}"#,
+            &tatarus_canon::Limits::DEFAULT,
+        ).unwrap();
+        assert!(!super::is_bare_arguments(&disguised));
     }
 }

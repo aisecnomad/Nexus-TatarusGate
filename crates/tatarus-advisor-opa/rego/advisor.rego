@@ -1,7 +1,7 @@
 # An example advisor policy for the contract of `tatarus-advisor-opa`.
 #
 # `input` is the Engine's decision input, in the layout
-# `tatarus-policy/decision-input/1`. The Engine asks for the one rule
+# `tatarus-policy/decision-input/2`. The Engine asks for the one rule
 # `data.tatarus.advisor.decision`, and reads `allow`, `deny` or
 # `require_approval` from it.
 #
@@ -62,7 +62,7 @@ refund_cents := cents if {
 }
 
 decision := {"decision": "deny", "rule": "opa::unknown-format"} if {
-	not input.format == "tatarus-policy/decision-input/1"
+	not input.format == "tatarus-policy/decision-input/2"
 } else := {"decision": "deny", "rule": "opa::blocked-note"} if {
 	input.resource.name == "issue_refund"
 	input.context.input.note in blocked_notes

@@ -153,6 +153,7 @@ pub(crate) fn make_payments_backend(with_velocity_limit: bool) -> BackendEntry {
 pub(crate) fn make_refund_input(amount_decimal: &str) -> DecisionInput {
     let tier_1 = TrustTier::new(1).unwrap();
     DecisionInput {
+        dispatch: None,
         principal: Principal {
             id: SpiffeId::parse("spiffe://prod.tatarus.internal/ns/finance/sa/refund-agent")
                 .unwrap(),
@@ -185,6 +186,7 @@ pub(crate) fn make_refund_input(amount_decimal: &str) -> DecisionInput {
                 "invoice_id": 1,
                 "amount_usd": 1
             }),
+            task_grant: Default::default(),
             record_in_task_scope: true,
             mode: EnforcementMode::Gateway,
             high_assurance: false,

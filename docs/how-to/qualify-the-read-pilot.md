@@ -1,8 +1,4 @@
-# Rehearse a first-party read and one reversible annotation
-
-This draft integrates the real Token Service exchange. References to the
-older `NoExchange` adapter in the base release and evidence documents
-describe the parent revision. No acceptance state changes here.
+# Rehearse the first-party read and approved write
 
 This is a loopback integration check. The client, processing server, token
 endpoint and connector use ephemeral test identities. Stock Envoy terminates
@@ -20,6 +16,7 @@ export TATARUS_ENVOY_BIN=/absolute/path/to/envoy-linux-amd64
 cargo test --locked -p tatarus-extproc-server --test deployment_path --test token_exchange --test inputs
 cargo test --locked -p tatarus-extproc --test wal_intent -p tatarus-tokend --test extproc_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
+cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact approved::an_approved_write_through_stock_envoy_commits_once
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage
 ```
 
@@ -31,26 +28,28 @@ Require a pass from each stock Envoy case. Check each observation separately.
 | Same read, changed description, missing tool or duplicate name | HTTP 403. No new intent, mint or record lookup. |
 | Partial list, wrong response ID or inventory outage | HTTP 503. No new intent, mint or record lookup. |
 | Changed note using the original task | HTTP 403 before mint. No backend mutation. |
-| Authorized annotation without intent quorum | HTTP 503. No additional mint or mutation. |
-| Connector provisioned with a different signed task | HTTP 403 after exchange. No mutation. |
-| Authorized annotation followed by an identical retry | Two HTTP 200 responses. Only the second reports replay. The independent backend journal has one note for the exact record and key. |
+| Approved annotation without grant quorum | HTTP 503 before an intent, mint or mutation. |
+| Connector provisioned with a different signed task | The connector refuses the exchanged operation. The gateway withholds the reply. No resource mutation. |
 | Operator retraction | The journal retains a retraction. The record has no active note. |
 | Devcontainer relay reads an unassigned record | HTTP 403 before another WAL append, mint or backend read. |
 | Relay read with intent quorum available and mint quorum unavailable | HTTP 503, no further backend read, one new intent closed as `NotSent`. Verify the five signed relay events for the three calls. |
-| Signed annotation with missing, expired or wrong-release reversal evidence in the gRPC suite | HTTP 403, no mint and a `NotSent` outcome even with current backend commitments. Restoring the reviewed evidence permits the same call. |
+| Signed annotation with missing, expired or wrong-release reversal evidence in the gRPC suite | HTTP 403, no mint and a `NotSent` outcome even with current backend commitments. An approved call under a newly reviewed Registry succeeds. |
 | Same read without intent quorum | HTTP 503. No further mint or backend invocation. |
 | Quorum restored, exchange unavailable | HTTP 503. A new intent closes as `NotSent`. The backend read count stays at one. |
-| Team-permitted write with current signed commitments in the gRPC suite | No mint. Exactly one matching intent and `NotSent` outcome. |
-| Same write after removing the signed commitment | HTTP 403. No further WAL append or mint. An ordinary read still succeeds. |
+| Team-permitted write with no task grant or staged approval | Refusal before the intent or mint. |
+| Same team-permitted write with the signed backend commitment removed | HTTP 403. No further log append or mint. An ordinary read still succeeds. |
+| Approved additive write | One signed grant, matching intent, approval use and mint. The resource commits one note. An identical second call receives a client error and cannot add another note. |
+| Unreadable reply after a write in the gRPC suite | The gateway records `Unknown`. The resource retains its original commit. |
 | Quarantined backend or `tools/list` | HTTP 403. No intent or exchange. |
 
 The processor checks the authenticated route and exact tool against the
 signed Registry before policy and again before intent. A missing profile
 means `highest`. A `standard` route cannot carry irreversible effects.
 Investigate `tool_unavailable` at gate 4 against the signed route, review
-deadline and per-tool version enforcement. The only write exception is
-the signed task described below. A signed commitment alone never enables
-a write.
+deadline and per-tool version enforcement. The signed annotation test also requires a verified
+owner grant, a separate ticket, an agent proof, a record relationship and a
+preview enforced at commit. See the [Token Service setup](run-the-token-service.md#pilot-exchanges)
+and [resource recovery guide](../../crates/tatarus-connector/README.md).
 
 The processor derives policy arguments from the prepared message and
 compares them to the authenticated call. Only a quorum acknowledgement
@@ -98,10 +97,12 @@ tool pins, the backend image digest and the review deadline in
 release and review. The gateway requires a current match before exchange
 even on a `highest` route with current backend commitments.
 
-Provide `--annotation-task DIR` separately to the processor and connector
-at startup. The CLI defaults to a read-only pilot. Applications embedding
-the connector must explicitly select `with_annotation_task` to use this
-policy. Protect each directory from changes by workloads, service accounts
+The processor and connector accept `--annotation-task DIR` at startup.
+A standalone processor cannot stage the task grant, ticket and agent proof
+required to enable writes. The rehearsal embeds the processor, uses
+`TokenServiceExchange::with_annotation` and configures an independent
+connector with `Connector::with_annotation_task`. The three signatures
+bind the exact request to this task. Protect each directory from changes by workloads, service accounts
 and task submitters. Commission three independent public SPKI DER keys
 as `workflow.der`, `entitlement.der` and `sender.der`. Require a canonical
 DSSE envelope `task.dsse` signed by all three over the canonical
@@ -117,9 +118,11 @@ lifetime is 60 seconds. The gateway checks these fields after the normal
 gates. The connector independently checks the transaction, subject, actor,
 audience, peer certificate and bytes against its own task before mutation.
 Expiry, rotation or changing a single argument requires a fresh review.
-A mismatched connector may consume a minted credential without writing.
-The exchange uses ordinary delegated tokens, so never expose this scope
-to an endpoint without the task check.
+A mismatched connector can consume a minted credential without writing.
+The gateway records an unknown outcome until the resource confirms the result.
+The connector verifies a signed operation and checks the approved preview
+before committing. Use the [connector guide](../../crates/tatarus-connector/README.md)
+to provision the trusted decision versions and persistent resource journal.
 
 ## Upgrade and recovery
 
@@ -127,17 +130,15 @@ to an endpoint without the task check.
    Their input schemas use the gateway's supported subset. The connector
    still parses typed identifiers before calling the backend. Re-sign the
    Registry and bundles at higher versions with the exact shipped floor.
-   Start with read scope alone. Enable the task only after checking both verifiers.
+   For a read canary, grant only the read scope and sign the tool into `read_only_tools`.
 2. Preserve the per-instance Registry version file and follow the [revocation recovery procedure](run-the-token-service.md#revocation-recovery). Start the signed inputs, revocation and WAL services, then the Token
    Service, connector, processor and proxy. Require fresh revocation state,
    a healthy exchange and WAL quorum before admitting a canary read.
-3. Compare the intent and outcome by operation ID. Correlate a plain
-   read mint by transaction and audience. Alert on missing outcomes,
-   increased `NotSent`, refusal rates or unexpected service restarts.
-   After an ambiguous result, reconcile before retry. A retry is a new
-   request and may spend another call. Retry an annotation only with its
-   identical key and body, against the original backend with intact state.
-   Remove both task options and withdraw write scope to disable annotations.
+3. Join the intent, mint and outcome by operation ID. Confirm the final
+   request digest and audience. For an approved write, also check the grant,
+   approval use and the resource commitment. Resolve an unknown outcome
+   against the original operation before retrying. Remove the task
+   configuration and withdraw write scope to turn off annotations.
 4. On mismatch, stop traffic, drain the services and restore a compatible
    build with newly signed, higher-version inputs. Preserve replay data,
    guards and journals. Recheck the canary before reopening.
@@ -151,14 +152,10 @@ memory. Keep traffic stopped if its state is lost. The rehearsal does not
 establish cross-restart business idempotency, live task issuance, budget
 recovery, a multi-zone quorum or independent deployment qualification.
 
-The pilot uses the Token Service’s `WalMintLog`. Three local replica stores
-verify the signed records and sync them before acknowledgement. The
-exchange test closes and reopens the stores and checks the three record
-digests on each. The connector independently verifies the token. Match
-its token ID and scope to the signed mint and the caller, subject, tree
-and audience to the intent. A default read has no operation binding
-under [ADR 0006](../adr/0006-delegation-tokens-at-a-gateway.md). Do not infer one from those
-shared fields or treat them as fresh proof of possession.
+The Token Service signs the operation ID, final request digest and
+verified intent digest for each read and write. Compare the mint and
+outcome to the same operation. On the write path, also join the grant,
+approval-use record and exact resource commitment.
 
 The replica transport and backend are local fixtures. They do not test
 zone failure or independent backend durability. The relay case enters

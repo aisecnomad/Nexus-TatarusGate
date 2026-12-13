@@ -22,8 +22,9 @@ use tatarus_core::{
     OperationId, Outcome, Reason, Refusal, ResourceUri, RouteId, Sha256Digest, Stage, TraceId,
 };
 use tatarus_pep::{
-    Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, OrphanSink, Paused,
-    Port, PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling, Target, TokenFacts,
+    Admitted, AuthorizedDispatch, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan,
+    OrphanSink, Paused, Port, PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling,
+    Target, TokenFacts,
 };
 
 use crate::config::{ConfigViolation, StreamSettings, audit_stream_settings};
@@ -80,10 +81,8 @@ impl EnvoyImmediateResponse {
 /// [`process_ext_proc_request`] asks the [`RouteAudiencePort`] for the
 /// audience of [`Call::route`] and refuses a binding that names any other
 /// audience, or a route with none, before the dispatch intent is recorded or
-/// the Token Service is asked (`CCA-011`). The route is the only link this
-/// crate has between the call and a backend: the target the Engine resolves
-/// (`tatarus_pep::Target`) names a kind, classes and an effect but no
-/// audience, so the binding is not compared with the Engine's decision.
+/// the Token Service is asked (`CCA-011`). Both must also match the Engine's
+/// independently resolved [`Forward::audience`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeBinding {
     /// Target backend canonical audience URI (`aud`), from the Registry
@@ -123,6 +122,10 @@ pub struct TokenExchangeRequest<'a> {
     /// request (`IntentMismatch`), so a credential cannot be obtained for
     /// bytes other than the ones recorded and sent.
     pub request_digest: &'a Sha256Digest,
+    /// Engine-bound digest of the canonical policy bundle versions.
+    pub policy_version: Sha256Digest,
+    /// Signed Registry snapshot used for this decision.
+    pub registry_version: u64,
     /// Target resolved by the Engine.
     pub target: &'a Target,
     /// Canonical target audience URI (`aud`).
@@ -188,6 +191,10 @@ pub struct DispatchIntentRequest<'a> {
     /// implementation has nothing to compute it from but what it is given
     /// here.
     pub request_digest: &'a Sha256Digest,
+    /// Engine-bound digest of the canonical policy bundle versions.
+    pub policy_version: Sha256Digest,
+    /// Signed Registry snapshot used for this decision.
+    pub registry_version: u64,
     /// Target resolved by the Engine.
     pub target: &'a Target,
     /// Canonical target audience URI (`aud`).
@@ -358,11 +365,9 @@ where
 ///
 /// ```
 /// fn release(
-///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
-/// ) -> (Vec<u8>, tatarus_envoy::HeaderMutation, tatarus_pep::Dispatched) {
-///     let (reply, dispatched) = forward.dispatch();
-///     let (body, headers) = reply.into_reply_parts();
-///     (body, headers, dispatched)
+///     forward: tatarus_envoy::EnvoyForward,
+/// ) -> (tatarus_envoy::server::EnvoyUpstreamRequest, tatarus_pep::Dispatched) {
+///     forward.dispatch()
 /// }
 /// ```
 ///
@@ -370,20 +375,20 @@ where
 ///
 /// ```compile_fail
 /// fn header_only(
-///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
-/// ) -> (Vec<u8>, tatarus_pep::Dispatched) {
+///     forward: tatarus_envoy::EnvoyForward,
+/// ) -> (tatarus_pep::AuthorizedDispatch, tatarus_pep::Dispatched) {
 ///     forward.forward.dispatch()
 /// }
 /// ```
-pub struct EnvoyForward<P> {
+pub struct EnvoyForward {
     /// `tatarus-pep` forward handle (unforgeable outside `tatarus-pep`).
-    forward: Forward<P>,
+    forward: Forward,
     /// Header mutations setting the Gate 7 exchanged `Authorization` header
     /// and stripping untrusted headers.
-    pub header_mutation: HeaderMutation,
+    header_mutation: HeaderMutation,
 }
 
-impl<P> EnvoyForward<P> {
+impl EnvoyForward {
     /// The operation this call is recorded under.
     #[must_use]
     pub const fn operation(&self) -> &OperationId {
@@ -405,9 +410,7 @@ impl<P> EnvoyForward<P> {
             header_mutation: self.header_mutation,
         }
     }
-}
 
-impl<P: AsRef<[u8]>> EnvoyForward<P> {
     /// Hands over the `ext_proc` reply that releases the call upstream: the
     /// Engine-authorised payload as the body replacement, and the header
     /// mutation with `content-length` set to the payload's length
@@ -418,7 +421,7 @@ impl<P: AsRef<[u8]>> EnvoyForward<P> {
     /// Envoy), [`Dispatched::no_answer`] and [`Dispatched::answered`]
     /// (through [`process_ext_proc_response`]).
     #[must_use = "the dispatched call must be ended"]
-    pub fn dispatch(self) -> (EnvoyUpstreamRequest<P>, Dispatched) {
+    pub fn dispatch(self) -> (EnvoyUpstreamRequest, Dispatched) {
         let Self {
             forward,
             mut header_mutation,
@@ -439,7 +442,7 @@ impl<P: AsRef<[u8]>> EnvoyForward<P> {
                 .remove_headers
                 .push("transfer-encoding".to_owned());
         }
-        let _ = header_mutation.set_header("content-length", &payload.as_ref().len().to_string());
+        let _ = header_mutation.set_header("content-length", &payload.payload().len().to_string());
         (
             EnvoyUpstreamRequest {
                 body_replacement: payload,
@@ -471,39 +474,47 @@ impl<P: AsRef<[u8]>> EnvoyForward<P> {
 /// A reply that carries only the header mutation lets Envoy forward the
 /// client's own body, including fields the canonical rebuild drops, so the
 /// two data planes would send different bytes. The fields are private so an
-/// adapter cannot move `header_mutation` out without also receiving
-/// `body_replacement` via [`EnvoyUpstreamRequest::into_reply_parts`]:
+/// adapter cannot replace the credential, operation or body with another
+/// call's data before handing the request to the transport.
 ///
 /// ```compile_fail,E0616
-/// fn drop_body(reply: tatarus_envoy::EnvoyUpstreamRequest<Vec<u8>>) -> tatarus_envoy::HeaderMutation {
+/// fn drop_body(reply: tatarus_envoy::server::EnvoyUpstreamRequest) -> tatarus_envoy::HeaderMutation {
 ///     reply.header_mutation
 /// }
 /// ```
 ///
 /// `Debug` redacts `body_replacement`.
 #[must_use = "both body_replacement and header_mutation must be applied to the ext_proc reply"]
-pub struct EnvoyUpstreamRequest<P> {
+pub struct EnvoyUpstreamRequest {
     /// The Engine-authorised payload (for MCP, the canonical rebuild) that
     /// replaces the client's request body.
-    body_replacement: P,
+    body_replacement: AuthorizedDispatch,
     /// Header mutations: untrusted-header removals, the Gate 7
     /// `authorization` credential, `x-tatarus-operation-id`, `transfer-encoding`
     /// removal, and the replacement's `content-length`.
     header_mutation: HeaderMutation,
 }
 
-impl<P> EnvoyUpstreamRequest<P> {
-    /// Consumes the reply into `(body_replacement, header_mutation)` together so
-    /// the transport adapter receives both parts of the Envoy `ext_proc` answer
-    /// in a single step.
+impl EnvoyUpstreamRequest {
+    /// Adds protocol metadata from the verified MCP request. The route,
+    /// framing, operation and exchanged authorization are already bound.
+    /// A rejected field leaves the request unchanged.
     #[must_use]
-    pub fn into_reply_parts(self) -> (P, HeaderMutation) {
-        (self.body_replacement, self.header_mutation)
+    pub fn set_mcp_header(&mut self, name: &str, value: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        (matches!(lower.as_str(), "accept" | "content-type") || lower.starts_with("mcp-"))
+            && self.header_mutation.set_header(&lower, value)
     }
 
     /// Borrow the Engine-authorised body replacement payload.
     #[must_use]
-    pub const fn body_replacement(&self) -> &P {
+    pub fn body_replacement(&self) -> &[u8] {
+        self.body_replacement.payload()
+    }
+
+    /// The immutable request paired with this credential and header mutation.
+    #[must_use]
+    pub const fn authorized_dispatch(&self) -> &AuthorizedDispatch {
         &self.body_replacement
     }
 
@@ -514,7 +525,7 @@ impl<P> EnvoyUpstreamRequest<P> {
     }
 }
 
-impl<P> fmt::Debug for EnvoyUpstreamRequest<P> {
+impl fmt::Debug for EnvoyUpstreamRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvoyUpstreamRequest")
             .field("body_replacement", &"<redacted>")
@@ -523,7 +534,7 @@ impl<P> fmt::Debug for EnvoyUpstreamRequest<P> {
     }
 }
 
-impl<P> fmt::Debug for EnvoyForward<P> {
+impl fmt::Debug for EnvoyForward {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvoyForward")
             .field("forward", &self.forward)
@@ -535,12 +546,12 @@ impl<P> fmt::Debug for EnvoyForward<P> {
 /// Outcome of Envoy `ext_proc` request processing (Gates 4–7, `MODE-076`,
 /// `MODE-084`, `MODE-086..088`).
 #[derive(Debug)]
-pub enum ExtProcRequestOutcome<P> {
+pub enum ExtProcRequestOutcome {
     /// Every gate and stream check passed. Release the call with
     /// [`EnvoyForward::dispatch`] and answer Envoy with the
     /// [`EnvoyUpstreamRequest`] it returns: the authorised body replacement
     /// plus `header_mutation`.
-    Forward(EnvoyForward<P>),
+    Forward(EnvoyForward),
     /// Held for human approval (`Paused` carries the ticket and debt).
     Pause {
         /// Immediate HTTP response (`403` / approval pending).
@@ -581,11 +592,11 @@ pub enum ExtProcRequestOutcome<P> {
     },
 }
 
-fn close_exchange_failure<P>(
-    forward: Forward<P>,
+fn close_exchange_failure(
+    forward: Forward,
     reason: Reason,
     trace_id: TraceId,
-) -> ExtProcRequestOutcome<P> {
+) -> ExtProcRequestOutcome {
     let operation = forward.operation().clone();
     let (_unsent_payload, dispatched) = forward.dispatch();
     let mut pep_refused = dispatched.not_sent();
@@ -606,8 +617,12 @@ fn close_exchange_failure<P>(
 
 /// The refusal for a binding whose audience is not the one the Registry gives
 /// the call's route, or for a route with no registered audience (`CCA-011`).
-fn audience_refusal(registered: Option<&ResourceUri>, bound: &ResourceUri) -> Option<Reason> {
-    if registered == Some(bound) {
+fn audience_refusal(
+    registered: Option<&ResourceUri>,
+    bound: &ResourceUri,
+    authorized: &ResourceUri,
+) -> Option<Reason> {
+    if registered == Some(authorized) && bound == authorized {
         None
     } else {
         Some(Reason::PolicyError)
@@ -644,7 +659,8 @@ fn hop_budget_refusal(target: &Target, hops_left: u8) -> Option<Reason> {
 ///   `DispatchIntentPort::record_intent` -> `TokenExchangePort::exchange`.
 /// * Before the intent is recorded, refuses with `Reason::PolicyError` a
 ///   `binding.audience` that is not [`RouteAudiencePort::route_audience`]
-///   for `call.route`, or a route with no registered audience (`CCA-011`).
+///   for `call.route`, an audience different from the Engine's, or a route
+///   with no registered audience (`CCA-011`).
 /// * Before the intent is recorded, refuses a call the Engine resolved to an
 ///   agent when `binding.hops_left` is zero (`Reason::HopBudgetExhausted`),
 ///   and any call whose `binding.hops_left` is above the platform ceiling
@@ -670,7 +686,7 @@ pub fn process_ext_proc_request<P, D, I, T>(
     ports: &mut D,
     dispatch_intent: &mut I,
     token_exchange: &mut T,
-) -> ExtProcRequestOutcome<P>
+) -> ExtProcRequestOutcome
 where
     P: AsRef<[u8]>,
     D: Ports<P> + RouteAudiencePort,
@@ -735,7 +751,9 @@ where
     // gives the route the call arrived on, never for one the adapter alone
     // vouches for.
     let registered = ports.route_audience(&call.route);
-    if let Some(reason) = audience_refusal(registered.as_ref(), &binding.audience) {
+    if let Some(reason) =
+        audience_refusal(registered.as_ref(), &binding.audience, forward.audience())
+    {
         return close_exchange_failure(forward, reason, call.trace_id.clone());
     }
 
@@ -751,8 +769,10 @@ where
     let intent_req = DispatchIntentRequest {
         operation: forward.operation(),
         request_digest: &request_digest,
+        policy_version: forward.policy_version(),
+        registry_version: forward.registry_version(),
         target: forward.target(),
-        audience: &binding.audience,
+        audience: forward.audience(),
         caller: call.caller.as_ref(),
         token: token_facts.as_ref(),
         trace_id: &call.trace_id,
@@ -772,8 +792,10 @@ where
     let exchange_req = TokenExchangeRequest {
         operation: forward.operation(),
         request_digest: &request_digest,
+        policy_version: forward.policy_version(),
+        registry_version: forward.registry_version(),
         target: forward.target(),
-        audience: &binding.audience,
+        audience: forward.audience(),
         caller: call.caller.as_ref(),
         subject_token: call.token,
         token: token_facts.as_ref(),
@@ -784,7 +806,7 @@ where
     match token_exchange.exchange(&exchange_req) {
         Ok(cred) => {
             let expected_txn = token_facts.as_ref().map(|t| &t.txn);
-            if cred.bound_audience() != &binding.audience
+            if cred.bound_audience() != forward.audience()
                 || cred.bound_txn() != expected_txn
                 || cred.bound_cnf_thumbprint() != &binding.sender_cnf_thumbprint
             {
@@ -859,7 +881,7 @@ pub fn run_envoy_request_path<P, D, I, T>(
     ports: &mut D,
     dispatch_intent: &mut I,
     token_exchange: &mut T,
-) -> ExtProcRequestOutcome<P>
+) -> ExtProcRequestOutcome
 where
     P: AsRef<[u8]>,
     D: Ports<P> + RouteAudiencePort,

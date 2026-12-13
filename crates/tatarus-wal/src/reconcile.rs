@@ -96,6 +96,8 @@ impl<T> Attested<T> {
 /// Verified statements sorted by kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifiedRecords {
+    /// Grants recorded for individual operations, including issuer evidence.
+    pub task_grants: Vec<Attested<crate::statement::GrantRecord>>,
     /// The dispatch intents.
     pub intents: Vec<Attested<DispatchIntent>>,
     /// The dispatch outcomes.
@@ -110,6 +112,81 @@ pub struct VerifiedRecords {
 }
 
 impl VerifiedRecords {
+    /// Find the grant used for an intent, if present and consistent. A digest
+    /// on the intent without matching evidence is a reconciliation failure.
+    #[must_use]
+    pub fn task_grant_for(
+        &self,
+        intent: &Attested<DispatchIntent>,
+    ) -> Option<&Attested<crate::statement::GrantRecord>> {
+        Self::matching_grant(
+            intent,
+            self.task_grants
+                .iter()
+                .filter(|grant| grant.statement.operation_id == intent.statement.operation_id),
+        )
+    }
+
+    fn matching_grant<'a>(
+        intent: &Attested<DispatchIntent>,
+        mut matches: impl Iterator<Item = &'a Attested<crate::statement::GrantRecord>>,
+    ) -> Option<&'a Attested<crate::statement::GrantRecord>> {
+        let first = matches.next()?;
+        (first.writer == intent.writer
+            && first.statement.covers(&intent.statement)
+            && matches.all(|other| other.digest == first.digest))
+        .then_some(first)
+    }
+
+    /// Reconcile the full verified set, including grant evidence referenced by
+    /// each intent. A grant can be durable without an intent if dispatch stopped
+    /// between the two quorum appends.
+    #[must_use]
+    pub fn reconcile(
+        &self,
+        receipts: &ReceiptSummary,
+        unverified: &[UnverifiedRecord],
+        now: UnixMillis,
+    ) -> Vec<Finding> {
+        let mut findings = reconcile(
+            &self.intents,
+            &self.outcomes,
+            &self.mints,
+            &self.approval_uses,
+            receipts,
+            unverified,
+            now,
+        );
+        let mut grants = BTreeMap::new();
+        for grant in &self.task_grants {
+            grants
+                .entry(&grant.statement.operation_id)
+                .or_insert_with(Vec::new)
+                .push(grant);
+        }
+        for intent in &self.intents {
+            if intent.statement.task_grant_digest.is_none() {
+                continue;
+            }
+            let operation = &intent.statement.operation_id;
+            let candidates = grants.get(operation).into_iter().flatten().copied();
+            if Self::matching_grant(intent, candidates.clone()).is_none() {
+                let mut records = vec![intent.digest];
+                records.extend(candidates.map(|grant| grant.digest));
+                records.sort();
+                records.dedup();
+                findings.push(Finding {
+                    kind: FindingKind::TaskGrantDisagreement,
+                    operation_id: Some(operation.clone()),
+                    records,
+                });
+            }
+        }
+        findings.sort();
+        findings.dedup();
+        findings
+    }
+
     /// Sorts verified records by the kind of statement they hold, keeping
     /// those whose signer `writers` grants that kind.
     ///
@@ -144,6 +221,11 @@ impl VerifiedRecords {
             }
             let (digest, writer, statement) = record.into_attested();
             match statement {
+                Statement::TaskGrant(statement) => sorted.task_grants.push(Attested {
+                    digest,
+                    writer,
+                    statement: *statement,
+                }),
                 Statement::Intent(statement) => sorted.intents.push(Attested {
                     digest,
                     writer,
@@ -295,6 +377,8 @@ pub enum FindingKind {
     /// An approved intent left the node or had a token minted without an
     /// approval use record.
     ApprovedWithoutApprovalUse,
+    /// The intent cites a task grant with missing or inconsistent evidence.
+    TaskGrantDisagreement,
     /// The intent and a mint for one operation name different subjects.
     SubjectDisagreement,
     /// An outcome that is not a person's decision was written by another
@@ -321,7 +405,7 @@ pub enum FindingKind {
 
 impl FindingKind {
     /// Every kind.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::IntentWithoutOutcome,
         Self::OutcomeWithoutIntent,
         Self::MintWithoutIntent,
@@ -333,6 +417,7 @@ impl FindingKind {
         Self::RequestDigestDisagreement,
         Self::ApprovalDigestDisagreement,
         Self::ApprovedWithoutApprovalUse,
+        Self::TaskGrantDisagreement,
         Self::SubjectDisagreement,
         Self::OutcomeNodeDisagreement,
         Self::ApprovalTicketReused,
@@ -375,6 +460,9 @@ impl FindingKind {
             Self::ApprovedWithoutApprovalUse => {
                 "An approved intent left the node or had a token minted without an approval-use record."
             }
+            Self::TaskGrantDisagreement => {
+                "An intent names a task grant without matching evidence."
+            }
             Self::SubjectDisagreement => "Records for one operation name different subjects.",
             Self::OutcomeNodeDisagreement => {
                 "An outcome was written by a node different from the intent writer."
@@ -410,6 +498,7 @@ impl FindingKind {
             | Self::RequestDigestDisagreement
             | Self::ApprovalDigestDisagreement
             | Self::ApprovedWithoutApprovalUse
+            | Self::TaskGrantDisagreement
             | Self::SubjectDisagreement
             | Self::OutcomeNodeDisagreement
             | Self::ApprovalTicketReused
@@ -894,6 +983,8 @@ fn approved_without_approval_use(
 ///   has no recorded end is not reported: the instance that dispatched it
 ///   is gone.
 /// - **Unverified record**: every record in `unverified`.
+///
+/// Use [`VerifiedRecords::reconcile`] for a full join that also checks task grants.
 #[must_use]
 pub fn reconcile(
     intents: &[Attested<DispatchIntent>],

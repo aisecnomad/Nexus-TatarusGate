@@ -117,7 +117,7 @@ class CapabilityPackTests(unittest.TestCase):
             }
             for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 63)
+        self.assertEqual(len(pack.select(items, root)), 64)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
@@ -162,6 +162,11 @@ class CapabilityPackTests(unittest.TestCase):
         groups = {}
         for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
             groups.setdefault(case[:2], []).append(case[2])
+        self.assertIn(
+            ("tatarus-extproc-server", "token_exchange",
+             "approved::an_approved_write_through_stock_envoy_commits_once"),
+            pack.REQUIRED,
+        )
         self.assertEqual(len(pack.MEASUREMENTS), 4)
         self.assertEqual(len(pack.SPIRE), 2)
         live_taint = groups["tatarus-state-store", "live_taint"]
