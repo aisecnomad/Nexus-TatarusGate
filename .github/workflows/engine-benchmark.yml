@@ -5,7 +5,11 @@ on:
   pull_request:
     paths:
       - '.github/workflows/engine-benchmark.yml'
-      - 'crates/tatarus-engine/examples/security_benchmark.rs'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
       - 'tools/ci/deterministic_benchmark.py'
       - 'tools/ci/tests/test_deterministic_benchmark.py'
       - 'tools/ci/reference_rig.py'
@@ -13,8 +17,13 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/engine-benchmark.yml'
-      - 'crates/tatarus-engine/examples/security_benchmark.rs'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
       - 'tools/ci/deterministic_benchmark.py'
+      - 'tools/ci/tests/test_deterministic_benchmark.py'
       - 'tools/ci/reference_rig.py'
 
 permissions:

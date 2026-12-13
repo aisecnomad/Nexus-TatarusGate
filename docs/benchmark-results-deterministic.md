@@ -69,7 +69,39 @@ and throughput. It cannot authenticate the host or certify that a timing
 is representative. Repeat the run on the same rig and retain each
 report separately. These results do not qualify RC-10.
 
-## Reported environment
+## Archived engineering run, 13 December 2026
+
+[Run 49106825061](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/49106825061)
+executed on GitHub's temporary merge of PR #422 at 12:11:52 UTC.
+The [retained JSON](benchmark-results/engine-cb601e92aadbc62badf594e58bd11b56a82fca97.json)
+contains the original bytes of `engine-benchmark.json` from
+[artifact 16673712429](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/49106825061/artifacts/16673712429).
+This unsigned report covers the in-process engineering harness only.
+
+| Evidence | Value |
+|---|---|
+| Measured merge commit | `cb601e92aadbc62badf594e58bd11b56a82fca97` |
+| Source tree | `6734bed78f0f145529918b563c96f7faa54d8919` |
+| Same tree on the [original PR head](https://github.com/aisecnomad/Nexus-TatarusGate/commit/ca69af2355ca81431b0a8b41b7dbc6bc82343ac8) | `ca69af2355ca81431b0a8b41b7dbc6bc82343ac8` |
+| JSON SHA-256 | `993f401d014ddaac430d2e992b60dc9118e60fcd3de1809ed52d4272131ad603` |
+| Original ZIP SHA-256 | `1969eb7988ae4f2a185bfe7d3ee610b9a2e2246a322b3cb15f65c5b90bd1067d` |
+| Host | AMD EPYC 7763, four logical CPUs available, Linux 7.0.0-1020-azure, Rust 1.100.0 |
+| BM-01 through BM-11 | All eleven passed |
+| BM-12, 1,000 calls | p50 219.984 µs, p95 244.119 µs, p99 266.932 µs, maximum 305.564 µs, 4,391 calls/s |
+
+To recheck the archived bytes against the pinned digest and recalculate the
+summary after the temporary merge ref expires, run the following command
+on the revision containing this archive.
+
+```bash
+python3 -B -m unittest discover -s tools/ci/tests -p test_deterministic_benchmark.py
+```
+
+Use the original PR head above to repeat the experiment on the same source
+tree. The host and percentiles differ from the historical PR #419 runs.
+The observations do not establish a speedup.
+
+## Historical PR #419 environment
 
 | Property | Value |
 |---|---|
@@ -79,7 +111,7 @@ report separately. These results do not qualify RC-10.
 | Toolchain | `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0` |
 | Profile | Workspace `--release` (thin LTO, overflow checks enabled, `--locked`) |
 
-## Reported observations
+## Historical PR #419 observations
 
 | ID | Benchmark | Status | Measured Result |
 |---|---|:---:|---|

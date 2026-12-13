@@ -1,4 +1,4 @@
-"""Small synthetic timings exercise only the report contract."""
+"""Check the report contract and independently replay the first archived CI report."""
 
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -30,6 +30,27 @@ def fixture():
 
 
 class DeterministicBenchmarkTests(unittest.TestCase):
+    def test_archived_run_matches_workflow_digest_and_recorded_tree(self):
+        source = {
+            "revision": "cb601e92aadbc62badf594e58bd11b56a82fca97",
+            "tree": "6734bed78f0f145529918b563c96f7faa54d8919",
+            "lock_sha256": "4cc5cfb1af444a39d4cfa6afb3df9beaae2023ab3840f898e2d1e25e5b348827",
+        }
+        path = bench.ROOT / "docs/benchmark-results" / f"engine-{source['revision']}.json"
+        report, _ = bench.read_measurement(
+            path, "993f401d014ddaac430d2e992b60dc9118e60fcd3de1809ed52d4272131ad603"
+        )
+        self.assertEqual(bench.validate(report, source)["p99_ns"], 266932)
+
+    def test_measured_crates_and_build_inputs_trigger_both_events(self):
+        workflow = (bench.ROOT / ".github/workflows/engine-benchmark.yml").read_text()
+        events = workflow.split("    paths:\n")
+        self.assertEqual(len(events), 3)
+        for event in events[1:]:
+            paths = set(event.partition("\n  push:")[0].partition("\n\n")[0].splitlines())
+            for pattern in ("crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**"):
+                self.assertIn(f"      - '{pattern}'", paths)
+
     def test_nearest_ranks_preserve_order_and_throughput_includes_settlement(self):
         report = fixture()
         self.assertEqual(bench.validate(report, SOURCE),
