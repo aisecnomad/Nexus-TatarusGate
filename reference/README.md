@@ -4,6 +4,18 @@ Run an agent's first governed tool call on a local machine. The gateway authenti
 
 MIT-licensed. Covers a read-only slice of phases 0–2 with a single fixed tenant, issuer, caller, tool and backend. Includes a development issuer for offline reproduction.
 
+## Run the disposable demo
+
+From the repository root on Unix, use Python 3.12 with `venv`, OpenSSL and SQLite.
+
+```sh
+python3.12 -I reference/demo.py
+```
+
+The launcher installs the hash-locked wheels in a temporary environment, then runs the same [drill](tests/drill.py) as CI. Installation needs access to the wheels. The gateway and backend listen only on loopback, on ports chosen by the OS.
+
+Look for three `PASS` lines. The first confirms that `catalog_lookup` returned `Model Context Protocol` (HTTP 200). The next confirms that the gateway refused the same transaction after revocation (HTTP 401). The last confirms verification of seven signed records and cleanup. A failed check exits with a nonzero status. To retain receipts or inspect individual responses, follow the manual steps below.
+
 ## Run the gateway
 
 Use Python 3.12 with OpenSSL and SQLite. `init` requires a new state directory (default `.state`). The local CA and leaf certificates expire after one day. Run these commands from the repository root.
@@ -62,21 +74,24 @@ Recording is off by default. `--trace-json` writes JSON lines to stderr through 
 
 ## Kill a transaction and verify the evidence
 
-The commands above use the built-in demo transaction. Supply a lowercase UUID prefixed by `del-` to select a transaction explicitly. Use the same identifier to reproduce the refusal.
+The commands above use the built-in demo transaction. Supply a lowercase UUID prefixed by `del-` to select a transaction explicitly. Use the same identifier to reproduce the refusal. The example uses `jq` to extract the receipt digest from the denied call.
 
 ```sh
 txn=del-99481a0c-3e12-4b77-88c1-0029a8f71c44
 .venv/bin/python -m tatarusgate revoke "$txn"
-.venv/bin/python -m tatarusgate call --txn "$txn"
-.venv/bin/python -m tatarusgate verify
-.venv/bin/python -m tatarusgate export > /tmp/tatarus-receipts.jsonl
+denied=$(.venv/bin/python -m tatarusgate call --txn "$txn") || test "$?" -eq 1
+printf '%s\n' "$denied"
+head=$(printf '%s\n' "$denied" | jq -er '
+  select(.status == 401 and .response.error == "revoked_or_expired") | .receipt') &&
+.venv/bin/python -m tatarusgate verify --head "$head" &&
+  .venv/bin/python -m tatarusgate export --head "$head" > .state/receipts.jsonl
 ```
 
 The revoked call returns HTTP 401 and the CLI exits with status 1. A new transaction can still read the catalog. Mints and the final decision check revocation inside SQLite write transactions. The kill survives a node restart. A read already accepted by the backend may finish.
 
 In a fresh rig, the two successful requests, revocation and refused call above produce seven signed records. Each local record commits to a signed Nexus-Symbiote v1 receipt stored in the same transaction. Before writing the first JSONL line, `export` verifies every local signature, chain link and wire commitment in one SQLite snapshot. Receipts appended during verification are available on the next export.
 
-Supply an independently retained audit public key and the exact local terminal digest to verify or export a particular history. A shorter valid chain or one that has since grown fails the digest check. Without a retained digest, a valid prefix can pass verification.
+By default, export requires the terminal digest from the last response. Retain that digest and the audit public key independently to verify or export a particular history. A shorter valid chain or one that has since grown fails the digest check. Without a retained digest, a valid prefix can pass verification.
 
 ```sh
 .venv/bin/python -m tatarusgate verify --public-key /path/to/audit.pub --head EXPECTED_LOCAL_DIGEST
