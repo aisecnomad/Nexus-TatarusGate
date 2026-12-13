@@ -22,6 +22,14 @@ Use a stable HTTPS permalink without user information or query parameters. A sim
 
 A release reviewer must verify the linked evidence, signatures, conditions and exact binary digests. The check validates structure and consistency only. Record any deployed pass in the contract in the same change. A failed or inconclusive rerun removes the deployed designation. No check infers operational status from merged code.
 
+## Candidate review
+
+For a Release 1a review, follow the [binary comparison and review procedure](../how-to/review-release-candidate.md).
+It requires the complete set of ten deployed passes for the selected
+commit, manifest and environment. The dashboard remains available for
+partial records during engineering. Phase 4 and 5 operational exercises
+remain separate from this check.
+
 ## Performance evidence
 
 For RC-10 record the rig, software versions, signed bundle digests and rule counts, request mix, concurrency, warm-up, sample count and time window before testing. Replay the same workload with and without the gateway. Report both p99 figures, added latency, error rate and denied calls under normal load and with each dependency failing separately. Keep failures in the population. Retain raw timings and the sampling method. Compare the policy component separately against RMP-062 on its reference rig. A local component benchmark cannot establish route latency.

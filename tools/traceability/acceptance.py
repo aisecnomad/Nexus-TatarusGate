@@ -14,6 +14,7 @@ import evidence
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 MATRIX = DOCS / "traceability" / "acceptance.json"
+RELEASE_1A = tuple(f"RC-{index}" for index in range(1, 11))
 STATES = {"Not met", "Shown in a library", "Shown on the path"}
 LEVELS = ("library", "integrated", "deployed", "independent")
 DEFERRAL_DECISION = (
@@ -113,6 +114,24 @@ def verify_results(matrix: dict, gates: set[str]) -> set[str]:
         ):
             shown.add(gate)
     return shown
+
+
+def release_observations(output: dict, expected: dict) -> list[dict]:
+    """Select all ten deployed passes, in contract order, for the requested build."""
+    if output["candidate"] is None or output["candidate"] != expected:
+        raise ValueError("missing or mismatched deployment candidate")
+    claims = [row for row in output["gates"] if "phase" not in row]
+    by_id = {row["id"]: row for row in claims}
+    if len(claims) != len(RELEASE_1A) or by_id.keys() != set(RELEASE_1A):
+        raise ValueError("expected exactly the ten Release 1a claims")
+    rows = [by_id[key] for key in RELEASE_1A]
+    results = {row["id"]: row["result"] for row in rows if row["result"] is not None}
+    passed = verify_results({"candidate": expected, "results": results}, set(RELEASE_1A))
+    missing = [row["id"] for row in rows
+               if row["id"] not in passed or row["state"] != "Shown on the path"]
+    if missing:
+        raise ValueError("missing deployed passes for " + ", ".join(missing))
+    return rows
 
 
 def deferred_qualification(requirements: list[dict]) -> dict:
@@ -215,6 +234,8 @@ def report(
 def load() -> dict:
     matrix = json.loads(MATRIX.read_text(encoding="utf-8"), object_pairs_hook=unique)
     states = contract((DOCS / "release-contract.md").read_text(encoding="utf-8"))
+    if states.keys() != set(RELEASE_1A):
+        raise ValueError("expected exactly the ten Release 1a claims")
     reqs = coverage.load_requirements()
     data = evidence.load_evidence()
     prefixes = dict.fromkeys(r["_prefix"] for r in reqs)

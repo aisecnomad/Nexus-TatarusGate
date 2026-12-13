@@ -56,6 +56,7 @@ def validate_source(lock, tag, commit):
     if tip != commit.encode("ascii") + b"\n":
         raise ValueError("tag differs from the selected commit")
     run("main ancestry", HERE / "release_on_main.sh", commit, "true", exact_ref("refs/remotes/origin/main"))
+    return tagged
 
 
 def statement(lock, tag, commit, digest):
@@ -91,10 +92,11 @@ def snapshot(source, target, limit=None):
             raise ValueError(f"truncated {target.name} file")
 
 
-def compare(args, workspace, record):
+def verify_detached(public_key, detached_signature, workspace, record, namespace):
+    """Verify one SSH signature and return the key without its optional comment."""
     key, signature = workspace / "key", workspace / "signature"
-    snapshot(args.trusted_key, key, 4096)
-    snapshot(args.signature, signature, 4096)
+    snapshot(public_key, key, 4096)
+    snapshot(detached_signature, signature, 4096)
     # Accept one dedicated public key only. No allowed-signers syntax or CAs.
     match = re.fullmatch(rb"(ssh-ed25519 [A-Za-z0-9+/]{68})(?: [ -~]*)?\n?", key.read_bytes())
     if not match:
@@ -102,7 +104,12 @@ def compare(args, workspace, record):
     allowed = workspace / "allowed"
     allowed.write_bytes(b"rebuild " + match[1] + b"\n")
     run("independent signature or archive comparison", "ssh-keygen", "-Y", "verify",
-        "-I", "rebuild", "-n", NAMESPACE, "-f", allowed, "-s", signature, data=record)
+        "-I", "rebuild", "-n", namespace, "-f", allowed, "-s", signature, data=record)
+    return match[1]
+
+
+def compare(args, workspace, record):
+    verify_detached(args.trusted_key, args.signature, workspace, record, NAMESPACE)
 
 
 def primary(args, workspace, artifact, lock):
