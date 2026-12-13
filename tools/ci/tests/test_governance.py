@@ -893,7 +893,7 @@ CONTROLLER = (
             "      - name: Install the Go version used by the Envoy fixture",
             "        uses: actions/setup-go@<pinned>",
             "        with:",
-            "          go-version: '1.26.11'",
+            "          go-version: '1.26.12'",
             "          cache: false",
         ],
         [

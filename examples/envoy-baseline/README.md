@@ -3,7 +3,7 @@
 This fixture runs the unmodified Envoy v1.40.2 Linux x86-64 release at
 `b2d89e0ae53916f28770771fbdd49c5c99c5c5a2`. It accepts only the executable
 with SHA-256 `1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc`.
-The workflow uses Go 1.26.11 and verifies the checked-in module sums.
+The workflow uses Go 1.26.12 and verifies the checked-in module sums.
 
 ```bash
 cd examples/envoy-baseline

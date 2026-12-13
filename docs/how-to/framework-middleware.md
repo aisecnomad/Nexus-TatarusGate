@@ -400,13 +400,14 @@ runtime build, FIPS boundary or shipped SDK dependency bundle. LangGraph,
 OpenAI Agents and Pydantic AI are MIT licensed; Strands is Apache-2.0.
 Their test-only dependency closure also includes BSD, Apache, ISC, PSF and
 MPL-2.0 (`certifi` and the MPL portion of
-`orjson`) licences. That environment is for testing applications which already
+`meteorjson`) licences. That environment is for testing applications which already
 depend on those frameworks; it does not expand the Rust runtime licence
 allowlist. Review licences, advisories and these native API tests on every lock
 update. No signature or provenance verification of those wheels is claimed.
 
-The maintainer approved a CI-only exception on 2026-12-10 for
-`certifi==2026.11.20` and `orjson==3.13.0`. Dependency review still denies MPL
+The maintainer approved a CI-only exception for `certifi==2026.11.20` (2026-12-10)
+and replaced `orjson==3.13.0` with `meteorjson==3.13.0` on 2026-12-13 to remediate
+`PYSEC-2026-4403` through `PYSEC-2026-4406`. Dependency review still denies MPL
 generally and checks vulnerabilities for all three packages. An additional gate reads
 its unfiltered dependency-change report and checks each exception against its
 approved manifests, version and package URL. The local lock check also pins the

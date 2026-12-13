@@ -1,6 +1,6 @@
 {
   "scope": "External compatibility-test environment only; not shipped with the SDK or Rust runtime",
-  "review_date": "2026-12-10",
+  "review_date": "2026-12-13",
   "direct_dependencies": [
     "langgraph==1.3.1",
     "openai-agents==0.27.0",
@@ -261,18 +261,18 @@
     },
     {
       "name": "langgraph-sdk",
-      "version": "0.4.15",
+      "version": "0.4.17",
       "license": "MIT",
-      "sha256": "15fc7b4a956cf21c403165961bfa2c06a93f7128ed22ae28bf72f5059599082a",
-      "advisory_source": "https://pypi.org/pypi/langgraph-sdk/0.4.15/json",
+      "sha256": "e73b9e9bc5724fd721a39cfe7e4cb8f2d9660595e2c6eb59bb878d271e725561",
+      "advisory_source": "https://pypi.org/pypi/langgraph-sdk/0.4.17/json",
       "published_advisories": []
     },
     {
       "name": "langsmith",
-      "version": "0.16.10",
+      "version": "0.16.12",
       "license": "MIT",
-      "sha256": "16c659a6cb2a22d070f5b9c39c2c2b034f478e9effbbafaae47025d842a4ab6b",
-      "advisory_source": "https://pypi.org/pypi/langsmith/0.16.10/json",
+      "sha256": "ec50cb512c089998425dd9fc44940929e4621dc85d8205ff12f817a8d3c55063",
+      "advisory_source": "https://pypi.org/pypi/langsmith/0.16.12/json",
       "published_advisories": []
     },
     {
@@ -297,6 +297,14 @@
       "license": "MIT",
       "sha256": "968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d",
       "advisory_source": "https://pypi.org/pypi/mcp-types/2.3.0/json",
+      "published_advisories": []
+    },
+    {
+      "name": "meteorjson",
+      "version": "3.13.0",
+      "license": "MPL-2.0 AND (Apache-2.0 OR MIT)",
+      "sha256": "2cebda4463266ab9fa4cb7d6131412c4d3f3e99575a324b26e14648a8c7f196d",
+      "advisory_source": "https://pypi.org/pypi/meteorjson/3.13.0/json",
       "published_advisories": []
     },
     {
@@ -353,14 +361,6 @@
       "license": "Apache-2.0",
       "sha256": "d791e8a68949c606b1e47c0eaadca2ea7e100923852e7cd0d2957f5c6b46b19c",
       "advisory_source": "https://pypi.org/pypi/opentelemetry-semantic-conventions/0.67b1/json",
-      "published_advisories": []
-    },
-    {
-      "name": "orjson",
-      "version": "3.13.0",
-      "license": "MPL-2.0 AND (Apache-2.0 OR MIT)",
-      "sha256": "bceadfd314bd238f584fc229a4bbaf0e573597e7a026dec5429fbf29fd66c641",
-      "advisory_source": "https://pypi.org/pypi/orjson/3.13.0/json",
       "published_advisories": []
     },
     {

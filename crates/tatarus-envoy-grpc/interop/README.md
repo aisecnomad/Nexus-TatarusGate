@@ -14,7 +14,7 @@ This is test tooling. Nothing here is linked into, or shipped with, the server.
 
 ## Prerequisites
 
-- A Go toolchain, 1.24 or newer. `go.mod` asks for 1.26.0, and the `go` command fetches that
+- A Go toolchain, 1.24 or newer. `go.mod` asks for 1.26.12, and the `go` command fetches that
   toolchain itself (`GOTOOLCHAIN=auto`, the default). Do not set `GOTOOLCHAIN=local`.
 - The modules in `go.sum`, from the module cache or through a proxy. The build uses
   `-mod=readonly`, so it never edits `go.mod` or `go.sum`, and Go checks every module against

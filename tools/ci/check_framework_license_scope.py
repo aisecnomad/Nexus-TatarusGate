@@ -16,7 +16,7 @@ from pathlib import Path
 
 MANIFEST = "sdk/python/framework_tests/requirements.txt"
 MANIFEST_GRANTS = {
-    MANIFEST: {"certifi", "orjson"},
+    MANIFEST: {"certifi", "meteorjson"},
     "sdk/python/adk_tests/requirements.txt": {"certifi"},
     "sdk/python/crewai_tests/requirements.txt": {"certifi", "tqdm"},
 }
@@ -29,9 +29,9 @@ APPROVED = {
         "2026.11.20",
         "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
     ),
-    "orjson": (
+    "meteorjson": (
         "3.13.0",
-        "bceadfd314bd238f584fc229a4bbaf0e573597e7a026dec5429fbf29fd66c641",
+        "2cebda4463266ab9fa4cb7d6131412c4d3f3e99575a324b26e14648a8c7f196d",
     ),
 }
 

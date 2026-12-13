@@ -165,7 +165,7 @@ The disposable loopback demo executes two paths and cleans up its temporary envi
 
 ### 2. Build and test the Rust kernel, Go controller, and local drill
 
-Requires Unix with Rust `1.100.0` (installed via `rustup` from [`rust-toolchain.toml`](rust-toolchain.toml); MSRV `1.97.0`), Python 3.12+, and Go `1.26.11`+ with `cgo` and a C compiler for the controller race tests.
+Requires Unix with Rust `1.100.0` (installed via `rustup` from [`rust-toolchain.toml`](rust-toolchain.toml); MSRV `1.97.0`), Python 3.12+, and Go `1.26.12`+ with `cgo` and a C compiler for the controller race tests.
 
 ```bash
 # Build and test the locked Rust workspace
