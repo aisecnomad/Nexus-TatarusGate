@@ -10,7 +10,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/ci"))
-from reference_rig import hex_value, read_measurement, require  # noqa: E402
+from reference_rig import (  # noqa: E402
+    MAX_REPORT_BYTES, hex_value, object_members, read_measurement, require,
+)
 
 MINUTE = 60_000
 FOUR_WEEKS = 28 * 24 * 60 * MINUTE
@@ -112,12 +114,204 @@ def soak(data, now):
             "review_required": ["soak_duration"] if elapsed < FOUR_WEEKS else []}
 
 
+def identifier(value):
+    require(isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", value),
+            "expected a canonical identifier")
+    return value
+
+
+def count(value):
+    require(type(value) is int and 0 <= value < 2**63, "expected nonnegative integer count")
+    return value
+
+
+class Sources:
+    """Read only the content-addressed objects referenced by the reviewed record."""
+
+    def __init__(self, directory, record):
+        require(directory.is_dir() and not directory.is_symlink(), "expected evidence directory")
+        self.directory = directory
+        self.binding = {key: record[key] for key in ("candidate", "scope", "requirement")}
+        self.verified = set()
+        self.remaining = 512 * 1024 * 1024
+
+    def _read(self, pin):
+        require(hex_value(pin, 64) and pin not in self.verified, "invalid or reused source digest")
+        path = self.directory / pin
+        require(path.is_file() and not path.is_symlink(), "missing regular evidence file")
+        with path.open("rb") as source:
+            raw = source.read(min(self.remaining, MAX_REPORT_BYTES) + 1)
+        require(len(raw) <= min(self.remaining, MAX_REPORT_BYTES) and raw.strip(),
+                "empty or oversized evidence")
+        require(hashlib.sha256(raw).hexdigest() == pin, "source digest mismatch")
+        self.verified.add(pin)
+        self.remaining -= len(raw)
+        return raw
+
+    def observation(self, pin, kind):
+        source = json.loads(self._read(pin).decode("utf-8"), object_pairs_hook=object_members)
+        keys = {"schema", "kind", "data", *self.binding}
+        fields(source, keys if kind == "plan" else keys | {"source_sha256"})
+        require(source["schema"] == "tatarus.operations-source.v1" and source["kind"] == kind
+                and all(source[key] == value for key, value in self.binding.items()),
+                "source does not match candidate, scope or purpose")
+        if kind != "plan":
+            self._read(source["source_sha256"])
+        return source["data"]
+
+
+def verify_drills(sources, data, summary):
+    durations = {}
+    for page, row in data.items():
+        receipt = sources.observation(row["receipt_sha256"], "runbook")
+        fields(receipt, {"page", "started_ms", "completed_ms", "outcome", "runbook_sha256",
+                         "reviewer", "targets_met"})
+        require(receipt["page"] == page and receipt["runbook_sha256"] == row["runbook_sha256"]
+                and receipt["outcome"] == row["outcome"]
+                and timestamp(receipt["completed_ms"], row["completed_ms"]) == row["completed_ms"],
+                "runbook receipt disagrees with index")
+        identifier(receipt["reviewer"])
+        durations[page] = row["completed_ms"] - timestamp(receipt["started_ms"], row["completed_ms"])
+        require(type(receipt["targets_met"]) is bool, "missing drill target assessment")
+        if not receipt["targets_met"] and page not in summary["review_required"]:
+            summary["review_required"].append(page)
+    summary["execution_ms"] = durations
+
+
+def reconcile(sample, missed):
+    """Compare the same successful recovery probes across independently exported populations."""
+    fields(sample, {"intents", "mints", "outcomes", "receipts", "backend", "unresolved"})
+    populations = {}
+    for key, rows in sample.items():
+        require(isinstance(rows, list) and all(hex_value(value, 64) for value in rows),
+                "missing operation fingerprints")
+        populations[key] = set(rows)
+        if len(populations[key]) != len(rows):
+            missed.append("duplicate." + key)
+    require(populations["intents"], "no post-recovery probes")
+    if populations["unresolved"]:
+        missed.append("unresolved_operations")
+    for key in ("mints", "outcomes", "receipts", "backend"):
+        if populations[key] != populations["intents"]:
+            missed.append("mismatch." + key)
+    return {key: len(rows) for key, rows in sample.items()}
+
+
+def verify_recovery(sources, data, summary, now):
+    raw = sources.observation(data["report_sha256"], "regional")
+    fields(raw, {"declared_ms", "traffic_moved_ms", "lost_region", "recovery_region", "stores",
+                 "fenced_ms", "pinned_tenants_moved", "revocations_replayed_ms", "first_delegation_ms",
+                 "limits_rebuilt_ms", "first_high_impact_ms", "first_completed_ms", "reconciliation"})
+    require(identifier(raw["lost_region"]) != identifier(raw["recovery_region"]),
+            "regional failover needs two regions")
+    start = data["declared_ms"]
+    traffic = data["traffic_moved_ms"]
+    require(timestamp(raw["declared_ms"], now) == start and timestamp(raw["traffic_moved_ms"], now) == traffic,
+            "timeline disagrees with regional report")
+    missed = summary["review_required"]
+    fields(raw["stores"], STORE_TARGETS)
+    for name, store in raw["stores"].items():
+        row = data["stores"][name]
+        if name == "policy_registry_configuration":
+            fields(store, {"restored_ms", "expected_sha256", "applied_sha256"})
+            require(all(hex_value(store[k], 64) for k in ("expected_sha256", "applied_sha256")),
+                    "missing signed configuration inventory digests")
+            if store["expected_sha256"] != store["applied_sha256"]:
+                missed.append("configuration_mismatch")
+        else:
+            fields(store, {"restored_ms", "last_ack_ms", "recovered_through_ms"})
+            last_ack = timestamp(store["last_ack_ms"], start)
+            recovered = timestamp(store["recovered_through_ms"], last_ack)
+            require(last_ack - recovered == row["loss_ms"], "data loss disagrees with source")
+        require(timestamp(store["restored_ms"], now) == row["restored_ms"],
+                "restore timestamp disagrees with source")
+    events = ("fenced_ms", "revocations_replayed_ms", "first_delegation_ms",
+              "limits_rebuilt_ms", "first_completed_ms")
+    for key in events:
+        require(timestamp(raw[key], now) >= start, "event precedes failover")
+    if count(raw["pinned_tenants_moved"]) or raw["fenced_ms"] > traffic:
+        missed.append("routing")
+    require(raw["first_completed_ms"] >= max(traffic, raw["first_delegation_ms"]),
+            "governed call precedes routing or delegation")
+    # DEP-172 requires the primary. The numbered rows do not identify it.
+    restored = [raw["stores"][key]["restored_ms"] for key in ("postgres_1", "postgres_2")]
+    if raw["first_completed_ms"] < min(restored):
+        missed.append("governed_before_primary")
+    elif raw["first_completed_ms"] < max(restored):
+        missed.append("primary_restore_unverified")
+    if raw["first_delegation_ms"] < raw["revocations_replayed_ms"]:
+        missed.append("delegation_before_replay")
+    if raw["first_high_impact_ms"] is not None:
+        first = timestamp(raw["first_high_impact_ms"], now)
+        require(first >= start, "high-impact observation precedes failover")
+        last_restore = max(store["restored_ms"] for store in raw["stores"].values())
+        if first < max(traffic, last_restore, raw["first_delegation_ms"],
+                       raw["revocations_replayed_ms"], raw["limits_rebuilt_ms"]):
+            missed.append("early_high_impact")
+    summary["operation_counts"] = reconcile(raw["reconciliation"], missed)
+
+
+def verify_soak(sources, data, summary, plan_pin, now):
+    require(plan_pin is not None, "RMP-120 source checks need the approved plan digest")
+    plan = sources.observation(plan_pin, "plan")
+    fields(plan, {"approved_ms", "games", "sample_ms", "min_attempts", "operator_org", "assessor_org"})
+    approved = timestamp(plan["approved_ms"], data["intervals"][0]["start_ms"])
+    require(identifier(plan["operator_org"]) != identifier(plan["assessor_org"]),
+            "outside assessment requires distinct organisations")
+    cadence, minimum = duration(plan["sample_ms"]), count(plan["min_attempts"])
+    require(cadence and minimum, "missing planned workload")
+    missed = summary["review_required"]
+    attempts = 0
+    for interval in data["intervals"]:
+        period = sources.observation(interval["report_sha256"], "soak")
+        fields(period, {"start_ms", "end_ms", "attempts_per_sample"})
+        start, end = timestamp(period["start_ms"], now), timestamp(period["end_ms"], now)
+        samples = period["attempts_per_sample"]
+        require(start == interval["start_ms"] and end == interval["end_ms"]
+                and isinstance(samples, list) and len(samples) * cadence == end - start,
+                "missing or mismatched soak samples")
+        for sample in samples:
+            attempts += count(sample)
+            if sample < minimum and "workload" not in missed:
+                missed.append("workload")
+    windows = {}
+    require(isinstance(plan["games"], list) and plan["games"], "missing approved games")
+    for game in plan["games"]:
+        fields(game, {"id", "start_ms", "end_ms"})
+        name = identifier(game["id"])
+        start, end = duration(game["start_ms"]), duration(game["end_ms"])
+        require(approved <= start < end and name not in windows, "invalid game schedule")
+        windows[name] = (start, end)
+    for day in data["game_days"]:
+        receipt = sources.observation(day["receipt_sha256"], "game")
+        fields(receipt, {"id", "completed_ms", "outcome"})
+        name = identifier(receipt["id"])
+        require(name in windows, "unscheduled or duplicate game")
+        start, end = windows.pop(name)
+        completed = timestamp(receipt["completed_ms"], now)
+        require(completed == day["completed_ms"] and start <= completed < end,
+                "game day outside approved window")
+        require(receipt["outcome"] in ("pass", "fail", "inconclusive"), "invalid game outcome")
+        if receipt["outcome"] != "pass":
+            missed.append("game." + name)
+    require(not windows, "scheduled game missing")
+    outside = sources.observation(data["external_report_sha256"], "outside")
+    fields(outside, {"assessor_org", "completed_ms", "findings", "unresolved"})
+    require(outside["assessor_org"] == plan["assessor_org"]
+            and timestamp(outside["completed_ms"], now) >= approved, "unexpected outside review")
+    require(count(outside["unresolved"]) <= count(outside["findings"]), "invalid findings counts")
+    if outside["unresolved"]:
+        missed.append("outside_findings")
+    summary.update(plan_sha256=plan_pin, attempts=attempts, findings=outside["findings"])
+
+
 CHECKS = {"RMP-080": drills, "RMP-112": recovery, "RMP-120": soak}
 
 
-def check(record, expected, requirement, scope, now):
+def check(record, expected, requirement, scope, now, *, evidence_dir=None, plan_pin=None):
     fields(record, {"schema", "candidate", "scope", "requirement", "data"})
-    require(record["schema"] == "tatarus.operations.v1" and record["requirement"] == requirement
+    require(record["schema"] == "tatarus.operations.v1" and requirement in CHECKS
+            and record["requirement"] == requirement
             and scope in ("fixture", "measured") and record["scope"] == scope,
             "wrong schema, requirement or scope")
     fields(expected, {"commit", "deployment_sha256", "environment"})
@@ -125,6 +319,18 @@ def check(record, expected, requirement, scope, now):
             and isinstance(expected["environment"], str) and expected["environment"].strip()
             and record["candidate"] == expected, "unexpected candidate")
     summary = CHECKS[requirement](record["data"], now)
+    require(scope == "fixture" or evidence_dir is not None, "measured records need source evidence")
+    require(plan_pin is None or (requirement == "RMP-120" and evidence_dir is not None),
+            "unexpected plan digest")
+    if evidence_dir is not None:
+        sources = Sources(evidence_dir, record)
+        if requirement == "RMP-080":
+            verify_drills(sources, record["data"], summary)
+        elif requirement == "RMP-112":
+            verify_recovery(sources, record["data"], summary, now)
+        else:
+            verify_soak(sources, record["data"], summary, plan_pin, now)
+        summary["verified_files"] = len(sources.verified)
     return {"schema": "tatarus.operations-report.v1", "candidate": expected, "scope": scope,
             "requirement": requirement, "release_authorized": False, **summary}
 
@@ -133,6 +339,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("record", type=Path)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--evidence-dir", type=Path, help="source objects, required for measured evidence")
+    parser.add_argument("--plan-sha256", help="independent digest of the approved RMP-120 plan")
     parser.add_argument("--requirement", choices=CHECKS, required=True)
     parser.add_argument("--scope", choices=("fixture", "measured"), required=True)
     for arg in ("commit", "deployment-sha256", "environment"):
@@ -142,7 +350,8 @@ def main():
                  "environment": args.environment}
     try:
         record, pin = read_measurement(args.record, args.sha256)
-        result = check(record, candidate, args.requirement, args.scope, time.time_ns() // 1_000_000)
+        result = check(record, candidate, args.requirement, args.scope, time.time_ns() // 1_000_000,
+                       evidence_dir=args.evidence_dir, plan_pin=args.plan_sha256)
     except (OSError, ValueError, RecursionError) as error:
         reason = str(error) if type(error) is ValueError else "unreadable evidence"
         print(f"Operational evidence refused ({reason})", file=sys.stderr)
