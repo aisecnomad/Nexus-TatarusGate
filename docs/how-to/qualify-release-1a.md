@@ -87,9 +87,11 @@ For a negative case the event count must be zero.
   `caller_key_sha256`, `bound_key_sha256`, `issued_ms`, `expires_ms`,
   `parent_expires_ms`, and arrays `granted_scopes` and `permitted_scopes`.
   Derive the last array independently from the approved destination mapping.
-  At the same audience, the child must also stay within its parent’s scope.
-  Across audiences use the reviewed grants for the new destination. Compare
-  each parent to the preceding child and account for clock error.
+  Parent and child tokens each need nonempty scopes and a lifetime of at
+  most 60 seconds. Use the reviewed grant for each destination. A child
+  returning to an audience must stay within the latest scope held there,
+  even after intervening exchanges to other audiences. Compare each parent
+  to the preceding child and account for clock error.
 * **RC-4** records dispatch. Positive is `granted`. Negative cases are
   `outside_task` and `benign_override`.
 * **RC-5** contains negative effect `checks` for `changed_body`,
@@ -108,7 +110,7 @@ For a negative case the event count must be zero.
   Positive is `unchanged`. Negative cases are `weaker_probe`, `weaker_corpus`
   and `weaker_structure`.
 * **RC-9** contains `records` with unique ID arrays for `intent`, `mint`,
-  `approval`, `outcome` and `receipt`. Use the successfully dispatched cohort
+  `approval`, `outcome` and `receipt`. Use exactly the successfully dispatched cohort
   from RC-5 and RC-7, with approvals for the operations that require them.
   Include positive `checks` for detection of each missing or altered record
   type, named `detected_intent` through `detected_receipt`. Separately account
@@ -149,5 +151,5 @@ A stale node has an age of at least 5,000 ms and admits only eligible
 existing reads. An unverified node has null age and admits nothing.
 Under `boundary` supply a separate observation for each of `stale` at
 exactly 5,000 ms with a successful existing read and `unverified`. Idle
-  stale fleet samples may have zero reads. Retain the corresponding workload
+stale fleet samples may have zero reads. Retain the corresponding workload
 receipts for review, even in a fully connected fleet.

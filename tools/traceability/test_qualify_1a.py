@@ -160,6 +160,9 @@ class Review(unittest.TestCase):
             ("RC-1", lambda x: x["proxy"].update(accepted=1)),
             ("RC-2", lambda x: x.update(floor_sha256="1" * 64)),
             ("RC-3", lambda x: x["hops"][0].update(expires_ms=60002)),
+            ("RC-3", lambda x: x["hops"][0].update(parent_expires_ms=60002)),
+            ("RC-3", lambda x: x["hops"][0].update(parent_scopes=[])),
+            ("RC-3", lambda x: x["hops"][0].update(granted_scopes=[])),
             ("RC-3", lambda x: x["hops"][0].update(granted_scopes=["other"])),
             ("RC-3", lambda x: x["hops"][0].update(audiences=[])),
             ("RC-3", lambda x: x["hops"][0].update(bound_key_sha256="1" * 64)),
@@ -199,6 +202,22 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "root"):
             review.delegation(raw)
 
+    def test_returning_to_an_audience_preserves_its_last_grant(self):
+        raw = read(self.root / "RC-3.capture")["observations"]
+        first = raw["hops"][0]
+        raw["root_scopes"]["gateway"].append("change")
+        back = dict(first, id="back", issued_ms=2, parent_audience="connector",
+                    parent_scopes=["read"], expected_audience="gateway", audiences=["gateway"],
+                    permitted_scopes=["lookup", "change"], granted_scopes=["lookup"])
+        again = dict(first, id="again", issued_ms=3)
+        raw["hops"].extend([back, again])
+        review.delegation(raw)
+        for index, wider in ((1, "change"), (2, "annotate")):
+            hops = raw["hops"][:index + 1]
+            hops[-1] = hops[-1] | {"granted_scopes": [wider]}
+            with self.subTest(hop=index), self.assertRaisesRegex(ValueError, "grant"):
+                review.delegation(raw | {"hops": hops})
+
     def test_idle_stale_gateway_and_explicit_boundary_are_separate(self):
         path = self.root / "RC-6.00"
         data = read(path)
@@ -211,6 +230,15 @@ class Review(unittest.TestCase):
 
     def test_evidence_must_join_across_exercises(self):
         self.change("RC-7", lambda x: x.update(operation="unrelated"))
+        with self.assertRaisesRegex(ValueError, "RC-9"):
+            self.check()
+
+    def test_unrelated_records_are_outside_the_reviewed_cohort(self):
+        def add_unrelated(data):
+            for ids in data["records"].values():
+                ids.append("unrelated")
+
+        self.change("RC-9", add_unrelated)
         with self.assertRaisesRegex(ValueError, "RC-9"):
             self.check()
 

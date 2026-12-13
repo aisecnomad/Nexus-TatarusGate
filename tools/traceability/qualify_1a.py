@@ -62,6 +62,7 @@ def delegation(data):
     grants = {name: scopes(values) for name, values in root.items()}
     hops = data["hops"]
     require(isinstance(hops, list) and hops, "missing exchange observations")
+    lineage = {}
     for index, hop in enumerate(hops):
         fields(hop, {"id", "parent_scopes", "parent_audience", "audiences", "expected_audience", "caller_key_sha256",
                      "bound_key_sha256", "issued_ms", "expires_ms", "parent_expires_ms",
@@ -72,11 +73,12 @@ def delegation(data):
                 and hop["caller_key_sha256"] == hop["bound_key_sha256"],
                 "unmatched exchange binding")
         issued, end, parent = hop["issued_ms"], hop["expires_ms"], hop["parent_expires_ms"]
+        # The parent was already issued, so its remaining lifetime is at most 60 s.
         require(all(count(v) for v in (issued, end, parent))
-                and issued < end <= min(parent, issued + 60_000), "invalid exchange lifetime")
+                and issued < end <= parent <= issued + 60_000, "invalid exchange lifetime")
         parent_audience = hop["parent_audience"]
         parent_scopes = scopes(hop["parent_scopes"])
-        require(identifier(parent_audience) and parent_audience in grants
+        require(parent_scopes and identifier(parent_audience) and parent_audience in grants
                 and parent_scopes <= grants[parent_audience], "parent exceeds root grant")
         if index:
             previous = hops[index - 1]
@@ -84,14 +86,15 @@ def delegation(data):
                     and previous["expected_audience"] == parent_audience
                     and set(previous["granted_scopes"]) == parent_scopes,
                     "disconnected exchange chain")
-        # Scope names are local to an audience. Follow the same rules as
-        # conformance/src/delegation.ts without copying them to a new audience.
+        # As in tatarus-token/src/exchange.rs, a round trip must respect
+        # the latest grant at the destination, including the initial parent.
+        lineage[parent_audience] = parent_scopes
         granted = scopes(hop["granted_scopes"])
         destination = hop["expected_audience"]
-        require(destination in grants and granted <= grants[destination], "root grant exceeded")
+        require(granted and destination in grants and granted <= grants[destination], "root grant exceeded")
         require(granted <= scopes(hop["permitted_scopes"]), "destination policy exceeded")
-        if parent_audience == destination:
-            require(granted <= parent_scopes, "parent grant exceeded")
+        if destination in lineage:
+            require(granted <= lineage[destination], "prior parent grant exceeded")
     require(len({h["id"] for h in hops}) == len(hops), "duplicate exchange")
     cases(data["checks"], refused=("extra_audience", "wider_scope", "later_expiry", "wrong_key"))
 
@@ -218,9 +221,9 @@ def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance
             raise ValueError(f"{claim} observation check failed") from error
     if {"RC-5", "RC-7", "RC-9"} <= computed.keys():
         joined = computed["RC-9"]
-        require(set(computed["RC-5"]["operations"]) | {computed["RC-7"]["operation"]}
-                <= set(joined["operations"]) and computed["RC-5"]["annotation"] in joined["approved"],
-                "RC-9 omits a reviewed operation or its approval")
+        reviewed = set(computed["RC-5"]["operations"]) | {computed["RC-7"]["operation"]}
+        require(reviewed == set(joined["operations"]) and computed["RC-5"]["annotation"] in joined["approved"],
+                "RC-9 differs from the reviewed operations or lacks annotation approval")
     return {"candidate": candidate, "results": results, "reports_sha256": pins,
             "measurements": computed, "release_authorized": False}
 
