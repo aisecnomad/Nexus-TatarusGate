@@ -151,30 +151,8 @@ fn make_request<'a>(
     }
 }
 
-#[test]
-fn issue_238_task_grant_blocks_confusable_destination_and_amount_splitting_in_engine() {
-    let (mut engine, schema) = build_engine(1, 1);
-    engine.set_require_task_grants(true);
-
+fn register_refund_grant(engine: &mut DecisionEngine, txn: &Txn, now: UnixMillis) {
     let workflow_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let now = UnixMillis(1_700_000_000_000);
-    let txn = Txn::from_random(184u128.to_be_bytes());
-    let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
-
-    // Without a registered TaskGrant, even a Cedar-permitted call is denied.
-    let valid_args =
-        br#"{"order_id":"184","destination":"original_payment_method","amount_cents":3000}"#;
-    let req_no_grant = make_request(
-        &schema,
-        valid_args,
-        &txn,
-        &trace_id,
-        OperationId::from_random(10u128.to_be_bytes()),
-    );
-    let out = engine.evaluate_call(&req_no_grant, &mut NoOpAdvisor, now);
-    assert!(matches!(out.decision, EngineDecision::Deny { .. }));
-
-    // Issue and register signed TaskGrant: order 184, original payment method, <= $50 total, <= 2 calls.
     let mut pinned = BTreeMap::new();
     pinned.insert("order_id".to_owned(), Value::String("184".to_owned()));
     pinned.insert(
@@ -203,6 +181,70 @@ fn issue_238_task_grant_blocks_confusable_destination_and_amount_splitting_in_en
     let signed = grant.sign(&workflow_key).unwrap();
     let verified = verify_task_grant(&signed, &[workflow_key.public_key()], now).unwrap();
     engine.register_task_grant(verified, now).unwrap();
+}
+
+#[test]
+fn sealed_dispatch_respects_the_grant_audience_and_deadline() {
+    let (mut engine, schema) = build_engine(1, 1);
+    let now = UnixMillis(1_700_000_000_000);
+    let txn = Txn::from_random(184u128.to_be_bytes());
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    register_refund_grant(&mut engine, &txn, now);
+    let args = br#"{"order_id":"184","destination":"original_payment_method","amount_cents":3000}"#;
+    let route = "https://payments.prod.example/mcp";
+    for (id, uri, lifetime) in [
+        (1u128, "https://other.prod.example/mcp", 60_000),
+        (2, route, 60_001),
+        (3, route, 60_000),
+    ] {
+        let op = OperationId::from_random(id.to_be_bytes());
+        let req = make_request(&schema, args, &txn, &trace, op.clone());
+        let output = engine.evaluate_call(&req, &mut NoOpAdvisor, now);
+        let EngineDecision::Allow(allowed) = output.decision else {
+            panic!("expected an allowed call before route selection");
+        };
+        let seal = DispatchSeal {
+            audience: ResourceUri::parse(uri).unwrap(),
+            registry_version: 42,
+            expires_at: UnixMillis(now.0 + lifetime),
+            approval_digest: None,
+            expected_preview_digest: None,
+        };
+        let store = engine.policy_store();
+        let result = allowed.into_authorized_dispatch(store, args.to_vec(), seal, now);
+        match id {
+            1 => assert_eq!(result.unwrap_err(), EnvelopeError::AudienceMismatch),
+            2 => assert!(matches!(result, Err(EnvelopeError::Invalid(_)))),
+            _ => assert!(result.is_ok()),
+        }
+        assert!(engine.close_operation(&op, tatarus_core::Outcome::NotSent, None));
+    }
+}
+
+#[test]
+fn issue_238_task_grant_blocks_confusable_destination_and_amount_splitting_in_engine() {
+    let (mut engine, schema) = build_engine(1, 1);
+    engine.set_require_task_grants(true);
+
+    let now = UnixMillis(1_700_000_000_000);
+    let txn = Txn::from_random(184u128.to_be_bytes());
+    let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+
+    // Without a registered TaskGrant, even a Cedar-permitted call is denied.
+    let valid_args =
+        br#"{"order_id":"184","destination":"original_payment_method","amount_cents":3000}"#;
+    let req_no_grant = make_request(
+        &schema,
+        valid_args,
+        &txn,
+        &trace_id,
+        OperationId::from_random(10u128.to_be_bytes()),
+    );
+    let out = engine.evaluate_call(&req_no_grant, &mut NoOpAdvisor, now);
+    assert!(matches!(out.decision, EngineDecision::Deny { .. }));
+
+    // Issue and register signed TaskGrant: order 184, original payment method, <= $50 total, <= 2 calls.
+    register_refund_grant(&mut engine, &txn, now);
 
     // Attack 1: Confusable destination from a trusted document (zone 2, Cedar allows) -> DENIED.
     let hijacked =

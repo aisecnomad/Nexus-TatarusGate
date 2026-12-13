@@ -6,6 +6,7 @@
 //! `MED-166`, `MED-167`, `THR-050`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -279,6 +280,8 @@ pub struct EngineAllowed {
     pub operation: OperationId,
     /// Resolved PEP target.
     pub target: Target,
+    // The canonical audience becomes available only when sealing the dispatch.
+    pub(crate) dispatch_grant: Option<Arc<VerifiedTaskGrant>>,
 }
 
 impl EngineAllowed {
@@ -290,7 +293,8 @@ impl EngineAllowed {
     ///
     /// # Errors
     /// Returns [`EnvelopeError`] if permit redemption fails (input mismatch or
-    /// stale policy-store version) or the dispatch envelope is already expired.
+    /// stale policy-store version), the envelope is expired, or its destination
+    /// or deadline falls outside the evaluated task grant.
     pub fn into_authorized_dispatch(
         self,
         store: &PolicyStore,
@@ -386,7 +390,7 @@ impl EvaluationOutput {
 
 /// One allowed call that has not been closed: its budget reservation, optional
 /// task-grant reservation, and the delegation tree whose in-flight count it holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct OpenOperation {
     reservation: Reservation,
     tree: Txn,
@@ -994,6 +998,7 @@ impl DecisionEngine {
                 reservation,
                 operation: req.operation_id.clone(),
                 target: verified_target,
+                dispatch_grant: self.task_grants.for_dispatch(req.txn),
             })),
             record: EngineDecisionRecord {
                 tenant_id: req.tenant_id.to_owned(),

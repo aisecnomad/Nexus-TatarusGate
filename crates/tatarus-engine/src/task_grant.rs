@@ -25,6 +25,7 @@
 //!   child grant can only restrict a parent grant, never widen it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use tatarus_canon::{Limits as CanonLimits, Object, Value};
 use tatarus_core::{
@@ -540,7 +541,17 @@ pub fn verify_task_grant(
 }
 
 /// Reversible reservation against a [`TaskGrant`]'s call count and cumulative amount.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Releasing a reservation consumes it. It cannot be copied for a second refund.
+///
+/// ```compile_fail
+/// use tatarus_engine::{TaskGrantReservation, TaskGrantTracker};
+/// fn refund_twice(tracker: &mut TaskGrantTracker, hold: TaskGrantReservation) {
+///     tracker.release(hold.clone());
+///     tracker.release(hold);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct TaskGrantReservation {
     txn: Txn,
     amount_charged: i64,
@@ -548,7 +559,7 @@ pub struct TaskGrantReservation {
 
 #[derive(Debug)]
 struct TrackedGrant {
-    verified: VerifiedTaskGrant,
+    verified: Arc<VerifiedTaskGrant>,
     calls_used: u32,
     amount_used: i64,
 }
@@ -606,7 +617,7 @@ impl TaskGrantTracker {
             existing.verified.grant.can_narrow_to(&verified.grant)?;
             // Preserve already-consumed calls/amount so re-registering a narrower
             // child grant cannot reset cumulative usage.
-            existing.verified = verified;
+            existing.verified = Arc::new(verified);
             return Ok(());
         }
         if self.grants.len() >= MAX_TRACKED_GRANTS {
@@ -618,7 +629,7 @@ impl TaskGrantTracker {
         self.grants.insert(
             txn,
             TrackedGrant {
-                verified,
+                verified: Arc::new(verified),
                 calls_used: 0,
                 amount_used: 0,
             },
@@ -629,7 +640,13 @@ impl TaskGrantTracker {
     /// Returns the registered grant for `txn`, if any.
     #[must_use]
     pub fn get(&self, txn: &Txn) -> Option<&VerifiedTaskGrant> {
-        self.grants.get(txn).map(|entry| &entry.verified)
+        self.grants.get(txn).map(|entry| entry.verified.as_ref())
+    }
+
+    // Keep the evaluated grant alive until the adapter supplies its final route.
+    pub(crate) fn for_dispatch(&self, txn: &Txn) -> Option<Arc<VerifiedTaskGrant>> {
+        let entry = self.grants.get(txn)?;
+        Some(Arc::clone(&entry.verified))
     }
 
     /// Checks a call against its delegation tree's [`VerifiedTaskGrant`] and

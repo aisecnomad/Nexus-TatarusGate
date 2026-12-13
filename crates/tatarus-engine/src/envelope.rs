@@ -474,7 +474,8 @@ impl AuthorizedDispatch {
     ///
     /// # Errors
     /// Returns [`EnvelopeError`] if permit redemption fails, the envelope is
-    /// already expired at `now`, or canonical encoding fails.
+    /// already expired at `now`, the route or deadline exceeds a registered
+    /// grant, or canonical encoding fails.
     pub fn seal_from_allowed(
         allowed: EngineAllowed,
         store: &PolicyStore,
@@ -484,6 +485,15 @@ impl AuthorizedDispatch {
     ) -> Result<Self, EnvelopeError> {
         if now >= seal.expires_at {
             return Err(EnvelopeError::Expired);
+        }
+        if let Some(verified) = &allowed.dispatch_grant {
+            let grant = verified.grant();
+            if !grant.allowed_audiences.contains(&seal.audience) {
+                return Err(EnvelopeError::AudienceMismatch);
+            }
+            if seal.expires_at > grant.expires_at {
+                return Err(EnvelopeError::Invalid("dispatch outlives task grant"));
+            }
         }
         let authorized = allowed.permit.redeem(allowed.decision_input, store)?;
         let payload_digest = sha256(&payload);
