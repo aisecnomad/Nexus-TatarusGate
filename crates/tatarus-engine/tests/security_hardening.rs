@@ -176,7 +176,7 @@ fn register_refund_grant(engine: &mut DecisionEngine, txn: &Txn, now: UnixMillis
             max_total: 5_000,
         }),
         max_calls: 2,
-        expires_at: UnixMillis(now.0 + 60_000),
+        expires_at: UnixMillis(now.0.checked_add(60_000).unwrap()),
     };
     let signed = grant.sign(&workflow_key).unwrap();
     let verified = verify_task_grant(&signed, &[workflow_key.public_key()], now).unwrap();
@@ -206,7 +206,7 @@ fn sealed_dispatch_respects_the_grant_audience_and_deadline() {
         let seal = DispatchSeal {
             audience: ResourceUri::parse(uri).unwrap(),
             registry_version: 42,
-            expires_at: UnixMillis(now.0 + lifetime),
+            expires_at: UnixMillis(now.0.checked_add(lifetime).unwrap()),
             approval_digest: None,
             expected_preview_digest: None,
         };
