@@ -29,25 +29,45 @@
 
 ## The Why
 
-A prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, PDFs, or messages from other agents. The model may treat that content as a command.
+Agentic AI has crossed an inflection point: it has shifted from conversational LLMs (text-in, text-out chatbots) to systems that use tools, hold persistent memory, plan across multiple steps, and execute with delegated authority to agents/sub-agents. AI Agents maintain state, read and write data, and delegate work to sub-agents.
 
-The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). The plan explains how AutoDojo uses AgentDojo and AgentDyn and why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. The plan reports no results for TatarusGate.
+Enterprise business application teams are shipping them into production with real privileges, payment APIs, customer records, source repositories, production databases, filesystem and shell access.
 
-The security boundary cannot live inside the model.
+A coding agent (Claude Code, Codex, M365 Copilot, etc.)  can clone or change a repository, read and write to production databases and filesystems, execute shell code, interact with web UI DOMs, and process financial transactions.
 
-Every agent inherits risk from its supply chain of models, datasets, MCP servers, tool registries and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate why admission checks cover the build process as well as the source.
+A payment & reconciliation agent can prepare or submit a payment. A customer support agent can alter a customer data record.
+
+However, existing enterprise security architectures fail when applied to agentic AI:
+
+Traditional Application Security (AppSec) and supply chain security assume static, deterministic code paths that can be scanned at build time or gated via fixed IAM roles. Agents generate non-deterministic tool outputs and execute dynamically at runtime. In addition, every agent inherits risk from its supply chain of models, datasets, MCP servers, tool registries, and memory files. The [two gateway incidents](docs/security-model.md#real-world-context) illustrate this accurately.
+
+LLM Safety Frameworks: Rely on prompt engineering, system-prompt instructions, or in-model guardrails. These operate inside the non-deterministic reasoning space and are inherently susceptible to prompt injection, context poisoning, and goal drift. prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, web pages, READMEs, PRs, PDFs, or messages from other agents (indirect prompt injection). The model may treat that content as a command, so the security boundary cannot live inside the model.
+
+Traditional Identity & Access Management (IAM): Treats non-human identities as static service accounts, with long-lived tokens, failing to govern multi-hop delegation chains where an agent acts on behalf of a human principal with broad, unattenuated credentials.
+
+When an agent takes a consequential, hard-to-reverse, high-impact action such as executing an unauthorized wire transfer, dropping a database table, or leaking sensitive customer data, the enterprise faces an existential governance failure: it cannot prove what happened, why it happened, or who authorized it.
+
+The security question is not whether the model is aligned. It is whether the enterprise can prove what an agent did, on whose authority, and what stopped it. 
+
+Today most enterprises cannot.
+
 
 ## The What
 
-TatarusGate puts authorization outside the model so a model response alone cannot grant access.
+TatarusGate places controls outside the model so a model response alone cannot grant access.
 
-Its design covers traffic on configured routes through a policy enforcement point (PEP), and it depends on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
+Its design covers traffic on configured routes through a policy enforcement point (PEP) and relies on default-deny egress and controlled credential issuance. See the [deployment assumptions](docs/spec/architecture.md).
 
 ### Design principles and assumptions
 
 1. **The model can be talked into anything.** Controls must sit outside the model.
 2. **Any single component can be compromised.** Each is analyzed under [component compromise](docs/security-model.md#if-a-component-is-compromised).
 3. **A hijacked agent alone must not perform high-impact actions (move data or money)** without passing deterministic checks, human approval where policy demands it, and a signed audit trail.
+4. **Defense In Depth: Non-deterministic guardrails (classifiers, prompt engineering) are necessary but must never be the sole control. Deterministic policy enforcement must sit outside the agent’s reasoning loop and context window.
+5. **ALeast Agency: The cheapest and most reliable control is the tool, capability, or network destination the agent was never granted. Default-deny is the baseline.
+6. **Zero Trust: Every agent action is untrusted until proven authorized by policy against a cryptographically attested identity and current context (NIST SP 800–207)
+7. **ADeterministic Policies + Non-Deterministic Guardrails: Deterministic policy-as-code (Cedar, OPA/Rego, or equivalent) is the enforcement backbone. Non-deterministic classifiers and judges provide defense in depth only.
+8. **OASIS-Style Authorization Extended for Agents: PEP / PDP / PIP/ PAP decomposition from OASIS XACML: classic attribute-based access control engineered for non-deterministic behavior.
 
 ### Design targets
 
