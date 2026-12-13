@@ -10,7 +10,7 @@
 
 #![expect(
     clippy::print_stdout,
-    reason = "benchmark harness prints a Markdown report to stdout"
+    reason = "benchmark harness prints Markdown or raw JSON to stdout"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -238,7 +238,30 @@ fn nearest_rank(sorted: &[u64], percent: usize) -> Option<u64> {
     sorted.get(rank.checked_sub(1)?).copied()
 }
 
-fn run_all() -> Result<(Vec<BenchResult>, String), String> {
+struct Measurement {
+    latencies_ns: Vec<u64>,
+    wall_ns: u64,
+}
+
+impl Measurement {
+    fn markdown(&self) -> Result<String, String> {
+        let mut samples_us: Vec<_> = self.latencies_ns.iter().map(|&ns| ns / 1_000).collect();
+        samples_us.sort_unstable();
+        let p50 = nearest_rank(&samples_us, 50).ok_or("missing p50")?;
+        let p95 = nearest_rank(&samples_us, 95).ok_or("missing p95")?;
+        let p99 = nearest_rank(&samples_us, 99).ok_or("missing p99")?;
+        let max_us = samples_us.last().ok_or("missing maximum")?;
+        let ops_per_sec = u64::try_from(samples_us.len())
+            .ok()
+            .and_then(|n| n.checked_mul(1_000_000_000))
+            .and_then(|n| n.checked_div(self.wall_ns))
+            .ok_or("invalid benchmark duration or sample count")?;
+        let rates = format!("p50={p50}us p95={p95}us p99={p99}us max={max_us}us");
+        Ok(format!("{rates} ({ops_per_sec} ops/s)"))
+    }
+}
+
+fn run_all() -> Result<(Vec<BenchResult>, Measurement), String> {
     let mut results = Vec::new();
     let now = security::NOW;
     let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").map_err(|e| e.to_string())?;
@@ -737,7 +760,7 @@ fn run_all() -> Result<(Vec<BenchResult>, String), String> {
         let args =
             br#"{"order_id":"184","destination":"original_payment_method","amount_cents":1000}"#;
         let iterations: usize = 1_000;
-        let mut samples_us = Vec::with_capacity(iterations);
+        let mut latencies_ns = Vec::with_capacity(iterations);
         // Owner enrollment and Registry signing are setup outside the
         // measured evaluation, sealing and verification path.
         let txns: Vec<_> = (0..iterations)
@@ -787,35 +810,55 @@ fn run_all() -> Result<(Vec<BenchResult>, String), String> {
                 now,
             )
             .map_err(|e| e.to_string())?;
-            let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-            let _ = engine.close_operation(
+            let elapsed = t0.elapsed();
+            if !engine.close_operation(
                 &req.operation_id,
                 tatarus_core::Outcome::Committed,
                 Some(10),
-            );
-            samples_us.push(elapsed_us);
+            ) {
+                return Err("benchmark settlement failed".to_owned());
+            }
+            let ns = u64::try_from(elapsed.as_nanos()).map_err(|_| "sample overflow")?;
+            latencies_ns.push(ns);
         }
-        let total_ms = wall_start.elapsed().as_millis().max(1);
-        samples_us.sort_unstable();
-        let p50 = nearest_rank(&samples_us, 50).ok_or("missing p50")?;
-        let p95 = nearest_rank(&samples_us, 95).ok_or("missing p95")?;
-        let p99 = nearest_rank(&samples_us, 99).ok_or("missing p99")?;
-        let max_us = samples_us.last().ok_or("missing maximum")?;
-        let ops_per_sec = u128::try_from(iterations)
-            .unwrap_or(0)
-            .saturating_mul(1_000)
-            .checked_div(total_ms)
-            .unwrap_or(0);
-        format!("p50={p50}us p95={p95}us p99={p99}us max={max_us}us ({ops_per_sec} ops/s)")
+        let elapsed = wall_start.elapsed();
+        let wall_ns = u64::try_from(elapsed.as_nanos()).map_err(|_| "wall overflow")?;
+        Measurement {
+            latencies_ns,
+            wall_ns,
+        }
     };
 
     Ok((results, timing))
 }
 
 fn main() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    let emit_json = match (args.next(), args.next()) {
+        (None, None) => false,
+        (Some(flag), None) if flag == "--json" => true,
+        _ => return Err("usage: security_benchmark [--json]".to_owned()),
+    };
     let (results, timing) = run_all()?;
     let passed_count = results.iter().filter(|r| r.passed).count();
     let total = results.len();
+    if emit_json {
+        if passed_count != total {
+            return Err(format!("{passed_count}/{total} checks passed"));
+        }
+        let checks: Vec<_> = results
+            .iter()
+            .map(|r| json!({"id": r.id, "passed": r.passed}))
+            .collect();
+        let raw = json!({
+            "checks": checks,
+            "latencies_ns": timing.latencies_ns,
+            "wall_ns": timing.wall_ns,
+        });
+        println!("{raw}");
+        return Ok(());
+    }
+    let timing = timing.markdown()?;
     println!("# Nexus TatarusGate Deterministic Security Benchmark Results\n");
     println!("| ID | Benchmark | Status | Result |");
     println!("|---|---|:---:|---|");
@@ -837,7 +880,20 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::nearest_rank;
+    use super::{Measurement, nearest_rank};
+
+    #[test]
+    fn markdown_keeps_the_capture_order_and_uses_the_whole_loop_for_throughput() {
+        let timing = Measurement {
+            latencies_ns: vec![3_800, 1_022, 2_580],
+            wall_ns: 1_500_000,
+        };
+        assert_eq!(
+            timing.markdown().as_deref(),
+            Ok("p50=2us p95=3us p99=3us max=3us (2000 ops/s)")
+        );
+        assert_eq!(timing.latencies_ns, [3_800, 1_022, 2_580]);
+    }
 
     #[test]
     fn nearest_rank_uses_one_based_ranks_and_rejects_empty_samples() {

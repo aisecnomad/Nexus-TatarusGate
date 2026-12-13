@@ -1,0 +1,62 @@
+name: Engine benchmark
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/engine-benchmark.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'tools/ci/deterministic_benchmark.py'
+      - 'tools/ci/tests/test_deterministic_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/engine-benchmark.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'tools/ci/deterministic_benchmark.py'
+      - 'tools/ci/tests/test_deterministic_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-benchmark-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect the 1,000 in-process timings and verify the report
+        run: |
+          report="$RUNNER_TEMP/engine-benchmark.json"
+          python3 -B tools/ci/deterministic_benchmark.py run "$report" --revision "$GITHUB_SHA"
+          digest="$(sha256sum < "$report")"
+          python3 -B tools/ci/deterministic_benchmark.py verify "$report" \
+            --revision "$GITHUB_SHA" --sha256 "${digest%% *}"
+          printf 'Engineering run on `%s` with report SHA-256 `%s`\n' \
+            "$GITHUB_SHA" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the unsigned in-process report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-benchmark-${{ github.sha }}
+          path: ${{ runner.temp }}/engine-benchmark.json
+          if-no-files-found: error
+          retention-days: 30
