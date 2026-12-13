@@ -944,6 +944,80 @@ async fn a_restart_retries_the_signed_outcome_without_repeating_the_effect() {
 }
 
 #[tokio::test]
+async fn earlier_recorder_clones_cannot_rotate_a_journal_to_another_writer() {
+    use tatarus_wal::outbox::OutcomeJournal;
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let journal = OutcomeJournal::open(
+        &dir.path().join("outcomes"),
+        writer.clone(),
+        rig.pki.roots.as_ref().clone(),
+    )
+    .unwrap();
+    let recorder = rig.recorder.clone().with_outcome_journal(journal);
+    let other = rig.pki.node(&engine());
+    assert!(matches!(
+        recorder.clone().rotate_signer(rig.pki.signer(&other)),
+        Err(tatarus_wal::SignerError::NodeMismatch)
+    ));
+    rig.recorder.rotate_signer(rig.pki.signer(&other)).unwrap();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+    assert!(matches!(committed(open).await, OutcomeRecord::Durable(_)));
+    assert_eq!(writers_of_the_call(&rig), (writer.clone(), writer));
+}
+
+#[tokio::test]
+async fn restart_closes_a_confirmed_minority_intent_but_creates_no_orphan_on_total_outage() {
+    use tatarus_wal::outbox::OutcomeJournal;
+
+    for minority in [true, false] {
+        // Keep one replica silent so the acknowledgement arrives before
+        // quorum becomes impossible, independent of replica scheduling.
+        let modes = if minority {
+            vec![Mode::Ack, Mode::Refuse, Mode::Silent]
+        } else {
+            vec![Mode::Refuse; 3]
+        };
+        let rig = rig_with(
+            KeyCustody::Hardware,
+            modes,
+            Duration::from_millis(200),
+            RecorderConfig::default(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outcomes");
+        let writer = rig.pki.signer(&rig.node).writer().clone();
+        let roots = rig.pki.roots.as_ref();
+        let reopen = || OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+        {
+            let recorder = rig.recorder.clone().with_outcome_journal(reopen());
+            let req = call(dangerous_tool());
+            let fwd = forward(&req, dangerous_tool(), None);
+            let mut refused = recorder.dispatch(fwd, facts()).await.unwrap_err();
+            assert_eq!(refused.refusal().reason, Reason::RecordUnavailable);
+            assert_eq!(refused.take_close().unwrap().outcome(), Outcome::NotSent);
+            let _debt = refused.take_debt();
+        }
+        assert!(rig.replicas.sorted(roots).outcomes.is_empty());
+        rig.replicas.set_all(Mode::Ack);
+        let wal = rig.replicas.client(2, GENEROUS);
+        assert_eq!(reopen().recover(&wal).await.unwrap(), 0);
+        let sorted = rig.replicas.sorted(roots);
+        assert_eq!(sorted.intents.len(), usize::from(minority));
+        assert_eq!(sorted.outcomes.len(), usize::from(minority));
+        if minority {
+            let close = sorted.outcomes[0].statement();
+            assert_eq!(close.operation_id, operation());
+            assert_eq!(close.outcome, Outcome::NotSent);
+        }
+    }
+}
+
+#[tokio::test]
 async fn exhausted_outcome_capacity_stops_dispatch_before_the_intent() {
     use tatarus_wal::outbox::OutcomeJournal;
 

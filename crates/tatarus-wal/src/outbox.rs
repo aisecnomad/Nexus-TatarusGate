@@ -202,17 +202,12 @@ impl OutcomeJournal {
 }
 
 impl OutcomeSlot {
-    /// Persist a signed outcome before the first remote attempt. If storage
-    /// fails after the backend has acted, still attempt the remote quorum and
-    /// stop subsequent admissions. Only a remote quorum yields [`Durable`].
-    ///
-    /// # Errors
-    /// Returns the quorum failure, whether or not local staging succeeded.
-    pub async fn append(
-        self,
-        wal: &WalClient,
-        record: &WalRecord,
-    ) -> Result<Durable, crate::WalError> {
+    /// Stage a signed outcome for recovery without waiting for a WAL quorum.
+    /// This lets the recorder retain a `not_sent` close for a minority intent
+    /// without waiting through a second WAL deadline on the refusal path.
+    /// A local failure is logged and stops subsequent admission. Staging
+    /// alone never proves that the outcome reached a quorum.
+    pub async fn defer(self, record: &WalRecord) {
         let Self { journal, permit } = self;
         let staging = journal.clone();
         let copy = record.clone();
@@ -230,6 +225,21 @@ impl OutcomeSlot {
             journal.capacity.close();
             tracing::error!(%error, "outcome staging task failed; reconcile with backend");
         }
+    }
+
+    /// Persist a signed outcome before the first remote attempt. If storage
+    /// fails after the backend has acted, still attempt the remote quorum and
+    /// stop subsequent admissions. Only a remote quorum yields [`Durable`].
+    ///
+    /// # Errors
+    /// Returns the quorum failure, whether or not local staging succeeded.
+    pub async fn append(
+        self,
+        wal: &WalClient,
+        record: &WalRecord,
+    ) -> Result<Durable, crate::WalError> {
+        let journal = self.journal.clone();
+        self.defer(record).await;
         let ack = wal.append(record).await?;
         journal.acknowledge(&ack).await;
         Ok(ack)

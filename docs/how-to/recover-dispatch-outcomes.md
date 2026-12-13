@@ -17,6 +17,11 @@ The service starts recovery on restart and waits one second between passes.
 A pass resubmits each outstanding signed envelope to the WAL. An interrupted
 pass can resend an acknowledged envelope. Replicas deduplicate by digest.
 
+If a minority of replicas acknowledges an intent, the call is refused.
+The journal retains the signed `not_sent` outcome to close that intent.
+With zero acknowledgements, there may be no intent to close, so the
+recorder leaves any unconfirmed copy for reconciliation.
+
 ## Respond to an unrecorded outcome
 
 1. Preserve the business response and the `x-tatarus-operation` value when
@@ -43,6 +48,8 @@ Use these fixture results to review the separate stages of recovery.
 | Check | Test ID |
 | --- | --- |
 | Lost quorum, restart and restored acknowledgement | `tatarus-dispatch-record::dispatch_record::a_restart_retries_the_signed_outcome_without_repeating_the_effect` |
+| Refused intent with a minority or zero acknowledgements | `tatarus-dispatch-record::dispatch_record::restart_closes_a_confirmed_minority_intent_but_creates_no_orphan_on_total_outage` |
+| Signer rotation on a pre-existing recorder | `tatarus-dispatch-record::dispatch_record::earlier_recorder_clones_cannot_rotate_a_journal_to_another_writer` |
 | Crash between quorum and journal compaction | `tatarus-dispatch-record::dispatch_record::a_crash_after_quorum_before_compaction_replays_the_exact_same_digest` |
 | Capacity accounted for before the intent | `tatarus-dispatch-record::dispatch_record::exhausted_outcome_capacity_stops_dispatch_before_the_intent` |
 | Caller signal on delivered and withheld responses | `tatarus-extproc-server::server_path::a_failed_outcome_append_marks_both_release_and_withhold_replies` |

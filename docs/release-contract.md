@@ -198,12 +198,15 @@ the record is written.
   low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
   reopens local WAL stores to check acknowledged records. High-impact calls are outside this pilot.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
-  can return `OutcomeRecord::Unrecorded` to its adapter. The
-  [server](../crates/tatarus-extproc-server/src/deployment/mod.rs) logs the operation and failure
-  without a durable retry queue. Caller notification and recovery still need deployment evidence.
+  can return `OutcomeRecord::Unrecorded` to its adapter. The service binary
+  [journals signed outcomes](how-to/recover-dispatch-outcomes.md) before the WAL attempt
+  and retries the same records after restart. The [server tests](../crates/tatarus-extproc-server/tests/server_path.rs)
+  check that delivered and withheld replies signal an unrecorded outcome.
   Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown in a library** for the intent. Outcome recording remains best effort.
-  The server reports gaps to operators.
+- State: **Shown in a library** for the intent, signed-record recovery and the processing server's
+  reply. Caller notification through stock Envoy and recovery on persistent deployment
+  storage still need deployment evidence. A crash before staging or a signing or storage
+  failure can leave an intent open.
 
 ### RC-8. The floor check is probes and structural subsumption
 

@@ -25,6 +25,7 @@ struct Inner {
     signer: RwLock<Arc<NodeSigner>>,
     clock: Arc<dyn Clock>,
     config: RecorderConfig,
+    journal: Option<Arc<OutcomeJournal>>,
 }
 
 /// Writes the dispatch intent before a forward's payload is released and the
@@ -35,7 +36,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct DispatchRecorder {
     inner: Arc<Inner>,
-    journal: Option<Arc<OutcomeJournal>>,
 }
 
 impl fmt::Debug for DispatchRecorder {
@@ -66,18 +66,27 @@ impl DispatchRecorder {
                 signer: RwLock::new(Arc::new(signer)),
                 clock,
                 config,
+                journal: None,
             }),
-            journal: None,
         }
     }
 
-    /// Reserve durable retry space before each recorded dispatch. All
-    /// subsequent clones share this journal. The owner must run recovery
-    /// periodically with the same WAL client.
+    /// Reserve durable retry space before each recorded dispatch. Subsequent
+    /// clones share the journal and signer rotations. Earlier clones keep
+    /// their own signer so they cannot rotate the journal's writer. The owner
+    /// must run recovery periodically with the same WAL client.
     #[must_use]
-    pub fn with_outcome_journal(mut self, journal: Arc<OutcomeJournal>) -> Self {
-        self.journal = Some(journal);
-        self
+    pub fn with_outcome_journal(self, journal: Arc<OutcomeJournal>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                wal: self.inner.wal.clone(),
+                subject: self.inner.subject.clone(),
+                signer: RwLock::new(self.current_signer()),
+                clock: self.inner.clock.clone(),
+                config: self.inner.config,
+                journal: Some(journal),
+            }),
+        }
     }
 
     /// The enforcement point whose key signs the records.
@@ -119,7 +128,7 @@ impl DispatchRecorder {
             .signer
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.journal.is_some() && next.writer() != guard.writer() {
+        if self.inner.journal.is_some() && next.writer() != guard.writer() {
             return Err(SignerError::NodeMismatch);
         }
         if next.not_after() < guard.not_after() {
@@ -283,6 +292,7 @@ impl DispatchRecorder {
             .map_err(IntentFailure::unsigned)?;
         let signer = self.current_signer();
         let slot = self
+            .inner
             .journal
             .as_ref()
             .map(|journal| {
@@ -308,6 +318,15 @@ impl DispatchRecorder {
                 // unknown outcome for a call that never left the node.
                 let close =
                     self.sign_outcome(operation, &signer, now, Outcome::NotSent, None, false);
+                // An adapter may drop the refusal or stop waiting. Retain
+                // the close when at least one replica confirmed the intent.
+                // With zero acknowledgements, automatic replay could create
+                // an outcome with no intent anywhere in the replica union.
+                if let WalError::NoQuorum { acked: 1.., .. } = error
+                    && let (Some(slot), Some(record)) = (slot, close.record.as_ref())
+                {
+                    slot.defer(record).await;
+                }
                 Err(IntentFailure {
                     reason: error.reason(),
                     close: Some(Box::new(close)),
