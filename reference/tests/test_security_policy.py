@@ -41,7 +41,7 @@ class SecurityPolicy(unittest.TestCase):
             (ROOT / "docs" / "governance" / "recommended-ruleset.json").read_text()
         )
         include = ruleset["conditions"]["ref_name"]["include"]
-        self.assertEqual(include, ["refs/heads/main"])
+        self.assertCountEqual(include, ["~DEFAULT_BRANCH", "refs/heads/main"])
         contexts = [
             check["context"]
             for rule in ruleset["rules"]
