@@ -690,3 +690,46 @@ fn evicting_history_never_resets_open_call_limits() {
     ));
     assert!(engine.release_rejected_call(next.reservation));
 }
+
+#[test]
+fn grant_denial_keeps_attempt_history_and_releases_the_slot_and_budget() {
+    let mut engine = engine_with(Profile {
+        max_concurrent_calls: 1,
+        ..OPEN
+    });
+    engine.set_require_task_grants(true);
+    let tree = txn(57);
+    let args = br#"{"amount_usd": 1.00}"#;
+    let denied = call(&mut engine, &tree, args, 1, None, T0);
+
+    let EngineDecision::Deny {
+        refusal,
+        policy_denial,
+    } = denied.decision
+    else {
+        panic!("expected task-grant denial");
+    };
+    assert_eq!(refusal.reason, Reason::PolicyDenied);
+    assert_eq!(refusal.stage, Stage::Authorize);
+    assert!(policy_denial.is_none());
+    assert_eq!(denied.record.outcome, RecordedOutcome::Deny);
+    assert_eq!(denied.record.anomaly, None);
+    assert!(denied.record.input_digest.is_some());
+    let counters = engine.behaviour().counters(&tree).unwrap();
+    assert_eq!(counters.total_calls, 1);
+    assert_eq!(counters.in_flight, 0);
+    assert_eq!(engine.budgets().total_used(&key()), 0);
+    assert_eq!(engine.budgets().txn_call_count("tenant-a", &tree), 0);
+    assert!(!engine.close_operation(&op(1), Outcome::NotSent, None));
+
+    // No operation was opened. The same ID and sole slot are still available.
+    engine.set_require_task_grants(false);
+    let accepted = allowed(call(&mut engine, &tree, args, 1, None, T0));
+    assert_eq!(
+        denied.record.input_digest,
+        Some(accepted.permit.input_digest())
+    );
+    assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
+    assert!(engine.close_operation(&accepted.operation, Outcome::NotSent, None));
+    assert_eq!(engine.budgets().total_used(&key()), 0);
+}
