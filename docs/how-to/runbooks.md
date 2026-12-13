@@ -45,3 +45,6 @@ The deployment supplies the remaining controls. A procedure with an
 unavailable control must record that gap. Phase 3a requires a full
 reference rehearsal of every runbook (`RMP-080`). These documents do
 not establish that the rehearsals occurred.
+
+For the offline check of dated receipts, recovery timings and continuous
+soak coverage, see [Check operational evidence](check-operational-evidence.md).
