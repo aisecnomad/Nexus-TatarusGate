@@ -28,7 +28,8 @@
 //! Gate order inside [`DecisionEngine::evaluate_call`]: Gate 4 (parse, schema,
 //! projection, zones, target, operation id), Gate 5a (Cedar), Gate 5b (advisor),
 //! holds, Gate 5c (budget reservation), permit coverage, Gate 5d (behaviour
-//! detector), then `Allow`.
+//! detector), Gate 5e (bounded task grant), then `Allow`. A task-grant denial
+//! releases the budget and in-flight slot while preserving detector history.
 
 pub mod advisor;
 pub mod behaviour;

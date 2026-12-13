@@ -23,6 +23,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 GOVERNANCE = ROOT / "docs" / "governance"
 VERIFIED_CI = ROOT / ".github" / "workflows" / "verified-ci.yml"
 GITHUB_ACTIONS_APP_ID = 15368
+sys.path.insert(0, str(ROOT / "tools" / "ci"))
+from check_main_ruleset import check_export, check_policy  # noqa: E402
 
 
 def job_lines(code, name):
@@ -79,7 +81,9 @@ class BranchRuleset(unittest.TestCase):
     def test_it_targets_main_with_no_bypass(self):
         self.assertEqual(self.ruleset["target"], "branch")
         self.assertEqual(self.ruleset["enforcement"], "active")
-        self.assertEqual(self.ruleset["conditions"]["ref_name"]["include"], ["refs/heads/main"])
+        self.assertCountEqual(
+            self.ruleset["conditions"]["ref_name"]["include"], ["~DEFAULT_BRANCH", "refs/heads/main"]
+        )
         self.assertEqual(self.ruleset["bypass_actors"], [])
         for kind in ("deletion", "non_fast_forward"):
             rule(self.ruleset, kind)
@@ -87,6 +91,64 @@ class BranchRuleset(unittest.TestCase):
     def test_it_requires_resolved_threads(self):
         parameters = rule(self.ruleset, "pull_request")["parameters"]
         self.assertIs(parameters["required_review_thread_resolution"], True)
+
+    def test_recommended_baseline_requires_current_independent_approval(self):
+        check_policy(self.ruleset)
+        # The recommendation has no live identity. Supplying the JSON file as
+        # the owner's export must never substitute for reading the settings.
+        with self.assertRaisesRegex(ValueError, "repository and ruleset ID"):
+            check_export(json.dumps(self.ruleset))
+        observed = dict(self.ruleset, source_type="Repository",
+                        source="aisecnomad/Nexus-TatarusGate", id=28669761)
+        check_export(json.dumps(observed))
+        for field, value in (("id", 1), ("source", "other/repo"), ("source_type", "Organization"),
+                             ("enforcement", "evaluate"), ("bypass_actors", [{"actor_id": 1}])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_export(json.dumps({**observed, field: value}))
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            check_export('{"id": 1,' + json.dumps(observed)[1:])
+        del observed["bypass_actors"]
+        with self.assertRaisesRegex(ValueError, "empty bypass"):
+            check_export(json.dumps(observed))
+
+    def test_approval_cannot_be_disabled_or_left_stale(self):
+        params = rule(self.ruleset, "pull_request")["parameters"]
+        for value in (0, False, True, "1", 1.0, -1):
+            params["required_approving_review_count"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "review_count"):
+                check_policy(self.ruleset)
+        params["required_approving_review_count"] = 2
+        check_policy(self.ruleset)
+        for key in ("require_last_push_approval", "dismiss_stale_reviews_on_push",
+                    "require_extra_approval_for_unattributed_changes", "required_review_thread_resolution"):
+            params[key] = False
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                check_policy(self.ruleset)
+            params[key] = True
+
+    def test_review_alone_cannot_replace_the_other_protections(self):
+        rules = self.ruleset["rules"]
+        for entry in rules:
+            self.ruleset["rules"] = [item for item in rules if item is not entry]
+            with self.subTest(missing=entry["type"]), self.assertRaises((ValueError, KeyError)):
+                check_policy(self.ruleset)
+        self.ruleset["rules"] = rules
+        checks = rule(self.ruleset, "required_status_checks")["parameters"]["required_status_checks"]
+        checks[0]["integration_id"] = 1
+        with self.assertRaisesRegex(ValueError, "Verified CI"):
+            check_policy(self.ruleset)
+        checks[0]["integration_id"] = GITHUB_ACTIONS_APP_ID
+        scanners = rule(self.ruleset, "code_scanning")["parameters"]["code_scanning_tools"]
+        scanners[0]["security_alerts_threshold"] = "critical"
+        with self.assertRaisesRegex(ValueError, "CodeQL"):
+            check_policy(self.ruleset)
+
+    def test_contributor_go_prerequisite_matches_both_modules(self):
+        guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        for path in ("controller/go.mod", "contracts/jcs/go/go.mod"):
+            module = (ROOT / path).read_text(encoding="utf-8")
+            (version,) = re.findall(r"(?m)^go (\S+)$", module)
+            self.assertIn(f"go version  # {version}+", guide)
 
     def test_optional_review_overlay_requires_fresh_owner_approval(self):
         overlay = json.loads((GOVERNANCE / "independent-review.json").read_text(encoding="utf-8"))

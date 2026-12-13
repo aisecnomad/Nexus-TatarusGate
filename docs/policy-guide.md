@@ -1,65 +1,68 @@
 # Policy Guide
 
-Every tool call, model route, and delegation request is evaluated against [Cedar](https://www.cedarpolicy.com/) policy before it proceeds.
-
+> **Scope & verification:** Every Cedar example on this page is automatically parsed, linted, and evaluated in CI by [`docs_examples.rs`](../crates/tatarus-policy/tests/docs_examples.rs) and [`test_doc_policies.py`](../reference/tests/test_doc_policies.py). Core policy evaluation (`tatarus-policy`) and deterministic publish-time proofs (`tatarus-pap`) work today; live OPA/OpenFGA sidecars and SMT verification are **planned** ([D13](kernel/deviations.md)).
 > **Prerequisite:** [Architecture](architecture.md) for the eight-gate lifecycle.
+
+Every tool call, model route, and delegation crosses [Cedar](https://www.cedarpolicy.com/) policy outside the model loop before dispatch.
 
 ---
 
-## Policy Architecture
+## Policy architecture
 
-Authorization in TatarusGate has two layers and one external advisor.
+Authorization combines two deterministic Cedar layers and one optional restrict-only external advisor:
 
-```
-┌──────────────────────────────────────────────┐
-│            Platform Floor                     │
-│  (forbid-only · two signers · immutable)     │
-│                                               │
-│  ┌────────────────────────────────────────┐  │
-│  │          Team Policy                   │  │
-│  │  (permit or forbid within the floor)   │  │
-│  │                                        │  │
-│  │  ┌──────────────────────────────────┐  │  │
-│  │  │  External Advisor (OPA/Rego)     │  │  │
-│  │  │  (restrict-only: deny or hold)   │  │  │
-│  │  └──────────────────────────────────┘  │  │
-│  └────────────────────────────────────────┘  │
-└──────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    REQ["Canonical Request + Verified Attributes"] --> FLOOR["1. Platform Floor (Forbid-only · 2 Signers · Enforced)"]
+    FLOOR --> TEAM["2. Team Policy (Permit / Forbid · Namespace-Scoped · Enforced)"]
+    TEAM --> OPA["3. Optional OPA / Rego Advisor (Restrict-Only · Bounded)"]
+    OPA --> DEC{"Final Decision"}
+    DEC -->|"Permit + 0 Forbids"| ALLOW["Allow"]
+    DEC -->|"Only @effect(require_approval) Forbids"| HOLD["Require Approval"]
+    DEC -->|"Any Forbid, 0 Permits, or Policy Error"| DENY["Deny (policy_error on error)"]
 ```
 
-**Platform floor.** Forbid rules only. Two signers to publish. Team policy cannot relax it.
+| Layer | Can permit? | Can forbid / hold? | Failure behavior | Governance |
+|-------|:-----------:|:------------------:|------------------|------------|
+| **Platform floor** | No | Yes | Any error = `policy_error` deny | Forbid-only; 2 platform signers; team policy cannot weaken |
+| **Team policy** | Yes | Yes | Any error = `policy_error` deny | Namespace-scoped; teams may raise inspection mode, only platform signers may lower it |
+| **OPA / Rego advisor** *(optional)* | **Never** | Yes (deny or hold) | Timeout (5 ms local / 50 ms remote) = `503` on consulted routes | Evaluated after Cedar; cannot lift holds or grant access |
 
-**Team policy.** Permit and forbid rules scoped to a namespace. A team can raise inspection mode; only platform signers can lower it.
-
-**External policy advisor (OPA/Rego).** Optional. Can **only restrict** — deny or hold. If down, consulted routes return 503; others continue.
-
-### How rules reach the Engine
-
-Author in Cedar directly, or write JSON/YAML that compiles to Cedar. The Engine evaluates Cedar — compilation is convenience, not translation.
+You can author Cedar directly or compile JSON/YAML into Cedar; the Engine evaluates Cedar natively.
 
 ---
 
 ## Cedar Basics for TatarusGate
 
-Cedar has two policy effects (`permit` and `forbid`) with a **default-deny** evaluation rule:
+Cedar defines two effects under a **default-deny** rule:
 
-| Effect | Meaning |
-|--------|---------|
-| `permit` | Allow the request if no `forbid` matches |
-| `forbid` | Deny the request — overrides any `permit` |
+| Effect | Behavior |
+|--------|----------|
+| `permit` | Allows the request **only** when zero `forbid` rules match |
+| `forbid` | Denies the request — always overrides every `permit` |
 
-**Default deny:** if no `permit` matches, the request is denied. Allowed only when at least one `permit` matches and **zero** `forbid` policies match.
+If zero `permit` rules match, the request is denied.
 
-**Errors.** Stock Cedar *skips* a policy whose condition raises an error. For a `permit`, safe. For a `forbid`, dangerous — the rule silently stops forbidding. TatarusGate closes this two ways:
+### Why TatarusGate hardens stock Cedar
 
-1. **The Engine treats any error as a deny** — reason `policy_error`, every enforcement mode.
-2. **Every `forbid` guards every optional attribute it reads.** An unguarded `forbid` fails validation at lint and is refused at load.
+Stock Cedar *skips* a policy whose condition raises a runtime error. Skipping a `permit` fails safe; skipping a `forbid` fails **open**. TatarusGate eliminates this bug class in two layers (**Enforced**, verified in [`errors_deny.rs`](../crates/tatarus-policy/tests/errors_deny.rs) and [`strict_validation.rs`](../crates/tatarus-policy/tests/strict_validation.rs)):
+
+1. **Runtime fail-closed:** Any evaluation error becomes an immediate deny (`policy_error`) in every enforcement mode.
+2. **Load-time guard enforcement:** Every `forbid` (and approval hold) must fail-closed guard every optional attribute it reads, or `tatarus-policy` rejects the bundle at lint and load.
 
 ### Writing a forbid that cannot be skipped
 
-The schema declares every attribute of the principal, of the resource and of the fixed context as required. The Engine writes each of them on every request, so a rule reads them directly, and where a fact is not recorded the Engine writes the dangerous reading: a tool with no class is in every high-impact class, and a tree whose taint record cannot be read counts as fully tainted.
+All principal, resource, and fixed-context attributes are required in the schema. Whenever a fact is missing from the Registry or taint store, the Engine injects the **most dangerous reading** before evaluation:
 
-Tool arguments are different, because a call may leave one out. The schema declares each argument as optional, in `context.input` (the typed value) and in `context.arg_zones` (its data zone). Guard each read of an argument with `has`, and make the missing case match:
+| Missing fact | Value injected by Engine |
+|--------------|--------------------------|
+| Tool action class | All five high-impact classes |
+| Tool effect | `destructive` |
+| Agent trust tier | `3` (untrusted) |
+| Tree taint record | Both `untrusted_content = true` and `sensitive_data = true` |
+| Argument data zone | `3` (Zone 3 untrusted) |
+
+Tool arguments (`context.input` and `context.arg_zones`) are optional because a caller may omit them. Guard every read with `has` so an omitted argument **matches** the `forbid`:
 
 ```cedar
 // Team bundle, namespace payments.
@@ -77,18 +80,35 @@ when {
 };
 ```
 
-Four rules follow from the specification:
+**Concrete evaluation trace for `payments::refund-limit`** (verified in [`docs_examples.rs`](../crates/tatarus-policy/tests/docs_examples.rs)):
 
-- **A missing value restricts.** The `else` branch of a restricting rule is `true`. A rule that reads a value it cannot find must hold or deny, not pass.
-- **Guard with `if … then … else true`.** `context.input has x && <condition on x>` in a `when` clause passes strict validation, and it does not match a call that leaves `x` out. Neither does `(context.input has x && <condition on x>) || <other>`, nor `if context.input has x then <condition on x> else <other>`: a call without `x` is stopped only when `<other>` holds. Write the guard as `if … then … else true`, and as `if … then … else false` in an `unless` clause. The loader accepts a `has` test only in a form where leaving the argument out cannot stop the rule from matching, whatever else the call holds, and it refuses a `forbid` or an approval rule that tests an argument in any other form. The forms it accepts are that `if` joined to other conditions with `&&` or `||` (which may themselves use `!`), `!` over the same `if` with `else false`, `!(context.input has x)` in a `when` clause, and `context.input has x && <condition on x>` in an `unless` clause. `!` over the `if … else true` form is refused: it is false for a call that leaves `x` out. The loader also refuses some correct rules, such as `(context.input has x && <condition on x>) || !(context.input has x)`, which means what the `if` means: telling that it is correct takes a solver. The validator rejects `!(context.input has x) || <condition on x>`.
-- **Guards cover absence, not type.** A value of the wrong type never reaches a condition. The request is checked against the schema before any policy runs, and a mismatch is a deny with the reason `policy_error`.
-- **Check the spelling of a guarded name.** The loader refuses a rule that tests a name the schema does not declare with `has`, and the finding names the path, such as `context.input.amuont_usd`. (A plain read of such a name is a validation error already.) Cedar's validator accepts the `has` test and reads it as false for every call, so a restricting rule written `if context.input has amuont_usd then … else true` would apply to every call, and a rule that holds a call for approval would ask an approver about each one. Fix the spelling, or declare the argument in the schema.
+| Input (`context.input`) | Engine decision | Why |
+|------------------------|-----------------|-----|
+| `{ "amount_usd": decimal("499.9900") }` | `Allow` | Within limit (assuming a matching `permit`) |
+| `{ "amount_usd": decimal("500.0001") }` | `Deny (payments::refund-limit)` | Exceeds limit |
+| `{}` (argument omitted) | `Deny (payments::refund-limit)` | `else true` forces missing value to restrict |
+| `{ "amount_usd": "1.0000" }` (wrong type) | `Deny (policy_error)` | Schema rejects wrong type before any rule runs |
 
-A `permit` is the other way round: a missing value must not grant. Write a limit in a permit as `when { if context.input has x then <the allowed case> else false }`.
+**Accepted vs. refused optional-attribute guard forms** in `forbid` / approval rules:
+
+| Pattern | Clause | Loader verdict | Why |
+|---------|--------|----------------|-----|
+| `if context.input has x then <cond> else true` (may join with `&&` / `\|\|`) | `when` | **Accepted** | Missing `x` evaluates to `true` (restricts) |
+| `!(if context.input has x then <cond> else false)` | `when` | **Accepted** | Missing `x` evaluates to `!false = true` |
+| `!(context.input has x)` | `when` | **Accepted** | Explicitly matches absence |
+| `if context.input has x then <cond> else false` or `context.input has x && <cond>` | `unless` | **Accepted** | Missing `x` fails to exempt the `forbid` |
+| `context.input has x && <cond>` or `(context.input has x && <cond>) \|\| <other>` | `when` | **Refused** | Fails open when `x` is omitted |
+| `if context.input has x then <cond> else <other>` or `!(if … else true)` | `when` | **Refused** | Fails open when `x` is omitted and `<other>` is false |
+| `!(context.input has x) \|\| <cond>` or `(has x && <cond>) \|\| !(has x)` | `when` | **Refused** | Validator rejects unguarded branch / loader avoids solver dependence |
+| `has` on an undeclared attribute (e.g., typo `context.input.amuont_usd`) | Any | **Refused** | Prevents silent always-false `has` traps; fix spelling or add to schema |
+
+For `permit` rules, invert the rule so a missing value never grants: `when { if context.input has x then <allowed> else false }`.
+
+---
 
 ### How a rule asks for approval
 
-Cedar answers only allow or deny. A rule that needs approval is written as a `forbid` carrying the annotation `@effect("require_approval")`. Its condition stops matching once a verified approval **for that rule** is in the request context. The Engine reports a deny caused only by such rules as *require approval*.
+Cedar returns only allow or deny. To hold a call for human approval, write a `forbid` annotated with `@effect("require_approval")` and an `unless` clause checking `context.approved_rules` for that exact rule ID:
 
 ```cedar
 // Team bundle, namespace payments.
@@ -104,28 +124,36 @@ forbid (
 unless { context.approved_rules.contains("payments::refunds-need-approval") };
 ```
 
-- `unless` names the rule's own qualified ID (`<namespace>::<name>`). The loader rejects a missing clause or any other read of `approved_rules`.
-- `@approvers` accepts `"self"` or `"group:<name>"`. Groups name a `@rota`. `@approver_count("2")` requires a group and two distinct people. `@code_mode` accepts `"compare"` or `"entry"`. Financial, destructive and two-approver calls require entry mode.
-- The request needs every hold from the floor, team policy and advisor. Each approval satisfies only its own rule.
-- Approval facts enter context only from a verified assertion. Team policy cannot set them.
-- Each bundle declares its `annotationSemantics` version. The Engine rejects unsupported versions.
-- Before opening an approval, the Engine re-evaluates as if all holds were satisfied. If the answer is still deny, it denies immediately.
+| Annotation / clause | Rules & invariants |
+|---------------------|--------------------|
+| `@id("<name>")` | Loader qualifies to `<namespace>::<name>`; must be unique |
+| `@effect("require_approval")` | Engine reports a deny caused **solely** by such rules as `RequireApproval` |
+| `unless { context.approved_rules.contains("<ns>::<id>") }` | Mandatory; loader rejects missing clause or reads of any other rule's approval |
+| `@approvers("self" \| "group:<name>")` | Groups must pair with `@rota("<name>")`; `"self"` permits the delegating user |
+| `@approver_count("2")` | Requires a group and two distinct people; forces code-entry mode |
+| `@code_mode("compare" \| "entry")` | Financial, destructive, and two-approver holds always force `entry` regardless of annotation |
+
+**Evaluation invariants:**
+- A call must satisfy **every** hold across platform floor, team policy, and advisor; each WebAuthn approval unlocks only its own rule.
+- Only verified Token Service assertions populate `context.approved_rules` — team policy cannot inject them.
+- Before opening a ticket, the Engine re-evaluates assuming all holds pass; if any hard `forbid` still denies, it denies immediately without paging approvers.
+- Every bundle declares `annotationSemantics`; the Engine rejects unsupported versions.
+
+---
 
 ### The TatarusGate Policy Model
 
-Cedar's `principal`, `action`, `resource` triple maps to TatarusGate as follows:
-
-| Cedar Concept | TatarusGate Mapping |
+| Cedar entity | TatarusGate mapping |
 |--------------|---------------------|
-| **Principal** | `Tatarus::Agent`: the current actor, named by its SPIFFE ID. The user the delegation tree acts for is `context.sub` |
-| **Action** | The protocol method: `Tatarus::Action::"tools/call"` or `Tatarus::Action::"tools/list"`. The schema declares these two. Model routes, delegation and memory operations are not in it yet |
-| **Resource** | `Tatarus::Tool`, named `<backend>/<tool>`: the tool as the Registry records it |
+| **Principal** | `Tatarus::Agent` — current actor SPIFFE ID (delegating human is `context.sub`) |
+| **Action** | `Tatarus::Action::"tools/call"` or `Tatarus::Action::"tools/list"` *(model routes, delegation, and memory actions are not in the base schema yet)* |
+| **Resource** | `Tatarus::Tool`, named `<backend>/<tool>` from the Registry |
 
-Cross-namespace calls need both teams: caller's team decides what its agents may do, owner's team decides who may use its tools.
+Cross-namespace calls require authorization from **both** namespaces: the caller's team permits its agent, and the tool owner's team permits access to its tool.
 
-All schema attributes are required except `input` and `arg_zones` members:
+All 28 base-schema attributes below are required (only members inside `input` and `arg_zones` are optional):
 
-```
+```text
 principal.namespace             // String, from the SPIFFE ID: decides which team's policy applies
 principal.trust_domain          // String
 principal.entry                 // String: the actor's Registry entry
@@ -156,70 +184,56 @@ context.key_custody             // String: hardware | evaluation
 context.approved_rules          // Set<String>: rules with a verified approval; read only in an approval clause
 ```
 
-The base schema declares `input` and `arg_zones` as empty records. A deployment's schema adds its tools' arguments. Examples on this page assume:
+The base schema leaves `input` and `arg_zones` empty; deployments extend them per tool. Examples below assume:
 
-```
+```text
 input: { amount_usd?: decimal, query?: String },
 arg_zones: { amount_usd?: Long, query?: Long },
 ```
 
 ---
 
-## The Platform Floor
+## The platform floor
 
-Forbid-only rules that ship with every deployment. No audit mode. Two signers to change.
+Forbid-only rules shipped with every deployment (**Enforced**, no audit mode, two hardware-token signers required to update, verified in [`shipped_floor.rs`](../crates/tatarus-policy/tests/shipped_floor.rs)):
 
-### What the Floor Enforces
+| Floor invariant | Enforced rule |
+|-----------------|---------------|
+| **Authentication** | Forbid any request without verified identity |
+| **Delegation tokens** | Forbid cross-hop calls lacking a valid, unexpired, single-audience, key-bound token |
+| **Default deny** | Contains zero `permit` rules; unmatched calls deny |
+| **Tool pins** | Forbid calls whose definition digest disagrees with the Registry pin |
+| **Revocation** | Forbid revoked identity, tree, user, tool, or tenant |
+| **Receipts & WAL** | Forbid decisions without signed receipts, and high-impact dispatches without durable Receipt WAL intent |
+| **Errors deny** | Forbid any call whose evaluation raises an error |
 
-| Invariant | Rule |
-|-----------|------|
-| Authentication required | Forbid any request without a verified identity |
-| Delegation tokens checked | Forbid any cross-hop request without a valid, unexpired, audience-matched, key-bound token |
-| Default deny | No `permit` in the floor — if no team policy permits, the request is denied |
-| Tool pins verified | Forbid any tool call where the definition digest does not match the Registry pin |
-| Revocation checked | Forbid any request from a revoked identity, tree, or tool |
-| Receipts written | Forbid any decision that does not produce a signed receipt |
-| Receipt WAL for high-impact | Forbid dispatching a high-impact action before its intent is durable in the Receipt WAL |
-| Errors deny | Forbid any request whose policy evaluation raised an error |
-
-### Signing the floor
-
-Publishing requires two hardware-token signatures, publish-time proofs, and controller verification. One missing signature, expired signature, or failed proof → rejected. No override.
+Publishing requires two hardware-token signatures, publish-time proofs, and controller verification. Missing or expired signatures are rejected with no override.
 
 ---
 
-## Action Classes
+## Action classes and high-impact controls
 
-Every tool carries an **action class** set by the reviewers who sign the grant — never by the tool's own metadata.
+Every tool's **action class** and **effect** come from its reviewer-signed Registry grant — never from the MCP server's self-declared annotations.
 
-| Action Class | Examples | Default Policy Treatment |
-|-------------|----------|------------------------|
-| `code_execution` | Shell commands, script interpreters, code sandboxes | Sandboxed execution + deep-path audit on every call; approval required when the tree is tainted; operation templates for high-impact variants |
-| `financial_transaction` | Payment transfers, invoice creation, trading operations | Per-call and cumulative limits, idempotency key, and deep-path audit on every call; entry-mode approval (or Secure Payment Confirmation where available) above the per-call/cumulative limit, two approvers above the higher tier |
-| `production_filesystem` / `production_database` | Database writes, file mutations, infrastructure changes | Path allowlists / parsed read-only roles with row limits and timeouts; entry-mode approval for writes/deletes; preview digest bound in the approval signature and verified at dispatch (`expected-preview-digest`) |
-| `external_sink` | Email, Slack, webhooks, external APIs | Taint rules apply; floor holds for approval when tree holds Zone 3 content and `sensitive_data` (teams may deny outright on `sensitive_data` alone) |
+An action is **high-impact** if it carries any of the five classes below (missing class = all five; multiple classes = union of safeguards; `internal_record` is not high-impact). Every high-impact call writes durable intent to the Receipt WAL before dispatch.
 
-### High-Impact Actions
+| Action class | Examples | Always enforced | Requires human approval when |
+|--------------|----------|-----------------|------------------------------|
+| `code_execution` | Shells, interpreters, sandboxes | Sandbox (via gateway) + deep-path audit on every call; operation templates for high-impact variants | Tree is tainted |
+| `financial_transaction` | Transfers, invoices, trades | Per-call & cumulative limits, idempotency key, entry-mode approval (or SPC), deep-path audit on every call | Exceeds per-call or cumulative limit (e.g., `500.00 USD`); two approvers above higher tier (e.g., `5,000.00 USD`) |
+| `production_filesystem` | File mutations, infra files | Resolved-path allowlists, preview digest bound in approval & verified at dispatch (`expected-preview-digest`) | Writes or deletes (entry mode for destructive calls) |
+| `production_database` | SQL queries/mutations | Read-only roles for reads, parsed statements with row/time caps, preview digest check at dispatch; DDL denied | Writes (entry mode for destructive calls) |
+| `external_sink` | Email, Slack, webhooks, external APIs | Egress origin pinning | Tree holds Zone 3 content **and** `sensitive_data` (teams may deny on `sensitive_data` alone) |
 
-An action is **high-impact** when its class is `code_execution`, `financial_transaction`, `production_filesystem`, `production_database`, or `external_sink`. No class = most dangerous. Multiple classes = safeguards of each. `internal_record` is not high-impact.
-
-| Action class | Always applied | Needs approval when |
-|---|---|---|
-| `code_execution` | Sandbox when the call crosses a gateway, and a deep-path audit on every call | The tree is tainted |
-| `financial_transaction` | Per-call and cumulative limits, an idempotency key, entry-mode approval (with Secure Payment Confirmation where available), and a deep-path audit on every call | The call exceeds the configured per-call or cumulative limit (e.g., `500.00 USD` in the example above); two approvers above the higher threshold (e.g., `5,000.00 USD` below) |
-| `production_filesystem` | Allowlists on resolved paths, preview digest bound at approval and checked at dispatch; reads follow the processing domain | The call writes or deletes (entry mode for destructive calls) |
-| `production_database` | Read-only database roles for reads, parsed statements with row limits and timeouts, preview digest checked at dispatch; schema changes are denied | The call writes (entry mode for destructive calls) |
-| `external_sink` | No extra rule beyond egress origin pinning | The tree holds Zone 3 content and sensitive data |
-
-A high-impact call has a durable dispatch intent in the Receipt WAL before it is sent. The table lists the approval conditions. The signing page discloses when the backend cannot enforce `expected-preview-digest` at commit.
+If a backend cannot enforce `expected-preview-digest` at commit, the Approval Verifier signing page discloses that gap explicitly.
 
 ---
 
-## Policy Examples
+## Verified policy examples
 
-Each example is one bundle. The comment names the namespace; the loader qualifies `@id` with it.
+Each block below is a complete single-namespace bundle tested by `cargo test -p tatarus-policy --test docs_examples`.
 
-### Allow a Specific Agent to Call a Read-Only Tool
+### 1. Allow one agent to call a read-only tool
 
 ```cedar
 // Team bundle, namespace commerce.
@@ -233,9 +247,9 @@ permit (
 when { resource.effect == "read_only" };
 ```
 
-An effect missing from the Registry counts as destructive. If the principal, action and resource together cover every request, the loader checks for a missing condition and catches some unconditional permits. It can miss a tautology such as `context.hops_left >= 0`. Review the condition and test a request that must be denied.
+*Note:* Missing Registry `effect` reads as `destructive` (denied). The loader catches unscoped unconditional permits, though it cannot detect every tautology (e.g., `context.hops_left >= 0`) — always write a negative test proving unauthorized calls deny.
 
-### Require Approval for Every Financial Tool Call
+### 2. Hold every financial tool call for approval
 
 ```cedar
 // Team bundle, namespace finance.
@@ -253,11 +267,9 @@ when { resource.classes.contains("financial_transaction") }
 unless { context.approved_rules.contains("finance::financial-needs-approval") };
 ```
 
-A tool with no class is in every high-impact class, so this rule holds it too.
+### 3. Block external sinks when the tree carries sensitive data
 
-### Deny an External Sink When the Tree Carries Sensitive Data
-
-From Phase 3a the floor holds external-sink calls when the tree holds Zone 3 content **and** sensitive data. Until then, write your own rule:
+*(From Phase 3a, the floor holds external sinks on Zone 3 + `sensitive_data`; this stricter team rule denies on `sensitive_data` alone, including unknown/missing taint records.)*
 
 ```cedar
 // Team bundle, namespace support.
@@ -274,11 +286,9 @@ when {
 };
 ```
 
-A tree whose taint record is missing, unsigned or out of date counts as carrying both kinds of taint, so this rule denies it.
+### 4. Require two approvers above a higher monetary threshold
 
-### Ask Two Approvers Above a Higher Limit
-
-Money is compared as a Cedar decimal with four places or as integer minor units, never as a float, and never without its currency. Here the argument name fixes the currency.
+Compare money strictly as 4-place Cedar `decimal` or integer minor units with explicit currency — never IEEE-754 floats. Pair per-call thresholds with cumulative Token Service limits (transactional in PostgreSQL so cache loss never resets them).
 
 ```cedar
 // Team bundle, namespace finance.
@@ -302,9 +312,7 @@ when {
 unless { context.approved_rules.contains("finance::large-amount-two-approvers") };
 ```
 
-Per-call thresholds are always paired with cumulative limits. The Token Service reserves the running total in the same transaction as the mint — a lost cache cannot reset it. `amount_usd` assumes a USD-denominated schema; non-USD deployments must declare their own currency attribute or pair a numeric amount with an ISO 4217 `currency` field.
-
-### Require Approval When Zone 3 Content Reaches an External Sink
+### 5. Hold external sinks whenever Zone 3 content has entered the tree
 
 ```cedar
 // Team bundle, namespace support.
@@ -325,9 +333,9 @@ when {
 unless { context.approved_rules.contains("support::zone3-to-external-sink-needs-approval") };
 ```
 
-### Stop Partner and Untrusted Agents From Delegating
+### 6. Prevent partner and untrusted agents from delegating
 
-The hop budget defaults to **2** (ceiling **3**), travels as `hops_left`, and drops by one at every delegation to an agent or an agentic tool server (`agentic: true`; non-agentic tools do not spend a hop; missing `agentic` defaults to `true`). A team can narrow who may delegate:
+The hop budget defaults to **2** (ceiling **3**), travels as `hops_left`, and decrements only when calling an agent or a tool server marked `agentic: true` (plain tools and models do not spend a hop; omitted `agentic` defaults to `true`).
 
 ```cedar
 // Team bundle, namespace partners.
@@ -344,20 +352,18 @@ when {
 };
 ```
 
-An agent with no recorded tier is read as untrusted, which is tier 3.
-
 ---
 
-## Typed Values and Argument Rules
+## Typed values, argument provenance, and record scope
 
-Gate 4 validates arguments against the pinned JSON Schema 2020-12, then converts money to Cedar decimals (four places) or integer minor units. An amount is never compared without its currency. Unconvertible values are errors; errors are denies.
+Gate 4 validates arguments against the pinned JSON Schema subset ([D5](kernel/deviations.md)) and converts money to 4-place Cedar decimals or minor units (unconvertible values fail closed as `policy_error`). Every argument exposes:
 
-Two facts per argument:
+- **Typed value:** `context.input.<name>`
+- **Origin zone:** `context.arg_zones.<name>` (`1`, `2`, or `3`; missing zone defaults to `3`; invalid zone or orphaned zone key = `policy_error` deny)
 
-- **Value**: `context.input.<name>`, typed as the schema declares it
-- **Zone**: `context.arg_zones.<name>`, the data zone the value came from, as the number 1, 2 or 3. An argument that arrives with no recorded zone reads as 3, the zone of content whose origin is not known. A zone that is not 1, 2 or 3, or a zone for an argument the call does not carry, is a deny with the reason `policy_error`.
+Short or low-entropy values (booleans, small integers, single words) **never inherit trust** from appearing in a trusted context.
 
-### Argument-Level Conditions
+### 7. Block SQL statements originating from Zone 3
 
 ```cedar
 // Team bundle, namespace data.
@@ -376,9 +382,9 @@ when {
 };
 ```
 
-### Record-Level Checks
+### 8. Enforce record-level ownership and task scope
 
-For tools that operate on records (database rows, documents), the **Engine** runs the relationship check against the relationship store. Cedar cannot call out to a store, and no policy does. When a delegation starts from named records, such as one ticket, that set is stored on the transaction record and can only shrink. The check requires both the user's relationship to the record and the record's membership of that set. Policy reads the result as `context.record_in_task_scope`:
+Cedar never queries external stores. The Engine queries [OpenFGA](https://openfga.dev/) (50 ms deadline; on outage, only read-only tools may use ≤ 5 s cached answers), intersects ownership with the task's immutable starting record set, and passes the boolean result as `context.record_in_task_scope`:
 
 ```cedar
 // Team bundle, namespace crm.
@@ -392,150 +398,88 @@ permit (
 when { context.record_in_task_scope };
 ```
 
-### Short and Low-Entropy Values
-
-Short or low-entropy values (boolean, small integer, single word) **never inherit trust** from appearing in a trusted context.
-
 ---
 
-## Publish-Time Proofs
+## Publish-time proofs and rollout lifecycle
 
-Every bundle runs **publish-time proofs** via `tatarus-pap` over `tatarus-policy::evaluate` (full SMT solver: planned per [D13](kernel/deviations.md)).
+Before signing, `tatarus-pap` runs deterministic publish-time proofs over `tatarus-policy::evaluate` plus structural floor subsumption ([`proofs_and_lint.rs`](../crates/tatarus-pap/tests/proofs_and_lint.rs), [`RC-8`](release-contract.md#rc-8-the-floor-check-is-probes-and-structural-subsumption); full SMT solver is planned per [D13](kernel/deviations.md)):
 
-### What Proofs Verify
+| Verified property | Guarantee |
+|-------------------|-----------|
+| **Floor preservation** | No team `permit` can override a platform floor `forbid`, and a new floor must structurally subsume the previous floor unless an explicit two-signer `floor_exceptions` entry is recorded |
+| **No unscoped permits or malformed holds** | Rejects broad unscoped `permit`s, unguarded optional reads in `forbid`s, and `@effect("require_approval")` rules missing their self-scoped `unless` clause |
+| **Default-deny & restrict-only advisor** | Zero matching permits always deny; neither OPA nor simulated approvals can convert a hard deny into a permit |
 
-| Property | What It Means |
-|----------|--------------|
-| **Floor preservation** | No team `permit` rule can ever allow a request that a platform floor `forbid` denies (`forbid` always overrides `permit` in Cedar) |
-| **No unscoped permits or malformed holds** | Every team `permit` constrains principal, action, resource, or condition; every `@effect("require_approval")` `forbid` carries its own `unless { context.approved_rules.contains("<ns>::<id>") }` guard; every optional attribute read in a `forbid` is fail-closed guarded |
-| **Default-deny & advisor restrict-only** | With zero matching `permit` rules the decision is deny, and no external advisor or simulated-approval re-check can turn a deny into a permit |
-
-A `permit` and `forbid` matching the same request is valid Cedar — `forbid` overrides `permit` by design.
-
-Proofs run at bundle compilation in CI. A failed proof blocks signing and deployment.
-
-### How It Works
-
-`tatarus-pap` runs deterministic proofs against `tatarus-policy::evaluate` (boundary cases, missing attributes, simulated approvals). The target SMT pipeline encodes Cedar as constraints and searches for counterexamples.
-
----
-
-## The External Policy Advisor (OPA)
-
-### Integration model
-
-- Sidecar or remote service, evaluated **after** Cedar
-- `deny` refuses the request and `require_approval` adds holds. `allow` indicates no objection and cannot grant permission or lift a hold.
-- Deadlines are 5 ms local and up to 50 ms remote. A missed deadline returns 503 on routes that consult the advisor.
-
-### When to Use It
-
-| Use Case | Why OPA |
-|----------|---------|
-| Complex relationship queries | Rego's data model handles graph traversals and joins |
-| Legacy policy migration | Existing Rego policies run alongside Cedar during transition |
-| External data sources | OPA can pull from external APIs within its deadline |
-
-### The Relationship Store
-
-[OpenFGA](https://openfga.dev/) handles ownership and team membership checks. The Engine checks the result against the delegation's task scope and passes `context.record_in_task_scope` to Cedar. On an outage or a missed 50 ms deadline, only read-only tools can use a cached result up to 5 s old.
-
----
-
-## Policy Deployment
-
-### The Lifecycle
-
-```
-Author ──► Review ──► Compile ──► Prove ──► Sign ──► Shadow ──► Canary ──► Enforce
+```mermaid
+flowchart LR
+    A["1. Author"] --> B["2. Review (2-person widen)"]
+    B --> C["3. Compile & Lint"]
+    C --> D["4. Prove (tatarus-pap)"]
+    D --> E["5. Sign (2 Distinct Signers)"]
+    E --> F["6. Shadow Eval"]
+    F --> G["7. Canary (Auto-Rollback)"]
+    G --> H["8. Enforce"]
 ```
 
-1. **Author** — Cedar directly, or JSON/YAML that compiles to Cedar
-2. **Review** — two-person for widening access; one for restrict-only
-3. **Compile** — CI validates syntax and compiles JSON/YAML
-4. **Prove** — publish-time proofs verify properties; failure blocks the pipeline
-5. **Sign** — both platform and standalone team bundles require two distinct policy signers, even for restrictive changes
-6. **Shadow** — the live bundle decides while the candidate runs alongside it and differences are logged
-7. **Canary** — the candidate decides on canary nodes. Roll back automatically if denial or `policy_error` rates rise beyond configured thresholds
-8. **Enforce** — publish to the fleet after the canary passes
-
-### Signed Bundles
-
-Before distribution the controller verifies each signature and signer against pinned roots. Invalid or missing signatures cause rejection. **Older versions are refused.** A rollback re-signs the last good policy under a higher version.
-
-### Staged enforcement
-
-Tunable controls ship off → audit mode (two weeks) → enforce. Foundations (authentication, tokens, default deny, pins, revocation, receipts, WAL) enforce from the first request.
+- **Monotonic signed bundles:** Controllers verify two distinct signers against pinned roots (`tatarusctl policy verify`) and refuse older versions. Rolling back re-signs the last-good bundle under a strictly higher version (`tatarusctl policy rollback`).
+- **Staged enforcement:** Tunable controls roll `off → 2-week audit → enforce`; foundations (auth, tokens, default deny, pins, revocation, receipts, WAL) always enforce from request 1.
 
 ---
 
-## Registry and Grants
+## External policy advisor (OPA / Rego)
 
-### How Components Are Registered
-
-Every agent, tool, model, and MCP server has a Registry entry created from an [AgentBOM](architecture.md) — CycloneDX 1.7 JSON in a signed DSSE envelope.
-
-### AgentBOM Fields
-
-| Field | Kind | Gateway Setting |
-|-------|------|----------------|
-| Workload SPIFFE ID | Fact (checked against allowed prefixes) | TLS pins and the policy principal |
-| Per-tool definition digest | Fact | Tool pins |
-| Trust tier (0-3) | Request | See [Trust Tiers](#trust-tiers) |
-| Autonomy level (L1-L5) | Request | See [Autonomy Levels](#autonomy-levels) |
-| Declared egress domains | Request | Sandbox egress allowlist (after review) |
-| Max delegation hops | Request | Hop budget (default 2, never above platform ceiling of 3) |
-| Max spend per trace | Request | Budget with explicit ISO 4217 currency (never above owning team's budget) |
-
-**An AgentBOM states facts and makes requests. It grants nothing.** Two security reviewers sign the grant. Effective setting = the more restrictive of requested and granted.
-
-### Grant properties
-
-- Two reviewer signatures required
-- Version numbers only rise — Engine refuses older grants
-- No valid signature = most dangerous reading
-- Covers: action class, effect, taint labels, data zone, trust tier, autonomy level, processing domain, state isolation, egress, sandbox profile
-
-### State Isolation Modes
-
-Each agent and MCP server must declare `stateIsolation` in its Registry entry. A missing declaration counts as `shared_mutable`.
-
-| Mode | Isolation Boundary | Operative Security Rule |
-|------|--------------------|-------------------------|
-| `per_txn_pod` | Dedicated pod per delegation tree (`txn`) | Strongest workload boundary; prevents cross-tree memory/state mixing even if the workload is compromised |
-| `single_user` | Workload serves one human user at a time | Prevents cross-user mixing; trees for the same user still share workload state |
-| `per_request` | Stateless per-request handling | Declared stateless by code; a compromised workload can still mix in-process state |
-| `shared_mutable` | Multi-user shared mutable state (default if undeclared) | Any tree taint propagates across co-resident trees; **high-impact routes refuse multi-user `shared_mutable` workloads unless workload isolation is attested** |
+Evaluated **after** Cedar for graph-heavy Rego logic, legacy migration, or bounded external lookups (deadlines: `5 ms` local / `50 ms` remote; timeout returns `503` on consulted routes). `deny` refuses and `require_approval` adds holds; `allow` simply records no objection and never grants permission or clears a hold.
 
 ---
 
-## Trust Tiers
+## Registry grants, state isolation, trust tiers, and autonomy
 
-| Tier | Who it is | What follows from the tier |
-|------|---------|-----------------|
-| **0** | Internal | Scanner findings alert. Served from the internal enforcement pool, separate from partner and untrusted pools |
-| **1** | Internal | Same division as tier 0 |
-| **2** | Partner | A hosted third-party server is tier 2 or 3. What it returns is Zone 3 and its trees start tainted. A fast-path miss on a call to this tier is 503. A scanner finding holds the action for approval |
-| **3** | Untrusted | Same Zone 3, taint, fast-path, and scanner treatment as tier 2. Review expiry quarantines tier 3 immediately |
+Every agent, tool, model, and MCP server enters the Registry via a signed CycloneDX 1.7 **AgentBOM** (DSSE envelope). **An AgentBOM states facts and makes requests; it grants nothing.** Two security reviewers sign every grant, versions strictly increase, missing signatures evaluate as most dangerous, and the effective setting is always the stricter of requested and granted.
 
-Tiers 2–3 are the default for `remote_saas_mcp` (hosted third-party MCP servers). Teams can raise inspection mode; only platform signers can lower it.
+| AgentBOM field | Kind | Effective gateway control |
+|----------------|------|---------------------------|
+| **Workload SPIFFE ID** | Fact (prefix-checked) | mTLS pin + Cedar principal |
+| **Per-tool definition digest** | Fact | Gate 4 JCS tool pin |
+| **Trust tier (`0`–`3`)** | Request | Enforcement pool, taint, fast-path policy |
+| **Autonomy level (`L1`–`L5`)** | Request | Permitted action/effect envelope |
+| **Declared egress domains** | Request | Sandbox egress allowlist (post-review) |
+| **Max delegation hops** | Request | Hop budget (default 2, ceiling 3) |
+| **Max spend per trace** | Request | ISO 4217 currency budget (capped by team budget) |
 
----
+### State isolation modes
 
-## Autonomy Levels
+Each agent and MCP server must declare `stateIsolation` in its signed Registry entry; omission defaults to `shared_mutable`:
 
-| Level | Capability | Constraints |
-|-------|-----------|-------------|
-| **L1** | Read-only tools | No writes of any kind |
-| **L2** | Read-only tools | No writes of any kind |
-| **L3** | Write within ownership checks | Additive writes to records the user owns; relationship store verifies ownership |
+| Mode | Isolation boundary | Security rule |
+|------|--------------------|---------------|
+| `per_txn_pod` | Dedicated pod per delegation tree (`txn`) | Strongest workload boundary; stops cross-tree state mixing even if compromised |
+| `single_user` | One human user per workload instance | Prevents cross-user mixing; same-user trees share workload state |
+| `per_request` | Declared stateless per request | Code-level claim; compromised process can still mix state |
+| `shared_mutable` | Multi-user shared state *(default if omitted)* | Taint propagates across co-resident trees; **high-impact routes refuse multi-user `shared_mutable` workloads unless workload isolation is attested** |
+
+### Trust Tiers
+
+| Tier | Classification | Consequences |
+|------|---------------|--------------|
+| **0** | Internal | Scanner findings alert; served from internal enforcement pool |
+| **1** | Internal | Same pool and scanner handling as Tier 0 |
+| **2** | Partner | Default for `remote_saas_mcp`; returns are Zone 3, trees start tainted, fast-path miss = `503`, scanner findings hold for approval |
+| **3** | Untrusted | Same Zone 3/taint/503/scanner rules as Tier 2; review expiry quarantines immediately |
+
+### Autonomy Levels
+
+**Autonomy** (decision latitude without asking — governed by approval gates and escalation rules) is distinct from **agency** (tool/credential blast radius — governed by Cedar allowlists, sandboxes, and egress). A low-autonomy agent with unrestricted shell or database write access is still a high-agency risk.
+
+| Level | Permitted scope | Hard constraints |
+|-------|----------------|------------------|
+| **L1** | Read-only tools | Zero writes |
+| **L2** | Read-only tools | Zero writes |
+| **L3** | In-scope additive writes | Ownership & task scope verified via relationship store |
 | **L4** | May request destructive actions | Destructive actions always require approval |
 | **L5** | May request destructive actions | Destructive actions always require approval |
 
-Requested in the AgentBOM, granted or narrowed by reviewers. Determines what an agent may request; policy further constrains within that envelope.
+*Note:* Autonomy drifts in production whenever a team adds a tool, expands scopes, or changes orchestration logic. Any such change must trigger an Agent Card update and two-reviewer Registry grant re-approval, not just initial launch review.
 
 ---
 
-## Further reading
-
-[Architecture](architecture.md) · [Security Model](security-model.md) · [Deployment](deployment.md) · [Compliance](compliance.md)
+*Related: [Architecture](architecture.md) · [Security Model](security-model.md) · [Deployment Guide](deployment.md) · [Compliance](compliance.md)*
