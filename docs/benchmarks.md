@@ -2,9 +2,16 @@
 
 **Status: proposed.** This page selects agent-security benchmarks, pins their
 sources, and says how to run them against TatarusGate and how to judge the
-results. It changes no requirement, closes no gate and reports no result: no
-benchmark has been run against TatarusGate. The specification leaves the final
-composition of the fixed suite to Phase 3b (`INS-Q18`); the section
+results. It changes no requirement, closes no gate and reports no result for
+the twelve LLM-in-the-loop suites below: none of those twelve suites has been
+run against TatarusGate. For the runnable, reproducible **deterministic
+kernel-gate benchmark** (`BM-01`..`BM-12`, measuring policy floor holds,
+`TaskGrant` confusable-destination and amount-splitting defenses, `Permit::redeem`,
+DSSE `OperationEnvelope` anti-tampering/replay, `S7` alias refusal, and release
+latency with failure analysis), see
+[deterministic security benchmark results](benchmark-results-deterministic.md).
+The specification leaves the final composition of the fixed LLM suite to
+Phase 3b (`INS-Q18`); the section
 [The fixed suite in the specification](#the-fixed-suite-in-the-specification)
 is a proposal for that decision.
 

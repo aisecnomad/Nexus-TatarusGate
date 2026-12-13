@@ -32,6 +32,10 @@ use crate::behaviour::{
     call_signature, tree_identity,
 };
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
+use crate::envelope::{AuthorizedDispatch, DispatchSeal, EnvelopeError};
+use crate::task_grant::{
+    TaskGrantError, TaskGrantReservation, TaskGrantTracker, VerifiedTaskGrant,
+};
 
 /// Derives a validated Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from
 /// canonical JSON tool arguments and a [`tatarus_inspection::ArgZoneIndex`] (`NTG-SWARM-033`, `L-151-2`).
@@ -277,6 +281,27 @@ pub struct EngineAllowed {
     pub target: Target,
 }
 
+impl EngineAllowed {
+    /// Redeems this allow's [`Permit`] once against `store` (`P1`) and binds
+    /// the exact authorized `payload` bytes and [`DispatchSeal`] (canonical
+    /// audience, Registry version, expiry, and optional commit-time approval /
+    /// preview digests) into an opaque, single-use [`AuthorizedDispatch`]
+    /// (`#239`, `#244`, `#245`).
+    ///
+    /// # Errors
+    /// Returns [`EnvelopeError`] if permit redemption fails (input mismatch or
+    /// stale policy-store version) or the dispatch envelope is already expired.
+    pub fn into_authorized_dispatch(
+        self,
+        store: &PolicyStore,
+        payload: Vec<u8>,
+        seal: DispatchSeal,
+        now: UnixMillis,
+    ) -> Result<AuthorizedDispatch, EnvelopeError> {
+        AuthorizedDispatch::seal_from_allowed(self, store, payload, seal, now)
+    }
+}
+
 /// Outcome of [`DecisionEngine::evaluate_call`].
 pub enum EngineDecision {
     /// Call is allowed; carries unforgeable [`Permit`] and budget [`Reservation`].
@@ -359,12 +384,13 @@ impl EvaluationOutput {
     }
 }
 
-/// One allowed call that has not been closed: its budget reservation and the
-/// delegation tree whose in-flight count it holds.
+/// One allowed call that has not been closed: its budget reservation, optional
+/// task-grant reservation, and the delegation tree whose in-flight count it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenOperation {
     reservation: Reservation,
     tree: Txn,
+    task_grant: Option<TaskGrantReservation>,
 }
 
 /// Phase 2 Local Decision Engine (`engine` component).
@@ -380,6 +406,8 @@ pub struct DecisionEngine {
     /// Fixed-threshold behaviour detector, always on (`THR-050`). Its profile is
     /// deployment configuration; a request cannot choose it.
     behaviour: BehaviourMonitor,
+    /// Explicit bounded task grants per delegation tree (`#238`, `RC-4`).
+    task_grants: TaskGrantTracker,
 }
 
 impl DecisionEngine {
@@ -393,7 +421,34 @@ impl DecisionEngine {
             open_by_tree: BTreeMap::new(),
             advisor_required: false,
             behaviour: BehaviourMonitor::with_default_profile(),
+            task_grants: TaskGrantTracker::new(),
         }
+    }
+
+    /// Registers a cryptographically verified [`VerifiedTaskGrant`] for its
+    /// delegation tree (`#238`, `RC-4`).
+    ///
+    /// # Errors
+    /// Returns [`TaskGrantError`] if the grant is expired, widens an existing
+    /// grant for the same `txn`, or exceeds tracker capacity.
+    pub fn register_task_grant(
+        &mut self,
+        grant: VerifiedTaskGrant,
+        now: UnixMillis,
+    ) -> Result<(), TaskGrantError> {
+        self.task_grants.register(grant, now)
+    }
+
+    /// Requires every evaluated call to match a registered [`VerifiedTaskGrant`]
+    /// (`#238`). When `true`, calls without a grant are deterministically denied.
+    pub fn set_require_task_grants(&mut self, required: bool) {
+        self.task_grants.set_require_grants(required);
+    }
+
+    /// Read-only access to the Engine's bounded [`TaskGrantTracker`].
+    #[must_use]
+    pub const fn task_grants(&self) -> &TaskGrantTracker {
+        &self.task_grants
     }
 
     /// Replaces the behaviour detector's [`DEFAULT_PROFILE`](tatarus_behaviour_detector::DEFAULT_PROFILE)
@@ -883,6 +938,44 @@ impl DecisionEngine {
             };
         }
 
+        // 7. Gate 5e: Explicit bounded task grant enforcement (`#238`, `RC-4`).
+        // Restrict-only: when a task grant is registered for this tree (or when
+        // grants are required globally), any deviation in backend, tool, pinned
+        // arguments, call count, cumulative amount, or expiry denies the call.
+        let task_grant_res = match self.task_grants.check_and_reserve(
+            req.txn,
+            req.tenant_id,
+            &req.sub,
+            &req.tool.backend,
+            &req.tool.name,
+            None,
+            &canonical,
+            now,
+        ) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = self.budgets.release(reservation);
+                self.behaviour.complete(req.txn);
+                let refusal = Refusal::new(Reason::PolicyDenied, Stage::Authorize)
+                    .with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Deny {
+                        refusal,
+                        policy_denial: None,
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::Deny,
+                        input_digest: Some(input_digest),
+                        policy_eval_micros,
+                        anomaly: None,
+                    },
+                };
+            }
+        };
+
         self.open_by_tree
             .insert(req.txn.clone(), open.saturating_add(1));
         self.open_operations.insert(
@@ -890,6 +983,7 @@ impl DecisionEngine {
             OpenOperation {
                 reservation,
                 tree: req.txn.clone(),
+                task_grant: task_grant_res,
             },
         );
 
@@ -924,7 +1018,7 @@ impl DecisionEngine {
     /// Releases a budget reservation when a call is rejected or never dispatched
     /// (`LIFE-147`), and ends its call for the behaviour detector.
     pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
-        self.forget_operations_of(reservation);
+        self.forget_operations_of(reservation, true);
         self.budgets.release(reservation)
     }
 
@@ -933,7 +1027,7 @@ impl DecisionEngine {
     /// settlement leaves the reservation live, so its mapping stays.
     fn forget_dead_operations(&mut self, reservation: Reservation) {
         if self.budgets.reserved_units(reservation).is_none() {
-            self.forget_operations_of(reservation);
+            self.forget_operations_of(reservation, false);
         }
     }
 
@@ -949,18 +1043,21 @@ impl DecisionEngine {
 
     /// Drops every operation mapped to `reservation` and tells the behaviour detector
     /// that each one's call has ended, so the tree's in-flight count comes back down.
-    fn forget_operations_of(&mut self, reservation: Reservation) {
-        let mut ended: Vec<Txn> = Vec::new();
+    fn forget_operations_of(&mut self, reservation: Reservation, release_task_grant: bool) {
+        let mut ended: Vec<(Txn, Option<TaskGrantReservation>)> = Vec::new();
         self.open_operations.retain(|_, open| {
             if open.reservation == reservation {
-                ended.push(open.tree.clone());
+                ended.push((open.tree.clone(), open.task_grant.take()));
                 false
             } else {
                 true
             }
         });
-        for tree in &ended {
-            self.end_call(tree);
+        for (tree, tg) in ended {
+            if release_task_grant && let Some(res) = tg {
+                self.task_grants.release(res);
+            }
+            self.end_call(&tree);
         }
     }
 
@@ -1016,6 +1113,11 @@ impl DecisionEngine {
         if self.budgets.reserved_units(reservation).is_none()
             && let Some(closed) = self.open_operations.remove(operation)
         {
+            if matches!(outcome, Outcome::NotSent | Outcome::Rejected)
+                && let Some(tg) = closed.task_grant
+            {
+                self.task_grants.release(tg);
+            }
             self.end_call(&closed.tree);
         }
         ok

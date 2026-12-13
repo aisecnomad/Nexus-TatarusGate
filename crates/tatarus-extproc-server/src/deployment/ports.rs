@@ -211,6 +211,7 @@ impl RoutePorts {
             .and_then(|at| u64::try_from(at.0).ok());
         self.shared
             .with_replica(|replica| replica.view(&selectors, tree_started, Instant::now()))
+            .map_err(|_| PortFailure::Unavailable)?
             .map_err(|_blocked| PortFailure::Unavailable)
     }
 
@@ -438,6 +439,15 @@ impl RoutePorts {
             return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
         }
 
+        let Ok(advisor) = self.shared.advisor() else {
+            return Self::refuse_with(
+                admitted,
+                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                    .with_trace(call.trace_id.clone())
+                    .with_retry_after_secs(1),
+            );
+        };
+        let has_advisor = advisor.is_some();
         let request = EngineCallRequest {
             tenant_id: self.shared.tenant(),
             trace_id: &call.trace_id,
@@ -478,14 +488,42 @@ impl RoutePorts {
             approved_rules: VerifiedApprovals::none(),
             estimated_budget_units: config.estimated_units,
             outage_share: OutageShare::CONNECTED,
-            consult_advisor: false,
+            consult_advisor: has_advisor,
             operation_id: operation.clone(),
             target,
             hold_ticket_id: None,
         };
-        let output = self
-            .shared
-            .with_engine(|engine| engine.evaluate_call(&request, &mut NoOpAdvisor, now));
+        let eval_result = if let Some(mut opa) = advisor {
+            self.shared
+                .with_engine(|engine| engine.evaluate_call(&request, &mut opa, now))
+        } else {
+            self.shared
+                .with_engine(|engine| engine.evaluate_call(&request, &mut NoOpAdvisor, now))
+        };
+        let Ok(output) = eval_result else {
+            return Self::refuse_with(
+                admitted,
+                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                    .with_trace(call.trace_id.clone())
+                    .with_retry_after_secs(1),
+            );
+        };
+        if let Some(sink) = self.shared.span_sink()
+            && let Ok((span_ctx, origin)) = tatarus_trace::SpanContext::accept(&[], &[])
+        {
+            let span = tatarus_trace::Span::new(
+                span_ctx,
+                tatarus_trace::SpanName::GatewayRequest,
+                tatarus_trace::SpanKind::Server,
+                now,
+                self.shared.now(),
+            )
+            .with_attributes(tatarus_trace::Attributes {
+                trace_origin: Some(origin),
+                ..tatarus_trace::Attributes::default()
+            });
+            sink.record(span);
+        }
         let reply = output.into_pep_reply(EchoedTag::from_wire(admitted.tag().wire()));
         let allowed: Allowed<EngineAllowed> = match reply.answer {
             EngineAnswer::Allow(allowed) => allowed,
@@ -529,7 +567,9 @@ impl RoutePorts {
         let Some(versions) = Self::bundle_versions(permit) else {
             return rejected(self, Reason::PolicyError);
         };
-        let revocation_seq = self.shared.with_replica(|replica| replica.head().sequence);
+        let Ok(revocation_seq) = self.shared.with_replica(|replica| replica.head().sequence) else {
+            return rejected(self, Reason::DependencyUnavailable);
+        };
         let facts = IntentFacts {
             txn: verified.claims.txn.clone(),
             sub: verified.claims.sub.clone(),
@@ -672,17 +712,16 @@ impl Ports<Vec<u8>> for RoutePorts {
             .as_ref()
             .and_then(|resolved| resolved.route.rate_per_minute);
         let now = self.shared.now();
-        Ok(
-            match self
-                .shared
-                .with_limiter(|limiter| limiter.reserve(&call.route, rate, now))
-            {
-                Ok(reservation) => AdmissionAnswer::Admitted(reservation),
-                Err(limited) => AdmissionAnswer::RateLimited {
-                    retry_after_secs: Some(limited.retry_after_secs),
-                },
+        let reserved = self
+            .shared
+            .with_limiter(|limiter| limiter.reserve(&call.route, rate, now))
+            .map_err(|_| PortFailure::Unavailable)?;
+        Ok(match reserved {
+            Ok(reservation) => AdmissionAnswer::Admitted(reservation),
+            Err(limited) => AdmissionAnswer::RateLimited {
+                retry_after_secs: Some(limited.retry_after_secs),
             },
-        )
+        })
     }
 
     fn route_rules(&mut self, call: &Call<'_>) -> Port<RouteRules> {

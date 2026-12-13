@@ -232,6 +232,192 @@ impl Permit {
     pub fn team_versions(&self) -> &[(Namespace, BundleVersion)] {
         &self.trace.team_versions
     }
+
+    /// Redeems this permit **once** against the exact [`DecisionInput`] to be
+    /// forwarded and the currently loaded [`PolicyStore`](crate::PolicyStore),
+    /// closing known limit `P1`.
+    ///
+    /// Consuming `self` makes reuse impossible at compile time. Redemption
+    /// fails closed if either the policy store's floor or any evaluated team
+    /// bundle version changed since evaluation, or if `input` does not
+    /// canonicalize to the exact evaluated digest. The returned [`Authorized`]
+    /// proof owns the covered [`DecisionInput`] so downstream dispatchers draw
+    /// forwarded arguments directly from it.
+    ///
+    /// # Errors
+    /// Returns [`PermitRedemptionError::PolicyVersionMismatch`] when the store
+    /// no longer matches the permit's floor or team bundle versions, and
+    /// [`PermitRedemptionError::InputMismatch`] when `input` differs from what
+    /// was evaluated or has no canonical form.
+    pub fn redeem(
+        self,
+        input: DecisionInput,
+        store: &crate::PolicyStore,
+    ) -> Result<Authorized, PermitRedemptionError> {
+        if !store.matches_versions(self.floor_version(), self.team_versions()) {
+            return Err(PermitRedemptionError::PolicyVersionMismatch);
+        }
+        if !self.covers(&input) {
+            return Err(PermitRedemptionError::InputMismatch);
+        }
+        Ok(Authorized {
+            input,
+            principal: self.principal,
+            action: self.action,
+            backend: self.backend,
+            tool: self.tool,
+            input_digest: self.input_digest,
+            rules: self.rules,
+            trace: self.trace,
+        })
+    }
+
+    /// Redeems this permit **once** against `input` and an explicit expected
+    /// `(floor_version, team_versions)` snapshot.
+    ///
+    /// # Errors
+    /// Returns [`PermitRedemptionError::PolicyVersionMismatch`] when the
+    /// versions differ, and [`PermitRedemptionError::InputMismatch`] when
+    /// `input` does not match the permit's digest.
+    pub fn redeem_with_versions(
+        self,
+        input: DecisionInput,
+        expected_floor: BundleVersion,
+        expected_teams: &[(Namespace, BundleVersion)],
+    ) -> Result<Authorized, PermitRedemptionError> {
+        if self.floor_version() != expected_floor || self.team_versions() != expected_teams {
+            return Err(PermitRedemptionError::PolicyVersionMismatch);
+        }
+        if !self.covers(&input) {
+            return Err(PermitRedemptionError::InputMismatch);
+        }
+        Ok(Authorized {
+            input,
+            principal: self.principal,
+            action: self.action,
+            backend: self.backend,
+            tool: self.tool,
+            input_digest: self.input_digest,
+            rules: self.rules,
+            trace: self.trace,
+        })
+    }
+}
+
+/// Why [`Permit::redeem`] or [`Permit::redeem_with_versions`] refused a permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PermitRedemptionError {
+    /// The presented [`DecisionInput`] does not match the canonical digest of
+    /// the request that was evaluated, or has no canonical form.
+    #[error("permit does not cover the presented decision input")]
+    InputMismatch,
+    /// The policy store's floor or team bundle versions changed since the
+    /// permit was evaluated.
+    #[error("permit was issued under a different policy-store version")]
+    PolicyVersionMismatch,
+}
+
+/// Single-use proof that a [`Permit`] was redeemed against both its exact
+/// [`DecisionInput`] and the active policy-store versions (`P1`).
+///
+/// Only [`Permit::redeem`] and [`Permit::redeem_with_versions`] can produce an
+/// `Authorized` value. It cannot be constructed from fields, cloned, copied,
+/// defaulted, or deserialized:
+///
+/// ```compile_fail,E0308
+/// fn duplicate(auth: &tatarus_policy::Authorized) -> tatarus_policy::Authorized {
+///     auth.clone()
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// fn use_twice(
+///     permit: tatarus_policy::Permit,
+///     input: tatarus_policy::DecisionInput,
+///     store: &tatarus_policy::PolicyStore,
+/// ) {
+///     let _first = permit.redeem(input.clone(), store);
+///     let _second = permit.redeem(input, store);
+/// }
+/// ```
+#[derive(Debug, PartialEq)]
+pub struct Authorized {
+    input: DecisionInput,
+    principal: SpiffeId,
+    action: PolicyAction,
+    backend: BackendName,
+    tool: ToolName,
+    input_digest: Sha256Digest,
+    rules: Vec<RuleId>,
+    trace: Trace,
+}
+
+impl Authorized {
+    /// The exact [`DecisionInput`] proven covered by the redeemed permit.
+    #[must_use]
+    pub const fn input(&self) -> &DecisionInput {
+        &self.input
+    }
+
+    /// Consumes this proof and yields the covered [`DecisionInput`].
+    #[must_use]
+    pub fn into_input(self) -> DecisionInput {
+        self.input
+    }
+
+    /// The canonical input digest bound to this authorization.
+    #[must_use]
+    pub const fn input_digest(&self) -> Sha256Digest {
+        self.input_digest
+    }
+
+    /// The principal the call was authorized for.
+    #[must_use]
+    pub const fn principal(&self) -> &SpiffeId {
+        &self.principal
+    }
+
+    /// The action that was authorized.
+    #[must_use]
+    pub const fn action(&self) -> PolicyAction {
+        self.action
+    }
+
+    /// The backend the call was authorized for.
+    #[must_use]
+    pub const fn backend(&self) -> &BackendName {
+        &self.backend
+    }
+
+    /// The tool the call was authorized for.
+    #[must_use]
+    pub const fn tool(&self) -> &ToolName {
+        &self.tool
+    }
+
+    /// The matching permit rule identifiers, sorted.
+    #[must_use]
+    pub fn rules(&self) -> &[RuleId] {
+        &self.rules
+    }
+
+    /// The platform floor version verified at redemption.
+    #[must_use]
+    pub const fn floor_version(&self) -> BundleVersion {
+        self.trace.floor_version
+    }
+
+    /// The team bundle versions verified at redemption.
+    #[must_use]
+    pub fn team_versions(&self) -> &[(Namespace, BundleVersion)] {
+        &self.trace.team_versions
+    }
+
+    /// The evaluation trace carried by the redeemed permit.
+    #[must_use]
+    pub const fn trace(&self) -> &Trace {
+        &self.trace
+    }
 }
 
 /// A refusal, with what an operator needs to find its cause.

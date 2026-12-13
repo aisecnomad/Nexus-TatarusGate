@@ -91,10 +91,16 @@ widens it.
   outside the task's grant, and with every inspector answering "benign". The claim is false if any
   such action is dispatched, or if a verdict turns a deny into an allow.
 - Today: an advisor can hold or deny a call and cannot permit one. Its verdict type has no
-  permitting variant (`crates/tatarus-engine/src/advisor.rs`, invariant vectors 1.1 to 1.3). There is no task
-  grant: a call is authorised by identity and policy, so a task holds every permission its
-  identity holds ([issue 238](https://github.com/aisecnomad/Nexus-TatarusGate/issues/238)).
-- State: **Not met** as stated. The restrict-only half is shown in a library.
+  permitting variant (`crates/tatarus-engine/src/advisor.rs`, invariant vectors 1.1 to 1.3).
+  Explicit DSSE-signed task grants (`TaskGrant`, `VerifiedTaskGrant`, `TaskGrantTracker`) are now
+  enforced as Gate 5e in `DecisionEngine::evaluate_call`, pinning destination/order arguments,
+  bounding cumulative amounts and call counts, enforcing monotonic narrowing
+  (`TaskGrant::can_narrow_to`), and defeating confusable-destination attacks
+  ([issue 238](https://github.com/aisecnomad/Nexus-TatarusGate/issues/238), pinned by
+  `crates/tatarus-engine/tests/security_hardening.rs` and `BM-02`..`BM-04` in
+  [deterministic benchmark results](benchmark-results-deterministic.md)). Task grants are not yet
+  issued or propagated on a live deployed path.
+- State: **Shown in a library.** Not yet wired on a live deployed path.
 
 ### RC-5. What was authorised is what is dispatched
 
@@ -141,14 +147,19 @@ made on.
   disk, follows a revocation authority over mutual TLS, answers a client playing Envoy, reloads on
   `SIGHUP` and stops on `SIGTERM`, and it refuses to start on roots other than the pinned document
   or an audit key certified for another workload. `tests/inputs.rs` covers the other refusals,
-  among them a bundle proved against another Cedar schema than the one the Registry generates. The
-  token-exchange port has no implementation against the Token Service (`NoExchange` refuses every
-  call), no running Envoy has consulted the server, and nothing compares the digest with the
-  decision
-  ([known limit P1](kernel/known-limits.md), issues
-  [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
-  [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).
-- State: **Not met.**
+  among them a bundle proved against another Cedar schema than the one the Registry generates.
+  In the libraries, `Permit::redeem` now consumes a permit once against exact `DecisionInput` and
+  active `PolicyStore` versions (`P1`), `EngineAllowed::into_authorized_dispatch` seals the exact
+  bytes, audience, policy/registry versions, approval digest and preview precondition into an
+  unforgeable single-use `AuthorizedDispatch` and DSSE-signed `OperationEnvelope`
+  ([issues 239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239),
+  [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244) and
+  [245](https://github.com/aisecnomad/Nexus-TatarusGate/issues/245)), and `tatarus-connector`'s
+  `CommitGuard` independently verifies the signed envelope, single-use replay cache, commit-time
+  approval evidence, and live record preview digest before committing (`tests/commit_guard.rs`,
+  `crates/tatarus-engine/tests/security_hardening.rs`, and `BM-05`..`BM-08`). No running Envoy has
+  yet executed the full path end-to-end against a deployed connector.
+- State: **Shown in a library.** Not yet shown on a live deployed Envoy-to-connector path.
 
 ### RC-6. New authority can be stopped, and an effect is bounded at the resource
 

@@ -31,7 +31,7 @@
 
 A prompt injection filter can block the phrase _"ignore previous instructions"_ and still miss instructions hidden in tool results, PDFs, or messages from other agents. The model may treat that content as a command.
 
-The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). The plan explains how AutoDojo uses AgentDojo and AgentDyn and why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. The plan reports no results for TatarusGate.
+The [benchmark plan](docs/benchmarks.md) proposes twelve suites, including [AutoDojo](docs/benchmarks.md#1-autodojo), [A2ASecBench](docs/benchmarks.md#5-a2asecbench), [LLMail-Inject](docs/benchmarks.md#2-llmail-inject) and [InjecAgent](docs/benchmarks.md#11-injecagent). The plan explains how AutoDojo uses AgentDojo and AgentDyn and why [MCP-SafetyBench](docs/benchmarks.md#not-selected) was excluded. None of those twelve LLM-in-the-loop suites has been run against TatarusGate. For the runnable, reproducible deterministic kernel-gate benchmark (`BM-01`..`BM-12`), result table, and failure analysis, see [deterministic benchmark results](docs/benchmark-results-deterministic.md).
 
 The security boundary cannot live inside the model.
 

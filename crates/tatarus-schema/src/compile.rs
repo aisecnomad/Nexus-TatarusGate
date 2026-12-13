@@ -707,17 +707,38 @@ fn parse_types(value: &Value) -> Option<TypeSet> {
 /// A reader that ignores case binds `Path` and `path` to one field, and policy
 /// reads them as two arguments. A schema that declares both has no one
 /// meaning, so it is refused here, when the tool is registered, and not when a
-/// call arrives. A name that `properties` and `required` both give is one
-/// name.
+/// call arrives. A name that `properties`, `required`, `const` or `enum` all
+/// give is one name; including top-level object keys from `const` and `enum`
+/// prevents a case-folded member name such as `{"Force": true}` from slipping
+/// past a guard such as `{"not": {"const": {"force": true}}}` (`S7`).
 fn declared_by_fold(
     rules: &Rules,
     path: &[Seg<'_>],
 ) -> Result<BTreeMap<String, String>, SchemaError> {
-    let mut declared = BTreeMap::new();
-    for name in rules.properties.keys().chain(&rules.required) {
+    let mut declared: BTreeMap<String, String> = BTreeMap::new();
+    let const_keys = rules
+        .constant
+        .as_ref()
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|obj| obj.iter().map(|(k, _)| k));
+    let enum_keys = rules
+        .enumeration
+        .iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|obj| obj.iter().map(|(k, _)| k));
+    for name in rules
+        .properties
+        .keys()
+        .map(String::as_str)
+        .chain(rules.required.iter().map(String::as_str))
+        .chain(const_keys)
+        .chain(enum_keys)
+    {
         match declared.entry(fold_key(name)) {
             Entry::Vacant(slot) => {
-                slot.insert(name.clone());
+                slot.insert(name.to_owned());
             }
             Entry::Occupied(slot) if slot.get() == name => {}
             Entry::Occupied(slot) => {

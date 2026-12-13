@@ -149,7 +149,8 @@ impl ResponseHooks for RouteResponse {
         let outcome: Outcome = Self::outcome(&read, response.status).into();
         let _closed = self
             .shared
-            .with_engine(|engine| engine.close_operation(operation, outcome, None));
+            .with_engine(|engine| engine.close_operation(operation, outcome, None))
+            .map_err(|_| PortFailure::Unavailable)?;
         // Only a response that read as one well-formed result is released,
         // re-encoded from the parsed value so that nothing the parser dropped
         // or skipped reaches the caller.

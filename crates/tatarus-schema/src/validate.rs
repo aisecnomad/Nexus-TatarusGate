@@ -648,32 +648,164 @@ impl<'s, 'i> Run<'s, 'i> {
     /// that declares the name is not taken, and once for each subschema that
     /// declares it, up to the error limit.
     fn refuse_aliases(&mut self, rules: &Rules, object: &'i Object) -> bool {
-        if rules.declared_by_fold.is_empty() {
-            return false;
-        }
         let mut found = false;
-        for (name, _) in object {
-            let is_alias = self.aliases_a_declared_name(rules, name);
+        if !rules.declared_by_fold.is_empty() {
+            for (name, _) in object {
+                let is_alias = self.aliases_a_declared_name(rules, name);
+                if self.stopped {
+                    // The work bound was reached while folding: `give_up` recorded it.
+                    return found;
+                }
+                if !is_alias {
+                    continue;
+                }
+                found = true;
+                self.path.push(Seg::Key(name));
+                self.violations.push(Violation {
+                    pointer: pointer(&self.path, MAX_POINTER_BYTES),
+                    keyword: Keyword::AliasedName,
+                });
+                self.path.pop();
+                if self.violations.len() >= self.schema.max_errors {
+                    self.stopped = true;
+                    return found;
+                }
+            }
+        }
+        // Check nested object keys inside `const` and `enum` patterns (`S7`)
+        // so `{"nested": {"Force": true}}` cannot slip past
+        // `{"not": {"const": {"nested": {"force": true}}}}`.
+        if let Some(Value::Object(pattern)) = &rules.constant {
+            found |= self.refuse_nested_pattern_object_aliases(pattern, object, 0);
             if self.stopped {
-                // The work bound was reached while folding: `give_up` recorded it.
-                break;
+                return found;
             }
-            if !is_alias {
-                continue;
-            }
-            found = true;
-            self.path.push(Seg::Key(name));
-            self.violations.push(Violation {
-                pointer: pointer(&self.path, MAX_POINTER_BYTES),
-                keyword: Keyword::AliasedName,
-            });
-            self.path.pop();
-            if self.violations.len() >= self.schema.max_errors {
-                self.stopped = true;
-                break;
+        }
+        if let Some(members) = &rules.enumeration {
+            for member in members {
+                if let Value::Object(pattern) = member {
+                    found |= self.refuse_nested_pattern_object_aliases(pattern, object, 0);
+                    if self.stopped {
+                        return found;
+                    }
+                }
             }
         }
         found
+    }
+
+    /// Recursively checks nested members of `object` against `pattern` (from a
+    /// `const` or `enum` value) for case-folded key aliases (`S7`). Top-level
+    /// keys are already covered by `declared_by_fold`; this walks into nested
+    /// objects and arrays along matching keys/indices under the work budget.
+    fn refuse_nested_pattern_object_aliases(
+        &mut self,
+        pattern: &Object,
+        object: &'i Object,
+        depth: usize,
+    ) -> bool {
+        if depth > CanonLimits::MAX_DEPTH {
+            self.give_up();
+            return false;
+        }
+        let mut found = false;
+        for (name, member) in object {
+            if let Some(pattern_member) = pattern.get(name) {
+                self.path.push(Seg::Key(name));
+                found |= self.refuse_nested_pattern_value_aliases(
+                    pattern_member,
+                    member,
+                    depth.saturating_add(1),
+                );
+                self.path.pop();
+                if self.stopped {
+                    return found;
+                }
+            }
+        }
+        found
+    }
+
+    fn refuse_nested_pattern_value_aliases(
+        &mut self,
+        pattern: &Value,
+        value: &'i Value,
+        depth: usize,
+    ) -> bool {
+        if depth > CanonLimits::MAX_DEPTH {
+            self.give_up();
+            return false;
+        }
+        match (pattern, value) {
+            (Value::Object(pobj), Value::Object(iobj)) => {
+                if !self.charge_value_work(1_usize.saturating_add(pobj.len())) {
+                    return false;
+                }
+                let mut found = false;
+                for (iname, ival) in iobj {
+                    if let Some(pval) = pobj.get(iname) {
+                        self.path.push(Seg::Key(iname));
+                        found |= self.refuse_nested_pattern_value_aliases(
+                            pval,
+                            ival,
+                            depth.saturating_add(1),
+                        );
+                        self.path.pop();
+                        if self.stopped {
+                            return found;
+                        }
+                        continue;
+                    }
+                    let fold_cost = 1_usize.saturating_add(iname.len() / 16);
+                    if !self.charge_value_work(fold_cost) {
+                        return found;
+                    }
+                    let folded_instance = fold_key(iname);
+                    let mut is_alias = false;
+                    for (pname, _) in pobj {
+                        let pcost = 1_usize.saturating_add(pname.len() / 16);
+                        if !self.charge_value_work(pcost) {
+                            return found;
+                        }
+                        if fold_key(pname) == folded_instance {
+                            is_alias = true;
+                            break;
+                        }
+                    }
+                    if is_alias {
+                        found = true;
+                        self.path.push(Seg::Key(iname));
+                        self.violations.push(Violation {
+                            pointer: pointer(&self.path, MAX_POINTER_BYTES),
+                            keyword: Keyword::AliasedName,
+                        });
+                        self.path.pop();
+                        if self.violations.len() >= self.schema.max_errors {
+                            self.stopped = true;
+                            return found;
+                        }
+                    }
+                }
+                found
+            }
+            (Value::Array(parr), Value::Array(iarr)) => {
+                let mut found = false;
+                for (index, (pitem, iitem)) in parr.iter().zip(iarr.iter()).enumerate() {
+                    self.path.push(Seg::Index(index));
+                    found |= self.refuse_nested_pattern_value_aliases(
+                        pitem,
+                        iitem,
+                        depth.saturating_add(1),
+                    );
+                    self.path.pop();
+                    if self.stopped {
+                        return found;
+                    }
+                }
+                found
+            }
+            _ => false,
+        }
     }
 
     /// A member that no `properties` entry names. Where the subschema is
