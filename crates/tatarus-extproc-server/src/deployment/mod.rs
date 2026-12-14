@@ -537,6 +537,9 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
                     "decision engine lock poisoned while closing orphaned operation"
                 );
             }
+            if let Ok(Some(spool)) = self.shared.receipt_spool() {
+                spool.record_settled(operation, outcome, self.shared.now());
+            }
         }
     }
 

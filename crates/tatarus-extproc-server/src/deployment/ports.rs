@@ -38,8 +38,8 @@ use tatarus_token::{Confirmation, DelegationClaims};
 use tatarus_token_service::{OAuthResourceServer, PeerBinding};
 use tatarus_wal::statement::BundleVersions;
 
-use super::response::{ContextCell, ResponseContext, RouteResponse, SpoolReceiptContext};
-use super::spool::SpoolRecordInput;
+use super::response::{ContextCell, ResponseContext, RouteResponse};
+use super::spool::{SpoolReceiptContext, SpoolRecordInput};
 use super::{Shared, TrustState};
 use crate::gateway::RequestSink;
 use crate::peer::PresentedPeer;
@@ -731,23 +731,27 @@ impl RoutePorts {
         if deposit.is_err() {
             return rejected(self, Reason::PolicyError);
         }
-        let receipt = receipt_spool.as_ref().map(|_| SpoolReceiptContext {
-            trace_id: call.trace_id.clone(),
-            txn: verified.claims.txn.clone(),
-            sub: verified.claims.sub.clone(),
-            actor: verified.agent.spiffe_id.clone(),
-            backend: resolved.backend.name.clone(),
-            tool: tool.name.clone(),
-            tool_pin: tool.pin.digest,
-            raw_arguments,
-            policy_bundle_version,
-        });
+        if let Some(spool) = &receipt_spool {
+            spool.track_pending(
+                operation.clone(),
+                SpoolReceiptContext {
+                    trace_id: call.trace_id.clone(),
+                    txn: verified.claims.txn.clone(),
+                    sub: verified.claims.sub.clone(),
+                    actor: verified.agent.spiffe_id.clone(),
+                    backend: resolved.backend.name.clone(),
+                    tool: tool.name.clone(),
+                    tool_pin: tool.pin.digest,
+                    raw_arguments,
+                    policy_bundle_version,
+                },
+            );
+        }
         let context = ResponseContext {
             write: tool.effect().is_write(),
             request_id: verified_call.call().id().clone(),
             era,
             operation: operation.clone(),
-            receipt,
         };
         match self.context.lock() {
             Ok(mut guard) => *guard = Some(context),

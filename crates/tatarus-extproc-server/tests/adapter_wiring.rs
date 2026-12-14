@@ -447,10 +447,27 @@ async fn receipt_spool_records_chained_allow_and_deny_receipts() {
     let (status, _) = immediate_status(&stream.next().await.unwrap());
     assert_eq!(status, 403);
 
+    // 3. Forwarded call with unreadable backend response settles via `Deployment::settle`
+    //    and still emits seq=3 Allow + Outcome::Unknown receipt (never dropped).
+    *mode.lock().unwrap() = Ok((true, true));
+    let tag = admit(&mut envoy, &world, &token).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-003", 3)))
+        .await;
+    let _ = replaced(stream.next().await.unwrap());
+    stream.send(&response_headers("502")).await;
+    continued_response_headers(stream.next().await.unwrap());
+    stream.send(&response_body(b"not-valid-json")).await;
+    let (status, _) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 503);
+
     // Flush the spool cleanly and inspect the shipped signed receipts.
     let report = spool.shutdown(Duration::from_secs(5));
     assert!(report.flushed, "spool must flush cleanly: {report:?}");
-    assert_eq!(report.receipts, 2);
+    assert_eq!(report.receipts, 3);
     assert_eq!(report.lost, 0);
 
     let shipped = delivered.lock().unwrap();
@@ -463,7 +480,7 @@ async fn receipt_spool_records_chained_allow_and_deny_receipts() {
             Spooled::Checkpoint(_) => None,
         })
         .collect();
-    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts.len(), 3);
     assert_eq!(receipts[0].body.seq, 1);
     assert_eq!(receipts[0].body.decision, ReceiptDecision::Allow);
     assert_eq!(receipts[0].body.policy_bundle_version, 1);
@@ -474,6 +491,11 @@ async fn receipt_spool_records_chained_allow_and_deny_receipts() {
     assert_eq!(receipts[1].body.policy_bundle_version, 1);
     assert!(receipts[1].body.operation_id.is_none());
     assert_eq!(receipts[1].body.refusal_reason, Some(Reason::PolicyDenied));
+    assert_eq!(receipts[2].body.seq, 3);
+    assert_eq!(receipts[2].body.decision, ReceiptDecision::Allow);
+    assert_eq!(receipts[2].body.policy_bundle_version, 1);
+    assert!(receipts[2].body.operation_id.is_some());
+    assert_eq!(receipts[2].body.dispatch_outcome, Some(Outcome::Unknown));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -681,4 +703,130 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
         !String::from_utf8_lossy(&body).contains("static-master-key-never-release"),
         "rejected static secret must never leak into refusal body"
     );
+}
+
+#[tokio::test]
+async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
+    use tatarus_core::{
+        ActionClasses, Effect, OperationId, ResourceUri, Sha256Digest, TraceId, Txn,
+    };
+    use tatarus_envoy::{TokenExchangePort, TokenExchangeRequest};
+    use tatarus_extproc::FactsSlot;
+    use tatarus_extproc_server::deployment::{CallExchange, ExchangeSource};
+    use tatarus_pep::{PortFailure, Target, TargetKind, TokenFacts};
+
+    let world = World::new();
+    let deployment = world.build_deployment_with(
+        Some(600),
+        world.exchange.clone(),
+        world
+            .token_service
+            .published_working_certificates()
+            .to_vec(),
+    );
+    let trust = deployment.trust();
+
+    let vault_calls = Arc::new(AtomicUsize::new(0));
+    let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let secret_ref = VaultSecretRef::new(
+        ExternalVaultKind::HashiCorpVault,
+        "acme.internal",
+        "tools/billing/token",
+    )
+    .unwrap();
+    let mut vault_routes = BTreeMap::new();
+    vault_routes.insert(
+        backend_name.clone(),
+        VaultRouteBinding::new(&backend_name, RouteKind::ToolBackend, secret_ref),
+    );
+    let exchange = VaultBrokerExchange::new(
+        world.exchange.clone(),
+        VaultBroker::new(Duration::from_secs(300)),
+        Box::new(ScriptedVault {
+            mode: Arc::new(Mutex::new(Ok((
+                "vault-secret-read-only".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+            )))),
+            calls: vault_calls.clone(),
+            clock: world.clock.clone(),
+        }),
+        vault_routes,
+        "acme.internal",
+        world.clock.clone(),
+    );
+    let slot = FactsSlot::new();
+    let mut port = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &slot,
+        peer: None,
+    });
+
+    let audience = ResourceUri::parse(common::deployment::CONNECTOR_RESOURCE).unwrap();
+    let op = OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap();
+    let digest = Sha256Digest::from_bytes([7; 32]);
+    let cnf = common::deployment::egress_thumbprint();
+    let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let token_facts = TokenFacts::new(
+        Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap(),
+        Subject::parse("usr_0123456789abcdef").unwrap(),
+    );
+
+    for effect in [Effect::Additive, Effect::Destructive] {
+        let target = Target {
+            audience: Some(audience.clone()),
+            kind: TargetKind::Tool,
+            classes: ActionClasses::from_recorded(Some(&[])),
+            effect,
+        };
+        let req = TokenExchangeRequest {
+            operation: &op,
+            request_digest: &digest,
+            policy_version: digest,
+            registry_version: 1,
+            target: &target,
+            audience: &audience,
+            caller: None,
+            subject_token: None,
+            token: Some(&token_facts),
+            sender_cnf_thumbprint: &cnf,
+            hops_left: 1,
+            trace_id: &trace_id,
+        };
+        assert!(
+            matches!(port.exchange(&req), Err(PortFailure::Malformed)),
+            "write effect {effect:?} must fail closed without releasing a vault credential"
+        );
+    }
+    assert_eq!(
+        vault_calls.load(Ordering::SeqCst),
+        0,
+        "external vault port must never be called for write effects"
+    );
+
+    // Control check: the identical request with ReadOnly succeeds through VaultBroker.
+    let read_target = Target {
+        audience: Some(audience.clone()),
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[])),
+        effect: Effect::ReadOnly,
+    };
+    let read_req = TokenExchangeRequest {
+        operation: &op,
+        request_digest: &digest,
+        policy_version: digest,
+        registry_version: 1,
+        target: &read_target,
+        audience: &audience,
+        caller: None,
+        subject_token: None,
+        token: Some(&token_facts),
+        sender_cnf_thumbprint: &cnf,
+        hops_left: 1,
+        trace_id: &trace_id,
+    };
+    assert!(
+        port.exchange(&read_req).is_ok(),
+        "read-only request with the same binding should succeed"
+    );
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
 }

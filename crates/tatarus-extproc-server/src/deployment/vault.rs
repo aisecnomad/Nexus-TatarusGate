@@ -181,6 +181,13 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         let Some(binding) = self.routes.get(&backend.name) else {
             return self.fallback.exchange(request);
         };
+        // Vault-brokered egress does not yet forward staged approval proofs to
+        // the Token Service for atomic redemption. Fail closed on write calls
+        // so approved writes can never bypass live approval verification or
+        // leave a single-use approval ticket unredeemed.
+        if request.target.effect.is_write() {
+            return Err(PortFailure::Malformed);
+        }
 
         let token = request.token.ok_or(PortFailure::Malformed)?;
         let now = self.clock.now();

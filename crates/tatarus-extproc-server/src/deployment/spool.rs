@@ -8,19 +8,39 @@
 //!   with keyed HMAC-SHA256 argument digests so raw arguments never enter the
 //!   receipt body.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Mutex;
 
 use tatarus_audit_ledger::chain::RUNTIME_RECEIPT_SCHEMA;
 use tatarus_audit_ledger::{NodeInstanceId, ReceiptBody, ReceiptDecision};
 use tatarus_core::{
-    BackendName, EnforcementMode, OperationId, Outcome, Reason, Sha256Digest, Subject, ToolName,
-    TraceId, Txn, UnixMillis,
+    BackendName, EnforcementMode, OperationId, Outcome, Reason, Sha256Digest, SpiffeId, Subject,
+    ToolName, TraceId, Txn, UnixMillis,
 };
 use tatarus_crypto::{HmacKey, Secret, hmac_sha256};
 use tatarus_receipt_spool::{Admission, Recorder};
 
 use super::DeploymentError;
+
+/// Upper bound on concurrent unsettled operations tracked for Gate 8 / orphan
+/// receipt settlement so malformed or abandoned streams cannot exhaust memory.
+const MAX_PENDING_RECEIPTS: usize = 16_384;
+
+/// Decision metadata retained from Gate 5 Allow until Gate 8 settlement or
+/// orphan cleanup (`Deployment::settle`).
+#[derive(Debug, Clone)]
+pub(crate) struct SpoolReceiptContext {
+    pub(crate) trace_id: TraceId,
+    pub(crate) txn: Txn,
+    pub(crate) sub: Subject,
+    pub(crate) actor: SpiffeId,
+    pub(crate) backend: BackendName,
+    pub(crate) tool: ToolName,
+    pub(crate) tool_pin: Sha256Digest,
+    pub(crate) raw_arguments: Vec<u8>,
+    pub(crate) policy_bundle_version: u64,
+}
 
 /// Facts recorded for one gateway decision or settled outcome.
 pub(crate) struct SpoolRecordInput<'a> {
@@ -28,7 +48,7 @@ pub(crate) struct SpoolRecordInput<'a> {
     pub(crate) trace_id: &'a TraceId,
     pub(crate) txn: &'a Txn,
     pub(crate) sub: &'a Subject,
-    pub(crate) actor: &'a tatarus_core::SpiffeId,
+    pub(crate) actor: &'a SpiffeId,
     pub(crate) backend: Option<&'a BackendName>,
     pub(crate) tool: Option<&'a ToolName>,
     pub(crate) tool_pin: Option<Sha256Digest>,
@@ -44,6 +64,7 @@ pub(crate) struct SpoolRecordInput<'a> {
 pub(crate) struct ReceiptSpoolGate {
     admission: Recorder,
     writer: Mutex<(u64, Recorder)>,
+    pending: Mutex<BTreeMap<OperationId, SpoolReceiptContext>>,
     stream: NodeInstanceId,
     arg_hash_key: HmacKey,
 }
@@ -68,6 +89,7 @@ impl ReceiptSpoolGate {
         Ok(Self {
             admission,
             writer: Mutex::new((start_seq.max(1), recorder)),
+            pending: Mutex::new(BTreeMap::new()),
             stream,
             arg_hash_key,
         })
@@ -77,6 +99,62 @@ impl ReceiptSpoolGate {
     #[must_use]
     pub(crate) fn admit_high_impact(&self) -> Admission {
         self.admission.admit_high_impact()
+    }
+
+    /// Retains receipt metadata for an allowed operation until either Gate 8
+    /// (`RouteResponse::response_reply`) or orphan cleanup (`Deployment::settle`)
+    /// records its final outcome.
+    pub(crate) fn track_pending(&self, operation: OperationId, context: SpoolReceiptContext) {
+        let Ok(mut pending) = self.pending.lock() else {
+            tracing::error!(%operation, "receipt spool pending-operation lock poisoned");
+            return;
+        };
+        if pending.len() >= MAX_PENDING_RECEIPTS {
+            tracing::warn!(
+                %operation,
+                capacity = MAX_PENDING_RECEIPTS,
+                "pending receipt table full; dropping oldest unsettled receipt metadata"
+            );
+            let _ = pending.pop_first();
+        }
+        pending.insert(operation, context);
+    }
+
+    /// Records the settled `ReceiptDecision::Allow` receipt for `operation` at
+    /// most once across normal responses, timeouts, disconnects, unreadable
+    /// write replies, and unsent Gate 7 failures.
+    pub(crate) fn record_settled(
+        &self,
+        operation: &OperationId,
+        outcome: Outcome,
+        timestamp: UnixMillis,
+    ) {
+        let context = {
+            let Ok(mut pending) = self.pending.lock() else {
+                tracing::error!(%operation, "receipt spool pending-operation lock poisoned");
+                return;
+            };
+            pending.remove(operation)
+        };
+        let Some(receipt) = context else {
+            return;
+        };
+        self.record(&SpoolRecordInput {
+            timestamp,
+            trace_id: &receipt.trace_id,
+            txn: &receipt.txn,
+            sub: &receipt.sub,
+            actor: &receipt.actor,
+            backend: Some(&receipt.backend),
+            tool: Some(&receipt.tool),
+            tool_pin: Some(receipt.tool_pin),
+            raw_arguments: &receipt.raw_arguments,
+            policy_bundle_version: receipt.policy_bundle_version,
+            decision: ReceiptDecision::Allow,
+            refusal_reason: None,
+            operation_id: Some(operation.clone()),
+            dispatch_outcome: Some(outcome),
+        });
     }
 
     /// Enqueues a chained [`ReceiptBody`] with strictly increasing `seq`.
