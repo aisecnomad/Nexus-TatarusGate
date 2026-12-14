@@ -2,7 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use tatarus_core::{OperationId, Outcome};
+use tatarus_audit_ledger::ReceiptDecision;
+use tatarus_core::{
+    BackendName, OperationId, Outcome, Sha256Digest, SpiffeId, Subject, ToolName, TraceId, Txn,
+};
 use tatarus_dispatch_record::{BackendOutcome, BackendResult};
 use tatarus_mcp::{
     Era, JsonRpcResponse, RequestId, ResponseLimits, ToolCallOutcome, classify_tool_call_result,
@@ -11,7 +14,22 @@ use tatarus_mcp::{
 use tatarus_pep::{CallTag, EchoedTag, Port, PortFailure, ResponseAnswer, ResponseReply};
 
 use super::Shared;
+use super::spool::SpoolRecordInput;
 use crate::gateway::{BackendResponse, ResponseHooks};
+
+/// Decision metadata retained for Gate 8 receipt-spool recording when a spool is attached.
+#[derive(Debug, Clone)]
+pub(crate) struct SpoolReceiptContext {
+    pub(crate) trace_id: TraceId,
+    pub(crate) txn: Txn,
+    pub(crate) sub: Subject,
+    pub(crate) actor: SpiffeId,
+    pub(crate) backend: BackendName,
+    pub(crate) tool: ToolName,
+    pub(crate) tool_pin: Sha256Digest,
+    pub(crate) raw_arguments: Vec<u8>,
+    pub(crate) policy_bundle_version: u64,
+}
 
 /// What the request half tells the response half about the call it
 /// forwarded.
@@ -21,6 +39,7 @@ pub(crate) struct ResponseContext {
     pub(crate) era: Era,
     pub(crate) operation: OperationId,
     pub(crate) write: bool,
+    pub(crate) receipt: Option<SpoolReceiptContext>,
 }
 
 /// The shared cell the request half fills when the Engine allows the call.
@@ -151,6 +170,24 @@ impl ResponseHooks for RouteResponse {
             .shared
             .with_engine(|engine| engine.close_operation(operation, outcome, None))
             .map_err(|_| PortFailure::Unavailable)?;
+        if let (Ok(Some(spool)), Some(receipt)) = (self.shared.receipt_spool(), &context.receipt) {
+            spool.record(&SpoolRecordInput {
+                timestamp: self.shared.now(),
+                trace_id: &receipt.trace_id,
+                txn: &receipt.txn,
+                sub: &receipt.sub,
+                actor: &receipt.actor,
+                backend: Some(&receipt.backend),
+                tool: Some(&receipt.tool),
+                tool_pin: Some(receipt.tool_pin),
+                raw_arguments: &receipt.raw_arguments,
+                policy_bundle_version: receipt.policy_bundle_version,
+                decision: ReceiptDecision::Allow,
+                refusal_reason: None,
+                operation_id: Some(operation.clone()),
+                dispatch_outcome: Some(outcome),
+            });
+        }
         // Only a response that read as one well-formed result is released,
         // re-encoded from the parsed value so that nothing the parser dropped
         // or skipped reaches the caller.

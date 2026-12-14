@@ -891,14 +891,14 @@ impl World {
         )
     }
 
-    /// Builds the gateway over `exchange`. Credentials are verified against
-    /// `working_certificates`: those of the Token Service that minted them.
-    pub fn deployment_with<X: ExchangeSource>(
+    /// Builds an unwrapped gateway over `exchange` so tests can attach optional
+    /// gates (`with_relationship_gate`, `with_receipt_spool`, etc.).
+    pub fn build_deployment_with<X: ExchangeSource>(
         &self,
         rate: Option<u32>,
         exchange: X,
         working_certificates: Vec<Envelope>,
-    ) -> Arc<Deployment<X>> {
+    ) -> Deployment<X> {
         let registry = self.registry(rate);
         let engine_state = Self::engine(&registry);
         let node = self.pki.node(&engine());
@@ -908,24 +908,33 @@ impl World {
             self.clock.clone(),
             RecorderConfig::default(),
         );
-        Arc::new(
-            Deployment::new(
-                Self::config(),
-                TrustState {
-                    registry: Arc::new(registry),
-                    roots: self.roots.clone(),
-                    working_certificates,
-                },
-                engine_state,
-                self.replica.clone(),
-                recorder,
-                exchange,
-                self.inventory.clone(),
-                self.clock.clone(),
-                tokio::runtime::Handle::current(),
-            )
-            .unwrap(),
+        Deployment::new(
+            Self::config(),
+            TrustState {
+                registry: Arc::new(registry),
+                roots: self.roots.clone(),
+                working_certificates,
+            },
+            engine_state,
+            self.replica.clone(),
+            recorder,
+            exchange,
+            self.inventory.clone(),
+            self.clock.clone(),
+            tokio::runtime::Handle::current(),
         )
+        .unwrap()
+    }
+
+    /// Builds the gateway over `exchange`. Credentials are verified against
+    /// `working_certificates`: those of the Token Service that minted them.
+    pub fn deployment_with<X: ExchangeSource>(
+        &self,
+        rate: Option<u32>,
+        exchange: X,
+        working_certificates: Vec<Envelope>,
+    ) -> Arc<Deployment<X>> {
+        Arc::new(self.build_deployment_with(rate, exchange, working_certificates))
     }
 
     /// Takes the development CA for the harness; call once.
