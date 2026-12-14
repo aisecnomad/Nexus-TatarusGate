@@ -40,9 +40,13 @@ tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
 tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
 tatarus-token-api = { path = "../tatarus-token-api", version = "0.1.0" }
 tatarus-advisor-opa = { path = "../tatarus-advisor-opa", version = "0.1.0" }
+tatarus-audit-ledger = { path = "../tatarus-audit-ledger", version = "0.1.0" }
 tatarus-node-state = { path = "../tatarus-node-state", version = "0.1.0" }
+tatarus-receipt-spool = { path = "../tatarus-receipt-spool", version = "0.1.0" }
+tatarus-relationship = { path = "../tatarus-relationship", version = "0.1.0" }
 tatarus-trace = { path = "../tatarus-trace", version = "0.1.0" }
 tatarus-trust.workspace = true
+tatarus-vault = { path = "../tatarus-vault", version = "0.1.0" }
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 bytes.workspace = true
 http.workspace = true

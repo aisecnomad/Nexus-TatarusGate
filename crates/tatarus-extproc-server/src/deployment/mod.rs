@@ -36,13 +36,17 @@ mod exchange;
 mod inventory;
 mod limiter;
 mod ports;
+mod relationship;
 mod response;
+mod spool;
+mod vault;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tatarus_advisor_opa::OpaAdvisor;
+use tatarus_audit_ledger::NodeInstanceId;
 use tatarus_core::{
     Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TrustDomain, UnixMillis,
 };
@@ -56,6 +60,7 @@ use tatarus_inspection::{ArgZoneIndex, WorkloadIsolation};
 use tatarus_mcp::Implementation;
 use tatarus_node_state::NodeStateVerifier;
 use tatarus_pep::{Budget, Orphan, Reservation, Target, TargetKind};
+use tatarus_receipt_spool::Recorder as SpoolRecorder;
 use tatarus_registry::Registry;
 use tatarus_revocation_state::revocation::Replica;
 use tatarus_trace::SpanSink;
@@ -68,7 +73,10 @@ pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchan
 pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
+pub use relationship::{RelationshipGate, RelationshipRouteRule};
 pub use response::RouteResponse;
+use spool::ReceiptSpoolGate;
+pub use vault::{VaultBrokerExchange, VaultExchangePort, VaultRouteBinding};
 
 /// Error returned when an internal security-state mutex was poisoned by a
 /// prior panic. Callers must fail closed rather than acting on potentially
@@ -139,6 +147,8 @@ pub(crate) struct Shared {
     advisor: RwLock<Option<OpaAdvisor>>,
     node_state: RwLock<Option<Arc<Mutex<NodeStateVerifier>>>>,
     span_sink: RwLock<Option<SpanSink>>,
+    relationship: RwLock<Option<Arc<RelationshipGate>>>,
+    receipt_spool: RwLock<Option<Arc<ReceiptSpoolGate>>>,
 }
 
 impl Shared {
@@ -182,6 +192,16 @@ impl Shared {
 
     pub(crate) fn advisor(&self) -> Result<Option<OpaAdvisor>, LockPoisoned> {
         let guard = self.advisor.read().map_err(|_| LockPoisoned)?;
+        Ok(guard.clone())
+    }
+
+    pub(crate) fn relationship(&self) -> Result<Option<Arc<RelationshipGate>>, LockPoisoned> {
+        let guard = self.relationship.read().map_err(|_| LockPoisoned)?;
+        Ok(guard.clone())
+    }
+
+    pub(crate) fn receipt_spool(&self) -> Result<Option<Arc<ReceiptSpoolGate>>, LockPoisoned> {
+        let guard = self.receipt_spool.read().map_err(|_| LockPoisoned)?;
         Ok(guard.clone())
     }
 
@@ -255,6 +275,8 @@ impl<X: ExchangeSource> Deployment<X> {
                 advisor: RwLock::new(None),
                 node_state: RwLock::new(None),
                 span_sink: RwLock::new(None),
+                relationship: RwLock::new(None),
+                receipt_spool: RwLock::new(None),
             }),
             exchange,
         })
@@ -273,6 +295,39 @@ impl<X: ExchangeSource> Deployment<X> {
             tracing::error!("decision engine lock poisoned while enabling OPA advisor");
         }
         self
+    }
+
+    /// Attaches a scope-bound Gate 5 [`RelationshipGate`] (`RS1`, `POL-010`,
+    /// `POL-129`, `DEP-126..129`) enforcing user-to-record relationships and
+    /// task-scope membership before policy evaluation and dispatch.
+    pub fn with_relationship_gate(self, gate: Arc<RelationshipGate>) -> Self {
+        if let Ok(mut slot) = self.shared.relationship.write() {
+            *slot = Some(gate);
+        }
+        self
+    }
+
+    /// Attaches a durable local [`SpoolRecorder`] (`tatarus-receipt-spool`,
+    /// `RS1`, `OBS-058..064`, `DEP-162..164`) for high-impact backpressure
+    /// admission at Gate 5 and non-blocking chained decision/outcome receipts.
+    ///
+    /// `start_seq` is the 1-based next sequence number for `stream` (pass `1`
+    /// for a new stream).
+    ///
+    /// # Errors
+    /// Returns [`DeploymentError::Randomness`] if the keyed argument-digest
+    /// HMAC key cannot be generated.
+    pub fn with_receipt_spool(
+        self,
+        recorder: SpoolRecorder,
+        stream: NodeInstanceId,
+        start_seq: u64,
+    ) -> Result<Self, DeploymentError> {
+        let gate = Arc::new(ReceiptSpoolGate::new(recorder, stream, start_seq)?);
+        if let Ok(mut slot) = self.shared.receipt_spool.write() {
+            *slot = Some(gate);
+        }
+        Ok(self)
     }
 
     /// Stores a [`NodeStateVerifier`] for the embedding application (`M-144-1`).
@@ -481,6 +536,9 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
                     operation = %operation,
                     "decision engine lock poisoned while closing orphaned operation"
                 );
+            }
+            if let Ok(Some(spool)) = self.shared.receipt_spool() {
+                spool.record_settled(operation, outcome, self.shared.now());
             }
         }
     }

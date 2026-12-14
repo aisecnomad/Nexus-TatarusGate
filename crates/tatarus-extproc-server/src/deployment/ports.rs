@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
+use tatarus_audit_ledger::ReceiptDecision;
 use tatarus_canon::to_canonical_bytes;
 use tatarus_core::{
     EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage, TaintView,
@@ -29,6 +30,7 @@ use tatarus_pep::{
     PortFailure, Ports, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
 };
 use tatarus_policy::{PolicyAction, Principal, Tool, VerifiedApprovals};
+use tatarus_receipt_spool::Admission;
 use tatarus_registry::{AgentEntry, BackendEntry, RouteEntry, ToolEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
 use tatarus_schema::{Limits as SchemaLimits, compile};
@@ -37,6 +39,7 @@ use tatarus_token_service::{OAuthResourceServer, PeerBinding};
 use tatarus_wal::statement::BundleVersions;
 
 use super::response::{ContextCell, ResponseContext, RouteResponse};
+use super::spool::{SpoolReceiptContext, SpoolRecordInput};
 use super::{Shared, TrustState};
 use crate::gateway::RequestSink;
 use crate::peer::PresentedPeer;
@@ -399,6 +402,69 @@ impl RoutePorts {
             return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
         }
 
+        let Ok(receipt_spool) = self.shared.receipt_spool() else {
+            return Self::refuse_with(
+                admitted,
+                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                    .with_trace(call.trace_id.clone())
+                    .with_retry_after_secs(1),
+            );
+        };
+        let Ok(relationship) = self.shared.relationship() else {
+            return Self::refuse_with(
+                admitted,
+                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                    .with_trace(call.trace_id.clone())
+                    .with_retry_after_secs(1),
+            );
+        };
+        if let Some(gate) = relationship
+            && let Err(refusal) = gate.check(&super::relationship::RelationshipCheckInput {
+                route: &call.route,
+                subject: &verified.claims.sub,
+                task_id_raw: verified.claims.txn.as_str(),
+                arguments: verified_call.call().arguments(),
+                tool_effect: tool.effect(),
+                trace_id: &call.trace_id,
+                now,
+            })
+        {
+            if let Some(spool) = &receipt_spool {
+                let policy_bundle_version = self
+                    .shared
+                    .with_engine(|engine| engine.policy_store().floor_version().0)
+                    .unwrap_or(0);
+                spool.record(&SpoolRecordInput {
+                    timestamp: now,
+                    trace_id: &call.trace_id,
+                    txn: &verified.claims.txn,
+                    sub: &verified.claims.sub,
+                    actor: &verified.agent.spiffe_id,
+                    backend: Some(&resolved.backend.name),
+                    tool: Some(&tool.name),
+                    tool_pin: Some(tool.pin.digest),
+                    raw_arguments: &raw_arguments,
+                    policy_bundle_version,
+                    decision: ReceiptDecision::Deny,
+                    refusal_reason: Some(refusal.reason),
+                    operation_id: None,
+                    dispatch_outcome: None,
+                });
+            }
+            return Self::refuse_with(admitted, refusal);
+        }
+        if let Some(spool) = &receipt_spool
+            && tool.action_classes().is_high_impact()
+            && let Admission::Refuse { retry_after_secs } = spool.admit_high_impact()
+        {
+            return Self::refuse_with(
+                admitted,
+                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                    .with_trace(call.trace_id.clone())
+                    .with_retry_after_secs(retry_after_secs),
+            );
+        }
+
         let Ok(advisor) = self.shared.advisor() else {
             return Self::refuse_with(
                 admitted,
@@ -470,13 +536,20 @@ impl RoutePorts {
             hold_ticket_id: None,
         };
         let eval_result = if let Some(mut opa) = advisor {
-            self.shared
-                .with_engine(|engine| engine.evaluate_call(&request, &mut opa, now))
+            self.shared.with_engine(|engine| {
+                let version = engine.policy_store().floor_version().0;
+                (engine.evaluate_call(&request, &mut opa, now), version)
+            })
         } else {
-            self.shared
-                .with_engine(|engine| engine.evaluate_call(&request, &mut NoOpAdvisor, now))
+            self.shared.with_engine(|engine| {
+                let version = engine.policy_store().floor_version().0;
+                (
+                    engine.evaluate_call(&request, &mut NoOpAdvisor, now),
+                    version,
+                )
+            })
         };
-        let Ok(output) = eval_result else {
+        let Ok((output, policy_bundle_version)) = eval_result else {
             return Self::refuse_with(
                 admitted,
                 Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
@@ -503,8 +576,46 @@ impl RoutePorts {
         let reply = output.into_pep_reply(EchoedTag::from_wire(admitted.tag().wire()));
         let allowed: Allowed<EngineAllowed> = match reply.answer {
             EngineAnswer::Allow(allowed) => allowed,
-            EngineAnswer::Refuse(refusal) => return Self::refuse_with(admitted, refusal),
+            EngineAnswer::Refuse(refusal) => {
+                if let Some(spool) = &receipt_spool {
+                    spool.record(&SpoolRecordInput {
+                        timestamp: self.shared.now(),
+                        trace_id: &call.trace_id,
+                        txn: &verified.claims.txn,
+                        sub: &verified.claims.sub,
+                        actor: &verified.agent.spiffe_id,
+                        backend: Some(&resolved.backend.name),
+                        tool: Some(&tool.name),
+                        tool_pin: Some(tool.pin.digest),
+                        raw_arguments: &raw_arguments,
+                        policy_bundle_version,
+                        decision: ReceiptDecision::Deny,
+                        refusal_reason: Some(refusal.reason),
+                        operation_id: None,
+                        dispatch_outcome: None,
+                    });
+                }
+                return Self::refuse_with(admitted, refusal);
+            }
             EngineAnswer::Pause(pending) => {
+                if let Some(spool) = &receipt_spool {
+                    spool.record(&SpoolRecordInput {
+                        timestamp: self.shared.now(),
+                        trace_id: &call.trace_id,
+                        txn: &verified.claims.txn,
+                        sub: &verified.claims.sub,
+                        actor: &verified.agent.spiffe_id,
+                        backend: Some(&resolved.backend.name),
+                        tool: Some(&tool.name),
+                        tool_pin: Some(tool.pin.digest),
+                        raw_arguments: &raw_arguments,
+                        policy_bundle_version,
+                        decision: ReceiptDecision::RequireApproval,
+                        refusal_reason: None,
+                        operation_id: None,
+                        dispatch_outcome: None,
+                    });
+                }
                 return EngineReply {
                     tag: reply.tag,
                     answer: EngineAnswer::Pause(pending),
@@ -619,6 +730,22 @@ impl RoutePorts {
         };
         if deposit.is_err() {
             return rejected(self, Reason::PolicyError);
+        }
+        if let Some(spool) = &receipt_spool {
+            spool.track_pending(
+                operation.clone(),
+                SpoolReceiptContext {
+                    trace_id: call.trace_id.clone(),
+                    txn: verified.claims.txn.clone(),
+                    sub: verified.claims.sub.clone(),
+                    actor: verified.agent.spiffe_id.clone(),
+                    backend: resolved.backend.name.clone(),
+                    tool: tool.name.clone(),
+                    tool_pin: tool.pin.digest,
+                    raw_arguments,
+                    policy_bundle_version,
+                },
+            );
         }
         let context = ResponseContext {
             write: tool.effect().is_write(),
