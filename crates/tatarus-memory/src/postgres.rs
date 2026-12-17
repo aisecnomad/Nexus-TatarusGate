@@ -39,6 +39,28 @@ const MAX_SEALED_BYTES: usize = 212_992;
 const DEADLINE: Duration = Duration::from_millis(250);
 const AAD_PREFIX: &[u8] = b"tatarusgate/memory-record/v1\0";
 
+/// Reads the entry at `$1` in partition `$2` unless a tombstone covers it.
+/// One NOT EXISTS for each way a tombstone covers the entry: its own
+/// address, its promotion source, its origins. OR-ed inside a single
+/// subquery they leave no index condition on tombstone, and every read
+/// would scan all tombstones of the store, against a 250 ms deadline.
+pub(crate) const READ_ENTRY: &str = "SELECT e.key_id, e.ciphertext, e.promoted_from_partition, e.promoted_from_entry,
+        (SELECT coalesce(array_agg(d.origin_partition ORDER BY d.origin_partition, d.origin_address), '{}')
+         FROM tatarus_memory.derived AS d WHERE d.address = e.address AND d.partition_address = e.partition_address),
+        (SELECT coalesce(array_agg(d.origin_address ORDER BY d.origin_partition, d.origin_address), '{}')
+         FROM tatarus_memory.derived AS d WHERE d.address = e.address AND d.partition_address = e.partition_address)
+ FROM tatarus_memory.entry AS e WHERE e.address = $1 AND e.partition_address = $2
+ AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone AS t
+     WHERE t.partition_address = $2 AND t.entry_address IN ($1, '\\x'::bytea))
+ AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone AS t
+     WHERE t.partition_address = e.promoted_from_partition
+       AND t.entry_address IN (e.promoted_from_entry, '\\x'::bytea))
+ AND NOT EXISTS (SELECT FROM tatarus_memory.derived AS d
+     JOIN tatarus_memory.tombstone AS t
+       ON t.partition_address = d.origin_partition
+      AND t.entry_address IN (d.origin_address, '\\x'::bytea)
+     WHERE d.address = e.address AND d.partition_address = e.partition_address)";
+
 /// Tenant, zone and domain scoped encryption keys from the trusted key manager.
 pub trait MemoryKeys: Sync {
     /// Current data key and its version for a new record.
@@ -202,23 +224,10 @@ impl<K: MemoryKeys> PostgresStore<K> {
     ) -> Result<Option<Row>, Unavailable> {
         let digest_bytes: &[u8] = digest.as_bytes();
         let partition_bytes: &[u8] = partition.as_bytes();
-        database_call(self.client.query_opt(
-            "SELECT e.key_id, e.ciphertext, e.promoted_from_partition, e.promoted_from_entry,
-                    (SELECT coalesce(array_agg(d.origin_partition ORDER BY d.origin_partition, d.origin_address), '{}')
-                     FROM tatarus_memory.derived AS d WHERE d.address = e.address AND d.partition_address = e.partition_address),
-                    (SELECT coalesce(array_agg(d.origin_address ORDER BY d.origin_partition, d.origin_address), '{}')
-                     FROM tatarus_memory.derived AS d WHERE d.address = e.address AND d.partition_address = e.partition_address)
-             FROM tatarus_memory.entry AS e WHERE e.address = $1 AND e.partition_address = $2
-             AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone AS t
-                 WHERE (t.partition_address = $2 AND t.entry_address IN ($1, '\\x'::bytea))
-                    OR (t.partition_address = e.promoted_from_partition
-                        AND t.entry_address IN (e.promoted_from_entry, '\\x'::bytea))
-                    OR EXISTS (SELECT FROM tatarus_memory.derived AS d
-                        WHERE d.address = e.address AND d.partition_address = e.partition_address
-                          AND t.partition_address = d.origin_partition
-                          AND t.entry_address IN (d.origin_address, '\\x'::bytea)))",
-            &[&digest_bytes, &partition_bytes],
-        ))
+        database_call(
+            self.client
+                .query_opt(READ_ENTRY, &[&digest_bytes, &partition_bytes]),
+        )
         .await
     }
 
