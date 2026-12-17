@@ -45,6 +45,40 @@ def disconnected(row):
         require(count(row[field], 0) and row[field] == 0, "disconnected node admitted new work")
 
 
+def validate_minute(row, slot, rosters, deadline, now):
+    """Apply the same per-minute rules at collection and final review."""
+    fields(row, {"commit_ms", "roster", "last_mint_ns", "gateways"})
+    commit = row["commit_ms"]
+    require(count(commit) and slot <= commit < slot + MINUTE_MS,
+            "missing, repeated or misplaced drill")
+    mint = last_event(row, "last_mint_ns")
+    require(mint is None or mint <= 0, "mint after durable revocation")
+    require(identifier(row["roster"]) and row["roster"] in rosters, "unknown roster")
+    nodes = row["gateways"]
+    fields(nodes, rosters[row["roster"]])
+    connected = {}
+    for name, sample in nodes.items():
+        require(isinstance(sample, dict), "missing gateway observation")
+        if sample.get("state") != "connected":
+            disconnected(sample)
+            continue
+        fields(sample, {"state", "first_deny_ns", "last_dispatch_ns", "last_arrival_ns"})
+        deny = sample["first_deny_ns"]
+        last = last_event(sample, "last_dispatch_ns")
+        arrival = last_event(sample, "last_arrival_ns")
+        require(count(deny, 0) and commit * 1_000_000 + deny <= now * 1_000_000,
+                "invalid first denial")
+        require(last is None or last <= deny, "dispatch after first denial")
+        # The last arrival can be for an earlier request if the final dispatch timed out.
+        require(arrival is None or (last is not None and arrival <= last + deadline
+                and commit * 1_000_000 + arrival <= now * 1_000_000),
+                "arrival outside the route deadline")
+        # An observed absence after commit contributes zero, never a dropped pair.
+        connected[name] = max(0, last or 0)
+    require(connected, "no connected gateway in drill minute")
+    return connected
+
+
 def evaluate(manifest, candidate, load_day, *, include_series=False):
     """Use actual last dispatch for RC-6. First denial is an additional REV-097 measure."""
     fields(manifest, {"start_ms", "deadline_ns", "days", "boundary"})
@@ -78,47 +112,24 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
         rows = day["drills"]
         require(isinstance(rows, list) and len(rows) == MINUTES, "missing drill minutes")
         for minute, row in enumerate(rows):
-            fields(row, {"commit_ms", "roster", "last_mint_ns", "gateways"})
             slot = start + (day_index * MINUTES + minute) * MINUTE_MS
-            commit = row["commit_ms"]
-            require(count(commit) and slot <= commit < slot + MINUTE_MS,
-                    "missing, repeated or misplaced drill")
-            mint = last_event(row, "last_mint_ns")
-            require(mint is None or mint <= 0, "mint after durable revocation")
+            connected = validate_minute(row, slot, rosters, deadline, now)
+            mint = row["last_mint_ns"]
             if mint is not None and (maxima["last_mint_ns"] is None or mint > maxima["last_mint_ns"]):
                 maxima["last_mint_ns"] = mint
-            require(identifier(row["roster"]) and row["roster"] in rosters, "unknown roster")
-            nodes = row["gateways"]
-            fields(nodes, rosters[row["roster"]])
-            connected = {}
-            for name, sample in nodes.items():
-                require(isinstance(sample, dict), "missing gateway observation")
-                if sample.get("state") != "connected":
-                    disconnected(sample)
+            for name, sample in row["gateways"].items():
+                if name not in connected:
                     other[sample["state"]] += 1
                     continue
-                fields(sample, {"state", "first_deny_ns", "last_dispatch_ns", "last_arrival_ns"})
-                deny = sample["first_deny_ns"]
-                last = last_event(sample, "last_dispatch_ns")
-                arrival = last_event(sample, "last_arrival_ns")
-                require(count(deny, 0) and commit * 1_000_000 + deny <= now * 1_000_000,
-                        "invalid first denial")
-                # An observed absence after commit contributes zero, never a dropped pair.
-                require(last is None or last <= deny, "dispatch after first denial")
-                # The last arrival can be for an earlier request if the final dispatch timed out.
-                require(arrival is None or (last is not None and arrival <= last + deadline
-                        and commit * 1_000_000 + arrival <= now * 1_000_000),
-                        "arrival outside the route deadline")
-                for field, value in (("last_dispatch_ns", last), ("last_arrival_ns", arrival)):
+                for field in ("last_dispatch_ns", "last_arrival_ns"):
+                    value = sample[field]
                     if value is not None and (maxima[field] is None or value > maxima[field]):
                         maxima[field] = value
-                connected[name] = max(0, last or 0)
                 dispatches.append(connected[name])
-                denials.append(deny)
-            require(connected, "no connected gateway in drill minute")
+                denials.append(sample["first_deny_ns"])
             if include_series:
                 worst = max(sorted(connected), key=connected.get)
-                slowest.append({"commit_ms": commit, "gateway": worst,
+                slowest.append({"commit_ms": row["commit_ms"], "gateway": worst,
                                 "dispatch_ns": connected[worst]})
     require(dispatches, "no connected gateway measurements")
     result = {"drills": DAYS * MINUTES, "connected_pairs": len(dispatches),
