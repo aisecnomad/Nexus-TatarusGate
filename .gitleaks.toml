@@ -58,6 +58,13 @@ paths = ['''(^|/)crates/tatarus-tokend/tests/loopback\.rs$''']
 regexTarget = "secret"
 regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.e30\.c2ln$''']
 
+[[rules.allowlists]]
+description = "SHA-256 digests in the isolated Envoy deployment manifest. tokend_sha256 sits next to the generic-api-key keyword token."
+condition = "AND"
+paths = ['''(^|/)docs/traceability/envoy-isolated/deployment\.json$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{64}$''']
+
 [[rules]]
 id = "jwt"
 
