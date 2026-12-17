@@ -34,7 +34,9 @@ manage_cluster() {
 manage_cluster setup
 ```
 
-For a Docker daemon on a different local Unix socket, pass `--docker-socket /absolute/path/to/docker.sock` on each invocation. `setup` waits for all three nodes to become ready. The first successful invocation returns `created` and the `kube-system` namespace UID. Run the same command after signing back in. A successful `resumed` result verifies the Docker container IDs, saved kubeconfig digest and live Kubernetes UID. Keep `state` private. It includes the cluster administrator credential.
+For a Docker daemon on a different local Unix socket, pass `--docker-socket /absolute/path/to/docker.sock` on each invocation. The first successful setup returns `created` and the `kube-system` namespace UID. After a host reboot, start Docker, then run `manage_cluster setup` again. Setup checks the saved container IDs and kubeconfig digest before starting any stopped node by its recorded ID. It waits for the API, verifies the live namespace UID, and waits for the nodes to report Ready before returning `resumed`. Keep `state` private. It includes the cluster administrator credential.
+
+Each readiness stage defaults to 900 seconds. On an emulated host, add e.g. `--ready-timeout 1800` to the helper invocation for a 30-minute allowance per stage. The first image pull and kind bootstrap can take additional time.
 
 ```sh
 "$retained_root/bin/kubectl" --kubeconfig "$retained_root/state/kubeconfig" \
@@ -45,7 +47,9 @@ Use that kubeconfig and context for the [backend restart rehearsal](../README.md
 
 ## Interrupted setup or identity mismatch
 
-Keep the state directory and node containers for diagnosis. Setup refuses to take over an existing cluster by name. If initial creation was interrupted before identity was recorded, inspect `kind get nodes --name tatarus-review` and the dedicated kubeconfig locally. If a recorded container disappeared or its ID changed, recover the original host state or start a fresh candidate with its own identity. Keep earlier evidence associated with the original candidate.
+If the first API check times out after kind created the nodes, rerun setup with the same state. The helper saves the original container IDs and kubeconfig digest before contacting the API. On retry it checks both, finishes recording the Kubernetes UID, and returns `created`. A timeout after the UID has been saved leaves a registered cluster that setup can resume.
+
+Keep the state directory and node containers for diagnosis. Setup refuses to take over an existing cluster by name. If kind itself was interrupted before the helper saved this state, inspect `kind get nodes --name tatarus-review` and the dedicated kubeconfig locally. If a recorded container disappeared or the Kubernetes UID changed, recover the original host state or start a fresh candidate with its own identity. Keep earlier evidence associated with the original candidate.
 
 ## Deliberate teardown
 

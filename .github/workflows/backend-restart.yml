@@ -45,6 +45,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check cluster identity and startup failure handling
+        run: python3 -B -m unittest discover -s deploy/rehearsal/host -p test_retained.py
       - name: Build the connector with the workspace toolchain and lockfile
         run: cargo build --locked -p tatarus-connector --bin tatarus-connector
       - name: Resume the same host and check backend replay on its retained volume
@@ -80,16 +82,22 @@ jobs:
             exit 1
           fi
           grep -Fq 'cluster name already exists without a matching state record' "$private/refusal.log"
+          mapfile -t nodes < <(jq -r '.nodes[]' "$state/identity.json")
+          test "${#nodes[@]}" -eq 3
+          docker stop "${nodes[@]}"
+          docker inspect "${nodes[@]}" | jq -e 'all(.[]; .State.Status == "exited")' > /dev/null
           "${host[@]}" setup --state "$state" "${args[@]}" > "$private/resumed.json"
           "${kube[@]}" --namespace default get configmap resume-marker -o json > "$private/marker.json"
           test "$cluster_uid" = "$("${kube[@]}" get namespace kube-system -o 'jsonpath={.metadata.uid}')"
           jq -en --arg cluster "$name" --arg uid "$cluster_uid" --arg marker "$marker_uid" \
+            --argjson stopped "${#nodes[@]}" \
             --slurpfile first "$private/created.json" --slurpfile second "$private/resumed.json" \
             --slurpfile object "$private/marker.json" '
             select($first[0].kube_system_uid == $uid and $second[0].kube_system_uid == $uid
               and $second[0].result == "resumed" and $object[0].metadata.uid == $marker
               and $object[0].data.run == $cluster)
-            | {cluster: $cluster, kube_system_uid: $uid, configmap_uid: $marker, retained_value: $object[0].data.run}
+            | {cluster: $cluster, kube_system_uid: $uid, configmap_uid: $marker,
+               retained_value: $object[0].data.run, nodes_stopped_before_resume: $stopped}
             ' > "$RUNNER_TEMP/retained-host.json"
           python3 -I deploy/rehearsal/backend_restart.py \
             --binary "${CARGO_TARGET_DIR:-target}/debug/tatarus-connector" \
