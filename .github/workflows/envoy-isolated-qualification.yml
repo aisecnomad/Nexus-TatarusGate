@@ -71,6 +71,7 @@ jobs:
           printf '%s  %s\n' "$envoy_digest" "$RUNNER_TEMP/envoy-linux-amd64" | sha256sum --check --strict
           chmod 0500 "$RUNNER_TEMP/envoy-linux-amd64"
       - name: Run the isolated qualification
+        id: qual
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
         run: bash tools/qualification/isolated-envoy/run.sh
@@ -80,10 +81,10 @@ jobs:
         with:
           name: envoy-isolated-qualification
           path: |
-            /tmp/tg-qual/report.json
-            /tmp/tg-qual/route-latency.json
-            /tmp/tg-qual/deployment.json
-            /tmp/tg-qual/RC-10.plan
-            /tmp/tg-qual/RC-10.capture
+            ${{ steps.qual.outputs.qual_dir }}/report.json
+            ${{ steps.qual.outputs.qual_dir }}/route-latency.json
+            ${{ steps.qual.outputs.qual_dir }}/deployment.json
+            ${{ steps.qual.outputs.qual_dir }}/RC-10.plan
+            ${{ steps.qual.outputs.qual_dir }}/RC-10.capture
           if-no-files-found: warn
           retention-days: 14

@@ -10,6 +10,7 @@ class AcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.candidate = {
             "commit": "1" * 40,
+            "tree": "3" * 40,
             "deployment_sha256": "2" * 64,
             "environment": "test",
         }

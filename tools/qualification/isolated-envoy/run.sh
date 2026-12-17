@@ -30,24 +30,52 @@ echo "${pinned}  ${envoy_bin}" | sha256sum --check --strict
 if [ "${TATARUS_QUAL_BUILT:-}" != "1" ]; then
   cargo test --locked -p tatarus-extproc-server --test isolated_qualification --no-run
   cargo build --locked -p tatarus-extproc-server -p tatarus-connector -p tatarus-tokend
+  policy_log="$(mktemp)"
   if ! cargo test --locked -p tatarus-policy --test errors_deny -- --exact an_evaluation_error_in_a_floor_forbid_is_a_deny_even_though_a_permit_matches --color never \
-    >/tmp/tg-policy-error.log 2>&1; then
-    cat /tmp/tg-policy-error.log >&2
+    >"$policy_log" 2>&1; then
+    cat "$policy_log" >&2
+    rm -f "$policy_log"
     exit 1
   fi
+  rm -f "$policy_log"
   if [ "$(id -u)" -ne 0 ]; then
+    # Do not carry a caller-chosen output directory into the root process.
+    unset TATARUS_QUAL_DIR
     exec sudo -n -E TATARUS_QUAL_BUILT=1 bash "$0" "$@"
   fi
 fi
 
+pidfile=/run/tatarus-isolated-qual.pid
+test_pid=""
+
+kill_tree() {
+  local pid="$1" child
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  if [[ -r "/proc/${pid}/task/${pid}/children" ]]; then
+    for child in $(cat "/proc/${pid}/task/${pid}/children"); do
+      kill_tree "$child"
+    done
+  fi
+  kill "$pid" 2>/dev/null || true
+}
+
 cleanup() {
-  pkill -f 'isolated_qualification-' 2>/dev/null || true
+  if [[ -n "$test_pid" ]]; then
+    kill_tree "$test_pid"
+    wait "$test_pid" 2>/dev/null || true
+    test_pid=""
+  fi
   ip netns del tg-wl 2>/dev/null || true
   ip netns del tg-px 2>/dev/null || true
   ip netns del tg-cn 2>/dev/null || true
 }
 trap cleanup EXIT
+if [[ -f "$pidfile" ]]; then
+  kill_tree "$(cat "$pidfile")"
+  rm -f "$pidfile"
+fi
 cleanup
+trap cleanup EXIT
 sleep 0.2
 
 ip netns add tg-wl
@@ -79,16 +107,23 @@ ip netns exec tg-cn ip addr add 10.88.2.2/30 dev tg-cn-px
 ip netns exec tg-cn ip link set tg-cn-px up
 ip netns exec tg-cn ip route add 10.88.1.0/30 via 10.88.2.1
 
-# Workload to Envoy is the only forwarded path. A direct attempt at the
-# connector port, or at the second segment, is rejected here.
-ip netns exec tg-px iptables -A INPUT -s 10.88.1.2/32 -p tcp --dport 8080 -j ACCEPT
-ip netns exec tg-px iptables -A INPUT -s 10.88.1.2/32 -j REJECT
-ip netns exec tg-px iptables -A FORWARD -s 10.88.1.2/32 -j REJECT
+# The workload has no IPv6 path out of its namespace.
+ip netns exec tg-wl sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null
+ip netns exec tg-wl sysctl -w net.ipv6.conf.default.forwarding=0 >/dev/null
+ip netns exec tg-wl ip6tables -P FORWARD DROP
+ip netns exec tg-wl ip6tables -P OUTPUT DROP
 
-qual="${TATARUS_QUAL_DIR:-/tmp/tg-qual}"
-rm -rf "$qual"
+# Workload to Envoy is the only forwarded path. Match the arrival
+# interface as well as the source address. A direct attempt at the
+# connector port, or at the second segment, is rejected here.
+ip netns exec tg-px iptables -A INPUT -i tg-px-wl -s 10.88.1.2/32 -p tcp --dport 8080 -j ACCEPT
+ip netns exec tg-px iptables -A INPUT -i tg-px-wl -s 10.88.1.2/32 -j REJECT
+ip netns exec tg-px iptables -A FORWARD -i tg-px-wl -s 10.88.1.2/32 -j REJECT
+
+qual="$(mktemp -d /tmp/tg-qual.XXXXXXXX)"
+chmod 0700 "$qual"
 mkdir -p "$qual/envoy"
-chmod 0777 "$qual" "$qual/envoy"
+chmod 0700 "$qual/envoy"
 
 bin="$(find target/debug -type f -name 'isolated_qualification-*' ! -name '*.d' -executable -printf '%T@ %p\n' | sort -n | awk 'END { print $2 }')"
 if [ -z "$bin" ]; then
@@ -101,9 +136,10 @@ extproc_bin="$(find target/debug -maxdepth 1 -type f -name tatarus-extproc-serve
 connector_bin="$(find target/debug -maxdepth 1 -type f -name tatarus-connector -executable | head -1)"
 tokend_bin="$(find target/debug -maxdepth 1 -type f -name tatarus-tokend -executable | head -1)"
 
-python3 - "$qual/deployment.json" "$qual/baseline.json" <<PY
+python3 - "$qual/deployment.json" "$qual/baseline.json" \
+  "$envoy_bin" "$extproc_bin" "$connector_bin" "$tokend_bin" "$bin" <<'PY'
 import hashlib, json, pathlib, sys
-deploy, baseline = sys.argv[1:]
+deploy, baseline, envoy_bin, extproc_bin, connector_bin, tokend_bin, harness = sys.argv[1:]
 def sha(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 manifest = {
@@ -111,18 +147,18 @@ manifest = {
     "environment": "isolated-netns-envoy-1.40.2",
     "topology": "one-host-three-netns",
     "envoy_version": "1.40.2",
-    "envoy_sha256": sha("${envoy_bin}"),
-    "extproc_server_sha256": sha("${extproc_bin}"),
-    "connector_sha256": sha("${connector_bin}"),
-    "tokend_sha256": sha("${tokend_bin}"),
-    "harness_sha256": sha("${bin}"),
+    "envoy_sha256": sha(envoy_bin),
+    "extproc_server_sha256": sha(extproc_bin),
+    "connector_sha256": sha(connector_bin),
+    "tokend_sha256": sha(tokend_bin),
+    "harness_sha256": sha(harness),
     "addresses": {
         "workload": "10.88.1.2",
         "envoy": "10.88.1.1:8080",
         "connector": "127.0.0.1 in tg-px only",
         "second_segment": "10.88.2.2",
     },
-    "trust_boundary": "The connector listens on the proxy namespace loopback. The workload namespace has no route to that socket. Packets from the workload link are accepted only to TCP 8080 and rejected otherwise. This is one host, not a multi-node cluster.",
+    "trust_boundary": "The connector listens on the proxy namespace loopback. Its record handler is an in-memory backend in the connector process. The workload namespace has no route to that socket. Packets from the workload link are accepted only to TCP 8080 on the proxy interface facing the workload, and rejected otherwise. IPv6 forwarding and output are dropped in the workload namespace. This is one host, not a multi-node cluster.",
 }
 base = {
     "schema": "tatarus.isolated-baseline.v1",
@@ -140,7 +176,25 @@ export TATARUS_ENVOY_BIN="$envoy_bin"
 export TATARUS_QUAL_DIR="$qual"
 export TATARUS_DEPLOYMENT_SHA256="$deployment_sha"
 export TATARUS_COMMIT="$(git rev-parse HEAD)"
-ip netns exec tg-px "$bin" --exact isolated_envoy_qualification --ignored --test-threads=1 --nocapture
+export TATARUS_TREE="$(git rev-parse 'HEAD^{tree}')"
+ip netns exec tg-px "$bin" --exact isolated_envoy_qualification --ignored --test-threads=1 --nocapture &
+test_pid=$!
+umask 077
+printf '%s\n' "$test_pid" > "$pidfile"
+wait "$test_pid"
+status=$?
+test_pid=""
+rm -f "$pidfile"
+if [[ "$status" -ne 0 ]]; then
+  exit "$status"
+fi
 
 python3 tools/qualification/isolated-envoy/assemble.py "$qual"
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+  chown -R "$SUDO_USER:" "$qual"
+fi
+chmod 0700 "$qual"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'qual_dir=%s\n' "$qual" >> "$GITHUB_OUTPUT"
+fi
 echo "qualification report: $qual/report.json"

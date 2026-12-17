@@ -16,12 +16,16 @@ first-party connector that offers one internal read and one reversible write. Th
 holds the backend credential, which is narrowly scoped, and the backend is not reachable from the
 agent or from the proxy. One signed platform floor ships with the release.
 
-A multi-node Kubernetes cluster is not required for these claims. The qualified environment is
-one Linux host and three network namespaces: the workload (`tg-wl`), the proxy (`tg-px`, where
-Envoy 1.40.2 and the connector's loopback listener run), and a second segment (`tg-cn`) that the
-workload cannot use. The workload may open TCP only to Envoy. Packets from the workload toward
-the connector port and toward the second segment are rejected. This is not a multi-node fleet,
-and it does not establish a rolling 30-day percentile.
+The maintainer decided that a multi-node Kubernetes cluster is not mandatory for Release 1a
+qualification of these claims. This page records that decision. The properties required here are
+one trust domain, one stock Envoy deployment, and a backend the workload cannot use except
+through that Envoy. The measured environment is one Linux host and three network namespaces:
+the workload (`tg-wl`), the proxy (`tg-px`, where Envoy 1.40.2 and the connector's loopback
+listener run), and a second segment (`tg-cn`) that the workload cannot use. The connector's
+record handler in this harness is an in-memory backend inside the connector process. The
+workload may open TCP only to Envoy. Packets from the workload toward the connector port and
+toward the second segment are rejected. This is not a multi-node fleet, and it does not
+establish a rolling 30-day percentile.
 
 Experimental, and covered by no claim below: the agentgateway fork, streaming, arbitrary and
 provider-hosted tools, content inspection, the sidecar, middleware and hook modes, the global
@@ -37,12 +41,13 @@ Each claim has one of three states.
 | Shown in a library | A test in this repository shows the property for a library called in-process. No deployment has been tested, so this is not evidence about the path. |
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
-**Progress is the number of claims shown on the path. Today that number is 10 of 10
-on the isolated network-namespace environment, at commit `f910b7d48eab3b0dab5ec1df432c0c1add6adf9e`.**
-The [acceptance matrix](traceability/acceptance.json) records that candidate. The conditions
-state what was measured and what was not. A multi-node fleet and a 30-day drill series were
-not measured. The design target that the gateway path be at most 15% slower than the handler
-was not met: the measured added p99 is 20.603 ms. [Check the measured observations](how-to/qualify-release-1a.md) before
+**Progress is the number of claims shown on the path. Today 9 of 10 are shown on the
+isolated single-host Envoy environment, at commit `f910b7d48eab3b0dab5ec1df432c0c1add6adf9e`,
+tree `dfccc50ab714db875c95689e95d881cf65df2119`.** This is a measurement of that environment.
+It is not a statement that 10 of 10 claims are met. RC-10 was measured and is not met: added
+p99 is 20.603 ms against a handler baseline of 0.019 ms, so the 15% design target was not met.
+RC-6, RC-7 and RC-9 are shown only for the partial scope written in each claim. The
+[acceptance matrix](traceability/acceptance.json) records that candidate. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).
 
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
@@ -69,7 +74,7 @@ dispatch the gateway authorised.
   socket (`uds_backend.rs`). The [loopback test](../crates/tatarus-extproc-server/tests/token_exchange/live.rs)
   sends requests through stock Envoy to the connector with an in-memory backend. It cannot establish
   isolation of the real backend from the workload and proxy in the target cluster.
-- State: **Shown on the path.** From the workload namespace, TCP to the connector port and to the second segment was refused, and the workload loopback was not the connector. From the proxy namespace, the agent identity presented the captured credential over TLS with a tools/call and received HTTP 401. The handler saw zero reads. The Envoy read returned HTTP 200.
+- State: **Shown on the path.** The handler in this harness is the connector's in-memory record backend, inside the connector process. From the workload namespace, TCP to the connector port and to the second segment was refused, and the workload loopback was not the connector. From the proxy namespace, the agent identity presented the captured credential over TLS with a tools/call and received HTTP 401. The handler saw zero reads. The Envoy read returned HTTP 200.
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened
 
@@ -188,7 +193,7 @@ claimed.
   [Token Service](../crates/tatarus-tokend/tests/revocation_view.rs) tests exercise recovery of
   revocation state after restart. The local drills under `examples/` supply no 30-day deployment
   series or separate measurement of the last arrival at the deployed backend.
-- State: **Shown on the path.** Mint count stayed 14 after the kill. The 12 revocation samples were all denied and the batch finished in 121.2 ms, inside the 1 s bound. At a 5.1 s heartbeat age both a read and a write returned HTTP 503, not the healthy refund's HTTP 403, and the handler saw no new arrival. The positive "read continues" case was not observed. A 30-day multi-gateway percentile is not claimed.
+- State: **Shown on the path.** Partial scope: one gateway and one run. Mint count stayed 14 after the kill. The 12 revocation samples were all denied and the batch finished in 121.2 ms (121191418 ns), inside the 1 s bound. At a 5.1 s heartbeat age both a read and a write returned HTTP 503, not the healthy refund's HTTP 403, and the handler saw no new arrival. The positive "read continues" case was not observed. A 30-day multi-gateway percentile was not collected and is not claimed.
 
 ### RC-7. No record, no action
 
@@ -212,7 +217,7 @@ the record is written.
   check that delivered and withheld replies signal an unrecorded outcome.
   A crash before staging or a signing or storage failure can leave an intent open.
   Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown on the path.** While the WAL replicas refused, all 12 gateway samples were errors and the handler read count did not increase. The replicas were then set back to acknowledging. This run does not kill the process and restart it.
+- State: **Shown on the path.** Partial scope: in-process replica refusal only. While the WAL replicas refused, all 12 gateway samples were errors and the handler read count did not increase. The replicas were then set back to acknowledging. This run does not kill the process, restart it, or exercise a high-impact dispatch.
 
 ### RC-8. The floor check is probes and structural subsumption
 
@@ -252,7 +257,7 @@ or acts differently from what it reports, is not found by it.
 - The [reconciliation procedure](how-to/reconcile-replicas.md) requires an independent checkpoint
   store and an operator-scheduled scan. A local WAL recovery check cannot establish a complete join
   with deployed receipts or confirm what changed at the backend.
-- State: **Shown on the path.** Reconcile joined the live read's WAL intent, mint and outcome. The receipt id in the clean check was that outcome's operation id, not a receipt read from a spool. With that id there was no finding. Omitting it produced `CommittedWithoutReceipt`. Omitting the intent produced `OutcomeWithoutIntent`.
+- State: **Shown on the path.** Partial scope: WAL records only, not a spool receipt. Reconcile joined the live read's WAL intent, mint and outcome. The receipt id in the clean check was that outcome's operation id, copied from the outcome, not a receipt read from a spool. With that id there was no finding. Omitting it produced `CommittedWithoutReceipt`. Omitting the intent produced `OutcomeWithoutIntent`.
 
 ### RC-10. Latency is gated on the deployed route
 
@@ -265,7 +270,7 @@ under representative load, measured again with each dependency failing in turn.
   at 600 µs. The [engine benchmark](../crates/tatarus-engine/benches/engine_bench.rs) runs
   in process. [Component measurements](kernel/measurements.md#policy-evaluation) leave the
   [matched deployment runs](traceability/acceptance.md#performance-evidence) open.
-- State: **Shown on the path.** Twelve successful reads. Each arm records its own start offsets. Gateway p50 19.336 ms, p95 20.622 ms, p99 20.622 ms. Handler baseline p99 0.019 ms. Added p99 20.603 ms. Exchange unavailable p99 5.005 s (12 errors). WAL unavailable p99 5.223 ms (12 errors). Revocation p99 3.030 ms (12 denials). The 15% design target was not met.
+- State: **Not met.** Measured on the isolated single-host Envoy environment, n=12 per arm. With 12 samples, nearest-rank p95 and p99 are the maximum. Gateway p50 19.336 ms, p95 20.622 ms, p99 20.622 ms, max 20.622 ms. Handler baseline p99 0.019 ms, max 0.019 ms. Added p99 20.603 ms. The 15% design target was not met. Exchange unavailable p99 5.005 s, max 5.005 s (12 errors). WAL unavailable p99 5.223 ms, max 5.223 ms (12 errors). Revocation p99 3.030 ms, max 3.030 ms (12 denials).
 
 ## Changing this page
 

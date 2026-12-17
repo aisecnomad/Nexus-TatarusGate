@@ -560,9 +560,7 @@ async fn one_call(
         }
         Err(error) => {
             let mut text = format!("{error}");
-            if text.len() > 240 {
-                text.truncate(240);
-            }
+            clip(&mut text, 240);
             json!({
                 "outcome": "error",
                 "status": 0,
@@ -578,6 +576,27 @@ fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos())
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+/// Shorten `text` to at most `max_bytes` without splitting a UTF-8 character.
+fn clip(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.truncate(end);
+}
+
+fn max_elapsed(rows: &Value) -> u64 {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["elapsed_ns"].as_u64().unwrap())
+        .max()
+        .unwrap()
 }
 
 fn prior_attempts(attempt: u64) -> u64 {
@@ -707,9 +726,7 @@ async fn client_main() {
                             let status = response.status();
                             let bytes = response.into_body().collect().await.unwrap().to_bytes();
                             let mut detail = String::from_utf8_lossy(&bytes).into_owned();
-                            if detail.len() > 180 {
-                                detail.truncate(180);
-                            }
+                            clip(&mut detail, 180);
                             (classify(status), status.as_u16(), detail)
                         }
                         Err(error) => ("error", 0, error.to_string()),
@@ -833,6 +850,7 @@ async fn isolated_envoy_qualification() {
     let envoy_dir = dir.join("envoy");
     let deployment_sha = std::env::var("TATARUS_DEPLOYMENT_SHA256").unwrap();
     let commit = std::env::var("TATARUS_COMMIT").unwrap();
+    let tree = std::env::var("TATARUS_TREE").unwrap();
     let mut world = World::new();
     let ca = world.take_ca();
     fs::write(envoy_dir.join("ca.pem"), ca.bundle_pem()).unwrap();
@@ -1268,9 +1286,27 @@ async fn isolated_envoy_qualification() {
         "normal arm lost calls"
     );
 
+    let mut accounting = serde_json::Map::new();
+    for (name, arm) in &samples {
+        accounting.insert(
+            name.clone(),
+            json!({
+                "n": arm["gateway"].as_array().unwrap().len(),
+                "gateway_max_ns": max_elapsed(arm.get("gateway").unwrap()),
+                "baseline_max_ns": max_elapsed(arm.get("baseline").unwrap()),
+            }),
+        );
+    }
     let report = json!({
         "commit": commit,
+        "tree": tree,
         "environment": "isolated-netns-envoy-1.40.2",
+        "sample_accounting": {
+            "n": ATTEMPTS,
+            "percentile_method": "nearest-rank",
+            "note": "With 12 samples, nearest-rank p95 and p99 are the maximum of that arm.",
+            "arms": accounting,
+        },
         "deployment_sha256": deployment_sha,
         "harness_sha256": hex_digest(&fs::read(std::env::current_exe().unwrap()).unwrap()),
         "rig": "isolated-netns",

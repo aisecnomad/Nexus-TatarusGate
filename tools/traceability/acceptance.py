@@ -87,9 +87,13 @@ def verify_results(matrix: dict, gates: set[str]) -> set[str]:
         return set()
     if (
         not isinstance(candidate, dict)
-        or set(candidate) != {"commit", "deployment_sha256", "environment"}
+        or set(candidate) not in (
+            {"commit", "deployment_sha256", "environment"},
+            {"commit", "tree", "deployment_sha256", "environment"},
+        )
         or not all(required_text(field) for field in candidate.values())
         or not re.fullmatch("[0-9a-f]{40}", candidate["commit"])
+        or ("tree" in candidate and not re.fullmatch("[0-9a-f]{40}", candidate["tree"]))
         or not re.fullmatch("[0-9a-f]{64}", candidate["deployment_sha256"])
     ):
         raise ValueError("incomplete candidate identity")
@@ -248,6 +252,11 @@ def load() -> dict:
         evidence.PREFIX_ORDER.update(previous)
     if errors:
         raise ValueError(errors[0])
+    if (
+        not isinstance(matrix.get("candidate"), dict)
+        or set(matrix["candidate"]) != {"commit", "tree", "deployment_sha256", "environment"}
+    ):
+        raise ValueError("the acceptance candidate must name the commit and its tree")
     output = report(matrix, states, reqs, data["evidence"])
     output["deferred_qualification"] = deferred_qualification(reqs)
     return output

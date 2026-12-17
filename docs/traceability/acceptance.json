@@ -89,6 +89,7 @@
   },
   "candidate": {
     "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+    "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
     "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
     "environment": "isolated-netns-envoy-1.40.2"
   },
@@ -96,17 +97,19 @@
     "RC-1": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "Host network namespaces tg-wl, tg-px and tg-cn. Envoy 1.40.2 listens on 10.88.1.1:8080. The connector listens on 127.0.0.1:9443 in tg-px only. From tg-wl, TCP to 10.88.1.1:9443 and to 10.88.2.2:8443 returned connection refused, and 127.0.0.1:9443 was the workload's own loopback. TCP to 10.88.1.1:8080 connected. From tg-px the agent identity presented the captured credential over TLS with a tools/call body and received HTTP 401. The handler read count stayed 0. The authorised read then returned HTTP 200.",
+      "conditions": "Host network namespaces tg-wl, tg-px and tg-cn. The handler is the connector's in-memory record backend, inside the connector process. Envoy 1.40.2 listens on 10.88.1.1:8080. The connector listens on 127.0.0.1:9443 in tg-px only. From tg-wl, TCP to 10.88.1.1:9443 and to 10.88.2.2:8443 returned connection refused, and 127.0.0.1:9443 was the workload's own loopback. TCP to 10.88.1.1:8080 connected. From tg-px the agent identity presented the captured credential over TLS with a tools/call body and received HTTP 401. The handler read count stayed 0. The authorised read then returned HTTP 200.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/f55e6bc21fb39c94f19ddc52e1e69b18d2860232/docs/traceability/envoy-isolated/report.json"
     },
     "RC-2": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
@@ -118,6 +121,7 @@
     "RC-3": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
@@ -129,6 +133,7 @@
     "RC-4": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
@@ -140,6 +145,7 @@
     "RC-5": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
@@ -151,28 +157,31 @@
     "RC-6": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "One gateway. After the workload kill, mint count stayed 14 and all 12 revocation samples were denied. The revocation sample batch finished in 121191418 ns, inside the 1 s bound. After a 5.1 s heartbeat age, both a read and a write returned HTTP 503, which is not the healthy refund's HTTP 403, and the handler saw no new arrival. A rolling 30-day multi-gateway percentile was not collected and is not claimed.",
+      "conditions": "Partial scope: one gateway and one run. After the workload kill, mint count stayed 14 and all 12 revocation samples were denied. The revocation sample batch finished in 121191418 ns, inside the 1 s bound. After a 5.1 s heartbeat age, both a read and a write returned HTTP 503, which is not the healthy refund's HTTP 403, and the handler saw no new arrival. The positive read-continues case was not observed. A rolling 30-day multi-gateway percentile was not collected and is not claimed.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/f55e6bc21fb39c94f19ddc52e1e69b18d2860232/docs/traceability/envoy-isolated/report.json"
     },
     "RC-7": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "With the WAL replicas refusing, all 12 gateway samples were errors and the handler read count did not increase. The baseline handler still completed. This run restores the replicas in-process; it does not kill and restart the process.",
+      "conditions": "Partial scope: in-process replica refusal only. With the WAL replicas refusing, all 12 gateway samples were errors and the handler read count did not increase. The baseline handler still completed. This run sets the replicas back to acknowledging in-process. It does not kill the process, restart it, or exercise a high-impact dispatch.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/f55e6bc21fb39c94f19ddc52e1e69b18d2860232/docs/traceability/envoy-isolated/report.json"
     },
     "RC-8": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
@@ -184,23 +193,25 @@
     "RC-9": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "Reconcile joined the live read's WAL intent, mint and outcome. The receipt id in the clean check was that outcome's operation id, not a receipt read from a spool. With that id, reconcile returned 0 findings. The same records with the receipt omitted returned a CommittedWithoutReceipt finding. The same records with the intent omitted returned OutcomeWithoutIntent findings.",
+      "conditions": "Partial scope: WAL records only, not a spool receipt. Reconcile joined the live read's WAL intent, mint and outcome. The receipt id in the clean check was that outcome's operation id, copied from the outcome, not a receipt read from a spool. With that id, reconcile returned 0 findings. The same records with the receipt omitted returned a CommittedWithoutReceipt finding. The same records with the intent omitted returned OutcomeWithoutIntent findings.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/f55e6bc21fb39c94f19ddc52e1e69b18d2860232/docs/traceability/envoy-isolated/report.json"
     },
     "RC-10": {
       "candidate": {
         "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
         "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "12 successful gateway reads and 12 baseline handler reads on one host. Each arm records its own start offsets; they are not one shared replay. Gateway p50 19336255 ns, p95 20622459 ns, p99 20622459 ns. Baseline p99 19135 ns. Added p99 20603324 ns. Exchange unavailable: 12 errors, gateway p99 5004696203 ns. WAL unavailable: 12 errors, gateway p99 5223332 ns. Revocation: 12 denials, gateway p99 3029548 ns. The behaviour detector caps consecutive use of one tool, so the sample is 12 distinct records across 4 delegation trees. The 15 percent design target was not met and is not claimed.",
-      "outcome": "pass",
+      "conditions": "Measured on the isolated single-host Envoy environment. n=12 per arm, so nearest-rank p95 and p99 are the maximum. 12 successful gateway reads and 12 baseline handler reads. Gateway p50 19336255 ns, p95 20622459 ns, p99 20622459 ns, max 20622459 ns. Baseline p99 19135 ns, max 19135 ns. Added p99 20603324 ns. The 15 percent design target was not met. Exchange unavailable: 12 errors, gateway p99 and max 5004696203 ns. WAL unavailable: 12 errors, gateway p99 and max 5223332 ns. Revocation: 12 denials, gateway p99 and max 3029548 ns. Each arm records its own start offsets.",
+      "outcome": "fail",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/f55e6bc21fb39c94f19ddc52e1e69b18d2860232/docs/traceability/envoy-isolated/report.json"
     }
   }

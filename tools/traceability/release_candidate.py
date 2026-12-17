@@ -62,15 +62,25 @@ def verify_role(role: str, trusted: Path, proofs: Path, record: bytes, namespace
 
 
 def review_record(build: dict, dashboard: dict, deployment: Path, environment: str, proofs: Path) -> bytes:
+    recorded = dashboard["candidate"] if isinstance(dashboard.get("candidate"), dict) else {}
     candidate = {
         "commit": build["commit"],
         "deployment_sha256": digest(deployment, 32 << 20),
         "environment": environment,
     }
+    if "tree" in recorded:
+        candidate["tree"] = recorded["tree"]
     claims = acceptance.release_observations(dashboard, candidate)
+    # Observation captures identify the deployment without the source tree.
+    # The tree stays on the dashboard candidate checked above.
+    proofs_candidate = {
+        "commit": candidate["commit"],
+        "deployment_sha256": candidate["deployment_sha256"],
+        "environment": candidate["environment"],
+    }
     # A stable reference can still serve different bytes after review. Sign
     # the exact report or signed evidence index for each claim as well.
-    reports = qualify_1a.collect(proofs, candidate, claims)["reports_sha256"]
+    reports = qualify_1a.collect(proofs, proofs_candidate, claims)["reports_sha256"]
     return encode({
         "schema": REVIEW, "build": build, "candidate": candidate,
         "claims": claims, "reports_sha256": reports,

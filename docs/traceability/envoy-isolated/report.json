@@ -1,5 +1,33 @@
 {
   "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+  "tree": "dfccc50ab714db875c95689e95d881cf65df2119",
+  "sample_accounting": {
+    "n": 12,
+    "percentile_method": "nearest-rank",
+    "note": "With 12 samples, nearest-rank p95 and p99 are the maximum of that arm.",
+    "arms": {
+      "normal": {
+        "n": 12,
+        "gateway_max_ns": 20622459,
+        "baseline_max_ns": 19135
+      },
+      "exchange": {
+        "n": 12,
+        "gateway_max_ns": 5004696203,
+        "baseline_max_ns": 43223
+      },
+      "wal": {
+        "n": 12,
+        "gateway_max_ns": 5223332,
+        "baseline_max_ns": 23589
+      },
+      "revocation": {
+        "n": 12,
+        "gateway_max_ns": 3029548,
+        "baseline_max_ns": 16274
+      }
+    }
+  },
   "environment": "isolated-netns-envoy-1.40.2",
   "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
   "harness_sha256": "5cbba687571603a2d5f6208acd420a9297ed681296593eb47cd346f4202d9088",
