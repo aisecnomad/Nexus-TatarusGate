@@ -43,6 +43,15 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          # The frozen builder uses a private HOME. Keep the reviewed toolchain
+          # location explicit so rustup does not look in that empty directory.
+          rustup_home=$(rustup show home)
+          case "$rustup_home" in
+            /*) ;;
+            *) echo 'Rustup home must be an absolute path' >&2; exit 1 ;;
+          esac
+          test -d "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
           cargo +1.100.0 fetch --locked --target x86_64-unknown-linux-gnu
       - name: Build each service from the exact clean source with frozen offline Cargo
         run: |
