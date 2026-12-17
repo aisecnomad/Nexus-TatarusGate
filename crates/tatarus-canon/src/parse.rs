@@ -191,7 +191,7 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Value, ParseError> {
         if let Reading::Done(result) =
             read_document(serde_json::Deserializer::from_str(text), &session, limits)
         {
-            return result;
+            return malformed_number_first(text, result);
         }
     }
 
@@ -213,9 +213,242 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Value, ParseError> {
         &session,
         limits,
     ) {
-        Reading::Done(result) => result,
+        Reading::Done(result) => malformed_number_first(text, result),
         Reading::NeedsTokenText => Err(ParseError::Syntax { line: 0, column: 0 }),
     }
+}
+
+/// A number-continuation character (`+`, `-`, `.`, `e`, `E`, a digit) hard
+/// against a complete number token makes the token malformed JSON:
+/// `3736820238493+`, `[2861e21669614E0984786]`, `[1e17.]`. Grammar is
+/// judged before the profile's number rules, so that is `Syntax`, never
+/// `NumberOutOfRange` or `TrailingData` (differential fuzzing,
+/// 2026-12-17). The tokenizer stops at the end of the well-formed prefix,
+/// so without this the same input reports the profile refusal or the
+/// trailing data instead. Only a malformed token at or before the
+/// reported refusal overrides it, so an earlier violation still wins.
+fn malformed_number_first(
+    text: &str,
+    result: Result<Value, ParseError>,
+) -> Result<Value, ParseError> {
+    let Err(error) = result else {
+        return result;
+    };
+    let (line, column, trailing) = match error {
+        ParseError::NumberOutOfRange { line, column } => (line, column, false),
+        ParseError::TrailingData { line, column } => (line, column, true),
+        ParseError::TooLarge { .. }
+        | ParseError::ByteOrderMark
+        | ParseError::InvalidUtf8 { .. }
+        | ParseError::TooDeep { .. }
+        | ParseError::TooManyNodes { .. }
+        | ParseError::DuplicateKey { .. }
+        | ParseError::Syntax { .. } => return Err(error),
+    };
+    // Trailing data is malformed-number syntax only when the continuation
+    // is hard against the value (`3736820238493+`); a malformed token
+    // inside the trailing data itself (`[1e21]0e]`) stays trailing data.
+    // A profile number refusal is syntax when the first number token
+    // that breaks a rule is the malformed one, not an earlier token the
+    // profile refuses (`[9007199254740996,1.]` stays unsafe-number).
+    match first_number_violation(text) {
+        Some(continuation) if !trailing || continuation == first_value_end(text) => {
+            Err(ParseError::Syntax { line, column })
+        }
+        _ => Err(error),
+    }
+}
+
+/// Continuation offset of the first malformed number token, if it is
+/// also the first number token that breaks any rule. Scanning outside
+/// strings, tokens are judged in document order: a well-formed token
+/// the profile refuses ends the scan with no malformed verdict, because
+/// that refusal is the first violation.
+fn first_number_violation(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while let Some(&byte) = bytes.get(i) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        let starts_number = byte.is_ascii_digit()
+            || (byte == b'-'
+                && bytes
+                    .get(i.saturating_add(1))
+                    .is_some_and(u8::is_ascii_digit));
+        if !starts_number {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let mut end = i;
+        while bytes
+            .get(end)
+            .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+        {
+            end = end.saturating_add(1);
+        }
+        let run = bytes.get(i..end)?;
+        match json_number_prefix(run) {
+            Some(prefix) if prefix < end.saturating_sub(i) => {
+                return Some(i.saturating_add(prefix));
+            }
+            Some(_) if text.get(i..end).is_some_and(token_profile_refused) => {
+                return None;
+            }
+            Some(_) | None => {}
+        }
+        i = end;
+    }
+    None
+}
+
+/// Whether the profile refuses a well-formed number token, mirroring
+/// the checks in `visit::Session` so the scan above judges tokens by
+/// the same rules the parser applied.
+fn token_profile_refused(token: &str) -> bool {
+    if token.len() > MAX_NUMBER_SPELLING {
+        return true;
+    }
+    let Ok(x) = token.parse::<f64>() else {
+        return true;
+    };
+    if !x.is_finite() {
+        return true;
+    }
+    if x.abs() < 9_007_199_254_740_992.0 {
+        return false;
+    }
+    if x.abs() < 1e21 || token.len() > 64 {
+        return true;
+    }
+    let Ok(number) = crate::number::Number::from_f64(x) else {
+        return true;
+    };
+    let mut buffer = ryu_js::Buffer::new();
+    let canonical = number.canonical_text(&mut buffer);
+    if crate::spelling::is_plain_integer(token) {
+        canonical != token
+    } else {
+        !crate::spelling::same_value(token, canonical)
+    }
+}
+
+fn json_number_prefix(run: &[u8]) -> Option<usize> {
+    let mut i = usize::from(run.first() == Some(&b'-'));
+    let digits = |mut at: usize| {
+        while run.get(at).is_some_and(u8::is_ascii_digit) {
+            at = at.saturating_add(1);
+        }
+        at
+    };
+    match run.get(i) {
+        Some(b'0') => i = i.saturating_add(1),
+        Some(b'1'..=b'9') => i = digits(i),
+        Some(_) | None => return None,
+    }
+    if run.get(i) == Some(&b'.') && run.get(i.saturating_add(1)).is_some_and(u8::is_ascii_digit) {
+        i = digits(i.saturating_add(1));
+    }
+    if matches!(run.get(i), Some(b'e' | b'E')) {
+        let mut j = i.saturating_add(1);
+        if matches!(run.get(j), Some(b'+' | b'-')) {
+            j = j.saturating_add(1);
+        }
+        if run.get(j).is_some_and(u8::is_ascii_digit) {
+            i = digits(j);
+        }
+    }
+    Some(i)
+}
+
+/// Byte offset just past the first complete JSON value, skipping
+/// leading whitespace. Only called when the parser already accepted a
+/// value and refused what follows, so the scan may assume the value is
+/// well-formed; a number value ends at its well-formed prefix, which is
+/// where a malformed continuation would sit.
+fn first_value_end(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i = i.saturating_add(1);
+    }
+    match bytes.get(i) {
+        Some(b'"') => string_end(bytes, i),
+        Some(b'[' | b'{') => {
+            let mut depth = 0usize;
+            while let Some(&byte) = bytes.get(i) {
+                match byte {
+                    b'"' => {
+                        i = string_end(bytes, i);
+                        continue;
+                    }
+                    b'[' | b'{' => depth = depth.saturating_add(1),
+                    b']' | b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return i.saturating_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+                i = i.saturating_add(1);
+            }
+            i
+        }
+        Some(b'-') | Some(b'0'..=b'9') => {
+            let mut end = i;
+            while bytes.get(end).is_some_and(|b| {
+                b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')
+            }) {
+                end = end.saturating_add(1);
+            }
+            match bytes.get(i..end).and_then(json_number_prefix) {
+                Some(prefix) => i.saturating_add(prefix),
+                None => end,
+            }
+        }
+        Some(_) => {
+            // true, false or null: letters only.
+            while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+                i = i.saturating_add(1);
+            }
+            i
+        }
+        None => i,
+    }
+}
+
+/// Byte offset just past the string starting at `start` (its opening
+/// quote), or the end of input if it never closes.
+fn string_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start.saturating_add(1);
+    let mut escaped = false;
+    while let Some(&byte) = bytes.get(i) {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    i
 }
 
 fn has_oversized_unquoted_number_run(text: &str) -> bool {
@@ -583,6 +816,49 @@ mod tests {
         }
         assert!(matches!(
             strict("1e30 x"),
+            Err(ParseError::TrailingData { .. })
+        ));
+    }
+
+    #[test]
+    fn a_malformed_number_token_is_syntax_not_a_profile_refusal() {
+        // Differential fuzzing, 2026-12-17: a continuation character hard
+        // against a complete token is grammar, judged before the number
+        // rules and before trailing data.
+        for text in [
+            "3736820238493+",
+            "[2861e21669614E0984786]",
+            "[1e17.]",
+            "[9007199254740992-1]",
+            "221962-",
+        ] {
+            assert!(
+                matches!(strict(text), Err(ParseError::Syntax { .. })),
+                "{text}: {:?}",
+                strict(text)
+            );
+        }
+        // An earlier profile refusal still wins over a later malformed
+        // token, and a separated second value is still trailing data.
+        assert!(matches!(
+            strict("[1e17,1+]"),
+            Err(ParseError::NumberOutOfRange { .. })
+        ));
+        assert!(matches!(
+            strict("[9007199254740996,1.]"),
+            Err(ParseError::NumberOutOfRange { .. })
+        ));
+        // A malformed token inside the trailing data stays trailing data.
+        assert!(matches!(
+            strict("[1e21]0e]"),
+            Err(ParseError::TrailingData { .. })
+        ));
+        assert!(matches!(
+            strict("[\"x\"]\\u021]"),
+            Err(ParseError::TrailingData { .. })
+        ));
+        assert!(matches!(
+            strict("1e30 1e30"),
             Err(ParseError::TrailingData { .. })
         ));
     }

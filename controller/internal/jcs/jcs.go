@@ -98,26 +98,43 @@ func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 		return nil, fmt.Errorf("%w: invalid utf-8", ErrInvalidUTF8)
 	}
 	// encoding/json silently replaces a lone surrogate escape with U+FFFD, which
-	// would make distinct strings share one canonical form. Refuse them first.
-	if err := rejectLoneSurrogates(data); err != nil {
-		return nil, err
-	}
+	// would make distinct strings share one canonical form, so lone surrogates
+	// are refused. The scan only locates the first one: the refusal must not
+	// outrank an earlier violation, because the profile reports the first rule
+	// the input breaks (as the Rust canonicaliser does). A lone surrogate
+	// before the point where parsing failed is therefore reported instead of
+	// the parse error; one after it is not.
+	loneAt, loneErr := firstLoneSurrogate(data)
 
 	nodes := 0
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	val, err := parseValue(dec, 0, maxDepth, &nodes, maxNodes)
+	val, err := parseValue(data, dec, 0, maxDepth, &nodes, maxNodes)
 	if err != nil {
+		if loneErr != nil && loneSurrogateFirst(loneAt, err, dec, data) {
+			return nil, loneErr
+		}
 		return nil, err
 	}
-	// Reject any trailing tokens.
+	if loneErr != nil && int64(loneAt) <= dec.InputOffset() {
+		return nil, loneErr
+	}
+	// Reject any trailing tokens. A digit hard against the value's last
+	// digit is a leading-zero number (01), which the grammar refuses as
+	// syntax, not trailing data; encoding/json tokenises it as 0 then 1.
+	valueEnd := dec.InputOffset()
 	if tok, err := dec.Token(); err != io.EOF {
+		if valueEnd > 0 && valueEnd < int64(len(data)) &&
+			data[valueEnd-1] >= '0' && data[valueEnd-1] <= '9' &&
+			data[valueEnd] >= '0' && data[valueEnd] <= '9' {
+			return nil, fmt.Errorf("%w: leading zero in number", ErrMalformedJSON)
+		}
 		return nil, fmt.Errorf("%w: unexpected trailing token %v", ErrTrailingData, tok)
 	}
 	return val, nil
 }
 
-func parseValue(dec *json.Decoder, depth, maxDepth int, nodes *int, maxNodes int) (any, error) {
+func parseValue(data []byte, dec *json.Decoder, depth, maxDepth int, nodes *int, maxNodes int) (any, error) {
 	if depth > maxDepth {
 		return nil, fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
 	}
@@ -126,9 +143,9 @@ func parseValue(dec *json.Decoder, depth, maxDepth int, nodes *int, maxNodes int
 	}
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrMalformedJSON, err)
+		return nil, fmt.Errorf("%w: %w", ErrMalformedJSON, err)
 	}
-	return parseToken(dec, tok, depth, maxDepth, nodes, maxNodes)
+	return parseToken(data, dec, tok, depth, maxDepth, nodes, maxNodes)
 }
 
 func countNode(nodes *int, maxNodes int) error {
@@ -141,7 +158,7 @@ func countNode(nodes *int, maxNodes int) error {
 	return nil
 }
 
-func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *int, maxNodes int) (any, error) {
+func parseToken(data []byte, dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *int, maxNodes int) (any, error) {
 	switch t := tok.(type) {
 	case json.Delim:
 		switch t {
@@ -153,7 +170,7 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *i
 			for dec.More() {
 				ktok, err := dec.Token()
 				if err != nil {
-					return nil, fmt.Errorf("%w: %v", ErrMalformedJSON, err)
+					return nil, fmt.Errorf("%w: %w", ErrMalformedJSON, err)
 				}
 				key, ok := ktok.(string)
 				if !ok {
@@ -162,10 +179,17 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *i
 				if err := countNode(nodes, maxNodes); err != nil {
 					return nil, err
 				}
+				if key == "$serde_json::private::Number" {
+					// The Rust canonicaliser refuses this member name so a
+					// serde_json arbitrary_precision build cannot read a number
+					// as an object; refuse it here too so the profile has one
+					// verdict (difffuzz, 2026-12-17).
+					return nil, fmt.Errorf("%w: reserved member name", ErrMalformedJSON)
+				}
 				if _, exists := obj[key]; exists {
 					return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
 				}
-				val, err := parseValue(dec, depth+1, maxDepth, nodes, maxNodes)
+				val, err := parseValue(data, dec, depth+1, maxDepth, nodes, maxNodes)
 				if err != nil {
 					return nil, err
 				}
@@ -182,7 +206,7 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *i
 			}
 			arr := make([]any, 0)
 			for dec.More() {
-				val, err := parseValue(dec, depth+1, maxDepth, nodes, maxNodes)
+				val, err := parseValue(data, dec, depth+1, maxDepth, nodes, maxNodes)
 				if err != nil {
 					return nil, err
 				}
@@ -197,6 +221,13 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *i
 			return nil, fmt.Errorf("%w: unexpected delimiter %q", ErrMalformedJSON, t)
 		}
 	case json.Number:
+		if end := dec.InputOffset(); end < int64(len(data)) &&
+			strings.ContainsRune("+-.eE0123456789", rune(data[end])) {
+			// A number-continuation character hard against the token is
+			// a grammar error, judged before the profile's number rules:
+			// 1e17. and 9007199254740992-1 are syntax, not unsafe-number.
+			return nil, fmt.Errorf("%w: malformed number", ErrMalformedJSON)
+		}
 		if _, err := parseSafeNumber(string(t)); err != nil {
 			return nil, err
 		}
@@ -590,6 +621,108 @@ func writeSafeUint(buf *bytes.Buffer, v uint64) error {
 	return nil
 }
 
+// parseFloatMantissaLimit is the mantissa length, in decimal digits, up to
+// which strconv.ParseFloat is trusted. Go 1.26's ParseFloat misreads
+// integer-form mantissas longer than 800 digits (every digit past 800
+// divides the value by 10: an 801-digit "1" followed by 800 zeros with
+// e-800 parses as 0.1 instead of 1), so longer mantissas take an exact
+// math/big.Rat parse instead. Both spellings of the same value must
+// canonicalise identically, whatever their length.
+const parseFloatMantissaLimit = 800
+
+// mantissaDigitCount counts the decimal digits of a JSON number's mantissa
+// (integer and fraction digits, zeros included), stopping at the exponent
+// marker.
+func mantissaDigitCount(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == 'e' || c == 'E':
+			return n
+		case c >= '0' && c <= '9':
+			n++
+		}
+	}
+	return n
+}
+
+// parseFiniteDouble parses a JSON number spelling to its nearest float64,
+// ties to even. Mantissas up to parseFloatMantissaLimit digits go to
+// strconv.ParseFloat; longer ones are parsed exactly with math/big.Rat,
+// whose Float64 conversion rounds to the same nearest-even double as the
+// Python and Rust oracles. Overflow and underflow are answered from
+// magnitude bounds before the exact parse, so a hostile spelling under the
+// 4096-byte literal cap with an astronomically large exponent cannot make
+// it compute an astronomically large power.
+func parseFiniteDouble(s string) (float64, error) {
+	if mantissaDigitCount(s) <= parseFloatMantissaLimit {
+		return strconv.ParseFloat(s, 64)
+	}
+	neg := s[0] == '-'
+	body := s
+	if neg {
+		body = s[1:]
+	}
+	mant, expText := body, ""
+	if e := strings.IndexAny(body, "eE"); e >= 0 {
+		mant, expText = body[:e], body[e+1:]
+	}
+	intDigits, fracDigits := len(mant), 0
+	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		intDigits, fracDigits = dot, len(mant)-dot-1
+	}
+	sign := 1.0
+	if neg {
+		sign = -1.0
+	}
+	// A zero mantissa is zero whatever the exponent says; the digit scan
+	// below would otherwise divide by the fraction length of a nonzero
+	// mantissa it does not have.
+	if strings.Trim(mant, "0.") == "" {
+		return math.Copysign(0, sign), nil
+	}
+	if expText != "" {
+		exp, err := strconv.Atoi(expText)
+		if err != nil {
+			// The exponent is out of int range; no mantissa this side
+			// of the literal cap survives that magnitude.
+			if exp < 0 || strings.HasPrefix(expText, "-") {
+				return math.Copysign(0, sign), nil
+			}
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+		// The value v satisfies 10^(intDigits+exp-fracDigits-1) <= v
+		// < 10^(intDigits+exp) when the mantissa is nonzero, because a
+		// leading digit is at least 1 and trailing fraction digits only
+		// weaken the lower bound. An exponent past these bounds keeps
+		// them decisive for any mantissa length the cap admits.
+		if exp > 10000 {
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+		if exp < -10000 {
+			return math.Copysign(0, sign), nil
+		}
+		hi := int64(intDigits) + int64(exp)
+		lo := hi - int64(fracDigits) - 1
+		if hi <= -400 {
+			// v < 10^-400 rounds to zero, as every double parser reads it.
+			return math.Copysign(0, sign), nil
+		}
+		if lo >= 311 {
+			// v >= 10^310 exceeds the finite double range.
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		// Not a spelling the exact parser accepts; ParseFloat keeps the
+		// refusal semantics.
+		return strconv.ParseFloat(s, 64)
+	}
+	f, _ := r.Float64()
+	return f, nil
+}
+
 // parseSafeNumber applies the V9 Range profile before a token loses its
 // spelling. Number literals exceeding MaxNumberSpelling (4096 bytes) are
 // refused. Values below 2^53 use binary64. The interval [2^53, 1e21)
@@ -599,7 +732,7 @@ func parseSafeNumber(s string) (float64, error) {
 	if len(s) > MaxNumberSpelling {
 		return 0, fmt.Errorf("%w: number literal exceeds %d bytes", ErrUnsafeInteger, MaxNumberSpelling)
 	}
-	f, err := strconv.ParseFloat(s, 64)
+	f, err := parseFiniteDouble(s)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		// The decoder has already accepted the token's grammar, so a
 		// failure here is magnitude, not syntax: the number is not a
@@ -635,12 +768,35 @@ func spellingIsFaithful(s string, f float64) bool {
 	return ok1 && ok2 && written.Cmp(spelled) == 0
 }
 
-// rejectLoneSurrogates scans raw JSON text and refuses any \uD800-\uDBFF not
-// immediately followed by a \uDC00-\uDFFF escape, and any \uDC00-\uDFFF not
-// immediately preceded by a high one. Escaped backslashes are skipped, so the
-// text \\ud800 (a backslash followed by "ud800") is not misread. Malformed
-// \u escapes are left for the decoder to report.
-func rejectLoneSurrogates(data []byte) error {
+// loneSurrogateFirst reports whether the lone surrogate at loneAt is
+// the first violation, given the parse error that stopped the decoder.
+// A grammar error is ordered by its byte offset, re-derived with
+// json.Unmarshal because a streaming Decoder's SyntaxError offset and
+// InputOffset both name the start of the failed token, which precedes
+// a lone surrogate inside it. A profile refusal is ordered by how far
+// the decoder had read when it fired.
+func loneSurrogateFirst(loneAt int, err error, dec *json.Decoder, data []byte) bool {
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) || errors.Is(err, io.ErrUnexpectedEOF) {
+		var value any
+		var grammar *json.SyntaxError
+		if errors.As(json.Unmarshal(data, &value), &grammar) {
+			return int64(loneAt) < grammar.Offset
+		}
+		// No grammar error in the whole input (the decoder stopped at
+		// the end): a lone surrogate anywhere in it came first.
+		return loneAt < len(data)
+	}
+	return int64(loneAt) <= dec.InputOffset()
+}
+
+// firstLoneSurrogate scans raw JSON text for the first \uD800-\uDBFF not
+// immediately followed by a \uDC00-\uDFFF escape, or \uDC00-\uDFFF not
+// immediately preceded by a high one, returning its byte offset and the
+// refusal. Escaped backslashes are skipped, so the text \\ud800 (a
+// backslash followed by "ud800") is not misread. Malformed \u escapes are
+// left for the decoder to report.
+func firstLoneSurrogate(data []byte) (int, error) {
 	inString := false
 	for i := 0; i < len(data); i++ {
 		c := data[i]
@@ -655,7 +811,7 @@ func rejectLoneSurrogates(data []byte) error {
 			inString = false
 		case '\\':
 			if i+1 >= len(data) {
-				return nil
+				return -1, nil
 			}
 			if data[i+1] != 'u' {
 				i++ // skip the escaped character, including \\ and \"
@@ -663,7 +819,7 @@ func rejectLoneSurrogates(data []byte) error {
 			}
 			u, ok := hex4(data, i+2)
 			if !ok {
-				return nil // the decoder rejects a malformed escape
+				return -1, nil // the decoder rejects a malformed escape
 			}
 			switch {
 			case u >= 0xD800 && u <= 0xDBFF:
@@ -673,14 +829,14 @@ func rejectLoneSurrogates(data []byte) error {
 						continue
 					}
 				}
-				return fmt.Errorf("%w: high surrogate without a following low surrogate at byte %d", ErrLoneSurrogate, i)
+				return i, fmt.Errorf("%w: high surrogate without a following low surrogate at byte %d", ErrLoneSurrogate, i)
 			case u >= 0xDC00 && u <= 0xDFFF:
-				return fmt.Errorf("%w: low surrogate without a preceding high surrogate at byte %d", ErrLoneSurrogate, i)
+				return i, fmt.Errorf("%w: low surrogate without a preceding high surrogate at byte %d", ErrLoneSurrogate, i)
 			}
 			i += 5
 		}
 	}
-	return nil
+	return -1, nil
 }
 
 func hex4(data []byte, at int) (rune, bool) {

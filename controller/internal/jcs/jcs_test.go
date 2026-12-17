@@ -210,6 +210,58 @@ func TestRangeProfileNumbers(t *testing.T) {
 	}
 }
 
+// Go 1.26's strconv.ParseFloat misreads integer-form mantissas longer than
+// 800 decimal digits (every digit past 800 divides the value by 10), which
+// let an unsafe magnitude reach the safe band dressed as a smaller value.
+// Long mantissas must parse exactly, as the Python and Rust oracles do.
+func TestLongMantissaSpellingsParseExactly(t *testing.T) {
+	accepted := map[string]string{
+		`[` + `1` + strings.Repeat(`0`, 799) + `e-799]`:                `[1]`, // 800 digits: the last length ParseFloat reads correctly
+		`[` + `1` + strings.Repeat(`0`, 800) + `e-800]`:                `[1]`, // 801 digits: the exact path
+		`[0.` + strings.Repeat(`0`, 800) + `1e801]`:                    `[1]`, // fraction-form mantissa
+		`[0.` + strings.Repeat(`0`, 800) + `1e807]`:                    `[1000000]`,
+		`[` + strings.Repeat(`1234567890`, 90) + `5e-901]`:             `[0.12345678901234568]`, // nontrivial rounding
+		`[` + `9007199254740991` + strings.Repeat(`0`, 790) + `e-790]`: `[9007199254740991]`,    // largest safe integer, long spelling
+		`[` + `1` + strings.Repeat(`0`, 800) + `e-1200]`:               `[0]`,                   // underflow on the exact path
+		`[-` + `1` + strings.Repeat(`0`, 800) + `e-800]`:               `[-1]`,                  // sign preserved
+	}
+	for in, want := range accepted {
+		got, err := canon(t, in)
+		if err != nil || got != want {
+			t.Errorf("%d-byte input: got %q err=%v, want %q", len(in), got, err, want)
+			continue
+		}
+		again, err := canon(t, got)
+		if err != nil || again != got {
+			t.Errorf("canonical output %q is not a fixed point (%q, %v)", got, again, err)
+		}
+	}
+	refused := []string{
+		`[` + `9007199254740993` + strings.Repeat(`0`, 790) + `e-790]`, // unsafe integer dressed as a small value
+		`[` + `9007199254740992` + strings.Repeat(`0`, 790) + `e-790]`, // band edge, long spelling
+		`[` + `1` + strings.Repeat(`0`, 800) + `e200]`,                 // overflow on the exact path
+	}
+	for _, in := range refused {
+		if out, err := canon(t, in); !errors.Is(err, jcs.ErrUnsafeInteger) {
+			t.Errorf("%d-byte input: want ErrUnsafeInteger, got out=%q err=%v", len(in), out, err)
+		}
+	}
+	// A long mantissa with an exponent beyond int range must answer from
+	// magnitude bounds, not by computing the power: the spellings stay
+	// under the 4 KiB literal cap, so they are reachable input.
+	if out, err := canon(t, `[`+`1`+strings.Repeat(`0`, 800)+`e9999999999999999999]`); !errors.Is(err, jcs.ErrUnsafeInteger) {
+		t.Errorf("huge positive exponent: want ErrUnsafeInteger, got out=%q err=%v", out, err)
+	}
+	for _, in := range []string{
+		`[` + `1` + strings.Repeat(`0`, 800) + `e-9999999999999999999]`, // underflow from bounds
+		`[0.` + strings.Repeat(`0`, 800) + `e9999999999999999999]`,      // zero mantissa beats the exponent
+	} {
+		if got, err := canon(t, in); err != nil || got != `[0]` {
+			t.Errorf("%d-byte input: want [0], got %q err=%v", len(in), got, err)
+		}
+	}
+}
+
 func TestRangeProfileTypedNumbers(t *testing.T) {
 	refused := []any{
 		float64(1e17), float32(1e17), int64(1e17), int64(1) << 53, uint64(1) << 53,

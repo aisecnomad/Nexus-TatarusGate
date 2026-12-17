@@ -15,6 +15,7 @@ package jcs
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -64,17 +65,30 @@ func Canonicalize(raw []byte) ([]byte, error) {
 	if !utf8.Valid(raw) {
 		return nil, refuse("input is not valid UTF-8")
 	}
-	if err := rejectLoneSurrogates(raw); err != nil {
-		return nil, err
-	}
+	// Lone surrogates are refused, but the scan only locates the first
+	// one: the profile reports the first rule the input breaks, so a
+	// lone surrogate must not outrank an earlier violation.
+	loneAt, loneErr := firstLoneSurrogate(raw)
 	nodes := 0
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	value, err := parseValue(dec, 0, &nodes)
+	value, err := parseValue(raw, dec, 0, &nodes)
 	if err != nil {
+		if loneErr != nil && loneSurrogateFirst(loneAt, err, dec, raw) {
+			return nil, loneErr
+		}
 		return nil, err
 	}
+	if loneErr != nil && int64(loneAt) <= dec.InputOffset() {
+		return nil, loneErr
+	}
+	valueEnd := dec.InputOffset()
 	if _, err := dec.Token(); err != io.EOF {
+		if valueEnd > 0 && valueEnd < int64(len(raw)) &&
+			raw[valueEnd-1] >= '0' && raw[valueEnd-1] <= '9' &&
+			raw[valueEnd] >= '0' && raw[valueEnd] <= '9' {
+			return nil, refuse("leading zero in number")
+		}
 		return nil, refuse("trailing data after the JSON value")
 	}
 	var buf bytes.Buffer
@@ -92,7 +106,7 @@ func chargeNode(nodes *int) error {
 	return nil
 }
 
-func parseValue(dec *json.Decoder, depth int, nodes *int) (any, error) {
+func parseValue(raw []byte, dec *json.Decoder, depth int, nodes *int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, refuse("invalid JSON")
@@ -104,13 +118,17 @@ func parseValue(dec *json.Decoder, depth int, nodes *int) (any, error) {
 	case json.Delim:
 		switch t {
 		case '{':
-			return parseObject(dec, depth, nodes)
+			return parseObject(raw, dec, depth, nodes)
 		case '[':
-			return parseArray(dec, depth, nodes)
+			return parseArray(raw, dec, depth, nodes)
 		default:
 			return nil, refuse("unexpected delimiter")
 		}
 	case json.Number:
+		if end := dec.InputOffset(); end < int64(len(raw)) &&
+			strings.ContainsRune("+-.eE0123456789", rune(raw[end])) {
+			return nil, refuse("malformed number")
+		}
 		if len(t.String()) > maxNumberSpelling {
 			return nil, refuse("number literal is too long")
 		}
@@ -130,7 +148,7 @@ func parseValue(dec *json.Decoder, depth int, nodes *int) (any, error) {
 	}
 }
 
-func parseObject(dec *json.Decoder, depth int, nodes *int) ([]pair, error) {
+func parseObject(raw []byte, dec *json.Decoder, depth int, nodes *int) ([]pair, error) {
 	if depth >= maxDepth {
 		return nil, refuse("JSON nesting exceeds the depth limit")
 	}
@@ -145,6 +163,12 @@ func parseObject(dec *json.Decoder, depth int, nodes *int) ([]pair, error) {
 		if !ok {
 			return nil, refuse("object key must be a string")
 		}
+		if key == "$serde_json::private::Number" {
+			// Refused by the Rust canonicaliser (serde_json
+			// arbitrary_precision guard); refuse everywhere so the
+			// profile has one verdict (difffuzz, 2026-12-17).
+			return nil, refuse("reserved member name")
+		}
 		if _, dup := seen[key]; dup {
 			return nil, refuse("duplicate object key")
 		}
@@ -152,7 +176,7 @@ func parseObject(dec *json.Decoder, depth int, nodes *int) ([]pair, error) {
 		if err := chargeNode(nodes); err != nil {
 			return nil, err
 		}
-		value, err := parseValue(dec, depth+1, nodes)
+		value, err := parseValue(raw, dec, depth+1, nodes)
 		if err != nil {
 			return nil, err
 		}
@@ -168,13 +192,13 @@ func parseObject(dec *json.Decoder, depth int, nodes *int) ([]pair, error) {
 	return pairs, nil
 }
 
-func parseArray(dec *json.Decoder, depth int, nodes *int) ([]any, error) {
+func parseArray(raw []byte, dec *json.Decoder, depth int, nodes *int) ([]any, error) {
 	if depth >= maxDepth {
 		return nil, refuse("JSON nesting exceeds the depth limit")
 	}
 	items := []any{}
 	for dec.More() {
-		item, err := parseValue(dec, depth+1, nodes)
+		item, err := parseValue(raw, dec, depth+1, nodes)
 		if err != nil {
 			return nil, err
 		}
@@ -190,8 +214,110 @@ func parseArray(dec *json.Decoder, depth int, nodes *int) ([]any, error) {
 	return items, nil
 }
 
+// parseFloatMantissaLimit is the mantissa length, in decimal digits, up to
+// which strconv.ParseFloat is trusted. Go 1.26's ParseFloat misreads
+// integer-form mantissas longer than 800 digits (every digit past 800
+// divides the value by 10: an 801-digit "1" followed by 800 zeros with
+// e-800 parses as 0.1 instead of 1), so longer mantissas take an exact
+// math/big.Rat parse instead. Both spellings of the same value must
+// canonicalise identically, whatever their length.
+const parseFloatMantissaLimit = 800
+
+// mantissaDigitCount counts the decimal digits of a JSON number's mantissa
+// (integer and fraction digits, zeros included), stopping at the exponent
+// marker.
+func mantissaDigitCount(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == 'e' || c == 'E':
+			return n
+		case c >= '0' && c <= '9':
+			n++
+		}
+	}
+	return n
+}
+
+// parseFiniteDouble parses a JSON number spelling to its nearest float64,
+// ties to even. Mantissas up to parseFloatMantissaLimit digits go to
+// strconv.ParseFloat; longer ones are parsed exactly with math/big.Rat,
+// whose Float64 conversion rounds to the same nearest-even double as the
+// Python and Rust oracles. Overflow and underflow are answered from
+// magnitude bounds before the exact parse, so a hostile spelling under the
+// literal cap with an astronomically large exponent cannot make it compute
+// an astronomically large power.
+func parseFiniteDouble(s string) (float64, error) {
+	if mantissaDigitCount(s) <= parseFloatMantissaLimit {
+		return strconv.ParseFloat(s, 64)
+	}
+	neg := s[0] == '-'
+	body := s
+	if neg {
+		body = s[1:]
+	}
+	mant, expText := body, ""
+	if e := strings.IndexAny(body, "eE"); e >= 0 {
+		mant, expText = body[:e], body[e+1:]
+	}
+	intDigits, fracDigits := len(mant), 0
+	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		intDigits, fracDigits = dot, len(mant)-dot-1
+	}
+	sign := 1.0
+	if neg {
+		sign = -1.0
+	}
+	// A zero mantissa is zero whatever the exponent says; the digit scan
+	// below would otherwise divide by the fraction length of a nonzero
+	// mantissa it does not have.
+	if strings.Trim(mant, "0.") == "" {
+		return math.Copysign(0, sign), nil
+	}
+	if expText != "" {
+		exp, err := strconv.Atoi(expText)
+		if err != nil {
+			// The exponent is out of int range; no mantissa this side
+			// of the literal cap survives that magnitude.
+			if exp < 0 || strings.HasPrefix(expText, "-") {
+				return math.Copysign(0, sign), nil
+			}
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+		// The value v satisfies 10^(intDigits+exp-fracDigits-1) <= v
+		// < 10^(intDigits+exp) when the mantissa is nonzero, because a
+		// leading digit is at least 1 and trailing fraction digits only
+		// weaken the lower bound. An exponent past these bounds keeps
+		// them decisive for any mantissa length the cap admits.
+		if exp > 10000 {
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+		if exp < -10000 {
+			return math.Copysign(0, sign), nil
+		}
+		hi := int64(intDigits) + int64(exp)
+		lo := hi - int64(fracDigits) - 1
+		if hi <= -400 {
+			// v < 10^-400 rounds to zero, as every double parser reads it.
+			return math.Copysign(0, sign), nil
+		}
+		if lo >= 311 {
+			// v >= 10^310 exceeds the finite double range.
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		// Not a spelling the exact parser accepts; ParseFloat keeps the
+		// refusal semantics.
+		return strconv.ParseFloat(s, 64)
+	}
+	f, _ := r.Float64()
+	return f, nil
+}
+
 func canonicalNumber(token string) (string, error) {
-	value, err := strconv.ParseFloat(token, 64)
+	value, err := parseFiniteDouble(token)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return "", refuse("number is not a finite double")
 	}
@@ -379,10 +505,29 @@ func writeString(buf *bytes.Buffer, text string) {
 	buf.WriteByte('"')
 }
 
-// rejectLoneSurrogates refuses a \u surrogate that is not one half of a pair.
-// An escaped backslash is not the start of a \u escape. A malformed \u is left
-// for the JSON decoder.
-func rejectLoneSurrogates(data []byte) error {
+// loneSurrogateFirst reports whether the lone surrogate at loneAt is
+// the first violation, given the parse error that stopped the decoder.
+// A grammar error is ordered by its byte offset, re-derived with
+// json.Unmarshal because a streaming Decoder's SyntaxError offset and
+// InputOffset both name the start of the failed token. A profile
+// refusal is ordered by how far the decoder had read when it fired.
+func loneSurrogateFirst(loneAt int, err error, dec *json.Decoder, raw []byte) bool {
+	if err.Error() == "invalid JSON" {
+		var value any
+		var grammar *json.SyntaxError
+		if errors.As(json.Unmarshal(raw, &value), &grammar) {
+			return int64(loneAt) < grammar.Offset
+		}
+		return loneAt < len(raw)
+	}
+	return int64(loneAt) <= dec.InputOffset()
+}
+
+// firstLoneSurrogate locates the first \u surrogate that is not one half
+// of a pair, returning its byte offset and the refusal. An escaped
+// backslash is not the start of a \u escape. A malformed \u is left for
+// the JSON decoder.
+func firstLoneSurrogate(data []byte) (int, error) {
 	inString := false
 	for i := 0; i < len(data); i++ {
 		c := data[i]
@@ -400,7 +545,7 @@ func rejectLoneSurrogates(data []byte) error {
 			continue
 		}
 		if i+1 >= len(data) {
-			return nil
+			return -1, nil
 		}
 		if data[i+1] != 'u' {
 			i++
@@ -408,7 +553,7 @@ func rejectLoneSurrogates(data []byte) error {
 		}
 		unit, ok := hex4(data, i+2)
 		if !ok {
-			return nil
+			return -1, nil
 		}
 		if unit >= 0xD800 && unit <= 0xDBFF {
 			if i+11 < len(data) && data[i+6] == '\\' && data[i+7] == 'u' {
@@ -417,14 +562,14 @@ func rejectLoneSurrogates(data []byte) error {
 					continue
 				}
 			}
-			return refuse("high surrogate without its low pair")
+			return i, refuse("high surrogate without its low pair")
 		}
 		if unit >= 0xDC00 && unit <= 0xDFFF {
-			return refuse("low surrogate without its high pair")
+			return i, refuse("low surrogate without its high pair")
 		}
 		i += 5
 	}
-	return nil
+	return -1, nil
 }
 
 func hex4(data []byte, at int) (rune, bool) {
