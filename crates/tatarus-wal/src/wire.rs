@@ -71,6 +71,10 @@ pub struct AppendAck {
     pub replica: SpiffeId,
     /// The position of the record on this replica's log.
     pub position: u64,
+    /// Version of the access document this replica is applying.
+    pub access_version: u64,
+    /// Digest of that access document's signed payload.
+    pub access_digest: Sha256Digest,
 }
 
 /// One record in a page read from a replica.
@@ -135,6 +139,10 @@ pub struct HealthReport {
     /// intent or an outcome of an operation from another instance than the
     /// one that dispatched it.
     pub conflicts_refused: u64,
+    /// Version of the access document this replica is applying.
+    pub access_version: u64,
+    /// Digest of that access document's signed payload.
+    pub access_digest: Sha256Digest,
 }
 
 /// A successful answer: `200` with the canonical JSON of `body`.

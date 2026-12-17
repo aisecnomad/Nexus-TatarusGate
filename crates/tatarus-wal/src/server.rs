@@ -42,7 +42,7 @@
 //! The answer is sent after the record is on disk.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -50,7 +50,7 @@ use http::{Method, Request, Response};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use tatarus_canon::parse_as;
-use tatarus_core::{Clock, Reason, Refusal, SpiffeId, Stage, UnixMillis};
+use tatarus_core::{Clock, Reason, Refusal, Sha256Digest, SpiffeId, Stage, UnixMillis};
 use tatarus_net::{
     BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, read_limited_within,
     strip_untrusted_headers,
@@ -89,6 +89,57 @@ pub struct ReplicaConfig {
     pub clock: Arc<dyn Clock>,
     /// The limits on connections and requests.
     pub limits: ServerLimits,
+    /// Version of the access document these grants came from.
+    pub access_version: u64,
+    /// Digest of that access document.
+    pub access_digest: Sha256Digest,
+    /// First instant the document may be applied. `None` means no start bound.
+    pub access_not_before: Option<UnixMillis>,
+    /// First instant the document must stop being applied. `None` means no expiry.
+    pub access_not_after: Option<UnixMillis>,
+    /// Live copy of the grants. A reload replaces this value; the replica
+    /// reads it on every request. `None` uses the fields above for the life
+    /// of the process.
+    pub publication: Option<Arc<RwLock<PublishedAccess>>>,
+}
+
+/// The grants and document stamp a running replica applies.
+#[derive(Debug, Clone)]
+pub struct PublishedAccess {
+    /// Who may write and read.
+    pub grants: WalAccess,
+    /// Document version.
+    pub version: u64,
+    /// Document digest.
+    pub digest: Sha256Digest,
+    /// Optional start of validity.
+    pub not_before: Option<UnixMillis>,
+    /// Optional end of validity.
+    pub not_after: Option<UnixMillis>,
+}
+
+impl PublishedAccess {
+    /// The stamp carried by `config` at the moment it is built.
+    #[must_use]
+    pub fn from_config(config: &ReplicaConfig) -> Self {
+        Self {
+            grants: config.access.clone(),
+            version: config.access_version,
+            digest: config.access_digest,
+            not_before: config.access_not_before,
+            not_after: config.access_not_after,
+        }
+    }
+
+    fn current(&self, now: UnixMillis) -> bool {
+        if self.not_before.is_some_and(|start| now.0 < start.0) {
+            return false;
+        }
+        if self.not_after.is_some_and(|end| now.0 >= end.0) {
+            return false;
+        }
+        true
+    }
 }
 
 impl ReplicaConfig {
@@ -107,6 +158,7 @@ impl ReplicaConfig {
 struct State {
     store: WalStore,
     config: ReplicaConfig,
+    publication: Arc<RwLock<PublishedAccess>>,
     dropped_bytes_at_open: u64,
 }
 
@@ -128,9 +180,14 @@ where
     S: Future<Output = ()>,
 {
     let limits = config.limits;
+    let publication = config
+        .publication
+        .clone()
+        .unwrap_or_else(|| Arc::new(RwLock::new(PublishedAccess::from_config(&config))));
     let state = Arc::new(State {
         store,
         config,
+        publication,
         dropped_bytes_at_open: opened.log.dropped_bytes,
     });
     let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
@@ -154,7 +211,10 @@ async fn handle(
     strip_untrusted_headers(request.headers_mut(), &[]);
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let access = &state.config.access;
+    let Ok(published) = published(state) else {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    };
+    let access = &published.grants;
     let caller = peer.spiffe_id();
     match (&method, path.as_str()) {
         (&Method::POST, RECORDS_PATH) => {
@@ -189,12 +249,28 @@ fn health(state: &State) -> Response<Full<Bytes>> {
         // monitor must see that, and the quorum client counts it as such.
         return refuse(Reason::RecordUnavailable, Stage::Dispatch);
     }
+    let Ok(published) = published(state) else {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    };
+    if !published.current(state.config.clock.now()) {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    }
     ok_response(&HealthReport {
         replica: state.config.identity.clone(),
         last_position: state.store.last_position(),
         dropped_bytes_at_open: state.dropped_bytes_at_open,
         conflicts_refused: state.store.conflicts_refused(),
+        access_version: published.version,
+        access_digest: published.digest,
     })
+}
+
+fn published(state: &State) -> Result<PublishedAccess, ()> {
+    state
+        .publication
+        .read()
+        .map(|guard| guard.clone())
+        .map_err(|_| ())
 }
 
 /// Reads the body and the one statement it holds, and attributes it.
@@ -226,7 +302,10 @@ async fn append(
         Err(error) => return refuse(error.reason(), Stage::Validate),
     };
     let caller = peer.spiffe_id();
-    if !state.config.access.may_write_kind(caller, record.kind()) {
+    let Ok(published) = published(state) else {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    };
+    if !published.grants.may_write_kind(caller, record.kind()) {
         tracing::debug!(kind = %record.kind(), "refused a statement of a kind the caller may not write");
         return refuse(Reason::RouteForbidden, Stage::Admit);
     }
@@ -278,7 +357,11 @@ async fn append(
     // The kind was judged before the payload was read. What the statement
     // says is judged now that it has been: a person's decision is an outcome
     // that only a resolver may write, and a resolver writes nothing else.
-    if !state.config.access.may_write(caller, verified.statement()) {
+    if !published.current(now) {
+        tracing::warn!("refused a write outside the access document's validity");
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    }
+    if !published.grants.may_write(caller, verified.statement()) {
         tracing::debug!(kind = %verified.statement().kind(), "refused a statement the caller may not write");
         return refuse(Reason::RouteForbidden, Stage::Admit);
     }
@@ -293,6 +376,8 @@ async fn append(
             digest: verified.digest(),
             replica: state.config.identity.clone(),
             position: appended.position,
+            access_version: published.version,
+            access_digest: published.digest,
         }),
         Err(error) => {
             match &error {

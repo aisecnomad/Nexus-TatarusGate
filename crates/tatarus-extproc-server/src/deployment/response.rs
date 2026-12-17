@@ -152,7 +152,11 @@ impl ResponseHooks for RouteResponse {
             .with_engine(|engine| engine.close_operation(operation, outcome, None))
             .map_err(|_| PortFailure::Unavailable)?;
         if let Ok(Some(spool)) = self.shared.receipt_spool() {
-            spool.record_settled(operation, outcome, self.shared.now());
+            spool
+                .record_settled(operation, outcome, self.shared.now())
+                .map_err(|_| PortFailure::Unavailable)?;
+        } else if self.shared.receipt_spool().is_err() {
+            return Err(PortFailure::Unavailable);
         }
         // Only a response that read as one well-formed result is released,
         // re-encoded from the parsed value so that nothing the parser dropped

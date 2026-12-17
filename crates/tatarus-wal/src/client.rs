@@ -253,6 +253,10 @@ pub struct ReplicaAck {
     pub digest: Sha256Digest,
     /// The position of the record on that replica's log.
     pub position: u64,
+    /// Version of the access document the replica applied.
+    pub access_version: u64,
+    /// Digest of that access document.
+    pub access_digest: Sha256Digest,
 }
 
 /// Why one replica did not acknowledge.
@@ -324,18 +328,25 @@ pub(crate) struct QuorumTally {
     expected: Vec<SpiffeId>,
     quorum: usize,
     slots: Vec<Slot>,
+    required_access: Option<(u64, Sha256Digest)>,
 }
 
 impl QuorumTally {
     /// A tally for a record with `digest`, over replicas whose identities
     /// are `expected`, in slot order.
-    pub(crate) fn new(digest: Sha256Digest, expected: Vec<SpiffeId>, quorum: usize) -> Self {
+    pub(crate) fn new(
+        digest: Sha256Digest,
+        expected: Vec<SpiffeId>,
+        quorum: usize,
+        required_access: Option<(u64, Sha256Digest)>,
+    ) -> Self {
         let slots = expected.iter().map(|_| Slot::Waiting).collect();
         Self {
             digest,
             expected,
             quorum,
             slots,
+            required_access,
         }
     }
 
@@ -345,7 +356,11 @@ impl QuorumTally {
     /// acknowledgement that does not count fails the slot: a replica that
     /// answers wrongly is not one to wait for.
     pub(crate) fn ack(&mut self, slot: usize, ack: ReplicaAck) {
-        let counts = ack.digest == self.digest
+        let access_ok = self.required_access.is_none_or(|(version, digest)| {
+            ack.access_version == version && ack.access_digest == digest
+        });
+        let counts = access_ok
+            && ack.digest == self.digest
             && self.expected.get(slot) == Some(&ack.replica)
             && !self
                 .slots
@@ -525,6 +540,8 @@ pub struct WalClient {
     replication: Arc<Replication>,
     transport: Arc<dyn Transport>,
     deadline: Duration,
+    /// When set, only acknowledgements of this access document count.
+    access_requirement: Option<(u64, Sha256Digest)>,
 }
 
 impl fmt::Debug for WalClient {
@@ -556,7 +573,18 @@ impl WalClient {
             replication: Arc::new(replication),
             transport,
             deadline,
+            access_requirement: None,
         }
+    }
+
+    /// Counts an acknowledgement only when it names this access document.
+    ///
+    /// A replica still applying an older document cannot complete the quorum,
+    /// including when two of three replicas have not yet reloaded.
+    #[must_use]
+    pub fn require_access_document(mut self, version: u64, digest: Sha256Digest) -> Self {
+        self.access_requirement = Some((version, digest));
+        self
     }
 
     /// The replication this client runs in.
@@ -592,6 +620,7 @@ impl WalClient {
             digest,
             replicas.iter().map(|r| r.identity.clone()).collect(),
             needed,
+            self.access_requirement,
         );
         let record = Arc::new(record.clone());
         let mut tasks: JoinSet<(usize, Result<ReplicaAck, TransportError>)> = JoinSet::new();
@@ -800,6 +829,8 @@ impl Transport for MtlsTransport {
                 replica: proved,
                 digest: ack.digest,
                 position: ack.position,
+                access_version: ack.access_version,
+                access_digest: ack.access_digest,
             })
         })
     }
@@ -819,6 +850,8 @@ mod tests {
 
     fn ack(replica: u8, digest_n: u8) -> ReplicaAck {
         ReplicaAck {
+            access_version: 1,
+            access_digest: digest(9),
             replica: id(replica),
             digest: digest(digest_n),
             position: 1,
@@ -826,7 +859,7 @@ mod tests {
     }
 
     fn tally() -> QuorumTally {
-        QuorumTally::new(digest(1), vec![id(0), id(1), id(2)], 2)
+        QuorumTally::new(digest(1), vec![id(0), id(1), id(2)], 2, None)
     }
 
     #[test]
@@ -877,7 +910,7 @@ mod tests {
     fn one_replica_cannot_be_counted_in_two_slots() {
         // Even if two slots were configured with one identity, which the
         // configuration refuses, it would count once.
-        let mut t = QuorumTally::new(digest(1), vec![id(0), id(0), id(2)], 2);
+        let mut t = QuorumTally::new(digest(1), vec![id(0), id(0), id(2)], 2, None);
         t.ack(0, ack(0, 1));
         t.ack(1, ack(0, 1));
         assert_eq!(t.acks(), 1);
@@ -911,7 +944,7 @@ mod tests {
 
     #[test]
     fn a_quorum_of_zero_is_never_reached() {
-        let t = QuorumTally::new(digest(1), vec![id(0)], 0);
+        let t = QuorumTally::new(digest(1), vec![id(0)], 0, None);
         assert_ne!(t.status(), TallyStatus::Reached);
     }
 
@@ -1011,5 +1044,28 @@ mod tests {
         };
         assert_eq!(error.reason(), Reason::RecordUnavailable);
         assert_eq!(error.reason().http_status(), 503);
+    }
+
+    #[test]
+    fn acknowledgements_on_an_older_access_document_do_not_form_a_quorum() {
+        let current = digest(2);
+        let mut tally =
+            QuorumTally::new(digest(1), vec![id(0), id(1), id(2)], 2, Some((5, current)));
+        let mut old = ack(0, 1);
+        old.access_version = 4;
+        old.access_digest = digest(8);
+        tally.ack(0, old);
+        let mut also_old = ack(1, 1);
+        also_old.access_version = 4;
+        also_old.access_digest = digest(8);
+        tally.ack(1, also_old);
+        assert_eq!(tally.acks(), 0);
+        assert_eq!(tally.status(), TallyStatus::Impossible);
+        let mut newest = ack(2, 1);
+        newest.access_version = 5;
+        newest.access_digest = current;
+        tally.ack(2, newest);
+        assert_eq!(tally.acks(), 1);
+        assert_eq!(tally.status(), TallyStatus::Impossible);
     }
 }

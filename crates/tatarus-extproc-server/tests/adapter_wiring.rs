@@ -612,7 +612,8 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
         vault_routes,
         "acme.internal",
         world.clock.clone(),
-    );
+    )
+    .expect("vault exchange");
 
     let deployment = Arc::new(
         world.build_deployment_with(
@@ -753,7 +754,21 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         vault_routes,
         "acme.internal",
         world.clock.clone(),
-    );
+    )
+    .expect("vault exchange");
+    exchange
+        .release_authority()
+        .set_oracle(|_, _| Ok(false))
+        .expect("oracle");
+    exchange
+        .release_authority()
+        .authorize(tatarus_extproc_server::deployment::ReleaseGrant {
+            operation: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
+            subject: Subject::parse("usr_0123456789abcdef").unwrap(),
+            backend: backend_name.clone(),
+            request_digest: Sha256Digest::from_bytes([7; 32]),
+        })
+        .expect("grant");
     let slot = FactsSlot::new();
     let mut port = exchange.port(CallExchange {
         trust: &trust,
@@ -826,7 +841,46 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
     };
     assert!(
         port.exchange(&read_req).is_ok(),
-        "read-only request with the same binding should succeed"
+        "read-only request with an authorized release proof should succeed"
+    );
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        port.exchange(&read_req).is_err(),
+        "a replayed release proof must fail closed"
+    );
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+
+    let forged = OperationId::parse("op-00000000-0000-4000-8000-000000000002").unwrap();
+    exchange
+        .release_authority()
+        .authorize(tatarus_extproc_server::deployment::ReleaseGrant {
+            operation: forged.clone(),
+            subject: Subject::parse("usr_0123456789abcdef").unwrap(),
+            backend: backend_name.clone(),
+            request_digest: digest,
+        })
+        .expect("second grant");
+    exchange
+        .release_authority()
+        .revoke(&forged)
+        .expect("revoke");
+    let revoked_req = TokenExchangeRequest {
+        operation: &forged,
+        request_digest: &digest,
+        policy_version: digest,
+        registry_version: 1,
+        target: &read_target,
+        audience: &audience,
+        caller: None,
+        subject_token: None,
+        token: Some(&token_facts),
+        sender_cnf_thumbprint: &cnf,
+        hops_left: 1,
+        trace_id: &trace_id,
+    };
+    assert!(
+        port.exchange(&revoked_req).is_err(),
+        "a revoked operation id must not release a credential"
     );
     assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
 }

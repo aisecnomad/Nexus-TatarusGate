@@ -54,7 +54,10 @@ http-body-util.workspace = true
 hyper.workspace = true
 prost.workspace = true
 rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tatarus-relationship-openfga = { path = "../tatarus-relationship-openfga", version = "0.1.0" }
+tatarus-vault-hashicorp = { path = "../tatarus-vault-hashicorp", version = "0.1.0" }
 tatarus-canon.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

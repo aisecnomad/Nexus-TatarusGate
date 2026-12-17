@@ -127,6 +127,8 @@ fn ack(replica: SpiffeId, digest: Sha256Digest) -> ReplicaAck {
         replica,
         digest,
         position: 1,
+        access_version: 1,
+        access_digest: Sha256Digest::from_bytes([9; 32]),
     }
 }
 

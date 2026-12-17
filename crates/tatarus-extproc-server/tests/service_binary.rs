@@ -211,6 +211,7 @@ impl Files {
             .arg("--node-chain")
             .arg(self.path("audit-chain.json"))
             .args(["--message-timeout-ms", "2000"])
+            .arg("--evaluation-adapters")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -500,6 +501,29 @@ async fn the_binary_logs_why_it_refused_a_check_but_not_its_credential() {
     let (succeeded, said) = node.exit();
     assert!(succeeded, "{said}");
     assert!(!said.contains(token), "{said}");
+}
+
+#[test]
+fn the_binary_refuses_to_start_without_security_adapters_or_the_evaluation_escape() {
+    let files = Files::new();
+    let mut command = files.serve(NOWHERE);
+    command.arg("--evaluation-adapters");
+    // `serve` adds the escape. Remove it so the default is fail-closed.
+    let program = command.get_program().to_owned();
+    let args: Vec<_> = command
+        .get_args()
+        .filter(|arg| *arg != "--evaluation-adapters")
+        .map(|arg| arg.to_owned())
+        .collect();
+    let mut bare = Command::new(program);
+    bare.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let (succeeded, said) = Running::start(bare).exit();
+    assert!(!succeeded, "{said}");
+    assert!(said.contains("security adapters are required"), "{said}");
+    assert!(!said.contains("serving on"), "{said}");
 }
 
 #[test]
