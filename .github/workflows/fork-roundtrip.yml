@@ -40,9 +40,6 @@ jobs:
       - name: Install the reviewed Rust compiler
         run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
       - name: Check and exercise the isolated fixture
-        env:
-          # The benchmark drops this before it builds the upstream trees.
-          FORK_FETCH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -z "$(gofmt -l examples/fork-benchmark/*.go)"
@@ -50,6 +47,11 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
             --max-filesize 134217728 --output "$RUNNER_TEMP/wire-envoy" \
             https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+      - name: Run the paired upstream and fork comparison
+        env:
+          FORK_FETCH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
           python3 examples/fork-benchmark/run.py --profile smoke --wire-envoy "$RUNNER_TEMP/wire-envoy" \
             > "$RUNNER_TEMP/proxy-roundtrip.json"
       - name: Retain the numerical result and build identities

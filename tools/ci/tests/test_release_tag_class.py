@@ -104,7 +104,8 @@ class ReleaseTagClass(unittest.TestCase):
             self.assertEqual(classify(tag), "prerelease", tag)
 
     def test_anything_else_is_refused(self):
-        for tag in ("", "v1.2", "v1.2.3.4", "v0.1.0-", "v0.1.0+", "v0.1.0rc1", "1.2.3", "v0.1.0-rc.1 "):
+        for tag in ("", "v1.2", "v1.2.3.4", "v0.1.0-", "v0.1.0+", "v0.1.0rc1", "1.2.3", "v0.1.0-rc.1 ",
+                    "v0.1.0-.rc", "v0.1.0-rc..1", "v0.1.0+foo.", "v0.1.0-rc+.1"):
             self.assertEqual(classify(tag), "refused", tag)
 
 

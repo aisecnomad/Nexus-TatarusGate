@@ -77,6 +77,13 @@ class ForkRehearsalMode(unittest.TestCase):
         self.at(self.changed)
         self.assertEqual(self.mode("push", "refs/heads/main", self.base), "pinned")
 
+    def test_a_change_to_the_rehearsal_selector_requires_replay(self):
+        write(self.repo, "tools/ci/fork_rehearsal_mode.sh", "new selector\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "--quiet", "-m", "update selector")
+        self.assertEqual(self.mode("push", "refs/heads/main", self.same), "pinned")
+        self.assertEqual(self.mode("push", "refs/tags/v1.2.3", ZERO), "pinned")
+
     def test_a_main_push_with_no_before_commit_still_rehearses(self):
         # Forty zeros match the SHA shape and are not a commit. The parent is
         # present and has the same fork inputs, and a main push still does not

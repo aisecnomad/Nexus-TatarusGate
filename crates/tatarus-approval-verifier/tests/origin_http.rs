@@ -82,7 +82,12 @@ async fn serve_with(
     for certificate in CertificateDer::pem_slice_iter(transport.ca.bundle_pem().as_bytes()) {
         roots.add(certificate.unwrap()).unwrap();
     }
-    let client = rustls::ClientConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     (

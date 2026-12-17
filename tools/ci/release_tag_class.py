@@ -17,7 +17,9 @@ FINAL = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+\Z")
 # A prerelease suffix, a build suffix, or both. Identifiers are the semver
 # set (alphanumerics, dot, hyphen). The build separator is a single plus.
 PRERELEASE = re.compile(
-    r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+(?:\+[0-9A-Za-z.-]+)?|\+[0-9A-Za-z.-]+)\Z"
+    r"v[0-9]+\.[0-9]+\.[0-9]+"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"|\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)\Z"
 )
 
 

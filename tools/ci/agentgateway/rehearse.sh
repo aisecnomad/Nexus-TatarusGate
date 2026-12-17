@@ -6,6 +6,10 @@ if [[ $# != 2 || ( $2 != pinned && $2 != latest ) ]]; then
   echo 'usage: bash rehearse.sh NEW_DIRECTORY {pinned|latest}' >&2
   exit 2
 fi
+# Keep the fetch input out of the environment of unrelated subprocesses.
+unset fetch_input
+fetch_input=${FORK_FETCH_TOKEN:-${GITHUB_TOKEN:-}}
+unset FORK_FETCH_TOKEN GITHUB_TOKEN GH_TOKEN
 dest=$1
 mode=$2
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -49,7 +53,7 @@ fork=https://github.com/aisecnomad/agentgateway.git
 # is an environment variable of that one git process: it is not a command
 # argument, and it is not written into the candidate checkout.
 git_fetch() {
-  local token=${FORK_FETCH_TOKEN:-${GITHUB_TOKEN:-}}
+  local token=$fetch_input
   if [[ -n $token ]]; then
     local basic
     # base64 prints a trailing newline. Leave it in the header and GitHub
@@ -86,6 +90,7 @@ if [[ $target_tag != "$AGENTGATEWAY_VERSION" ]]; then
   target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
   git merge-base --is-ancestor "$base" "$target" || { echo 'Upstream release is on a different history' >&2; exit 1; }
 fi
+unset fetch_input
 printf 'Upstream base %s, fork %s, target %s (%s)\n' "$base" "$source_commit" "$target" "$target_tag"
 git switch --quiet --detach "$source_commit"
 GIT_COMMITTER_DATE=$(git show -s --format=%cI "$source_commit") \

@@ -29,6 +29,7 @@ paths=(
   .github/workflows/verified-ci.yml
   tools/ci/agentgateway
   tools/ci/agentgateway.lock
+  tools/ci/fork_rehearsal_mode.sh
   tools/ci/read_lock.sh
   deny.toml
 )

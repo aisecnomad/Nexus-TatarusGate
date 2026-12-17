@@ -58,6 +58,7 @@ jobs:
           drafts="$RUNNER_TEMP/drafts"
           work="$RUNNER_TEMP/draft-under-test"
           bash tools/ci/agentgateway/rehearse.sh "$source_dir" pinned
+          unset FORK_FETCH_TOKEN
           bash tools/ci/agentgateway/prepare-hooks.sh "$source_dir" "$drafts"
           (cd "$drafts" && sha256sum --check SHA256SUMS)
           git -C "$source_dir" worktree add --detach "$work" "$AGENTGATEWAY_UPSTREAM_COMMIT"
