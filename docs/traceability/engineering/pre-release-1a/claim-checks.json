@@ -1,0 +1,702 @@
+{
+  "scope": "Dated pre-release engineering verification of one source revision",
+  "generated_utc": "2026-12-17T13:59:25.415456+00:00",
+  "release_authorized": false,
+  "repository": "https://github.com/aisecnomad/Nexus-TatarusGate",
+  "reviewed_head": "f935081e28c9c4a11650d9e62d6899223fa6d33e",
+  "reviewed_git_tree": "1c25ddf75e37a5d691a639e34ca799f7ce219ffe",
+  "hosted_tested_merge": "782b57cc182eb5df25ceb7789e7708e167f33a7f",
+  "candidate": null,
+  "deployed_claims": 0,
+  "claim_count": 10,
+  "claims": {
+    "RC-1": {
+      "title": "Connector isolation",
+      "evidence": "The connector read and wrote through its Unix socket, and the operator reversed the change. The stock Envoy pilot routed an authorized read to its connector.",
+      "deployment_evidence_still_required": "Verify the actual workload, proxy and connector network boundaries. Independent backend handler records must account for the allowed and refused cases in the contract.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "the_connector_reads_and_writes_through_the_socket_and_the_operator_reverses"
+      ]
+    },
+    "RC-2": {
+      "title": "External policy floor",
+      "evidence": "In CI, a team permit could not lift the shipped floor's hold. An evaluation error in a floor rule denied a request even with a matching permit.",
+      "deployment_evidence_still_required": "Record the installed signed floor digest, permitted and denied decisions, and the evaluation-error result at the real dispatch boundary.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "a_team_cannot_lift_a_floor_hold_but_can_add_to_it",
+        "an_evaluation_error_in_a_floor_forbid_is_a_deny_even_though_a_permit_matches"
+      ]
+    },
+    "RC-3": {
+      "title": "Narrowing at token exchange",
+      "evidence": "The local gateway exchanged a credential, the backend verified it against the gateway certificate, and the token omitted the parent's write scope.",
+      "deployment_evidence_still_required": "Capture the root grant and each deployed hop's audience, scopes, issue time, expiry and sender-key binding. Check the 60-second ceiling and parent expiry.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it"
+      ]
+    },
+    "RC-4": {
+      "title": "Task and approval authority",
+      "evidence": "The Engine required an explicit task grant for a trusted destination. The OPA advisor's allow could not lift a Cedar denial or hold. A local team-permitted write without approval stopped before minting.",
+      "deployment_evidence_still_required": "Exercise the signed task, relationship lookup, shared counters and approval on the candidate. Retain dispatch outcomes for an authorized call and the contract's outside-grant and benign-advisor cases.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "a_trusted_destination_still_needs_explicit_authority",
+        "an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds"
+      ]
+    },
+    "RC-5": {
+      "title": "Decision bound to dispatch",
+      "evidence": "The Engine checked the final message digest and Registry audience. The local approved-write fixture joined the signed grant, intent, mint and resource commit. Stock Envoy CI confirmed one committed note.",
+      "deployment_evidence_still_required": "Independently compare operation ID, audience and canonical body digest at decision, intent, mint, dispatch and backend for the deployed read and write.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "dispatch_binds_the_exact_final_message_and_the_registry_audience",
+        "approved::an_approved_write_through_stock_envoy_commits_once"
+      ]
+    },
+    "RC-6": {
+      "title": "Revocation",
+      "evidence": "CI refused writes at the stale-heartbeat boundary. A same-host engineering observer recorded 90 consecutive minute slots from 12:24 through 13:53 UTC, with both CLI watchers reporting the signed revocation in every slot. Its signals measure watcher notification.",
+      "deployment_evidence_still_required": "Collect the last mint, final dispatch and independent backend arrival for the deployed fleet, including connected, stale and unverified nodes. The required 30-day per-minute population and slowest gateway series remain outstanding.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "a_node_with_a_stale_heartbeat_writes_nothing_however_small"
+      ]
+    },
+    "RC-7": {
+      "title": "Durable intent and recovery",
+      "evidence": "The local pilot refused a read before minting when intent quorum was unavailable. After an approved write, the stock Envoy pilot returned an unrecorded-outcome signal and recovered the original signed outcome with one stored note. Hosted Kubernetes also preserved one note and its original commit across backend pod replacement.",
+      "deployment_evidence_still_required": "On one candidate, observe the full caller signal, restart the writer service with the same identity and persistent storage, and independently confirm one backend effect. The Kubernetes exercise replaced the resource pod.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "a_restart_retries_the_signed_outcome_without_repeating_the_effect",
+        "high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile",
+        "approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome"
+      ]
+    },
+    "RC-8": {
+      "title": "Safe floor publication",
+      "evidence": "CI proved and signed the shipped floor using a Registry schema, refused a dropped rule without an exception, and checked the two-signer exception.",
+      "deployment_evidence_still_required": "Tie the deployed floor digest to a reviewed publication. Keep the actual probe, replay-corpus and structural-subsumption results and reviewer signatures.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "the_shipped_floor_proves_and_signs_with_a_registry_backend",
+        "dropping_a_floor_rule_without_an_exception_is_refused",
+        "floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions"
+      ]
+    },
+    "RC-9": {
+      "title": "Record reconciliation",
+      "evidence": "CI checked a clean join and reported missing receipts, open intents and inconsistent signed records. It also checked receipt signer and pinned tool. The offline checker exercised operation and approval joins across RC-5, RC-7 and RC-9.",
+      "deployment_evidence_still_required": "Scan every deployed replica against an independently retained checkpoint. Join intent, mint, approval, outcome and receipt on the same exercised operations. Reconcile actual effects separately with the backend's journal.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": [
+        "signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool",
+        "three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records"
+      ]
+    },
+    "RC-10": {
+      "title": "Added route latency",
+      "evidence": "In 20 fresh single-client loopback trials, all 20 timed reads returned HTTP 200. All 20 timed inventory-outage calls returned HTTP 503 with zero additional backend reads. The p50/p95 round trips were 65.18/81.97 ms healthy and 13.92/33.45 ms during the outage. This unoptimized engineering run shared its host with a build.",
+      "deployment_evidence_still_required": "Collect a comparable baseline and gateway arm on the deployed route under representative load and each dependency outage. Report the two p99s, their difference, paired deltas, errors and denials.",
+      "demonstrated_on_deployment": false,
+      "hosted_cases": []
+    }
+  },
+  "hosted_named_test_lines": [
+    {
+      "claim": "RC-1",
+      "package": "tatarus-connector",
+      "target": "uds_backend",
+      "test": "the_connector_reads_and_writes_through_the_socket_and_the_operator_reverses",
+      "log_line": "2026-12-17T13:13:25.2860740Z test the_connector_reads_and_writes_through_the_socket_and_the_operator_reverses ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-2",
+      "package": "tatarus-policy",
+      "target": "shipped_floor",
+      "test": "a_team_cannot_lift_a_floor_hold_but_can_add_to_it",
+      "log_line": "2026-12-17T13:14:54.9330851Z test a_team_cannot_lift_a_floor_hold_but_can_add_to_it ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-2",
+      "package": "tatarus-policy",
+      "target": "errors_deny",
+      "test": "an_evaluation_error_in_a_floor_forbid_is_a_deny_even_though_a_permit_matches",
+      "log_line": "2026-12-17T13:14:45.2480999Z test an_evaluation_error_in_a_floor_forbid_is_a_deny_even_though_a_permit_matches ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-3",
+      "package": "tatarus-extproc-server",
+      "target": "token_exchange",
+      "test": "the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it",
+      "log_line": "2026-12-17T13:13:43.2253783Z test the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-4",
+      "package": "tatarus-engine",
+      "target": "task_grants",
+      "test": "a_trusted_destination_still_needs_explicit_authority",
+      "log_line": "2026-12-17T13:13:32.0371296Z test a_trusted_destination_still_needs_explicit_authority ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-4",
+      "package": "tatarus-advisor-opa",
+      "target": "engine",
+      "test": "an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds",
+      "log_line": "2026-12-17T13:13:10.4312536Z test an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-5",
+      "package": "tatarus-engine",
+      "target": "task_grants",
+      "test": "dispatch_binds_the_exact_final_message_and_the_registry_audience",
+      "log_line": "2026-12-17T13:13:32.0758586Z test dispatch_binds_the_exact_final_message_and_the_registry_audience ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-6",
+      "package": "tatarus-pep",
+      "target": "fail_closed",
+      "test": "a_node_with_a_stale_heartbeat_writes_nothing_however_small",
+      "log_line": "2026-12-17T13:14:20.0255475Z test a_node_with_a_stale_heartbeat_writes_nothing_however_small ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-7",
+      "package": "tatarus-dispatch-record",
+      "target": "dispatch_record",
+      "test": "a_restart_retries_the_signed_outcome_without_repeating_the_effect",
+      "log_line": "2026-12-17T13:13:28.4196818Z test a_restart_retries_the_signed_outcome_without_repeating_the_effect ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-7",
+      "package": "tatarus-dispatch-record",
+      "target": "dispatch_record",
+      "test": "high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile",
+      "log_line": "2026-12-17T13:13:28.4616444Z test high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-8",
+      "package": "tatarus-pap",
+      "target": "shipped_floor_proofs",
+      "test": "the_shipped_floor_proves_and_signs_with_a_registry_backend",
+      "log_line": "2026-12-17T13:14:19.7434043Z test the_shipped_floor_proves_and_signs_with_a_registry_backend ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-8",
+      "package": "tatarus-pap",
+      "target": "shipped_floor_proofs",
+      "test": "dropping_a_floor_rule_without_an_exception_is_refused",
+      "log_line": "2026-12-17T13:14:19.6012987Z test dropping_a_floor_rule_without_an_exception_is_refused ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-8",
+      "package": "tatarus-pap",
+      "target": "proofs_and_lint",
+      "test": "floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions",
+      "log_line": "2026-12-17T13:14:18.9469208Z test floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-9",
+      "package": "tatarus-audit-ledger",
+      "target": "reconciliation",
+      "test": "signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool",
+      "log_line": "2026-12-17T13:13:16.8465813Z test signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-9",
+      "package": "tatarus-audit-ledger",
+      "target": "reconciliation",
+      "test": "three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records",
+      "log_line": "2026-12-17T13:13:16.8388240Z test three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994011/job/154328345850"
+    },
+    {
+      "claim": "RC-5",
+      "package": "tatarus-extproc-server",
+      "target": "token_exchange",
+      "test": "approved::an_approved_write_through_stock_envoy_commits_once",
+      "log_line": "2026-12-17T13:09:36.3677669Z test approved::an_approved_write_through_stock_envoy_commits_once ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994002/job/154328018898"
+    },
+    {
+      "claim": "RC-7",
+      "package": "tatarus-extproc-server",
+      "target": "token_exchange",
+      "test": "approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome",
+      "log_line": "2026-12-17T13:09:35.7520560Z test approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome ... ok",
+      "hosted_job": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994002/job/154328018898"
+    }
+  ],
+  "local_rerun": {
+    "cached_binary_build_revision": "65c72bd2ae81242c7e03fb521ee5f6680ef81ef8",
+    "compared_sources": [
+      "crates",
+      "examples",
+      ".cargo",
+      "Cargo.toml",
+      "Cargo.lock",
+      "rust-toolchain.toml"
+    ],
+    "source_differences_in_compared_paths": [],
+    "test_executable_sha256": "25a8a3e5dcc3646912974ab91b8eca0dfd270efbc1863fdca422dc75f6f9e6e8",
+    "envoy_sha256": "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc",
+    "envoy_version": "1.40.2",
+    "kernel": "6.18.64",
+    "arch": "x86_64",
+    "tests": {
+      "exchange": {
+        "named_tests": [
+          "approved::an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit",
+          "the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it",
+          "the_pilot_refuses_even_a_team_permitted_write_before_minting",
+          "unavailable_intent_quorum_prevents_even_a_read_mint"
+        ],
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "5343f61ae64e99df882e974eb3c8dc63d2b44ba712b697e87cac2bbc07732ec2"
+      },
+      "recover": {
+        "named_tests": [
+          "approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome"
+        ],
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "d9c206b9f3dff08b82f3d4e5bbc693660e7db8ba2c925e6a1c2ad572d646ceeb"
+      },
+      "timing": {
+        "named_tests": [
+          "live::measure_buffered_read_response_times"
+        ],
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "cca25155e0656e8570ce69531d108997134e2634f036f44fc6b70ce7fe733195"
+      },
+      "valid": {
+        "named_tests": [
+          "test_each_claim_requires_substantive_evidence_even_with_fresh_hashes",
+          "test_evidence_must_join_across_exercises",
+          "test_exchange_depth_and_agent_budget_are_independent",
+          "test_idle_stale_gateway_and_explicit_boundary_are_separate",
+          "test_independent_arrivals_can_precede_the_final_dispatch_or_reach_the_deadline",
+          "test_indices_and_attachments_must_match_exactly",
+          "test_other_candidate_and_fixture_do_not_count",
+          "test_parent_is_checked_separately_from_destination_policy",
+          "test_recovery_can_share_the_rc5_annotation_but_cannot_use_the_read",
+          "test_returning_to_an_audience_preserves_its_last_grant",
+          "test_route_needs_a_shared_success_only_under_normal_load",
+          "test_separate_recovery_write_requires_its_own_approval",
+          "test_unrelated_records_are_outside_the_reviewed_cohort",
+          "test_whole_bundle_and_offline_cli",
+          "test_all_thirty_days_include_outliers_and_separate_stale_population",
+          "test_incomplete_or_out_of_bounds_samples"
+        ],
+        "passed": 16,
+        "log_sha256": "d8da48303676afe8a94d80b8c984c4f593e26d83de0813ad88c62e103b6a926d",
+        "scope": "offline validator with synthetic inputs"
+      },
+      "paired": {
+        "named_tests": [
+          "test_cli_pins_and_isolated_invocation",
+          "test_invalid_plan_or_missing_outage",
+          "test_paired_percentiles_are_distinct_from_a_difference_of_percentiles",
+          "test_reject_changed_schedule_duplicate_pair_missing_samples_and_bad_values",
+          "test_reversed_arms_fail_even_with_matching_workloads",
+          "test_timeout_and_denial_remain_in_percentiles_and_throughput_includes_drain"
+        ],
+        "passed": 6,
+        "log_sha256": "2ae581a05c689bc2574bd953fdaaa5a7953a02504917d582c514355bb6fa02bc",
+        "scope": "offline validator with synthetic inputs"
+      }
+    }
+  },
+  "loopback_latency": {
+    "units": "ns",
+    "method": "nearest rank; client send to consumed response body",
+    "profile": "unoptimized test binary; shared host running a concurrent build; one warmed request per condition per independent pilot",
+    "matched_gateway_free_baseline": false,
+    "summary": {
+      "normal": {
+        "count": 20,
+        "status": 200,
+        "p50_ns": 65176777,
+        "p95_ns": 81967995,
+        "max_ns": 85196917
+      },
+      "inventory_unavailable": {
+        "count": 20,
+        "status": 503,
+        "p50_ns": 13923222,
+        "p95_ns": 33449280,
+        "max_ns": 43237456
+      }
+    },
+    "raw_trials": [
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 1,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 77763209
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 13923222
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 2,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 64775824
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 16033771
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 3,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 55587942
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 11407813
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 4,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 60658919
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 19792328
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 5,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 79269705
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 43237456
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 6,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 81967995
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 15197806
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 7,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 49353236
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 7195817
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 8,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 65176777
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 9367577
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 9,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 44680868
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 18134737
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 10,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 69906107
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 9999626
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 11,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 74756946
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 11298274
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 12,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 32690816
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 10243406
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 13,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 70674694
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 20972153
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 14,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 57188296
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 33449280
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 15,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 66303358
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 13382406
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 16,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 81217169
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 18014738
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 17,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 47589586
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 10699016
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 18,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 81337148
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 17008325
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 19,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 52129689
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 21551290
+          }
+        }
+      },
+      {
+        "scope": "loopback_read_pilot",
+        "trial": 20,
+        "runs": {
+          "normal": {
+            "http_status": 200,
+            "elapsed_ns": 85196917
+          },
+          "inventory_unavailable": {
+            "http_status": 503,
+            "elapsed_ns": 12768729
+          }
+        }
+      }
+    ]
+  },
+  "watcher_checkpoint": {
+    "scope": "same-host signed revocations to two mTLS CLI watchers",
+    "first_observed_utc": "2026-12-17T12:24:10.007000+00:00",
+    "last_observed_utc": "2026-12-17T13:53:10+00:00",
+    "minute_slots": 90,
+    "gaps_in_observed_range": 0,
+    "outcomes": {
+      "denied": 180
+    },
+    "raw_jsonl_sha256": "16f0aca48cd095902937ca882a3d8108bbb63b2b59359bcb854e103c3c2f90e1",
+    "executable_hashes": {
+      "tatarusctl": "7e80db67ab228783786c2f3e572e9bc18fb925e1991d958467c957e43b84f4a6",
+      "revocation_fixture": "be62b14c5fa61fb288ffdb0c0ca5addaac3b98be86222fd48c5e811d139cceb4"
+    }
+  },
+  "hosted_kubernetes_backend_replacement": {
+    "run": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994037",
+    "report_sha256": "45f29de08060be947a72dfc0c8d77237f8c3ec4c336c4b8d3e50df35b517f790",
+    "binary_sha256": "d34e327c7bbeda80eac9924fe13060115826d7cee66329a62118a33b50945f05",
+    "same_volume": true,
+    "different_pods": true,
+    "note_count_before_and_after": [
+      1,
+      1
+    ],
+    "record_and_commit_hashes_equal": true,
+    "replay_flag_before_and_after": [
+      false,
+      true
+    ]
+  },
+  "hosted_linux_candidate_report": {
+    "run": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50059994322",
+    "report_sha256": "b139d9fa8f562af3e9ca41ace4186e6cf37b6d7b949cc6e21c22014563381aa5",
+    "scope": "engineering regressions and disposable integration fixtures",
+    "passed_cases": 132,
+    "pending_measurements": [
+      [
+        "tatarus-tokend",
+        "forwarded_proof",
+        "local_paired_exchange_cost"
+      ],
+      [
+        "tatarus-exchange-proof",
+        "exchange",
+        "high_assurance_cost"
+      ],
+      [
+        "tatarus-pep",
+        "cost",
+        "what_the_hook_costs_per_call"
+      ],
+      [
+        "tatarus-policy",
+        "latency",
+        "policy_evaluation_meets_the_release_gate"
+      ],
+      [
+        "tatarus-extproc-server",
+        "token_exchange",
+        "live::measure_buffered_read_response_times"
+      ]
+    ]
+  },
+  "acceptance_register_git_blob": "659e33aa846b0705a51e6f209320b3aa42a0f685"
+}

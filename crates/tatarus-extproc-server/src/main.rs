@@ -39,10 +39,14 @@
 //! At gate 7 the server asks the Token Service, over mutual TLS, for a token
 //! for the route's backend as the agent whose certificate Envoy forwarded
 //! ([`TokenServiceExchange`]). The Token Service binds that token to the
-//! certificate this server presents to it, and the backend accepts it only
-//! from a connection that presents the same certificate. So Envoy's
-//! upstream TLS to the backend must use this server's SVID, read from the
-//! same files.
+//! certificate presented on that call. The backend accepts it only from a
+//! connection that presents the same certificate, and that connection is
+//! Envoy's. Pass `--envoy-client-certificate-chain` and
+//! `--envoy-client-private-key` for that certificate. Those files are a
+//! different key from this server's listener key, so Envoy does not hold the
+//! key that identifies this process. Without those flags, token exchange
+//! presents this server's own certificate and Envoy must present that same
+//! certificate upstream.
 //!
 //! Release 1a limits, stated:
 //!
@@ -130,6 +134,15 @@ struct ServeArgs {
     /// This workload's private key. Group and others must have no access.
     #[arg(long)]
     private_key: PathBuf,
+    /// Certificate Envoy presents to the connector. Set only together with
+    /// `--envoy-client-private-key`. Token exchange presents this certificate
+    /// instead of this server's, so Envoy does not need this server's key.
+    #[arg(long, requires = "envoy_client_private_key")]
+    envoy_client_certificate_chain: Option<PathBuf>,
+    /// Private key for `--envoy-client-certificate-chain`. Group and others
+    /// must have no access. It must name a different SPIFFE ID from this server.
+    #[arg(long, requires = "envoy_client_certificate_chain")]
+    envoy_client_private_key: Option<PathBuf>,
     /// The trust bundle peers are verified against.
     #[arg(long)]
     trust_bundle: PathBuf,
@@ -353,11 +366,19 @@ async fn run(args: ServeArgs) -> Result<()> {
         IdentityPaths {
             certificate_chain: args.certificate_chain,
             private_key: args.private_key,
-            trust_bundle: args.trust_bundle,
+            trust_bundle: args.trust_bundle.clone(),
         },
         clock.clone(),
     )
     .context("workload identity")?;
+    let exchange_identity = envoy_client_identity(
+        args.envoy_client_certificate_chain,
+        args.envoy_client_private_key,
+        args.trust_bundle,
+        &identity,
+        clock.clone(),
+        &trust_domain,
+    )?;
 
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
@@ -464,10 +485,11 @@ async fn run(args: ServeArgs) -> Result<()> {
     .with_outcome_journal(journal.clone());
 
     let engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
-    // The client presents this server's identity, so the token is bound to
-    // the certificate Envoy presents upstream from the same files.
+    // Token exchange presents the Envoy client certificate when one was
+    // configured, and this server's certificate otherwise. Envoy's upstream
+    // connection has to present that same certificate.
     let exchange = TokenServiceExchange::new(
-        identity.clone(),
+        exchange_identity.clone(),
         token_service_address,
         token_service.clone(),
         tokio::runtime::Handle::current(),
@@ -488,7 +510,10 @@ async fn run(args: ServeArgs) -> Result<()> {
         node_key: args.node_key,
         node_chain: args.node_chain,
         envoys,
+        envoy_client: (!Arc::ptr_eq(&identity, &exchange_identity)).then_some(exchange_identity),
         identity,
+        token_service,
+        key_client,
         trust_domain,
         hangup,
         inputs,
@@ -567,6 +592,9 @@ struct RuntimeParts {
     node_chain: PathBuf,
     envoys: BTreeSet<tatarus_core::SpiffeId>,
     identity: Arc<tatarus_net::IdentitySource>,
+    envoy_client: Option<Arc<IdentitySource>>,
+    token_service: SpiffeId,
+    key_client: Option<TokenServiceClient>,
     trust_domain: tatarus_core::TrustDomain,
     hangup: Signal,
     inputs: tatarus_extproc_server::files::Inputs,
@@ -594,6 +622,9 @@ where
         node_chain,
         envoys,
         identity,
+        envoy_client,
+        token_service,
+        key_client,
         trust_domain,
         mut hangup,
         inputs,
@@ -634,6 +665,9 @@ where
             .map_or_else(|_| listen_addr.to_string(), |addr| addr.to_string())
     );
 
+    let envoy_client_reloader = envoy_client
+        .as_ref()
+        .map(|client| client.spawn_reloader(IDENTITY_RELOAD_INTERVAL));
     let key_refresh = {
         let deployment = deployment.clone();
         let client = key_client.clone();
@@ -730,6 +764,17 @@ where
                          in use: {error}"
                     ),
                 }
+                if let Some(exchange_identity) = &envoy_client {
+                    match exchange_identity.reload() {
+                        Ok(()) => {
+                            eprintln!("tatarus-extproc-server: envoy client identity reloaded")
+                        }
+                        Err(error) => eprintln!(
+                            "tatarus-extproc-server: envoy client identity not reloaded, the loaded \
+                             identity stays in use: {error}"
+                        ),
+                    }
+                }
             }
         }
     };
@@ -783,6 +828,9 @@ where
     };
     feed.abort();
     identity_reloader.abort();
+    if let Some(task) = envoy_client_reloader {
+        task.abort();
+    }
     if let Some(spool) = spool {
         let shutdown = spool.shutdown(Duration::from_secs(5));
         if !shutdown.flushed {
@@ -877,6 +925,46 @@ fn replication(replicas: &[String], quorum: Option<usize>) -> Result<Replication
                 .context("--wal-replica and --wal-quorum")?)
         }
     }
+}
+
+/// The identity token exchange presents.
+///
+/// With no Envoy client paths, exchange uses this server's identity. With
+/// both paths, it uses that other certificate. The two SPIFFE IDs must
+/// differ: the client key is what internet-facing Envoy holds, and it must
+/// not be able to prove it is this server.
+fn envoy_client_identity(
+    chain: Option<PathBuf>,
+    key: Option<PathBuf>,
+    trust_bundle: PathBuf,
+    server: &Arc<IdentitySource>,
+    clock: Arc<dyn Clock>,
+    trust_domain: &TrustDomain,
+) -> Result<Arc<IdentitySource>> {
+    let (Some(chain), Some(key)) = (chain, key) else {
+        return Ok(server.clone());
+    };
+    let client = IdentitySource::from_files_pinned(
+        IdentityPaths {
+            certificate_chain: chain,
+            private_key: key,
+            trust_bundle,
+        },
+        clock,
+    )
+    .context("envoy client identity")?;
+    let client_id = client.current().spiffe_id().clone();
+    let server_id = server.current().spiffe_id().clone();
+    ensure!(
+        client_id != server_id,
+        "--envoy-client-certificate-chain names {server_id}, this server's identity; Envoy's \
+         client key must be a different SPIFFE ID"
+    );
+    ensure!(
+        client_id.trust_domain() == trust_domain.as_str(),
+        "--envoy-client-certificate-chain is outside --trust-domain"
+    );
+    Ok(client)
 }
 
 /// Parses `host:port`, where the host is a DNS name, an IPv4 address or an
