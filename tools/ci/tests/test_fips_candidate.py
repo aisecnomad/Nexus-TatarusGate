@@ -1,6 +1,7 @@
 """Exercise the candidate evidence step without building a cryptographic module."""
 
 import hashlib
+import json
 import os
 import subprocess
 import tempfile
@@ -64,8 +65,16 @@ class FipsCandidateTests(unittest.TestCase):
             binary.write_bytes(artifact)
             self.assertNotEqual(run("0" * 40).returncode, 0)
             self.assertFalse(summary.exists())
+            self.assertNotEqual(run(commit).returncode, 0)
+            self.assertFalse(summary.exists())
+            (Path(tmp) / "capability-report.json").write_text(json.dumps({
+                "capabilities": {"1": "routing", "2": "auditing"},
+                "tests": [{"row": row, "result": "passed"} for row in ("external", "external", "governance")],
+                "release_measurements_pending": ["timing-a", "timing-b"],
+            }))
             result = run(commit)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = summary.read_text()
+            self.assertIn("Passed 2 architecture rows and 2 external tests. 2 release measurements are pending.", report)
             for field in (commit, tree, TARGET, hashlib.sha256(artifact).hexdigest()):
                 self.assertIn(f"`{field}`", report)
