@@ -23,13 +23,18 @@
 //! - Taint: no taint evidence reaches the gateway, so every call is
 //!   evaluated with [`tatarus_core::TaintView::Unknown`], which the Engine treats as fully
 //!   tainted. Policies that require an untainted tree deny.
-//! - Approvals: there is no Approval Verifier, so no call carries approved
-//!   rules and a policy hold is refused rather than paused.
+//! - Approvals: a trusted embedding host can use
+//!   [`Deployment::install_task_grant`] and [`Deployment::stage_approved_write`]
+//!   for the exact approved additive request. The Token Service must hold
+//!   the matching redeemable ticket. The standalone executable exposes no
+//!   staging API; an unstaged policy hold is refused rather than paused.
 //! - Zones: argument zones are derived against an empty literal index, so
 //!   `arg_zones` carries no entries and policies that need one deny.
-//! - Token exchange: a call to a tool on a plain backend that is not
-//!   high-impact is exchanged at the Token Service; every other call is
-//!   refused at gate 7. See [`TokenServiceExchange`].
+//! - Token exchange: [`TokenServiceExchange`] supports plain-backend reads
+//!   and the approved additive profile; it refuses high-impact classes,
+//!   agent delegations and tools without a registered scope. An embedding
+//!   host can select another [`ExchangeSource`], such as [`VaultBrokerExchange`];
+//!   its behavior requires separate qualification.
 
 mod authority;
 mod exchange;

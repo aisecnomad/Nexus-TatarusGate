@@ -22,6 +22,18 @@
 
 > **Status: Pre-Release 1a (in engineering).** No container image, Helm chart, package, or prebuilt binary has been published. Today, **0 of 10** [Release 1a contract](docs/release-contract.md) claims are qualified on a deployed cluster; library tests, `tatarusctl`, the Go controller, and a loopback Python reference gateway run from source. Controls, latency targets, and editions below are **design targets** unless linked to verified code.
 
+## What runs today
+
+Choose the entry point for the behavior you want to evaluate. The [release contract](docs/release-contract.md) and [acceptance matrix](docs/traceability/acceptance.md) record deployment qualification separately.
+
+| Entry point | Available behavior | Implementation and evidence |
+|-------------|--------------------|-----------------------------|
+| **Local reference demo** | A disposable Python gateway demonstrates a governed read, revocation denial, and signed receipt verification. | [Run the demo](#quick-start) · [`reference/demo.py`](reference/demo.py) |
+| **Standalone Rust processing server** | The stock Envoy pilot reads through the Engine, Token Service, and first-party connector. The executable cannot stage the task grant, ticket, and agent proof needed for an approved write. | [Pilot guide and limits](docs/how-to/qualify-the-read-pilot.md) · [binary startup tests](crates/tatarus-extproc-server/tests/service_binary.rs) |
+| **Embedded Rust processing server** | A trusted host can install a verified task grant and stage approval for one exact additive request. The pilot exercises a reversible annotation with separate Token Service and connector checks. | [Authority API](crates/tatarus-extproc-server/src/deployment/authority.rs) · [approved-write tests](crates/tatarus-extproc-server/tests/token_exchange/approved.rs) |
+
+For other components, start with the [component map](docs/traceability/coverage.md), then follow its source links and the [named test evidence](docs/traceability/evidence.md). A library entry alone does not establish that a standalone service invokes it.
+
 ---
 
 ## The Why
@@ -250,7 +262,7 @@ The workspace enforces these build and dependency invariants in CI today ([`Carg
 | **Single crypto & TLS 1.3** | `aws-lc-rs` only via `tatarus-crypto`; `ring`, `openssl`, `openssl-sys`, `native-tls` banned; TLS 1.2 not compiled in |
 | **No ambient network trust** | `reqwest`, `rustls-native-certs`, and `webpki-roots` banned; all TLS uses `tatarus-net` with explicit trust bundles |
 | **Dependency & licence audit** | `cargo-deny` enforces RustSec advisories, permissive licence allowlist (no AGPL/SSPL/RSAL/BUSL), and crates.io-only sources |
-| **CI attestation & hygiene** | All GitHub Actions pinned by commit SHA; read-only default token; [SLSA source provenance](.github/workflows/slsa-provenance.yml); [CycloneDX SBOM](.github/workflows/sbom.yml); OpenSSF Scorecard |
+| **CI attestation & hygiene** | Commit-pinned actions with a [documented SLSA generator release-tag exception](tools/ci/README.md#release-gate); read-only default token; [SLSA source provenance](.github/workflows/slsa-provenance.yml); [CycloneDX SBOM](.github/workflows/sbom.yml); OpenSSF Scorecard |
 
 ---
 
