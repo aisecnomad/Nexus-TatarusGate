@@ -22,14 +22,16 @@
 //! journal fills and stops dispatch, until an operator archives the files.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
+use rustix::process::geteuid;
 use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
 use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_trust::TrustRoots;
@@ -158,21 +160,27 @@ fn undeliverable_name(digest: &Sha256Digest) -> String {
     format!("{}{UNDELIVERABLE_SUFFIX}", digest.to_hex())
 }
 
-/// Counts the records already set aside, creating the directory for the
-/// owner alone when it is not there.
-fn open_undeliverable(dir: &Path) -> io::Result<usize> {
+/// Opens the directory of records already set aside, creating it for the
+/// owner alone when it is not there, and counts them.
+///
+/// An existing directory must be a real directory (not a link), owned by
+/// this process, with no group or other permission. The returned handle was
+/// opened with `O_DIRECTORY | O_NOFOLLOW` and is what later writes are
+/// relative to.
+fn open_undeliverable(dir: &Path) -> io::Result<(File, usize)> {
     match DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            // A symbolic link here would send signed evidence elsewhere.
-            if !fs::symlink_metadata(dir)?.file_type().is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the undeliverable path is not a directory",
-                ));
-            }
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = File::from(open(dir, flags, Mode::empty())?);
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() || metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the undeliverable directory is not a private directory of this process",
+        ));
     }
     let mut count = 0usize;
     for entry in fs::read_dir(dir)? {
@@ -184,31 +192,67 @@ fn open_undeliverable(dir: &Path) -> io::Result<usize> {
             count = count.saturating_add(1);
         }
     }
-    Ok(count)
+    Ok((directory, count))
 }
 
 /// Writes one record into `dir` so that it is there whole or not at all.
 /// Returns whether the file is new: a crash between this write and the
 /// compaction that follows it sets the same record aside again.
-fn write_undeliverable(dir: &Path, digest: &Sha256Digest, encoded: &[u8]) -> io::Result<bool> {
+///
+/// The temporary file is created with `O_EXCL | O_NOFOLLOW` relative to the
+/// directory handle, so a planted link is not followed and an existing name
+/// is not truncated. A final name that is already a regular file owned by
+/// this process, mode `0600`, is the record from an earlier pass.
+fn write_undeliverable(dir: &File, digest: &Sha256Digest, encoded: &[u8]) -> io::Result<bool> {
     let name = undeliverable_name(digest);
-    let path = dir.join(&name);
-    if fs::symlink_metadata(&path).is_ok() {
+    if final_record_exists(dir, &name)? {
         return Ok(false);
     }
-    let temporary = dir.join(format!("{name}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let temporary = format!("{name}.tmp");
+    // A crash can leave the temporary name behind. Unlink the name itself;
+    // `unlinkat` does not follow a final symlink.
+    match unlinkat(dir, &temporary, AtFlags::empty()) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = File::from(openat(dir, &temporary, flags, Mode::RUSR | Mode::WUSR)?);
     file.write_all(encoded)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temporary, &path)?;
-    File::open(dir)?.sync_all()?;
+    renameat(dir, &temporary, dir, &name)?;
+    dir.sync_all()?;
     Ok(true)
+}
+
+/// Whether `name` is already a private regular file in `dir`.
+///
+/// A symlink, a file owned by someone else, or a mode other processes can
+/// read is an error: treating it as the record would drop the signed
+/// evidence and free the journal slot.
+fn final_record_exists(dir: &File, name: &str) -> io::Result<bool> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(dir, name, flags, Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+        Ok(fd) => {
+            let file = File::from(fd);
+            let meta = file.metadata()?;
+            if meta.is_file()
+                && meta.uid() == geteuid().as_raw()
+                && meta.mode() & 0o777 == 0o600
+                && meta.nlink() == 1
+            {
+                Ok(true)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an undeliverable record is not a private file",
+                ))
+            }
+        }
+    }
 }
 
 fn encode(record: &WalRecord) -> Result<Vec<u8>, JournalError> {
@@ -249,12 +293,13 @@ impl OutcomeJournal {
         }
         let used = usize::try_from(report.records).map_err(|_| JournalError::Capacity)?;
         let undeliverable_dir = dir.join(UNDELIVERABLE_DIR);
-        let undeliverable = open_undeliverable(&undeliverable_dir).map_err(|source| {
-            JournalError::Log(LogError::Io {
-                during: "opening the undeliverable directory",
-                source,
-            })
-        })?;
+        let (_directory, undeliverable) =
+            open_undeliverable(&undeliverable_dir).map_err(|source| {
+                JournalError::Log(LogError::Io {
+                    during: "opening the undeliverable directory",
+                    source,
+                })
+            })?;
         if undeliverable != 0 {
             tracing::error!(
                 records = undeliverable,
@@ -380,13 +425,19 @@ impl OutcomeJournal {
             // nothing tells this process. The directory is counted again on
             // every pass, so that archiving gives the room back without a
             // restart. A directory that cannot be read keeps the last count.
-            match open_undeliverable(&journal.undeliverable_dir) {
-                Ok(held) => journal.undeliverable.store(held, Ordering::Relaxed),
-                Err(error) => tracing::error!(
-                    %error,
-                    "could not count the undeliverable directory; the last count stands"
-                ),
-            }
+            let directory = match open_undeliverable(&journal.undeliverable_dir) {
+                Ok((directory, held)) => {
+                    journal.undeliverable.store(held, Ordering::Relaxed);
+                    directory
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "could not count the undeliverable directory; the last count stands"
+                    );
+                    return Vec::new();
+                }
+            };
             for (digest, encoded) in expired {
                 if journal.undeliverable.load(Ordering::Relaxed) >= MAX_UNDELIVERABLE {
                     tracing::error!(
@@ -395,7 +446,7 @@ impl OutcomeJournal {
                     );
                     break;
                 }
-                match write_undeliverable(&journal.undeliverable_dir, &digest, &encoded) {
+                match write_undeliverable(&directory, &digest, &encoded) {
                     Ok(new) => {
                         if new {
                             journal.undeliverable.fetch_add(1, Ordering::Relaxed);
@@ -538,5 +589,62 @@ impl OutcomeSlot {
         let ack = wal.append(record).await?;
         journal.acknowledge(&ack).await;
         Ok(ack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use super::*;
+
+    fn digest(byte: u8) -> Sha256Digest {
+        Sha256Digest::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn an_existing_directory_must_be_private_and_not_a_link() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let loose = root.path().join("loose");
+        fs::create_dir(&loose).expect("dir");
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).expect("mode");
+        let error = open_undeliverable(&loose).expect_err("group-readable directory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let linked = root.path().join("linked");
+        let real = root.path().join("real");
+        fs::create_dir(&real).expect("dir");
+        symlink(&real, &linked).expect("symlink");
+        assert!(open_undeliverable(&linked).is_err());
+
+        let private = root.path().join(UNDELIVERABLE_DIR);
+        let (directory, count) = open_undeliverable(&private).expect("private directory");
+        assert_eq!(count, 0);
+        let mode = directory.metadata().expect("metadata").mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn a_temp_name_that_is_a_symlink_is_not_followed() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join(UNDELIVERABLE_DIR);
+        let (directory, _) = open_undeliverable(&dir).expect("directory");
+        let outside = root.path().join("outside");
+        fs::write(&outside, b"keep").expect("outside");
+        let digest = digest(0xAB);
+        let temporary = dir.join(format!("{}{UNDELIVERABLE_SUFFIX}.tmp", digest.to_hex()));
+        symlink(&outside, &temporary).expect("temp symlink");
+
+        let created = write_undeliverable(&directory, &digest, b"signed-envelope")
+            .expect("the link is unlinked, not followed");
+        assert!(created);
+        assert_eq!(fs::read(&outside).expect("outside"), b"keep");
+        let stored = dir.join(undeliverable_name(&digest));
+        assert_eq!(fs::read(&stored).expect("record"), b"signed-envelope");
+        let mode = fs::symlink_metadata(&stored).expect("metadata").mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // The same digest on the next pass is the file just written, not a second copy.
+        assert!(!write_undeliverable(&directory, &digest, b"other").expect("exists"));
+        assert_eq!(fs::read(&stored).expect("record"), b"signed-envelope");
     }
 }
