@@ -1,6 +1,9 @@
 # Known limits and open review findings
 
-Every crate is implemented and then attacked by an independent reviewer. This
+Every crate is implemented and then attacked by a separate AI review session.
+That is a self-review: the sessions run under the maintainer's account, and no
+second person or outside party has reviewed the code
+([code provenance](../governance/code-provenance.md)). This
 page lists what a reviewer found and the team did **not** fix, so that nobody
 relies on a property the code does not have. Each entry says what to do now
 and what the structural fix is. An item leaves this page when a test pins its

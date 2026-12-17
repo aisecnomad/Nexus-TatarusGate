@@ -4,12 +4,26 @@ Agents can delegate work and change state before a human reviews their output. T
 
 TatarusGate can supply controls and evidence for that assessment. It holds no compliance certification. This document states what is claimed, who is responsible for what, which frameworks the evidence serves, and what an auditor can ask for.
 
+## Status Today
+
+This page describes the product as designed. The table below says what the code
+in this repository does now. Where the two differ, this table is the claim, and
+the rest of the page is the target.
+
+| Subject | Today | Where it is recorded |
+|---------|-------|----------------------|
+| **FIPS build** | There is none. The build links `aws-lc-rs` without its FIPS module, and the `fips` feature of `tatarus-crypto` is an empty placeholder. A FIPS build is planned for Release 2. | [Independent Assurance](#independent-assurance) |
+| **Root key custody** | Keys are in a software key store, which the trust roots mark as evaluation custody. No key manager validated to FIPS 140-3 Level 3 is integrated. The node signer refuses approval-bearing mint records under evaluation custody. | [Known limits, TD4](kernel/known-limits.md#tatarus-tokend) |
+| **Independent assurance** | No penetration test, cryptographic design review, SOC 2 report or ISO 27001 certificate exists. All review so far is self-review by AI sessions under the maintainer's account. | [Code provenance](governance/code-provenance.md) |
+| **Deployment qualification** | No deployment has been qualified. The CI suites test the code and do not qualify a deployment. | [Release contract](release-contract.md), [status](kernel/status.md) |
+| **Controls a mapping names** | Many are libraries that no shipped process calls yet. A mapping row is evidence of a control only when the traceability register marks it `full`. | [Known limits](kernel/known-limits.md#library-claims-that-are-not-a-live-control-tg-aud-077), [evidence](traceability/evidence.md) |
+
 ## What Is Claimed and What Is Not
 
 | Subject | Claimed | Not Claimed |
 |---------|---------|-------------|
 | **Build integrity** | Provenance at the SLSA Build level each release proves (target: L3), a signed bill of materials, and a reproducible second build — all verifiable by the customer | Freedom from vulnerabilities |
-| **Cryptography** | The FIPS build links a validated module. Root keys sit in a key manager validated to FIPS 140-3 Level 3 | A validated product. Cryptography done outside the module is not covered |
+| **Cryptography** | Target, not yet built ([status](#status-today)): a FIPS build that links a validated module, and root keys in a key manager validated to FIPS 140-3 Level 3. Today: `aws-lc-rs` without its FIPS module, and a software key store | A validated product. Cryptography done outside the module is not covered |
 | **OWASP agentic risks** | A control, a piece of evidence, and at least one acceptance test for each of ASI01 through ASI10 | That any risk is eliminated. Residual risks are stated per risk |
 | **NIST SP 800-53** | A mapping of controls to mechanisms | An assessment, or a FedRAMP authorization. The mapping helps an assessor and does not replace one |
 | **SOC 2 / ISO 27001** | A mapping, a shared-responsibility table, and an evidence pack | A report or a certificate for the product |
@@ -54,7 +68,7 @@ TatarusGate is software the organization runs. Its auditors see three parties.
 | **5.33–5.34** Records and personal data | Signed receipts, opaque sub, retention, erasure by key destruction |
 | **8.10–8.12** Deletion, masking, leakage prevention | Reversible tokens, PII redaction, egress enforcement, taint tracking |
 | **8.15–8.17** Logging, monitoring, clocks | Receipt chain, OpenTelemetry, authenticated time (NTS) |
-| **8.24** Cryptography | FIPS module, key ceremony, rotation, derived per-node keys |
+| **8.24** Cryptography | Key ceremony, rotation, derived per-node keys; FIPS module planned for Release 2 ([status](#status-today)) |
 | **8.25–8.32** Secure development and change | Signed bundles, security regression pack, thin fork rule, CI gates |
 
 ### EU AI Act (Regulation 2024/1689)
@@ -98,7 +112,7 @@ The pack holds hashes and metadata, never payloads. Watch-list events are never 
 
 | When | What |
 |------|------|
-| **Before Release 1a GA** | Independent penetration test and cryptographic design review of the token profile, approval binding, and receipt chain. Findings tracked to closure; summary published |
+| **Before Release 1a GA** (planned; not done) | Independent penetration test and cryptographic design review of the token profile, approval binding, and receipt chain. Findings tracked to closure; summary published |
 | **Every release** | Acceptance test results and a control status sheet — for each OWASP risk and NIST control, whether the control is implemented, operated by deployer, inherited, partial, or not supported |
 | **Started after Release 1a** (proposed; the owner's decision; none held) | ISO/IEC 27001 certification and SOC 2 Type II report covering development and release |
 | **Release 2** | FIPS build |
