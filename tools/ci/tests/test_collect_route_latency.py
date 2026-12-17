@@ -228,7 +228,11 @@ class HttpsTests(unittest.TestCase):
 
     def test_real_mutual_tls_and_exact_request_bytes(self):
         body = b'{"jsonrpc":"2.0","id":7,"method":"tools/call"}'
-        self.assertEqual(self.caller(self.server())(body), "ok")
+        caller = self.caller(self.server())
+        self.assertEqual(caller.context.minimum_version, ssl.TLSVersion.TLSv1_3)
+        self.assertEqual(caller.context.maximum_version, ssl.TLSVersion.TLSv1_3)
+        self.assertEqual(caller.context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(caller(body), "ok")
         self.assertEqual(self.arrivals, [body])
 
     def test_wrong_leaf_pin_sends_no_request(self):
