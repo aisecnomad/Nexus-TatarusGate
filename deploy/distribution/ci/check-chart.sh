@@ -17,10 +17,10 @@ helm=("${HELM:-helm}" --kube-context "kind-$name" --namespace "$namespace")
 version=$(jq -er '.version' "$dist/distribution.json")
 image=$(jq -er '.oci_image' "$dist/distribution.json")
 digest=$(cat "$dist/tatarusgate-$version-linux-amd64.oci.digest")
-[[ $digest =~ ^sha256:[0-9a-f]{64}$ && $image == "docker.io/library/tatarusgate@$digest" ]]
+[[ $digest =~ ^sha256:[0-9a-f]{64}$ && $image == "ghcr.io/aisecnomad/tatarusgate@$digest" ]]
 node=$(kind get nodes --name "$name")
 docker exec -i "$node" ctr --namespace k8s.io images import --local --platform linux/amd64 \
-  --base-name docker.io/library/tatarusgate --digests - < "$dist/tatarusgate-$version-linux-amd64.oci.tar"
+  --base-name ghcr.io/aisecnomad/tatarusgate --digests - < "$dist/tatarusgate-$version-linux-amd64.oci.tar"
 docker exec "$node" crictl inspecti "$image" | jq -e --arg image "$image" '.status.repoDigests | index($image) != null'
 
 jq -n --arg image "$image" '{
@@ -73,6 +73,11 @@ token_entry() {
         }] else [] end)'
 }
 
+# This chart's processor is the #433 binary. Do not pass --security-adapters,
+# --evaluation-adapters, --wal-access-version, or --wal-access-sha256: those
+# flags are not in this binary, and passing them makes it exit before listen.
+# After #436 merges, pass the flags that binary requires and wait until the
+# processor is ready. This check stops at Helm's hook-only wait.
 "${helm[@]}" template "$release" "$chart" "${values[@]}" --set-string inputRevision=first > "$private/resources.yaml"
 "${kube[@]}" apply --dry-run=server --validate=strict -f "$private/resources.yaml"
 mode=(--wait=hookOnly --timeout=60s)

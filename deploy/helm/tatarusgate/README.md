@@ -14,7 +14,7 @@ All Services are namespace-local ClusterIP Services on TCP 8443. Substitute the 
 | `NAME-revocation` | Revocation authority (10015) with an mTLS reader service and a private operator socket. | `/var/lib/tatarus/private/journal` and the private operator directory. |
 | `NAME-wal-0` through `NAME-wal-2` | One WAL process per Pod, UIDs 10020–10022, with distinct workload identities and access documents. The processor requires two acknowledgements. | Each replica has its own volume. Use separate `/var/lib/tatarus/private/log` and `/var/lib/tatarus/private/guard` directories. |
 
-Envoy uses its listener SVID when contacting the processor. Its connector-facing TLS connection presents the **same SVID** used by the processor to exchange a token. The connector verifies that binding. The paired containers share this leaf/key only. Envoy has no mount for the processor audit key, backend credential, record volume or WAL. [Processor binding](../../../crates/tatarus-extproc-server/src/main.rs)
+Envoy uses its listener SVID when contacting the processor. The processor listens with a different key, and only the processor mounts that private key. Envoy's connector-facing TLS connection presents the envoy client certificate. The processor mounts that second key only to present it to the Token Service, so the exchanged token is bound to the certificate Envoy shows the connector. The connector checks that binding. Envoy has no mount for the processor server key, audit key, backend credential, record volume or WAL, so a compromised Envoy cannot impersonate the processor. [Processor binding](../../../crates/tatarus-extproc-server/src/main.rs)
 
 ## Prepare a namespace, storage and identities
 
@@ -28,13 +28,13 @@ The issuer must bind live workload SVIDs and node chains to the correct Pod UID.
 
 ### External inputs
 
-The default Secret and ConfigMap names use the `NAME` prefix. Override role-specific names with the `identitySecrets` and `configMaps` maps, keyed by `gateway`, `processor`, `connector`, `tokend`, `revocation`, or `wal-0` through `wal-2` as applicable. Each workload stages only its own sources into private memory-backed storage. Its private files are mode 0600 and owned by its process UID. Data keys must be normal, non-hidden file names.
+The default Secret and ConfigMap names use the `NAME` prefix. Override role-specific names with the `identitySecrets` and `configMaps` maps, keyed by `gateway`, `processor`, `connector`, `tokend`, `revocation`, or `wal-0` through `wal-2` as applicable. Each workload stages only its own sources into private memory-backed storage. Its private files are mode 0400 and owned by its process UID. Data keys must be normal, non-hidden file names. Secret projections request mode 0400. `fsGroup` remains so the non-root UID can create its state directory and can read the projection long enough to copy it; kubelet may add group read on that projection. The binaries open the staged copies, which stay mode 0400 and owned by the workload UID.
 
 | Source | Required files and use |
 | --- | --- |
-| Secret `NAME-gateway-identity` | `tls.crt`, `tls.key` and `ca.crt` for the Envoy listener and connection to the processor. |
-| Secret `NAME-forwarder-identity` | `tls.crt` and `tls.key` for the processor SVID. Mounted by the gateway pair only. Override with `forwarderSecret`. |
-| Secret `NAME-processor-identity` | `ca.crt` and the raw 32-byte audit seed `node.key`. |
+| Secret `NAME-gateway-identity` | `tls.crt`, `tls.key` and `ca.crt` for the Envoy listener and its connection to the processor. Envoy does not use this key toward the connector. |
+| Secret `NAME-envoy-client-identity` | `tls.crt` and `tls.key` for the certificate Envoy presents to the connector. The processor mounts the same pair only for token exchange. This SPIFFE ID is `identities.envoyClient`, and the signed entry catalog lists it as the forwarding gateway. Override with `envoyClientSecret`. |
+| Secret `NAME-processor-identity` | Processor server `tls.crt` and `tls.key`, `ca.crt`, and the raw 32-byte audit seed `node.key`. The server certificate's SPIFFE ID is `identities.processor`. Only the processor mounts this private key. |
 | ConfigMap `NAME-processor-config` | `trust-roots.json`, `registry.json`, `working-certificates.json`, `policy-bundle.json`, `node-chain.json`, plus the two raw Ed25519 public keys `entry.pub` and `freshness.pub`. Use ConfigMap `binaryData` for non-UTF-8 keys. |
 | Secret `NAME-connector-identity` | Connector `tls.crt`, `tls.key` and `ca.crt`. |
 | ConfigMap `NAME-connector-config` | `trust-roots.json`, signed `catalog.json`, operator-pinned `versions.json`, and `working-certificates.json`. |
@@ -74,7 +74,7 @@ kubectl -n "$NAMESPACE" get statefulsets,pods,pvc,svc \
   -l "app.kubernetes.io/instance=$NAME"
 ```
 
-Set the bootstrap switches back to false after provisioning so that even a newly attached empty claim cannot be initialized accidentally. Missing material or invalid signatures keep services unavailable. Check Pod events for source volume or scheduling errors and service logs for configuration refusals. After authenticated input changes, increment `inputRevision` and use a controlled rollout. The init containers stage snapshots of the mounted inputs. A projected Secret update alone does not refresh them. Coordinate the shared SVID, trust pins, signed versions, expiry and WAL quorum throughout the rollout.
+Set the bootstrap switches back to false after provisioning so that even a newly attached empty claim cannot be initialized accidentally. Missing material or invalid signatures keep services unavailable. Check Pod events for source volume or scheduling errors and service logs for configuration refusals. After authenticated input changes, increment `inputRevision` and use a controlled rollout. The init containers stage snapshots of the mounted inputs. A projected Secret update alone does not refresh them. Coordinate the processor server certificate, the envoy client certificate, trust pins, signed versions, expiry and WAL quorum throughout the rollout. The two private keys stay distinct.
 
 A listening socket establishes process readiness. Verify an authorized buffered MCP read at the gateway and independently inspect the connector record, token mint and receipts before assigning traffic. Quorum and recovery behavior, isolation and performance require separate observations from this exact deployment. [Release qualification](../../../docs/how-to/qualify-release-1a.md)
 
@@ -84,3 +84,7 @@ For offline inspection, the example references below are intentionally unusable.
 helm lint deploy/helm/tatarusgate --strict -f deploy/helm/tatarusgate/ci/render-values.yaml
 helm template review deploy/helm/tatarusgate -f deploy/helm/tatarusgate/ci/render-values.yaml
 ```
+
+## Flags this chart does not pass yet
+
+This branch's processor is the binary from the retained-cluster rehearsal (#433). It does not accept `--security-adapters`, `--evaluation-adapters`, `--wal-access-version`, or `--wal-access-sha256`. The chart and `deploy/distribution/ci/check-chart.sh` do not pass those flags: the packaged process would exit before it listened. After #436 merges, add the flags that binary then requires, and change `check-chart.sh` to wait until the processor is ready instead of stopping at Helm's hook-only wait.

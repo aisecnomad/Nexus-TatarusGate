@@ -56,6 +56,9 @@ fn spiffe(ns: &str, acct: &str) -> SpiffeId {
 fn engine() -> SpiffeId {
     spiffe("gateway", "engine")
 }
+fn envoy_client() -> SpiffeId {
+    spiffe("gateway", "envoy-client")
+}
 fn now() -> UnixMillis {
     SystemClock.now()
 }
@@ -104,7 +107,7 @@ fn signed_catalog(
         edge_initiators: BTreeSet::from([edge()]),
         // The processing server asks for each backend's credential as
         // the agent whose certificate Envoy forwarded (ADR 0006).
-        forwarding_gateways: BTreeSet::from([engine()]),
+        forwarding_gateways: BTreeSet::from([envoy_client()]),
         agents: vec![MinimalAgentEntry {
             name: BackendName::parse(AGENT_NAME).unwrap(),
             namespace: finance.clone(),
@@ -614,7 +617,8 @@ fn issue_workload_identities() -> Result<()> {
         tatarus_canon::parse_as(&bytes, &tatarus_canon::Limits::new(8192, 3, 64))?;
     let mut names = vec![
         ("gateway", "gateway-0", spiffe("gateway", "envoy")),
-        ("forwarder", "gateway-0", engine()),
+        ("processor", "gateway-0", engine()),
+        ("envoy-client", "gateway-0", envoy_client()),
         ("connector", "connector-0", connector()),
         ("tokend", "tokend-0", token_service_id()),
         (
@@ -658,7 +662,6 @@ fn issue_workload_identities() -> Result<()> {
         write(role_dir.join("tls.key"), svid.private_key_pem().as_bytes());
         write(role_dir.join("ca.crt"), ca.bundle_pem().as_bytes());
     }
-    write(output.join("processor/ca.crt"), ca.bundle_pem().as_bytes());
     // Staging consumes only a completed identity generation.
     write(
         output.join("ca-sha256.txt"),

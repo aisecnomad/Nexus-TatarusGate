@@ -53,7 +53,7 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
     deploy/rehearsal/commission/kind_read.py \
     | gzip -n > "$stage/out/engineering-fixture-source.tar.gz"
 chart=deploy/helm/tatarusgate
-"$helm" lint --strict "$chart" -f "$chart/ci/render-values.yaml"
+HELM="$helm" bash deploy/helm/tatarusgate/ci/render-check.sh
 "$helm" package "$chart" --destination "$stage/out"
 python3 -I deploy/distribution/manifest.py "$stage/out" --binary-source "$SOURCE_COMMIT" \
     --packaging-source "$SOURCE_COMMIT"

@@ -62,6 +62,9 @@ spec:
         runAsNonRoot: true
         runAsUser: {{ $role.uid }}
         runAsGroup: {{ $gid }}
+        # Lets this UID create its state directory. Private keys are copied
+        # after that adjustment, mode 0400, owned by the UID that opens them.
+        # The process does not open the group-readable projection.
         fsGroup: {{ $gid }}
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile: {type: RuntimeDefault}
@@ -87,15 +90,15 @@ spec:
             - |
               umask 077
               install -d -m 0700 /work/identity
-              for f in /source/identity/*; do install -m 0600 "$f" "/work/identity/${f##*/}"; done
+              for f in /source/identity/*; do install -m 0400 "$f" "/work/identity/${f##*/}"; done
               install -d -m 0700 /work/config
-              for f in /source/config/*; do install -m 0600 "$f" "/work/config/${f##*/}"; done
+              for f in /source/config/*; do install -m 0400 "$f" "/work/config/${f##*/}"; done
               {{- if not $connector }}
               mkdir -p /var/lib/tatarus/private
               {{- end }}
               {{- if $paired }}
-              install -d -m 0700 /work/forwarder
-              for f in tls.crt tls.key; do install -m 0600 "/source/forwarder/$f" "/work/forwarder/$f"; done
+              install -d -m 0700 /work/envoy-client
+              for f in tls.crt tls.key; do install -m 0400 "/source/envoy-client/$f" "/work/envoy-client/$f"; done
               {{- end }}
               {{- if eq $roleName "revocation" }}
               mkdir -p /var/lib/tatarus/private/operator
@@ -109,16 +112,16 @@ spec:
               {{- end }}
               {{- if eq $roleName "tokend" }}
               install -d -m 0700 /work/keystore
-              for f in /source/keystore/*; do install -m 0600 "$f" "/work/keystore/${f##*/}"; done
+              for f in /source/keystore/*; do install -m 0400 "$f" "/work/keystore/${f##*/}"; done
               {{- end }}
               {{- if $connector }}
               install -d -m 0700 /work/private
-              install -m 0600 /source/backend/credential /work/private/credential
+              install -m 0400 /source/backend/credential /work/private/credential
               {{- end }}
           volumeMounts:
             - {name: inputs, mountPath: /work}
             {{- if $paired }}
-            - {name: forwarder-source, mountPath: /source/forwarder, readOnly: true}
+            - {name: envoy-client-source, mountPath: /source/envoy-client, readOnly: true}
             {{- end }}
             - {name: identity-source, mountPath: /source/identity, readOnly: true}
             - {name: config-source, mountPath: /source/config, readOnly: true}
@@ -142,13 +145,13 @@ spec:
           args:
             - |
               umask 077
-              install -d -m 0700 /work/identity /work/forwarder
-              for f in ca.crt tls.crt tls.key; do install -m 0600 "/source/gateway/$f" "/work/identity/$f"; done
-              for f in tls.crt tls.key; do install -m 0600 "/source/forwarder/$f" "/work/forwarder/$f"; done
+              install -d -m 0700 /work/identity /work/envoy-client
+              for f in ca.crt tls.crt tls.key; do install -m 0400 "/source/gateway/$f" "/work/identity/$f"; done
+              for f in tls.crt tls.key; do install -m 0400 "/source/envoy-client/$f" "/work/envoy-client/$f"; done
           volumeMounts:
             - {name: gateway-private, mountPath: /work}
             - {name: gateway-source, mountPath: /source/gateway, readOnly: true}
-            - {name: forwarder-source, mountPath: /source/forwarder, readOnly: true}
+            - {name: envoy-client-source, mountPath: /source/envoy-client, readOnly: true}
         {{- end }}
         {{- if $connector }}
         - name: stage-backend
@@ -162,7 +165,7 @@ spec:
             - |
               umask 077
               install -d -m 0700 /work/private
-              install -m 0600 /source/backend/credential /work/private/credential
+              install -m 0400 /source/backend/credential /work/private/credential
               install -d -m 0710 /run/backend/private
           volumeMounts:
             - {name: backend-private, mountPath: /work}
@@ -256,26 +259,26 @@ spec:
         - name: identity-source
           secret:
             secretName: {{ get $root.Values.identitySecrets $suffix | default (printf "%s-identity" $inputName) | quote }}
-            defaultMode: 0440
+            defaultMode: 0400
         {{- if $paired }}
         - name: envoy-config
           configMap: {name: {{ $name }}-bootstrap}
-        - name: forwarder-source
+        - name: envoy-client-source
           secret:
-            secretName: {{ $root.Values.forwarderSecret | default (printf "%s-forwarder-identity" $root.Release.Name) | quote }}
+            secretName: {{ $root.Values.envoyClientSecret | default (printf "%s-envoy-client-identity" $root.Release.Name) | quote }}
             items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
-            defaultMode: 0440
+            defaultMode: 0400
         - name: gateway-source
           secret:
             secretName: {{ get $root.Values.identitySecrets "gateway" | default (printf "%s-identity" $name) | quote }}
-            defaultMode: 0440
+            defaultMode: 0400
         - name: gateway-private
           emptyDir: {medium: Memory, sizeLimit: 4Mi}
         {{- end }}
         - name: config-source
           configMap:
             name: {{ get $root.Values.configMaps $suffix | default (printf "%s-config" $inputName) | quote }}
-            defaultMode: 0440
+            defaultMode: 0400
         {{- if $connector }}
         - name: backend-private
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
@@ -285,7 +288,7 @@ spec:
           secret:
             secretName: {{ $root.Values.backendCredentialSecret | default (printf "%s-backend-credential" $root.Release.Name) | quote }}
             items: [{key: credential, path: credential}]
-            defaultMode: 0440
+            defaultMode: 0400
         {{- if $root.Values.bootstrap.backend }}
         - name: seed
           configMap:
@@ -297,7 +300,7 @@ spec:
         - name: keystore-source
           secret:
             secretName: {{ $root.Values.tokenKeyStoreSecret | default (printf "%s-tokend-keystore" $root.Release.Name) | quote }}
-            defaultMode: 0440
+            defaultMode: 0400
         {{- end }}
         {{- if $claim }}
         - name: state

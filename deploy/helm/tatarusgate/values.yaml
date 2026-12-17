@@ -13,6 +13,7 @@ identities:
   agent: spiffe://tatarus.example/ns/agents/sa/agent
   gateway: spiffe://tatarus.example/ns/gateway/sa/envoy
   processor: spiffe://tatarus.example/ns/gateway/sa/processor
+  envoyClient: spiffe://tatarus.example/ns/gateway/sa/envoy-client
   connector: spiffe://tatarus.example/ns/records/sa/connector
   tokenService: spiffe://tatarus.example/ns/identity/sa/token-service
   revocation: spiffe://tatarus.example/ns/identity/sa/revocation
@@ -52,4 +53,5 @@ existingClaims: {}
 tokenKeyStoreSecret: ""
 # Change to trigger a rolling replacement after an operator updates staged inputs.
 inputRevision: ""
-forwarderSecret: ""
+# Certificate Envoy presents to the connector. Not the processor server key.
+envoyClientSecret: ""

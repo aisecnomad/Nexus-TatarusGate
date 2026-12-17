@@ -14,8 +14,8 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if not (regexMatch "^[0-9a-f]{64}$" .Values.trustRootsSha256) }}{{ fail "trustRootsSha256 must be a lowercase SHA-256 digest" }}{{ end -}}
 {{- if not (has .Values.imagePullPolicy (list "IfNotPresent" "Always" "Never")) }}{{ fail "invalid imagePullPolicy" }}{{ end -}}
 {{- if or (hasSuffix (repeat 64 "0") .Values.images.services) (eq .Values.trustRootsSha256 (repeat 64 "0")) }}{{ fail "set the actual images.services digest and independently pinned trustRootsSha256; use ci/render-values.yaml only for offline rendering" }}{{ end -}}
-{{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
-{{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 9) }}{{ fail "set distinct SPIFFE IDs for all roles, including three WAL replicas" }}{{ end -}}
+{{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
+{{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 10) }}{{ fail "set distinct SPIFFE IDs for all roles, including the envoy client and three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
 {{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry -}}
 {{- if ne (empty $selector.podLabels) (empty $selector.namespaceLabels) }}{{ fail (printf "set both %s namespaceLabels and podLabels to admit callers" $name) }}{{ end -}}
@@ -36,8 +36,10 @@ capabilities: {drop: ["ALL"]}
 {{- if eq .component "processor" -}}
 {{- $args := list "serve"
     "--listen" "127.0.0.1:9443"
-    "--certificate-chain" "/run/tatarus/forwarder/tls.crt"
-    "--private-key" "/run/tatarus/forwarder/tls.key"
+    "--certificate-chain" (printf "%s/tls.crt" $i)
+    "--private-key" (printf "%s/tls.key" $i)
+    "--envoy-client-certificate-chain" "/run/tatarus/envoy-client/tls.crt"
+    "--envoy-client-private-key" "/run/tatarus/envoy-client/tls.key"
     "--trust-bundle" (printf "%s/ca.crt" $i)
     "--trust-domain" $v.trustDomain
     "--envoy" $v.identities.gateway

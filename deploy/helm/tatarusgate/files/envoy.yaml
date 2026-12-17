@@ -78,7 +78,7 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
   clusters:
-{{- range $peer := list (dict "name" "gate" "host" "127.0.0.1" "kind" "STATIC" "port" 9443 "key" "identity" "id" .Values.identities.processor) (dict "name" "records" "host" (printf "%s-connector" .Release.Name) "kind" "STRICT_DNS" "port" 8443 "key" "forwarder" "id" .Values.identities.connector) }}
+{{- range $peer := list (dict "name" "gate" "host" "127.0.0.1" "kind" "STATIC" "port" 9443 "key" "identity" "id" .Values.identities.processor) (dict "name" "records" "host" (printf "%s-connector" .Release.Name) "kind" "STRICT_DNS" "port" 8443 "key" "envoy-client" "id" .Values.identities.connector) }}
     - name: {{ $peer.name }}
       type: {{ $peer.kind }}
       connect_timeout: 2s

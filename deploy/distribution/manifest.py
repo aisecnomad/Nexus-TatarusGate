@@ -66,7 +66,7 @@ def main():
                 or labels["org.opencontainers.image.version"] != VERSION
                 or (config["os"], config["architecture"]) != ("linux", "amd64")):
             raise ValueError("image and native build metadata disagree")
-    image = f"docker.io/library/tatarusgate@{digest}"
+    image = f"ghcr.io/aisecnomad/tatarusgate@{digest}"
     (root / "image-values.yaml").write_text(f"images:\n  services: {image}\n")
     files["image-values.yaml"] = artifact(root / "image-values.yaml")
     manifest = {

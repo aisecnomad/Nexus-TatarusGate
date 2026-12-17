@@ -24,7 +24,7 @@ umask 077
 export FIXTURE_OUTPUT="$(mktemp -d)"
 export FIXTURE_RELEASE=r1aeng
 export FIXTURE_NAMESPACE=engineering
-export FIXTURE_SERVICE_IMAGE="docker.io/library/tatarusgate@$(cat /path/to/the/service.oci.digest)"
+export FIXTURE_SERVICE_IMAGE="ghcr.io/aisecnomad/tatarusgate@$(cat /path/to/the/service.oci.digest)"
 export FIXTURE_CLIENT_IMAGE_SHA256="$(cat /path/to/the/verified-client-manifest-sha256)"
 cargo run --locked -p tatarus-extproc-server --example commission_fixture -- generate
 cat "$FIXTURE_OUTPUT/trust-root-sha256.txt"
@@ -36,7 +36,8 @@ The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role
 | --- | --- |
 | agent | /ns/finance/sa/refund-agent |
 | gateway | /ns/gateway/sa/envoy |
-| processor and forwarder | /ns/gateway/sa/engine |
+| processor | /ns/gateway/sa/engine |
+| envoyClient | /ns/gateway/sa/envoy-client |
 | connector | /ns/finance/sa/records-connector |
 | tokenService | /ns/tatarus-system/sa/token-service |
 | revocation | /ns/rehearsal/sa/authority |
@@ -53,7 +54,7 @@ cargo run --locked -p tatarus-extproc-server --example commission_fixture -- iss
 
 Read the completion marker `trust-root-sha256.txt` for signed inputs and `identities/ca-sha256.txt` for issued identities before staging. If generation stops before the relevant marker appears, start in a new private directory.
 
-The X.509 authority exists only in process memory. The leaf SVIDs under `identities/<role>` last three hours. Stage the processor's node key with its CA, and keep the forwarder certificate in its separate chart Secret. Provision the backend seed, backend credential, authorized client network policy, private storage and UID bindings according to the chart. The engineering software keystore belongs only to the Token Service. Replacements with new Pod UIDs require corresponding new identities and a coordinated trust update.
+The X.509 authority exists only in process memory. The leaf SVIDs under `identities/<role>` last three hours. Put the processor server certificate, its CA and its node key in the processor identity Secret. Put the envoy client certificate in the chart's separate envoy-client Secret. Do not copy the processor private key into Envoy. The entry catalog's forwarding gateway is the envoy client SPIFFE ID, not the processor. Provision the backend seed, backend credential, authorized client network policy, private storage and UID bindings according to the chart. The engineering software keystore belongs only to the Token Service. Replacements with new Pod UIDs require corresponding new identities and a coordinated trust update.
 
 Start the WAL replicas, revocation authority and Token Service. Fetch `GET /v1/token/keys` over authenticated mTLS from the actual running Token Service. Put the returned JSON object's `certificates` array in the processor and connector configuration files named `working-certificates.json` before their final startup. The initial files contain a temporary signed bootstrap certificate. The Token Service generates its own active signing key at startup. A Token Service restart or key rotation requires another refresh.
 

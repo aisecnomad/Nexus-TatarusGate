@@ -20,7 +20,7 @@
 
 ---
 
-> **Pre-Release 1a is in engineering.** The engineering build produces a Linux amd64 container image, a Helm chart, a Debian package and five prebuilt binaries. The Release 1a acceptance register records **0 of 10 claims qualified on the deployed path**. The verification matrix lists the evidence and remaining test for each claim. [Build and install](deploy/distribution/README.md) · [Engineering verification](docs/how-to/pre-release-1a-claims.md) · [Release contract](docs/release-contract.md)
+> **Pre-Release 1a is in engineering.** The engineering build produces a Linux amd64 container image, a Helm chart, a Debian package and five prebuilt binaries. These engineering distribution artifacts are **unsigned and unpublished**. The Release 1a acceptance register records **0 of 10 claims qualified on the deployed path**. The verification matrix lists the evidence and remaining test for each claim. [Build and install](deploy/distribution/README.md) · [Engineering verification](docs/how-to/pre-release-1a-claims.md) · [Release contract](docs/release-contract.md)
 
 ---
 

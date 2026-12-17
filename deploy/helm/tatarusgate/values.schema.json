@@ -43,11 +43,12 @@
     "revocationCluster": {"type": "string", "minLength": 1},
     "identities": {
       "type": "object", "additionalProperties": false,
-      "required": ["agent", "gateway", "processor", "connector", "tokenService", "revocation", "wal"],
+      "required": ["agent", "gateway", "processor", "envoyClient", "connector", "tokenService", "revocation", "wal"],
       "properties": {
         "agent": {"$ref": "#/definitions/spiffeId"},
         "gateway": {"$ref": "#/definitions/spiffeId"},
         "processor": {"$ref": "#/definitions/spiffeId"},
+        "envoyClient": {"$ref": "#/definitions/spiffeId"},
         "connector": {"$ref": "#/definitions/spiffeId"},
         "tokenService": {"$ref": "#/definitions/spiffeId"},
         "revocation": {"$ref": "#/definitions/spiffeId"},
@@ -60,7 +61,7 @@
     "backendCredentialSecret": {"$ref": "#/definitions/name"},
     "backendSeedConfigMap": {"$ref": "#/definitions/name"},
     "tokenKeyStoreSecret": {"$ref": "#/definitions/name"},
-    "forwarderSecret": {"$ref": "#/definitions/name"},
+    "envoyClientSecret": {"$ref": "#/definitions/name"},
     "bootstrap": {
       "type": "object", "additionalProperties": false, "required": ["backend", "revocation"],
       "properties": {"backend": {"type": "boolean"}, "revocation": {"type": "boolean"}}

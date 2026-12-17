@@ -1,6 +1,6 @@
 # Pre-Release 1a engineering distribution
 
-Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an engineering download for its exact Git revision. The bundle carries SHA-256 checksums, the OCI manifest digest, Cargo dependency notices, and build metadata. Protected publication and independent qualification have separate evidence requirements. [Engineering workflow](../../.github/workflows/engineering-distribution.yml) · [Release verification](../../docs/how-to/verify-release-distribution.md) · [Results by contract claim](../../docs/how-to/pre-release-1a-claims.md)
+Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an engineering download for its exact Git revision. The bundle carries SHA-256 checksums, the OCI manifest digest, Cargo dependency notices, and build metadata. These engineering distribution artifacts are unsigned and unpublished. Protected publication and independent qualification have separate evidence requirements. [Engineering workflow](../../.github/workflows/engineering-distribution.yml) · [Release verification](../../docs/how-to/verify-release-distribution.md) · [Results by contract claim](../../docs/how-to/pre-release-1a-claims.md)
 
 | Download | Contents |
 | --- | --- |
@@ -52,12 +52,12 @@ tar -xzf nexus-tatarusgate-0.1.0-pre.1a.1-linux-amd64.tar.gz
 
 ## Use the image and chart
 
-Docker can load the local archive for inspection and a CLI smoke check. Its repository name is an import reference. The engineering build creates no public registry release.
+Docker can load the local archive for inspection and a CLI smoke check. The repository name is an import reference for an unsigned, unpublished image. The engineering build does not push it to `ghcr.io`.
 
 ```sh
 docker load --input tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar
 docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
-  docker.io/library/tatarusgate:0.1.0-pre.1a.1 --help
+  ghcr.io/aisecnomad/tatarusgate:0.1.0-pre.1a.1 --help
 ```
 
 For an offline containerd cluster, import the archive into the Kubernetes namespace on every eligible node. Make the chart's pinned stock Envoy image available to those nodes as well. Verify that the CRI resolves the service image by the digest shown in `image-values.yaml`. When using a private registry, set `images.services` to the verified digest reference in that registry.

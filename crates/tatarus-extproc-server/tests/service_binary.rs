@@ -585,3 +585,14 @@ fn the_binary_refuses_an_audit_key_that_others_can_read() {
     assert!(said.contains("node audit key"), "{said}");
     assert!(!said.contains("serving on"), "{said}");
 }
+
+#[test]
+fn the_envoy_client_certificate_and_key_are_set_together() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tatarus-extproc-server"))
+        .args(["serve", "--envoy-client-certificate-chain", "client.crt"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("envoy-client-private-key"), "{said}");
+}

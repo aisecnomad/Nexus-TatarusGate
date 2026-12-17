@@ -17,7 +17,7 @@ bin=$(realpath "$1")
 mkdir -p -- "$2"
 out=$(realpath "$2")
 version=0.1.0-pre.1a.1
-tag="docker.io/library/tatarusgate:$version"
+tag="ghcr.io/aisecnomad/tatarusgate:$version"
 stem="tatarusgate-$version-linux-amd64.oci"
 for suffix in tar digest; do
     target="$out/$stem.$suffix"
