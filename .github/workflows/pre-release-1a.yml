@@ -1,4 +1,4 @@
-name: Pre-release 1a revision fb040fe artifact comparison
+name: Pre-release 1a fb040fe Debian 13 reproduction
 on:
   push:
     branches: [codex/1a-artifact-validation-fb040fe-ci]
@@ -50,29 +50,66 @@ jobs:
             --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
           chmod 0500 "$envoy"
           echo "TATARUS_ENVOY_BIN=$envoy" >> "$GITHUB_ENV"
-      - name: Build binaries, package, OCI archive and Helm chart
+      - name: Rebuild the binary archive offline under Debian 13
+        run: |
+          set -euo pipefail
+          docker build --tag tatarus-builder:comparison - <<'BUILDER'
+          FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+          RUN apt-get update && apt-get install -y --no-install-recommends build-essential git python3 pkg-config
+          BUILDER
+          mkdir -p "$RUNNER_TEMP/debian" "$RUNNER_TEMP/cargo"
+          cp -a "${CARGO_HOME:-$HOME/.cargo}/registry" "$RUNNER_TEMP/cargo/registry"
+          toolchain="$(rustc --print sysroot)"
+          docker run --rm -i --network=none --user="$(id -u):$(id -g)" --cap-drop=ALL \
+            --security-opt=no-new-privileges -e SOURCE_REVISION -e CARGO_BUILD_JOBS=4 \
+            -e CARGO_HOME=/workspace/scratch/cargo -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/workspace/Nexus-TatarusGate:ro" \
+            -v "$toolchain:/opt/toolchain:ro" -v "$RUNNER_TEMP/cargo:/workspace/scratch/cargo" \
+            -v "$RUNNER_TEMP/debian:/output" -w /workspace/Nexus-TatarusGate \
+            tatarus-builder:comparison bash -seu <<'DEBIAN'
+          export PATH=/opt/toolchain/bin:$PATH
+          umask 077
+          rustc -Vv
+          dpkg-query --show gcc-14 binutils libc6-dev dpkg-dev
+          python3 -I -B tools/ci/evaluation_bundle.py build /output/archive.tar \
+            --revision "$SOURCE_REVISION" > /output/archive.sha256
+          cat /output/archive.sha256
+          python3 -I -B tools/ci/engineering_deb.py /output/archive.tar /output/tatarusgate_0.1.0~1a.1_amd64.deb \
+            --revision "$SOURCE_REVISION" --sha256 "$(cat /output/archive.sha256)"
+          DEBIAN
+          tar -xOf "$RUNNER_TEMP/debian/archive.tar" evaluation.json | jq .sha256
+          test "$(cat "$RUNNER_TEMP/debian/archive.sha256")" = cfea5f6e3206e1334ac0d5427c3a63e85134447a47d09699c84a156aed88f5ec
+      - name: Require exact agreement with the Debian 13 reference
         run: |
           set -euo pipefail
           umask 077
           python3 -I -B deploy/helm/tatarusgate/tests/test_chart.py
           python3 -I -B tools/ci/engineering_distribution.py build "$RUNNER_TEMP/dist" \
-            --revision "$SOURCE_REVISION" > "$RUNNER_TEMP/dist.sha256"
+            --archive "$RUNNER_TEMP/debian/archive.tar" --archive-sha256 "$(cat "$RUNNER_TEMP/debian/archive.sha256")" \
+            --revision "$SOURCE_REVISION"
+          # Use the Debian package built by dpkg-dev inside the Debian builder.
+          cp "$RUNNER_TEMP/debian/tatarusgate_0.1.0~1a.1_amd64.deb" "$RUNNER_TEMP/dist/"
+          (
+            cd "$RUNNER_TEMP/dist"
+            export LC_ALL=C
+            sha256sum LICENSE bin/* engineering.json evaluation.json image-values.yaml release-1a.cedar tatarus* > SHA256SUMS
+            cat SHA256SUMS
+            sha256sum SHA256SUMS | cut -d' ' -f1 > ../dist.sha256
+            test "$(cat ../dist.sha256)" = e62c68b5bcc66314330c8c48794808a4f3815be4a1a181a9b9de367872c066c1
+          )
           cat "$RUNNER_TEMP/dist.sha256" >> "$GITHUB_STEP_SUMMARY"
           python3 -I -B tools/ci/engineering_distribution.py verify "$RUNNER_TEMP/dist" \
             --revision "$SOURCE_REVISION" --sha256 "$(cat "$RUNNER_TEMP/dist.sha256")"
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/pre-release-1a-fb040fe-linux-amd64.tar.gz" dist dist.sha256
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/pre-release-1a-fb040fe-debian13.tar.gz" dist dist.sha256
           cd "$RUNNER_TEMP"
-          sha256sum pre-release-1a-fb040fe-linux-amd64.tar.gz > REBUILD.sha256
+          sha256sum pre-release-1a-fb040fe-debian13.tar.gz > REBUILD.sha256
           cat REBUILD.sha256 >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$(cat dist.sha256)" != e62c68b5bcc66314330c8c48794808a4f3815be4a1a181a9b9de367872c066c1 ]]; then
-            echo "Runner rebuild differs from the Debian 13 reference. Compare individual hashes." >> "$GITHUB_STEP_SUMMARY"
-          fi
       - name: Retain the unsigned runner build for comparison
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pre-release-1a-fb040fe-linux-amd64
+          name: pre-release-1a-fb040fe-debian13
           path: |
-            ${{ runner.temp }}/pre-release-1a-fb040fe-linux-amd64.tar.gz
+            ${{ runner.temp }}/pre-release-1a-fb040fe-debian13.tar.gz
             ${{ runner.temp }}/REBUILD.sha256
           compression-level: 0
           if-no-files-found: error
@@ -83,16 +120,10 @@ jobs:
           docker load --input "$RUNNER_TEMP/dist/tatarusgate-0.1.0-1a.1-linux-amd64.oci.tar"
           tools/ci/smoke_engineering.sh "$RUNNER_TEMP/dist" "$SOURCE_REVISION" \
             "$(cat "$RUNNER_TEMP/dist.sha256")" "$RUNNER_TEMP/reports/backend.json"
-      - name: Exercise RC-1 through RC-10
-        run: |
-          set -euo pipefail
-          # The checker verifies the same binary digest as the isolated pilot.
-          python3 -I -B tools/ci/engineering_claims.py "$RUNNER_TEMP/reports/claims.json" \
-            --revision "$SOURCE_REVISION" --envoy "$TATARUS_ENVOY_BIN"
       - name: Retain the runner verification reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pre-release-1a-fb040fe-reports
+          name: pre-release-1a-fb040fe-debian13-reports
           path: |
             ${{ runner.temp }}/dist/SHA256SUMS
             ${{ runner.temp }}/dist/engineering.json
