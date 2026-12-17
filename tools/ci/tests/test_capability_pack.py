@@ -356,6 +356,26 @@ class CapabilityPackTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SPIRE_ARCHIVE"):
                     pack.prerequisites(env)
 
+    def test_candidate_postgres_scratch_is_private_scoped_and_removed_on_failure(self):
+        with tempfile.TemporaryDirectory() as work:
+            env = dict(TMPDIR="original", TATARUS_FIPS_PG_TMPDIR=work)
+            for package, target in (("tatarus-governance", "postgres"),
+                                    ("tatarus-state-store", "live_taint")):
+                case = next(c for c in pack.REQUIRED if c[:2] == (package, target))
+                with self.assertRaisesRegex(RuntimeError, "test failure"):
+                    with pack.case_environment(case, env, run=True, measurements=False) as child:
+                        scratch = Path(child["TMPDIR"])
+                        self.assertEqual(scratch.parent, Path(work))
+                        self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+                        raise RuntimeError("test failure")
+                self.assertFalse(scratch.exists())
+                self.assertEqual(env["TMPDIR"], "original")
+                for run, measurements in ((True, True), (False, False)):
+                    with pack.case_environment(case, env, run=run, measurements=measurements) as child:
+                        self.assertEqual(child, env)
+            with pack.case_environment(MEDIA_CASE, env, run=True, measurements=False) as child:
+                self.assertEqual(child, env)
+
     def test_vault_database_stops_on_failure_without_exporting_the_url(self):
         env = {}
         with patch.object(pack.subprocess, "run") as run, self.assertRaises(RuntimeError):

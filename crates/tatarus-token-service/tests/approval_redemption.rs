@@ -1496,7 +1496,8 @@ fn approved_writes_require_enforced_preview_and_expire_with_the_ticket() {
 fn approval_for_one_scope_cannot_mint_another_granted_scope() {
     // B1 walkthrough, non-payment route: the approval binds
     // {payments:refund}; payments:read is granted to the specialist, so the
-    // grant check passes and only the exact scope binding refuses.
+    // grant check passes. Both the singleton rule and exact scope binding
+    // prohibit substitution. The subset case below isolates exact binding.
     let mut world = Approved::new();
     let subject = world.subject();
     let ticket = world.approved_ticket(subject.clone(), 0x42);
