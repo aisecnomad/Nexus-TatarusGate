@@ -6,7 +6,7 @@ use super::*;
 use common::deployment::{CONNECTOR_NAME, root_request};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tatarus_approval::{
     ApprovalSubject, AssertionResponse, CodeMode, DisplayInput, ExclusionContext, OwnerGrantTicket,
     PreviewBinding, RelyingParty, SINGLE_APPROVER_TTL, TicketProgress, TicketSpec,
@@ -33,6 +33,13 @@ mod network_adapters;
 
 const RECORD: &str = "inv-2026-001";
 const WRITE: Tool = Tool::AnnotateRecord;
+
+fn private_dir() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
 
 fn user() -> UserHandle {
     UserHandle::from_bytes([0x12; 8])
@@ -205,7 +212,7 @@ async fn authorize(
         distinct_person_across_rules: true,
     };
     // Both independent ceremonies use the same durable authenticator store.
-    let dir = TempDir::new().unwrap();
+    let dir = private_dir();
     let mut counters = DurableCounters::create(dir.path()).unwrap();
     counters.enroll(&credential.credential_id).unwrap();
     assert!(counters.advance(&credential.credential_id, 0, counter));
@@ -450,7 +457,7 @@ impl Pilot {
         let user_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let mut file = registry_file(&world, &user_key);
         configure(&mut file);
-        let dir = TempDir::new().unwrap();
+        let dir = private_dir();
         let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
         let registry =
             Registry::load(&world.signed_registry(&file), &world.roots, &guard, NOW).unwrap();
@@ -477,7 +484,7 @@ impl Pilot {
         };
         let preview = record.preview_digest().unwrap();
         let preview_summary = String::from_utf8(canonical_bytes_of(&record).unwrap()).unwrap();
-        let backend_state = TempDir::new().unwrap();
+        let backend_state = private_dir();
         let owner = fs::metadata(backend_state.path()).unwrap().uid();
         let data = Arc::new(
             MemoryBackend::open_durable(
@@ -807,7 +814,7 @@ enum WriteCase {
 }
 
 async fn run_write_pilot(scenario: WriteCase) {
-    let dir = TempDir::new().unwrap();
+    let dir = private_dir();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let pilot = Box::pin(Pilot::over(Some((dir.path(), port)))).await;

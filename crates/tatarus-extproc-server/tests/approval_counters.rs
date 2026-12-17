@@ -12,9 +12,16 @@ fn credential() -> CredentialId {
     CredentialId::parse("AQEBAQEBAQEBAQEBAQEBAQ").unwrap()
 }
 
+fn private_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 #[test]
 fn counters_survive_restart_and_a_stale_writer_cannot_advance() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     assert!(DurableCounters::open(dir.path()).is_err());
     let mut first = DurableCounters::create(dir.path()).unwrap();
     assert_eq!(first.current(&credential()), None);
@@ -55,7 +62,7 @@ fn counters_survive_restart_and_a_stale_writer_cannot_advance() {
 
 #[test]
 fn authenticators_without_a_counter_are_supported_but_cannot_reset_a_counter() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let mut store = DurableCounters::create(dir.path()).unwrap();
     store.enroll(&credential()).unwrap();
     assert!(store.advance(&credential(), 0, 0));
@@ -67,7 +74,7 @@ fn authenticators_without_a_counter_are_supported_but_cannot_reset_a_counter() {
 #[test]
 fn partial_or_corrupt_journals_never_become_missing_enrollments() {
     for corruption in [b"partial".as_slice(), b"invalid\n".as_slice()] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let store = DurableCounters::create(dir.path()).unwrap();
         store.enroll(&credential()).unwrap();
         let journal = dir.path().join("authenticator-counters.v1");
@@ -83,7 +90,7 @@ fn partial_or_corrupt_journals_never_become_missing_enrollments() {
 
 #[test]
 fn a_busy_counter_writer_fails_closed_without_waiting() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let mut store = DurableCounters::create(dir.path()).unwrap();
     store.enroll(&credential()).unwrap();
     let file = fs::File::open(dir.path().join("authenticator-counters.v1")).unwrap();
@@ -96,7 +103,7 @@ fn a_busy_counter_writer_fails_closed_without_waiting() {
 
 #[test]
 fn competing_process_handles_cannot_both_spend_the_same_counter() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let mut first = DurableCounters::create(dir.path()).unwrap();
     first.enroll(&credential()).unwrap();
     let mut second = DurableCounters::open(dir.path()).unwrap();
@@ -125,7 +132,7 @@ fn competing_process_handles_cannot_both_spend_the_same_counter() {
 
 #[test]
 fn shared_permissions_hardlinks_and_symlinks_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let store = DurableCounters::create(dir.path()).unwrap();
     store.enroll(&credential()).unwrap();
     drop(store);

@@ -478,6 +478,13 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tatarus_core::UnixMillis;
 
+    fn private_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     fn witness(digest: u8, at: i64) -> Witness {
         Witness {
             checkpoint: sha256(&[digest]),
@@ -525,7 +532,7 @@ mod tests {
 
     #[test]
     fn witnessed_history_never_silently_reinitializes_or_accepts_a_stale_pin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let first = witness(1, 100);
         let mut store = WitnessStore::open(dir.path(), None, true).unwrap();
         store.advance(first.clone()).unwrap();
@@ -542,7 +549,7 @@ mod tests {
 
     #[test]
     fn changed_witness_fails_compare_and_swap_without_overwriting_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let mut store = WitnessStore::open(dir.path(), None, true).unwrap();
         let external = witness(7, 12);
         crate::write_new(
@@ -559,7 +566,7 @@ mod tests {
 
     #[test]
     fn unsafe_paths_and_interrupted_witness_updates_refuse() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let alias = dir.path().join("alias");
         symlink(dir.path(), &alias).unwrap();
         assert!(WitnessStore::open(&alias, None, true).is_err());
@@ -577,7 +584,7 @@ mod tests {
 
     #[test]
     fn strict_receipt_input_rejects_duplicate_keys_and_excess_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let file = dir.path().join("input");
         crate::write_new(&file, br#"{"checkpoint":"x","checkpoint":"y","at":1}"#).unwrap();
         assert!(json::<Witness>(&file, 4096).is_err());
@@ -624,7 +631,7 @@ mod tests {
         use tatarus_wal::{ReplicaConfig, WalAccess, WalStore, sign_access_document};
         use tokio::sync::oneshot;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let witness_dir = dir.path().join("witness");
         fs::DirBuilder::new()
             .mode(0o700)
