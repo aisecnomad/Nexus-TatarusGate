@@ -28,6 +28,9 @@ class NoContiguousTemporaryAccessKey(unittest.TestCase):
             if not relative:
                 continue
             path = ROOT / relative.decode()
+            # A gitlink (submodule) or a symlink is not a text file to scan.
+            if not path.is_file() or path.is_symlink():
+                continue
             data = path.read_bytes()
             if b"\0" in data:
                 continue

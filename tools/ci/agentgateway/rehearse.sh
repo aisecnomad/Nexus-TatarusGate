@@ -46,7 +46,8 @@ fork=https://github.com/aisecnomad/agentgateway.git
 # Anonymous HTTPS fetch from a GitHub-hosted runner asks for a username when
 # checkout has persist-credentials: false. Use an explicit read-only token
 # when a workflow sets one, otherwise the job's own GITHUB_TOKEN. The header
-# exists only for this command and is not written into the candidate checkout.
+# is an environment variable of that one git process: it is not a command
+# argument, and it is not written into the candidate checkout.
 git_fetch() {
   local token=${FORK_FETCH_TOKEN:-${GITHUB_TOKEN:-}}
   if [[ -n $token ]]; then
@@ -55,8 +56,12 @@ git_fetch() {
     # rejects the request, then git asks for a username.
     basic=$(printf 'x-access-token:%s' "$token" | base64 -w0 | tr -d '\n')
     # An empty credential helper stops a system helper from prompting.
-    GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
-      -c "http.extraheader=AUTHORIZATION: basic ${basic}" "$@"
+    # GIT_CONFIG_* is scoped to this command. -c would put the header in argv.
+    GIT_TERMINAL_PROMPT=0 \
+      GIT_CONFIG_COUNT=1 \
+      GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+      GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic}" \
+      git -c credential.helper= "$@"
   else
     GIT_TERMINAL_PROMPT=0 git -c credential.helper= "$@"
   fi

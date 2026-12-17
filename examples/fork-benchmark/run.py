@@ -20,8 +20,15 @@ ROOT = HERE.parents[1]
 BUILD = ("cargo", "build", "--locked", "--release", "-p", "agentgateway-app", "--bin", "agentgateway")
 
 
-def output(*args, cwd=None):
-    return subprocess.check_output(args, cwd=cwd, text=True).strip()
+FETCH_TOKENS = frozenset({"FORK_FETCH_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"})
+
+
+def without_fetch_tokens(base):
+    return {key: value for key, value in base.items() if key not in FETCH_TOKENS}
+
+
+def output(*args, cwd=None, env=None):
+    return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip()
 
 
 def digest(path):
@@ -97,9 +104,11 @@ def run(profile, temp, wire_envoy=None):
         wire = temp / "envoy"
         stage_envoy(wire_envoy, wire)
     runner = context / "runner"
+    # The fetch token stays in the parent environment for rehearse.sh only.
+    clean = without_fetch_tokens(os.environ)
     subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", runner, *sorted(HERE.glob("*.go"))],
-                   env={**os.environ, "CGO_ENABLED": "0"}, check=True)
-    host = json.loads(output(runner, "capacity"))
+                   env={**clean, "CGO_ENABLED": "0"}, check=True)
+    host = json.loads(output(runner, "capacity", env=clean))
     if profile == "reference" and host["effective_cpus"] < 8:
         raise ValueError(f"reference workload requires eight available vCPUs, host has {host['effective_cpus']}")
     # Use the same candidate as the compatibility CI lane. Its final compatibility
@@ -111,42 +120,42 @@ def run(profile, temp, wire_envoy=None):
     if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in (upstream, fork)):
         raise ValueError("invalid agentgateway source pins")
     candidate, stock = temp / "candidate", temp / "stock"
-    # The fetch token is only for rehearse.sh. The builds below must not see it.
-    fetch_env = os.environ.copy()
-    for name in ("FORK_FETCH_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
-        os.environ.pop(name, None)
-    subprocess.run(["bash", integration, candidate, "pinned"], stdout=sys.stderr, env=fetch_env, check=True)
-    subprocess.run(["git", "-C", candidate, "worktree", "add", "--quiet", "--detach", stock, upstream], check=True)
+    # rehearse.sh reads the token from its own environment. Later commands use clean.
+    subprocess.run(["bash", integration, candidate, "pinned"], stdout=sys.stderr,
+                   env=os.environ.copy(), check=True)
+    subprocess.run(["git", "-C", candidate, "worktree", "add", "--quiet", "--detach", stock, upstream],
+                   env=clean, check=True)
     # Both builds emit the same executable name. Serialize pairs sharing this
     # dedicated cache until both executable copies are safely in our context.
-    target = Path(os.environ.get("CARGO_TARGET_DIR", temp)).resolve() / "tatarus-fork-proxy"
+    target = Path(clean.get("CARGO_TARGET_DIR", temp)).resolve() / "tatarus-fork-proxy"
     target.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
-    versions = {name: output("rustc", "-Vv", cwd=src) for name, src in (("stock", stock), ("fork", candidate))}
+    env = {**clean, "CARGO_TARGET_DIR": str(target)}
+    versions = {name: output("rustc", "-Vv", cwd=src, env=clean) for name, src in (("stock", stock), ("fork", candidate))}
     if versions["stock"] != versions["fork"]:
         raise ValueError("different Rust compilers selected for the two sources")
     trees, locks = {}, {}
     with (target / ".pair.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for name, src in (("stock", stock), ("fork", candidate)):
-            trees[name] = output("git", "write-tree", cwd=src)
+            trees[name] = output("git", "write-tree", cwd=src, env=clean)
             locks[name] = digest(src / "Cargo.lock")
             build(src, context / name, env)
     return measure(context, profile, host, {
         "upstream_commit": upstream, "fork_commit": fork, "trees": trees, "cargo_lock_sha256": locks,
-        "rustc": versions["stock"], "cargo": output("cargo", "-V", cwd=stock), "go": output("go", "version"),
+        "rustc": versions["stock"], "cargo": output("cargo", "-V", cwd=stock, env=clean),
+        "go": output("go", "version", env=clean),
         "build_command": list(BUILD),
-    }, wire)
+    }, wire, clean)
 
 
-def measure(context, profile, host, provenance, wire=None):
+def measure(context, profile, host, provenance, wire=None, env=None):
     hashes = {name: digest(context / name) for name in ("stock", "fork", "runner")}
     if hashes["stock"] == hashes["fork"]:
         raise ValueError("stock and fork executables have the same digest")
     shutil.copyfile(HERE / "Dockerfile", context / "Dockerfile")
     image_file = context.parent / "image.id"
     subprocess.run(["docker", "build", "--network=none", "--iidfile", image_file, context],
-                   stdout=sys.stderr, check=True)
+                   stdout=sys.stderr, env=env, check=True)
     image = image_file.read_text().strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise ValueError("invalid local image ID")
@@ -154,14 +163,14 @@ def measure(context, profile, host, provenance, wire=None):
             "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m"]
     if profile == "reference":
         args += ["--cpuset-cpus", ",".join(str(cpu) for cpu in host["cpu_ids"][:8])]
-    report = json.loads(output(*args, image, profile))
+    report = json.loads(output(*args, image, profile, env=env))
     if report["profile"] != profile:
         raise ValueError("unexpected benchmark profile")
     if wire is not None:
         if "," in str(wire):
             raise ValueError("invalid mount path")
         mount = f"type=bind,source={wire},target=/rig/envoy,readonly"
-        replay = json.loads(output(*args, "--mount", mount, image, "wire"))
+        replay = json.loads(output(*args, "--mount", mount, image, "wire", env=env))
         verify_wire(replay)
         report["wire_replay"] = replay
         hashes["envoy"] = digest(wire)
