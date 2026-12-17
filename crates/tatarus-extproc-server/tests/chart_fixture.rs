@@ -630,7 +630,11 @@ async fn probe_disposable_chart_route() {
     let returned = body(response).await;
     let value: Value = serde_json::from_slice(&returned).unwrap();
     assert!(value.get("error").is_none());
+    assert_eq!(value["result"]["isError"], false);
     assert!(!value["result"]["content"].as_array().unwrap().is_empty());
+    let seeded: Value =
+        serde_json::from_slice(&fs::read(root.join("seed/records.json")).unwrap()).unwrap();
+    assert_eq!(value["result"]["structuredContent"], seeded[0]);
     let write_request = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"annotate_record","arguments":{"record_id":"record-1","note":"Unapproved","idempotency_key":"fixture-unapproved"}}}"#.to_vec();
     let denied = agent
         .send(
@@ -670,7 +674,7 @@ async fn probe_disposable_chart_route() {
             "observed_at":SystemClock.now(), "read_status":200, "read_attempts_until_ready":read_attempts,
             "missing_authorization_status":missing_authority_status,
             "unapproved_write_status":unapproved_write_status,
-            "read_response_sha256":sha256(&returned), "record_unchanged_after_refusal":true,
+            "read_response_sha256":sha256(&returned), "seeded_record_matched":true, "record_unchanged_after_refusal":true,
             "scope":"packaged service deployment using chart inputs through authenticated loopback forwards",
         "qualified":false, "network_policy_isolation_measured":false, "approved_write_measured":false, "latency_measured":false, "sustained_revocation_measured":false
         }),

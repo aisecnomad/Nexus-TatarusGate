@@ -237,6 +237,8 @@ class ChartTests(unittest.TestCase):
         self.assertFalse(proc["allow_mode_override"])
         self.assertEqual(proc["processing_mode"]["request_body_mode"], "BUFFERED")
         self.assertEqual(proc["message_timeout"], "5s")
+        for cluster in envoy["static_resources"]["clusters"]:
+            self.assertEqual(cluster["connect_timeout"], "0.25s")
         backend = next(c for c in envoy["static_resources"]["clusters"] if c["name"] == "records")
         cert = backend["transport_socket"]["typed_config"]["common_tls_context"]["tls_certificates"][0]
         self.assertEqual(cert["private_key"]["filename"], "/etc/tatarusgate/envoy/gateway/private-key.pem")

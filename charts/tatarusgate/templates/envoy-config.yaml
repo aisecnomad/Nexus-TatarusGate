@@ -96,7 +96,7 @@ data:
         {{- range $cluster := $clusters }}
         - name: {{ $cluster.name }}
           type: {{ $cluster.discovery }}
-          connect_timeout: 250ms
+          connect_timeout: 0.25s
           typed_extension_protocol_options:
             envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
               '@type': type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
