@@ -1,12 +1,37 @@
 //! Durable retry of signed dispatch outcomes. No payload, credential or
 //! connector is available here. Losing an acknowledgement can at worst
 //! resend the same envelope. Replicas deduplicate it by digest.
+//!
+//! # Outcomes that can no longer be delivered
+//!
+//! A replica stores an outcome that is at most
+//! [`OUTCOME_RECOVERY_HORIZON`] old. An outcome that waited longer than
+//! that, through an outage of the log, will be refused however often it is
+//! sent. It is never signed again with a newer time: the time is part of
+//! what the node attested. Left in the journal it would hold its slot for
+//! good, and enough of them would stop every dispatch.
+//!
+//! [`OutcomeJournal::recover`] therefore moves such a record out of the
+//! journal into the `undeliverable` directory beside the segments, one file
+//! per record, named by the record's digest, and only then frees the slot.
+//! The file holds the signed envelope and the certificate chain as the
+//! journal stored them, so the evidence of what the backend did is kept.
+//! The intent stays open on the replicas, reconciliation reports it as
+//! unknown, and a person resolves it with the file in hand. The directory
+//! is bounded too: when it is full the records stay in the journal, and the
+//! journal fills and stops dispatch, until an operator archives the files.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
+use std::time::Duration;
 
-use tatarus_core::Sha256Digest;
+use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
+use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_trust::TrustRoots;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
@@ -21,9 +46,37 @@ const CAPACITY: usize = 4096;
 /// so a prolonged WAL outage cannot stall compaction or backlog reporting.
 const MAX_CONSECUTIVE_WAL_FAILURES: usize = 4;
 
+/// The directory, inside the journal's, that holds records no replica will
+/// store any more.
+pub const UNDELIVERABLE_DIR: &str = "undeliverable";
+
+/// The suffix of a file in [`UNDELIVERABLE_DIR`]. The stem is the digest of
+/// the record in hexadecimal.
+pub const UNDELIVERABLE_SUFFIX: &str = ".entry";
+
+/// How many records [`UNDELIVERABLE_DIR`] may hold. Each one is an operation
+/// whose result the log does not know, so the bound is reached only when
+/// alerts on [`OutcomeJournal::undeliverable`] have gone unanswered.
+pub const MAX_UNDELIVERABLE: usize = CAPACITY;
+
+/// How long past the horizon a record is still retried. A replica judges the
+/// age of a statement by its own clock, which may run behind this node's by
+/// as much as a replica tolerates, so a record is given that long again
+/// before it is set aside.
+const HORIZON_MARGIN: Duration = Duration::from_secs(60);
+
 struct PendingEntry {
     record: WalRecord,
     encoded: Vec<u8>,
+    // The time the node signed into the outcome, which a replica compares
+    // with its clock.
+    time: UnixMillis,
+}
+
+impl PendingEntry {
+    fn is_undeliverable(&self, now: UnixMillis) -> bool {
+        now.since(self.time) > OUTCOME_RECOVERY_HORIZON.saturating_add(HORIZON_MARGIN)
+    }
 }
 
 type Pending = BTreeMap<Sha256Digest, PendingEntry>;
@@ -36,6 +89,9 @@ pub struct OutcomeJournal {
     roots: StdRwLock<TrustRoots>,
     capacity: Arc<Semaphore>,
     pending: Mutex<Pending>,
+    undeliverable_dir: PathBuf,
+    // Files in `undeliverable_dir`. Changed only under `recovery_cursor`.
+    undeliverable: AtomicUsize,
     // Serialize recovery passes without holding the pending index during I/O.
     // Resume after the last attempted digest even when that entry was removed.
     recovery_cursor: Mutex<Option<Sha256Digest>>,
@@ -73,7 +129,13 @@ pub enum JournalError {
     Capacity,
 }
 
-fn verify(record: &WalRecord, roots: &TrustRoots, writer: &Writer) -> Result<(), JournalError> {
+/// Verifies `record` as an outcome this writer signed and returns the time it
+/// signed.
+fn verify(
+    record: &WalRecord,
+    roots: &TrustRoots,
+    writer: &Writer,
+) -> Result<UnixMillis, JournalError> {
     let chain = record.chain().ok_or(JournalError::Invalid)?;
     let Statement::Outcome(outcome) = Statement::parse(record.kind(), &record.envelope().payload)
         .map_err(|_| JournalError::Invalid)?
@@ -88,7 +150,64 @@ fn verify(record: &WalRecord, roots: &TrustRoots, writer: &Writer) -> Result<(),
     if outcome.resolved_by.is_some() || verified.writer() != writer {
         return Err(JournalError::Invalid);
     }
-    Ok(())
+    Ok(outcome.time)
+}
+
+fn undeliverable_name(digest: &Sha256Digest) -> String {
+    format!("{}{UNDELIVERABLE_SUFFIX}", digest.to_hex())
+}
+
+/// Counts the records already set aside, creating the directory for the
+/// owner alone when it is not there.
+fn open_undeliverable(dir: &Path) -> io::Result<usize> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // A symbolic link here would send signed evidence elsewhere.
+            if !fs::symlink_metadata(dir)?.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the undeliverable path is not a directory",
+                ));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let mut count = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.ends_with(UNDELIVERABLE_SUFFIX))
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// Writes one record into `dir` so that it is there whole or not at all.
+/// Returns whether the file is new: a crash between this write and the
+/// compaction that follows it sets the same record aside again.
+fn write_undeliverable(dir: &Path, digest: &Sha256Digest, encoded: &[u8]) -> io::Result<bool> {
+    let name = undeliverable_name(digest);
+    let path = dir.join(&name);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Ok(false);
+    }
+    let temporary = dir.join(format!("{name}.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(encoded)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, &path)?;
+    File::open(dir)?.sync_all()?;
+    Ok(true)
 }
 
 fn encode(record: &WalRecord) -> Result<Vec<u8>, JournalError> {
@@ -110,12 +229,13 @@ impl OutcomeJournal {
                 return Err(JournalError::Capacity);
             }
             let (record, _) = decode_entry(seq, bytes)?;
-            verify(&record, &roots, &writer)?;
+            let time = verify(&record, &roots, &writer)?;
             pending.insert(
                 record.digest(),
                 PendingEntry {
                     record,
                     encoded: bytes.to_vec(),
+                    time,
                 },
             );
             Ok(())
@@ -127,12 +247,27 @@ impl OutcomeJournal {
             );
         }
         let used = usize::try_from(report.records).map_err(|_| JournalError::Capacity)?;
+        let undeliverable_dir = dir.join(UNDELIVERABLE_DIR);
+        let undeliverable = open_undeliverable(&undeliverable_dir).map_err(|source| {
+            JournalError::Log(LogError::Io {
+                during: "opening the undeliverable directory",
+                source,
+            })
+        })?;
+        if undeliverable != 0 {
+            tracing::error!(
+                records = undeliverable,
+                "signed outcomes were set aside undelivered; resolve their operations"
+            );
+        }
         Ok(Arc::new(Self {
             log,
             writer,
             roots: StdRwLock::new(roots),
             capacity: Arc::new(Semaphore::new(CAPACITY.saturating_sub(used))),
             pending: Mutex::new(pending),
+            undeliverable_dir,
+            undeliverable: AtomicUsize::new(undeliverable),
             recovery_cursor: Mutex::new(None),
             generation: RwLock::new(()),
         }))
@@ -159,14 +294,28 @@ impl OutcomeJournal {
         })
     }
 
-    /// Retry one snapshot, then atomically discard only acknowledged
+    /// How many records are set aside in [`UNDELIVERABLE_DIR`]. Each is an
+    /// operation whose outcome never reached the log. Alert when this is not
+    /// zero.
+    #[must_use]
+    pub fn undeliverable(&self) -> usize {
+        self.undeliverable.load(Ordering::Relaxed)
+    }
+
+    /// Set aside what no replica will store at `now`, retry one snapshot of
+    /// the rest, then atomically discard only acknowledged and set-aside
     /// records. Returns the remaining backlog, including new arrivals.
     /// A cancelled pass may leave acknowledged records for the next pass.
     ///
     /// # Errors
     /// On compaction failure keep all remaining records and stop admission.
-    pub async fn recover(self: &Arc<Self>, wal: &WalClient) -> Result<usize, JournalError> {
+    pub async fn recover(
+        self: &Arc<Self>,
+        wal: &WalClient,
+        now: UnixMillis,
+    ) -> Result<usize, JournalError> {
         let mut cursor = self.recovery_cursor.lock().await;
+        self.set_aside_undeliverable(now).await;
         // Reclaim acknowledged frames first. A disk failure closes admission,
         // but the WAL can still accept the signed records held in memory.
         let reclaim = self.compact_detached().await;
@@ -198,6 +347,75 @@ impl OutcomeJournal {
         }
         reclaim?;
         self.compact_detached().await
+    }
+
+    /// Moves every record a replica is certain to refuse at `now` into
+    /// [`UNDELIVERABLE_DIR`]. A record leaves the pending index only after
+    /// its file is durable, so a failure here loses nothing: the record
+    /// stays in the journal and keeps its slot.
+    ///
+    /// The caller holds `recovery_cursor`, which makes this the only writer
+    /// of the directory and of its count.
+    async fn set_aside_undeliverable(self: &Arc<Self>, now: UnixMillis) {
+        let expired: Vec<(Sha256Digest, Vec<u8>)> = self
+            .pending
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| entry.is_undeliverable(now))
+            .map(|(digest, entry)| (*digest, entry.encoded.clone()))
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let journal = self.clone();
+        // File I/O runs off the reactor, and detached so that cancelling the
+        // caller cannot stop between a durable file and its count.
+        let written = tokio::task::spawn_blocking(move || {
+            let mut moved = Vec::with_capacity(expired.len());
+            for (digest, encoded) in expired {
+                if journal.undeliverable.load(Ordering::Relaxed) >= MAX_UNDELIVERABLE {
+                    tracing::error!(
+                        limit = MAX_UNDELIVERABLE,
+                        "the undeliverable directory is full; archive it, the journal is filling"
+                    );
+                    break;
+                }
+                match write_undeliverable(&journal.undeliverable_dir, &digest, &encoded) {
+                    Ok(new) => {
+                        if new {
+                            journal.undeliverable.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The digest is a hash and safe to log; it names the
+                        // file an operator resolves the operation with.
+                        tracing::error!(
+                            digest = %digest.to_hex(),
+                            "a signed outcome is too old for the log and was set aside; \
+                             resolve its operation"
+                        );
+                        moved.push(digest);
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            digest = %digest.to_hex(),
+                            "could not set an undeliverable outcome aside; it stays journaled"
+                        );
+                        break;
+                    }
+                }
+            }
+            moved
+        })
+        .await;
+        let Ok(moved) = written else {
+            tracing::error!("the task that sets undeliverable outcomes aside failed");
+            return;
+        };
+        let mut pending = self.pending.lock().await;
+        for digest in moved {
+            pending.remove(&digest);
+        }
     }
 
     async fn compact_detached(self: &Arc<Self>) -> Result<usize, JournalError> {
@@ -243,19 +461,23 @@ impl OutcomeJournal {
         permit: OwnedSemaphorePermit,
         record: WalRecord,
     ) -> Result<(), JournalError> {
-        {
+        let time = {
             let roots = self.roots.read().map_err(|_| JournalError::Invalid)?;
-            verify(&record, &roots, &self.writer)?;
-        }
+            verify(&record, &roots, &self.writer)?
+        };
         let encoded = encode(&record)?;
         let _generation = self.generation.read().await;
         self.log.append(encoded.clone()).await?;
         // The frame now owns the permit, including across a restart.
         permit.forget();
-        self.pending
-            .lock()
-            .await
-            .insert(record.digest(), PendingEntry { record, encoded });
+        self.pending.lock().await.insert(
+            record.digest(),
+            PendingEntry {
+                record,
+                encoded,
+                time,
+            },
+        );
         Ok(())
     }
 }
