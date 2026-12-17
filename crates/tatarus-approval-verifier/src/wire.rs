@@ -21,6 +21,11 @@ use tatarus_core::{
 pub struct ChallengeRequest {
     /// The policy rule the approver signs for.
     pub rule: String,
+    /// What the approver is about to sign for. The desk derives a different
+    /// challenge for each decision, so the choice is made before the
+    /// authenticator signs and is covered by the signature. It is required:
+    /// a request that does not say gets no challenge.
+    pub decision: Decision,
 }
 
 /// A fresh challenge the browser hands to the authenticator (`APR-032`).
@@ -37,6 +42,9 @@ pub struct IssuedChallenge {
     /// The rule the challenge was issued for; an assertion for another rule is
     /// refused.
     pub rule: String,
+    /// The decision the challenge was issued for; an assertion submitted with
+    /// the other decision does not verify.
+    pub decision: Decision,
     /// How long the challenge may be used, in milliseconds.
     pub expires_in_ms: u64,
 }
@@ -51,13 +59,25 @@ pub enum Decision {
     Deny,
 }
 
+impl From<Decision> for tatarus_approval::SignedDecision {
+    fn from(decision: Decision) -> Self {
+        match decision {
+            Decision::Approve => Self::Approve,
+            Decision::Deny => Self::Deny,
+        }
+    }
+}
+
 /// A WebAuthn assertion as the signing page submits it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssertionSubmission {
     /// The rule the assertion is for.
     pub rule: String,
-    /// Approve or deny.
+    /// Approve or deny. This field only selects which challenge the desk
+    /// verifies the signature against: the decision that takes effect is the
+    /// one the signed challenge was derived for, and a submission whose
+    /// decision differs from it is refused as a challenge mismatch.
     pub decision: Decision,
     /// The `challenge_id` of the [`IssuedChallenge`] that was signed.
     pub challenge_id: String,

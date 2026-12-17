@@ -108,8 +108,9 @@ var code=input?input.value.trim():'';
 if(codeMode==='entry'&&!code){say('Type the code from your notice first.');return;}
 var base='/t/'+encodeURIComponent(ticket);
 say('Asking for a challenge…');
-post(base+'/challenge',{rule:rule}).then(function(c){
+post(base+'/challenge',{rule:rule,decision:decision}).then(function(c){
 if(!c.ok){throw new Error('challenge refused ('+(c.body.error||c.status)+')');}
+if(c.body.decision!==decision){throw new Error('challenge refused (decision_mismatch)');}
 return assertion(c).then(function(got){
 var r=got.cred.response;
 var payload={rule:rule,decision:decision,challenge_id:c.body.challenge_id,credential_id:got.cred.id,authenticator_data:bytesToB64u(r.authenticatorData),client_data_json:bytesToB64u(r.clientDataJSON),signature:bytesToB64u(r.signature),spc_used:got.spc};

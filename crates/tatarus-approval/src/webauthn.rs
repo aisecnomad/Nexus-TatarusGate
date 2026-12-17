@@ -8,7 +8,10 @@
 //!   `type == "webauthn.get"` (or `payment.get` with exact signed payment
 //!   data for a payment ticket), the exact HTTPS origin of the Approval Verifier,
 //!   `crossOrigin` absent or `false`, `topOrigin` absent, and `challenge` equal
-//!   to `base64url(SHA-256("tatarusgate/webauthn-challenge/v1\x00" || challenge_id || H))`;
+//!   to `base64url(SHA-256("tatarusgate/webauthn-challenge/v1\x00" || challenge_id || H))`
+//!   for an approval, or the same under `"tatarusgate/webauthn-denial/v1"` for a
+//!   denial: what the approver decided is in the bytes the authenticator signs,
+//!   so a signature made to deny can never be presented as one made to approve;
 //! - `authenticatorData` must match `SHA-256(rp_id)`, set **both** `UP` and
 //!   `UV`, keep backup flags consistent (`!(BS && !BE)`), carry no registration
 //!   attested credential data (`AT == 0`), and keep extension presence
@@ -27,8 +30,34 @@ use tatarus_registry::{ApproverEntry, Credential, CredentialId};
 use crate::payment::PaymentConfirmation;
 use crate::ticket::ChallengeId;
 
-/// Domain tag for WebAuthn challenge derivation (`ADR 0012`).
+/// Domain tag for the WebAuthn challenge an approver signs to approve (`ADR 0012`).
 pub const WEBAUTHN_CHALLENGE_DOMAIN: &[u8] = b"tatarusgate/webauthn-challenge/v1";
+
+/// Domain tag for the WebAuthn challenge an approver signs to deny.
+///
+/// It differs from [`WEBAUTHN_CHALLENGE_DOMAIN`] so that the two challenges of
+/// one `(challenge_id, H)` differ, and neither tag is a prefix of the other.
+pub const WEBAUTHN_DENIAL_DOMAIN: &[u8] = b"tatarusgate/webauthn-denial/v1";
+
+/// What an approver signs for. It selects the domain tag of the challenge, so
+/// the decision is part of the signed bytes and is never read from a field
+/// that travels beside the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignedDecision {
+    /// The approver signs in favour of the request.
+    Approve,
+    /// The approver signs to reject the request.
+    Deny,
+}
+
+impl SignedDecision {
+    const fn domain(self) -> &'static [u8] {
+        match self {
+            Self::Approve => WEBAUTHN_CHALLENGE_DOMAIN,
+            Self::Deny => WEBAUTHN_DENIAL_DOMAIN,
+        }
+    }
+}
 
 /// Maximum accepted byte length of `clientDataJSON`.
 pub const MAX_CLIENT_DATA_BYTES: usize = 4096;
@@ -159,9 +188,12 @@ pub struct AssertionResponse<'a> {
 }
 
 /// Unforgeable witness that a registered authenticator signed `(challenge_id, H)`
-/// with user presence and user verification at the Approval Verifier's origin.
+/// **to approve**, with user presence and user verification at the Approval
+/// Verifier's origin.
 ///
-/// Only the signature verifier can construct one.
+/// Only the signature verifier can construct one, and only from the approval
+/// challenge. A signature over the denial challenge yields a
+/// [`VerifiedDenial`], which no approval path accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAssertion {
     pub(crate) payment_binding: Option<Sha256Digest>,
@@ -283,21 +315,91 @@ pub enum AssertionError {
     ClonedAuthenticator,
 }
 
-/// Derives the 32-byte WebAuthn challenge `SHA-256(domain || 0x00 || challenge_id || H)` (`ADR 0012`).
-#[must_use]
-pub fn derive_webauthn_challenge(challenge_id: &ChallengeId, h: &Sha256Digest) -> Sha256Digest {
-    let mut preimage = Vec::with_capacity(WEBAUTHN_CHALLENGE_DOMAIN.len().saturating_add(65));
-    preimage.extend_from_slice(WEBAUTHN_CHALLENGE_DOMAIN);
+/// Unforgeable witness that a registered authenticator signed `(challenge_id, H)`
+/// **to deny**, with user presence and user verification at the Approval
+/// Verifier's origin.
+///
+/// Only [`verify_denial`] and [`PaymentConfirmation::verify_denial`] construct
+/// one. It is a type of its own so that [`crate::Ticket::record_assertion`]
+/// cannot be handed a denial: the decision is carried by the type, which is
+/// decided by the challenge the signature covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDenial(VerifiedAssertion);
+
+impl VerifiedDenial {
+    /// Person recorded in the Registry for the signing credential.
+    #[must_use]
+    pub fn person(&self) -> &PersonId {
+        self.0.person()
+    }
+
+    /// Verified WebAuthn credential identifier.
+    #[must_use]
+    pub fn credential_id(&self) -> &CredentialId {
+        self.0.credential_id()
+    }
+
+    /// Challenge consumed by this denial.
+    #[must_use]
+    pub const fn challenge_id(&self) -> ChallengeId {
+        self.0.challenge_id()
+    }
+
+    /// Request digest `H` bound into the signed challenge.
+    #[must_use]
+    pub const fn h(&self) -> &Sha256Digest {
+        self.0.h()
+    }
+
+    /// Holding rule this denial was signed for.
+    #[must_use]
+    pub fn rule_id(&self) -> &RuleId {
+        self.0.rule_id()
+    }
+
+    /// New authenticator signature counter (`0` if the authenticator reports none).
+    #[must_use]
+    pub const fn sign_count(&self) -> u32 {
+        self.0.sign_count()
+    }
+}
+
+fn derive_challenge(
+    decision: SignedDecision,
+    challenge_id: &ChallengeId,
+    h: &Sha256Digest,
+) -> Sha256Digest {
+    let domain = decision.domain();
+    let mut preimage = Vec::with_capacity(domain.len().saturating_add(65));
+    preimage.extend_from_slice(domain);
     preimage.push(0x00);
     preimage.extend_from_slice(challenge_id.as_bytes());
     preimage.extend_from_slice(h.as_bytes());
     sha256(&preimage)
 }
 
+/// Derives the 32-byte WebAuthn approval challenge
+/// `SHA-256(domain || 0x00 || challenge_id || H)` (`ADR 0012`).
+#[must_use]
+pub fn derive_webauthn_challenge(challenge_id: &ChallengeId, h: &Sha256Digest) -> Sha256Digest {
+    derive_challenge(SignedDecision::Approve, challenge_id, h)
+}
+
 /// Encodes [`derive_webauthn_challenge`] as unpadded base64url, matching `clientDataJSON.challenge`.
 #[must_use]
 pub fn encoded_webauthn_challenge(challenge_id: &ChallengeId, h: &Sha256Digest) -> String {
-    b64url_encode(derive_webauthn_challenge(challenge_id, h).as_bytes())
+    encoded_challenge_for(SignedDecision::Approve, challenge_id, h)
+}
+
+/// The challenge an approver signs for `decision`, as unpadded base64url,
+/// matching `clientDataJSON.challenge`.
+#[must_use]
+pub fn encoded_challenge_for(
+    decision: SignedDecision,
+    challenge_id: &ChallengeId,
+    h: &Sha256Digest,
+) -> String {
+    b64url_encode(derive_challenge(decision, challenge_id, h).as_bytes())
 }
 
 /// Verifies a WebAuthn Level 2 assertion against a Registry [`ApproverEntry`] and [`Credential`].
@@ -320,9 +422,59 @@ pub fn verify_assertion(
         ceremony,
         response,
         None,
+        SignedDecision::Approve,
     )
 }
 
+/// Verifies a WebAuthn assertion made **to deny**: every check of
+/// [`verify_assertion`], against the denial challenge of the ceremony.
+///
+/// An assertion the approver made to approve does not verify here, and one
+/// made to deny does not verify there.
+///
+/// # Errors
+/// Returns [`AssertionError`] naming the exact verification step that failed;
+/// [`AssertionError::ChallengeMismatch`] when the signature covers the
+/// approval challenge.
+pub fn verify_denial(
+    rp: &RelyingParty,
+    approver: &ApproverEntry,
+    credential: &Credential,
+    stored_sign_count: u32,
+    ceremony: &Ceremony<'_>,
+    response: &AssertionResponse<'_>,
+) -> Result<VerifiedDenial, AssertionError> {
+    verify_bound(
+        rp,
+        approver,
+        credential,
+        stored_sign_count,
+        ceremony,
+        response,
+        None,
+        SignedDecision::Deny,
+    )
+    .map(VerifiedDenial::from_denial_challenge)
+}
+
+impl VerifiedDenial {
+    /// Wraps the witness of a signature that was verified against the denial
+    /// challenge. Not public: the only callers are the two verifiers.
+    pub(crate) const fn from_denial_challenge(verified: VerifiedAssertion) -> Self {
+        Self(verified)
+    }
+
+    /// The underlying witness, for the checks a ticket applies to any
+    /// verified signature. It never leaves the crate as an approval.
+    pub(crate) const fn witness(&self) -> &VerifiedAssertion {
+        &self.0
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument is a distinct input of the WebAuthn verification procedure."
+)]
 pub(crate) fn verify_bound(
     rp: &RelyingParty,
     approver: &ApproverEntry,
@@ -331,6 +483,7 @@ pub(crate) fn verify_bound(
     ceremony: &Ceremony<'_>,
     response: &AssertionResponse<'_>,
     payment: Option<&PaymentConfirmation>,
+    decision: SignedDecision,
 ) -> Result<VerifiedAssertion, AssertionError> {
     if !constant_time_eq(
         response.credential_id.as_bytes(),
@@ -348,7 +501,7 @@ pub(crate) fn verify_bound(
         return Err(AssertionError::UnknownCredential);
     }
 
-    verify_client_data(rp, ceremony, response.client_data_json, payment)?;
+    verify_client_data(rp, ceremony, response.client_data_json, payment, decision)?;
     let (flags, sign_count) = verify_authenticator_data(rp, response.authenticator_data)?;
 
     let client_hash = sha256(response.client_data_json);
@@ -410,6 +563,7 @@ fn verify_client_data(
     ceremony: &Ceremony<'_>,
     client_data_json: &[u8],
     payment: Option<&PaymentConfirmation>,
+    decision: SignedDecision,
 ) -> Result<(), AssertionError> {
     if client_data_json.is_empty() || client_data_json.len() > MAX_CLIENT_DATA_BYTES {
         return Err(AssertionError::ClientData("empty or exceeds 4096 bytes"));
@@ -444,7 +598,7 @@ fn verify_client_data(
     {
         return Err(AssertionError::WrongCeremonyType);
     }
-    let expected_challenge = encoded_webauthn_challenge(&ceremony.challenge_id, ceremony.h);
+    let expected_challenge = encoded_challenge_for(decision, &ceremony.challenge_id, ceremony.h);
     let Some(got_challenge) = str_field("challenge") else {
         return Err(AssertionError::ChallengeMismatch);
     };
