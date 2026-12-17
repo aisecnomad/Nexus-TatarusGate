@@ -13,16 +13,16 @@
 //! # Order
 //!
 //! The mint applies the binding in memory, drops the service lock, and only then waits for
-//! the disk. The wait runs through [`block_off_worker`], so a tokio worker is not parked, and
-//! the service mutex is not held across it: health and any other call that only needs the
-//! service proceed. A separate gate serialises binding writes. No mint is admitted against a
+//! the disk. A separate gate serialises binding changes, including withdrawals. On the
+//! multi-thread Tokio runtime, [`tokio::task::block_in_place`] lets other workers handle
+//! health checks while the writer waits. No mint is admitted against a
 //! binding whose write has not finished, because the gate is held until that write returns
 //! or is handed to recovery, and a journal that is still uncertain refuses mints.
 //!
 //! # Failure
 //!
 //! A failed sync poisons the framed log, and from then on this process refuses every mint
-//! until it is restarted over the disk. A sync that does not finish within [`WRITE_LIMIT`]
+//! until it is restarted over the disk. A sync that exceeds the configured write limit
 //! does not: the mint is withheld, the journal is marked uncertain, and a recovery thread
 //! waits for that sync without the service lock. When the sync lands, recovery writes the
 //! release of the withheld mint and minting resumes. A journal that cannot be read at start,
@@ -150,8 +150,8 @@ impl std::fmt::Debug for PodBindingJournal {
 
 impl PodBindingJournal {
     /// Opens the journal in `dir`, creating it if it does not exist, applies every stored
-    /// change to `service` in order, and has the service keep its later changes for
-    /// [`PodBindingJournal::commit`]. Returns the journal and how many records it held.
+    /// change to `service` in order, and enables tracking of later changes for the
+    /// endpoint to commit. Returns the journal and how many records it held.
     ///
     /// Call it once, before the service serves anything. It reads the disk and blocks.
     ///
@@ -246,9 +246,8 @@ impl PodBindingJournal {
             || self.state.uncertain.load(Ordering::Acquire)
     }
 
-    /// The gate that serialises binding writes. Hold it across [`Self::commit`], and not
-    /// across a call that needs the service lock first: the service lock is taken, the
-    /// changes copied out, and only then is this gate taken.
+    /// Acquire before the service mutex for every binding mutation. Drop the
+    /// service mutex before I/O and hold this gate through append and compaction.
     pub(crate) fn lock_gate(&self) -> MutexGuard<'_, ()> {
         self.state
             .gate
@@ -559,7 +558,10 @@ impl Wake for Unpark {
 /// The log's writer is a thread of its own and answers through a channel, so the future
 /// needs no runtime. Call it from [`block_off_worker`] or from the recovery thread, never
 /// from a tokio worker that holds the service mutex.
-fn wait<T>(mut future: Pin<&mut (dyn Future<Output = T> + Send)>, limit: Duration) -> Option<T> {
+fn wait<T>(future: Pin<&mut (dyn Future<Output = T> + Send)>, limit: Duration) -> Option<T> {
+    // This local poll loop cannot yield its enclosing task to replenish Tokio's
+    // cooperative budget. Only the writer's acknowledgement may suspend it.
+    let mut future = std::pin::pin!(tokio::task::unconstrained(future));
     let deadline = Instant::now().checked_add(limit);
     let waker = Waker::from(Arc::new(Unpark(thread::current())));
     let mut context = Context::from_waker(&waker);
@@ -571,5 +573,26 @@ fn wait<T>(mut future: Pin<&mut (dyn Future<Output = T> + Send)>, limit: Duratio
             Some(left) if !left.is_zero() => thread::park_timeout(left),
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_ready_sync_is_observed_even_after_the_task_exhausts_its_budget() {
+        // Run as a spawned task, since the outer runtime driver has no budget.
+        let result = tokio::spawn(async {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            assert!(reply.send(42_u64).is_ok());
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+            let mut answer = std::pin::pin!(answer);
+            wait(answer.as_mut(), Duration::ZERO)
+        })
+        .await;
+        assert!(matches!(result, Ok(Some(Ok(42)))));
     }
 }

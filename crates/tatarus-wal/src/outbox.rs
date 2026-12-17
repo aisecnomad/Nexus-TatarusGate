@@ -256,7 +256,7 @@ fn final_record_exists(dir: &File, name: &str, encoded: &[u8]) -> io::Result<boo
                 && meta.nlink() == 1
             {
                 let mut bytes = Vec::with_capacity(encoded.len());
-                file.take(encoded.len() as u64 + 1)
+                file.take((encoded.len() as u64).saturating_add(1))
                     .read_to_end(&mut bytes)?;
                 if bytes != encoded {
                     return Err(io::Error::new(
