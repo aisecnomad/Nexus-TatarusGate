@@ -116,7 +116,7 @@ pub use exchange::{
     ActorError, BindingFault, ExchangeFailure, ExchangeRoutes, ForwardedActor,
     MAX_CERTIFICATE_BYTES, RegistryRoutes, TokenServicePort,
 };
-pub use intent::{FactsSlot, IntentFailure, SlotOccupied, WalIntentPort};
+pub use intent::{AcknowledgedIntent, FactsSlot, IntentFailure, SlotOccupied, WalIntentPort};
 pub use sent::{AnsweredCall, Ended, SentCall};
 pub use tatarus_dispatch_record::{BackendOutcome, BackendResult, IntentByDigest, OutcomeRecord};
 
