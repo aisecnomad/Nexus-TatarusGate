@@ -65,7 +65,12 @@ git_fetch() {
 git_fetch fetch --quiet --no-tags --no-recurse-submodules "$upstream" "refs/tags/$AGENTGATEWAY_VERSION"
 base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
 [[ $base == "$AGENTGATEWAY_UPSTREAM_COMMIT" ]] || { echo 'Upstream tag differs from its reviewed commit' >&2; exit 1; }
-git_fetch fetch --quiet --no-tags --no-recurse-submodules "$fork" "$AGENTGATEWAY_FORK_COMMIT"
+# aisecnomad/agentgateway is no longer a readable remote. The pinned integration
+# commit remains reachable from the public upstream repository, by its full SHA.
+if ! git_fetch fetch --quiet --no-tags --no-recurse-submodules "$fork" "$AGENTGATEWAY_FORK_COMMIT"; then
+  echo "Pinned integration commit is not readable from ${fork}; fetching it from ${upstream}" >&2
+  git_fetch fetch --quiet --no-tags --no-recurse-submodules "$upstream" "$AGENTGATEWAY_FORK_COMMIT"
+fi
 source_commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
 [[ $source_commit == "$AGENTGATEWAY_FORK_COMMIT" ]] || { echo 'Unexpected fork commit' >&2; exit 1; }
 git merge-base --is-ancestor "$base" "$source_commit" || { echo 'Fork is missing the pinned upstream history' >&2; exit 1; }

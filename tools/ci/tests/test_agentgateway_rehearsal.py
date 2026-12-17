@@ -98,6 +98,20 @@ class ForkRehearsal(unittest.TestCase):
                 self.assertNotIn(token, config)
                 self.assertNotIn("extraheader", config)
 
+    def test_an_unreadable_fork_remote_falls_back_to_the_upstream_repository(self):
+        fork_head = self.git(self.fork, "rev-parse", "HEAD")
+        self.git(self.upstream, "fetch", "--no-tags", str(self.fork), fork_head)
+        config = Path(self.env["GIT_CONFIG_GLOBAL"])
+        kept = [
+            line for line in config.read_text(encoding="utf-8").splitlines(keepends=True)
+            if "aisecnomad/agentgateway" not in line
+        ]
+        config.write_text("".join(kept), encoding="utf-8")
+        result = self.rehearse()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fetching it from https://github.com/agentgateway/agentgateway.git", result.stderr)
+        self.assertEqual((self.root / "result" / "control").read_text(), "corrected\n")
+
     def test_source_tree_is_replayed_and_both_remote_heads_are_preserved(self):
         fork_head = self.git(self.fork, "rev-parse", "HEAD")
         result = self.rehearse()
