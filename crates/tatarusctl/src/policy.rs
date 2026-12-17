@@ -12,8 +12,8 @@ use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
 use tatarus_pap::bundle::{
-    cosign_rollback_platform_bundle, engine_floor_record_path, propose_rollback_platform_bundle,
-    sign_rollback_platform_bundle,
+    CosignRollbackRequest, cosign_rollback_platform_bundle, engine_floor_record_path,
+    propose_rollback_platform_bundle, sign_rollback_platform_bundle,
 };
 use tatarus_pap::{
     EngineBundleLoader, PolicyBundleDocument, PolicyBundleKind, TeamInventory,
@@ -104,9 +104,9 @@ pub(crate) enum PolicyCommand {
         output: PathBuf,
     },
     /// Second half of a rollback by two people: build the rollback again from this signer's
-    /// own copies of `--last-good` and `--current`, at the proposal's version, and add a second
-    /// `policy_signer` signature only if the result is byte for byte the proposal. Get the
-    /// bundles from where the fleet gets them, not from the proposer.
+    /// own copies of `--last-good` and `--current`, at one version above the highest of the
+    /// two, and add a second `policy_signer` signature only if the result is byte for byte the
+    /// proposal. Get the bundles from where the fleet gets them, not from the proposer.
     RollbackCosign {
         /// Path to the pinned trust-roots JSON file.
         #[arg(long)]
@@ -127,6 +127,11 @@ pub(crate) enum PolicyCommand {
         /// Co-sign a proposal that was made with `--no-current`.
         #[arg(long, default_value_t = false)]
         no_current: bool,
+        /// The version to co-sign, when the proposer named one with `--version`. Without it a
+        /// proposal at any version but `highest + 1` is refused: agree a higher version with
+        /// the proposer out of band, and give it here yourself.
+        #[arg(long)]
+        version: Option<u64>,
         /// Private 0600 32-byte Ed25519 key file of the second, different `policy_signer`.
         #[arg(long)]
         cosigner_key: PathBuf,
@@ -325,6 +330,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             last_good,
             current,
             no_current,
+            version,
             cosigner_key,
             as_of_ms,
             output,
@@ -341,10 +347,13 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             let key =
                 signing_key(&cosigner_key).context("load the co-signing policy_signer key")?;
             let signed = cosign_rollback_platform_bundle(
-                &proposal_env,
-                &last_good_env,
-                current_env.as_ref(),
-                &TeamInventory::default(),
+                &CosignRollbackRequest {
+                    proposal: &proposal_env,
+                    last_good: &last_good_env,
+                    current: current_env.as_ref(),
+                    new_version: version.map(BundleVersion),
+                    inventory: &TeamInventory::default(),
+                },
                 &roots,
                 &key,
                 resolve_time(as_of_ms)?,

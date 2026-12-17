@@ -192,10 +192,23 @@ pub enum BundleSignError {
     /// The proposal a co-signer was given is not the rollback their own copies of the last
     /// good and current bundles give at the proposal's version.
     #[error(
-        "the proposal is not the rollback of these bundles: build it from the same \
-         --last-good and --current the proposer used, or refuse it"
+        "the proposal is not the rollback of these bundles: check that your own copies of \
+         the last good and the current bundle are the ones the fleet runs, and refuse the \
+         proposal if they are"
     )]
     RollbackProposalMismatch,
+    /// The proposal carries a version other than the one the co-signer's inputs give.
+    #[error(
+        "the proposal is at version {proposed} and this rollback is at version {expected}: \
+         a version above the next one is not signed unless the co-signer names it"
+    )]
+    RollbackProposalVersion {
+        /// The version in the proposal.
+        proposed: u64,
+        /// The version the co-signer's own inputs give: the one they named, or one above
+        /// the highest of their two bundles.
+        expected: u64,
+    },
 }
 
 /// Parameters for signing a platform policy bundle.
@@ -667,29 +680,54 @@ pub fn propose_rollback_platform_bundle(
     })
 }
 
+/// What a co-signer brings to [`cosign_rollback_platform_bundle`]: the proposal, and their
+/// own account of everything the rollback is built from.
+#[derive(Clone, Copy)]
+pub struct CosignRollbackRequest<'a> {
+    /// The proposal, signed by the first policy signer.
+    pub proposal: &'a Envelope,
+    /// The co-signer's own copy of the last good platform bundle.
+    pub last_good: &'a Envelope,
+    /// The co-signer's own copy of the bundle being rolled back, when there is one.
+    pub current: Option<&'a Envelope>,
+    /// The version the co-signer names. `None` is one above the highest of their two
+    /// bundles. It is never read from the proposal.
+    pub new_version: Option<BundleVersion>,
+    /// The team inventory the rollback is proved against.
+    pub inventory: &'a TeamInventory,
+}
+
 /// The second half: checks a proposal and adds `cosigner`'s signature to it.
 ///
 /// The co-signer does not sign what the proposer sent. They build the rollback document
-/// again from their own copies of the last good and the current bundle, at the proposal's
-/// version, run the same proofs, and sign only if the bytes are the proposal's bytes. A
+/// again from their own copies of the last good and the current bundle, run the same proofs,
+/// and sign only if the bytes are the proposal's bytes. The version is theirs too: one above
+/// the highest of their two bundles, or `new_version` when they name it, and never the
+/// proposal's own. A version is the one field a proposer could otherwise choose alone, and
+/// the highest one a bundle may carry would leave no later bundle able to replace it. A
 /// proposal that differs in one rule, one team or one exception is refused, so a second
 /// signature means a second person derived the same rollback and not that they approved a
 /// file they were handed.
 ///
 /// # Errors
 /// Returns [`BundleSignError::RollbackProposalMismatch`] when the proposal is not the
-/// rollback these inputs give, [`BundleSignError::Statement`] when the proposal is not signed
+/// rollback these inputs give, [`BundleSignError::RollbackProposalVersion`] when only its
+/// version differs, [`BundleSignError::Statement`] when the proposal is not signed
 /// by a policy signer or `cosigner` is not a second, different one, and the errors of
 /// [`sign_rollback_platform_bundle`] otherwise.
 pub fn cosign_rollback_platform_bundle(
-    proposal: &Envelope,
-    last_good_envelope: &Envelope,
-    current_envelope: Option<&Envelope>,
-    inventory: &TeamInventory,
+    request: &CosignRollbackRequest<'_>,
     roots: &TrustRoots,
     cosigner: &dyn Signer,
     as_of: UnixMillis,
 ) -> Result<SignedRollback, BundleSignError> {
+    let CosignRollbackRequest {
+        proposal,
+        last_good: last_good_envelope,
+        current: current_envelope,
+        new_version,
+        inventory,
+    } = *request;
     let (proposed, _): (PolicyBundleDocument, VerifiedStatement) = verify_and_parse(
         proposal,
         roots,
@@ -704,11 +742,17 @@ pub fn cosign_rollback_platform_bundle(
     let (document, floor_exceptions_computed) = rollback_document(
         last_good_envelope,
         current_envelope,
-        Some(BundleVersion(proposed.version)),
+        new_version,
         inventory,
         roots,
         as_of,
     )?;
+    if document.version != proposed.version {
+        return Err(BundleSignError::RollbackProposalVersion {
+            proposed: proposed.version,
+            expected: document.version,
+        });
+    }
     let canonical_bytes =
         canonical_bytes_of(&document).map_err(|e| BundleSignError::Canonical(e.to_string()))?;
     if canonical_bytes != proposal.payload || document != proposed {

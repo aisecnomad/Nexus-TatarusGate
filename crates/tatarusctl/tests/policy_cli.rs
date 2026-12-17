@@ -316,17 +316,32 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
     let by_proposer = cosign(&alice_path, &with_current, &v7_path);
     assert!(!by_proposer.status.success());
     assert!(!v7_path.exists());
-    // A co-signer whose inputs give another rollback does not sign the proposal.
+    // A co-signer whose inputs give another rollback does not sign the proposal. With no
+    // current bundle theirs is one version lower, and the version is not the proposal's to set.
     let other_inputs = cosign(&bob_path, &["--no-current"], &v7_path);
     assert!(!other_inputs.status.success());
     assert!(
-        String::from_utf8_lossy(&other_inputs.stderr).contains("not the rollback of these bundles"),
+        String::from_utf8_lossy(&other_inputs.stderr).contains("the proposal is at version"),
         "stderr: {}",
         String::from_utf8_lossy(&other_inputs.stderr)
     );
     assert!(!v7_path.exists());
 
-    let cosigned = cosign(&bob_path, &with_current, &v7_path);
+    // The proposer named version 7, and one above the highest of these bundles is 6. The
+    // co-signer's own bundles are the right ones, and the version alone refuses the
+    // signature until they name it themselves.
+    let version_unnamed = cosign(&bob_path, &with_current, &v7_path);
+    assert!(!version_unnamed.status.success());
+    assert!(
+        String::from_utf8_lossy(&version_unnamed.stderr)
+            .contains("the proposal is at version 7 and this rollback is at version 6"),
+        "stderr: {}",
+        String::from_utf8_lossy(&version_unnamed.stderr)
+    );
+    assert!(!v7_path.exists());
+
+    let named = [with_current.as_slice(), &["--version", "7"]].concat();
+    let cosigned = cosign(&bob_path, &named, &v7_path);
     assert!(
         cosigned.status.success(),
         "stderr: {}",

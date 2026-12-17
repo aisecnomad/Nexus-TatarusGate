@@ -69,8 +69,12 @@
    ```
 
    `rollback-cosign` builds the rollback again from the second signer's own
-   copies, at the proposal's version, runs the same proofs, and signs only if
-   the result is byte for byte the proposal. A proposal built from another
+   copies, at one version above the highest of the two bundles, runs the same
+   proofs, and signs only if the result is byte for byte the proposal. A
+   proposal at any other version is refused (`the proposal is at version ...`):
+   the version decides which later bundle can replace this one, so the second
+   signer does not take it from the proposal. If the two of you agreed a
+   higher version, give it yourself with `--version`. A proposal built from another
    bundle, with another rule or another exception, is refused (`the proposal
    is not the rollback of these bundles`), and so is a second signature by
    the person who proposed. The second signature therefore means that a
