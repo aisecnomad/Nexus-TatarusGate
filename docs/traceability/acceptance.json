@@ -102,7 +102,7 @@
       "level": "deployed",
       "conditions": "Host network namespaces tg-wl, tg-px and tg-cn. Envoy 1.40.2 listens on 10.88.1.1:8080. The connector listens on 127.0.0.1:9443 in tg-px only. From tg-wl, TCP to 10.88.1.1:9443 and to 10.88.2.2:8443 returned connection refused, and 127.0.0.1:9443 was the workload's own loopback. TCP to 10.88.1.1:8080 connected. A raw TCP write of a bearer token to the connector from tg-px completed the TCP handshake and produced zero handler reads. The authorised read then returned HTTP 200.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-2": {
       "candidate": {
@@ -113,7 +113,7 @@
       "level": "deployed",
       "conditions": "The deployment loaded floor c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a (9 rules). The authorised get_record returned HTTP 200. issue_refund, which the shipped floor forbids without approval, returned HTTP 403 and did not reach the handler. The policy-engine case an_evaluation_error_in_a_floor_forbid_is_a_deny_even_though_a_permit_matches passed in the same command. The faulted rule was not installed on the route.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-3": {
       "candidate": {
@@ -124,7 +124,7 @@
       "level": "deployed",
       "conditions": "One parent credential and its exchange on the live read. Parent audience https://refund-agent.internal/a2a, lifetime 60 s, scope a2a:invoke. Exchanged audience https://records.internal/mcp, scope records:read. Each token names one audience. The child scope is the destination scope, not a wider copy of the parent.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-4": {
       "candidate": {
@@ -135,7 +135,7 @@
       "level": "deployed",
       "conditions": "get_record was dispatched. issue_refund returned HTTP 403. The same refund with an inspection=benign argument also returned HTTP 403. Neither denial reached the handler. No inspector on this path can add authority.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-5": {
       "candidate": {
@@ -146,7 +146,7 @@
       "level": "deployed",
       "conditions": "The authorised read's canonical body sha256 is cd703432eb215c28167510ea896d251fd739944b9a14520a34eb8683e9e45211. The intent digest, the mint digest and the body the connector observed are that digest. The audience at the intent is https://records.internal/mcp. Operation op-7e83c97c-93be-4486-bfc9-461c87b00ec0. A refund and a benign-labelled refund were not dispatched. The reversible annotation commit was not part of this run.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-6": {
       "candidate": {
@@ -157,7 +157,7 @@
       "level": "deployed",
       "conditions": "One gateway. After the workload kill, mint count stayed 14 and all 12 revocation samples were denied. The revocation sample batch finished in 121359785 ns. After a 5.1 s heartbeat age, both a read and a write returned HTTP 503 and the handler saw no new arrival. A rolling 30-day multi-gateway percentile was not collected and is not claimed.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-7": {
       "candidate": {
@@ -168,7 +168,7 @@
       "level": "deployed",
       "conditions": "With the WAL replicas refusing, all 12 gateway samples were errors and the handler read count did not increase. The baseline handler still completed. This run restores the replicas in-process; it does not kill and restart the process.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-8": {
       "candidate": {
@@ -179,7 +179,7 @@
       "level": "deployed",
       "conditions": "sign_platform_bundle accepted the installed floor republished over itself and refused three weaker candidates: the code-execution forbid forced false, the gateway-mode forbid forced false, and the financial-transaction forbid forced false. Floor sha256 c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-9": {
       "candidate": {
@@ -190,7 +190,7 @@
       "level": "deployed",
       "conditions": "Reconcile of the live read's intent, mint, outcome and receipt returned 0 findings. The same records with the receipt omitted returned a CommittedWithoutReceipt finding. The same records with the intent omitted returned OutcomeWithoutIntent findings.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-10": {
       "candidate": {
@@ -201,7 +201,7 @@
       "level": "deployed",
       "conditions": "12 successful gateway reads and 12 baseline handler reads on one host. Gateway p50 24806168 ns, p95 26828479 ns, p99 26828479 ns. Baseline p99 15764 ns. Added p99 26812715 ns. Exchange unavailable: 12 errors, gateway p99 5012507160 ns. WAL unavailable: 12 errors, gateway p99 9222356 ns. Revocation: 12 denials, gateway p99 9654601 ns. The behaviour detector caps consecutive use of one tool, so the sample is 12 distinct records across 4 delegation trees. The 15 percent design target was not met and is not claimed.",
       "outcome": "pass",
-      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/c34e5a19759d08377959d9f549bd3fa96ae9aec4/tools/qualification/isolated-envoy/run.sh"
+      "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     }
   }
 }
