@@ -6,15 +6,18 @@
 //! strictly at the egress boundary. Brokered credentials are injected only into
 //! Envoy's outbound `Authorization` header mutation, never returned to the agent,
 //! and fail closed (`503`) on vault outage or timeout (`DEP-121`).
+//! Each release needs both the call's WAL-acknowledged intent and a single-use
+//! grant from the gateway, checked against the live revocation oracle.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest, Subject};
+use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
-use tatarus_pep::{Port, PortFailure};
+use tatarus_extproc::{AcknowledgedIntent, FactsSlot};
+use tatarus_pep::{Port, PortFailure, TokenFacts};
 use tatarus_registry::Registry;
 use tatarus_vault::{
     CallerRole, ExternalVaultPort, ReleaseOutcome, ReleaseProof, ReleaseProofVerifier, RouteKind,
@@ -130,6 +133,7 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
     fn port(&self, call: CallExchange<'_>) -> Self::Port {
         VaultExchangePort {
             fallback: self.fallback.port(call),
+            facts: call.facts.clone(),
             registry: call.trust.registry.clone(),
             broker: self.broker.clone(),
             vault: self.vault.clone(),
@@ -144,6 +148,7 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
 /// Per-call Gate 7 exchange port backed by [`VaultBrokerExchange`].
 pub struct VaultExchangePort<P: TokenExchangePort> {
     fallback: P,
+    facts: FactsSlot,
     registry: Arc<Registry>,
     broker: Arc<Mutex<VaultBroker>>,
     vault: Arc<Mutex<Box<dyn ExternalVaultPort + Send>>>,
@@ -163,28 +168,61 @@ impl<P: TokenExchangePort> fmt::Debug for VaultExchangePort<P> {
 
 struct GatewayProofVerifier<'a> {
     authority: &'a GatewayReleaseAuthority,
-    operation: &'a tatarus_core::OperationId,
-    subject: &'a Subject,
+    intent: &'a AcknowledgedIntent,
+    request: &'a TokenExchangeRequest<'a>,
+    token: &'a TokenFacts,
     tenant_id: &'a str,
     backend: &'a BackendName,
-    request_digest: &'a Sha256Digest,
     fault: Cell<Option<super::release::ReleaseFault>>,
+}
+
+impl GatewayProofVerifier<'_> {
+    /// Whether the intent is the one this exchange is for: the same
+    /// operation, tree and user as the verified token, the same backend
+    /// and destination as the route, and the same bytes and resolved target
+    /// as the Engine allowed.
+    fn intent_matches(&self) -> bool {
+        let intent = self.intent;
+        let request = self.request;
+        intent.operation == *request.operation
+            && intent.txn == self.token.txn
+            && intent.subject == self.token.subject
+            && intent.backend == *self.backend
+            && intent.target == *request.audience
+            && intent.request_digest == *request.request_digest
+            && intent.resolved == *request.target
+            && intent.registry_version == request.registry_version
+            && intent.policy_version == Some(request.policy_version)
+    }
 }
 
 impl ReleaseProofVerifier for GatewayProofVerifier<'_> {
     fn verify_proof(&self, raw_proof: &str, now: tatarus_core::UnixMillis) -> Option<ReleaseProof> {
+        if !self.intent_matches() {
+            return None;
+        }
+        if now.0 >= self.intent.call_deadline.0 {
+            self.fault.set(Some(super::release::ReleaseFault::Expired));
+            return None;
+        }
         match self.authority.verify_release(
             raw_proof,
             ReleaseContext {
-                operation: self.operation,
-                subject: self.subject,
+                operation: &self.intent.operation,
+                subject: &self.intent.subject,
                 tenant_id: self.tenant_id,
                 backend: self.backend,
-                request_digest: self.request_digest,
+                request_digest: &self.intent.request_digest,
             },
             now,
         ) {
-            Ok(proof) => Some(proof),
+            Ok(ReleaseProof::DelegationToken(mut token)) => {
+                // The grant and the sealed call must both still be valid.
+                token.expires_at = token.expires_at.min(self.intent.call_deadline);
+                token.approval_digest = self.intent.approval_h;
+                Some(ReleaseProof::DelegationToken(token))
+            }
+            Ok(ReleaseProof::CallHandle(_)) => None,
             Err(fault) => {
                 self.fault.set(Some(fault));
                 None
@@ -218,6 +256,11 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         }
 
         let token = request.token.ok_or(PortFailure::Malformed)?;
+        // Consume the acknowledged intent even when a later check refuses release.
+        let intent = self
+            .facts
+            .take_acknowledged_for(request.operation)
+            .ok_or(PortFailure::Malformed)?;
         let now = self.clock.now();
         let raw_proof = self
             .releases
@@ -225,11 +268,11 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             .map_err(super::release::exchange_failure)?;
         let verifier = GatewayProofVerifier {
             authority: &self.releases,
-            operation: request.operation,
-            subject: &token.subject,
+            intent: &intent,
+            request,
+            token,
             tenant_id: &self.tenant,
             backend: &backend.name,
-            request_digest: request.request_digest,
             fault: Cell::new(None),
         };
         let verified = VerifiedReleaseProof::verify(&verifier, &raw_proof, now);
@@ -245,14 +288,15 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             requires_brokered_credential: true,
             secret_ref: Some(binding.secret_ref()),
             proof: Some(&verified_proof),
-            required_approval_digest: None,
+            required_approval_digest: intent.approval_h,
             action_digest: Some(*request.request_digest),
         };
 
         // Fixed lock ordering: broker first, vault adapter second.
         let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
         let mut vault = self.vault.lock().map_err(|_| PortFailure::Unavailable)?;
-        match broker.release_for_egress_verified(&release_request, &mut **vault, now) {
+        // Waiting for the oracle or either lock may have exhausted the deadline.
+        match broker.release_for_egress_verified(&release_request, &mut **vault, self.clock.now()) {
             ReleaseOutcome::Released { credential, .. } => {
                 if !credential
                     .header_name()
@@ -284,5 +328,99 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
                 Err(PortFailure::Malformed)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deployment::{ReleaseFault, ReleaseGrant};
+    use tatarus_core::{
+        ActionClasses, Effect, ManualClock, OperationId, ResourceUri, SpiffeId, Subject, ToolName,
+        TraceId, Txn, UnixMillis,
+    };
+    use tatarus_pep::{Target, TargetKind};
+
+    #[test]
+    fn vault_release_matches_the_acknowledged_call_and_ends_at_its_deadline() {
+        let now = UnixMillis::from_secs(1_800_000_000);
+        let audience = ResourceUri::parse("https://billing.acme.internal/mcp").unwrap();
+        let intent = AcknowledgedIntent {
+            operation: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
+            backend: BackendName::parse("billing").unwrap(),
+            tool: ToolName::parse("get_record").unwrap(),
+            target: audience.clone(),
+            actor: SpiffeId::parse("spiffe://acme.internal/ns/agents/sa/billing-agent").unwrap(),
+            txn: Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap(),
+            subject: Subject::parse("usr_0123456789abcdef").unwrap(),
+            resolved: Target {
+                audience: Some(audience.clone()),
+                kind: TargetKind::Tool,
+                classes: ActionClasses::from_recorded(Some(&[])),
+                effect: Effect::ReadOnly,
+            },
+            request_digest: Sha256Digest::from_bytes([7; 32]),
+            registry_version: 3,
+            policy_version: Some(Sha256Digest::from_bytes([8; 32])),
+            intent_digest: Sha256Digest::from_bytes([9; 32]),
+            approval_h: None,
+            call_deadline: UnixMillis::from_secs(1_800_000_001),
+        };
+        let authority = GatewayReleaseAuthority::new(
+            Arc::new(ManualClock::new(now)),
+            "acme",
+            [intent.backend.clone()],
+        )
+        .unwrap();
+        authority.set_oracle(|_, _| Ok(false)).unwrap();
+        let grant = authority
+            .authorize(ReleaseGrant {
+                operation: intent.operation.clone(),
+                subject: intent.subject.clone(),
+                backend: intent.backend.clone(),
+                request_digest: intent.request_digest,
+            })
+            .unwrap();
+        let token = TokenFacts::new(intent.txn.clone(), intent.subject.clone());
+        let request = TokenExchangeRequest {
+            operation: &intent.operation,
+            request_digest: &intent.request_digest,
+            policy_version: intent.policy_version.unwrap(),
+            registry_version: 3,
+            target: &intent.resolved,
+            audience: &audience,
+            caller: None,
+            subject_token: None,
+            token: Some(&token),
+            sender_cnf_thumbprint: &Sha256Digest::from_bytes([10; 32]),
+            hops_left: 1,
+            trace_id: &TraceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        };
+        let check = |evidence: &AcknowledgedIntent, at| {
+            let verifier = GatewayProofVerifier {
+                authority: &authority,
+                intent: evidence,
+                request: &request,
+                token: &token,
+                tenant_id: "acme",
+                backend: &intent.backend,
+                fault: Cell::new(None),
+            };
+            (verifier.verify_proof(&grant, at), verifier.fault.get())
+        };
+        let mut other = intent.clone();
+        other.registry_version = 4;
+        assert_eq!(check(&other, now), (None, None));
+        assert_eq!(
+            check(&intent, intent.call_deadline),
+            (None, Some(ReleaseFault::Expired))
+        );
+        let (proof, fault) = check(&intent, now);
+        assert_eq!(fault, None);
+        assert_eq!(
+            proof.expect("matching call").expires_at(),
+            intent.call_deadline
+        );
+        assert_eq!(check(&intent, now), (None, Some(ReleaseFault::Consumed)));
     }
 }

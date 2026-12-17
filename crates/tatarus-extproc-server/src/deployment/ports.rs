@@ -633,9 +633,15 @@ impl RoutePorts {
         // The permit must cover the input it was evaluated on; a permit
         // that does not is the Engine contradicting itself, and the call
         // is refused rather than forwarded on it.
+        //
+        // Every refusal from here to the deposit happens before an intent
+        // is written or a credential minted, so nothing has left the
+        // enforcement point: the operation closes as `NotSent`, whether the
+        // cause was a contradiction or an unavailable dependency. `Rejected`
+        // is the backend's refusal, and the backend never saw this call.
         let rejected = |this: &Self, reason: Reason| {
             let _released = this.shared.with_engine(|engine| {
-                engine.close_operation(&operation, tatarus_core::Outcome::Rejected, None)
+                engine.close_operation(&operation, tatarus_core::Outcome::NotSent, None)
             });
             Self::refuse(call, admitted, reason, Stage::Authorize)
         };

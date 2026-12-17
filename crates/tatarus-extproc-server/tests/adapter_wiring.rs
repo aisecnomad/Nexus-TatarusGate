@@ -996,7 +996,8 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         "external vault port must never be called for write effects"
     );
 
-    // Control check: the identical request with ReadOnly succeeds through VaultBroker.
+    // An authorized grant alone cannot release a credential. This port has
+    // no WAL-acknowledged intent, even when the effect is read-only.
     let read_target = Target {
         audience: Some(audience.clone()),
         kind: TargetKind::Tool,
@@ -1018,15 +1019,16 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         trace_id: &trace_id,
     };
     assert!(
-        port.exchange(&read_req).is_ok(),
-        "read-only request with an authorized release proof should succeed"
+        exchange
+            .release_authority()
+            .proof_status(&op, world.clock.now())
+            .is_ok()
     );
-    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
-    assert!(
-        port.exchange(&read_req).is_err(),
-        "a replayed release proof must fail closed"
-    );
-    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        port.exchange(&read_req),
+        Err(PortFailure::Malformed)
+    ));
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 0);
 
     let forged = OperationId::parse("op-00000000-0000-4000-8000-000000000002").unwrap();
     exchange
@@ -1042,6 +1044,12 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         .release_authority()
         .revoke(&forged)
         .expect("revoke");
+    assert!(matches!(
+        exchange
+            .release_authority()
+            .proof_status(&forged, world.clock.now()),
+        Err(tatarus_extproc_server::deployment::ReleaseFault::Revoked)
+    ));
     let revoked_req = TokenExchangeRequest {
         operation: &forged,
         request_digest: &digest,
@@ -1060,5 +1068,5 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         port.exchange(&revoked_req).is_err(),
         "a revoked operation id must not release a credential"
     );
-    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 0);
 }
