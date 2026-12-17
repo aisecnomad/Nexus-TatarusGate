@@ -161,8 +161,13 @@ class CapabilityPackTests(unittest.TestCase):
 
     def test_every_ignored_case_is_classified_and_bound_to_its_binary(self):
         groups = {}
-        for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
+        for case in (*pack.REQUIRED, *pack.MEASUREMENTS, *pack.REHEARSALS):
             groups.setdefault(case[:2], []).append(case[2])
+        self.assertEqual(
+            [case[2] for case in pack.REHEARSALS],
+            ["export_disposable_chart_fixture", "probe_disposable_chart_route"],
+        )
+        self.assertFalse(any(case[1] == "chart_fixture" for case in (*pack.REQUIRED, *pack.MEASUREMENTS)))
         self.assertIn(
             ("tatarus-extproc-server", "token_exchange",
              "approved::an_approved_write_through_stock_envoy_commits_once"),
