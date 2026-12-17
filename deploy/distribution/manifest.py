@@ -40,7 +40,7 @@ def main():
     names = [tar, "nexus-tatarusgate_0.1.0~pre.1a.1_amd64.deb", f"tatarusgate-{VERSION}.tgz",
              f"{IMAGE}.tar", f"{IMAGE}.digest", "cargo-inventory.json", *(f"bin/{s}" for s in SERVICES)]
     for supplement in ("engineering-claims.json", "build-receipt.json", "native-package-smoke.json",
-                       "helm-verification.json", "floor-verification.json"):
+                       "helm-verification.json", "floor-verification.json", "engineering-fixture-source.tar.gz"):
         if (root / supplement).exists():
             names.append(supplement)
     files = {name: artifact(root / name) for name in names}

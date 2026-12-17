@@ -43,6 +43,10 @@ resources:
 client:
   namespaceLabels: {}
   podLabels: {}
+# Set both maps to let enrolled edge initiators connect to the Token Service.
+tokenEntry:
+  namespaceLabels: {}
+  podLabels: {}
 # Optional existing PVC by workload suffix (connector holds only backend state).
 existingClaims: {}
 tokenKeyStoreSecret: ""

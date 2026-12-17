@@ -14,7 +14,7 @@ Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an eng
 
 ## Build from a clean checkout
 
-Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.11 or newer, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and support for OCI image export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
+Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.11 or newer, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and the classic image store used for the tested OCI export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
 
 ```sh
 rustup show active-toolchain
@@ -25,6 +25,14 @@ sha256sum --check --strict SHA256SUMS
 ```
 
 `distribution.json` identifies both the binary source and the packaging source. A clean build uses the same commit for both. Compare the manifest for the specific download you use. Linker, system libraries, Docker exporter and Helm packaging can affect checksums across builders. `build-info.json` in the native archive includes runtime dependencies derived from the ELF binaries. Cargo programs may display the workspace crate version `0.1.0`.
+
+For an Actions download, unpack the workflow's ZIP first. Extract its tar archive to restore executable permissions, then verify the full bundle.
+
+```sh
+tar -xf engineering-distribution.tar
+cd engineering-distribution
+sha256sum --check --strict SHA256SUMS
+```
 
 ## Use the native binaries
 

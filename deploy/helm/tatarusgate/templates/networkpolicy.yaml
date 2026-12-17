@@ -1,6 +1,8 @@
 {{- $root := . -}}
 {{- $edges := dict "gateway" (list "connector" "tokend" "revocation" "wal") "tokend" (list "revocation" "wal") "connector" list "revocation" list "wal" list -}}
+{{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry -}}
 {{- range $component, $destinations := $edges }}
+{{- $caller := get $callers $component | default dict }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -10,13 +12,13 @@ spec:
   podSelector:
     matchLabels: {{ include "tg.labels" (dict "root" $root "component" $component) | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  ingress:{{ if and (eq $component "gateway") (empty $root.Values.client.namespaceLabels) }} []{{ end }}
-    {{- if and (eq $component "gateway") $root.Values.client.namespaceLabels }}
+  ingress:{{ if and (eq $component "gateway") (empty $caller.namespaceLabels) }} []{{ end }}
+    {{- if and $caller.namespaceLabels $caller.podLabels }}
     - from:
         - namespaceSelector:
-            matchLabels: {{ $root.Values.client.namespaceLabels | toJson }}
+            matchLabels: {{ $caller.namespaceLabels | toJson }}
           podSelector:
-            matchLabels: {{ $root.Values.client.podLabels | toJson }}
+            matchLabels: {{ $caller.podLabels | toJson }}
       ports: [{protocol: TCP, port: 8443}]
     {{- end }}
     {{- range $source, $targets := $edges }}

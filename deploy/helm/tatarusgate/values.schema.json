@@ -18,9 +18,17 @@
     },
     "spiffeId": {"type": "string", "pattern": "^spiffe://[a-z0-9.-]+/.+$"},
     "httpsUri": {"type": "string", "pattern": "^https://[a-z0-9].+$"},
-    "labels": {"type": "object", "additionalProperties": {"type": "string"}}
+    "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+    "callerSelectors": {
+      "type": "object", "additionalProperties": false, "required": ["namespaceLabels", "podLabels"],
+      "properties": {"namespaceLabels": {"$ref": "#/definitions/labels"}, "podLabels": {"$ref": "#/definitions/labels"}},
+      "oneOf": [
+        {"properties": {"namespaceLabels": {"maxProperties": 0}, "podLabels": {"maxProperties": 0}}},
+        {"properties": {"namespaceLabels": {"minProperties": 1}, "podLabels": {"minProperties": 1}}}
+      ]
+    }
   },
-  "required": ["images", "trustRootsSha256", "trustDomain", "identities", "issuer", "resource", "route", "revocationCluster", "imagePullPolicy", "bootstrap", "storage", "wal", "client"],
+  "required": ["images", "trustRootsSha256", "trustDomain", "identities", "issuer", "resource", "route", "revocationCluster", "imagePullPolicy", "bootstrap", "storage", "wal", "client", "tokenEntry"],
   "properties": {
     "images": {
       "type": "object", "additionalProperties": false, "required": ["services", "envoy"],
@@ -66,10 +74,8 @@
       "properties": {"tolerations": {"type": "array", "items": {"type": "object"}}}
     },
     "resources": {"type": "object"},
-    "client": {
-      "type": "object", "additionalProperties": false, "required": ["namespaceLabels", "podLabels"],
-      "properties": {"namespaceLabels": {"$ref": "#/definitions/labels"}, "podLabels": {"$ref": "#/definitions/labels"}}
-    },
+    "client": {"$ref": "#/definitions/callerSelectors"},
+    "tokenEntry": {"$ref": "#/definitions/callerSelectors"},
     "inputRevision": {"type": "string"}
   }
 }

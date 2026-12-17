@@ -17,7 +17,9 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
 {{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 9) }}{{ fail "set distinct SPIFFE IDs for all roles, including three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
-{{- if ne (empty .Values.client.podLabels) (empty .Values.client.namespaceLabels) }}{{ fail "set both client namespaceLabels and podLabels to admit callers" }}{{ end -}}
+{{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry -}}
+{{- if ne (empty $selector.podLabels) (empty $selector.namespaceLabels) }}{{ fail (printf "set both %s namespaceLabels and podLabels to admit callers" $name) }}{{ end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "tg.lockdown" -}}
