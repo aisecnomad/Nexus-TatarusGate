@@ -305,7 +305,10 @@ async fn a_new_issuer_cannot_use_stale_or_file_keys_before_a_verified_refresh() 
     let old = World::new();
     let old_service = old.token_service();
     let connector = old.connector(&old_service, backend(old.clock.clone()));
-    let world = World::new();
+    let mut world = World::new();
+    // The replacement issuer advances the clock as it mints. Keep the
+    // existing connector on that timeline across the key change.
+    world.clock = old.clock.clone();
     let mut service = world.token_service();
     let gateway = world.gateway_peer().await;
     let agent = world.agent_peer().await;

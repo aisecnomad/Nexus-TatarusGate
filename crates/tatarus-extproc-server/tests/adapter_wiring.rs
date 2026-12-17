@@ -693,7 +693,7 @@ async fn check_full_spool(unreadable: bool) {
         recorder
             .record(filler_receipt(&stream_id, n, world.clock.now()))
             .unwrap();
-        n += 1;
+        n = n.checked_add(1).unwrap();
     }
     assert!(spool.status().level < FillLevel::Critical);
 
@@ -737,7 +737,7 @@ async fn check_full_spool(unreadable: bool) {
         recorder
             .record(filler_receipt(&stream_id, n, world.clock.now()))
             .unwrap();
-        n += 1;
+        n = n.checked_add(1).unwrap();
     }
     assert_eq!(spool.status().level, FillLevel::Full);
 

@@ -286,7 +286,7 @@ async fn main() -> Result<()> {
         eprintln!("tatarus-extproc-server: no log: {error}");
     }
     match Args::parse().command {
-        Command::Serve(args) => run(*args).await,
+        Command::Serve(args) => Box::pin(run(*args)).await,
     }
 }
 
