@@ -916,6 +916,7 @@ impl TokenEndpoint {
         let session = body.session.map(edge_session).transpose()?;
         let request = RootMintRequest {
             edge_caller: peer.spiffe_id().clone(),
+            edge_pod: peer.pod_uid().cloned(),
             client_id: body.client_id,
             sub: body.sub,
             session_started_at: body.session_started_at,
@@ -954,6 +955,7 @@ impl TokenEndpoint {
             .map_err(|_| Failure::Malformed)?;
         let request = FederatedRootMintRequest {
             edge_caller: peer.spiffe_id().clone(),
+            edge_pod: peer.pod_uid().cloned(),
             client_id: body.client_id,
             provider: provider(body.provider),
             flow: flow(body.flow),

@@ -249,6 +249,20 @@ impl RevocationSet {
         })
     }
 
+    /// Refuses an edge initiator that is revoked as a workload, as a tenant, or as the one pod
+    /// instance its certificate names (`REV-017`). A kill of a compromised edge replica has to
+    /// stop that replica opening trees while its healthy siblings go on.
+    fn check_edge(&self, edge: &SpiffeId, pod: Option<&PodUid>) -> Result<(), MintError> {
+        self.check_workload(edge)?;
+        if pod.is_some_and(|pod| self.pods.contains(pod)) {
+            return Err(MintError::Revoked {
+                kind: "pod_uid",
+                advisory: false,
+            });
+        }
+        Ok(())
+    }
+
     /// Refuses a token whose actor chain names a revoked workload or tenant (`REV-016`,
     /// `REV-020`). A delegation is only as good as every workload that passed it on, so the
     /// earlier actors are checked as well as the caller.
@@ -405,6 +419,9 @@ type PodBinding = ((SpiffeId, PodUid), PodBindingState);
 pub struct RootMintRequest {
     /// Verified mTLS SPIFFE ID of the edge initiator submitting the request.
     pub edge_caller: SpiffeId,
+    /// The pod instance the edge initiator's certificate names, when it names one. A
+    /// revoked pod opens no tree (`REV-017`), whatever its workload is allowed.
+    pub edge_pod: Option<PodUid>,
     /// OAuth `client_id` (`RMP-020`, parsed into a canonical [`BackendName`]).
     pub client_id: String,
     /// Originating `sub` (opaque `usr_...` handle from [`TokenService::derive_user_handle`] or scheduled `SpiffeId`).
@@ -507,6 +524,9 @@ pub const ENDED_SESSION_RETENTION: Duration = TREE_MAX_TTL;
 pub struct FederatedRootMintRequest {
     /// Verified mTLS SPIFFE ID of the edge initiator submitting the request.
     pub edge_caller: SpiffeId,
+    /// The pod instance the edge initiator's certificate names, when it names one. A
+    /// revoked pod opens no tree (`REV-017`), whatever its workload is allowed.
+    pub edge_pod: Option<PodUid>,
     /// OAuth `client_id` of the edge application (`RMP-020`).
     pub client_id: String,
     /// The provider the credential is from, as the edge says. The adapter configured for the
@@ -556,6 +576,7 @@ impl std::fmt::Debug for FederatedRootMintRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FederatedRootMintRequest")
             .field("edge_caller", &self.edge_caller)
+            .field("edge_pod", &self.edge_pod)
             .field("client_id", &self.client_id)
             .field("provider", &self.provider)
             .field("flow", &self.flow)
@@ -2889,8 +2910,9 @@ impl TokenService {
         // Every tree that is opened makes room first, so the store holds the live trees and not
         // every tree there has been. An ended tree mints nothing, so this refuses nobody.
         self.expire_trees(now);
-        // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
-        revocations.check_workload(&req.edge_caller)?;
+        // A revoked edge workload, one in a revoked tenant, or a revoked instance of the edge
+        // starts no tree (`REV-016`, `REV-017`, `REV-020`).
+        revocations.check_edge(&req.edge_caller, req.edge_pod.as_ref())?;
         // A token for one operation is a terminal dispatch credential, minted only
         // against that call's dispatch intent. An intent names its tree, and this tree has no
         // name until it is opened below, so none can be on record. The exchange checks one.
@@ -3379,6 +3401,7 @@ impl TokenService {
             identity,
             root: RootMintRequest {
                 edge_caller: req.edge_caller,
+                edge_pod: req.edge_pod,
                 client_id: req.client_id,
                 sub,
                 session_started_at: Some(session_started_at),
