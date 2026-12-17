@@ -19,7 +19,7 @@
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use tatarus_core::{Reason, Refusal, RouteId, Stage, TraceId};
+use tatarus_core::{Reason, Refusal, ResourceUri, RouteId, Stage, TraceId};
 use tatarus_crypto::random::random_array;
 use tatarus_envoy::config::{ExtProcBodyMode, StreamSettings};
 use tatarus_envoy::{
@@ -188,6 +188,15 @@ pub(crate) fn run_call<G: Gateway>(
     };
 
     let mut parts: CallParts<G> = gateway.begin(&route, input.peer.as_ref());
+    if let Some(resource) = parts.target.audience.as_ref()
+        && !addresses(&input.headers, resource)
+    {
+        deny(
+            check_reply,
+            refusal(Reason::RouteForbidden, Stage::Validate, Some(trace_id)),
+        );
+        return;
+    }
     let call = Call {
         trace_id: trace_id.clone(),
         route,
@@ -631,6 +640,28 @@ pub(crate) fn header_value(headers: &[(String, Vec<u8>)], name: &str) -> Option<
         .map(|(_, v)| v.clone())
 }
 
+/// Whether the request is the one kind a governed route forwards: a `POST`
+/// to the path of the backend's resource, with no query.
+///
+/// Gates 4 to 6 govern the body and nothing else, and Envoy forwards the
+/// method and path as the caller sent them. Without this check a caller
+/// allowed one tool could send that tool's body to any other path the Envoy
+/// route matches, or with a query the backend acts on, and the decision,
+/// the token and the receipt would all describe a call that was not the one
+/// made. The comparison is on bytes: [`ResourceUri`] has one spelling, so a
+/// percent-encoded, differently cased or slash-terminated path is another
+/// path and is refused, not normalised.
+fn addresses(headers: &[(String, Vec<u8>)], resource: &ResourceUri) -> bool {
+    let only = |name: &str| {
+        let mut values = headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v);
+        match (values.next(), values.next()) {
+            (Some(value), None) => Some(value.as_slice()),
+            _ => None,
+        }
+    };
+    only(":method") == Some(b"POST".as_slice()) && only(":path") == Some(resource.path().as_bytes())
+}
+
 /// The bearer token in `authorization`, if the header is present and well
 /// formed. `Ok(None)` when there is no header; `Err` when there is one
 /// that is not `Bearer <token>`, which gate 2 would read as no token and
@@ -661,6 +692,50 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn a_governed_request_is_a_post_to_the_resource_path_and_nothing_else() {
+        let resource = ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap();
+        let to = |method: &str, path: &str| headers(&[(":method", method), (":path", path)]);
+        assert!(addresses(&to("POST", "/mcp"), &resource));
+        for (method, path) in [
+            ("GET", "/mcp"),
+            ("DELETE", "/mcp"),
+            ("post", "/mcp"),
+            ("POST", "/admin"),
+            ("POST", "/mcp/"),
+            ("POST", "/mcp/admin"),
+            ("POST", "/MCP"),
+            ("POST", "/%6dcp"),
+            ("POST", "/mcp?force=true"),
+            ("POST", "/mcp?"),
+            ("POST", "/mcp#x"),
+            ("POST", "/mcp;v=1"),
+            ("POST", "//mcp"),
+            ("POST", "/./mcp"),
+            ("POST", "mcp"),
+            ("POST", ""),
+            ("POST", "https://payments.tools.corp.example/mcp"),
+        ] {
+            assert!(!addresses(&to(method, path), &resource), "{method} {path}");
+        }
+        // A pseudo-header that is absent or repeated names no single request.
+        assert!(!addresses(&headers(&[(":method", "POST")]), &resource));
+        assert!(!addresses(&headers(&[(":path", "/mcp")]), &resource));
+        assert!(!addresses(
+            &headers(&[(":method", "POST"), (":path", "/mcp"), (":path", "/admin")]),
+            &resource
+        ));
+        assert!(!addresses(
+            &headers(&[(":method", "GET"), (":method", "POST"), (":path", "/mcp")]),
+            &resource
+        ));
+        // A resource with no path is addressed at the root.
+        let root = ResourceUri::parse("https://tokens.dev.example").unwrap();
+        assert!(addresses(&to("POST", "/"), &root));
+        assert!(!addresses(&to("POST", "/mcp"), &root));
+        assert!(!addresses(&to("POST", ""), &root));
     }
 
     #[test]

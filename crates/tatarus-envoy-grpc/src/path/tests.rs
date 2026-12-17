@@ -868,6 +868,43 @@ async fn a_request_the_assembly_cannot_place_is_refused_at_the_check() {
     assert!(log.lock().unwrap().settled.is_empty());
 }
 
+/// The gates govern the body. A valid caller with an allowed body must not
+/// reach another path of the backend, add a query, or use another method:
+/// Envoy forwards those as the caller sent them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_is_not_a_post_to_the_resource_path_is_refused_at_the_check() {
+    for (method, path) in [
+        ("POST", "/admin"),
+        ("POST", "/mcp/admin"),
+        ("POST", "/mcp?force=true"),
+        ("POST", "/mcp/"),
+        ("POST", "/MCP"),
+        ("GET", "/mcp"),
+        ("DELETE", "/mcp"),
+    ] {
+        let mut wire = check_wire_with(&[]);
+        let http = wire
+            .attributes
+            .as_mut()
+            .and_then(|a| a.request.as_mut())
+            .and_then(|r| r.http.as_mut())
+            .unwrap();
+        method.clone_into(&mut http.method);
+        path.clone_into(&mut http.path);
+        let request = AuthzRequest::from_wire(wire).unwrap();
+        let mut rig = Rig::start_with(Scenario::new(), request, Duration::from_secs(5), true);
+        let Verdict::Deny(response) = rig.verdict().await else {
+            panic!("{method} {path} was allowed");
+        };
+        assert_eq!(response.refusal.reason, Reason::RouteForbidden);
+        assert_eq!(response.refusal.stage, Stage::Validate);
+        assert_eq!(response.http_status, 403);
+        let log = rig.finish().await;
+        // Refused before gate 1: nothing was reserved, so nothing is owed.
+        assert!(log.lock().unwrap().settled.is_empty(), "{method} {path}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_refused_before_gate_3_owes_nothing() {
     let mut scenario = Scenario::new();

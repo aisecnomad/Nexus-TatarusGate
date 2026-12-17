@@ -407,6 +407,18 @@ impl<A: Assembly> EnvoyPath<A> {
             token,
             target,
         } = identified;
+        // The gates govern the body, and Envoy forwards the method and the
+        // path as the caller sent them: only a `POST` to the path of the
+        // backend's resource, with no query, is the call the gates decide.
+        // `ResourceUri` has one spelling, so the comparison is exact.
+        if let Some(resource) = target.audience.as_ref()
+            && (request.method() != "POST" || request.path() != resource.path())
+        {
+            lane.deny(EnvoyImmediateResponse::from_refusal(
+                Refusal::new(Reason::RouteForbidden, Stage::Validate).with_trace(trace_id),
+            ));
+            return;
+        }
         // The token is borrowed by the call for as long as the call lives,
         // and the call by the admission that gates 1 to 3 give back.
         let call = Call {
