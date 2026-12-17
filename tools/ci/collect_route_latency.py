@@ -144,7 +144,12 @@ class HttpsCaller:
             raw.settimeout(self.timeout)
             raw.connect(address)
             raw.settimeout(max(0.000001, deadline - time.monotonic()))
-            connection.sock = self.context.wrap_socket(raw, server_hostname=self.host)
+            # Re-state the floor on the context this call wraps. TLS 1.0 and
+            # 1.1 stay disabled even if an earlier holder of the context did
+            # not, and the negotiated version cannot be below TLS 1.3.
+            context = self.context
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            connection.sock = context.wrap_socket(raw, server_hostname=self.host)
             raw = None  # TLS socket owns the descriptor from here.
             tls = connection.sock
             require(sha(tls.getpeercert(binary_form=True)) == self.peer_pin,
