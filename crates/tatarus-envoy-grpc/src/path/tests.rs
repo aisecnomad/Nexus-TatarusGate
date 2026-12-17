@@ -881,6 +881,30 @@ async fn a_request_the_assembly_cannot_place_is_refused_at_the_check() {
     assert!(log.lock().unwrap().settled.is_empty());
 }
 
+#[test]
+fn a_missing_binding_fails_the_path_check_closed() {
+    let resource = payments_audience().path().to_owned();
+    assert_eq!(
+        resource_path("POST", &resource, Some(&resource)),
+        ResourcePath::Accept
+    );
+    // No binding is a refusal for every method and path, including the one
+    // a binding would have allowed. The check must not fall through.
+    assert_eq!(
+        resource_path("POST", &resource, None),
+        ResourcePath::Missing
+    );
+    assert_eq!(resource_path("GET", "/mcp", None), ResourcePath::Missing);
+    assert_eq!(
+        resource_path("GET", &resource, Some(&resource)),
+        ResourcePath::Mismatch
+    );
+    assert_eq!(
+        resource_path("POST", "/admin", Some(&resource)),
+        ResourcePath::Mismatch
+    );
+}
+
 /// The gates govern the body. A valid caller with an allowed body must not
 /// reach another path of the backend, add a query, or use another method:
 /// Envoy forwards those as the caller sent them.
@@ -922,6 +946,26 @@ async fn a_request_that_is_not_a_post_to_the_resource_path_is_refused_at_the_che
             assert!(log.lock().unwrap().settled.is_empty(), "{method} {path}");
         }
     }
+}
+
+/// A route with no forwarding binding used to skip the path check and rely on
+/// the stream to refuse, after gates 1 to 3 had reserved. It is refused at
+/// the check, with nothing reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_with_no_binding_is_refused_at_the_path_check() {
+    let mut scenario = Scenario::new();
+    scenario.binding = None;
+    let mut rig = Rig::start(scenario);
+    let Verdict::Deny(response) = rig.verdict().await else {
+        panic!("a route with no binding was allowed at the check");
+    };
+    assert_eq!(response.refusal.reason, Reason::PolicyError);
+    assert_eq!(response.refusal.stage, Stage::Validate);
+    assert_eq!(response.http_status, 403);
+    let log = rig.finish().await;
+    let record = log.lock().unwrap();
+    assert!(record.settled.is_empty());
+    assert!(record.order.is_empty(), "the gates did not run");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

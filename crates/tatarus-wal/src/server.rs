@@ -33,7 +33,12 @@
 //! 5. the caller may write this statement: a person's decision on an
 //!    unknown outcome is an outcome that only a resolver may write, and a
 //!    resolver writes nothing else ([`crate::access`]);
-//! 6. the statement's time is within a minute of the replica's clock;
+//! 6. the statement's time is within [`MAX_STATEMENT_SKEW`] of the replica's
+//!    clock, except an unresolved outcome (`resolved_by` is absent), which
+//!    may be up to [`OUTCOME_RECOVERY_HORIZON`] behind that clock. A future
+//!    time is never given the longer window. A digest the replica already
+//!    holds is acknowledged without a second write; a different statement
+//!    for the same operation is a conflict (ADR 0032);
 //! 7. the replica holds no contradicting statement (record 0010), and where
 //!    the statement is an intent or an outcome other than a person's
 //!    decision, the replica holds no intent and no such outcome of the

@@ -220,7 +220,7 @@ async fn a_binding_that_cannot_be_written_withholds_the_token_and_every_later_on
 /// request, and the health check with them, for as long as the disk stayed silent. With the
 /// limit the token is withheld, the journal fails as it does on an error, and the health
 /// check answers that it has.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disk_that_stops_answering_fails_the_journal_and_does_not_hold_the_service() {
     let dir = TempDir::new().unwrap();
     let journal = dir.path().join(POD_BINDINGS_DIR);
@@ -234,7 +234,7 @@ async fn a_disk_that_stops_answering_fails_the_journal_and_does_not_hold_the_ser
                 &mut parts.service,
             )
             .unwrap();
-            parts.bindings = bindings.with_write_limit(Duration::from_millis(200));
+            parts.bindings = bindings.with_write_limit(Duration::from_millis(400));
             TokenEndpoint::new(parts)
         })
         .await
@@ -243,19 +243,38 @@ async fn a_disk_that_stops_answering_fails_the_journal_and_does_not_hold_the_ser
     let recorded = world.harness.records().len();
 
     stall.store(true, Ordering::SeqCst);
-    let asked = Instant::now();
-    assert_eq!(
-        root_status(&world, 2).await,
-        StatusCode::SERVICE_UNAVAILABLE
+    // The mint waits out its limit on the disk. A health check in that interval must not
+    // wait with it: the service lock is not held across the sync.
+    let started = Instant::now();
+    let (mint_status, health_during) = tokio::join!(root_status(&world, 2), async {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let asked = Instant::now();
+        let (status, _) = world
+            .harness
+            .send(&world.edge, Method::GET, HEALTH_PATH, Vec::new())
+            .await;
+        (status, asked.elapsed())
+    });
+    assert_eq!(mint_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the refusal took {:?}",
+        started.elapsed()
     );
     assert!(
-        asked.elapsed() < Duration::from_secs(4),
-        "the refusal took {:?}",
-        asked.elapsed()
+        started.elapsed() >= Duration::from_millis(150),
+        "the mint returned before the disk wait: {:?}",
+        started.elapsed()
+    );
+    let (health_status, health_elapsed) = health_during;
+    assert_eq!(health_status, StatusCode::OK);
+    assert!(
+        health_elapsed < Duration::from_millis(150),
+        "health waited {health_elapsed:?} behind the sync"
     );
     assert_eq!(world.harness.records().len(), recorded);
-    // The disk is still silent, and the service answers: the health check and a mint on
-    // another pod are both refused at once, not queued behind the write.
+    // The disk is still silent. The journal is uncertain, so health and another mint are
+    // refused at once, not queued behind the write, and not latched for the process life.
     let asked = Instant::now();
     let (status, _) = world
         .harness
@@ -272,14 +291,58 @@ async fn a_disk_that_stops_answering_fails_the_journal_and_does_not_hold_the_ser
         asked.elapsed()
     );
 
-    // The write that was in flight may now reach the disk. Nothing rests on it: the process
-    // stays failed, and the pod it may have bound is the one whose token was withheld.
+    // The sync that was in flight lands. Recovery writes the release of the withheld
+    // mint, and minting resumes without a restart. The token never left.
     stall.store(false, Ordering::SeqCst);
-    assert_eq!(
-        root_status(&world, 2).await,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(world.harness.records().len(), recorded);
+    let recovered = Instant::now();
+    let mut resumed = false;
+    while recovered.elapsed() < Duration::from_secs(3) {
+        if root_status(&world, 2).await == StatusCode::OK {
+            resumed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(resumed, "minting did not resume after the disk answered");
+    assert_eq!(world.harness.records().len(), recorded.saturating_add(1));
+}
+
+/// Released bindings are not kept forever. Once the log is longer than the live set by the
+/// configured margin, it is replaced with one record per binding still held.
+#[tokio::test]
+async fn the_journal_compacts_released_bindings_back_to_the_live_set() {
+    let dir = TempDir::new().unwrap();
+    let journal = dir.path().join(POD_BINDINGS_DIR);
+    let world = {
+        let journal = journal.clone();
+        start_with(move |mut parts| {
+            let (bindings, _) = PodBindingJournal::open(&journal, &mut parts.service).unwrap();
+            parts.bindings = bindings.with_compact_after(0);
+            TokenEndpoint::new(parts)
+        })
+        .await
+    };
+    assert_eq!(root_status(&world, 1).await, StatusCode::OK);
+    world.harness.log.refuse.store(true, Ordering::SeqCst);
+    assert_ne!(root_status(&world, 2).await, StatusCode::OK);
+    world.harness.log.refuse.store(false, Ordering::SeqCst);
+
+    // The journal under test is `journal`, not the harness state directory.
+    let disk = TempDir::new().unwrap();
+    let to = disk.path().join(POD_BINDINGS_DIR);
+    std::fs::DirBuilder::new().mode(0o700).create(&to).unwrap();
+    for entry in std::fs::read_dir(&journal).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+    let (restarted, records) = restarted_over(to).await;
+    // Without compaction the log would hold the live bind, the refused bind and its
+    // release: three records. Compaction keeps the one binding still held.
+    assert_eq!(records, 1, "the log was compacted to the live binding");
+    assert!(root_status(&restarted, 1).await.is_client_error());
+    assert_eq!(root_status(&restarted, 2).await, StatusCode::OK);
 }
 
 /// A journal whose records contradict each other stops the start.
