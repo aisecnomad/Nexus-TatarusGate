@@ -20,12 +20,14 @@ trust:
   tokenService: ''
   gateway: ''
   envoy: ''
+  sender: ''
   connector: ''
   revocation: ''
   cluster: ''
 gateway:
   existingSecret: ''
   envoyIdentitySecret: ''
+  senderIdentitySecret: ''
   route: ''
   agentIdentities: []
   resources:

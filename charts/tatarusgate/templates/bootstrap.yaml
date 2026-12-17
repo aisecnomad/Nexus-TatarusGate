@@ -80,7 +80,7 @@ spec:
         - name: seed
           secret:
             secretName: {{ $.Values.connector.backendSeedSecret | quote }}
-            defaultMode: 0440
+            defaultMode: {{ include "tg.fileMode" . }}
             items: [{key: records.json, path: records.json}]
         {{- end }}
 {{- end }}

@@ -178,8 +178,9 @@ fn export(root: &Path, release: &str, namespace: &str) {
     let roots_digest = sha256(&world.roots_bytes);
     let ca = DevCa::generate(&domain()).unwrap();
     let signers: [&dyn Signer; 2] = [&world.reviewer_a, &world.reviewer_b];
-    let catalog =
-        sign_minimal_entry_catalog(&catalog_document(), &world.roots, &signers, 2, now).unwrap();
+    let mut catalog_doc = catalog_document();
+    catalog_doc.forwarding_gateways = BTreeSet::from([spiffe("gateway", "sender")]);
+    let catalog = sign_minimal_entry_catalog(&catalog_doc, &world.roots, &signers, 2, now).unwrap();
     let registry = world.registry_file_at(1);
     let policy = world.policy_bundle(&world.schema_of(&registry), 1);
     let certificates =
@@ -341,6 +342,10 @@ fn export(root: &Path, release: &str, namespace: &str) {
             );
         }
     }
+    let sender_dir = root.join("sender");
+    directory(&sender_dir);
+    identity(&sender_dir, &ca, &spiffe("gateway", "sender"));
+    secrets.push(json!({"name":format!("{release}-sender-fixture"),"directory":"sender"}));
     let key_store = root.join("key-store");
     directory(&key_store);
     for entry in fs::read_dir(world.km.dir()).unwrap() {
@@ -376,8 +381,8 @@ fn export(root: &Path, release: &str, namespace: &str) {
     document(
         &root.join("values.json"),
         &json!({
-            "trust":{"domain":DOMAIN,"rootsSha256":roots_digest.to_hex(),"issuer":issuer(),"tokenService":token_service_id(),"gateway":engine(),"envoy":common::envoy::envoy(),"connector":connector(),"revocation":revocation,"cluster":CLUSTER},
-            "gateway":{"existingSecret":format!("{release}-gateway-fixture"),"envoyIdentitySecret":format!("{release}-envoy-fixture"),"route":common::deployment::ROUTE,"agentIdentities":[agent()]},
+            "trust":{"domain":DOMAIN,"rootsSha256":roots_digest.to_hex(),"issuer":issuer(),"tokenService":token_service_id(),"gateway":engine(),"envoy":common::envoy::envoy(),"sender":spiffe("gateway", "sender"),"connector":connector(),"revocation":revocation,"cluster":CLUSTER},
+            "gateway":{"existingSecret":format!("{release}-gateway-fixture"),"envoyIdentitySecret":format!("{release}-envoy-fixture"),"senderIdentitySecret":format!("{release}-sender-fixture"),"route":common::deployment::ROUTE,"agentIdentities":[agent()]},
             "connector":{"existingSecret":format!("{release}-connector-fixture"),"backendCredentialSecret":format!("{release}-credential-fixture"),"backendSeedSecret":format!("{release}-seed-fixture"),"resource":common::deployment::CONNECTOR_RESOURCE},
             "tokend":{"existingSecret":format!("{release}-tokend-fixture"),"keyStoreSecret":format!("{release}-keys-fixture")},
             "revocation":{"existingSecret":format!("{release}-revocation-fixture")},
@@ -417,13 +422,23 @@ fn generated_chart_inputs_are_current_private_and_exclusive() {
         assert_eq!(verified.pod_uid(), Some(&PodUid::parse(POD).unwrap()));
     }
     let catalog = fs::read(root.join("tokend/entry-catalog.dsse")).unwrap();
-    tatarus_token_service::SignedEntryCatalog::load_from_bytes(
+    let loaded = tatarus_token_service::SignedEntryCatalog::load_from_bytes(
         &catalog,
         &roots,
         2,
         SystemClock.now(),
     )
     .unwrap();
+    assert!(loaded.is_forwarding_gateway(&spiffe("gateway", "sender")));
+    assert!(!loaded.is_forwarding_gateway(&engine()));
+    assert_ne!(
+        fs::read(root.join("gateway/private-key.pem")).unwrap(),
+        fs::read(root.join("sender/private-key.pem")).unwrap()
+    );
+    assert_ne!(
+        fs::read(root.join("gateway/certificate-chain.pem")).unwrap(),
+        fs::read(root.join("sender/certificate-chain.pem")).unwrap()
+    );
     let seed: Value =
         serde_json::from_slice(&fs::read(root.join("seed/records.json")).unwrap()).unwrap();
     assert_eq!(seed[0]["id"], "record-1");

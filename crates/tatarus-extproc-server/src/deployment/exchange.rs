@@ -18,14 +18,15 @@
 //! # Whose key the token is bound to
 //!
 //! The Token Service binds the token (`cnf`) to the certificate its caller
-//! presented: this server's. The backend accepts the token only from a
-//! connection that presents that same certificate, and that connection is
-//! Envoy's. So Envoy's upstream TLS and this server use one SVID, read from
-//! the same files. [`ExchangeSource::sender_key`] is that certificate's
-//! thumbprint as this server presents it now, and the request path refuses a
-//! credential bound to anything else. When the SVID rotates, a call whose
-//! exchange straddles the rotation is refused, not sent with a token the
-//! backend would refuse.
+//! presented. The backend accepts the token only from a connection that
+//! presents that same certificate, and that connection is Envoy's upstream
+//! TLS. [`ExchangeSource::sender_key`] is the thumbprint of the identity this
+//! exchange client presents now. The processing server passes its sender
+//! identity, which is a different key pair and workload from its listener
+//! certificate when the sender files are configured. The request path refuses
+//! a credential bound to anything else. When the sender certificate rotates,
+//! a call whose exchange straddles the rotation is refused, not sent with a
+//! token the backend would refuse.
 //!
 //! # What is refused here, before the Token Service is asked
 //!

@@ -162,7 +162,13 @@ class ChartTests(unittest.TestCase):
             scripts = "\n".join(c.get("args", [""])[0] for c in spec["initContainers"])
             self.assertIn("umask 077", scripts)
             self.assertIn("chmod 0700", scripts)
-            self.assertIn("chmod 0600", scripts)
+            self.assertIn("chmod 0400", scripts)
+            self.assertNotIn("chmod 0600", scripts)
+            self.assertNotIn("chmod 0440", scripts)
+            for volume in spec["volumes"]:
+                secret = volume.get("secret")
+                if secret is not None:
+                    self.assertEqual(secret["defaultMode"], 0o400)
 
     def test_backend_credential_and_volume_are_confined(self) -> None:
         gateway = self.workload("gateway")["spec"]["template"]["spec"]
@@ -181,8 +187,22 @@ class ChartTests(unittest.TestCase):
         prepare = next(c for c in connector["initContainers"] if c["name"] == "verify-backend-state")
         self.assertEqual(prepare["args"], ["backend-init", "--state-dir", "/var/lib/tatarusgate/backend/state"])
         self.assertNotIn("--seed", prepare["args"])
-        envoy_source = next(v["secret"] for v in gateway["volumes"] if v["name"] == "gateway-identity-source")
-        self.assertEqual({i["key"] for i in envoy_source["items"]}, {"certificate-chain.pem", "private-key.pem", "trust-bundle.pem"})
+        sender = next(v["secret"] for v in gateway["volumes"] if v["name"] == "sender-identity-source")
+        listener = next(v["secret"] for v in gateway["volumes"] if v["name"] == "processor-source")
+        self.assertEqual(sender["secretName"], "enrolled-gateway-sender")
+        self.assertEqual(listener["secretName"], "enrolled-gateway")
+        self.assertNotEqual(sender["secretName"], listener["secretName"])
+        self.assertEqual({i["key"] for i in sender["items"]}, {"certificate-chain.pem", "private-key.pem", "trust-bundle.pem"})
+        self.assertIn("node.key", {i["key"] for i in listener["items"]})
+        envoy = next(c for c in gateway["containers"] if c["name"] == "envoy")
+        processor = next(c for c in gateway["containers"] if c["name"] == "processor")
+        envoy_mounts = {m["name"] for m in envoy["volumeMounts"]}
+        self.assertTrue(envoy_mounts.isdisjoint({"processor-source", "processor-private", "sender-source"}))
+        self.assertIn("/etc/tatarusgate/gateway/private-key.pem", processor["args"])
+        self.assertIn("/etc/tatarusgate/gateway-sender/private-key.pem", processor["args"])
+        self.assertIn("--sender-private-key", processor["args"])
+        self.assertNotIn("--security-adapters", processor["args"])
+        self.assertNotIn("--wal-access-version", processor["args"])
 
     def test_network_policy_closes_direct_backend_and_control_plane_access(self) -> None:
         agent = ("tatarus-agents", {"app.kubernetes.io/name": "tatarus-agent"})
@@ -241,7 +261,8 @@ class ChartTests(unittest.TestCase):
             self.assertEqual(cluster["connect_timeout"], "0.25s")
         backend = next(c for c in envoy["static_resources"]["clusters"] if c["name"] == "records")
         cert = backend["transport_socket"]["typed_config"]["common_tls_context"]["tls_certificates"][0]
-        self.assertEqual(cert["private_key"]["filename"], "/etc/tatarusgate/envoy/gateway/private-key.pem")
+        self.assertEqual(cert["private_key"]["filename"], "/etc/tatarusgate/envoy/sender/private-key.pem")
+        self.assertNotIn("/etc/tatarusgate/gateway/private-key.pem", json.dumps(envoy))
         self.assertNotIn("admin", envoy)
 
     def test_explicit_bootstrap_is_suspended_and_one_time(self) -> None:
@@ -252,6 +273,10 @@ class ChartTests(unittest.TestCase):
             self.assertEqual(workload["spec"]["replicas"], 0)
         for job in by_kind(docs, "Job"):
             self.assertEqual(job["spec"]["template"]["spec"]["nodeSelector"], {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"})
+            for volume in job["spec"]["template"]["spec"]["volumes"]:
+                secret = volume.get("secret")
+                if secret is not None:
+                    self.assertEqual(secret["defaultMode"], 0o400)
             self.assertEqual(job["spec"]["backoffLimit"], 0)
             self.assertEqual(job["spec"]["template"]["spec"]["restartPolicy"], "Never")
             self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
@@ -273,6 +298,10 @@ class ChartTests(unittest.TestCase):
             {"network": {"tokenInitiator": {"enabled": True, "namespace": "tatarus-agents", "podLabels": {"app": "edge"}}}},
             {"network": {"auditReader": {"enabled": True, "namespace": "tatarus-system", "podLabels": {"app": "audit"}}}},
             {"trust": {"rootsSha256": "bad-pin"}},
+            {"gateway": {"senderIdentitySecret": "enrolled-gateway"}},
+            {"gateway": {"envoyIdentitySecret": "enrolled-gateway-sender"}},
+            {"trust": {"sender": "spiffe://test.tatarus.internal/ns/system/sa/gateway"}},
+            {"trust": {"sender": "spiffe://test.tatarus.internal/ns/system/sa/envoy"}},
         ]
         for values in invalid:
             with self.subTest(values=values):

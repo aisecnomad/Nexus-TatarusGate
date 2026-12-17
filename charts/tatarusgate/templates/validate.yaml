@@ -18,8 +18,14 @@
 {{- if and .Values.network.postgres.enabled (or (empty .Values.network.postgres.namespace) (empty .Values.network.postgres.podLabels)) -}}
 {{- fail "PostgreSQL egress requires a namespace and nonempty pod selector" -}}
 {{- end -}}
+{{- if or (eq .Values.gateway.existingSecret .Values.gateway.envoyIdentitySecret) (eq .Values.gateway.existingSecret .Values.gateway.senderIdentitySecret) (eq .Values.gateway.envoyIdentitySecret .Values.gateway.senderIdentitySecret) -}}
+{{- fail "processor listener, Envoy edge and sender identities must use distinct Secrets" -}}
+{{- end -}}
+{{- if or (eq .Values.trust.sender .Values.trust.gateway) (eq .Values.trust.sender .Values.trust.envoy) -}}
+{{- fail "the sender identity must differ from the processor listener and the Envoy edge identity" -}}
+{{- end -}}
 {{- $prefix := printf "spiffe://%s/" .Values.trust.domain -}}
-{{- $ids := list .Values.trust.tokenService .Values.trust.gateway .Values.trust.envoy .Values.trust.connector .Values.trust.revocation -}}
+{{- $ids := list .Values.trust.tokenService .Values.trust.gateway .Values.trust.envoy .Values.trust.sender .Values.trust.connector .Values.trust.revocation -}}
 {{- range .Values.gateway.agentIdentities }}{{- $ids = append $ids . }}{{- end -}}
 {{- range .Values.wal.replicas }}{{- $ids = append $ids .identity }}{{- end -}}
 {{- range $ids -}}

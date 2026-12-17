@@ -39,10 +39,12 @@
 //! At gate 7 the server asks the Token Service, over mutual TLS, for a token
 //! for the route's backend as the agent whose certificate Envoy forwarded
 //! ([`TokenServiceExchange`]). The Token Service binds that token to the
-//! certificate this server presents to it, and the backend accepts it only
-//! from a connection that presents the same certificate. So Envoy's
-//! upstream TLS to the backend must use this server's SVID, read from the
-//! same files.
+//! certificate this process presents on the exchange, and the backend accepts
+//! it only from a connection that presents the same certificate. That
+//! connection is Envoy's upstream TLS, so Envoy must hold the sender
+//! certificate. When `--sender-certificate-chain` is set, that certificate
+//! is a different key pair and a different workload from the listener
+//! certificate. The listener key is not the key Envoy presents.
 //!
 //! Release 1a limits, stated:
 //!
@@ -132,6 +134,18 @@ struct ServeArgs {
     /// The trust bundle peers are verified against.
     #[arg(long)]
     trust_bundle: PathBuf,
+    /// Sender certificate chain, leaf first. The Token Service binds exchanged
+    /// tokens to this leaf, and Envoy must present it upstream. Required with
+    /// the other two sender files. It must be a different key and workload
+    /// from the listener certificate.
+    #[arg(long)]
+    sender_certificate_chain: Option<PathBuf>,
+    /// Private key of the sender certificate. Group and others must have no access.
+    #[arg(long)]
+    sender_private_key: Option<PathBuf>,
+    /// Trust bundle for the sender certificate.
+    #[arg(long)]
+    sender_trust_bundle: Option<PathBuf>,
     /// The trust domain of this deployment.
     #[arg(long)]
     trust_domain: String,
@@ -340,6 +354,40 @@ async fn run(args: ServeArgs) -> Result<()> {
         clock.clone(),
     )
     .context("workload identity")?;
+    let sender = match (
+        args.sender_certificate_chain.clone(),
+        args.sender_private_key.clone(),
+        args.sender_trust_bundle.clone(),
+    ) {
+        (Some(certificate_chain), Some(private_key), Some(trust_bundle)) => {
+            IdentitySource::from_files_pinned(
+                IdentityPaths {
+                    certificate_chain,
+                    private_key,
+                    trust_bundle,
+                },
+                clock.clone(),
+            )
+            .context("sender identity")?
+        }
+        (None, None, None) => identity.clone(),
+        _ => bail!(
+            "--sender-certificate-chain, --sender-private-key and --sender-trust-bundle must be set together"
+        ),
+    };
+    let separate_sender = !Arc::ptr_eq(&identity, &sender);
+    if separate_sender {
+        let presented = sender.current();
+        let listener = identity.current();
+        ensure!(
+            presented.spiffe_id() != listener.spiffe_id(),
+            "sender identity must name a different workload from the listener certificate"
+        );
+        ensure!(
+            presented.certificate_thumbprint() != listener.certificate_thumbprint(),
+            "sender identity must use a different key pair from the listener certificate"
+        );
+    }
 
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
@@ -395,6 +443,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     // Without this the identity would be read once and served until it
     // expired, whatever was renewed on disk.
     let identity_reloader = identity.spawn_reloader(IDENTITY_RELOAD_INTERVAL);
+    let sender_reloader = separate_sender.then(|| sender.spawn_reloader(IDENTITY_RELOAD_INTERVAL));
     let client = Client::new(identity.clone());
 
     let distribution = DistributionClient::new(client.clone(), authority, authority_id);
@@ -424,10 +473,11 @@ async fn run(args: ServeArgs) -> Result<()> {
     .with_outcome_journal(journal.clone());
 
     let engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
-    // The client presents this server's identity, so the token is bound to
-    // the certificate Envoy presents upstream from the same files.
+    // The exchange client presents the sender identity. Envoy must present
+    // that certificate upstream. It is not the listener key when the sender
+    // files are set.
     let exchange = TokenServiceExchange::new(
-        identity.clone(),
+        sender.clone(),
         token_service_address,
         token_service.clone(),
         tokio::runtime::Handle::current(),
@@ -491,10 +541,14 @@ async fn run(args: ServeArgs) -> Result<()> {
             let mut failed = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let result = match client
-                    .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-                    .await
-                {
+                let Some(deadline) =
+                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                else {
+                    eprintln!("tatarus-extproc-server: key refresh deadline overflowed");
+                    failed = true;
+                    continue;
+                };
+                let result = match client.keys(deadline).await {
                     Ok(keys) => deployment
                         .refresh_working_certificates(keys.certificates)
                         .map_err(anyhow::Error::from),
@@ -561,6 +615,15 @@ async fn run(args: ServeArgs) -> Result<()> {
                          in use: {error}"
                     ),
                 }
+                if separate_sender {
+                    match sender.reload() {
+                        Ok(()) => eprintln!("tatarus-extproc-server: sender identity reloaded"),
+                        Err(error) => eprintln!(
+                            "tatarus-extproc-server: sender identity not reloaded, the loaded \
+                             sender stays in use: {error}"
+                        ),
+                    }
+                }
             }
         }
     };
@@ -602,6 +665,9 @@ async fn run(args: ServeArgs) -> Result<()> {
     };
     feed.abort();
     identity_reloader.abort();
+    if let Some(task) = sender_reloader {
+        task.abort();
+    }
     eprintln!(
         "tatarus-extproc-server: stopped, {} connections cut off",
         report.connections_cut_off
@@ -615,9 +681,10 @@ async fn fetch_working_certificates(
     service: &SpiffeId,
     clock: &dyn Clock,
 ) -> Result<Vec<tatarus_crypto::dsse::Envelope>> {
-    let response = client
-        .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-        .await?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(250))
+        .context("working-certificate refresh deadline")?;
+    let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(
         response.certificates,
         roots,

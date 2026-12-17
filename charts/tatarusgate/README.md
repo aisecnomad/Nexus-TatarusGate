@@ -49,12 +49,13 @@ DNS is an explicit exception, not a claim of general DNS exfiltration prevention
 
 Create Secrets out of band. Do not put private keys, credentials, signed task
 proofs or Secret manifests in Helm values, command history or source control.
-The chart creates no Secret. Source projections are mounted only into preparation
-containers; runtime containers receive copies owned by their own UID with mode
-`0600` under a `0700` private directory in memory. Public inputs receive the same
-restrictive mode. Only the TLS identity subset is shared with Envoy; it cannot
-read the processor audit key. Only the connector and backend receive the backend
-credential, in separately owned files.
+The chart creates no Secret. Source projections are declared mode `0400`.
+On a read-only mount, the pod `fsGroup` may widen that projection to
+group-read for the non-root initializer only. Runtime containers do not
+mount those projections. They receive copies owned by their own UID with
+mode `0400` under a `0700` private directory in memory. Public inputs
+receive the same restrictive mode. Only the connector and backend receive
+the backend credential, in separately owned files.
 
 The standard TLS keys in the table mean `certificate-chain.pem`,
 `private-key.pem` and `trust-bundle.pem`. PEM certificates must carry the correct
@@ -66,8 +67,9 @@ prior certificates for durable outcome recovery.
 
 | Value | Required Secret keys | Runtime directory |
 | --- | --- | --- |
-| `gateway.existingSecret` | TLS keys; `trust-roots.json`, `registry.dsse`, `working-certificates.json`, `policy.dsse`, `revocation-entry.pub`, `revocation-freshness.pub`, `node.key`, `node-chain.json` | `/etc/tatarusgate/gateway` |
-| `gateway.envoyIdentitySecret` | TLS keys | `/etc/tatarusgate/envoy` |
+| `gateway.existingSecret` | Listener TLS keys; `trust-roots.json`, `registry.dsse`, `working-certificates.json`, `policy.dsse`, `revocation-entry.pub`, `revocation-freshness.pub`, `node.key`, `node-chain.json` | `/etc/tatarusgate/gateway` |
+| `gateway.envoyIdentitySecret` | Envoy edge TLS keys. Not the processor listener key and not the sender key | `/etc/tatarusgate/envoy` |
+| `gateway.senderIdentitySecret` | Sender TLS keys only. A different key pair and SPIFFE ID from the processor listener | `/etc/tatarusgate/gateway-sender` for the processor, and `/etc/tatarusgate/envoy/sender` for Envoy |
 | `connector.existingSecret` | TLS keys; `trust-roots.json`, `entry-catalog.dsse`, `decision-versions.json`, `working-certificates.json` | `/etc/tatarusgate/connector` |
 | `connector.backendCredentialSecret` | `credential` | Private copies named `backend-credential` in connector/backend directories |
 | `connector.backendSeedSecret` | `records.json` | Bootstrap Job only; never mounted into the gateway |
@@ -75,6 +77,14 @@ prior certificates for durable outcome recovery.
 | `tokend.keyStoreSecret` | Every flat file of an existing `SoftwareKeyStore`, including `manifest.json` and its pinned key files | `/etc/tatarusgate/tokend/key-store` |
 | `revocation.existingSecret` | TLS keys; `config.json`, `trust-roots.json`, `reader-policy.dsse`, `entry.key`, `freshness.key` | `/etc/tatarusgate/revocation` |
 | `wal.replicas[N].existingSecret` | TLS keys; `config.json`, `trust-roots.json`, `access.dsse` | `/etc/tatarusgate/wal-N` |
+
+The processor listener certificate stays in the processor container. Envoy's
+connector-facing client certificate is the sender identity, and the processor
+presents that same sender certificate when it exchanges a token. The entry
+catalog must list `trust.sender` as a forwarding gateway and must not list
+the processor listener identity for that role. The sender identity is also
+not a WAL writer. `trust.sender`, `trust.gateway` and `trust.envoy` are three
+SPIFFE IDs, and the three gateway Secrets are three different objects.
 
 Gateway `node.key` and revocation signing keys are raw 32-byte Ed25519 seeds;
 Token Service's WAL `node.key` is PKCS#8. Revocation entry and freshness keys must
@@ -194,6 +204,19 @@ to an existing PostgreSQL writer. It does not create a database, change the
 Token Service replay mode, or qualify database durability. Configure and test
 [durable proof replay](../../docs/how-to/token-proof-replay.md) separately before
 using proof-bearing exchanges. Both optional network paths default off.
+
+## Flags that arrive with pull request 436
+
+This chart packages the processing server and WAL client that are on `main`.
+It does not pass `--security-adapters`, `--evaluation-adapters`,
+`--wal-access-version` or `--wal-access-sha256`. Pull request 436 adds those
+flags, and the `main` binary rejects unknown arguments before it listens.
+
+After that change is what this chart packages, point `--security-adapters` at
+the armed adapter configuration and set `--wal-access-version` together with
+`--wal-access-sha256` when more than one WAL replica is configured. Do not
+pass `--evaluation-adapters` for this deployment. Until that merge, leave the
+flags unset.
 
 ## Verification
 

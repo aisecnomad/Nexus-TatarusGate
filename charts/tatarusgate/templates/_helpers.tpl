@@ -49,6 +49,9 @@ readinessProbe:
 requests: {cpu: 10m, memory: 16Mi}
 limits: {cpu: 100m, memory: 64Mi}
 {{- end -}}
+{{- define "tg.fileMode" -}}
+0400
+{{- end -}}
 {{- define "tg.copy" -}}
 set -eu
 umask 077
@@ -58,5 +61,5 @@ for path in /source/*; do
   test -f "$path"
   cp -L -- "$path" "/private/config/${path##*/}"
 done
-chmod 0600 /private/config/*
+chmod {{ include "tg.fileMode" . }} /private/config/*
 {{- end -}}
