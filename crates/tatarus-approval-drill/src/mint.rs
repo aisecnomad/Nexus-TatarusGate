@@ -244,6 +244,7 @@ pub fn mint(
             txn: Txn::from_random(randomness.tree).as_str().to_owned(),
             policy_version: POLICY_VERSION.to_owned(),
             holding_rules: vec![rule],
+            scopes: vec![tool.scope.clone()],
             ticket_nonce: hex::encode(randomness.nonce),
             expires_at,
             preview,

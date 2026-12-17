@@ -17,7 +17,8 @@ and a short code that defeats a signing page that lies.
   and fixed member names: the tool and its backend, the tool definition's
   pin, the final arguments, the idempotency key, the target, the user, the
   actor chain, the tree, the policy versions, the rules that hold the call,
-  the ticket's nonce, the expiry and the preview digest. One function in
+  the ticket's nonce, the expiry, the preview digest and (schema v2,
+  amendment below) the exact scope set the approval authorises minting. One function in
   `tatarus-approval` computes it. The Engine, the Token Service and the
   Approval Verifier each call that function on their own copy of the inputs
   and compare. None takes another's H on trust.
@@ -73,6 +74,21 @@ and a short code that defeats a signing page that lies.
 - Tested with a software authenticator, and with a browser's virtual
   authenticator where the end-to-end suite runs. Not tested with hardware
   security keys.
+
+## Amendment (2026-12-17): schema v2 binds the exact scope set
+
+The v1 subject bound no scope, so on non-payment routes an approval for one
+tool could redeem a different scope the agent happened to be granted: the
+mint checked requested scopes against the agent's grant, not against what
+the approver signed. Schema `tatarusgate/approval-subject/v2` adds `scopes`
+(a sorted set of 1..=32 scope names) to the object hashed by `H`, and to
+`request_key` under its own v2 tag. Redemption requires the requested scope
+set to equal the approved set exactly — superset, subset and substitution
+are all another call than the one approved. The signing page and the
+independent notice show the scope set. There is no dual-accept: a v1
+subject or intake digests differently (or fails to parse) and is refused;
+in-flight v1 tickets must be re-approved. Cross-language vectors were
+regenerated as `approval_digest_v2.json`.
 
 ## Consequences
 

@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    ActionClass, DataZone, Effect, ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject,
+    ActionClass, DataZone, Effect, ResourceUri, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject,
     TaintFlags, UnixMillis,
 };
 
@@ -353,6 +353,9 @@ pub struct SubjectWire {
     pub policy_version: String,
     /// The holding rules, as policy named them.
     pub holding_rules: Vec<RuleId>,
+    /// The exact scope set the approval authorises minting (schema v2).
+    /// Required: a v1 intake without it is refused, never dual-accepted.
+    pub scopes: Vec<ScopeName>,
     /// The ticket nonce, 64 hex characters.
     pub ticket_nonce: String,
     /// When the ticket expires; must equal `created_at` plus the effective TTL.

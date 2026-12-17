@@ -13,22 +13,22 @@ export function constantTimeEqual(a: string, b: string): boolean {
 /**
  * Normative schema tag for cross-component approval subject binding (`ADR 0012`, `CCA-036`).
  */
-export const APPROVAL_SUBJECT_V1_SCHEMA = "tatarusgate/approval-subject/v1";
+export const APPROVAL_SUBJECT_V2_SCHEMA = "tatarusgate/approval-subject/v2";
 
 /**
- * Preview binding variant in the normative `tatarusgate/approval-subject/v1` JSON object.
+ * Preview binding variant in the normative `tatarusgate/approval-subject/v2` JSON object.
  */
-export type PreviewBindingV1 =
+export type PreviewBindingV2 =
   | { mode: "digest"; digest: string; enforced_at_commit: boolean }
   | { mode: "not_supported" }
   | { mode: "not_required" };
 
 /**
- * Normative `tatarusgate/approval-subject/v1` subject hashed as `H = SHA-256(JCS(subject))`
+ * Normative `tatarusgate/approval-subject/v2` subject hashed as `H = SHA-256(JCS(subject))`
  * across Rust (`tatarus-approval`), Go, and TypeScript (`CCA-036`).
  */
-export interface ApprovalSubjectV1 {
-  schema?: typeof APPROVAL_SUBJECT_V1_SCHEMA;
+export interface ApprovalSubjectV2 {
+  schema?: typeof APPROVAL_SUBJECT_V2_SCHEMA;
   backend: string;
   tool: string;
   tool_pin: string;
@@ -40,17 +40,18 @@ export interface ApprovalSubjectV1 {
   txn: string;
   policy_version: string;
   holding_rules: string[];
+  scopes: string[];
   ticket_nonce: string;
   expires_at_ms: number;
-  preview: PreviewBindingV1;
+  preview: PreviewBindingV2;
 }
 
 const PREFIXED_SHA256_RE = /^sha256:[0-9a-f]{64}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-/** Converts an `ApprovalSubjectV1` into the exact canonical JSON object hashed by `H`. */
-export function approvalSubjectV1ToJson(subject: ApprovalSubjectV1): Record<string, Json> {
-  if (subject.schema !== undefined && subject.schema !== APPROVAL_SUBJECT_V1_SCHEMA) {
+/** Converts an `ApprovalSubjectV2` into the exact canonical JSON object hashed by `H`. */
+export function approvalSubjectV2ToJson(subject: ApprovalSubjectV2): Record<string, Json> {
+  if (subject.schema !== undefined && subject.schema !== APPROVAL_SUBJECT_V2_SCHEMA) {
     throw new Error(`unexpected approval subject schema: ${subject.schema}`);
   }
   if (subject.actor_chain.length === 0 || subject.actor_chain.length > 32) {
@@ -58,6 +59,14 @@ export function approvalSubjectV1ToJson(subject: ApprovalSubjectV1): Record<stri
   }
   if (subject.holding_rules.length === 0 || subject.holding_rules.length > 32) {
     throw new Error("holding_rules must contain 1..=32 entries");
+  }
+  if (!Array.isArray(subject.scopes) || subject.scopes.length === 0 || subject.scopes.length > 32) {
+    throw new Error("scopes must contain 1..=32 entries");
+  }
+  for (const scope of subject.scopes) {
+    if (!/^[a-z0-9][a-z0-9:._-]{0,63}$/.test(scope)) {
+      throw new Error(`invalid scope name: ${scope}`);
+    }
   }
   if (!Number.isSafeInteger(subject.expires_at_ms) || subject.expires_at_ms <= 0) {
     throw new Error("expires_at_ms must be a positive safe integer");
@@ -106,10 +115,11 @@ export function approvalSubjectV1ToJson(subject: ApprovalSubjectV1): Record<stri
   body.backend = subject.backend;
   body.expires_at_ms = subject.expires_at_ms;
   body.holding_rules = [...new Set(subject.holding_rules)].sort();
+  body.scopes = [...new Set(subject.scopes)].sort();
   body.idempotency_key = subject.idempotency_key;
   body.policy_version = subject.policy_version;
   body.preview = preview;
-  body.schema = APPROVAL_SUBJECT_V1_SCHEMA;
+  body.schema = APPROVAL_SUBJECT_V2_SCHEMA;
   body.sub = subject.sub;
   body.target = subject.target;
   body.ticket_nonce = subject.ticket_nonce;
@@ -119,9 +129,9 @@ export function approvalSubjectV1ToJson(subject: ApprovalSubjectV1): Record<stri
   return body;
 }
 
-/** Computes the normative prefixed digest `sha256:<hex>` for `tatarusgate/approval-subject/v1`. */
-export function approvalDigestV1(subject: ApprovalSubjectV1): string {
-  return `sha256:${sha256Hex(canonicalize(approvalSubjectV1ToJson(subject)))}`;
+/** Computes the normative prefixed digest `sha256:<hex>` for `tatarusgate/approval-subject/v2`. */
+export function approvalDigestV2(subject: ApprovalSubjectV2): string {
+  return `sha256:${sha256Hex(canonicalize(approvalSubjectV2ToJson(subject)))}`;
 }
 
 /** Compact conformance-harness subject model used by `conformance/vectors/decisions.json`. */
@@ -141,7 +151,7 @@ export interface ApprovalSubject {
   previewDigest?: string;
 }
 
-/** H, the digest in the compact conformance model. For wire-normative v1 `H`, use `approvalDigestV1`. */
+/** H, the digest in the compact conformance model. For wire-normative v2 `H`, use `approvalDigestV2`. */
 export function approvalDigest(subject: ApprovalSubject): string {
   const body: Record<string, Json> = Object.create(null);
   body.actorChain = actorToJson(subject.actorChain);

@@ -1039,6 +1039,7 @@ fn parse_intake(
         txn: Txn::parse(&subject.txn).map_err(malformed("subject.txn"))?,
         policy_version: subject.policy_version,
         holding_rules: subject.holding_rules.into_iter().collect(),
+        scopes: subject.scopes.into_iter().collect(),
         ticket_nonce,
         expires_at: subject.expires_at,
         preview: match subject.preview {

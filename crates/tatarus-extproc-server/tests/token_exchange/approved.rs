@@ -159,6 +159,11 @@ fn authorize(
     let hold = webauthn::self_hold("finance::approve-note", CodeMode::Compare);
     let rule = hold.rule.clone();
     let versions = decision_versions(2);
+    let approved_scope = registry
+        .tool_at(&backend, &tool, NOW)
+        .unwrap()
+        .scope
+        .clone();
     let subject = ApprovalSubject {
         tool_pin: registry.tool_at(&backend, &tool, NOW).unwrap().pin.digest,
         backend,
@@ -172,6 +177,7 @@ fn authorize(
         policy_version: sha256(&canonical_bytes_of(&versions.policy_bundle_versions).unwrap())
             .to_prefixed(),
         holding_rules: BTreeSet::from([rule.clone()]),
+        scopes: BTreeSet::from([approved_scope]),
         ticket_nonce: random_array().unwrap(),
         expires_at: NOW.plus(SINGLE_APPROVER_TTL),
         preview: PreviewBinding::Digest {

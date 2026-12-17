@@ -21,7 +21,7 @@ use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use tatarus_approval::RelyingParty;
 use tatarus_approval_verifier::wire::{
-    AssertionSubmission, Decision, PaymentIntake, PaymentTicketIntake,
+    AssertionSubmission, Decision, PaymentIntake, PaymentTicketIntake, TicketIntake,
 };
 use tatarus_approval_verifier::{
     BoxFuture, DeskApi, DeskError, DeskLimits, LocalDesk, Notice, Notifier, NotifyError,
@@ -546,4 +546,25 @@ async fn a_payment_ticket_is_taken_in_through_the_api_only_after_its_notice_is_d
 
     served.stop.send(()).ok();
     served.task.await.unwrap();
+}
+
+#[test]
+fn v1_intake_without_scopes_is_refused_not_dual_accepted() {
+    let world = TestWorld::new();
+    let intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let mut document = serde_json::to_value(&intake).unwrap();
+    document["subject"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scopes");
+    assert!(serde_json::from_value::<TicketIntake>(document).is_err());
 }

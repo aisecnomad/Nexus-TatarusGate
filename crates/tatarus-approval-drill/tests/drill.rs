@@ -15,8 +15,8 @@ use tatarus_approval_drill::{
 };
 use tatarus_approval_verifier::Notice;
 use tatarus_core::{
-    ActionClass, Effect, PersonId, ResourceUri, RuleId, SpiffeId, Subject, TicketId, UnixMillis,
-    UserHandle,
+    ActionClass, Effect, PersonId, ResourceUri, RuleId, ScopeName, SpiffeId, Subject, TicketId,
+    UnixMillis, UserHandle,
 };
 use tatarus_crypto::sha256;
 
@@ -45,12 +45,14 @@ fn sink() -> SinkBackend {
             pin: sha256(b"sink-transfer-def-v1"),
             action_class: ActionClass::FinancialTransaction,
             effect: Effect::Additive,
+            scope: ScopeName::parse("sink:transfer").unwrap(),
         },
         read: SinkTool {
             name: "account_status".to_owned(),
             pin: sha256(b"sink-read-def-v1"),
             action_class: ActionClass::InternalRecord,
             effect: Effect::ReadOnly,
+            scope: ScopeName::parse("sink:read").unwrap(),
         },
     }
 }
