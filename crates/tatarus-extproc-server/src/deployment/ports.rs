@@ -736,18 +736,6 @@ impl RoutePorts {
         if deposit.is_err() {
             return rejected(self, Reason::PolicyError);
         }
-        if let Some(authority) = &self.shared.releases
-            && authority.covers(&resolved.backend.name)
-            && let Err(fault) = authority.authorize(super::release::ReleaseGrant {
-                operation: operation.clone(),
-                subject: verified.claims.sub.clone(),
-                backend: resolved.backend.name.clone(),
-                request_digest: allowed.request_digest,
-            })
-        {
-            tracing::error!(%fault, %operation, "vault release grant was not issued");
-            return rejected(self, super::release::admission_reason(fault));
-        }
         if let Some(spool) = &receipt_spool
             && let Err(fault) = spool.track_pending(
                 operation.clone(),
@@ -766,6 +754,21 @@ impl RoutePorts {
         {
             tracing::error!(%fault, %operation, "allowed call was not tracked for settlement");
             return rejected(self, Reason::DependencyUnavailable);
+        }
+        if let Some(authority) = &self.shared.releases
+            && authority.covers(&resolved.backend.name)
+            && let Err(fault) = authority.authorize(super::release::ReleaseGrant {
+                operation: operation.clone(),
+                subject: verified.claims.sub.clone(),
+                backend: resolved.backend.name.clone(),
+                request_digest: allowed.request_digest,
+            })
+        {
+            if let Some(spool) = &receipt_spool {
+                spool.discard_pending(&operation);
+            }
+            tracing::error!(%fault, %operation, "vault release grant was not issued");
+            return rejected(self, super::release::admission_reason(fault));
         }
         let context = ResponseContext {
             write: tool.effect().is_write(),

@@ -61,7 +61,6 @@
 
 mod format;
 mod frontier;
-mod reload;
 mod shipper;
 mod spool;
 mod store;
@@ -72,7 +71,6 @@ use std::time::Duration;
 
 use tatarus_audit_ledger::{NodeInstanceId, SignedCheckpoint, SignedReceipt};
 
-pub use reload::ReloadableSigner;
 pub use spool::{Recorder, Spool, read_spool};
 
 /// The default number of receipts accepted and not yet written.

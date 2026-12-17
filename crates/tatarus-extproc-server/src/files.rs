@@ -740,11 +740,28 @@ pub fn load_node_signer(
     roots: &TrustRoots,
     now: UnixMillis,
 ) -> Result<NodeSigner, LoadError> {
+    load_node_and_audit_signer(seed, chain, roots, now).map(|(signer, _)| signer)
+}
+
+/// Like [`load_node_signer`], also returning the exact same verified
+/// `Arc<dyn Signer>` so the WAL recorder and receipt spool rotate atomically
+/// from a single verified file read without TOCTOU or split-brain keys.
+///
+/// # Errors
+/// Returns [`LoadError`] when a file is refused, the chain does not certify
+/// the key, or the chain claims hardware custody for a key held in a file.
+pub fn load_node_and_audit_signer(
+    seed: &Path,
+    chain: &Path,
+    roots: &TrustRoots,
+    now: UnixMillis,
+) -> Result<(NodeSigner, Arc<dyn tatarus_crypto::Signer>), LoadError> {
     let seed = read_seed(seed)?;
-    let key = tatarus_revocation_state::signing_key_from_seed(&seed)?;
+    let key: Arc<dyn tatarus_crypto::Signer> =
+        Arc::new(tatarus_revocation_state::signing_key_from_seed(&seed)?);
     let bytes = read_file(chain, MAX_SMALL_FILE_BYTES)?;
     let chain: NodeChain = serde_json::from_slice(&bytes).map_err(LoadError::NodeChain)?;
-    let signer = NodeSigner::new(Arc::new(key), chain, roots, now)?;
+    let signer = NodeSigner::new(Arc::clone(&key), chain, roots, now)?;
     // Hardware custody tells every verifier that the chain's keys are held
     // where they cannot be copied, and verifiers accept high-impact records
     // on the strength of it. A key read from a file can be copied by whoever
@@ -752,7 +769,7 @@ pub fn load_node_signer(
     if signer.custody() != KeyCustody::Evaluation {
         return Err(LoadError::FileKeyUnderHardwareCustody);
     }
-    Ok(signer)
+    Ok((signer, key))
 }
 
 /// Refuses an audit key that `workload` could not write records with.

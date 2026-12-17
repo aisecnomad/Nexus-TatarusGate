@@ -221,6 +221,14 @@ impl ReceiptSpoolGate {
         Ok(())
     }
 
+    /// Removes a staged pending receipt when Gate 5 aborts before emitting an
+    /// Allow decision, so failed admission never leaks a pending slot.
+    pub(crate) fn discard_pending(&self, operation: &OperationId) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(operation);
+        }
+    }
+
     /// Records the settled `ReceiptDecision::Allow` receipt for `operation`.
     ///
     /// The pending entry is removed under the lock before the spool is asked,

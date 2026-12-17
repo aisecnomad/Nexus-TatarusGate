@@ -34,6 +34,9 @@ const STOP_WAIT: Duration = Duration::from_millis(5);
 pub(crate) enum Command {
     /// Record this receipt. Its place in the spool is already reserved.
     Record(Box<ReceiptBody>),
+    /// Replace the active audit signing key for all subsequent entries and
+    /// open a fresh segment carrying the new signer's key ID.
+    RotateSigner(Arc<dyn Signer>),
     /// Write what was accepted, a final checkpoint, and stop.
     Stop,
 }
@@ -90,16 +93,26 @@ impl Writer {
                 self.until_checkpoint()
             };
             let mut batch: Vec<ReceiptBody> = Vec::new();
+            let mut rotate_to: Option<Arc<dyn Signer>> = None;
             match self.commands.recv_timeout(wait) {
                 Ok(Command::Record(body)) => batch.push(*body),
+                Ok(Command::RotateSigner(next)) => rotate_to = Some(next),
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => stopping = true,
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            while batch.len() < self.batch_receipts {
-                match self.commands.try_recv() {
-                    Ok(Command::Record(body)) => batch.push(*body),
-                    Ok(Command::Stop) => stopping = true,
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            if rotate_to.is_none() {
+                while batch.len() < self.batch_receipts {
+                    match self.commands.try_recv() {
+                        Ok(Command::Record(body)) => batch.push(*body),
+                        Ok(Command::RotateSigner(next)) => {
+                            // Flush queued entries under the previous signer first so
+                            // key rotation takes effect strictly at the command boundary.
+                            rotate_to = Some(next);
+                            break;
+                        }
+                        Ok(Command::Stop) => stopping = true,
+                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    }
                 }
             }
             pending.receipts = count(&batch);
@@ -107,6 +120,7 @@ impl Writer {
             // counted in `queued` before it is sent, so once the count is
             // zero none is still on its way (see `Recorder::record`).
             let done = stopping
+                && rotate_to.is_none()
                 && self
                     .shared
                     .queued
@@ -119,6 +133,9 @@ impl Writer {
                 self.checkpoint_due()
             };
             self.commit(batch, checkpoint, done, pending)?;
+            if let Some(next) = rotate_to {
+                self.apply_signer_rotation(next)?;
+            }
             if done {
                 let end = self.chain.clone();
                 self.shared.publish(|published| {
@@ -281,13 +298,29 @@ impl Writer {
         if self.active.len < self.segment_bytes || self.active.entries() == 0 {
             return Ok(());
         }
+        self.rotate_segment()
+    }
+
+    /// Switches to `next` and starts a new segment whenever the key ID changes
+    /// so every segment header matches the key that signed its entries.
+    fn apply_signer_rotation(&mut self, next: Arc<dyn Signer>) -> Result<(), SpoolError> {
+        if next.algorithm() != tatarus_crypto::SignatureAlgorithm::Ed25519 {
+            return Err(SpoolError::InvalidConfig("the audit key must be Ed25519"));
+        }
+        let next_id = next.key_id();
+        self.signer = next;
+        if self.active.signer != next_id {
+            self.rotate_segment()?;
+        }
+        Ok(())
+    }
+
+    fn rotate_segment(&mut self) -> Result<(), SpoolError> {
         let first_index = self
             .active
             .last_index
             .checked_add(1)
             .ok_or(SpoolError::Thread)?;
-        // Ask the signer now so a key rotated since this segment opened is
-        // the one named on the next segment.
         let signer_id = self.signer.key_id();
         let (file, segment) = create_segment(
             &self.dir,
@@ -339,6 +372,7 @@ impl Writer {
                     self.shared.finish_queued(1);
                     self.shared.release_fill(1);
                 }
+                Ok(Command::RotateSigner(_)) => {}
                 Ok(Command::Stop) | Err(RecvTimeoutError::Timeout) => {
                     if self.shared.queued.load(Ordering::SeqCst) == 0 {
                         return lost;

@@ -76,7 +76,7 @@ use tatarus_extproc_server::deployment::{
 };
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
-    InputPaths, Inputs, check_node_identity, load_node_signer, read_public_key,
+    InputPaths, Inputs, check_node_identity, load_node_and_audit_signer, read_public_key,
 };
 use tatarus_extproc_server::{ProcessingServer, ServerSettings};
 use tatarus_mcp::Implementation;
@@ -374,7 +374,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         loaded.trust.registry.version(),
         inputs.policy_version().map_or(0, |version| version.0),
     );
-    let signer = load_node_signer(
+    let (signer, audit_key) = load_node_and_audit_signer(
         &args.node_key,
         &args.node_chain,
         &loaded.trust.roots,
@@ -462,7 +462,6 @@ async fn run(args: ServeArgs) -> Result<()> {
         None => exchange,
     };
     let inventory = Arc::new(inventory);
-    let node_key_for_spool = args.node_key.clone();
     let mut parts = RuntimeParts {
         node,
         listen_addr: args.listen,
@@ -483,19 +482,16 @@ async fn run(args: ServeArgs) -> Result<()> {
         feed,
         identity_reloader,
         spool: None,
-        spool_signer: None,
+        spool_recorder: None,
     };
     if let Some(path) = args.security_adapters.clone() {
-        let spool_signer = Arc::new(tatarus_receipt_spool::ReloadableSigner::new(
-            audit_signer(&node_key_for_spool).context("receipt spool audit key")?,
-        ));
         let node_id = parts.node.clone();
         let pod = parts.identity.current().pod_uid().cloned();
         let adapters = SecurityAdapters::load(
             &path,
             parts.identity.clone(),
             tatarus_audit_ledger::NodeInstanceId::new(node_id, pod),
-            spool_signer.clone(),
+            audit_key,
             parts.clock.clone(),
         )
         .context("--security-adapters")?;
@@ -516,8 +512,8 @@ async fn run(args: ServeArgs) -> Result<()> {
         .context("deployment")?;
         let deployment = attach_gates(deployment, advisor, relationship, &spool, stream)
             .context("security adapters")?;
+        parts.spool_recorder = Some(spool.recorder());
         parts.spool = Some(spool);
-        parts.spool_signer = Some(spool_signer);
         eprintln!(
             "tatarus-extproc-server: security adapters armed (OPA advisor, relationship gate, \
              receipt spool, vault broker)"
@@ -564,7 +560,7 @@ struct RuntimeParts {
     feed: tokio::task::JoinHandle<()>,
     identity_reloader: tokio::task::JoinHandle<()>,
     spool: Option<tatarus_receipt_spool::Spool>,
-    spool_signer: Option<Arc<tatarus_receipt_spool::ReloadableSigner>>,
+    spool_recorder: Option<tatarus_receipt_spool::Recorder>,
 }
 
 async fn finish<X>(deployment: Arc<Deployment<X>>, parts: RuntimeParts) -> Result<()>
@@ -591,7 +587,7 @@ where
         feed,
         identity_reloader,
         spool,
-        spool_signer,
+        spool_recorder,
     } = parts;
     let server = ProcessingServer::new(
         deployment.clone(),
@@ -643,26 +639,24 @@ where
                     ),
                 }
                 let roots = deployment.trust().roots.clone();
-                match load_node_signer(&node_key, &node_chain, &roots, clock.now())
+                match load_node_and_audit_signer(&node_key, &node_chain, &roots, clock.now())
+                    .and_then(|(next_node, next_audit)| {
+                        check_node_identity(&next_node, &identity.current())?;
+                        Ok((next_node, next_audit))
+                    })
                     .map_err(anyhow::Error::from)
-                    .and_then(|next| Ok(recorder.rotate_signer(next)?))
-                {
-                    Ok(()) => {
-                        if let Some(spool_signer) = &spool_signer {
-                            match audit_signer(&node_key) {
-                                Ok(next) => {
-                                    spool_signer.rotate(next);
-                                    eprintln!(
-                                        "tatarus-extproc-server: node audit key reloaded for the \
-                                         receipt spool"
-                                    );
-                                }
-                                Err(error) => eprintln!(
-                                    "tatarus-extproc-server: receipt spool audit key not reloaded, \
-                                     the loaded key stays in use: {error:#}"
-                                ),
-                            }
+                    .and_then(|(next_node, next_audit)| {
+                        recorder.rotate_signer(next_node)?;
+                        if let Some(spool_recorder) = &spool_recorder {
+                            spool_recorder.rotate_signer(next_audit)?;
+                            eprintln!(
+                                "tatarus-extproc-server: node audit key reloaded for the \
+                                 receipt spool"
+                            );
                         }
+                        Ok(())
+                    }) {
+                    Ok(()) => {
                         eprintln!("tatarus-extproc-server: node audit key reloaded");
                     }
                     Err(error) => eprintln!(
@@ -794,18 +788,6 @@ fn replication(replicas: &[String], quorum: Option<usize>) -> Result<Replication
                 .context("--wal-replica and --wal-quorum")?)
         }
     }
-}
-
-/// Reads the node's audit seed for the receipt spool.
-///
-/// The file is opened with `O_NOFOLLOW` and checked on that descriptor: it
-/// must be a regular file owned by this process, mode `0600`, and exactly 32
-/// bytes. The seed buffer is wiped after the signer is built.
-fn audit_signer(path: &std::path::Path) -> Result<Arc<dyn tatarus_crypto::Signer>> {
-    let seed = tatarus_extproc_server::files::read_seed(path)
-        .with_context(|| format!("read {}", path.display()))?;
-    let key = tatarus_revocation_state::signing_key_from_seed(&seed)?;
-    Ok(Arc::new(key))
 }
 
 /// Parses `host:port`, where the host is a DNS name, an IPv4 address or an

@@ -248,6 +248,15 @@ impl GatewayReleaseAuthority {
         Ok(())
     }
 
+    /// Removes an unconsumed live grant for `operation` when an allowed call
+    /// settles without completing its vault exchange, immediately invalidating
+    /// its proof and freeing the live slot without consuming a tombstone slot.
+    pub fn cancel_live(&self, operation: &OperationId) {
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.live.remove(operation);
+        }
+    }
+
     /// Records `grant` as an authorized, non-revoked release and returns the
     /// proof token the exchange must present.
     ///

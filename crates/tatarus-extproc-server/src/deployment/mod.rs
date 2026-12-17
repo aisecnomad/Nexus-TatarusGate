@@ -551,6 +551,9 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
                     "decision engine lock poisoned while closing orphaned operation"
                 );
             }
+            if let Some(authority) = &self.shared.releases {
+                authority.cancel_live(operation);
+            }
             if let Ok(Some(spool)) = self.shared.receipt_spool() {
                 if let Err(fault) = spool.record_settled(operation, outcome, self.shared.now()) {
                     tracing::error!(
