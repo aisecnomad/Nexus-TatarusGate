@@ -4,30 +4,22 @@ on:
   pull_request:
     paths:
       - '.github/workflows/envoy-wire-server.yml'
-      - 'crates/tatarus-envoy-grpc/**'
-      - 'crates/tatarus-envoy/**'
-      - 'crates/tatarus-extproc*/**'
-      - 'crates/tatarus-token*/**'
-      - 'crates/tatarus-connector/**'
-      - 'crates/tatarus-policy/**'
-      - 'crates/tatarus-wal/**'
-      - 'crates/tatarus-net/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
       - 'examples/envoy-baseline/main.go'
       - 'deploy/devcontainer/**'
   push:
     branches: [main]
     paths:
       - '.github/workflows/envoy-wire-server.yml'
-      - 'crates/tatarus-envoy-grpc/**'
-      - 'crates/tatarus-envoy/**'
-      - 'crates/tatarus-extproc*/**'
-      - 'crates/tatarus-token*/**'
-      - 'crates/tatarus-connector/**'
-      - 'crates/tatarus-policy/**'
-      - 'crates/tatarus-wal/**'
-      - 'crates/tatarus-net/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
       - 'examples/envoy-baseline/main.go'
       - 'deploy/devcontainer/**'
 
@@ -119,21 +111,23 @@ jobs:
             grep -Fx "test $prefix::$name ... ok" "$RUNNER_TEMP/envoy-live.log"
           done
           grep -E '^test result: ok\. 15 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-live.log"
-      - name: Require a read, an approved write and outage refusals through stock Envoy
+      - name: Require a read, an approved write and recovery of its signed outcome through stock Envoy
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
         run: |
           set -euo pipefail
           cases=(
+            live::concurrent_envoys_report_their_own_governed_listener
             live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
             approved::an_approved_write_through_stock_envoy_commits_once
+            approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome
           )
           cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored --color never "${cases[@]}" \
             | tee "$RUNNER_TEMP/envoy-pilot.log"
           for name in "${cases[@]}"; do
             grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-pilot.log"
           done
-          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-pilot.log"
+          grep -E '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-pilot.log"
       - name: Require a devcontainer relay read, scope denial and mint outage through stock Envoy
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
